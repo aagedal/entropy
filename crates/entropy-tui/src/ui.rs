@@ -1,0 +1,2011 @@
+//! Ratatui rendering for Entropy TUI: chat-window bubble layout (user right-aligned,
+//! Entropy left-aligned) with subtle tinted fills, colored diffs, markdown formatting,
+//! rounded composer & modals, inline approval banner, and live context gauge.
+
+use std::collections::HashMap;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
+};
+use serde_json::Value;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::state::{
+    ActiveSubagent, AppState, Overlay, PendingApproval, SlashSuggestion, approval_label,
+    truncate_inline,
+};
+
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+// Cohesive chat-window palette (truecolor subtle tints, inspired by Agent Superviser dark theme).
+const ACCENT: Color = Color::Rgb(78, 205, 196);       // Cyan-teal brand
+const ACCENT_ALT: Color = Color::Rgb(122, 178, 255);  // Soft sky blue
+const MUTED: Color = Color::Rgb(132, 141, 154);       // Neutral slate
+const BORDER_SUBTLE: Color = Color::Rgb(58, 65, 78);  // Subtle chrome border
+const OK: Color = Color::Rgb(92, 201, 138);           // Emerald green
+const WARN: Color = Color::Rgb(228, 176, 68);         // Warm amber
+const ERR: Color = Color::Rgb(240, 113, 103);         // Soft coral red
+const CODE_FG: Color = Color::Rgb(242, 210, 138);     // Warm sand for inline/block code
+
+// Chat bubble surfaces & borders.
+const USER_BG: Color = Color::Rgb(20, 50, 60);        // Deep teal tint for user bubble
+const USER_BORDER: Color = Color::Rgb(56, 132, 152);  // Matching teal border
+const USER_FG: Color = Color::Rgb(236, 246, 250);     // Crisp near-white text
+
+const BOT_BG: Color = Color::Rgb(26, 29, 36);         // Elevated slate card for Entropy
+const BOT_BORDER: Color = Color::Rgb(62, 72, 88);     // Subtle slate border
+const BOT_FG: Color = Color::Rgb(230, 234, 240);      // Clean readable body text
+
+const TOOL_BG: Color = Color::Rgb(21, 24, 30);        // Slightly recessed card for tools
+const TOOL_BORDER: Color = Color::Rgb(58, 66, 80);    // Muted tool border
+
+const CODE_BG: Color = Color::Rgb(16, 19, 24);        // Dark recessed code block surface
+const DIFF_ADD_BG: Color = Color::Rgb(20, 48, 32);    // Subtle emerald diff add row
+const DIFF_DEL_BG: Color = Color::Rgb(58, 22, 26);    // Subtle crimson diff del row
+const ERR_BG: Color = Color::Rgb(48, 20, 22);         // Subtle crimson error card
+const NOTICE_BG: Color = Color::Rgb(24, 32, 44);      // Subtle blue-slate info pill
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BubbleAlign {
+    Left,
+    Right,
+    Center,
+}
+
+pub fn draw(frame: &mut Frame, state: &AppState) {
+    let area = frame.area();
+    let approval_height = if state.pending_approval.is_some() { 5 } else { 0 };
+    let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
+    let composer_lines = state.composer.text.lines().count().clamp(1, 6);
+    let composer_height = (composer_lines as u16) + 2;
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),               // Top status bar
+            Constraint::Min(5),                  // Chat transcript viewport
+            Constraint::Length(approval_height), // Inline approval bar (0 when none)
+            Constraint::Length(attach_height),   // Pending image chips (0 when none)
+            Constraint::Length(composer_height), // Multi-line composer
+            Constraint::Length(1),               // Bottom keybind footer
+        ])
+        .split(area);
+
+    draw_header(frame, chunks[0], state);
+    draw_transcript(frame, chunks[1], state);
+    if let Some(pending) = &state.pending_approval {
+        draw_approval_bar(frame, chunks[2], pending);
+    }
+    if !state.pending_images.is_empty() {
+        draw_attachments_strip(frame, chunks[3], state);
+    }
+    draw_composer(frame, chunks[4], state);
+    draw_footer(frame, chunks[5], state);
+
+    let suggestions = state.slash_suggestions();
+    if !suggestions.is_empty() {
+        draw_slash_popup(frame, area, chunks[4], &suggestions, state.slash_selected);
+    } else {
+        let at_items = state.at_suggestions();
+        if !at_items.is_empty() {
+            draw_at_popup(frame, area, chunks[4], &at_items, state.at_selected);
+        }
+    }
+
+    if let Some(overlay) = &state.overlay {
+        draw_overlay(frame, area, state, overlay);
+    }
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
+    let spinner = if state.busy {
+        format!("{} ", SPINNER[(state.tick as usize) % SPINNER.len()])
+    } else {
+        String::new()
+    };
+
+    let model_display = if state.connection.model.is_empty() {
+        "(no model)".to_string()
+    } else {
+        state.connection.model.clone()
+    };
+
+    let pct = if state.usage_size > 0 {
+        ((state.usage_used as f64 / state.usage_size as f64) * 100.0).round() as u64
+    } else {
+        0
+    };
+    let usage_color = if pct >= 80 {
+        ERR
+    } else if pct >= 60 {
+        WARN
+    } else {
+        OK
+    };
+    let usage_text = format!(
+        "{}/{} ({pct}%)",
+        fmt_tokens(state.usage_used),
+        fmt_tokens(state.usage_size)
+    );
+
+    let status_span = if state.connection.reachable {
+        Span::styled(
+            format!(" ({})", state.connection.source_label),
+            Style::default().fg(MUTED),
+        )
+    } else {
+        Span::styled(
+            " (offline)",
+            Style::default().fg(ERR).add_modifier(Modifier::BOLD),
+        )
+    };
+
+    let mut spans = vec![
+        Span::styled(
+            " ENTROPY ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(spinner, Style::default().fg(ACCENT)),
+        Span::styled(
+            &state.project_name,
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+    ];
+
+    if let Some(git) = &state.git {
+        let color = if git.dirty > 0 { WARN } else { Color::Magenta };
+        spans.push(Span::styled(" · ", Style::default().fg(MUTED)));
+        spans.push(Span::styled(format!("⎇ {}", git.badge()), Style::default().fg(color)));
+    }
+
+    spans.extend([
+        Span::styled(" · ", Style::default().fg(MUTED)),
+        Span::styled(model_display, Style::default().fg(ACCENT_ALT)),
+        status_span,
+        Span::styled(" · ", Style::default().fg(MUTED)),
+        Span::styled(
+            approval_label(state.approvals),
+            Style::default().fg(if state.approvals == entropy::ApprovalPolicy::Never {
+                WARN
+            } else {
+                Color::Reset
+            }),
+        ),
+        Span::styled(" · ctx ", Style::default().fg(MUTED)),
+        Span::styled(usage_text, Style::default().fg(usage_color)),
+    ]);
+
+    if let Some(mgr) = &state.mcp_manager
+        && mgr.tool_count() > 0
+    {
+        spans.push(Span::styled(
+            format!(" · mcp:{}", mgr.tool_count()),
+            Style::default().fg(ACCENT),
+        ));
+    }
+
+    if state.chat.parent_id.is_some() {
+        spans.push(Span::styled(" · branch", Style::default().fg(Color::Magenta)));
+    }
+
+    let line = Line::from(spans);
+    frame.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
+    let block = Block::default()
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_style(Style::default().fg(BORDER_SUBTLE));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let width = inner.width.saturating_sub(1).max(16) as usize;
+    let lines = build_transcript_lines(state, width);
+
+    let total_lines = lines.len();
+    let visible = inner.height as usize;
+    let max_scroll = total_lines.saturating_sub(visible);
+    state.max_scroll.set(max_scroll);
+
+    let clamped_from_bottom = if state.auto_follow || max_scroll == 0 {
+        0
+    } else {
+        state.scroll_from_bottom.min(max_scroll)
+    };
+    let scroll_top = max_scroll.saturating_sub(clamped_from_bottom);
+
+    let paragraph = Paragraph::new(lines)
+        .scroll((scroll_top.min(u16::MAX as usize) as u16, 0));
+    frame.render_widget(paragraph, inner);
+
+    if max_scroll > 0 && inner.width > 2 && inner.height > 2 {
+        let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some(" "))
+            .thumb_symbol("┃")
+            .thumb_style(Style::default().fg(BORDER_SUBTLE));
+        frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+    }
+}
+
+fn build_transcript_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    out.push(Line::default());
+
+    // Centered welcome card when starting an empty chat.
+    if state.chat.messages.is_empty()
+        && state.streaming_content.is_empty()
+        && state.streaming_reasoning.is_empty()
+    {
+        let card_max = width.saturating_sub(6).min(76);
+        let card_inner = card_max.saturating_sub(4).max(16);
+        let mut body: Vec<Vec<Span<'static>>> = vec![
+            vec![
+                Span::styled("Lean local-model coding harness", Style::default().fg(BOT_FG)),
+            ],
+            vec![
+                Span::styled("Workspace  ", Style::default().fg(MUTED)),
+                Span::styled(
+                    truncate_display(&state.workspace_root.display().to_string(), card_inner.saturating_sub(11)),
+                    Style::default().fg(ACCENT_ALT),
+                ),
+            ],
+            vec![
+                Span::styled("Tools      ", Style::default().fg(MUTED)),
+                Span::styled(
+                    format!(
+                        "read, glob, grep{}{}{}",
+                        if state.capabilities.edits { ", edit, write" } else { "" },
+                        if state.capabilities.bash { ", bash" } else { "" },
+                        if state.capabilities.subagents { ", subagent" } else { "" },
+                    ),
+                    Style::default().fg(BOT_FG),
+                ),
+            ],
+        ];
+        if !state.skills.is_empty() {
+            let names: Vec<String> = state.skills.iter().take(6).map(|s| format!("/{}", s.name)).collect();
+            body.push(vec![
+                Span::styled("Skills     ", Style::default().fg(MUTED)),
+                Span::styled(names.join("  "), Style::default().fg(ACCENT)),
+            ]);
+        }
+        body.push(vec![]);
+        body.push(vec![
+            Span::styled(
+                "Type a prompt below, `/connect` to switch servers, or `/help` for commands.",
+                Style::default().fg(MUTED),
+            ),
+        ]);
+        render_bubble(
+            &mut out,
+            BubbleAlign::Center,
+            vec![Span::styled(
+                "◆ Entropy",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )],
+            body,
+            card_max,
+            width,
+            BOT_BORDER,
+            BOT_BG,
+        );
+        out.push(Line::default());
+    }
+
+    // Map tool_call_id -> (name, arguments) and track which calls already have tool output cards.
+    let mut call_meta: HashMap<String, (String, String)> = HashMap::new();
+    let mut completed_calls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for msg in &state.chat.messages {
+        if let Some(calls) = msg["tool_calls"].as_array() {
+            for c in calls {
+                if let Some(id) = c["id"].as_str() {
+                    let name = c["function"]["name"].as_str().unwrap_or("tool").to_string();
+                    let args = c["function"]["arguments"].as_str().unwrap_or("").to_string();
+                    call_meta.insert(id.to_string(), (name, args));
+                }
+            }
+        }
+        if msg["role"].as_str() == Some("tool")
+            && let Some(id) = msg["tool_call_id"].as_str()
+        {
+            completed_calls.insert(id.to_string());
+        }
+    }
+
+    // Width budgets: user bubbles snug on right (up to 72%), assistant cards on left (up to 84%).
+    let user_max_box = ((width * 72) / 100).max(20).min(width.saturating_sub(2));
+    let bot_max_box = ((width * 84) / 100).max(24).min(width.saturating_sub(2));
+
+    push_notices_at(&mut out, state, 0, width, bot_max_box);
+
+    for (idx, msg) in state.chat.messages.iter().enumerate() {
+        if let Some(comp) = &state.chat.compaction
+            && comp.before_index == idx
+        {
+            push_centered_divider(&mut out, "compacted earlier turns into summary", width, Color::Magenta);
+            out.push(Line::default());
+        }
+
+        match msg["role"].as_str().unwrap_or("") {
+            "user" => {
+                let text = extract_text(&msg["content"]);
+                let images = extract_image_names(&msg["content"]);
+                let inner_max = user_max_box.saturating_sub(4).max(12);
+                let mut body: Vec<Vec<Span<'static>>> = Vec::new();
+                if !images.is_empty() {
+                    let badges = images
+                        .iter()
+                        .map(|n| format!("[img: {n}]"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    body.push(vec![Span::styled(
+                        truncate_display(&badges, inner_max),
+                        Style::default().fg(ACCENT),
+                    )]);
+                }
+                if !text.trim().is_empty() || body.is_empty() {
+                    for line in wrap_plain(&text, inner_max) {
+                        body.push(vec![Span::styled(line, Style::default().fg(USER_FG))]);
+                    }
+                }
+                render_bubble(
+                    &mut out,
+                    BubbleAlign::Right,
+                    vec![Span::styled(
+                        "You",
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    )],
+                    body,
+                    user_max_box,
+                    width,
+                    USER_BORDER,
+                    USER_BG,
+                );
+                out.push(Line::default());
+            }
+            "assistant" => {
+                let reasoning = msg["reasoning"].as_str().unwrap_or("").trim();
+                let content = msg["content"].as_str().unwrap_or("").trim();
+                let calls = msg["tool_calls"].as_array();
+
+                if !reasoning.is_empty() {
+                    render_thinking(&mut out, reasoning, state.show_thinking, bot_max_box, width, false);
+                }
+
+                if !content.is_empty() {
+                    let inner_max = bot_max_box.saturating_sub(4).max(16);
+                    let body = render_markdown_rows(content, inner_max);
+                    render_bubble(
+                        &mut out,
+                        BubbleAlign::Left,
+                        vec![Span::styled(
+                            "◆ Entropy",
+                            Style::default().fg(OK).add_modifier(Modifier::BOLD),
+                        )],
+                        body,
+                        bot_max_box,
+                        width,
+                        BOT_BORDER,
+                        BOT_BG,
+                    );
+                    out.push(Line::default());
+                }
+
+                if let Some(calls) = calls {
+                    for call in calls {
+                        let id = call["id"].as_str().unwrap_or("");
+                        if !id.is_empty() && completed_calls.contains(id) {
+                            continue;
+                        }
+                        let name = call["function"]["name"].as_str().unwrap_or("tool");
+                        let args = call["function"]["arguments"].as_str().unwrap_or("");
+                        if let Some(live) = state.live_tool_outputs.get(id) {
+                            let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+                            render_live_tool_card(
+                                &mut out,
+                                spin,
+                                name,
+                                args,
+                                live,
+                                state.expand_tools,
+                                bot_max_box,
+                                width,
+                            );
+                            out.push(Line::default());
+                            continue;
+                        }
+                        let summary = summarize_tool_args(name, args);
+                        out.push(Line::from(vec![
+                            Span::raw("  "),
+                            Span::styled("⚙ ", Style::default().fg(WARN)),
+                            Span::styled(
+                                name.to_string(),
+                                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!(" {}", truncate_display(&summary, bot_max_box.saturating_sub(name.len() + 8))),
+                                Style::default().fg(MUTED),
+                            ),
+                        ]));
+                    }
+                }
+            }
+            "tool" => {
+                let call_id = msg["tool_call_id"].as_str().unwrap_or("");
+                let (tool_name, tool_args) = call_meta
+                    .get(call_id)
+                    .map(|(n, a)| (n.as_str(), a.as_str()))
+                    .unwrap_or(("tool", ""));
+                let content = msg["content"].as_str().unwrap_or("");
+                render_tool_card(
+                    &mut out,
+                    tool_name,
+                    tool_args,
+                    content,
+                    state.expand_tools,
+                    bot_max_box,
+                    width,
+                );
+                out.push(Line::default());
+            }
+            _ => {}
+        }
+
+        push_notices_at(&mut out, state, idx + 1, width, bot_max_box);
+    }
+
+    // Active sub-agents cards if any ran in this session.
+    for sub_id in &state.subagent_order {
+        if let Some(sub) = state.active_subagents.get(sub_id) {
+            render_subagent_card(&mut out, sub, bot_max_box, width);
+            out.push(Line::default());
+        }
+    }
+
+    // Live streaming reasoning & assistant bubble.
+    if state.busy {
+        if !state.streaming_reasoning.is_empty() {
+            render_thinking(
+                &mut out,
+                &state.streaming_reasoning,
+                state.show_thinking,
+                bot_max_box,
+                width,
+                true,
+            );
+        }
+        let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+        if !state.streaming_content.is_empty() {
+            let inner_max = bot_max_box.saturating_sub(4).max(16);
+            let body = render_markdown_rows(&state.streaming_content, inner_max);
+            render_bubble(
+                &mut out,
+                BubbleAlign::Left,
+                vec![Span::styled(
+                    format!("{spin} Entropy"),
+                    Style::default().fg(OK).add_modifier(Modifier::BOLD),
+                )],
+                body,
+                bot_max_box,
+                width,
+                OK,
+                BOT_BG,
+            );
+            out.push(Line::default());
+        } else if state.streaming_reasoning.is_empty() && state.pending_approval.is_none() {
+            render_bubble(
+                &mut out,
+                BubbleAlign::Left,
+                vec![Span::styled(
+                    format!("{spin} Entropy"),
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )],
+                vec![vec![Span::styled(
+                    "thinking…",
+                    Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+                )]],
+                28.min(bot_max_box),
+                width,
+                BOT_BORDER,
+                BOT_BG,
+            );
+            out.push(Line::default());
+        }
+    }
+
+    out
+}
+
+/// Renders a rounded, tinted chat bubble aligned left, right, or centered.
+#[allow(clippy::too_many_arguments)]
+fn render_bubble(
+    out: &mut Vec<Line<'static>>,
+    align: BubbleAlign,
+    label_spans: Vec<Span<'static>>,
+    body_rows: Vec<Vec<Span<'static>>>,
+    max_box_width: usize,
+    viewport_width: usize,
+    border_color: Color,
+    fill_bg: Color,
+) {
+    let max_box = max_box_width.max(12).min(viewport_width);
+    let max_inner = max_box.saturating_sub(4).max(8);
+
+    let label_w: usize = label_spans.iter().map(|s| s.content.width()).sum();
+    let max_body_w: usize = body_rows
+        .iter()
+        .map(|row| row.iter().map(|s| s.content.width()).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+
+    // Snug fit to content, bounded by `max_inner`.
+    let inner_w = max_body_w.max(label_w + 2).min(max_inner).max(8);
+    let box_w = inner_w + 4; // "│ " + inner_w + " │"
+
+    let left_pad = match align {
+        BubbleAlign::Left => 1,
+        BubbleAlign::Right => viewport_width.saturating_sub(box_w + 1),
+        BubbleAlign::Center => viewport_width.saturating_sub(box_w) / 2,
+    };
+    let pad_str = " ".repeat(left_pad);
+
+    let border_style = Style::default().fg(border_color);
+    let side_style = Style::default().fg(border_color).bg(fill_bg);
+    let fill_style = Style::default().bg(fill_bg);
+
+    // Top border: ╭─ <label> ───╮ (or right-labeled for user bubbles: ╭─── <label> ─╮)
+    let mut top_spans: Vec<Span<'static>> = Vec::new();
+    if left_pad > 0 {
+        top_spans.push(Span::raw(pad_str.clone()));
+    }
+    if label_w == 0 {
+        top_spans.push(Span::styled(
+            format!("╭{}╮", "─".repeat(box_w.saturating_sub(2))),
+            border_style,
+        ));
+    } else {
+        // Reserve 1 char for '╭', 1 for '─', 1 for ' ', label_w, 1 for ' ', 1 for '╮' => 5 + label_w
+        let dashes = box_w.saturating_sub(5 + label_w);
+        if align == BubbleAlign::Right {
+            top_spans.push(Span::styled(
+                format!("╭{} ", "─".repeat(dashes.max(1))),
+                border_style,
+            ));
+            top_spans.extend(label_spans);
+            top_spans.push(Span::styled(" ─╮", border_style));
+        } else {
+            top_spans.push(Span::styled("╭─ ", border_style));
+            top_spans.extend(label_spans);
+            top_spans.push(Span::styled(
+                format!(" {}╮", "─".repeat(dashes.max(1))),
+                border_style,
+            ));
+        }
+    }
+    out.push(Line::from(top_spans));
+
+    // Body rows with exact display-width padding so the right border aligns cleanly.
+    let rows = if body_rows.is_empty() {
+        vec![vec![]]
+    } else {
+        body_rows
+    };
+    for row in rows {
+        let mut line_spans: Vec<Span<'static>> = Vec::new();
+        if left_pad > 0 {
+            line_spans.push(Span::raw(pad_str.clone()));
+        }
+        line_spans.push(Span::styled("│ ", side_style));
+
+        let mut used_w = 0usize;
+        for span in row {
+            let clean = sanitize_terminal_text(&span.content);
+            let sw = clean.width();
+            if used_w >= inner_w {
+                break;
+            }
+            let style = if span.style.bg.is_none() {
+                span.style.bg(fill_bg)
+            } else {
+                span.style
+            };
+            if used_w + sw <= inner_w {
+                line_spans.push(Span::styled(clean, style));
+                used_w += sw;
+            } else {
+                let remaining = inner_w.saturating_sub(used_w);
+                let cut = truncate_display(&clean, remaining);
+                used_w += cut.width();
+                line_spans.push(Span::styled(cut, style));
+                break;
+            }
+        }
+        if used_w < inner_w {
+            line_spans.push(Span::styled(" ".repeat(inner_w - used_w), fill_style));
+        }
+        line_spans.push(Span::styled(" │", side_style));
+        out.push(Line::from(line_spans));
+    }
+
+    // Bottom border: ╰────────╯
+    let mut bot_spans: Vec<Span<'static>> = Vec::new();
+    if left_pad > 0 {
+        bot_spans.push(Span::raw(pad_str));
+    }
+    bot_spans.push(Span::styled(
+        format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
+        border_style,
+    ));
+    out.push(Line::from(bot_spans));
+}
+
+fn push_centered_divider(out: &mut Vec<Line<'static>>, text: &str, width: usize, color: Color) {
+    let label = format!(" {text} ");
+    let label_w = label.width();
+    let total_dashes = width.saturating_sub(label_w + 4);
+    let left = total_dashes / 2;
+    let right = total_dashes.saturating_sub(left);
+    out.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled("─".repeat(left), Style::default().fg(BORDER_SUBTLE)),
+        Span::styled(label, Style::default().fg(color)),
+        Span::styled("─".repeat(right), Style::default().fg(BORDER_SUBTLE)),
+    ]));
+}
+
+fn push_notices_at(
+    out: &mut Vec<Line<'static>>,
+    state: &AppState,
+    idx: usize,
+    width: usize,
+    bot_max_box: usize,
+) {
+    for n in state.notices.iter().filter(|n| n.after_message == idx) {
+        let max_box = bot_max_box.min(width.saturating_sub(4));
+        let inner_max = max_box.saturating_sub(4).max(16);
+        if n.is_error {
+            let body: Vec<Vec<Span<'static>>> = wrap_plain(&n.text, inner_max)
+                .into_iter()
+                .map(|line| vec![Span::styled(line, Style::default().fg(ERR))])
+                .collect();
+            render_bubble(
+                out,
+                BubbleAlign::Left,
+                vec![Span::styled(
+                    "✖ Error",
+                    Style::default().fg(ERR).add_modifier(Modifier::BOLD),
+                )],
+                body,
+                max_box,
+                width,
+                ERR,
+                ERR_BG,
+            );
+        } else {
+            let body: Vec<Vec<Span<'static>>> = wrap_plain(&n.text, inner_max)
+                .into_iter()
+                .map(|line| vec![Span::styled(line, Style::default().fg(ACCENT_ALT))])
+                .collect();
+            render_bubble(
+                out,
+                BubbleAlign::Center,
+                vec![Span::styled("ℹ", Style::default().fg(ACCENT_ALT))],
+                body,
+                max_box,
+                width,
+                BORDER_SUBTLE,
+                NOTICE_BG,
+            );
+        }
+        out.push(Line::default());
+    }
+}
+
+fn render_thinking(
+    out: &mut Vec<Line<'static>>,
+    reasoning: &str,
+    expanded: bool,
+    bot_max_box: usize,
+    width: usize,
+    live: bool,
+) {
+    if !expanded {
+        let chars = reasoning.chars().count();
+        let label = if live {
+            format!("  ▸ thinking… ({chars} chars · Ctrl+T to expand)")
+        } else {
+            format!("  ▸ thought ({chars} chars · Ctrl+T to expand)")
+        };
+        out.push(Line::from(Span::styled(label, Style::default().fg(MUTED))));
+        return;
+    }
+
+    let inner_max = bot_max_box.saturating_sub(4).max(16);
+    let body: Vec<Vec<Span<'static>>> = wrap_plain(reasoning, inner_max)
+        .into_iter()
+        .map(|line| {
+            vec![Span::styled(
+                line,
+                Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+            )]
+        })
+        .collect();
+    render_bubble(
+        out,
+        BubbleAlign::Left,
+        vec![Span::styled(
+            if live { "thinking…" } else { "thought" },
+            Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+        )],
+        body,
+        bot_max_box,
+        width,
+        BORDER_SUBTLE,
+        TOOL_BG,
+    );
+}
+
+fn render_subagent_card(
+    out: &mut Vec<Line<'static>>,
+    sub: &ActiveSubagent,
+    bot_max_box: usize,
+    width: usize,
+) {
+    let color = match sub.status.as_str() {
+        "running" => ACCENT,
+        "done" => OK,
+        _ => WARN,
+    };
+    let inner_max = bot_max_box.saturating_sub(4).max(16);
+    let mut body: Vec<Vec<Span<'static>>> = vec![vec![
+        Span::styled(sub.title.clone(), Style::default().fg(BOT_FG)),
+        Span::styled(
+            format!(" · {} ({})", sub.status, sub.model),
+            Style::default().fg(MUTED),
+        ),
+    ]];
+    for (_, label, st) in sub.steps.iter().rev().take(4).rev() {
+        let (mark, mark_color) = match st.as_str() {
+            "done" => ("✓", OK),
+            "failed" => ("✗", ERR),
+            _ => ("…", ACCENT),
+        };
+        body.push(vec![
+            Span::styled(format!("{mark} "), Style::default().fg(mark_color)),
+            Span::styled(
+                truncate_inline(label, inner_max.saturating_sub(3)),
+                Style::default().fg(MUTED),
+            ),
+        ]);
+    }
+    if let Some(live) = &sub.live_text {
+        let preview = truncate_inline(live, inner_max);
+        if !preview.is_empty() {
+            body.push(vec![Span::styled(
+                preview,
+                Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+            )]);
+        }
+    }
+    render_bubble(
+        out,
+        BubbleAlign::Left,
+        vec![
+            Span::styled("◇ Subagent ", Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("[{}]", sub.role), Style::default().fg(ACCENT_ALT)),
+        ],
+        body,
+        bot_max_box,
+        width,
+        color,
+        TOOL_BG,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_live_tool_card(
+    out: &mut Vec<Line<'static>>,
+    spinner: &str,
+    tool_name: &str,
+    tool_args: &str,
+    live_output: &str,
+    expand_tools: bool,
+    bot_max_box: usize,
+    width: usize,
+) {
+    let inner_max = bot_max_box.saturating_sub(4).max(16);
+    let summary = summarize_tool_args(tool_name, tool_args);
+    let label_spans = vec![
+        Span::styled(
+            format!("{spinner} {tool_name} "),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            truncate_display(&summary, inner_max.saturating_sub(tool_name.len() + 14)),
+            Style::default().fg(MUTED),
+        ),
+        Span::styled(" (running)", Style::default().fg(ACCENT)),
+    ];
+
+    let clean = sanitize_terminal_multiline(live_output.trim_end());
+    let all_lines: Vec<&str> = clean.lines().collect();
+    let max_lines = if expand_tools { 120 } else { 10 };
+    let start = all_lines.len().saturating_sub(max_lines);
+    let mut body: Vec<Vec<Span<'static>>> = Vec::new();
+    if start > 0 {
+        body.push(vec![Span::styled(
+            format!("… ({start} earlier lines · Ctrl+E to toggle full output)"),
+            Style::default().fg(MUTED),
+        )]);
+    }
+    for line in &all_lines[start..] {
+        body.push(vec![Span::styled(
+            truncate_display(line, inner_max),
+            Style::default().fg(BOT_FG),
+        )]);
+    }
+    if body.is_empty() {
+        body.push(vec![Span::styled("running…", Style::default().fg(MUTED))]);
+    }
+    render_bubble(
+        out,
+        BubbleAlign::Left,
+        label_spans,
+        body,
+        bot_max_box,
+        width,
+        ACCENT,
+        TOOL_BG,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tool_card(
+    out: &mut Vec<Line<'static>>,
+    tool_name: &str,
+    tool_args: &str,
+    content: &str,
+    expand_tools: bool,
+    bot_max_box: usize,
+    width: usize,
+) {
+    let trimmed = content.trim();
+    let is_error = trimmed.starts_with("Error:")
+        || trimmed.starts_with("Not run:")
+        || trimmed.starts_with("The user declined");
+
+    let inner_max = bot_max_box.saturating_sub(4).max(16);
+    let summary = summarize_tool_args(tool_name, tool_args);
+    let label_spans = if summary.is_empty() {
+        vec![Span::styled(
+            format!("⚙ {tool_name}"),
+            Style::default()
+                .fg(if is_error { ERR } else { WARN })
+                .add_modifier(Modifier::BOLD),
+        )]
+    } else {
+        vec![
+            Span::styled(
+                format!("⚙ {tool_name} "),
+                Style::default()
+                    .fg(if is_error { ERR } else { WARN })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                truncate_display(&summary, inner_max.saturating_sub(tool_name.len() + 6)),
+                Style::default().fg(MUTED),
+            ),
+        ]
+    };
+
+    if trimmed.is_empty() {
+        render_bubble(
+            out,
+            BubbleAlign::Left,
+            label_spans,
+            vec![vec![Span::styled("(no output)", Style::default().fg(MUTED))]],
+            bot_max_box,
+            width,
+            TOOL_BORDER,
+            TOOL_BG,
+        );
+        return;
+    }
+
+    let mut body: Vec<Vec<Span<'static>>> = Vec::new();
+
+    // Render unified diffs from `edit` with tinted green/red rows.
+    let clean_content = sanitize_terminal_multiline(trimmed);
+    if tool_name == "edit" && clean_content.contains("\n@@") {
+        let all_lines: Vec<&str> = clean_content.lines().collect();
+        let max_lines = if expand_tools { 250 } else { 22 };
+        for line in all_lines.iter().take(max_lines) {
+            let style = if line.starts_with('+') && !line.starts_with("+++") {
+                Style::default().fg(OK).bg(DIFF_ADD_BG)
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                Style::default().fg(ERR).bg(DIFF_DEL_BG)
+            } else if line.starts_with("@@") {
+                Style::default().fg(ACCENT)
+            } else {
+                Style::default().fg(MUTED)
+            };
+            body.push(vec![Span::styled(truncate_display(line, inner_max), style)]);
+        }
+        if all_lines.len() > max_lines {
+            body.push(vec![Span::styled(
+                format!("… ({} more diff lines · Ctrl+E to expand)", all_lines.len() - max_lines),
+                Style::default().fg(MUTED),
+            )]);
+        }
+        render_bubble(
+            out,
+            BubbleAlign::Left,
+            label_spans,
+            body,
+            bot_max_box,
+            width,
+            TOOL_BORDER,
+            TOOL_BG,
+        );
+        return;
+    }
+
+    let max_lines = if expand_tools {
+        250
+    } else if tool_name == "bash" || is_error {
+        12
+    } else {
+        6
+    };
+    let all_lines: Vec<&str> = clean_content.lines().collect();
+    let style = if is_error {
+        Style::default().fg(ERR)
+    } else {
+        Style::default().fg(MUTED)
+    };
+    for line in all_lines.iter().take(max_lines) {
+        body.push(vec![Span::styled(truncate_display(line, inner_max), style)]);
+    }
+    if all_lines.len() > max_lines {
+        body.push(vec![Span::styled(
+            format!("… ({} more lines · Ctrl+E to expand)", all_lines.len() - max_lines),
+            Style::default().fg(MUTED),
+        )]);
+    }
+
+    render_bubble(
+        out,
+        BubbleAlign::Left,
+        label_spans,
+        body,
+        bot_max_box,
+        width,
+        if is_error { ERR } else { TOOL_BORDER },
+        if is_error { ERR_BG } else { TOOL_BG },
+    );
+}
+
+fn render_markdown_rows(text: &str, width: usize) -> Vec<Vec<Span<'static>>> {
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut in_code_block = false;
+    let mut code_lang = String::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim_start();
+        if let Some(fence_rest) = trimmed.strip_prefix("```") {
+            in_code_block = !in_code_block;
+            let label = fence_rest.trim();
+            if in_code_block {
+                code_lang = label.to_string();
+                let hdr = if label.is_empty() {
+                    "┌─ code".to_string()
+                } else {
+                    format!("┌─ {label}")
+                };
+                rows.push(vec![Span::styled(hdr, Style::default().fg(MUTED))]);
+            } else {
+                code_lang.clear();
+                rows.push(vec![Span::styled("└─", Style::default().fg(MUTED))]);
+            }
+            continue;
+        }
+
+        if in_code_block {
+            let clipped = truncate_display(raw_line, width.saturating_sub(2));
+            let mut spans = vec![Span::styled("│ ", Style::default().fg(MUTED).bg(CODE_BG))];
+            spans.extend(crate::highlight::highlight_line(&code_lang, &clipped));
+            rows.push(spans);
+            continue;
+        }
+
+        if let Some(h) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            for wrapped in wrap_plain(h, width) {
+                rows.push(vec![Span::styled(
+                    wrapped,
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )]);
+            }
+            continue;
+        }
+
+        if raw_line.trim().is_empty() {
+            rows.push(vec![]);
+            continue;
+        }
+
+        for wrapped in wrap_plain(raw_line, width) {
+            rows.push(parse_inline_spans(&wrapped));
+        }
+    }
+    rows
+}
+
+fn parse_inline_spans(line: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_code = false;
+    let mut in_bold = false;
+
+    let flush = |spans: &mut Vec<Span<'static>>, buf: &mut String, in_code: bool, in_bold: bool| {
+        if buf.is_empty() {
+            return;
+        }
+        let s = std::mem::take(buf);
+        let style = if in_code {
+            Style::default().fg(CODE_FG).bg(CODE_BG)
+        } else if in_bold {
+            Style::default().fg(BOT_FG).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(BOT_FG)
+        };
+        spans.push(Span::styled(s, style));
+    };
+
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            flush(&mut spans, &mut buf, in_code, in_bold);
+            in_code = !in_code;
+        } else if !in_code && ch == '*' && chars.peek() == Some(&'*') {
+            chars.next();
+            flush(&mut spans, &mut buf, in_code, in_bold);
+            in_bold = !in_bold;
+        } else {
+            buf.push(ch);
+        }
+    }
+    flush(&mut spans, &mut buf, in_code, in_bold);
+    spans
+}
+
+fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
+    let summary = summarize_tool_args(&pending.name, &pending.arguments);
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", pending.name),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(WARN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::raw(truncate_inline(&summary, area.width.saturating_sub(16) as usize)),
+        ]),
+        Line::from(vec![
+            Span::styled("[y]", Style::default().fg(OK).add_modifier(Modifier::BOLD)),
+            Span::raw(" Allow   "),
+            Span::styled("[n]", Style::default().fg(ERR).add_modifier(Modifier::BOLD)),
+            Span::raw(" Deny   "),
+            Span::styled("[a]", Style::default().fg(WARN).add_modifier(Modifier::BOLD)),
+            Span::raw(" Auto-allow session"),
+        ]),
+    ];
+    let block = Block::default()
+        .title(" Tool Approval Required ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(WARN));
+    frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
+}
+
+fn draw_composer(frame: &mut Frame, area: Rect, state: &AppState) {
+    let (title, border_color) = if state.pending_approval.is_some() {
+        (" Waiting for approval (y / n / a) ", WARN)
+    } else if state.busy {
+        (" Steer running turn (Enter sends guidance · Esc stops) ", ACCENT)
+    } else {
+        (" Message (/help · Shift+Enter newline) ", ACCENT_ALT)
+    };
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(area);
+
+    let display = if state.composer.text.is_empty() && !state.busy {
+        Paragraph::new(Span::styled(
+            "Ask Entropy to inspect, edit, or run tests…",
+            Style::default().fg(MUTED),
+        ))
+    } else {
+        Paragraph::new(state.composer.text.as_str())
+    };
+    frame.render_widget(display.block(block), area);
+
+    if state.overlay.is_none() && state.pending_approval.is_none() && inner.width > 0 && inner.height > 0 {
+        let (line, col) = state.composer.cursor_line_col();
+        let x = inner.x + (col as u16).min(inner.width.saturating_sub(1));
+        let y = inner.y + (line as u16).min(inner.height.saturating_sub(1));
+        frame.set_cursor_position((x, y));
+    }
+}
+
+fn draw_slash_popup(
+    frame: &mut Frame,
+    screen: Rect,
+    composer_area: Rect,
+    suggestions: &[SlashSuggestion],
+    selected: usize,
+) {
+    const MAX_VISIBLE: usize = 8;
+    let visible_count = suggestions.len().min(MAX_VISIBLE);
+    let height = (visible_count as u16) + 2;
+    let max_above = composer_area.y.saturating_sub(1);
+    if max_above < 3 {
+        return;
+    }
+    let popup_h = height.min(max_above);
+    let popup_w = composer_area.width.min(78).max(34).min(screen.width);
+    let popup_y = composer_area.y.saturating_sub(popup_h);
+    let popup_area = Rect {
+        x: composer_area.x,
+        y: popup_y,
+        width: popup_w,
+        height: popup_h,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let sel = selected.min(suggestions.len().saturating_sub(1));
+    let inner_rows = popup_h.saturating_sub(2) as usize;
+    let window_start = if sel >= inner_rows {
+        sel + 1 - inner_rows
+    } else {
+        0
+    };
+    let window_end = (window_start + inner_rows).min(suggestions.len());
+
+    let inner_w = popup_w.saturating_sub(2) as usize;
+    let items: Vec<ListItem> = suggestions[window_start..window_end]
+        .iter()
+        .enumerate()
+        .map(|(offset, item)| {
+            let is_sel = window_start + offset == sel;
+            let row_bg = if is_sel { USER_BG } else { BOT_BG };
+            let prefix = if is_sel { "▸ " } else { "  " };
+
+            let mut spans = vec![
+                Span::styled(
+                    prefix,
+                    Style::default()
+                        .fg(if is_sel { ACCENT } else { MUTED })
+                        .bg(row_bg),
+                ),
+                Span::styled(
+                    item.label.clone(),
+                    Style::default()
+                        .fg(if is_sel { USER_FG } else { ACCENT })
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            let mut used = prefix.width() + item.label.width();
+
+            if !item.arg_hint.is_empty() {
+                let hint = format!(" {}", item.arg_hint);
+                used += hint.width();
+                spans.push(Span::styled(hint, Style::default().fg(MUTED).bg(row_bg)));
+            }
+
+            let col_target = 24usize.min(inner_w / 2);
+            let gap = col_target.saturating_sub(used).max(2);
+            spans.push(Span::styled(" ".repeat(gap), Style::default().bg(row_bg)));
+            used += gap;
+
+            let badge_text = item.badge.as_ref().map(|b| format!(" [{b}]"));
+            let badge_w = badge_text.as_ref().map_or(0, |b| b.width());
+            let desc_budget = inner_w.saturating_sub(used + badge_w + 1);
+            if desc_budget > 3 {
+                let desc = truncate_display(&item.description, desc_budget);
+                used += desc.width();
+                spans.push(Span::styled(
+                    desc,
+                    Style::default()
+                        .fg(if is_sel { USER_FG } else { MUTED })
+                        .bg(row_bg),
+                ));
+            }
+            if let Some(badge) = badge_text
+                && used + badge_w <= inner_w
+            {
+                used += badge_w;
+                spans.push(Span::styled(
+                    badge,
+                    Style::default().fg(ACCENT_ALT).bg(row_bg),
+                ));
+            }
+            if used < inner_w {
+                spans.push(Span::styled(
+                    " ".repeat(inner_w - used),
+                    Style::default().bg(row_bg),
+                ));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let count_label = if suggestions.len() > inner_rows {
+        format!(" ({}/{}) ", sel + 1, suggestions.len())
+    } else {
+        String::new()
+    };
+    let title = format!(" Commands{count_label}· Tab complete · Enter run · Esc hide ");
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(BOT_BG));
+
+    frame.render_widget(List::new(items).block(block), popup_area);
+}
+
+fn draw_attachments_strip(frame: &mut Frame, area: Rect, state: &AppState) {
+    let mut spans = vec![Span::styled(" Attached: ", Style::default().fg(MUTED))];
+    for img in &state.pending_images {
+        spans.push(Span::styled(
+            format!(" {} ({}KB) ", img.name, img.size_bytes.div_ceil(1024)),
+            Style::default().fg(USER_FG).bg(USER_BG),
+        ));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::styled("(/detach to clear)", Style::default().fg(MUTED)));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_at_popup(
+    frame: &mut Frame,
+    screen: Rect,
+    composer_area: Rect,
+    items: &[String],
+    selected: usize,
+) {
+    const MAX_VISIBLE: usize = 8;
+    let visible_count = items.len().min(MAX_VISIBLE);
+    let height = (visible_count as u16) + 2;
+    let max_above = composer_area.y.saturating_sub(1);
+    if max_above < 3 {
+        return;
+    }
+    let popup_h = height.min(max_above);
+    let popup_w = composer_area.width.min(74).max(32).min(screen.width);
+    let popup_y = composer_area.y.saturating_sub(popup_h);
+    let popup_area = Rect {
+        x: composer_area.x,
+        y: popup_y,
+        width: popup_w,
+        height: popup_h,
+    };
+
+    frame.render_widget(Clear, popup_area);
+
+    let sel = selected.min(items.len().saturating_sub(1));
+    let inner_rows = popup_h.saturating_sub(2) as usize;
+    let window_start = if sel >= inner_rows {
+        sel + 1 - inner_rows
+    } else {
+        0
+    };
+    let window_end = (window_start + inner_rows).min(items.len());
+    let inner_w = popup_w.saturating_sub(2) as usize;
+
+    let list_items: Vec<ListItem> = items[window_start..window_end]
+        .iter()
+        .enumerate()
+        .map(|(offset, path)| {
+            let is_sel = window_start + offset == sel;
+            let row_bg = if is_sel { USER_BG } else { BOT_BG };
+            let prefix = if is_sel { "▸ @" } else { "  @" };
+            let shown = truncate_display(path, inner_w.saturating_sub(prefix.width() + 1));
+            let used = prefix.width() + shown.width();
+            let mut spans = vec![
+                Span::styled(
+                    prefix,
+                    Style::default()
+                        .fg(if is_sel { ACCENT } else { MUTED })
+                        .bg(row_bg),
+                ),
+                Span::styled(
+                    shown,
+                    Style::default()
+                        .fg(if is_sel { USER_FG } else { BOT_FG })
+                        .bg(row_bg),
+                ),
+            ];
+            if used < inner_w {
+                spans.push(Span::styled(" ".repeat(inner_w - used), Style::default().bg(row_bg)));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let block = Block::default()
+        .title(" Files (@mention · Tab/Enter insert · ↑↓ pick · Esc hide) ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT_ALT))
+        .style(Style::default().bg(BOT_BG));
+    frame.render_widget(List::new(list_items).block(block), popup_area);
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
+    let clamped = state.scroll_from_bottom.min(state.max_scroll.get());
+    let scroll_hint = if !state.auto_follow && clamped > 0 {
+        format!(" · scrolled +{clamped} (End to follow)")
+    } else {
+        String::new()
+    };
+    let text = format!(
+        " Enter send · @file · /cmd · Ctrl+O model · Ctrl+S sessions · Ctrl+T thinking · Ctrl+E tools · Ctrl+Q quit{scroll_hint}"
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(text, Style::default().fg(MUTED))),
+        area,
+    );
+}
+
+fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overlay) {
+    let popup = centered_rect(72, 65, area);
+    frame.render_widget(Clear, popup);
+
+    match overlay {
+        Overlay::Sessions { items, selected } => {
+            let block = Block::default()
+                .title(" Sessions (Enter resume · n new · d delete · Esc close) ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT));
+            if items.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("No saved sessions in this workspace yet.\nPress `n` to start a new chat.")
+                        .block(block),
+                    popup,
+                );
+                return;
+            }
+            let list_items: Vec<ListItem> = items
+                .iter()
+                .map(|c| {
+                    let active = if c.id == state.chat.id { "● " } else { "  " };
+                    let branch = if c.parent_id.is_some() { " [branch]" } else { "" };
+                    ListItem::new(format!("{active}{}{branch}", c.title))
+                })
+                .collect();
+            let list = List::new(list_items)
+                .block(block)
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                );
+            let mut list_state = ListState::default();
+            list_state.select(Some(*selected));
+            frame.render_stateful_widget(list, popup, &mut list_state);
+        }
+        Overlay::Models { items, selected, loading, error } => {
+            let block = Block::default()
+                .title(format!(
+                    " Models from {} (Enter select · r refresh · Esc close) ",
+                    state.connection.base_url
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT));
+            if *loading && items.is_empty() {
+                frame.render_widget(Paragraph::new("Loading `/v1/models`…").block(block), popup);
+                return;
+            }
+            if let Some(err) = error {
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "Could not fetch models:\n{err}\n\nPress `r` to retry, or run `/connect` to scan local servers."
+                    ))
+                    .style(Style::default().fg(ERR))
+                    .wrap(Wrap { trim: false })
+                    .block(block),
+                    popup,
+                );
+                return;
+            }
+            if items.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("Server returned no loaded models.\nLoad a model and press `r` to refresh.")
+                        .block(block),
+                    popup,
+                );
+                return;
+            }
+            let list_items: Vec<ListItem> = items
+                .iter()
+                .map(|m| {
+                    let active = if m.id == state.connection.model { "● " } else { "  " };
+                    let ctx = m
+                        .context_window
+                        .map(|c| format!(" ({})", fmt_tokens(c)))
+                        .unwrap_or_default();
+                    ListItem::new(format!("{active}{}{ctx}", m.id))
+                })
+                .collect();
+            let list = List::new(list_items)
+                .block(block)
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                );
+            let mut list_state = ListState::default();
+            list_state.select(Some(*selected));
+            frame.render_stateful_widget(list, popup, &mut list_state);
+        }
+        Overlay::Skills { items, selected } => {
+            let block = Block::default()
+                .title(" Skills (Enter insert `/skill` · Esc close) ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT));
+            if items.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(
+                        "No SKILL.md files found.\nAdd skills in `.entropy/skills/<name>/SKILL.md` or `~/.config/entropy/skills/<name>/SKILL.md`.",
+                    )
+                    .wrap(Wrap { trim: false })
+                    .block(block),
+                    popup,
+                );
+                return;
+            }
+            let list_items: Vec<ListItem> = items
+                .iter()
+                .map(|s| {
+                    ListItem::new(format!(
+                        "/{:<18} [{}]  {}",
+                        s.name,
+                        s.scope.label(),
+                        s.description
+                    ))
+                })
+                .collect();
+            let list = List::new(list_items)
+                .block(block)
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                );
+            let mut list_state = ListState::default();
+            list_state.select(Some(*selected));
+            frame.render_stateful_widget(list, popup, &mut list_state);
+        }
+        Overlay::Mcp => {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            lines.push(Line::from(Span::styled(
+                "MCP Servers",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            if state.mcp_statuses.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  None configured. Add `[mcp.<name>]` to ~/.config/entropy/config.toml or .entropy/config.toml.",
+                    Style::default().fg(MUTED),
+                )));
+            } else {
+                for st in &state.mcp_statuses {
+                    let (mark, col) = if st.connected { ("●", OK) } else { ("✖", ERR) };
+                    let detail = if st.connected {
+                        format!("{} tool(s): {}", st.tools.len(), st.tools.join(", "))
+                    } else {
+                        st.error.clone().unwrap_or_else(|| "disconnected".into())
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {mark} "), Style::default().fg(col)),
+                        Span::styled(st.name.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(format!(" ({}) — {detail}", st.command), Style::default().fg(MUTED)),
+                    ]));
+                }
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "Custom Tools ([[tools]])",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            if state.config.tools.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  None configured. Add `[[tools]]` entries to config.toml.",
+                    Style::default().fg(MUTED),
+                )));
+            } else {
+                for t in &state.config.tools {
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  ⚙ {}", t.name), Style::default().fg(WARN)),
+                        Span::styled(format!(" — {}", t.description), Style::default().fg(MUTED)),
+                    ]));
+                }
+            }
+            let block = Block::default()
+                .title(" MCP & Custom Tools (Esc or Enter to close) ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT));
+            frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
+        }
+        Overlay::Help => {
+            let lines = vec![
+                Line::from(Span::styled("Slash Commands", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
+                Line::from("  /connect [url] [key] Auto-detect local servers or switch endpoint"),
+                Line::from("  /model [id]          Pick or switch the active model (Ctrl+O)"),
+                Line::from("  /sessions            Browse, resume, or delete saved sessions (Ctrl+S)"),
+                Line::from("  /new · /fork         Start a fresh session or branch current chat"),
+                Line::from("  /compact             Compact earlier turns into a summary checkpoint"),
+                Line::from("  /commit [msg]        Stage all & commit (auto-drafts message if omitted)"),
+                Line::from("  /push · /pr [title]  Push branch · open/view GitHub PR (supports --draft)"),
+                Line::from("  /git                 Show working tree status and open PR"),
+                Line::from("  /approvals <mode>    Set approvals: commands | everything | never"),
+                Line::from("  /attach <path>       Attach an image (/detach to clear)"),
+                Line::from("  /tools · /thinking   Toggle full tool output (Ctrl+E) / thinking (Ctrl+T)"),
+                Line::from("  /mcp · /config       Inspect MCP/custom tools · save config.toml defaults"),
+                Line::from("  /skills · /<skill>   List & run discovered SKILL.md skills"),
+                Line::from("  /quit                Exit Entropy"),
+                Line::default(),
+                Line::from(Span::styled("Keybindings & Autocomplete", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
+                Line::from("  /cmd · @file         Live autosuggest popups (Tab complete · Enter run)"),
+                Line::from("  Enter · Shift+Enter  Send/steer turn · insert newline"),
+                Line::from("  PageUp/Dn · Wheel    Scroll transcript (End snaps to bottom)"),
+                Line::from("  Esc · Ctrl+Q         Stop turn / hide popup · quit"),
+            ];
+            let block = Block::default()
+                .title(" Entropy Help (Esc or Enter to close) ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT));
+            frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
+        }
+    }
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vert = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vert[1])[1]
+}
+
+fn summarize_tool_args(name: &str, raw_args: &str) -> String {
+    let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
+    match name {
+        "read" => {
+            let path = args["path"].as_str().unwrap_or("");
+            match (args["start_line"].as_u64(), args["end_line"].as_u64()) {
+                (Some(s), Some(e)) => format!("{path}:{s}-{e}"),
+                (Some(s), None) => format!("{path}:{s}+"),
+                _ => path.to_string(),
+            }
+        }
+        "write" | "edit" => args["path"].as_str().unwrap_or("").to_string(),
+        "glob" => args["pattern"].as_str().unwrap_or("").to_string(),
+        "grep" => {
+            let pat = args["pattern"].as_str().unwrap_or("");
+            if let Some(p) = args["path"].as_str().filter(|s| !s.is_empty()) {
+                format!("/{pat}/ in {p}")
+            } else {
+                format!("/{pat}/")
+            }
+        }
+        "bash" => truncate_inline(args["command"].as_str().unwrap_or(""), 90),
+        "subagent" => {
+            let role = args["role"].as_str().unwrap_or("Explore");
+            let desc = args["description"].as_str().unwrap_or("");
+            format!("[{role}] {desc}")
+        }
+        _ => truncate_inline(raw_args, 80),
+    }
+}
+
+fn extract_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|p| {
+                !p.get("entropy_meta").and_then(Value::as_bool).unwrap_or(false)
+                    && !p.get("superviser_meta").and_then(Value::as_bool).unwrap_or(false)
+            })
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn extract_image_names(content: &Value) -> Vec<String> {
+    let Some(parts) = content.as_array() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("image_url" | "input_image" | "image")
+        ) {
+            let name = part
+                .get("entropy_image_name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("image-{}", idx + 1));
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000 {
+        format!("{:.1}k", (n as f64) / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Strips ANSI escape sequences, expands tabs to spaces, and removes control chars on one line
+/// so `ratatui`'s cell buffer never desynchronizes from the terminal emulator during scrolling.
+fn sanitize_terminal_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => {
+                // Skip CSI (`ESC [ ... <final>`) or OSC (`ESC ] ... BEL/ST`) or single escape byte.
+                match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(c) = chars.next() {
+                            if c == '\x07' {
+                                break;
+                            }
+                            if c == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        chars.next();
+                    }
+                    None => {}
+                }
+            }
+            '\t' => out.push_str("  "),
+            '\r' | '\n' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Sanitizes multi-line text while preserving `\n` line breaks.
+fn sanitize_terminal_multiline(s: &str) -> String {
+    s.split('\n')
+        .map(sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Truncates `s` to fit within `max_width` terminal display columns.
+fn truncate_display(s: &str, max_width: usize) -> String {
+    let clean = sanitize_terminal_text(s);
+    if max_width == 0 {
+        return String::new();
+    }
+    if clean.width() <= max_width {
+        return clean;
+    }
+    let limit = max_width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in clean.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Display-width-aware word wrapper so rounded bubbles never overflow or misalign.
+fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
+    let clean = sanitize_terminal_multiline(text);
+    let max_w = max_width.max(8);
+    let mut lines = Vec::new();
+    for para in clean.split('\n') {
+        if para.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_w = 0usize;
+        for word in para.split_inclusive(char::is_whitespace) {
+            let word_w = word.width();
+            if !current.is_empty() && current_w + word_w > max_w {
+                lines.push(current.trim_end().to_string());
+                current.clear();
+                current_w = 0;
+            }
+            if word.trim_end().width() > max_w {
+                // Hard-wrap very long unbroken tokens (URLs, paths, hashes).
+                for ch in word.chars() {
+                    let cw = ch.width().unwrap_or(0);
+                    if current_w + cw > max_w && !current.is_empty() {
+                        lines.push(current.trim_end().to_string());
+                        current.clear();
+                        current_w = 0;
+                    }
+                    current.push(ch);
+                    current_w += cw;
+                }
+            } else {
+                current.push_str(word);
+                current_w += word_w;
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current.trim_end().to_string());
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connect::Connection;
+    use crate::state::{ActiveSubagent, PendingApproval, WorkspaceCapabilities};
+    use entropy::{ApprovalPolicy, Chat, ChatStore, ModelInfo};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    #[test]
+    fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
+        let root = std::env::temp_dir().join(format!("entropy-tui-ui-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let store = ChatStore::at(root.join("chats"));
+        let mut chat = Chat::new("p1");
+        chat.messages.push(json!({ "role": "user", "content": "Fix the greeting in src/lib.rs" }));
+        chat.messages.push(json!({
+            "role": "assistant",
+            "reasoning": "Let me inspect and update the file.",
+            "content": "Updating `src/lib.rs` now.",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "edit", "arguments": "{\"path\":\"src/lib.rs\"}" }
+            }]
+        }));
+        chat.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-old\n+new"
+        }));
+
+        let conn = Connection {
+            base_url: "http://127.0.0.1:8787/v1".into(),
+            api_key: String::new(),
+            model: "qwen3-coder".into(),
+            context_window: 65_536,
+            available_models: vec![ModelInfo {
+                id: "qwen3-coder".into(),
+                context_window: Some(65_536),
+            }],
+            source_label: "Agent Superviser".into(),
+            reachable: true,
+            startup_warning: None,
+        };
+        let mut state = AppState::new(
+            root.clone(),
+            store,
+            conn,
+            entropy::EntropyConfig::default(),
+            ApprovalPolicy::Commands,
+            WorkspaceCapabilities {
+                edits: true,
+                bash: true,
+                subagents: true,
+            },
+            chat,
+        );
+        state.git = Some(entropy::GitSummary {
+            branch: "main".into(),
+            detached: false,
+            upstream: Some("origin/main".into()),
+            dirty: 2,
+            ahead: 0,
+            behind: 0,
+        });
+        state.usage_used = 12_400;
+        state.pending_approval = Some(PendingApproval {
+            chat: state.chat.id.clone(),
+            call: "call_2".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"cargo test"}"#.into(),
+        });
+        state.subagent_order.push("sub_1".into());
+        state.active_subagents.insert(
+            "sub_1".into(),
+            ActiveSubagent {
+                role: "Explore".into(),
+                title: "Find tests".into(),
+                model: "qwen3-coder".into(),
+                status: "running".into(),
+                steps: vec![("s1".into(), "Search tests/".into(), "done".into())],
+                live_text: None,
+            },
+        );
+
+        let backend = TestBackend::new(100, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &state)).unwrap();
+
+        let buf = terminal.backend().buffer().clone();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let screen = rows.join("\n");
+
+        assert!(screen.contains("ENTROPY"), "header missing brand:\n{screen}");
+        assert!(screen.contains("qwen3-coder"), "header missing model:\n{screen}");
+        assert!(screen.contains("Tool Approval Required"), "approval bar missing:\n{screen}");
+        assert!(screen.contains("cargo test"), "approval command missing:\n{screen}");
+        assert!(screen.contains("Subagent"), "subagent card missing:\n{screen}");
+
+        // User bubble must be right-aligned; Entropy bubble must be left-aligned.
+        let user_row = rows
+            .iter()
+            .find(|r| r.contains("Fix the greeting"))
+            .expect("user bubble row missing");
+        let user_col = user_row.find("Fix the greeting").unwrap();
+        assert!(
+            user_col > 40,
+            "expected user message on right side, got col {user_col}:\n{user_row}"
+        );
+
+        let bot_row = rows
+            .iter()
+            .find(|r| r.contains("Updating"))
+            .expect("entropy bubble row missing");
+        let bot_col = bot_row.find("Updating").unwrap();
+        assert!(
+            bot_col < 10,
+            "expected entropy message on left side, got col {bot_col}:\n{bot_row}"
+        );
+
+        // Verify offline header state renders "(offline)".
+        state.connection.reachable = false;
+        state.overlay = None;
+        terminal.draw(|f| draw(f, &state)).unwrap();
+        let offline_header: String = (0..terminal.backend().buffer().area.width)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(
+            offline_header.contains("(offline)"),
+            "header missing offline tag: {offline_header}"
+        );
+
+        // Verify slash-command autosuggest popup renders above the composer when typing `/co`.
+        state.pending_approval = None;
+        state.composer.clear();
+        state.composer.insert_str("/co");
+        state.on_composer_edited();
+        terminal.draw(|f| draw(f, &state)).unwrap();
+        let popup_buf = terminal.backend().buffer().clone();
+        let popup_screen: String = (0..popup_buf.area.height)
+            .map(|y| {
+                (0..popup_buf.area.width)
+                    .map(|x| popup_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(popup_screen.contains("Commands"), "slash popup missing:\n{popup_screen}");
+        assert!(popup_screen.contains("/connect"), "slash popup missing /connect:\n{popup_screen}");
+        assert!(popup_screen.contains("/compact"), "slash popup missing /compact:\n{popup_screen}");
+        state.composer.clear();
+
+        // Also render the Help overlay and narrow terminal cleanly without panics.
+        state.overlay = Some(Overlay::Help);
+        terminal.draw(|f| draw(f, &state)).unwrap();
+
+        let narrow_backend = TestBackend::new(48, 22);
+        let mut narrow_term = Terminal::new(narrow_backend).unwrap();
+        state.overlay = None;
+        narrow_term.draw(|f| draw(f, &state)).unwrap();
+
+        // Scroll clamping: scrolling up past max_scroll must clamp rather than overshoot.
+        let max = state.max_scroll.get();
+        state.scroll_up(9_999);
+        assert_eq!(state.scroll_from_bottom, max);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitizes_tabs_and_ansi_escapes_before_rendering() {
+        assert_eq!(
+            sanitize_terminal_text("     1\t\x1b[32m[workspace]\x1b[0m\r"),
+            "     1  [workspace]"
+        );
+        assert_eq!(
+            sanitize_terminal_text("\x1b]0;title\x07hello\t\x00world"),
+            "hello  world"
+        );
+    }
+}
