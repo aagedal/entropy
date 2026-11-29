@@ -116,15 +116,26 @@ pub fn build(cfg: &PromptConfig) -> String {
 
     prompt.push_str("\nTools: `read`, `glob`, and `grep` to inspect code");
     if cfg.edits {
-        prompt.push_str("; `edit` (targeted single or multi-hunk replacements; read first) and `write` for files");
+        prompt.push_str("; `edit` (read first) and `write` for files");
     }
     if cfg.commands {
         prompt.push_str(&format!("; `bash` ({}) for commands", cfg.shell_label));
     }
     if cfg.subagents {
-        prompt.push_str("; `subagent` for isolated read-only research when inspecting many files");
+        prompt.push_str("; `subagent` for isolated read-only research");
     }
     prompt.push_str(".\n");
+
+    match (cfg.edits, cfg.subagents) {
+        (true, true) => prompt.push_str(
+            "Batch same-file edits in one `edit` (`edits` array); delegate >3-file exploration to `subagent` so raw reads stay out of main context.\n",
+        ),
+        (true, false) => prompt.push_str("Batch same-file edits in one `edit` (`edits` array).\n"),
+        (false, true) => prompt.push_str(
+            "Delegate >3-file exploration to `subagent` so raw reads stay out of main context.\n",
+        ),
+        (false, false) => {}
+    }
 
     if !cfg.edits {
         prompt.push_str("This project is read-only: suggest changes instead of editing files.\n");
@@ -183,6 +194,7 @@ mod tests {
         let p = build(&cfg);
         assert!(p.contains("Also read-only: /a/docs"));
         assert!(p.contains("`edit`") && !p.contains("`bash`"));
+        assert!(p.contains("Batch same-file edits") && p.contains(">3-file exploration"));
         assert!(p.contains("Run `cargo test` before finishing."));
         // Base prompt + short AGENTS.md should stay well under 2000 chars (~500 tokens).
         assert!(p.len() < 2000, "prompt too long: {} chars", p.len());

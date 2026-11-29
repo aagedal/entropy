@@ -261,6 +261,21 @@ pub fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
                 }
             }
         }
+        // Sanitize truncated/unparseable tool-call arguments in history so providers and local
+        // Jinja templates (`| fromjson`) never reject a recovery turn with HTTP 400.
+        if let Some(calls) = object.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for call in calls {
+                if let Some(func) = call.get_mut("function").and_then(Value::as_object_mut)
+                    && let Some(raw_args) = func.get("arguments").and_then(Value::as_str)
+                {
+                    let valid_obj = serde_json::from_str::<Value>(raw_args)
+                        .is_ok_and(|v| v.is_object());
+                    if !valid_obj {
+                        func.insert("arguments".into(), Value::String("{}".into()));
+                    }
+                }
+            }
+        }
     }
     message
 }
@@ -1333,5 +1348,34 @@ mod tests {
         let summary_msg = active[0]["content"].as_str().unwrap();
         assert!(summary_msg.contains("<read_files>\nsrc/config.rs\n</read_files>"));
         assert!(summary_msg.contains("<modified_files>\nsrc/auth.rs\n</modified_files>"));
+    }
+
+    #[test]
+    fn for_model_sanitizes_truncated_tool_call_arguments() {
+        let msg = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": { "name": "read", "arguments": r#"{"path":"src/lib.rs"}"# }
+                },
+                {
+                    "id": "c2",
+                    "type": "function",
+                    "function": { "name": "edit", "arguments": r#"{"path":"src/lib.rs","new_string":"cut off"# }
+                }
+            ]
+        });
+        let sanitized = for_model(&msg);
+        assert_eq!(
+            sanitized["tool_calls"][0]["function"]["arguments"].as_str(),
+            Some(r#"{"path":"src/lib.rs"}"#)
+        );
+        assert_eq!(
+            sanitized["tool_calls"][1]["function"]["arguments"].as_str(),
+            Some("{}")
+        );
     }
 }
