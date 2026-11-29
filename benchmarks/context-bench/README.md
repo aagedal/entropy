@@ -15,6 +15,7 @@ Every LLM request passes through [`proxy.py`](proxy.py) on `127.0.0.1` and recor
 1. **`S1-cold-question`**: Real cold-start coding question (0–2 tool calls) — measures base overhead on a real task.
 2. **`S2-multi-read-explore`**: Multi-file codebase trace (5–10 tool calls) — measures cumulative prompt growth and KV/prompt cache reuse.
 3. **`S3-long-context-pressure`**: Broad survey across `crates/entropy/src/` — stresses output offloading and Stage 1 pruning.
+4. **`S4-multi-turn-fix`**: Multi-turn edit & debug scenario running in an isolated temporary copy of the repository with two seeded bugs in `crates/entropy/src/context.rs` — harnesses run `cargo test`, inspect the failures, apply targeted fixes + a new regression unit test, re-run tests, and are verified automatically (`PASS`/`FAIL`) without dirtying the working checkout.
 
 ## Quick Start
 

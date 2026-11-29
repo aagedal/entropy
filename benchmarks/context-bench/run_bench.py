@@ -22,14 +22,16 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 from proxy import start_proxy_in_thread
 
-SCENARIOS: dict[str, dict[str, str]] = {
+SCENARIOS: dict[str, dict[str, Any]] = {
     "S1-cold-question": {
         "title": "Cold-start coding question",
+        "writable": False,
         "prompt": (
             "Explain how Entropy keeps prompt prefixes byte-identical across Stage 1 pruning epochs. "
             "Cite the exact file path and function name in 3-5 concise bullet points."
@@ -37,6 +39,7 @@ SCENARIOS: dict[str, dict[str, str]] = {
     },
     "S2-multi-read-explore": {
         "title": "Multi-file codebase trace (5-10 tool calls)",
+        "writable": False,
         "prompt": (
             "Trace how a tool call flows from SSE stream parsing through approval checks, "
             "lifecycle hooks, tool execution, and chat persistence in crates/entropy/src/. "
@@ -45,12 +48,120 @@ SCENARIOS: dict[str, dict[str, str]] = {
     },
     "S3-long-context-pressure": {
         "title": "Long-session context pressure (broad survey)",
+        "writable": False,
         "prompt": (
             "Inspect every Rust source file in crates/entropy/src/ and produce a concise Markdown "
             "table with columns: Module, Key Public Types, Role in Context/Reliability."
         ),
     },
+    "S4-multi-turn-fix": {
+        "title": "Multi-turn edit & debug fix (isolated repo copy)",
+        "writable": True,
+        "prompt": (
+            "Two unit tests in `crates/entropy/src/context.rs` are failing "
+            "(`cargo test -p entropy --lib context::tests`). "
+            "1. Run `cargo test -p entropy --lib context::tests` to inspect both failures. "
+            "2. Read the relevant implementation and test code in `crates/entropy/src/context.rs`. "
+            "3. Fix both root causes with minimal targeted edits, and add a unit test named "
+            "`token_calibrator_ignores_tiny_estimates` in `context::tests` verifying that "
+            "`TokenCalibrator::record(100, 500)` leaves `ratio()` equal to `1.0`. "
+            "4. Re-run `cargo test -p entropy --lib context::tests` to confirm all tests pass, "
+            "then summarize your fix briefly."
+        ),
+    },
 }
+
+
+def prepare_s4_workspace(src_repo: Path, dst_dir: Path) -> Path:
+    """Creates an isolated temporary copy of the repo and seeds two realistic bugs in context.rs."""
+    workspace = dst_dir / "repo"
+
+    def _ignore(_dir: str, names: list[str]) -> set[str]:
+        return {
+            n
+            for n in names
+            if n in {"target", ".git", "out", "__pycache__", ".bench-target"}
+        }
+
+    shutil.copytree(src_repo, workspace, ignore=_ignore)
+
+    ctx_path = workspace / "crates" / "entropy" / "src" / "context.rs"
+    text = ctx_path.read_text(encoding="utf-8")
+
+    bug1_orig = "let sample = (actual_prompt_tokens as f64 / estimated as f64).clamp(0.6, 1.6);"
+    bug1_seed = "let sample = (actual_prompt_tokens as f64 / estimated as f64).clamp(0.6, 10.0);"
+    if bug1_orig not in text:
+        raise RuntimeError("S4 setup failed: expected TokenCalibrator clamp line in context.rs")
+    text = text.replace(bug1_orig, bug1_seed, 1)
+
+    bug2_orig = "    for path in &modified_set {\n        read_set.remove(path);\n    }"
+    bug2_seed = "    for _path in &modified_set {\n        // seeded bug: modified files not removed from read_set\n    }"
+    if bug2_orig not in text:
+        raise RuntimeError("S4 setup failed: expected collect_compacted_files dedup loop in context.rs")
+    text = text.replace(bug2_orig, bug2_seed, 1)
+
+    ctx_path.write_text(text, encoding="utf-8")
+    return workspace
+
+
+def verify_s4_workspace(workspace: Path, cargo_target_dir: Path) -> tuple[bool, str]:
+    """Verifies S4 fixes: all context::tests pass AND the new regression test exists & passes."""
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
+
+    res_all = subprocess.run(
+        ["cargo", "test", "-p", "entropy", "--lib", "context::tests"],
+        cwd=str(workspace),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if res_all.returncode != 0:
+        return False, "context::tests failed"
+
+    res_new = subprocess.run(
+        ["cargo", "test", "-p", "entropy", "--lib", "token_calibrator_ignores_tiny_estimates"],
+        cwd=str(workspace),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    if res_new.returncode != 0 or "1 passed" not in res_new.stdout:
+        return False, "missing/failing token_calibrator_ignores_tiny_estimates"
+
+    return True, "pass (all context::tests + new test)"
+
+
+def detect_model_context_window(
+    upstream: str, model: str, upstream_api_key: str | None = None
+) -> int | None:
+    """Opportunistically queries `<upstream>/models` to learn local model `n_ctx` / `context_window`."""
+    try:
+        base = upstream.rstrip("/")
+        url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+        headers: dict[str, str] = {}
+        if upstream_api_key:
+            headers["Authorization"] = f"Bearer {upstream_api_key}"
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        for item in payload.get("data") or []:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or "")
+            if item_id == model or model in (item.get("aliases") or []):
+                for candidate in (
+                    item.get("context_window"),
+                    item.get("context_length"),
+                    (item.get("meta") or {}).get("n_ctx") if isinstance(item.get("meta"), dict) else None,
+                ):
+                    if isinstance(candidate, int) and candidate >= 4096:
+                        return candidate
+    except Exception:
+        return None
+    return None
 
 
 def summarize_trace(
@@ -60,6 +171,9 @@ def summarize_trace(
     model_fallback: str = "",
     elapsed_s: float = 0.0,
     measurement_source: str = "proxy",
+    verified: bool | None = None,
+    verify_note: str = "",
+    exit_code: int = 0,
 ) -> dict[str, Any]:
     """Computes headline context-efficiency metrics from a single harness+scenario trace."""
     if not records:
@@ -79,6 +193,11 @@ def summarize_trace(
             "tool_count": 0,
             "tools_chars": 0,
             "system_chars": 0,
+            "pruned_steps": 0,
+            "compacted_steps": 0,
+            "verified": verified,
+            "verify_note": verify_note,
+            "exit_code": exit_code,
             "elapsed_s": round(elapsed_s, 2),
         }
 
@@ -87,6 +206,8 @@ def summarize_trace(
     comp_list = [int(r.get("completion_tokens") or 0) for r in records]
     cached_list = [int(r.get("cached_tokens") or 0) for r in records]
     write_list = [int(r.get("cache_write_tokens") or 0) for r in records]
+    pruned_steps = sum(1 for r in records if r.get("has_pruned_stubs"))
+    compacted_steps = sum(1 for r in records if r.get("has_compaction"))
 
     cum_prompt = sum(prompt_list)
     cum_cached = sum(cached_list)
@@ -112,6 +233,11 @@ def summarize_trace(
         "tool_count": int(first.get("tool_count") or 0),
         "tools_chars": int(first.get("tools_chars") or 0),
         "system_chars": int(first.get("system_chars") or 0),
+        "pruned_steps": pruned_steps,
+        "compacted_steps": compacted_steps,
+        "verified": verified,
+        "verify_note": verify_note,
+        "exit_code": exit_code,
         "elapsed_s": round(elapsed_s or sum(float(r.get("latency_ms") or 0) for r in records) / 1000.0, 2),
     }
 
@@ -135,23 +261,49 @@ def render_markdown_report(rows: list[dict[str, Any]]) -> str:
         if meta.get("prompt"):
             lines.append(f"> Prompt: `{meta['prompt']}`")
         lines.append("")
-        lines.append(
-            "| Harness | Model | Source | Steps | Step-0 Prompt Tok | Tools (# / KB) | Peak Prompt Tok | Cumulative Prompt Tok | Cache Hit % | Elapsed |"
+        has_verify = any(r.get("verified") is not None for r in scen_rows)
+        if has_verify:
+            lines.append(
+                "| Harness | Model | Source | Steps | Step-0 Prompt Tok | Tools (# / KB) | Peak Prompt Tok | Cumulative Prompt Tok | Cache Hit % | Verified | Elapsed |"
+            )
+            lines.append(
+                "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | ---: |"
+            )
+        else:
+            lines.append(
+                "| Harness | Model | Source | Steps | Step-0 Prompt Tok | Tools (# / KB) | Peak Prompt Tok | Cumulative Prompt Tok | Cache Hit % | Elapsed |"
+            )
+            lines.append(
+                "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            )
+        scen_rows_sorted = sorted(
+            scen_rows,
+            key=lambda r: (r["model"] or "", r["step0_prompt_tokens"] or 10**9, r["harness"]),
         )
-        lines.append(
-            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-        )
-        scen_rows_sorted = sorted(scen_rows, key=lambda r: (r["step0_prompt_tokens"] or 10**9, r["harness"]))
         for r in scen_rows_sorted:
             tools_kb = r["tools_chars"] / 1024.0
             tools_col = f"{r['tool_count']} / {tools_kb:.1f} KB" if r["tool_count"] else "—"
             cache_col = f"{r['cache_hit_pct']:.1f}%" if r["cache_hit_pct"] is not None else "—"
-            lines.append(
-                f"| **{r['harness']}** | `{r['model'] or '—'}` | {r['source']} | "
-                f"{r['steps']} | {r['step0_prompt_tokens']:,} | {tools_col} | "
-                f"{r['peak_prompt_tokens']:,} | {r['cumulative_prompt_tokens']:,} | "
-                f"{cache_col} | {r['elapsed_s']:.1f}s |"
-            )
+            if has_verify:
+                if r.get("verified") is True:
+                    ver_col = "PASS"
+                elif r.get("verified") is False:
+                    ver_col = f"FAIL ({r.get('verify_note') or 'check'})"
+                else:
+                    ver_col = "—"
+                lines.append(
+                    f"| **{r['harness']}** | `{r['model'] or '—'}` | {r['source']} | "
+                    f"{r['steps']} | {r['step0_prompt_tokens']:,} | {tools_col} | "
+                    f"{r['peak_prompt_tokens']:,} | {r['cumulative_prompt_tokens']:,} | "
+                    f"{cache_col} | {ver_col} | {r['elapsed_s']:.1f}s |"
+                )
+            else:
+                lines.append(
+                    f"| **{r['harness']}** | `{r['model'] or '—'}` | {r['source']} | "
+                    f"{r['steps']} | {r['step0_prompt_tokens']:,} | {tools_col} | "
+                    f"{r['peak_prompt_tokens']:,} | {r['cumulative_prompt_tokens']:,} | "
+                    f"{cache_col} | {r['elapsed_s']:.1f}s |"
+                )
         lines.append("")
 
     return "\n".join(lines)
@@ -191,8 +343,14 @@ def build_harness_command(
     entropy_bin: str,
     max_steps: int,
     temp_dir: Path | None = None,
+    writable: bool = False,
+    context_window: int | None = None,
+    cargo_target_dir: Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     env = os.environ.copy()
+    if cargo_target_dir is not None:
+        env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
+
     if harness == "entropy":
         up_lower = upstream.lower()
         if "anthropic.com" in up_lower:
@@ -212,18 +370,32 @@ def build_harness_command(
             model,
             "--approvals",
             "never",
-            "--plan",
-            "--max-steps",
-            str(max_steps),
-            "--output",
-            "jsonl",
-            "-p",
-            prompt,
         ]
+        if context_window:
+            cmd.extend(["--context", str(context_window)])
+        if not writable:
+            cmd.append("--plan")
+        cmd.extend(
+            [
+                "--max-steps",
+                str(max_steps),
+                "--output",
+                "jsonl",
+                "-p",
+                prompt,
+            ]
+        )
         return cmd, env
 
     if harness == "claude":
         env["ANTHROPIC_BASE_URL"] = proxy_url
+        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        if "anthropic.com" not in upstream.lower():
+            env["ANTHROPIC_AUTH_TOKEN"] = "bench-proxy"
+            env["ANTHROPIC_API_KEY"] = "bench-proxy"
+            env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = model
+            env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
+            env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = model
         cmd = [
             "claude",
             "-p",
@@ -231,7 +403,7 @@ def build_harness_command(
             "--model",
             model,
             "--permission-mode",
-            "plan",
+            "bypassPermissions" if writable else "plan",
             "--strict-mcp-config",
             "--no-session-persistence",
             "--setting-sources",
@@ -240,21 +412,26 @@ def build_harness_command(
             "stream-json",
             "--verbose",
         ]
+        if writable:
+            cmd.append("--dangerously-skip-permissions")
         return cmd, env
 
     if harness == "codex":
         env["OPENAI_BASE_URL"] = f"{proxy_url}/v1"
         if not env.get("OPENAI_API_KEY"):
             env["OPENAI_API_KEY"] = "bench-proxy"
+        # Use danger-full-access on isolated temp-repo S4 runs so cargo can reuse shared CARGO_TARGET_DIR.
+        sandbox_mode = "danger-full-access" if writable else "read-only"
         up_lower = upstream.lower()
         if "api.openai.com" in up_lower:
             cmd = [
                 "codex",
                 "exec",
+                "--skip-git-repo-check",
                 "--model",
                 model,
                 "--sandbox",
-                "read-only",
+                sandbox_mode,
                 "--ephemeral",
                 prompt,
             ]
@@ -262,6 +439,7 @@ def build_harness_command(
             cmd = [
                 "codex",
                 "exec",
+                "--skip-git-repo-check",
                 "--ignore-user-config",
                 "--ephemeral",
                 "-c",
@@ -271,7 +449,7 @@ def build_harness_command(
                 "--model",
                 model,
                 "--sandbox",
-                "read-only",
+                sandbox_mode,
                 prompt,
             ]
         return cmd, env
@@ -280,6 +458,9 @@ def build_harness_command(
         env["OPENAI_BASE_URL"] = f"{proxy_url}/v1"
         if not env.get("OPENAI_API_KEY"):
             env["OPENAI_API_KEY"] = "bench-proxy"
+        model_entry: dict[str, Any] = {"name": model}
+        if context_window:
+            model_entry["limit"] = {"context": context_window, "output": 8192}
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
             {
                 "$schema": "https://opencode.ai/config.json",
@@ -291,7 +472,7 @@ def build_harness_command(
                             "baseURL": f"{proxy_url}/v1",
                             "apiKey": env["OPENAI_API_KEY"],
                         },
-                        "models": {model: {"name": model}},
+                        "models": {model: model_entry},
                     }
                 },
             }
@@ -302,11 +483,17 @@ def build_harness_command(
             "--standalone",
             "--archived",
             "--agent",
-            "plan",
-            "--model",
-            f"bench/{model}",
-            prompt,
+            "build" if writable else "plan",
         ]
+        if writable:
+            cmd.append("--auto")
+        cmd.extend(
+            [
+                "--model",
+                f"bench/{model}",
+                prompt,
+            ]
+        )
         return cmd, env
 
     if harness == "pi":
@@ -319,6 +506,9 @@ def build_harness_command(
         api_key = "$ANTHROPIC_API_KEY" if is_anthropic and env.get("ANTHROPIC_API_KEY") else "bench-proxy"
         agent_dir = (temp_dir or Path(tempfile.mkdtemp(prefix="entropy-bench-pi-"))) / "pi-agent"
         agent_dir.mkdir(parents=True, exist_ok=True)
+        pi_model: dict[str, Any] = {"id": model}
+        if context_window:
+            pi_model["contextWindow"] = context_window
         (agent_dir / "models.json").write_text(
             json.dumps(
                 {
@@ -327,7 +517,7 @@ def build_harness_command(
                             "baseUrl": base_url,
                             "api": api_kind,
                             "apiKey": api_key,
-                            "models": [{"id": model}],
+                            "models": [pi_model],
                         }
                     }
                 },
@@ -345,7 +535,7 @@ def build_harness_command(
             "--no-skills",
             "--no-prompt-templates",
             "--tools",
-            "read,grep,find,ls",
+            "read,bash,edit,write" if writable else "read,grep,find,ls",
             "--provider",
             "bench",
             "--model",
@@ -369,6 +559,8 @@ def run_one(
     max_steps: int,
     mock: bool,
     upstream_api_key: str | None = None,
+    context_window: int | None = None,
+    timeout_s: int = 480,
 ) -> dict[str, Any]:
     log_path = out_dir / "traces" / f"{harness}__{scenario}.jsonl"
     if log_path.exists():
@@ -384,35 +576,77 @@ def run_one(
         upstream_api_key=upstream_api_key,
     )
     proxy_url = f"http://127.0.0.1:{port}"
-    prompt = SCENARIOS[scenario]["prompt"]
+    scen_meta = SCENARIOS[scenario]
+    prompt = str(scen_meta["prompt"])
+    writable = bool(scen_meta.get("writable", False))
+    cargo_target_dir = (
+        (repo / "target").resolve()
+        if (repo / "target").is_dir()
+        else (out_dir / ".bench-target").resolve()
+    )
 
+    verified: bool | None = None
+    verify_note = ""
+    exit_code = 0
+    elapsed_s = 0.0
     t0 = time.monotonic()
     try:
         with tempfile.TemporaryDirectory(prefix=f"entropy-bench-{harness}-") as tmp:
+            tmp_path = Path(tmp)
+            work_repo = (
+                prepare_s4_workspace(repo, tmp_path)
+                if scenario == "S4-multi-turn-fix"
+                else repo
+            )
             cmd, env = build_harness_command(
                 harness,
                 prompt,
                 proxy_url,
                 upstream,
                 model,
-                repo,
+                work_repo,
                 entropy_bin,
                 max_steps,
-                temp_dir=Path(tmp),
+                temp_dir=tmp_path,
+                writable=writable,
+                context_window=context_window,
+                cargo_target_dir=cargo_target_dir if writable else None,
             )
-            proc = subprocess.run(
-                cmd,
-                cwd=str(repo),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-            elapsed_s = time.monotonic() - t0
-            if proc.returncode != 0:
-                sys.stderr.write(
-                    f"[warn] {harness}/{scenario} exited {proc.returncode}: {proc.stderr[:400]}\n"
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(work_repo),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
                 )
+                elapsed_s = time.monotonic() - t0
+                exit_code = proc.returncode
+                out_txt_dir = out_dir / "outputs"
+                out_txt_dir.mkdir(parents=True, exist_ok=True)
+                (out_txt_dir / f"{harness}__{scenario}.txt").write_text(
+                    proc.stdout or "", encoding="utf-8"
+                )
+                if proc.returncode != 0:
+                    sys.stderr.write(
+                        f"[warn] {harness}/{scenario} exited {proc.returncode}: {(proc.stderr or '')[:400]}\n"
+                    )
+            except subprocess.TimeoutExpired as exc:
+                elapsed_s = time.monotonic() - t0
+                exit_code = 124
+                verify_note = f"timeout ({timeout_s}s)"
+                if scenario == "S4-multi-turn-fix":
+                    verified = False
+                out_txt_dir = out_dir / "outputs"
+                out_txt_dir.mkdir(parents=True, exist_ok=True)
+                partial_out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
+                (out_txt_dir / f"{harness}__{scenario}.txt").write_text(
+                    partial_out, encoding="utf-8"
+                )
+                sys.stderr.write(f"[warn] {harness}/{scenario} timed out after {elapsed_s:.1f}s\n")
+            if scenario == "S4-multi-turn-fix" and not mock and exit_code != 124:
+                verified, verify_note = verify_s4_workspace(work_repo, cargo_target_dir)
     finally:
         server.shutdown()
         server.server_close()
@@ -424,6 +658,9 @@ def run_one(
         model_fallback=model,
         elapsed_s=elapsed_s,
         measurement_source="mock (exact payload)" if mock else "proxy",
+        verified=verified,
+        verify_note=verify_note,
+        exit_code=exit_code,
     )
 
 
@@ -459,6 +696,11 @@ def load_imported_telemetry(path: Path) -> list[dict[str, Any]]:
                 "tool_count": int(item.get("tool_count", 0)),
                 "tools_chars": int(item.get("tools_chars", 0)),
                 "system_chars": int(item.get("system_chars", 0)),
+                "pruned_steps": int(item.get("pruned_steps", 0)),
+                "compacted_steps": int(item.get("compacted_steps", 0)),
+                "verified": item.get("verified"),
+                "verify_note": str(item.get("verify_note", "")),
+                "exit_code": int(item.get("exit_code", 0)),
                 "elapsed_s": float(item.get("elapsed_s", 0.0)),
             }
         )
@@ -486,7 +728,8 @@ def main() -> int:
         default=shutil.which("entropy") or "target/debug/entropy",
         help="Path to the `entropy` binary",
     )
-    parser.add_argument("--max-steps", type=int, default=15, help="Max steps for Entropy runs")
+    parser.add_argument("--max-steps", type=int, default=25, help="Max steps for Entropy runs")
+    parser.add_argument("--timeout", type=int, default=480, help="Per-harness timeout in seconds")
     parser.add_argument(
         "--upstream-api-key",
         default=None,
@@ -505,6 +748,12 @@ def main() -> int:
     if not upstream_api_key and ":8787" in args.upstream:
         upstream_api_key = read_superviser_local_key()
 
+    context_window = (
+        None
+        if args.mock
+        else detect_model_context_window(args.upstream, args.model, upstream_api_key)
+    )
+
     harnesses = [h.strip() for h in args.harnesses.split(",") if h.strip()]
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
     for s in scenarios:
@@ -513,6 +762,12 @@ def main() -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
     rows: list[dict[str, Any]] = []
+
+    entropy_bin = (
+        str(Path(args.entropy_bin).resolve())
+        if Path(args.entropy_bin).is_file()
+        else args.entropy_bin
+    )
 
     for scenario in scenarios:
         for harness in harnesses:
@@ -524,12 +779,16 @@ def main() -> int:
                 model=args.model,
                 repo=args.repo.resolve(),
                 out_dir=args.out,
-                entropy_bin=args.entropy_bin,
+                entropy_bin=entropy_bin,
                 max_steps=args.max_steps,
                 mock=args.mock,
                 upstream_api_key=upstream_api_key,
+                context_window=context_window,
+                timeout_s=args.timeout,
             )
             rows.append(row)
+            (args.out / "results.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+            (args.out / "REPORT.md").write_text(render_markdown_report(rows), encoding="utf-8")
 
     if args.import_telemetry is not None:
         rows.extend(load_imported_telemetry(args.import_telemetry))

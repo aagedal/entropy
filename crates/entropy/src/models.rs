@@ -452,6 +452,7 @@ pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
             .as_u64()
             .or_else(|| item["context_length"].as_u64())
             .or_else(|| item["max_context_length"].as_u64())
+            .or_else(|| item["meta"]["n_ctx"].as_u64())
             .or_else(|| item["meta"]["n_ctx_train"].as_u64())
             .or_else(|| infer_context_window(id));
         out.push(ModelInfo {
@@ -506,7 +507,7 @@ mod tests {
     fn parses_openai_and_llamacpp_models() {
         let payload = json!({
             "data": [
-                { "id": "qwen3-coder", "meta": { "n_ctx_train": 65536 } },
+                { "id": "qwen3-coder", "meta": { "n_ctx": 65536, "n_ctx_train": 262144 } },
                 { "id": "gemma-4", "context_length": 32768 },
                 { "id": "claude-sonnet-4-5" }
             ]
