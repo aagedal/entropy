@@ -1483,6 +1483,25 @@ fn parse_inline_spans(line: &str) -> Vec<Span<'static>> {
 
 fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
     let summary = summarize_tool_args(&pending.name, &pending.arguments);
+    let mut action_spans = vec![
+        Span::styled("[y]", Style::default().fg(OK).add_modifier(Modifier::BOLD)),
+        Span::raw(" Allow   "),
+    ];
+    if let Some(prefix) = pending.suggested_prefix() {
+        let label = format!(" Allow `{}` (session)   ", truncate_inline(&prefix, 20));
+        action_spans.push(Span::styled(
+            "[p]",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        action_spans.push(Span::raw(label));
+    }
+    action_spans.extend([
+        Span::styled("[a]", Style::default().fg(WARN).add_modifier(Modifier::BOLD)),
+        Span::raw(" Auto-all   "),
+        Span::styled("[n]", Style::default().fg(ERR).add_modifier(Modifier::BOLD)),
+        Span::raw(" Deny"),
+    ]);
+
     let lines = vec![
         Line::from(vec![
             Span::styled(
@@ -1495,14 +1514,7 @@ fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
             Span::raw(" "),
             Span::raw(truncate_inline(&summary, area.width.saturating_sub(16) as usize)),
         ]),
-        Line::from(vec![
-            Span::styled("[y]", Style::default().fg(OK).add_modifier(Modifier::BOLD)),
-            Span::raw(" Allow   "),
-            Span::styled("[n]", Style::default().fg(ERR).add_modifier(Modifier::BOLD)),
-            Span::raw(" Deny   "),
-            Span::styled("[a]", Style::default().fg(WARN).add_modifier(Modifier::BOLD)),
-            Span::raw(" Auto-allow session"),
-        ]),
+        Line::from(action_spans),
     ];
     let block = Block::default()
         .title(" Tool Approval Required ")

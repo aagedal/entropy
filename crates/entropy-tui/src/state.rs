@@ -84,6 +84,19 @@ pub struct PendingApproval {
     pub arguments: String,
 }
 
+impl PendingApproval {
+    /// Returns a clean session-allow target for `[p]`: a command prefix (e.g. `"cargo fmt"`)
+    /// for simple `bash` calls, or the tool name for non-bash tools.
+    pub fn suggested_prefix(&self) -> Option<String> {
+        if self.name == "bash" {
+            let cmd = entropy::extract_bash_command(&self.arguments);
+            entropy::suggest_command_prefix(&cmd)
+        } else {
+            Some(self.name.clone())
+        }
+    }
+}
+
 /// One tool step executed inside a read-only sub-agent.
 #[derive(Debug, Clone)]
 pub struct SubagentStep {
@@ -608,9 +621,11 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
 ];
 
 const APPROVAL_OPTIONS: &[(&str, &str)] = &[
-    ("commands", "Ask before shell commands; allow file edits"),
+    ("commands", "Ask before shell commands (auto-allows safe read/test commands)"),
     ("everything", "Ask before both file edits and shell commands"),
-    ("never", "Auto-run all tools without interactive prompts"),
+    ("never", "Auto-run all tools (destructive safety denylist still enforced)"),
+    ("show", "Show active policy, [permissions] rules, and session-allowed prefixes"),
+    ("reset", "Clear session-allowed command prefixes and tool overrides"),
 ];
 
 const SANDBOX_OPTIONS: &[(&str, &str)] = &[
@@ -1958,30 +1973,66 @@ impl AppState {
             }
             "approvals" | "approve" => {
                 match rest.to_ascii_lowercase().as_str() {
-                    "" => {
+                    "" | "show" => {
+                        let prefixes = self.sessions.session_allowed_prefixes();
+                        let tools = self.sessions.session_allowed_tools();
+                        let sess_note = if prefixes.is_empty() && tools.is_empty() {
+                            "none".to_string()
+                        } else {
+                            let mut parts = Vec::new();
+                            if !prefixes.is_empty() {
+                                parts.push(format!("prefixes=[{}]", prefixes.join(", ")));
+                            }
+                            if !tools.is_empty() {
+                                parts.push(format!("tools=[{}]", tools.join(", ")));
+                            }
+                            parts.join(", ")
+                        };
                         self.push_notice(
                             format!(
-                                "Current approval policy: {} (use `/approvals commands|everything|never`).",
-                                approval_label(self.approvals)
+                                "Approvals: {} · safe-read auto={} · danger-deny={} · config allow={} deny={} · session: {sess_note}\nUse `/approvals commands|everything|never|reset`.",
+                                approval_label(self.approvals),
+                                if self.config.permissions.default_allow_safe { "on" } else { "off" },
+                                if self.config.permissions.default_deny_dangerous { "on" } else { "off" },
+                                self.config.permissions.allow_commands.len(),
+                                self.config.permissions.deny_commands.len(),
                             ),
                             false,
                         );
                     }
                     "commands" | "cmd" => {
                         self.approvals = ApprovalPolicy::Commands;
-                        self.push_notice("Approval policy set to `commands` (ask before shell commands).", false);
+                        self.sessions.set_auto_allow_session(false);
+                        self.push_notice(
+                            "Approval policy set to `commands` (safe read/test commands auto-allowed; other shell commands ask).",
+                            false,
+                        );
                     }
                     "everything" | "all" => {
                         self.approvals = ApprovalPolicy::Everything;
-                        self.push_notice("Approval policy set to `everything` (ask before edits and commands).", false);
+                        self.sessions.set_auto_allow_session(false);
+                        self.push_notice(
+                            "Approval policy set to `everything` (ask before edits and commands).",
+                            false,
+                        );
                     }
                     "never" | "auto" | "yolo" => {
                         self.approvals = ApprovalPolicy::Never;
-                        self.push_notice("Approval policy set to `never` (auto-run tools).", false);
+                        self.push_notice(
+                            "Approval policy set to `never` (auto-run tools; destructive safety rules remain active).",
+                            false,
+                        );
+                    }
+                    "reset" | "clear" => {
+                        self.sessions.clear_session_approvals();
+                        self.push_notice(
+                            "Cleared session-allowed command prefixes and tool overrides.",
+                            false,
+                        );
                     }
                     other => {
                         self.push_notice(
-                            format!("Unknown approval policy `{other}`. Use `commands`, `everything`, or `never`."),
+                            format!("Unknown approval policy `{other}`. Use `commands`, `everything`, `never`, `show`, or `reset`."),
                             true,
                         );
                     }
@@ -2503,9 +2554,36 @@ impl AppState {
         if let Some(pending) = self.pending_approval.take() {
             if auto_allow_rest {
                 self.approvals = ApprovalPolicy::Never;
-                self.push_notice("Approval policy switched to `never` for subsequent turns.", false);
+                self.sessions.set_auto_allow_session(true);
+                self.push_notice(
+                    "Auto-allowing remaining tool calls for this session (destructive safety rules remain active).",
+                    false,
+                );
             }
             self.sessions.answer(&pending.chat, &pending.call, allow);
+        }
+    }
+
+    /// Approves the pending call AND grants a session-scoped prefix/tool override (`[p]`).
+    pub fn answer_approval_allow_prefix(&mut self) {
+        if let Some(pending) = self.pending_approval.take() {
+            if pending.name == "bash" {
+                let cmd = entropy::extract_bash_command(&pending.arguments);
+                if let Some(prefix) = entropy::suggest_command_prefix(&cmd) {
+                    self.sessions.allow_command_prefix(prefix.clone());
+                    self.push_notice(
+                        format!("Allowed `{prefix} …` for this session (`/approvals reset` to clear)."),
+                        false,
+                    );
+                }
+            } else {
+                self.sessions.allow_tool(pending.name.clone());
+                self.push_notice(
+                    format!("Allowed tool `{}` for this session (`/approvals reset` to clear).", pending.name),
+                    false,
+                );
+            }
+            self.sessions.answer(&pending.chat, &pending.call, true);
         }
     }
 
@@ -3122,8 +3200,26 @@ mod tests {
         assert_eq!(chosen.insert, "/approvals ");
         assert!(chosen.needs_more_input);
         let modes = state.slash_suggestions();
-        assert_eq!(modes.len(), 3);
+        assert_eq!(modes.len(), 5);
         assert!(modes.iter().any(|m| m.insert == "/approvals never"));
+        assert!(modes.iter().any(|m| m.insert == "/approvals reset"));
+
+        // Pressing `[p]` on a pending `bash` approval records its prefix in SessionManager,
+        // and `/approvals reset` clears it.
+        state.pending_approval = Some(PendingApproval {
+            chat: state.chat.id.clone(),
+            call: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"cargo fmt --all"}"#.into(),
+        });
+        assert_eq!(
+            state.pending_approval.as_ref().and_then(PendingApproval::suggested_prefix).as_deref(),
+            Some("cargo fmt")
+        );
+        state.answer_approval_allow_prefix();
+        assert_eq!(state.sessions.session_allowed_prefixes(), vec!["cargo fmt"]);
+        assert!(matches!(state.handle_slash_command("/approvals reset"), CommandAction::None));
+        assert!(state.sessions.session_allowed_prefixes().is_empty());
 
         // Sub-suggestions for `/model ` list loaded models.
         state.composer.clear();

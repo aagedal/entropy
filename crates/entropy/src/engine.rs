@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::approval::{ApprovalDecision, ApprovalRules};
 use crate::chat::{Chat, ChatStore};
 use crate::context::{self, ContextBudget};
 use crate::models::ReasoningEffort;
@@ -27,6 +28,8 @@ const DELTA_EVERY: Duration = Duration::from_millis(50);
 
 const DECLINED: &str =
     "The user declined this call. Ask what they'd like instead, or find another way they'd accept.";
+const HEADLESS_DECLINED: &str =
+    "Not run: interactive approval is required in headless mode (re-run with `--approvals never` or allow the command in `[permissions].allow_commands`).";
 const NOT_RUN: &str = "Not run: the user stopped the agent.";
 const SKIPPED_STEERED: &str =
     "Skipped: the user sent a new steering message. Follow their updated instruction.";
@@ -169,13 +172,16 @@ struct RunningTurn {
 }
 
 /// Manages active turns, cancellation, Pi-style mid-turn steering, queued follow-ups,
-/// per-subagent cancellation, and tool approvals.
+/// per-subagent cancellation, and tool approvals (including dynamic session allowlists).
 #[derive(Default)]
 pub struct SessionManager {
     running: Mutex<HashMap<String, RunningTurn>>,
     deleted: Mutex<HashSet<String>>,
     approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     subagent_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    session_allow_prefixes: Mutex<Vec<String>>,
+    session_allow_tools: Mutex<Vec<String>>,
+    session_auto_allow: Mutex<bool>,
 }
 
 impl SessionManager {
@@ -317,6 +323,56 @@ impl SessionManager {
         }
     }
 
+    /// Grants a session-scoped `bash` command prefix override (e.g. `"cargo fmt"`, `"git add"`).
+    /// Takes effect immediately for remaining calls in the current turn and future turns.
+    pub fn allow_command_prefix(&self, prefix: impl Into<String>) {
+        let prefix = prefix.into().trim().to_string();
+        if prefix.is_empty() {
+            return;
+        }
+        let mut guard = self.session_allow_prefixes.lock().unwrap();
+        if !guard.contains(&prefix) {
+            guard.push(prefix);
+        }
+    }
+
+    /// Grants a session-scoped override for a specific non-bash tool name (e.g. an MCP/custom tool).
+    pub fn allow_tool(&self, tool_name: impl Into<String>) {
+        let name = tool_name.into().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let mut guard = self.session_allow_tools.lock().unwrap();
+        if !guard.contains(&name) {
+            guard.push(name);
+        }
+    }
+
+    /// Enables or disables immediate session-wide auto-allow (e.g. when pressing `[a]` mid-turn).
+    /// Hard safety deny rules in [`ApprovalRules`] still apply.
+    pub fn set_auto_allow_session(&self, enabled: bool) {
+        *self.session_auto_allow.lock().unwrap() = enabled;
+    }
+
+    pub fn is_auto_allow_session(&self) -> bool {
+        *self.session_auto_allow.lock().unwrap()
+    }
+
+    pub fn session_allowed_prefixes(&self) -> Vec<String> {
+        self.session_allow_prefixes.lock().unwrap().clone()
+    }
+
+    pub fn session_allowed_tools(&self) -> Vec<String> {
+        self.session_allow_tools.lock().unwrap().clone()
+    }
+
+    /// Clears all session-scoped command prefixes, tool overrides, and session auto-allow.
+    pub fn clear_session_approvals(&self) {
+        self.session_allow_prefixes.lock().unwrap().clear();
+        self.session_allow_tools.lock().unwrap().clear();
+        *self.session_auto_allow.lock().unwrap() = false;
+    }
+
     async fn wait_approval(
         &self,
         sink: &dyn EventSink,
@@ -349,6 +405,12 @@ pub struct TurnConfig {
     pub system_prompt: String,
     pub workspace: Workspace,
     pub approvals: ApprovalPolicy,
+    /// Granular command/tool allow & deny rules (default: auto-allow safe read-only commands,
+    /// hard-block catastrophic commands).
+    pub approval_rules: ApprovalRules,
+    /// When true (e.g. headless `-p` CLI runs), calls requiring interactive approval are cleanly
+    /// declined with a clear notice instead of waiting indefinitely on a UI response.
+    pub non_interactive: bool,
     pub subagents: Option<Arc<dyn SubagentHandler>>,
     /// Additional tool providers (e.g. MCP servers and custom tools from `config.toml`).
     pub extra_tools: Vec<Arc<dyn ToolProvider>>,
@@ -763,35 +825,51 @@ pub async fn run_turn(
                 let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
                 offload_if_large(&raw, &call.id, inline_cap)
             } else if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
-                if !provider.needs_approval(&call.name, cfg.approvals)
-                    || sessions.wait_approval(sink.as_ref(), &chat.id, call, &mut stopped).await
+                match authorize_call(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg,
+                    &chat.id,
+                    call,
+                    Some(provider.needs_approval(&call.name, cfg.approvals)),
+                    &mut stopped,
+                )
+                .await
                 {
-                    let raw = provider
-                        .run(&call.name, &call.arguments, stopped.clone(), Some(make_output_cb()))
-                        .await;
-                    offload_if_large(&raw, &call.id, inline_cap)
-                } else if *stopped.borrow() {
-                    NOT_RUN.to_string()
-                } else {
-                    DECLINED.to_string()
+                    Ok(()) => {
+                        let raw = provider
+                            .run(&call.name, &call.arguments, stopped.clone(), Some(make_output_cb()))
+                            .await;
+                        offload_if_large(&raw, &call.id, inline_cap)
+                    }
+                    Err(msg) => msg,
                 }
-            } else if !cfg.approvals.asks(&call.name)
-                || sessions.wait_approval(sink.as_ref(), &chat.id, call, &mut stopped).await
-            {
-                cfg.workspace
-                    .run_streaming_for_call(
-                        &call.id,
-                        &call.name,
-                        &call.arguments,
-                        Some(inline_cap),
-                        stopped.clone(),
-                        Some(make_output_cb()),
-                    )
-                    .await
-            } else if *stopped.borrow() {
-                NOT_RUN.to_string()
             } else {
-                DECLINED.to_string()
+                match authorize_call(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg,
+                    &chat.id,
+                    call,
+                    None,
+                    &mut stopped,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        cfg.workspace
+                            .run_streaming_for_call(
+                                &call.id,
+                                &call.name,
+                                &call.arguments,
+                                Some(inline_cap),
+                                stopped.clone(),
+                                Some(make_output_cb()),
+                            )
+                            .await
+                    }
+                    Err(msg) => msg,
+                }
             };
 
             if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
@@ -820,6 +898,60 @@ pub async fn run_turn(
     }
 
     bail!("The agent took {} steps without finishing; send a message to let it continue.", cfg.max_steps)
+}
+
+async fn authorize_call(
+    sessions: &SessionManager,
+    sink: &dyn EventSink,
+    cfg: &TurnConfig,
+    chat_id: &str,
+    call: &ToolCall,
+    provider_needs_approval: Option<bool>,
+    stopped: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let session_prefixes = sessions.session_allowed_prefixes();
+    let session_tools = sessions.session_allowed_tools();
+    let session_auto = sessions.is_auto_allow_session();
+
+    match cfg.approval_rules.evaluate(
+        &call.name,
+        &call.arguments,
+        cfg.approvals,
+        provider_needs_approval,
+        &session_prefixes,
+        &session_tools,
+        session_auto,
+    ) {
+        ApprovalDecision::Allow => Ok(()),
+        ApprovalDecision::Deny { reason } => {
+            sink.emit(HarnessEvent::Notice {
+                chat: chat_id.to_string(),
+                text: format!("Blocked `{}` by safety rule: {reason}.", call.name),
+            });
+            Err(format!(
+                "Error: Blocked by safety rule ({reason}). Ask the user to run this manually if truly intended."
+            ))
+        }
+        ApprovalDecision::Ask => {
+            if cfg.non_interactive {
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat_id.to_string(),
+                    text: format!(
+                        "Declined `{}` in headless mode (requires approval; pass --approvals never or allow in [permissions]).",
+                        call.name
+                    ),
+                });
+                return Err(HEADLESS_DECLINED.to_string());
+            }
+            if sessions.wait_approval(sink, chat_id, call, stopped).await {
+                Ok(())
+            } else if *stopped.borrow() {
+                Err(NOT_RUN.to_string())
+            } else {
+                Err(DECLINED.to_string())
+            }
+        }
+    }
 }
 
 async fn execute_readonly_call(
@@ -1276,6 +1408,8 @@ mod tests {
             system_prompt: "sys".into(),
             workspace: ws,
             approvals: ApprovalPolicy::Never,
+            approval_rules: ApprovalRules::default(),
+            non_interactive: false,
             subagents: Some(sub),
             extra_tools: Vec::new(),
             max_steps: 10,
@@ -1377,6 +1511,8 @@ mod tests {
             system_prompt: "sys".into(),
             workspace: ws,
             approvals: ApprovalPolicy::Never,
+            approval_rules: ApprovalRules::default(),
+            non_interactive: false,
             subagents: None,
             extra_tools: vec![Arc::new(SteerInjectingTool {
                 sessions: sessions.clone(),
@@ -1563,6 +1699,8 @@ mod tests {
             system_prompt: "sys".into(),
             workspace: ws,
             approvals: ApprovalPolicy::Never,
+            approval_rules: ApprovalRules::default(),
+            non_interactive: false,
             subagents: None,
             extra_tools: Vec::new(),
             max_steps: 5,
@@ -1586,6 +1724,66 @@ mod tests {
         let bodies = captured_bodies.lock().unwrap();
         assert_eq!(bodies.len(), 2);
         assert!(bodies[1].contains("Earlier tool output pruned"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn headless_mode_auto_allows_safe_commands_declines_prompted_and_blocks_dangerous() {
+        let dir = std::env::temp_dir().join(format!("entropy-headless-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let step1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"b1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo safe_ok\\\"}\"}},",
+            "{\"index\":1,\"id\":\"b2\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"touch should_not_exist.txt\\\"}\"}},",
+            "{\"index\":2,\"id\":\"b3\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"rm -rf /\\\"}\"}}",
+            "]}}]}\n\ndata: [DONE]\n\n"
+        )
+        .to_string();
+        let step2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Finished.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+        let url = spawn_engine_mock_sse(vec![step1, step2]).await;
+
+        let store = ChatStore::at(dir.join("chats"));
+        let mut chat = Chat::new("p1");
+        chat.messages.push(json!({"role": "user", "content": "run checks"}));
+        store.save(&mut chat).unwrap();
+
+        let sessions = SessionManager::new();
+        let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+        let runner = Arc::new(crate::tools::LocalShellRunner::new(&dir));
+        let ws = Workspace::new(
+            &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+            Some(runner),
+            true,
+        )
+        .unwrap();
+        let cfg = TurnConfig {
+            store,
+            endpoint: ModelEndpoint::new(url, "", "test", 32_768),
+            system_prompt: "sys".into(),
+            workspace: ws,
+            approvals: ApprovalPolicy::Commands,
+            approval_rules: ApprovalRules::default(),
+            non_interactive: true,
+            subagents: None,
+            extra_tools: Vec::new(),
+            max_steps: 5,
+        };
+
+        run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+            .await
+            .unwrap();
+        sessions.end_turn(&chat.id);
+
+        let b1 = chat.messages.iter().find(|m| m["tool_call_id"] == "b1").unwrap()["content"].as_str().unwrap();
+        let b2 = chat.messages.iter().find(|m| m["tool_call_id"] == "b2").unwrap()["content"].as_str().unwrap();
+        let b3 = chat.messages.iter().find(|m| m["tool_call_id"] == "b3").unwrap()["content"].as_str().unwrap();
+        assert!(b1.contains("safe_ok"), "expected safe command to run, got: {b1}");
+        assert!(b2.contains("interactive approval is required in headless mode"), "got: {b2}");
+        assert!(b3.contains("Blocked by safety rule"), "got: {b3}");
+        assert!(!dir.join("should_not_exist.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
