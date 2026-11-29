@@ -17,10 +17,13 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 
+use crate::checkpoint::CheckpointRecorder;
 use crate::edit::{self, EditSpec};
 
-/// Characters of a tool result the model reads; longer ones keep their start and end.
+/// Characters of a tool result the model reads when no dynamic cap is supplied.
 const MAX_RESULT: usize = 30_000;
+const POST_EDIT_TAIL_LINES: usize = 30;
+const POST_EDIT_TAIL_CHARS: usize = 2_000;
 const MAX_READ_LINES: usize = 2000;
 const MAX_LINE: usize = 2000;
 const MAX_MATCHES: usize = 200;
@@ -437,6 +440,13 @@ async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+/// Optional post-edit checker command (e.g. `cargo check --message-format=short` or `tsc --noEmit`).
+#[derive(Debug, Clone)]
+pub struct PostEditChecker {
+    pub command: String,
+    pub timeout: Duration,
+}
+
 /// The folders the agent works in, and how it may use them.
 pub struct Workspace {
     /// With symlinks resolved; the first is the main folder.
@@ -445,6 +455,10 @@ pub struct Workspace {
     runner: Option<Arc<dyn CommandRunner>>,
     /// Optional virtual-path mapper (e.g. Linux VM `/workspace` → host path).
     path_mapper: Option<Arc<dyn PathMapper>>,
+    /// Optional per-turn file checkpoint recorder for `/undo` and turn rewind.
+    checkpoint: Option<Arc<CheckpointRecorder>>,
+    /// Optional post-edit checker executed after successful `write`/`edit` calls.
+    post_edit_check: Option<PostEditChecker>,
     edits: bool,
 }
 
@@ -472,11 +486,31 @@ impl Workspace {
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(Self { folders, runner, path_mapper: None, edits })
+        Ok(Self {
+            folders,
+            runner,
+            path_mapper: None,
+            checkpoint: None,
+            post_edit_check: None,
+            edits,
+        })
     }
 
     pub fn with_path_mapper(mut self, mapper: Arc<dyn PathMapper>) -> Self {
         self.path_mapper = Some(mapper);
+        self
+    }
+
+    pub fn with_checkpoint(mut self, checkpoint: Arc<CheckpointRecorder>) -> Self {
+        self.checkpoint = Some(checkpoint);
+        self
+    }
+
+    pub fn with_post_edit_check(mut self, command: impl Into<String>, timeout: Duration) -> Self {
+        let cmd = command.into();
+        if !cmd.trim().is_empty() {
+            self.post_edit_check = Some(PostEditChecker { command: cmd, timeout });
+        }
         self
     }
 
@@ -597,22 +631,86 @@ impl Workspace {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> String {
+        self.run_streaming_for_call("", name, arguments, None, cancel, on_output)
+            .await
+    }
+
+    /// Runs a tool call with optional temp-file output offloading capped at `max_inline_chars`.
+    /// When `max_inline_chars` is `Some(cap)` and `call_id` is non-empty, oversized outputs are
+    /// written in full to `<tmp>/entropy-out-<call_id>.txt` and a bounded head/tail + path is returned.
+    pub async fn run_streaming_for_call(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        max_inline_chars: Option<usize>,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> String {
         let args: Value = match serde_json::from_str(if arguments.trim().is_empty() { "{}" } else { arguments }) {
             Ok(Value::Object(map)) => Value::Object(map),
             _ => return format!("Error: the arguments aren't a JSON object: {}", clip(arguments, 200)),
         };
+        let read_budget = max_inline_chars.unwrap_or(MAX_RESULT);
         let result = match name {
-            "read" => self.read(&args),
+            "read" => self.read(&args, read_budget),
             "glob" => self.glob(&args),
             "grep" => self.grep(&args),
             "write" if self.edits => self.write(&args),
             "edit" if self.edits => self.edit(&args),
-            "bash" if self.runner.is_some() => self.bash(&args, cancel, on_output).await,
+            "bash" if self.runner.is_some() => self.bash(&args, cancel.clone(), on_output).await,
             _ => Err(format!("there is no tool called `{name}` here")),
         };
         match result {
-            Ok(text) => clip(&text, MAX_RESULT),
+            Ok(mut text) => {
+                // `read` already enforces the exact line-boundary byte budget with an explicit
+                // continuation header — never middle-chop it with `clip()` or `offload_if_large()`.
+                if name == "read" {
+                    return text;
+                }
+                if matches!(name, "write" | "edit")
+                    && let Some(tail) = self.run_post_edit_check(&args, cancel).await
+                {
+                    text.push_str(&tail);
+                }
+                if let Some(cap) = max_inline_chars {
+                    if !call_id.is_empty() {
+                        offload_if_large(&text, call_id, cap)
+                    } else {
+                        clip(&text, cap)
+                    }
+                } else {
+                    clip(&text, MAX_RESULT)
+                }
+            }
             Err(e) => format!("Error: {e}"),
+        }
+    }
+
+    async fn run_post_edit_check(&self, args: &Value, cancel: watch::Receiver<bool>) -> Option<String> {
+        let checker = self.post_edit_check.as_ref()?;
+        let runner = self.runner.as_ref()?;
+        let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+        let cmd = checker
+            .command
+            .replace("{{path}}", &shell_single_quote(raw_path));
+        match runner.run(&cmd, checker.timeout, cancel).await {
+            Ok(out) => {
+                if out.exit_summary == "exit code 0" {
+                    None
+                } else {
+                    let tail = tail_diagnostic(&out.output, POST_EDIT_TAIL_LINES, POST_EDIT_TAIL_CHARS);
+                    if tail.is_empty() {
+                        Some(format!("\n\n[Post-edit check failed ({})]", out.exit_summary))
+                    } else {
+                        Some(format!(
+                            "\n\n[Post-edit check failed ({})]:\n{}",
+                            out.exit_summary, tail
+                        ))
+                    }
+                }
+            }
+            Err(err) => Some(format!("\n\n[Post-edit check error: {err}]")),
         }
     }
 
@@ -636,6 +734,9 @@ impl Workspace {
         };
         let joined = if path.is_absolute() { path } else { self.main().join(path) };
         let real = real_path(&joined).ok_or_else(|| format!("{}: can't resolve it", joined.display()))?;
+        if access == Access::Read && is_offloaded_output_file(&real) {
+            return Ok(real);
+        }
         let folder = self
             .folders
             .iter()
@@ -656,48 +757,80 @@ impl Workspace {
         }
     }
 
-    fn read(&self, args: &Value) -> Result<String, String> {
+    fn read(&self, args: &Value, byte_budget: usize) -> Result<String, String> {
         let path = self.resolve(str_arg(args, "path")?, Access::Read)?;
         if path.is_dir() {
             return self.list(&path);
         }
-        let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", self.show(&path)))?;
+        let shown = self.show(&path);
+        let meta = std::fs::metadata(&path).map_err(|e| format!("{shown}: {e}"))?;
         if !meta.is_file() {
-            return Err(format!("{} is not a regular file", self.show(&path)));
+            return Err(format!("{shown} is not a regular file"));
         }
         if meta.len() > MAX_READ_FILE {
-            return Err(format!("{} is too large to read ({} bytes)", self.show(&path), meta.len()));
+            return Err(format!("{shown} is too large to read ({} bytes)", meta.len()));
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", self.show(&path)))?;
+        let bytes = std::fs::read(&path).map_err(|e| format!("{shown}: {e}"))?;
         if bytes[..bytes.len().min(8000)].contains(&0) {
-            return Ok(format!("{} is a binary file ({} bytes).", self.show(&path), bytes.len()));
+            return Ok(format!("{shown} is a binary file ({} bytes).", bytes.len()));
         }
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         if lines.is_empty() {
-            return Ok(format!("{} is empty.", self.show(&path)));
+            return Ok(format!("[{shown} — 0 lines (empty file)]\n"));
         }
+        let total = lines.len();
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
             .map_or(MAX_READ_LINES, |l| (l as usize).clamp(1, MAX_READ_LINES));
-        if offset > lines.len() {
-            return Err(format!("{} has only {} lines", self.show(&path), lines.len()));
+        if offset > total {
+            return Err(format!("{shown} has only {total} lines"));
         }
-        let end = (offset - 1 + limit).min(lines.len());
-        let mut out: String = lines[offset - 1..end]
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{:>6}\t{}\n", offset + i, clip(line, MAX_LINE)))
-            .collect();
-        if offset > 1 || end < lines.len() {
-            out.push_str(&format!(
-                "({} has {} lines; this is {offset}–{end}. Use offset to read more.)\n",
-                self.show(&path),
-                lines.len()
-            ));
+        let max_end = (offset - 1 + limit).min(total);
+        let num_width = total.to_string().len().max(3);
+        // Reserve headroom for the header line so the full response stays within `byte_budget`.
+        let header_reserve = shown.len() + 128;
+        let body_budget = byte_budget.saturating_sub(header_reserve).max(512);
+
+        let mut body = String::new();
+        let mut end = offset - 1;
+        let mut truncated_by_budget = false;
+
+        for (i, line) in lines[offset - 1..max_end].iter().enumerate() {
+            let line_no = offset + i;
+            let formatted = format!(
+                "{line_no:>num_width$} | {}\n",
+                clip_inline(line, MAX_LINE)
+            );
+            if !body.is_empty() && body.len() + formatted.len() > body_budget {
+                truncated_by_budget = true;
+                break;
+            }
+            body.push_str(&formatted);
+            end = line_no;
         }
+
+        let header = if truncated_by_budget {
+            let next = end + 1;
+            format!(
+                "[{shown} — lines {offset}–{end} of {total} (truncated at byte budget; call read(path={shown:?}, offset={next}) to continue)]\n"
+            )
+        } else if offset == 1 && end == total {
+            format!("[{shown} — lines 1–{total} of {total} (complete file)]\n")
+        } else if end < total {
+            let next = end + 1;
+            format!(
+                "[{shown} — lines {offset}–{end} of {total} (call read(path={shown:?}, offset={next}) to continue)]\n"
+            )
+        } else {
+            format!("[{shown} — lines {offset}–{end} of {total} (end of file)]\n")
+        };
+
+        let mut out = String::with_capacity(header.len() + body.len());
+        out.push_str(&header);
+        out.push_str(&body);
         Ok(out)
     }
 
@@ -780,7 +913,7 @@ impl Workspace {
                 if regex.is_match(line) {
                     matches += 1;
                     if matches <= MAX_MATCHES {
-                        out.push_str(&format!("{}:{}: {}\n", self.show(&file), i + 1, clip(line.trim(), 300)));
+                        out.push_str(&format!("{}:{}: {}\n", self.show(&file), i + 1, clip_inline(line.trim(), 300)));
                     }
                 }
             }
@@ -804,6 +937,9 @@ impl Workspace {
         let before = existed.then(|| std::fs::read_to_string(&path).ok()).flatten();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", self.show(parent)))?;
+        }
+        if let Some(ckpt) = &self.checkpoint {
+            ckpt.record_before_write(&path);
         }
         std::fs::write(&path, content).map_err(|e| format!("{}: {e}", self.show(&path)))?;
         let shown = self.show(&path);
@@ -839,6 +975,9 @@ impl Workspace {
             edit::apply_edit(&shown, &text, old, new, all)?
         };
 
+        if let Some(ckpt) = &self.checkpoint {
+            ckpt.record_before_write(&path);
+        }
         std::fs::write(&path, &outcome.updated).map_err(|e| format!("{shown}: {e}"))?;
         let note = if outcome.strategy == edit::MatchStrategy::Exact {
             String::new()
@@ -943,6 +1082,101 @@ fn lexical_join(base: &Path, rel: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Dynamic inline tool-output character cap scaled to the model's context window:
+/// ~10 KB at 32k, ~20 KB at 64k, up to 30 KB at 128k+.
+pub fn inline_output_cap(context_window: u64) -> usize {
+    if context_window <= 16_384 {
+        6_000
+    } else if context_window <= 32_768 {
+        let t = (context_window - 16_384) as f64 / 16_384.0;
+        (8_000.0 + t * 2_000.0).round() as usize
+    } else if context_window <= 65_536 {
+        let t = (context_window - 32_768) as f64 / 32_768.0;
+        (10_000.0 + t * 10_000.0).round() as usize
+    } else {
+        let t = ((context_window - 65_536) as f64 / 65_536.0).min(1.0);
+        (20_000.0 + t * 10_000.0).round() as usize
+    }
+}
+
+/// If `text` exceeds `max_inline_chars`, writes the full output to `<tmp>/entropy-out-<call_id>.txt`
+/// and returns a bounded head/tail snippet pointing to the file for on-demand `read(offset, limit)` / `grep`.
+pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_inline_chars {
+        return text.to_string();
+    }
+    let safe_id: String = call_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
+        .collect();
+    let safe_id = if safe_id.is_empty() { "call".to_string() } else { safe_id };
+    let path = std::env::temp_dir().join(format!("entropy-out-{safe_id}.txt"));
+
+    let head_len = (max_inline_chars * 3) / 5;
+    let tail_len = max_inline_chars.saturating_sub(head_len);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
+    let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
+    let total_lines = text.lines().count();
+
+    if std::fs::write(&path, text).is_ok() {
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        format!(
+            "{head}\n… [{omitted} chars omitted; full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",
+            text.len(),
+            canonical.display()
+        )
+    } else {
+        format!("{head}\n… [{omitted} characters cut] …\n{tail}")
+    }
+}
+
+fn is_offloaded_output_file(real: &Path) -> bool {
+    let Ok(tmp_dir) = std::fs::canonicalize(std::env::temp_dir()) else {
+        return false;
+    };
+    if real.parent() != Some(tmp_dir.as_path()) {
+        return false;
+    }
+    real.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("entropy-out-") && name.ends_with(".txt"))
+}
+
+fn tail_diagnostic(output: &str, max_lines: usize, max_chars: usize) -> String {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let joined = lines[start..].join("\n");
+    if joined.chars().count() <= max_chars {
+        joined
+    } else {
+        let count = joined.chars().count();
+        let tail: String = joined.chars().skip(count.saturating_sub(max_chars)).collect();
+        format!("…{tail}")
+    }
+}
+
+/// `line` cut to about `max` characters **inline on a single line** with no embedded newlines,
+/// keeping its start and end (`{head} … [N chars omitted] … {tail}`).
+pub fn clip_inline(line: &str, max: usize) -> String {
+    let count = line.chars().count();
+    if count <= max {
+        return line.to_string();
+    }
+    let head_len = max * 2 / 3;
+    let tail_len = max / 3;
+    let head: String = line.chars().take(head_len).collect();
+    let tail: String = line.chars().skip(count.saturating_sub(tail_len)).collect();
+    let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
+    format!("{head} … [{omitted} chars omitted] … {tail}")
+}
+
 /// `text` cut to about `max` characters, keeping its start and end.
 pub fn clip(text: &str, max: usize) -> String {
     let count = text.chars().count();
@@ -987,11 +1221,78 @@ mod tests {
     #[tokio::test]
     async fn reads_only_inside_the_project() {
         let (root, ws) = workspace("read");
-        assert!(run(&ws, "read", json!({"path": "src/lib.rs"})).await.contains("     2\tfn two() {}"));
-        assert!(run(&ws, "read", json!({"path": "src/lib.rs", "offset": 2})).await.contains("this is 2–2"));
+        let full = run(&ws, "read", json!({"path": "src/lib.rs"})).await;
+        assert!(full.starts_with("[src/lib.rs — lines 1–2 of 2 (complete file)]\n"), "{full}");
+        assert!(full.contains("  2 | fn two() {}"), "{full}");
+
+        let slice = run(&ws, "read", json!({"path": "src/lib.rs", "offset": 2})).await;
+        assert!(slice.starts_with("[src/lib.rs — lines 2–2 of 2 (end of file)]\n"), "{slice}");
         assert!(run(&ws, "read", json!({"path": root.join("docs/guide.md")})).await.contains("# Guide"));
         assert!(run(&ws, "read", json!({"path": "../secret.txt"})).await.contains("outside the project's folders"));
         assert!(run(&ws, "read", json!({"path": "src"})).await.contains("lib.rs"));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn read_stops_at_line_boundary_with_continuation_and_inline_line_truncation() {
+        let (root, ws) = workspace("read-budget");
+        let content: String = (1..=100)
+            .map(|i| format!("    <div class=\"row-{i:03}\">payload-{i:03}</div>\n"))
+            .collect();
+        std::fs::write(root.join("app/presentation.html"), &content).unwrap();
+
+        // Small byte budget forces clean line-boundary stop with exact continuation offset.
+        let page1 = ws
+            .run_streaming_for_call(
+                "c_read_1",
+                "read",
+                &json!({"path": "presentation.html"}).to_string(),
+                Some(1_000),
+                watch::channel(false).1,
+                None,
+            )
+            .await;
+        assert!(page1.starts_with("[presentation.html — lines 1–"), "{page1}");
+        assert!(page1.contains("truncated at byte budget; call read(path=\"presentation.html\", offset="), "{page1}");
+        // Must NEVER middle-chop via `clip()` or offload to temp file.
+        assert!(!page1.contains("characters cut"), "{page1}");
+        assert!(!page1.contains("entropy-out-"), "{page1}");
+        // Delimiter keeps HTML indentation clean and distinct from line numbers.
+        assert!(page1.contains("  1 |     <div class=\"row-001\">"), "{page1}");
+
+        // Extract exact continuation offset from header and verify seamless resume.
+        let next_offset: usize = page1
+            .split("offset=")
+            .nth(1)
+            .unwrap()
+            .split(')')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let page2 = ws
+            .run_streaming_for_call(
+                "c_read_2",
+                "read",
+                &json!({"path": "presentation.html", "offset": next_offset}).to_string(),
+                Some(1_000),
+                watch::channel(false).1,
+                None,
+            )
+            .await;
+        assert!(page2.starts_with(&format!("[presentation.html — lines {next_offset}–")), "{page2}");
+        assert!(page2.contains(&format!("row-{next_offset:03}")), "{page2}");
+
+        // Overlong single line must be truncated inline with NO embedded newline.
+        let long_line = format!("{}{}", "A".repeat(1_500), "B".repeat(1_500));
+        std::fs::write(root.join("app/long.txt"), format!("{long_line}\nsecond\n")).unwrap();
+        let long_read = run(&ws, "read", json!({"path": "long.txt"})).await;
+        let out_lines: Vec<&str> = long_read.lines().collect();
+        // Header + 2 lines = exactly 3 lines total (no embedded newline from single-line truncation!).
+        assert_eq!(out_lines.len(), 3, "unexpected newlines in:\n{long_read}");
+        assert!(out_lines[1].contains(" … [") && out_lines[1].contains(" chars omitted] … "), "{}", out_lines[1]);
+        assert!(out_lines[2].contains("  2 | second"), "{}", out_lines[2]);
+
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -1081,5 +1382,79 @@ mod tests {
         let text = "a".repeat(100) + &"b".repeat(100);
         let clipped = clip(&text, 30);
         assert!(clipped.starts_with("aaaaaaaaaaaaaaaaaaaa\n…") && clipped.ends_with("bbbbbbbbbb"), "{clipped}");
+    }
+
+    #[test]
+    fn inline_output_cap_scales_with_context_window() {
+        let cap_32k = inline_output_cap(32_768);
+        let cap_64k = inline_output_cap(65_536);
+        assert!((8_000..=12_000).contains(&cap_32k), "32k cap was {cap_32k}");
+        assert!((16_000..=24_000).contains(&cap_64k), "64k cap was {cap_64k}");
+        assert!(cap_64k > cap_32k);
+    }
+
+    #[tokio::test]
+    async fn offloads_large_output_and_allows_readonly_read_and_grep() {
+        let (root, ws) = workspace("offload");
+        let lines: Vec<String> = (1..=600)
+            .map(|i| format!("line-{i:04}: payload needle-{i}"))
+            .collect();
+        let big = lines.join("\n") + "\n";
+        let call_id = format!("test_offload_{}", std::process::id());
+        let offloaded = offload_if_large(&big, &call_id, 1_000);
+        assert!(offloaded.contains("entropy-out-"), "{offloaded}");
+        assert!(offloaded.contains("saved to "), "{offloaded}");
+
+        let path = std::fs::canonicalize(
+            std::env::temp_dir().join(format!("entropy-out-{call_id}.txt")),
+        )
+        .unwrap();
+        // Workspace read and grep can inspect the offloaded file.
+        let read_res = run(&ws, "read", json!({"path": path, "offset": 250, "limit": 5})).await;
+        assert!(read_res.contains("line-0250: payload needle-250"), "{read_res}");
+        let grep_res = run(&ws, "grep", json!({"pattern": "needle-0?333", "path": path})).await;
+        assert!(grep_res.contains("needle-333"), "{grep_res}");
+        // Writing to an offloaded temp file is still forbidden.
+        let write_res = run(&ws, "write", json!({"path": path, "content": "nope"})).await;
+        assert!(write_res.starts_with("Error:"), "{write_res}");
+
+        let _ = std::fs::remove_file(&path);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn post_edit_check_appends_error_tail_only_on_failure() {
+        let (root, _) = workspace("postcheck");
+        let main = root.join("app");
+        let runner = Arc::new(LocalShellRunner::new(&main));
+        let folders = [WorkspaceFolder { path: main.clone(), writable: true }];
+
+        // Failing check appends concise tail.
+        let ws_fail = Workspace::new(&folders, Some(runner.clone()), true)
+            .unwrap()
+            .with_post_edit_check("echo 'err line 1' && exit 1", Duration::from_secs(5));
+        let res = run(
+            &ws_fail,
+            "edit",
+            json!({"path": "src/lib.rs", "old_string": "fn two() {}", "new_string": "fn two_b() {}"}),
+        )
+        .await;
+        assert!(res.contains("Edited src/lib.rs"), "{res}");
+        assert!(res.contains("[Post-edit check failed (exit code 1)]"), "{res}");
+        assert!(res.contains("err line 1"), "{res}");
+
+        // Passing check appends nothing.
+        let ws_ok = Workspace::new(&folders, Some(runner), true)
+            .unwrap()
+            .with_post_edit_check("echo 'all good'", Duration::from_secs(5));
+        let res_ok = run(
+            &ws_ok,
+            "edit",
+            json!({"path": "src/lib.rs", "old_string": "fn two_b() {}", "new_string": "fn two_c() {}"}),
+        )
+        .await;
+        assert!(!res_ok.contains("Post-edit check"), "{res_ok}");
+
+        std::fs::remove_dir_all(root).ok();
     }
 }

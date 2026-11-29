@@ -137,6 +137,47 @@ pub async fn status_short(dir: &Path) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
+/// Returns the working tree unified diff (`git diff HEAD`, or with custom `extra_args`),
+/// plus a list of untracked files when no custom args are passed.
+pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<String> {
+    let mut args: Vec<&str> = vec!["diff", "--no-color"];
+    if extra_args.is_empty() {
+        args.push("HEAD");
+    } else {
+        for a in extra_args {
+            args.push(a.as_str());
+        }
+    }
+    let out = run_cmd("git", &args, dir, Duration::from_secs(15)).await?;
+    let mut diff = if out.status.success() {
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    } else {
+        // Fallback for repos with no commits yet (`git diff` without HEAD).
+        let fallback = run_cmd("git", &["diff", "--no-color"], dir, Duration::from_secs(15)).await?;
+        if !fallback.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("git diff failed: {stderr}");
+        }
+        String::from_utf8_lossy(&fallback.stdout).into_owned()
+    };
+
+    if extra_args.is_empty()
+        && let Ok(short) = status_short(dir).await
+    {
+        let untracked: Vec<&String> = short.iter().filter(|l| l.starts_with("?? ")).collect();
+        if !untracked.is_empty() {
+            if !diff.is_empty() && !diff.ends_with('\n') {
+                diff.push('\n');
+            }
+            diff.push_str("\nUntracked files:\n");
+            for f in untracked {
+                diff.push_str(&format!("  {}\n", f.trim_start_matches("?? ")));
+            }
+        }
+    }
+    Ok(diff)
+}
+
 /// Stages all changes (when `stage_all` is true) and commits with `message`.
 pub async fn commit(root: &Path, message: &str, stage_all: bool) -> anyhow::Result<CommitResult> {
     let message = message.trim();

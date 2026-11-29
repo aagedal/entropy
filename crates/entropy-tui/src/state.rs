@@ -1,16 +1,17 @@
 //! TUI application state, multi-line composer, overlays, and slash-command controller.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, ChatSummary, EntropyConfig, EventSink, GitSummary,
     HarnessEvent, ImageAttachment, MAX_IMAGES_PER_MESSAGE, McpManager, McpServerStatus, ModelInfo,
-    SessionManager, Skill, SubagentEvent, SubagentObserver, files, skills,
+    SessionManager, Skill, SubagentEvent, SubagentObserver, TurnCheckpoint, files, skills,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::connect::Connection;
@@ -27,6 +28,15 @@ pub enum TuiEvent {
         message: String,
         is_error: bool,
     },
+    DiffLoaded {
+        title: String,
+        result: Result<String, String>,
+    },
+    ShellFinished {
+        command: String,
+        output: String,
+        is_error: bool,
+    },
     FilesIndexed(Vec<String>),
     McpReady(Arc<McpManager>),
     CompactFinished {
@@ -36,6 +46,7 @@ pub enum TuiEvent {
     TurnFinished {
         chat_id: String,
         error: Option<String>,
+        checkpoint: Option<TurnCheckpoint>,
     },
 }
 
@@ -70,15 +81,89 @@ pub struct PendingApproval {
     pub arguments: String,
 }
 
-/// Live state of a read-only sub-agent running inside the current turn.
+/// One tool step executed inside a read-only sub-agent.
+#[derive(Debug, Clone)]
+pub struct SubagentStep {
+    pub step_id: String,
+    pub verb: String,
+    pub subject: String,
+    pub status: String,
+    pub output: String,
+}
+
+impl SubagentStep {
+    pub fn label(&self) -> String {
+        if self.subject.is_empty() {
+            self.verb.clone()
+        } else {
+            format!("{} {}", self.verb, self.subject)
+        }
+    }
+}
+
+/// Live or persisted state of a read-only sub-agent associated with the current chat.
 #[derive(Debug, Clone)]
 pub struct ActiveSubagent {
+    #[allow(dead_code)]
+    pub id: String,
+    pub child_chat_id: Option<String>,
     pub role: String,
     pub title: String,
+    pub prompt: String,
     pub model: String,
     pub status: String,
-    pub steps: Vec<(String, String, String)>, // (step_id, label, status)
+    pub started_at: Option<Instant>,
+    pub elapsed_ms: u64,
+    pub tokens: u64,
+    pub steps: Vec<SubagentStep>,
     pub live_text: Option<String>,
+    pub result: Option<String>,
+}
+
+impl ActiveSubagent {
+    pub fn is_running(&self) -> bool {
+        self.status == "running" || self.status == "synthesizing"
+    }
+
+    pub fn elapsed_ms_now(&self) -> u64 {
+        if self.is_running()
+            && let Some(started) = self.started_at
+        {
+            return started.elapsed().as_millis() as u64;
+        }
+        self.elapsed_ms
+    }
+
+    pub fn elapsed_display(&self) -> String {
+        let ms = self.elapsed_ms_now();
+        if ms < 1_000 {
+            format!("{ms}ms")
+        } else if ms < 60_000 {
+            format!("{:.1}s", ms as f64 / 1_000.0)
+        } else {
+            let secs = ms / 1_000;
+            format!("{}m{:02}s", secs / 60, secs % 60)
+        }
+    }
+}
+
+/// Interactive child-transcript inspection state inside `Overlay::Agents`.
+#[derive(Debug, Clone)]
+pub struct AgentDetailView {
+    pub index: usize,
+    pub scroll: usize,
+    pub expanded_steps: HashSet<usize>,
+    pub focused_step: usize,
+    pub expand_all: bool,
+}
+
+/// One prior user turn selectable in the `Esc Esc` / `/rewind` overlay.
+#[derive(Debug, Clone)]
+pub struct RewindTurn {
+    pub message_index: usize,
+    pub turn_number: usize,
+    pub prompt: String,
+    pub has_checkpoint: bool,
 }
 
 /// Ephemeral status notice shown inline in the transcript (not persisted to `chat.messages`).
@@ -102,6 +187,19 @@ pub enum Overlay {
         selected: usize,
         loading: bool,
         error: Option<String>,
+    },
+    Agents {
+        selected: usize,
+        detail: Option<AgentDetailView>,
+    },
+    Diff {
+        title: String,
+        lines: Vec<String>,
+        scroll: usize,
+    },
+    Rewind {
+        turns: Vec<RewindTurn>,
+        selected: usize,
     },
     Skills {
         items: Vec<Skill>,
@@ -306,12 +404,18 @@ pub struct SlashSuggestion {
 }
 
 const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
+    ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
+    ("diff", "[args]", "Show colored working-tree git diff", false),
+    ("undo", "", "Revert file edits from the last agent turn", false),
+    ("rewind", "", "Rewind or fork from any prior user turn (Esc Esc)", false),
+    ("check", "[cmd|off]", "Set optional post-edit checker command (e.g. cargo check)", false),
     ("connect", "[url] [key]", "Auto-detect local servers or switch endpoint", false),
-    ("model", "[id]", "Pick or switch the active model (Ctrl+O)", false),
+    ("model", "[id]", "Pick or switch the active model (Alt+M)", false),
     ("sessions", "", "Browse, resume, or delete saved sessions (Ctrl+S)", false),
     ("new", "", "Start a fresh session", false),
     ("fork", "", "Branch the current chat into a new session", false),
     ("compact", "", "Compact earlier turns into a summary checkpoint", false),
+    ("copy", "", "Copy last assistant response to clipboard (Ctrl+O)", false),
     ("commit", "[message]", "Stage all & commit (auto-drafts message if omitted)", false),
     ("push", "", "Push current branch to remote (auto-sets upstream)", false),
     ("pr", "[--draft] [title]", "Push & open a GitHub PR via `gh` (or show open PR)", false),
@@ -345,6 +449,9 @@ pub enum CommandAction {
         api_key: Option<String>,
     },
     GitStatus,
+    GitDiff {
+        args: Vec<String>,
+    },
     GitCommit {
         message: Option<String>,
     },
@@ -354,6 +461,8 @@ pub enum CommandAction {
         draft: bool,
     },
     Compact,
+    CopyLastResponse,
+    RefreshGit,
     Quit,
 }
 
@@ -386,6 +495,8 @@ pub struct AppState {
     pub pending_images: Vec<ImageAttachment>,
     pub active_subagents: HashMap<String, ActiveSubagent>,
     pub subagent_order: Vec<String>,
+    pub checkpoints: Vec<TurnCheckpoint>,
+    pub post_edit_check: Option<String>,
 
     pub composer: Composer,
     pub slash_selected: usize,
@@ -395,12 +506,16 @@ pub struct AppState {
     pub overlay: Option<Overlay>,
     pub show_thinking: bool,
     pub expand_tools: bool,
+    pub inline_mode: bool,
+    pub raw_mode: bool,
+    pub emitted_message_count: usize,
     pub scroll_from_bottom: usize,
     pub max_scroll: Cell<usize>,
     pub auto_follow: bool,
     pub tick: u64,
     pub should_quit: bool,
     pub last_ctrl_c_tick: Option<u64>,
+    pub last_esc_tick: Option<u64>,
 }
 
 impl AppState {
@@ -425,6 +540,10 @@ impl AppState {
         let usage_size = connection.context_window;
         let show_thinking = config.show_thinking.unwrap_or(false);
         let expand_tools = config.expand_tools.unwrap_or(false);
+        let post_edit_check = config
+            .post_edit_check
+            .clone()
+            .filter(|s| !s.trim().is_empty());
 
         let mut notices = Vec::new();
         if let Some(warn) = &connection.startup_warning {
@@ -435,7 +554,7 @@ impl AppState {
             });
         }
 
-        Self {
+        let mut state = Self {
             workspace_root,
             project_name,
             project_id,
@@ -462,6 +581,8 @@ impl AppState {
             pending_images: Vec::new(),
             active_subagents: HashMap::new(),
             subagent_order: Vec::new(),
+            checkpoints: Vec::new(),
+            post_edit_check,
             composer: Composer::default(),
             slash_selected: 0,
             slash_dismissed: false,
@@ -470,13 +591,19 @@ impl AppState {
             overlay: None,
             show_thinking,
             expand_tools,
+            inline_mode: false,
+            raw_mode: false,
+            emitted_message_count: 0,
             scroll_from_bottom: 0,
             max_scroll: Cell::new(0),
             auto_follow: true,
             tick: 0,
             should_quit: false,
             last_ctrl_c_tick: None,
-        }
+            last_esc_tick: None,
+        };
+        state.load_persisted_subagents();
+        state
     }
 
     pub fn push_notice(&mut self, text: impl Into<String>, is_error: bool) {
@@ -764,10 +891,219 @@ impl AppState {
         self.pending_approval = None;
         self.active_subagents.clear();
         self.subagent_order.clear();
+        self.checkpoints.clear();
+        self.emitted_message_count = 0;
         self.usage_used = 0;
         self.busy = false;
         self.scroll_to_bottom();
         self.push_notice("Started a fresh session.", false);
+    }
+
+    /// Loads persisted child sub-agent transcripts for the active chat without overwriting
+    /// any live running sub-agent state.
+    pub fn load_persisted_subagents(&mut self) {
+        let children = self.store.list_children(&self.project_id, &self.chat.id);
+        for child in children {
+            let Some(meta) = child.subagent.clone() else {
+                continue;
+            };
+            let call_id = meta.call_id.clone();
+            if let Some(existing) = self.active_subagents.get_mut(&call_id) {
+                existing.child_chat_id = Some(child.id.clone());
+                if existing.is_running() {
+                    continue;
+                }
+            }
+            if !self.subagent_order.contains(&call_id) {
+                self.subagent_order.push(call_id.clone());
+            }
+            let (prompt, steps, result) = extract_subagent_steps_from_chat(&child);
+            self.active_subagents.insert(
+                call_id.clone(),
+                ActiveSubagent {
+                    id: call_id,
+                    child_chat_id: Some(child.id),
+                    role: meta.role,
+                    title: child.title,
+                    prompt,
+                    model: meta.model,
+                    status: meta.status.unwrap_or_else(|| "done".into()),
+                    started_at: None,
+                    elapsed_ms: meta.elapsed_ms.unwrap_or(0),
+                    tokens: meta.total_tokens.unwrap_or(0),
+                    steps,
+                    live_text: None,
+                    result,
+                },
+            );
+        }
+    }
+
+    pub fn open_agents_overlay(&mut self) {
+        self.load_persisted_subagents();
+        let selected = self.subagent_order.len().saturating_sub(1);
+        self.overlay = Some(Overlay::Agents {
+            selected,
+            detail: None,
+        });
+    }
+
+    pub fn open_rewind_overlay(&mut self) {
+        if self.busy {
+            self.push_notice("Stop or wait for the current turn before rewinding.", true);
+            return;
+        }
+        let turns = self.collect_rewind_turns();
+        if turns.is_empty() {
+            self.push_notice("No prior turns to rewind to yet.", false);
+            return;
+        }
+        let selected = turns.len().saturating_sub(1);
+        self.overlay = Some(Overlay::Rewind { turns, selected });
+    }
+
+    pub fn collect_rewind_turns(&self) -> Vec<RewindTurn> {
+        let mut turns = Vec::new();
+        for (idx, msg) in self.chat.messages.iter().enumerate() {
+            if msg["role"].as_str() != Some("user") {
+                continue;
+            }
+            let prompt = extract_user_text(&msg["content"]);
+            let has_checkpoint = self
+                .checkpoints
+                .iter()
+                .any(|c| c.turn_message_index >= idx);
+            turns.push(RewindTurn {
+                message_index: idx,
+                turn_number: turns.len() + 1,
+                prompt,
+                has_checkpoint,
+            });
+        }
+        turns
+    }
+
+    /// Rewinds (in-place with optional checkpoint restore) or forks from a prior user turn at `msg_idx`.
+    pub fn rewind_to_turn(&mut self, msg_idx: usize, in_place: bool, prefill_composer: bool) -> bool {
+        if msg_idx >= self.chat.messages.len() {
+            return false;
+        }
+        let prompt = extract_user_text(&self.chat.messages[msg_idx]["content"]);
+        if in_place {
+            // Restore checkpoints from newest back to `msg_idx`.
+            let mut restored_files = 0usize;
+            let mut removed_files = 0usize;
+            while let Some(last) = self.checkpoints.last() {
+                if last.turn_message_index < msg_idx {
+                    break;
+                }
+                let ckpt = self.checkpoints.pop().unwrap();
+                match ckpt.restore() {
+                    Ok(rep) => {
+                        restored_files += rep.restored.len();
+                        removed_files += rep.removed.len();
+                    }
+                    Err(e) => {
+                        self.push_notice(format!("Checkpoint restore warning: {e:#}"), true);
+                    }
+                }
+            }
+            self.chat.messages.truncate(msg_idx);
+            if let Some(comp) = &self.chat.compaction
+                && comp.before_index > msg_idx
+            {
+                self.chat.compaction = None;
+            }
+            let _ = self.store.save(&mut self.chat);
+            self.notices.retain(|n| n.after_message <= msg_idx);
+            let file_note = if restored_files + removed_files > 0 {
+                format!(" (reverted {restored_files} modified, {removed_files} created file(s))")
+            } else {
+                String::new()
+            };
+            self.push_notice(format!("Rewound chat to message #{msg_idx}{file_note}."), false);
+        } else {
+            let mut forked = self.chat.fork(msg_idx);
+            match self.store.save(&mut forked) {
+                Ok(()) => {
+                    self.chat = forked;
+                    self.notices.clear();
+                    self.checkpoints.clear();
+                    self.active_subagents.clear();
+                    self.subagent_order.clear();
+                    self.emitted_message_count = 0;
+                    self.push_notice(
+                        format!("Forked from turn before message #{msg_idx} into \"{}\".", self.chat.title),
+                        false,
+                    );
+                }
+                Err(e) => {
+                    self.push_notice(format!("Fork failed: {e:#}"), true);
+                    return false;
+                }
+            }
+        }
+        if prefill_composer && !prompt.is_empty() {
+            self.composer.text = prompt;
+            self.composer.cursor = self.composer.text.len();
+            self.on_composer_edited();
+        }
+        self.scroll_to_bottom();
+        true
+    }
+
+    /// Reverts the most recent turn's file checkpoint (`/undo`).
+    pub fn undo_last_checkpoint(&mut self) -> bool {
+        if self.busy {
+            self.push_notice("Wait for the current turn to finish before running `/undo`.", true);
+            return false;
+        }
+        let Some(ckpt) = self.checkpoints.pop() else {
+            self.push_notice("No turn file checkpoints to undo in this session.", false);
+            return false;
+        };
+        match ckpt.restore() {
+            Ok(report) => {
+                let mut parts = Vec::new();
+                if !report.restored.is_empty() {
+                    parts.push(format!("restored {} file(s)", report.restored.len()));
+                }
+                if !report.removed.is_empty() {
+                    parts.push(format!("removed {} created file(s)", report.removed.len()));
+                }
+                let detail = if parts.is_empty() {
+                    "no changes".to_string()
+                } else {
+                    parts.join(", ")
+                };
+                self.push_notice(
+                    format!("Undid turn \"{}\": {detail}.", truncate_inline(&ckpt.label, 48)),
+                    false,
+                );
+                true
+            }
+            Err(e) => {
+                self.checkpoints.push(ckpt);
+                self.push_notice(format!("Undo failed: {e:#}"), true);
+                false
+            }
+        }
+    }
+
+    /// Returns the most recent non-empty assistant response text (or live streamed content).
+    pub fn last_assistant_response(&self) -> Option<String> {
+        if !self.streaming_content.trim().is_empty() {
+            return Some(self.streaming_content.clone());
+        }
+        self.chat
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| m["role"].as_str() == Some("assistant"))
+            .filter_map(|m| m["content"].as_str())
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .map(str::to_string)
     }
 
     pub fn open_sessions_overlay(&mut self) {
@@ -815,8 +1151,11 @@ impl AppState {
                 self.pending_approval = None;
                 self.active_subagents.clear();
                 self.subagent_order.clear();
+                self.checkpoints.clear();
+                self.emitted_message_count = 0;
                 self.busy = false;
                 self.usage_used = 0;
+                self.load_persisted_subagents();
                 self.scroll_to_bottom();
                 self.push_notice(format!("Resumed session \"{}\".", self.chat.title), false);
             }
@@ -847,6 +1186,47 @@ impl AppState {
         match cmd {
             "help" | "?" => {
                 self.overlay = Some(Overlay::Help);
+                CommandAction::None
+            }
+            "agents" | "subagents" => {
+                self.open_agents_overlay();
+                CommandAction::None
+            }
+            "diff" => {
+                let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+                CommandAction::GitDiff { args }
+            }
+            "undo" => {
+                if self.undo_last_checkpoint() {
+                    CommandAction::RefreshGit
+                } else {
+                    CommandAction::None
+                }
+            }
+            "rewind" => {
+                self.open_rewind_overlay();
+                CommandAction::None
+            }
+            "copy" => CommandAction::CopyLastResponse,
+            "check" => {
+                if rest.is_empty() {
+                    match &self.post_edit_check {
+                        Some(c) => self.push_notice(
+                            format!("Post-edit checker: `{c}` (run `/check off` to disable)."),
+                            false,
+                        ),
+                        None => self.push_notice(
+                            "Post-edit checker: off (use `/check cargo check --message-format=short` to enable).",
+                            false,
+                        ),
+                    }
+                } else if matches!(rest.to_ascii_lowercase().as_str(), "off" | "none" | "disable") {
+                    self.post_edit_check = None;
+                    self.push_notice("Post-edit checker disabled.", false);
+                } else {
+                    self.post_edit_check = Some(rest.to_string());
+                    self.push_notice(format!("Post-edit checker set to `{rest}`."), false);
+                }
                 CommandAction::None
             }
             "quit" | "exit" | "q" => CommandAction::Quit,
@@ -1072,6 +1452,7 @@ impl AppState {
                     );
                     to_save.show_thinking = Some(self.show_thinking);
                     to_save.expand_tools = Some(self.expand_tools);
+                    to_save.post_edit_check = self.post_edit_check.clone();
                     match to_save.save_file(&path) {
                         Ok(()) => self.push_notice(
                             format!("Saved defaults to {}.", path.display()),
@@ -1174,32 +1555,65 @@ impl AppState {
                 _ => {}
             },
             TuiEvent::Subagent(se) => match se {
-                SubagentEvent::Started { id, role, title, model_label, .. } => {
+                SubagentEvent::Started {
+                    id,
+                    child_chat,
+                    role,
+                    title,
+                    prompt,
+                    model_label,
+                    ..
+                } => {
                     if !self.subagent_order.contains(&id) {
                         self.subagent_order.push(id.clone());
                     }
                     self.active_subagents.insert(
-                        id,
+                        id.clone(),
                         ActiveSubagent {
+                            id,
+                            child_chat_id: child_chat,
                             role,
                             title,
+                            prompt,
                             model: model_label,
                             status: "running".into(),
+                            started_at: Some(Instant::now()),
+                            elapsed_ms: 0,
+                            tokens: 0,
                             steps: Vec::new(),
                             live_text: None,
+                            result: None,
                         },
                     );
                 }
                 SubagentEvent::StepStarted { id, step_id, verb, subject } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
-                        sub.steps.push((step_id, format!("{verb} {subject}"), "running".into()));
+                        sub.steps.push(SubagentStep {
+                            step_id,
+                            verb,
+                            subject,
+                            status: "running".into(),
+                            output: String::new(),
+                        });
                     }
                 }
-                SubagentEvent::StepFinished { id, step_id, failed, .. } => {
+                SubagentEvent::StepFinished {
+                    id,
+                    step_id,
+                    failed,
+                    full_output,
+                    ..
+                } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
-                        if let Some(step) = sub.steps.iter_mut().find(|s| s.0 == step_id) {
-                            step.2 = if failed { "failed" } else { "done" }.into();
+                        if let Some(step) = sub.steps.iter_mut().find(|s| s.step_id == step_id) {
+                            step.status = if failed { "failed" } else { "done" }.into();
+                            step.output = full_output;
                         }
+                    }
+                }
+                SubagentEvent::Usage { id, usage } => {
+                    if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        sub.tokens = usage.total_tokens;
                     }
                 }
                 SubagentEvent::LiveText { id, text } => {
@@ -1207,22 +1621,64 @@ impl AppState {
                         sub.live_text = Some(text);
                     }
                 }
-                SubagentEvent::Completed { id, .. } => {
+                SubagentEvent::Completed {
+                    id,
+                    result,
+                    usage,
+                    child_chat,
+                } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        sub.elapsed_ms = sub.elapsed_ms_now();
+                        sub.started_at = None;
                         sub.status = "done".into();
                         sub.live_text = None;
+                        sub.result = Some(result);
+                        if let Some(u) = usage {
+                            sub.tokens = u.total_tokens;
+                        }
+                        if child_chat.is_some() {
+                            sub.child_chat_id = child_chat;
+                        }
                     }
                 }
-                SubagentEvent::Cancelled { id, .. } => {
+                SubagentEvent::Cancelled {
+                    id,
+                    reason,
+                    usage,
+                    child_chat,
+                } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        sub.elapsed_ms = sub.elapsed_ms_now();
+                        sub.started_at = None;
                         sub.status = "cancelled".into();
                         sub.live_text = None;
+                        sub.result = Some(reason);
+                        if let Some(u) = usage {
+                            sub.tokens = u.total_tokens;
+                        }
+                        if child_chat.is_some() {
+                            sub.child_chat_id = child_chat;
+                        }
                     }
                 }
-                SubagentEvent::Failed { id, error } => {
+                SubagentEvent::Failed {
+                    id,
+                    error,
+                    usage,
+                    child_chat,
+                } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        sub.elapsed_ms = sub.elapsed_ms_now();
+                        sub.started_at = None;
                         sub.status = format!("failed: {error}");
                         sub.live_text = None;
+                        sub.result = Some(error);
+                        if let Some(u) = usage {
+                            sub.tokens = u.total_tokens;
+                        }
+                        if child_chat.is_some() {
+                            sub.child_chat_id = child_chat;
+                        }
                     }
                 }
             },
@@ -1231,6 +1687,29 @@ impl AppState {
             }
             TuiEvent::GitActionFinished { message, is_error } => {
                 self.push_notice(message, is_error);
+            }
+            TuiEvent::DiffLoaded { title, result } => match result {
+                Ok(diff) => {
+                    if diff.trim().is_empty() {
+                        self.push_notice("Working tree has no diff.", false);
+                    } else {
+                        let lines = diff.lines().map(str::to_string).collect();
+                        self.overlay = Some(Overlay::Diff {
+                            title,
+                            lines,
+                            scroll: 0,
+                        });
+                    }
+                }
+                Err(e) => self.push_notice(format!("Diff failed: {e}"), true),
+            },
+            TuiEvent::ShellFinished {
+                command,
+                output,
+                is_error,
+            } => {
+                let text = format!("$ {command}\n{output}");
+                self.push_notice(text, is_error);
             }
             TuiEvent::FilesIndexed(files) => {
                 self.workspace_files = files;
@@ -1319,16 +1798,24 @@ impl AppState {
                     }
                 }
             }
-            TuiEvent::TurnFinished { chat_id, error } => {
+            TuiEvent::TurnFinished {
+                chat_id,
+                error,
+                checkpoint,
+            } => {
                 if chat_id == self.chat.id {
                     self.busy = false;
                     self.streaming_content.clear();
                     self.streaming_reasoning.clear();
                     self.live_tool_outputs.clear();
                     self.pending_approval = None;
+                    if let Some(ckpt) = checkpoint {
+                        self.checkpoints.push(ckpt);
+                    }
                     if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
                         self.chat = reloaded;
                     }
+                    self.load_persisted_subagents();
                     if let Some(err) = error {
                         self.push_notice(err, true);
                     }
@@ -1356,6 +1843,100 @@ impl AppState {
             false
         }
     }
+
+    pub fn queue_follow_up(&mut self, text: &str) -> bool {
+        let msg = json!({ "role": "user", "content": text });
+        if self.sessions.follow_up(&self.chat.id, msg) {
+            self.push_notice(
+                format!("Queued follow-up (runs after current turn): {}", truncate_inline(text, 64)),
+                false,
+            );
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn extract_user_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|p| {
+                !p.get("entropy_meta").and_then(Value::as_bool).unwrap_or(false)
+                    && !p.get("superviser_meta").and_then(Value::as_bool).unwrap_or(false)
+            })
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn extract_subagent_steps_from_chat(child: &Chat) -> (String, Vec<SubagentStep>, Option<String>) {
+    let mut prompt = String::new();
+    let mut steps: Vec<SubagentStep> = Vec::new();
+    let mut result: Option<String> = None;
+
+    for msg in &child.messages {
+        match msg["role"].as_str().unwrap_or("") {
+            "user" => {
+                if prompt.is_empty() {
+                    prompt = extract_user_text(&msg["content"]);
+                }
+            }
+            "assistant" => {
+                if let Some(calls) = msg["tool_calls"].as_array() {
+                    for c in calls {
+                        let step_id = c["id"].as_str().unwrap_or("").to_string();
+                        let name = c["function"]["name"].as_str().unwrap_or("tool");
+                        let raw_args = c["function"]["arguments"].as_str().unwrap_or("");
+                        let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
+                        let verb = match name {
+                            "read" => "Read",
+                            "glob" | "grep" => "Search",
+                            other => other,
+                        }
+                        .to_string();
+                        let subject = args["path"]
+                            .as_str()
+                            .or_else(|| args["pattern"].as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        steps.push(SubagentStep {
+                            step_id,
+                            verb,
+                            subject,
+                            status: "done".into(),
+                            output: String::new(),
+                        });
+                    }
+                }
+                if let Some(text) = msg["content"].as_str()
+                    && !text.trim().is_empty()
+                {
+                    result = Some(text.trim().to_string());
+                }
+            }
+            "tool" => {
+                let call_id = msg["tool_call_id"].as_str().unwrap_or("");
+                let content = msg["content"].as_str().unwrap_or("");
+                if let Some(step) = steps.iter_mut().find(|s| s.step_id == call_id) {
+                    step.status = if content.starts_with("Error:") {
+                        "failed"
+                    } else {
+                        "done"
+                    }
+                    .into();
+                    step.output = content.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (prompt, steps, result)
 }
 
 pub fn approval_label(policy: ApprovalPolicy) -> &'static str {
@@ -1381,7 +1962,10 @@ mod tests {
     use super::*;
 
     fn test_state() -> AppState {
-        let root = std::env::temp_dir().join(format!("entropy-tui-state-{}", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("entropy-tui-state-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::create_dir_all(&root);
         let store = ChatStore::at(root.join("chats"));
         let chat = Chat::new("p1");
@@ -1470,6 +2054,56 @@ mod tests {
             state.handle_slash_command("/pr --draft Add TUI"),
             CommandAction::GitPr { title: Some(ref t), draft: true } if t == "Add TUI"
         ));
+        assert!(matches!(state.handle_slash_command("/agents"), CommandAction::None));
+        assert!(matches!(state.overlay, Some(Overlay::Agents { detail: None, .. })));
+        assert!(matches!(
+            state.handle_slash_command("/diff --stat"),
+            CommandAction::GitDiff { ref args } if args == &vec!["--stat".to_string()]
+        ));
+        assert!(matches!(state.handle_slash_command("/copy"), CommandAction::CopyLastResponse));
+        assert!(matches!(
+            state.handle_slash_command("/check cargo check --message-format=short"),
+            CommandAction::None
+        ));
+        assert_eq!(
+            state.post_edit_check.as_deref(),
+            Some("cargo check --message-format=short")
+        );
+        assert!(matches!(state.handle_slash_command("/check off"), CommandAction::None));
+        assert!(state.post_edit_check.is_none());
+
+        let _ = std::fs::remove_dir_all(&state.workspace_root);
+    }
+
+    #[test]
+    fn undo_and_rewind_restore_checkpoints_and_branch_cleanly() {
+        let mut state = test_state();
+        let file_path = state.workspace_root.join("demo.txt");
+        std::fs::write(&file_path, "v1\n").unwrap();
+
+        state.chat.messages.push(json!({"role": "user", "content": "First turn"}));
+        state.chat.messages.push(json!({"role": "assistant", "content": "First reply"}));
+
+        let rec = entropy::CheckpointRecorder::new(0, "First turn");
+        rec.record_before_write(&file_path);
+        std::fs::write(&file_path, "v2\n").unwrap();
+        state.checkpoints.push(rec.finish().unwrap());
+
+        assert_eq!(state.last_assistant_response().as_deref(), Some("First reply"));
+
+        // `/undo` reverts file to v1.
+        assert!(state.undo_last_checkpoint());
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "v1\n");
+
+        // Rewind fork creates a branch and prefills composer.
+        state.chat.messages.push(json!({"role": "user", "content": "Second turn"}));
+        state.chat.messages.push(json!({"role": "assistant", "content": "Second reply"}));
+        let turns = state.collect_rewind_turns();
+        assert_eq!(turns.len(), 2);
+        assert!(state.rewind_to_turn(turns[1].message_index, false, true));
+        assert_eq!(state.chat.messages.len(), 2);
+        assert_eq!(state.composer.text, "Second turn");
+        assert!(state.chat.parent_id.is_some());
 
         let _ = std::fs::remove_dir_all(&state.workspace_root);
     }

@@ -23,6 +23,25 @@ pub struct Compaction {
     pub created: u64,
 }
 
+/// Metadata linking a persisted sub-agent transcript back to its parent chat and tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentMeta {
+    pub parent_chat: String,
+    pub call_id: String,
+    pub role: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
 /// One conversation with the agent about a project, as the model sees it (OpenAI messages,
 /// without the system prompt, which is made fresh for each request).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +62,9 @@ pub struct Chat {
     /// Message index in the parent chat where this branch diverged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_at: Option<usize>,
+    /// When set, this chat is a persisted read-only sub-agent transcript linked to a parent chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<SubagentMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,7 +131,7 @@ impl ChatStore {
         Ok(())
     }
 
-    /// A project's chats, most recently updated first.
+    /// A project's top-level chats (excluding sub-agent child transcripts), most recently updated first.
     pub fn list(&self, project: &str) -> Vec<ChatSummary> {
         let Ok(dir) = self.folder(project) else {
             return Vec::new();
@@ -119,6 +141,7 @@ impl ChatStore {
             .flatten()
             .flatten()
             .filter_map(|e| serde_json::from_str::<Chat>(&std::fs::read_to_string(e.path()).ok()?).ok())
+            .filter(|c| c.subagent.is_none())
             .map(|c| ChatSummary {
                 id: c.id,
                 title: c.title,
@@ -128,6 +151,33 @@ impl ChatStore {
             .collect();
         chats.sort_by_key(|c| std::cmp::Reverse(c.updated));
         chats
+    }
+
+    /// Lists all persisted sub-agent child transcripts belonging to `parent_chat`, oldest first.
+    pub fn list_children(&self, project: &str, parent_chat: &str) -> Vec<Chat> {
+        let Ok(dir) = self.folder(project) else {
+            return Vec::new();
+        };
+        let mut children: Vec<Chat> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| serde_json::from_str::<Chat>(&std::fs::read_to_string(e.path()).ok()?).ok())
+            .filter(|c| {
+                c.subagent
+                    .as_ref()
+                    .is_some_and(|m| m.parent_chat == parent_chat)
+            })
+            .collect();
+        children.sort_by_key(|c| (c.created, c.id.clone()));
+        children
+    }
+
+    /// Finds the persisted sub-agent child chat for a given `(parent_chat, call_id)`.
+    pub fn find_child_by_call(&self, project: &str, parent_chat: &str, call_id: &str) -> Option<Chat> {
+        self.list_children(project, parent_chat)
+            .into_iter()
+            .find(|c| c.subagent.as_ref().is_some_and(|m| m.call_id == call_id))
     }
 
     pub fn delete(&self, project: &str, id: &str) -> anyhow::Result<()> {
@@ -167,7 +217,37 @@ impl Chat {
             compaction: None,
             parent_id: None,
             forked_at: None,
+            subagent: None,
         }
+    }
+
+    /// Creates a new persisted child chat representing one read-only sub-agent run.
+    pub fn new_subagent(
+        project: &str,
+        parent_chat: &str,
+        call_id: &str,
+        role: &str,
+        title_text: &str,
+        model: &str,
+    ) -> Self {
+        let mut chat = Self::new(project);
+        chat.title = if title_text.trim().is_empty() {
+            format!("[{role}] Sub-agent")
+        } else {
+            title(title_text)
+        };
+        chat.subagent = Some(SubagentMeta {
+            parent_chat: parent_chat.to_string(),
+            call_id: call_id.to_string(),
+            role: role.to_string(),
+            model: model.to_string(),
+            status: Some("running".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            elapsed_ms: None,
+        });
+        chat
     }
 
     /// Creates a new chat branching from `self` with the first `keep_count` messages.
@@ -370,5 +450,38 @@ mod tests {
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
         ]);
         assert_eq!(user_message_title_source(&one_image).as_deref(), Some("Image"));
+    }
+
+    #[test]
+    fn subagent_child_chats_persist_and_stay_out_of_top_level_list() {
+        let root = std::env::temp_dir().join(format!("entropy-subchats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::in_data_dir(&root);
+
+        let mut parent = Chat::new("p1");
+        parent.messages.push(json!({"role": "user", "content": "Inspect workspace"}));
+        store.save(&mut parent).unwrap();
+
+        let mut child = Chat::new_subagent("p1", &parent.id, "call_1", "Explore", "Find tests", "qwen3-coder");
+        child.messages.push(json!({"role": "user", "content": "Locate tests"}));
+        child.messages.push(json!({"role": "assistant", "content": "Found 4 test files."}));
+        store.save(&mut child).unwrap();
+
+        // Top-level list only contains the parent chat.
+        let top = store.list("p1");
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].id, parent.id);
+
+        // Child listing returns linked sub-agent chats.
+        let children = store.list_children("p1", &parent.id);
+        assert_eq!(children.len(), 1);
+        let meta = children[0].subagent.as_ref().unwrap();
+        assert_eq!(meta.parent_chat, parent.id);
+        assert_eq!(meta.call_id, "call_1");
+        assert_eq!(meta.role, "Explore");
+        assert_eq!(meta.model, "qwen3-coder");
+        assert!(store.find_child_by_call("p1", &parent.id, "call_1").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
