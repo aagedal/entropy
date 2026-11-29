@@ -12,9 +12,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::approval::ApprovalRules;
-use crate::engine::ApprovalPolicy;
+use crate::engine::{ApprovalPolicy, ModelEndpoint};
 use crate::hooks::HookConfig;
-use crate::models::{ReasoningEffort, WireProtocol, find_provider_preset, normalize_base_url};
+use crate::models::{
+    ReasoningEffort, WireProtocol, endpoint_url, find_provider_preset, infer_context_window,
+    normalize_base_url,
+};
 use crate::sandbox::SandboxMode;
 
 /// A named model/provider profile (`[profiles.<name>]` in `config.toml`).
@@ -60,6 +63,99 @@ pub struct ResolvedEndpointConfig {
     pub model: Option<String>,
     pub context_window: Option<u64>,
     pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// Optional dedicated model/profile routing for read-only sub-agents (`[subagent]` in `config.toml`).
+///
+/// Allows pairing a frontier or large main model with a faster/cheaper model for isolated
+/// codebase exploration (e.g. `profile = "local-fast"` or just `model = "claude-haiku-4-5"`
+/// with `reasoning_effort = "off"` on the active provider).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentConfig {
+    /// Named profile from `[profiles.<name>]` (or built-in provider preset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Built-in provider preset override (e.g. `"anthropic"`, `"openrouter"`, `"llama-server"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Optional wire protocol override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<WireProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// Model ID override (inherits parent URL & key when no profile/provider/base_url is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional step limit override (defaults to `MAX_SUBAGENT_STEPS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
+}
+
+impl SubagentConfig {
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none()
+            && self.provider.is_none()
+            && self.wire.is_none()
+            && self.base_url.is_none()
+            && self.api_key.is_none()
+            && self.api_key_env.is_none()
+            && self.model.is_none()
+            && self.context_window.is_none()
+            && self.reasoning_effort.is_none()
+            && self.max_steps.is_none()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        if other.profile.is_some() || other.provider.is_some() || other.base_url.is_some() {
+            self.profile = None;
+            self.provider = None;
+            self.wire = None;
+            self.base_url = None;
+            self.api_key = None;
+            self.api_key_env = None;
+            self.model = None;
+            self.context_window = None;
+            self.reasoning_effort = None;
+        }
+        if other.profile.is_some() {
+            self.profile = other.profile;
+        }
+        if other.provider.is_some() {
+            self.provider = other.provider;
+        }
+        if other.wire.is_some() {
+            self.wire = other.wire;
+        }
+        if other.base_url.is_some() {
+            self.base_url = other.base_url;
+        }
+        if other.api_key.is_some() {
+            self.api_key = other.api_key;
+        }
+        if other.api_key_env.is_some() {
+            self.api_key_env = other.api_key_env;
+        }
+        if other.model.is_some() {
+            self.model = other.model;
+        }
+        if other.context_window.is_some() {
+            self.context_window = other.context_window;
+        }
+        if other.reasoning_effort.is_some() {
+            self.reasoning_effort = other.reasoning_effort;
+        }
+        if other.max_steps.is_some() {
+            self.max_steps = other.max_steps;
+        }
+    }
 }
 
 /// Configuration for one stdio Model Context Protocol (MCP) server.
@@ -148,6 +244,9 @@ pub struct EntropyConfig {
     /// Lifecycle hooks (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `post-turn`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
+    /// Optional dedicated model/profile routing for read-only sub-agents (`[subagent]`).
+    #[serde(default, skip_serializing_if = "SubagentConfig::is_empty")]
+    pub subagent: SubagentConfig,
 }
 
 fn default_true() -> bool {
@@ -276,6 +375,7 @@ impl EntropyConfig {
                 self.hooks.push(hook);
             }
         }
+        self.subagent.merge(other.subagent);
     }
 
     /// Resolves effective endpoint settings from an optional CLI profile/provider override,
@@ -377,6 +477,100 @@ impl EntropyConfig {
 
     pub fn sandbox_mode(&self) -> Option<SandboxMode> {
         self.sandbox.as_deref().and_then(SandboxMode::parse)
+    }
+
+    /// Resolves a dedicated [`ModelEndpoint`] for read-only sub-agents from `[subagent]`,
+    /// falling back to `parent` for any unspecified fields. Returns `None` if `[subagent]` does
+    /// not override any endpoint parameters.
+    pub fn resolve_subagent_endpoint(&self, parent: &ModelEndpoint) -> Option<ModelEndpoint> {
+        let sub = &self.subagent;
+        let has_endpoint_override = sub.profile.is_some()
+            || sub.provider.is_some()
+            || sub.wire.is_some()
+            || sub.base_url.is_some()
+            || sub.api_key.is_some()
+            || sub.api_key_env.is_some()
+            || sub.model.is_some()
+            || sub.context_window.is_some()
+            || sub.reasoning_effort.is_some();
+        if !has_endpoint_override {
+            return None;
+        }
+
+        let mut resolved = ResolvedEndpointConfig::default();
+        let has_target_switch = sub.profile.is_some() || sub.provider.is_some() || sub.base_url.is_some();
+
+        if let Some(name) = sub.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(prof) = self.profiles.get(name) {
+                resolved.profile = Some(name.to_string());
+                apply_profile(&mut resolved, prof, name);
+            } else if let Some(preset) = find_provider_preset(name) {
+                apply_preset(&mut resolved, preset);
+            }
+        }
+        if let Some(prov_name) = sub.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(preset) = find_provider_preset(prov_name)
+        {
+            apply_preset(&mut resolved, preset);
+        }
+        if let Some(wire) = sub.wire {
+            resolved.wire = Some(wire);
+        }
+        if let Some(url) = sub.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            resolved.base_url = Some(normalize_base_url(url));
+        }
+        if let Some(env_name) = sub.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            resolved.api_key_env = Some(env_name.to_string());
+            if let Ok(val) = std::env::var(env_name)
+                && !val.trim().is_empty()
+            {
+                resolved.api_key = Some(val.trim().to_string());
+            }
+        }
+        if let Some(key) = sub.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            resolved.api_key = Some(key.to_string());
+        }
+        if let Some(m) = sub.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            resolved.model = Some(m.to_string());
+        }
+        if let Some(ctx) = sub.context_window {
+            resolved.context_window = Some(ctx);
+        }
+        if let Some(effort) = sub.reasoning_effort {
+            resolved.reasoning_effort = Some(effort);
+        }
+
+        let completions_url = if let Some(base) = resolved.base_url {
+            let wire = resolved.wire.unwrap_or_else(|| parent.wire_protocol());
+            endpoint_url(&base, wire)
+        } else if let Some(wire) = resolved.wire {
+            endpoint_url(&normalize_base_url(&parent.completions_url), wire)
+        } else {
+            parent.completions_url.clone()
+        };
+
+        let api_key = if has_target_switch {
+            resolved.api_key.unwrap_or_default()
+        } else {
+            resolved.api_key.unwrap_or_else(|| parent.api_key.clone())
+        };
+
+        let model = resolved.model.unwrap_or_else(|| parent.model.clone());
+        let context_window = resolved
+            .context_window
+            .or_else(|| infer_context_window(&model))
+            .unwrap_or(parent.context_window);
+        let reasoning_effort = resolved
+            .reasoning_effort
+            .unwrap_or(parent.reasoning_effort);
+
+        Some(ModelEndpoint {
+            completions_url,
+            api_key,
+            model,
+            context_window,
+            reasoning_effort,
+        })
     }
 }
 
@@ -526,5 +720,55 @@ command = "rustfmt {{path}}"
         assert_eq!(reloaded.tools[0].name, "lint");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_dedicated_subagent_endpoint_from_profile_or_model_override() {
+        let mut cfg = EntropyConfig::default();
+        cfg.profiles.insert(
+            "local-fast".into(),
+            ProfileConfig {
+                provider: Some("llama-server".into()),
+                model: Some("qwen3-8b".into()),
+                context_window: Some(32_768),
+                reasoning_effort: Some(ReasoningEffort::Off),
+                ..Default::default()
+            },
+        );
+        let parent = ModelEndpoint {
+            completions_url: "https://api.anthropic.com/v1/messages".into(),
+            api_key: "sk-ant-parent".into(),
+            model: "claude-sonnet-4-5".into(),
+            context_window: 200_000,
+            reasoning_effort: ReasoningEffort::High,
+        };
+
+        // Default empty `[subagent]` returns None (inherit parent).
+        assert!(cfg.resolve_subagent_endpoint(&parent).is_none());
+
+        // Model + reasoning override inherits parent URL & API key.
+        cfg.subagent = SubagentConfig {
+            model: Some("claude-haiku-4-5".into()),
+            reasoning_effort: Some(ReasoningEffort::Off),
+            max_steps: Some(8),
+            ..Default::default()
+        };
+        let sub_same_prov = cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(sub_same_prov.completions_url, "https://api.anthropic.com/v1/messages");
+        assert_eq!(sub_same_prov.api_key, "sk-ant-parent");
+        assert_eq!(sub_same_prov.model, "claude-haiku-4-5");
+        assert_eq!(sub_same_prov.reasoning_effort, ReasoningEffort::Off);
+
+        // Switching to a named local profile routes sub-agents to local server with no cloud key leaked.
+        cfg.subagent = SubagentConfig {
+            profile: Some("local-fast".into()),
+            ..Default::default()
+        };
+        let sub_local = cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(sub_local.completions_url, "http://127.0.0.1:8080/v1/chat/completions");
+        assert!(sub_local.api_key.is_empty());
+        assert_eq!(sub_local.model, "qwen3-8b");
+        assert_eq!(sub_local.context_window, 32_768);
+        assert_eq!(sub_local.reasoning_effort, ReasoningEffort::Off);
     }
 }

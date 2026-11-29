@@ -1667,9 +1667,25 @@ impl AppState {
         } else {
             String::new()
         };
+        let subagent_line = self
+            .config
+            .resolve_subagent_endpoint(&self.connection.endpoint())
+            .map(|sub| {
+                format!(
+                    "\nSubagent: {} ({} · think: {} · max_steps: {})",
+                    sub.model,
+                    sub.wire_protocol().label(),
+                    sub.reasoning_effort.config_value(),
+                    self.config
+                        .subagent
+                        .max_steps
+                        .unwrap_or(entropy::MAX_SUBAGENT_STEPS)
+                )
+            })
+            .unwrap_or_default();
         format!(
             "Context: ~{used}/{} tok ({pct}%) · mode: {mode} · think: {} · sandbox: {}{profile_note}\n\
-             Endpoint: {} ({} · {}) · model: {}\n\
+             Endpoint: {} ({} · {}) · model: {}{subagent_line}\n\
              Breakdown: system ~{sys_toks} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}{cache_line}\n\
              Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%) · history: {compacted}{prune_note}",
             budget.context_window,

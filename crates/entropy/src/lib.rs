@@ -42,6 +42,7 @@ pub use chat::{
 pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
 pub use config::{
     CustomToolConfig, EntropyConfig, McpServerConfig, ProfileConfig, ResolvedEndpointConfig,
+    SubagentConfig,
 };
 pub use context::{ContextBudget, PruneReport, PruneState};
 pub use edit::{EditOutcome, EditSpec, MatchStrategy, apply_edit, apply_multi_edit, unified_diff};
