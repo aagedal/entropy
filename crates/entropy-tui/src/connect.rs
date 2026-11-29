@@ -505,7 +505,8 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 reachable: true,
                 connecting: false,
                 startup_warning: Some(format!(
-                    "Connected to {label} ({base}), but no model is loaded yet. Load a model and press Alt+M (or `/provider` to switch to an API model)."
+                    "Connected to {label} ({base}), but no model is loaded yet. Load a model and press {} (or `/provider` to switch to an API model).",
+                    crate::ui::ALT_M_LABEL,
                 )),
             };
         }
@@ -526,10 +527,10 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         api_key_env: None,
         reachable: false,
         connecting: false,
-        startup_warning: Some(
-            "No local model server detected (probed :8787, :8080, :1234, :11434, :8000). Start a local server and run `/connect`, or press Alt+P (`/provider`) to use an API provider."
-                .into(),
-        ),
+        startup_warning: Some(format!(
+            "No local model server detected (probed :8787, :8080, :1234, :11434, :8000). Start a local server and run `/connect`, or press {} (`/provider`) to use an API provider.",
+            crate::ui::ALT_P_LABEL,
+        )),
     }
 }
 
@@ -595,7 +596,8 @@ async fn finalize_connection(
                 ))
             } else {
                 Some(format!(
-                    "Server at {base_url} is unreachable ({err:#}). Start it, run `/connect` to scan local servers, or press Alt+P (`/provider`)."
+                    "Server at {base_url} is unreachable ({err:#}). Start it, run `/connect` to scan local servers, or press {} (`/provider`).",
+                    crate::ui::ALT_P_LABEL,
                 ))
             };
             Connection {
