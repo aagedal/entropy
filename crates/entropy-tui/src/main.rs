@@ -1176,6 +1176,13 @@ fn handle_key_event(
                 state.composer.history_next();
             }
         }
+        KeyCode::F(1) => {
+            state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+        }
+        KeyCode::Char('?') if state.composer.text.is_empty() => {
+            state.last_esc_tick = None;
+            state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+        }
         KeyCode::Char(ch) => {
             state.last_esc_tick = None;
             state.composer.insert_char(ch);
@@ -1220,11 +1227,37 @@ fn handle_overlay_key(
     }
 
     match &mut overlay {
-        Overlay::Help | Overlay::Mcp => {
+        Overlay::Help => match key.code {
+            KeyCode::Enter | KeyCode::Char('q') => return,
+            KeyCode::Char('?') | KeyCode::F(1) => {
+                state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+                return;
+            }
+            _ => {}
+        },
+        Overlay::Mcp => {
             if matches!(key.code, KeyCode::Enter | KeyCode::Char('q')) {
                 return;
             }
         }
+        Overlay::Shortcuts { scroll } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *scroll = scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *scroll = scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                *scroll = scroll.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                *scroll = scroll.saturating_add(10);
+            }
+            KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1) => {
+                return;
+            }
+            _ => {}
+        },
         Overlay::Agents { selected, detail } => {
             let total = state.subagent_order.len();
             if let Some(view) = detail.as_mut() {

@@ -240,6 +240,9 @@ pub enum Overlay {
         selected: usize,
     },
     Mcp,
+    Shortcuts {
+        scroll: usize,
+    },
     Help,
 }
 
@@ -598,7 +601,8 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("config", "[save|project|show]", "Save defaults globally or pin provider/model to .entropy/config.toml", false),
     ("skills", "", "Browse discovered SKILL.md skills", false),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
-    ("help", "", "Show commands and keybindings", false),
+    ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
+    ("help", "", "Show slash commands", false),
     ("quit", "", "Exit Entropy", false),
 ];
 
@@ -1653,8 +1657,12 @@ impl AppState {
         };
 
         match cmd {
-            "help" | "?" => {
+            "help" => {
                 self.overlay = Some(Overlay::Help);
+                CommandAction::None
+            }
+            "keys" | "shortcuts" | "keybindings" | "?" => {
+                self.overlay = Some(Overlay::Shortcuts { scroll: 0 });
                 CommandAction::None
             }
             "plan" => {
