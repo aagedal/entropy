@@ -155,6 +155,55 @@ class ContextBenchTests(unittest.TestCase):
         self.assertIn("920", md)
         self.assertIn("14,200", md)
 
+    def test_s4_isolated_workspace_and_build_mode_commands(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws = run_bench.prepare_s4_workspace(repo_root, tmp_path)
+            ctx_copy = (ws / "crates" / "entropy" / "src" / "context.rs").read_text(encoding="utf-8")
+            self.assertIn(".clamp(0.6, 10.0)", ctx_copy)
+            self.assertIn("seeded bug: modified files not removed from read_set", ctx_copy)
+            # Original repo checkout must remain untouched!
+            ctx_orig = (repo_root / "crates" / "entropy" / "src" / "context.rs").read_text(encoding="utf-8")
+            self.assertIn(".clamp(0.6, 1.6)", ctx_orig)
+
+            # Build-mode commands switch from plan/read-only to writable tools.
+            e_cmd, e_env = run_bench.build_harness_command(
+                "entropy", "fix", "http://127.0.0.1:9999", "http://127.0.0.1:8787/v1",
+                "gemma-4-12b-it", ws, "entropy", 25, temp_dir=tmp_path, writable=True,
+                cargo_target_dir=tmp_path / "target",
+            )
+            self.assertNotIn("--plan", e_cmd)
+            self.assertEqual(e_env["CARGO_TARGET_DIR"], str(tmp_path / "target"))
+
+            pi_cmd, _ = run_bench.build_harness_command(
+                "pi", "fix", "http://127.0.0.1:9999", "http://127.0.0.1:8787/v1",
+                "gemma-4-12b-it", ws, "entropy", 25, temp_dir=tmp_path, writable=True,
+                context_window=65536,
+            )
+            self.assertIn("read,bash,edit,write", pi_cmd)
+            models_cfg = json.loads((tmp_path / "pi-agent" / "models.json").read_text(encoding="utf-8"))
+            self.assertEqual(models_cfg["providers"]["bench"]["models"][0]["contextWindow"], 65536)
+
+            oc_cmd, _ = run_bench.build_harness_command(
+                "opencode", "fix", "http://127.0.0.1:9999", "http://127.0.0.1:8787/v1",
+                "gemma-4-12b-it", ws, "entropy", 25, temp_dir=tmp_path, writable=True,
+            )
+            self.assertIn("build", oc_cmd)
+            self.assertIn("--auto", oc_cmd)
+
+            s4_row = run_bench.summarize_trace(
+                [{"model": "gemma-4-12b-it", "prompt_tokens": 950, "completion_tokens": 120, "cached_tokens": 700, "tool_count": 7, "tools_chars": 2800, "system_chars": 950}],
+                harness="entropy",
+                scenario="S4-multi-turn-fix",
+                verified=True,
+                verify_note="pass",
+                elapsed_s=12.5,
+            )
+            md = run_bench.render_markdown_report([s4_row])
+            self.assertIn("| Verified |", md)
+            self.assertIn("| PASS |", md)
+
 
 if __name__ == "__main__":
     unittest.main()

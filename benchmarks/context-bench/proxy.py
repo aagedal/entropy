@@ -49,6 +49,7 @@ def analyze_request_payload(protocol: str, body: dict[str, Any], raw_bytes_len: 
     system_chars = 0
     message_count = 0
     messages_chars = 0
+    raw_body_str = json.dumps(body, ensure_ascii=False)
 
     if protocol == "anthropic-messages":
         sys_val = body.get("system")
@@ -87,6 +88,20 @@ def analyze_request_payload(protocol: str, body: dict[str, Any], raw_bytes_len: 
             message_count = len(non_sys)
             messages_chars = len(json.dumps(non_sys, ensure_ascii=False))
 
+    has_pruned_stubs = False
+    has_compaction = False
+    for m in (body.get("messages") or body.get("input") or []):
+        if not isinstance(m, dict):
+            continue
+        mc = m.get("content")
+        text = mc if isinstance(mc, str) else ""
+        if isinstance(mc, list) and mc and isinstance(mc[0], dict):
+            text = str(mc[0].get("text") or mc[0].get("content") or "")
+        if text.startswith("[Earlier tool output pruned") or text.startswith("[Pruned tool output:"):
+            has_pruned_stubs = True
+        if text.startswith("[Conversation summary of earlier turns"):
+            has_compaction = True
+
     return {
         "protocol": protocol,
         "model": model,
@@ -97,6 +112,8 @@ def analyze_request_payload(protocol: str, body: dict[str, Any], raw_bytes_len: 
         "message_count": message_count,
         "messages_chars": messages_chars,
         "total_request_bytes": raw_bytes_len,
+        "has_pruned_stubs": has_pruned_stubs,
+        "has_compaction": has_compaction,
     }
 
 
@@ -167,7 +184,11 @@ def _merge_usage_object(protocol: str, obj: dict[str, Any], usage: dict[str, int
         elif isinstance(obj.get("usage"), dict):
             _merge_usage_fields(protocol, obj["usage"], usage)
     elif protocol == "openai-responses":
-        resp = obj.get("response") if obj.get("type") == "response.completed" else obj
+        resp = (
+            obj.get("response")
+            if obj.get("type") in ("response.completed", "response.incomplete")
+            else obj
+        )
         if isinstance(resp, dict) and isinstance(resp.get("usage"), dict):
             _merge_usage_fields(protocol, resp["usage"], usage)
     else:
@@ -302,6 +323,7 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                     decoded = json.loads(raw_body.decode("utf-8"))
                     if isinstance(decoded, dict):
                         parsed_body = decoded
+                        mut: dict[str, Any] | None = None
                         # Ensure OpenAI Chat Completions streaming reports final `usage` chunk.
                         if (
                             state.force_include_usage
@@ -311,6 +333,46 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                         ):
                             mut = dict(decoded)
                             mut["stream_options"] = {"include_usage": True}
+                        # llama-server's `/v1/messages` shim forwards multi-block `system` arrays and
+                        # mid-conversation `role: "system"` messages (emitted by Claude Code v2.1+)
+                        # verbatim, triggering Qwen/Gemma Jinja `System message must be at the beginning`
+                        # 500 errors. Fold them into a single top-level `system` string for local
+                        # servers only (after exact raw payload stats have been recorded).
+                        if (
+                            protocol == "anthropic-messages"
+                            and "anthropic.com" not in state.upstream_url.lower()
+                        ):
+                            sys_parts: list[str] = []
+                            sys_val = decoded.get("system")
+                            if isinstance(sys_val, str) and sys_val:
+                                sys_parts.append(sys_val)
+                            elif isinstance(sys_val, list):
+                                for b in sys_val:
+                                    if isinstance(b, dict) and b.get("text"):
+                                        sys_parts.append(str(b["text"]))
+                            msgs = decoded.get("messages")
+                            cleaned_msgs: list[Any] = []
+                            moved_mid_sys = False
+                            if isinstance(msgs, list):
+                                for m in msgs:
+                                    if isinstance(m, dict) and m.get("role") in ("system", "developer"):
+                                        moved_mid_sys = True
+                                        mc = m.get("content")
+                                        if isinstance(mc, str) and mc:
+                                            sys_parts.append(mc)
+                                        elif isinstance(mc, list):
+                                            for b in mc:
+                                                if isinstance(b, dict) and b.get("text"):
+                                                    sys_parts.append(str(b["text"]))
+                                    else:
+                                        cleaned_msgs.append(m)
+                            if moved_mid_sys or (isinstance(sys_val, list) and len(sys_parts) > 1):
+                                mut = dict(mut or decoded)
+                                if sys_parts:
+                                    mut["system"] = "\n\n".join(sys_parts)
+                                if moved_mid_sys:
+                                    mut["messages"] = cleaned_msgs
+                        if mut is not None:
                             forward_body = json.dumps(mut).encode("utf-8")
                 except json.JSONDecodeError:
                     parsed_body = None
@@ -407,11 +469,14 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
             skip_headers = {"host", "content-length", "connection", "accept-encoding", "transfer-encoding"}
             if state.upstream_api_key:
                 skip_headers.add("authorization")
+                skip_headers.add("x-api-key")
             out_headers = {k: v for k, v in self.headers.items() if k.lower() not in skip_headers}
             out_headers["Host"] = state.parsed.netloc
             out_headers["Accept-Encoding"] = "identity"
             if state.upstream_api_key:
                 out_headers["Authorization"] = f"Bearer {state.upstream_api_key}"
+                if protocol == "anthropic-messages":
+                    out_headers["x-api-key"] = state.upstream_api_key
             if method == "POST":
                 out_headers["Content-Length"] = str(len(forward_body))
 
@@ -438,7 +503,7 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
 
                 if is_sse:
                     while True:
-                        chunk = resp.read(4096)
+                        chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
                         if not chunk:
                             break
                         if ttft_ms is None:
@@ -467,13 +532,18 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                     meta["latency_ms"] = latency_ms
                     meta["timestamp_ms"] = int(time.time() * 1000)
                     state.record(meta)
+            except (BrokenPipeError, ConnectionResetError):
+                return
             except Exception as exc:
                 err_bytes = json.dumps({"error": {"message": f"proxy error: {exc}"}}).encode()
-                self.send_response(502)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(err_bytes)))
-                self.end_headers()
-                self.wfile.write(err_bytes)
+                try:
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_bytes)))
+                    self.end_headers()
+                    self.wfile.write(err_bytes)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             finally:
                 conn.close()
 
