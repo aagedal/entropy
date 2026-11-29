@@ -74,6 +74,9 @@ const SENSITIVE_HOME_RELPATHS: &[&str] = &[
     ".gnupg",
     ".kube",
     ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
     ".config/gh",
     ".config/gcloud",
     ".docker",
@@ -336,12 +339,16 @@ pub fn build_linux_bwrap_args(
         "/tmp".into(),
     ];
 
-    // Mask sensitive credential directories with empty tmpfs mounts if present.
+    // Mask sensitive credential directories with empty tmpfs mounts and files with `/dev/null`.
     if let Some(home) = home_dir {
         for rel in SENSITIVE_HOME_RELPATHS {
             let p = home.join(rel);
             if p.is_dir() {
                 args.push("--tmpfs".into());
+                args.push(p.display().to_string());
+            } else if p.is_file() {
+                args.push("--ro-bind".into());
+                args.push("/dev/null".into());
                 args.push(p.display().to_string());
             }
         }
@@ -419,5 +426,33 @@ mod tests {
 
         let online = build_linux_bwrap_args(ws, None, "/bin/sh", "cargo test", true);
         assert!(!online.contains(&"--unshare-net".to_string()));
+    }
+
+    #[test]
+    fn bwrap_masks_both_credential_dirs_and_files() {
+        let dir = std::env::temp_dir().join(format!("entropy-bwrap-mask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ssh = dir.join(".ssh");
+        let netrc = dir.join(".netrc");
+        let git_creds = dir.join(".git-credentials");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(&netrc, "machine example.com password secret\n").unwrap();
+        std::fs::write(&git_creds, "https://user:token@github.com\n").unwrap();
+
+        let ws = dir.join("project");
+        let args = build_linux_bwrap_args(&ws, Some(&dir), "/bin/sh", "ls", false);
+
+        // Directory `.ssh` is masked with `--tmpfs`.
+        let ssh_pos = args.iter().position(|a| a == &ssh.display().to_string()).unwrap();
+        assert_eq!(args[ssh_pos - 1], "--tmpfs");
+
+        // Regular files `.netrc` and `.git-credentials` are masked with `--ro-bind /dev/null <path>`.
+        for file in [&netrc, &git_creds] {
+            let pos = args.iter().position(|a| a == &file.display().to_string()).unwrap();
+            assert_eq!(args[pos - 1], "/dev/null");
+            assert_eq!(args[pos - 2], "--ro-bind");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

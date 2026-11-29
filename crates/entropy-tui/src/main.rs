@@ -376,6 +376,7 @@ async fn run_headless(
         Some(sessions.clone()),
         None,
         None,
+        true,
     )?;
 
     let res = run_turn(
@@ -409,6 +410,7 @@ fn build_turn_config(
     sessions: Option<Arc<SessionManager>>,
     checkpoint: Option<Arc<CheckpointRecorder>>,
     subagent_tx: Option<mpsc::UnboundedSender<TuiEvent>>,
+    non_interactive: bool,
 ) -> anyhow::Result<TurnConfig> {
     let folders = vec![WorkspaceFolder {
         path: workspace_root.clone(),
@@ -484,6 +486,8 @@ fn build_turn_config(
         system_prompt: entropy::prompt::build(&prompt_cfg),
         workspace,
         approvals,
+        approval_rules: config.permissions.clone(),
+        non_interactive,
         subagents,
         extra_tools,
         max_steps: MAX_STEPS,
@@ -949,6 +953,9 @@ fn handle_key_event(
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 state.answer_approval(true, false);
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                state.answer_approval_allow_prefix();
             }
             KeyCode::Char('a') | KeyCode::Char('A') => {
                 state.answer_approval(true, true);
@@ -2021,6 +2028,7 @@ fn submit_user_message(
         Some(state.sessions.clone()),
         Some(checkpoint.clone()),
         Some(tx.clone()),
+        false,
     ) {
         Ok(cfg) => cfg,
         Err(e) => {

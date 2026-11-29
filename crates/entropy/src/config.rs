@@ -11,6 +11,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::approval::ApprovalRules;
 use crate::engine::ApprovalPolicy;
 use crate::models::{ReasoningEffort, WireProtocol, find_provider_preset, normalize_base_url};
 use crate::sandbox::SandboxMode;
@@ -117,6 +118,9 @@ pub struct EntropyConfig {
     /// `"commands"`, `"everything"`, or `"never"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<String>,
+    /// Granular command/tool allow & deny rules (`[permissions]`).
+    #[serde(default, skip_serializing_if = "ApprovalRules::is_default")]
+    pub permissions: ApprovalRules,
     /// Built-in OS shell sandbox mode: `"off"`, `"workspace"`, or `"workspace-net"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
@@ -234,6 +238,7 @@ impl EntropyConfig {
         if other.approvals.is_some() {
             self.approvals = other.approvals;
         }
+        self.permissions.merge(other.permissions);
         if other.sandbox.is_some() {
             self.sandbox = other.sandbox;
         }
@@ -447,6 +452,10 @@ provider = "anthropic"
 model = "claude-sonnet-4-5"
 reasoning_effort = "high"
 
+[permissions]
+allow_commands = ["just test"]
+deny_commands = ["kubectl delete"]
+
 [mcp.docs]
 command = "npx"
 args = ["-y", "@example/docs-mcp"]
@@ -464,6 +473,8 @@ command = "cargo clippy"
         assert_eq!(cfg.profiles.len(), 2);
         assert_eq!(cfg.mcp.len(), 1);
         assert_eq!(cfg.tools.len(), 1);
+        assert_eq!(cfg.permissions.allow_commands, vec!["just test"]);
+        assert_eq!(cfg.permissions.deny_commands, vec!["kubectl delete"]);
 
         let proj = EntropyConfig {
             profile: Some("claude".into()),

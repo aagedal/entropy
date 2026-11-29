@@ -10,6 +10,7 @@
 //! - [`engine`]: Streaming OpenAI-compatible turn loop with mid-turn steering (`steer`),
 //!   interactive tool approvals, and pluggable read-only sub-agents.
 
+pub mod approval;
 pub mod attachments;
 pub mod chat;
 pub mod checkpoint;
@@ -28,6 +29,10 @@ pub mod subagent;
 pub mod tools;
 pub mod wire;
 
+pub use approval::{
+    ApprovalDecision, ApprovalRules, extract_bash_command, has_shell_metacharacters,
+    matches_command_prefix, suggest_command_prefix,
+};
 pub use attachments::{ImageAttachment, MAX_IMAGES_PER_MESSAGE, build_user_message};
 pub use chat::{
     Chat, ChatStore, ChatSummary, Compaction, SubagentMeta, project_id_for_path,
