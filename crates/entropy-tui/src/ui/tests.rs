@@ -1,0 +1,310 @@
+use super::*;
+use super::format::*;
+use crate::connect::Connection;
+use crate::state::{
+    ActiveSubagent, AgentDetailView, Overlay, PendingApproval, WorkspaceCapabilities,
+};
+use entropy::{ApprovalPolicy, Chat, ChatStore, ModelInfo};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use serde_json::json;
+
+#[test]
+fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-ui-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({ "role": "user", "content": "Fix the greeting in src/lib.rs" }));
+    chat.messages.push(json!({
+        "role": "assistant",
+        "reasoning": "Let me inspect and update the file.",
+        "content": "Updating `src/lib.rs` now.",
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "edit", "arguments": "{\"path\":\"src/lib.rs\"}" }
+        }]
+    }));
+    chat.messages.push(json!({
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-old\n+new"
+    }));
+
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8787/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: vec![ModelInfo {
+            id: "qwen3-coder".into(),
+            context_window: Some(65_536),
+        }],
+        source_label: "Agent Superviser".into(),
+        profile: None,
+        provider: Some("superviser".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.git = Some(entropy::GitSummary {
+        branch: "main".into(),
+        detached: false,
+        upstream: Some("origin/main".into()),
+        dirty: 2,
+        ahead: 0,
+        behind: 0,
+    });
+    state.usage_used = 12_400;
+    state.pending_approval = Some(PendingApproval {
+        chat: state.chat.id.clone(),
+        call: "call_2".into(),
+        name: "bash".into(),
+        arguments: r#"{"command":"cargo test"}"#.into(),
+    });
+    state.subagent_order.push("sub_1".into());
+    state.active_subagents.insert(
+        "sub_1".into(),
+        ActiveSubagent {
+            id: "sub_1".into(),
+            child_chat_id: None,
+            role: "Explore".into(),
+            title: "Find tests".into(),
+            prompt: "Locate all test modules".into(),
+            model: "qwen3-coder".into(),
+            status: "running".into(),
+            started_at: None,
+            elapsed_ms: 1_200,
+            tokens: 1_500,
+            steps: vec![crate::state::SubagentStep {
+                step_id: "s1".into(),
+                verb: "Search".into(),
+                subject: "tests/".into(),
+                status: "done".into(),
+                output: "tests/basic.rs".into(),
+            }],
+            live_text: None,
+            result: None,
+        },
+    );
+
+    let backend = TestBackend::new(100, 38);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &state)).unwrap();
+
+    let buf = terminal.backend().buffer().clone();
+    let rows: Vec<String> = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    let screen = rows.join("\n");
+
+    assert!(screen.contains("ENTROPY"), "header missing brand:\n{screen}");
+    assert!(screen.contains("qwen3-coder"), "header missing model:\n{screen}");
+    assert!(screen.contains("Tool Approval Required"), "approval bar missing:\n{screen}");
+    assert!(screen.contains("cargo test"), "approval command missing:\n{screen}");
+    assert!(screen.contains("1 agent") && screen.contains("Ctrl+A /agents"), "compact subagent pill missing:\n{screen}");
+
+    // Verify footer telemetry chip renders cleanly when idle on a wide terminal.
+    state.busy = false;
+    state.pending_approval = None;
+    let metrics = entropy::TurnMetrics {
+        steps: 2,
+        tool_calls: 1,
+        elapsed_ms: 3_800,
+        llm_ms: 3_100,
+        tool_ms: 700,
+        prompt_tokens: 8_000,
+        completion_tokens: 200,
+        cached_tokens: 6_000,
+        cache_write_tokens: 0,
+        estimated_cost_usd: Some(0.015),
+    };
+    state.session_metrics.accumulate(&metrics);
+    state.last_turn_metrics = Some(metrics);
+    // Verify compact footer telemetry chip on 100-col terminal and full breakdown on 140-col.
+    terminal.draw(|f| draw(f, &state)).unwrap();
+    let foot_buf = terminal.backend().buffer().clone();
+    let foot_screen: String = (0..foot_buf.area.height)
+        .map(|y| (0..foot_buf.area.width).map(|x| foot_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        foot_screen.contains("3.8s · $0.015"),
+        "100-col footer missing compact latency/cost chip:\n{foot_screen}"
+    );
+    let mut wide_terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+    wide_terminal.draw(|f| draw(f, &state)).unwrap();
+    let wide_buf = wide_terminal.backend().buffer().clone();
+    let wide_screen: String = (0..wide_buf.area.height)
+        .map(|y| (0..wide_buf.area.width).map(|x| wide_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wide_screen.contains("3.8s (llm 3.1s · tools 700ms) · $0.015"),
+        "140-col footer missing full latency/cost chip:\n{wide_screen}"
+    );
+    state.busy = true;
+
+    // Render Plan mode badge, queued prompt strip, and /provider overlay.
+    state.toggle_plan_mode();
+    state.queued_prompt = Some(crate::state::QueuedPrompt {
+        text: "Explain Cargo.toml".into(),
+        images: Vec::new(),
+    });
+    state.open_providers_overlay();
+    terminal.draw(|f| draw(f, &state)).unwrap();
+    let prov_buf = terminal.backend().buffer().clone();
+    let prov_screen: String = (0..prov_buf.area.height)
+        .map(|y| (0..prov_buf.area.width).map(|x| prov_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(prov_screen.contains("PLAN"), "header missing PLAN badge:\n{prov_screen}");
+    assert!(prov_screen.contains("Queued") && prov_screen.contains("Explain Cargo.toml"), "queued prompt strip missing:\n{prov_screen}");
+    assert!(prov_screen.contains("Providers & Profiles") && prov_screen.contains("OpenRouter"), "provider overlay missing:\n{prov_screen}");
+    state.overlay = None;
+    state.queued_prompt = None;
+    state.toggle_plan_mode();
+
+    // Render /agents overlay list view and detail view with breadcrumb.
+    state.overlay = Some(Overlay::Agents { selected: 0, detail: None });
+    terminal.draw(|f| draw(f, &state)).unwrap();
+    let agents_buf = terminal.backend().buffer().clone();
+    let agents_screen: String = (0..agents_buf.area.height)
+        .map(|y| (0..agents_buf.area.width).map(|x| agents_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(agents_screen.contains("Find tests") && agents_screen.contains("1.5k tok"), "agents list missing:\n{agents_screen}");
+
+    state.overlay = Some(Overlay::Agents {
+        selected: 0,
+        detail: Some(AgentDetailView {
+            index: 0,
+            scroll: 0,
+            expanded_steps: std::collections::HashSet::from([0]),
+            focused_step: 0,
+            expand_all: false,
+        }),
+    });
+    terminal.draw(|f| draw(f, &state)).unwrap();
+    let detail_buf = terminal.backend().buffer().clone();
+    let detail_screen: String = (0..detail_buf.area.height)
+        .map(|y| (0..detail_buf.area.width).map(|x| detail_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(detail_screen.contains("›") && detail_screen.contains("tests/basic.rs"), "agent detail missing breadcrumb/step output:\n{detail_screen}");
+    state.overlay = None;
+
+    // User bubble must be right-aligned; Entropy bubble must be left-aligned.
+    let user_row = rows
+        .iter()
+        .find(|r| r.contains("Fix the greeting"))
+        .expect("user bubble row missing");
+    let user_col = user_row.find("Fix the greeting").unwrap();
+    assert!(
+        user_col > 40,
+        "expected user message on right side, got col {user_col}:\n{user_row}"
+    );
+
+    let bot_row = rows
+        .iter()
+        .find(|r| r.contains("Updating"))
+        .expect("entropy bubble row missing");
+    let bot_col = bot_row.find("Updating").unwrap();
+    assert!(
+        bot_col < 10,
+        "expected entropy message on left side, got col {bot_col}:\n{bot_row}"
+    );
+
+    // Verify offline header state renders "(offline)".
+    state.connection.reachable = false;
+    state.overlay = None;
+    terminal.draw(|f| draw(f, &state)).unwrap();
+    let offline_header: String = (0..terminal.backend().buffer().area.width)
+        .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert!(
+        offline_header.contains("(offline)"),
+        "header missing offline tag: {offline_header}"
+    );
+
+    // Verify slash-command autosuggest popup renders above the composer when typing `/co`.
+    state.pending_approval = None;
+    state.composer.clear();
+    state.composer.insert_str("/co");
+    state.on_composer_edited();
+    terminal.draw(|f| draw(f, &state)).unwrap();
+    let popup_buf = terminal.backend().buffer().clone();
+    let popup_screen: String = (0..popup_buf.area.height)
+        .map(|y| {
+            (0..popup_buf.area.width)
+                .map(|x| popup_buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(popup_screen.contains("Commands"), "slash popup missing:\n{popup_screen}");
+    assert!(popup_screen.contains("/connect"), "slash popup missing /connect:\n{popup_screen}");
+    assert!(popup_screen.contains("/compact"), "slash popup missing /compact:\n{popup_screen}");
+    state.composer.clear();
+
+    // Also render the Keyboard Shortcuts viewer, Help overlay, and narrow terminal cleanly without panics.
+    state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+    terminal.draw(|f| draw(f, &state)).unwrap();
+    let keys_buf = terminal.backend().buffer().clone();
+    let keys_screen: String = (0..keys_buf.area.height)
+        .map(|y| (0..keys_buf.area.width).map(|x| keys_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        keys_screen.contains("Keyboard Shortcuts") && keys_screen.contains("Frequent & Modes"),
+        "shortcuts overlay missing:\n{keys_screen}"
+    );
+
+    state.overlay = Some(Overlay::Help);
+    terminal.draw(|f| draw(f, &state)).unwrap();
+
+    let narrow_backend = TestBackend::new(48, 22);
+    let mut narrow_term = Terminal::new(narrow_backend).unwrap();
+    state.overlay = None;
+    narrow_term.draw(|f| draw(f, &state)).unwrap();
+
+    // Scroll clamping: scrolling up past max_scroll must clamp rather than overshoot.
+    let max = state.max_scroll.get();
+    state.scroll_up(9_999);
+    assert_eq!(state.scroll_from_bottom, max);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sanitizes_tabs_and_ansi_escapes_before_rendering() {
+    assert_eq!(
+        sanitize_terminal_text("     1\t\x1b[32m[workspace]\x1b[0m\r"),
+        "     1  [workspace]"
+    );
+    assert_eq!(
+        sanitize_terminal_text("\x1b]0;title\x07hello\t\x00world"),
+        "hello  world"
+    );
+}

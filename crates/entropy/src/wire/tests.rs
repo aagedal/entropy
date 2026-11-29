@@ -1,0 +1,633 @@
+use super::*;
+use crate::engine::StopReason;
+
+#[test]
+fn translates_anthropic_messages_with_prompt_caching_and_merged_tool_results() {
+    let messages = vec![
+        json!({ "role": "user", "content": "Inspect lib.rs" }),
+        json!({
+            "role": "assistant",
+            "content": "Reading files.",
+            "tool_calls": [
+                { "id": "tu_1", "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"a.rs\"}" } },
+                { "id": "tu_2", "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"b.rs\"}" } }
+            ]
+        }),
+        json!({ "role": "tool", "tool_call_id": "tu_1", "content": "fn a() {}" }),
+        json!({ "role": "tool", "tool_call_id": "tu_2", "content": "Error: missing" }),
+    ];
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a file",
+            "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+        }
+    })];
+
+    let req = build_anthropic_request("claude-sonnet-4-5", "Be concise.", &messages, &tools, true, 4096);
+    assert_eq!(req["system"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(req["tools"][0]["name"], "read");
+    assert_eq!(req["tools"][0]["cache_control"]["type"], "ephemeral");
+
+    // Consecutive tool results must merge into ONE `user` message with ephemeral cache marker on last block.
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 3);
+    assert_eq!(msgs[2]["role"], "user");
+    let results = msgs[2]["content"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["type"], "tool_result");
+    assert_eq!(results[1]["is_error"], true);
+    assert_eq!(results[1]["cache_control"]["type"], "ephemeral");
+}
+
+#[test]
+fn parses_anthropic_sse_text_thinking_tool_use_and_cached_usage() {
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut state = AnthropicStreamState::default();
+
+    let events = [
+        r#"event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":0}}}"#,
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Check Cargo.toml first."}}"#,
+        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Checking now."}}"#,
+        r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}}"#,
+        r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+        r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"Cargo.toml\"}"}}"#,
+        r#"data: {"type":"message_delta","usage":{"output_tokens":45}}"#,
+    ];
+
+    for ev in events {
+        consume_anthropic_sse(ev.as_bytes(), &mut reply, &mut calls, &mut state).unwrap();
+    }
+    assert_eq!(reply.reasoning, "Check Cargo.toml first.");
+    assert_eq!(reply.content, "Checking now.");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "toolu_1");
+    assert_eq!(calls[0].name, "read");
+    assert_eq!(calls[0].arguments, r#"{"path":"Cargo.toml"}"#);
+    let usage = reply.usage.unwrap();
+    assert_eq!(usage.prompt_tokens, 1_000);
+    assert_eq!(usage.completion_tokens, 45);
+    assert_eq!(usage.total_tokens, 1_045);
+}
+
+#[test]
+fn translates_and_parses_openai_responses_api() {
+    let messages = vec![
+        json!({ "role": "user", "content": "Check tests" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{ "id": "fc_1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"cargo test\"}" } }]
+        }),
+        json!({ "role": "tool", "tool_call_id": "fc_1", "content": "ok" }),
+    ];
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run shell",
+            "parameters": { "type": "object", "properties": {} }
+        }
+    })];
+    let req = build_responses_request("gpt-5", "Be brief.", &messages, &tools, true, None);
+    assert_eq!(req["instructions"], "Be brief.");
+    assert_eq!(req["tools"][0]["type"], "function");
+    assert_eq!(req["tools"][0]["name"], "bash");
+    assert_eq!(req["input"][1]["type"], "function_call");
+    assert_eq!(req["input"][2]["type"], "function_call_output");
+    assert_eq!(req["input"][2]["call_id"], "fc_1");
+
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut state = ResponsesStreamState::default();
+    let events = [
+        r#"data: {"type":"response.reasoning_summary_text.delta","delta":"Thinking."}"#,
+        r#"data: {"type":"response.output_text.delta","delta":"All green."}"#,
+        r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"call_9","name":"glob","arguments":""}}"#,
+        r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"pattern\":\"*.rs\"}"}"#,
+        r#"data: {"type":"response.completed","response":{"usage":{"input_tokens":500,"output_tokens":50,"total_tokens":550}}}"#,
+    ];
+    for ev in events {
+        consume_responses_sse(ev.as_bytes(), &mut reply, &mut calls, &mut state).unwrap();
+    }
+    assert_eq!(reply.reasoning, "Thinking.");
+    assert_eq!(reply.content, "All green.");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "call_9");
+    assert_eq!(calls[0].name, "glob");
+    assert_eq!(calls[0].arguments, r#"{"pattern":"*.rs"}"#);
+    assert_eq!(reply.usage.unwrap().total_tokens, 550);
+}
+
+#[test]
+fn repairs_malformed_local_tool_arguments() {
+    // Markdown code fence + trailing comma.
+    let fenced = "```json\n{\"path\": \"src/lib.rs\",}\n```";
+    let repaired = repair_tool_arguments(fenced);
+    let parsed: Value = serde_json::from_str(&repaired).unwrap();
+    assert_eq!(parsed["path"], "src/lib.rs");
+
+    // Double-encoded JSON string.
+    let double = r#""{\"path\":\"Cargo.toml\"}""#;
+    let repaired = repair_tool_arguments(double);
+    let parsed: Value = serde_json::from_str(&repaired).unwrap();
+    assert_eq!(parsed["path"], "Cargo.toml");
+
+    // Raw unescaped newline inside JSON string literal.
+    let raw_nl = "{\"path\": \"a.rs\", \"new_string\": \"fn a() {\n    1\n}\"}";
+    let repaired = repair_tool_arguments(raw_nl);
+    let parsed: Value = serde_json::from_str(&repaired).unwrap();
+    assert_eq!(parsed["new_string"], "fn a() {\n    1\n}");
+
+    // Single missing closing brace.
+    let missing_brace = "{\"path\": \"a.rs\"";
+    let repaired = repair_tool_arguments(missing_brace);
+    let parsed: Value = serde_json::from_str(&repaired).unwrap();
+    assert_eq!(parsed["path"], "a.rs");
+
+    // Non-object JSON is left untouched.
+    assert_eq!(repair_tool_arguments("[1, 2, 3]"), "[1, 2, 3]");
+}
+
+#[test]
+fn extracts_text_embedded_tool_calls_only_for_allowed_tools() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": { "name": "read", "description": "Read", "parameters": {} }
+    })];
+    let text = "Checking file now.\n<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"Cargo.toml\",}}\n</tool_call>";
+    let (cleaned, calls) = extract_text_tool_calls(text, &tools);
+    assert_eq!(cleaned, "Checking file now.");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "read");
+    let parsed: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+    assert_eq!(parsed["path"], "Cargo.toml");
+
+    // Unknown tool names inside prose `<tool_call>` tags must NOT be extracted.
+    let prose = "Example: <tool_call>{\"name\":\"unknown_tool\",\"arguments\":{}}</tool_call>";
+    let (untouched, none) = extract_text_tool_calls(prose, &tools);
+    assert!(none.is_empty());
+    assert_eq!(untouched, prose);
+}
+
+#[test]
+fn classifies_context_overflow_errors_across_providers() {
+    assert!(is_context_overflow_message(
+        "the model server said 400 Bad Request: request (19000 tokens) exceeds the available context size (16384 tokens)"
+    ));
+    assert!(is_context_overflow_message(
+        "the model server said 400 Bad Request: prompt is too long: 210000 tokens > 200000 maximum"
+    ));
+    assert!(is_context_overflow_message(
+        "context_length_exceeded: This model's maximum context length is 128000 tokens"
+    ));
+    assert!(!is_context_overflow_message(
+        "the model server said 401 Unauthorized: invalid api key"
+    ));
+}
+
+#[test]
+fn applies_reasoning_effort_and_preserves_signed_anthropic_thinking_and_cache_stats() {
+    // OpenAI Completions: Off disables thinking; High enables thinking.
+    let off = build_stream_request_with_effort(
+        WireProtocol::OpenAiCompletions,
+        "qwen3-coder",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        ReasoningEffort::Off,
+    );
+    assert_eq!(off["reasoning_effort"], "none");
+    assert_eq!(off["chat_template_kwargs"]["enable_thinking"], false);
+
+    let high = build_stream_request_with_effort(
+        WireProtocol::OpenAiCompletions,
+        "qwen3-coder",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        ReasoningEffort::High,
+    );
+    assert_eq!(high["reasoning_effort"], "high");
+    assert_eq!(high["chat_template_kwargs"]["enable_thinking"], true);
+
+    // Anthropic: High enables thinking budget + expands max_tokens + round-trips signed thinking block.
+    let anth = build_anthropic_request_with_effort(
+        "claude-sonnet-4-5",
+        "sys",
+        &[
+            json!({"role": "user", "content": "check"}),
+            json!({
+                "role": "assistant",
+                "content": "Checking.",
+                "reasoning": "Let me inspect.",
+                "reasoning_signature": "sig_abc123",
+                "tool_calls": [{ "id": "tu_1", "type": "function", "function": { "name": "read", "arguments": "{\"path\":\"a.rs\"}" } }]
+            }),
+            json!({"role": "tool", "tool_call_id": "tu_1", "content": "ok"}),
+        ],
+        &[],
+        true,
+        8_192,
+        ReasoningEffort::High,
+    );
+    assert_eq!(anth["thinking"]["type"], "enabled");
+    assert_eq!(anth["thinking"]["budget_tokens"], 16_384);
+    assert!(anth["max_tokens"].as_u64().unwrap() >= 20_480);
+    let assistant_blocks = anth["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(assistant_blocks[0]["type"], "thinking");
+    assert_eq!(assistant_blocks[0]["signature"], "sig_abc123");
+
+    // Anthropic SSE captures signature_delta and separate cached/cache_write tokens.
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut state = AnthropicStreamState::default();
+    for ev in [
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":800,"cache_creation_input_tokens":200}}}"#,
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Plan."}}"#,
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_part1"}}"#,
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"_part2"}}"#,
+        r#"data: {"type":"message_delta","usage":{"output_tokens":30}}"#,
+    ] {
+        consume_anthropic_sse(ev.as_bytes(), &mut reply, &mut calls, &mut state).unwrap();
+    }
+    assert_eq!(reply.reasoning_signature.as_deref(), Some("sig_part1_part2"));
+    let u = reply.usage.unwrap();
+    assert_eq!(u.prompt_tokens, 1_100);
+    assert_eq!(u.cached_tokens, 800);
+    assert_eq!(u.cache_write_tokens, 200);
+
+    // OpenAI Responses: Medium sets reasoning effort + summary, and parses cached_tokens.
+    let resp_req = build_responses_request_with_effort(
+        "gpt-5",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        true,
+        None,
+        ReasoningEffort::Medium,
+    );
+    assert_eq!(resp_req["reasoning"]["effort"], "medium");
+    assert_eq!(resp_req["reasoning"]["summary"], "auto");
+
+    let mut resp_reply = StreamReply::default();
+    let mut resp_calls = Vec::new();
+    let mut resp_state = ResponsesStreamState::default();
+    consume_responses_sse(
+        br#"data: {"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":50,"total_tokens":1050,"input_tokens_details":{"cached_tokens":750}}}}"#,
+        &mut resp_reply,
+        &mut resp_calls,
+        &mut resp_state,
+    )
+    .unwrap();
+    assert_eq!(resp_reply.usage.unwrap().cached_tokens, 750);
+}
+
+#[tokio::test]
+async fn retries_transient_503_and_enforces_stream_idle_timeout() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Server #1: fails first with 503 + Retry-After: 0, succeeds on retry #2.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for attempt in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = if attempt == 0 {
+                let body = "{\"message\":\"Loading model\"}";
+                format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else {
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered!\"}}]}\n\ndata: [DONE]\n\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            };
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let client = http_client();
+    let endpoint = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "local-model",
+        32_768,
+    );
+    let opts = StreamOptions {
+        max_retries: 2,
+        base_backoff: Duration::from_millis(10),
+        idle_timeout: Duration::from_secs(5),
+    };
+    let mut retries = Vec::new();
+    let mut on_retry = |attempt: usize, _max: usize, _delay: Duration, reason: &str| {
+        retries.push((attempt, reason.to_string()));
+    };
+    let reply = stream_chat_with_options(
+        &client,
+        &endpoint,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Duration::from_millis(50),
+        opts,
+        None,
+        Some(&mut on_retry),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.content, "Recovered!");
+    assert_eq!(retries.len(), 1);
+    assert!(retries[0].1.contains("503"));
+
+    // Server #2: sends 200 SSE headers then stalls forever -> must fail with idle timeout.
+    let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = stall_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+    let stall_endpoint = ModelEndpoint::new(
+        format!("http://{stall_addr}/v1/chat/completions"),
+        "",
+        "local-model",
+        32_768,
+    );
+    let err = stream_chat_with_options(
+        &client,
+        &stall_endpoint,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Duration::from_millis(50),
+        StreamOptions {
+            max_retries: 0,
+            base_backoff: Duration::from_millis(10),
+            idle_timeout: Duration::from_millis(80),
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+}
+
+#[test]
+fn captures_stop_reason_across_anthropic_and_openai_responses() {
+    // Anthropic: end_turn, tool_use, max_tokens, and other.
+    for (raw, expected) in [
+        ("end_turn", StopReason::Stop),
+        ("tool_use", StopReason::ToolCalls),
+        ("max_tokens", StopReason::Length),
+        ("refusal", StopReason::Other("refusal".into())),
+    ] {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = AnthropicStreamState::default();
+        let ev = format!(
+            r#"data: {{"type":"message_delta","delta":{{"stop_reason":"{raw}"}},"usage":{{"output_tokens":42}}}}"#
+        );
+        consume_anthropic_sse(ev.as_bytes(), &mut reply, &mut calls, &mut state).unwrap();
+        assert_eq!(reply.stop_reason, Some(expected));
+    }
+
+    // OpenAI Responses: completed (stop vs tool_calls) and incomplete (max_output_tokens vs content_filter).
+    {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = ResponsesStreamState::default();
+        consume_responses_sse(
+            br#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}"#,
+            &mut reply,
+            &mut calls,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(reply.stop_reason, Some(StopReason::Stop));
+    }
+    {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = ResponsesStreamState::default();
+        consume_responses_sse(
+            br#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"fc_1","name":"read","arguments":"{\"path\":\"a.rs\"}"}}"#,
+            &mut reply,
+            &mut calls,
+            &mut state,
+        )
+        .unwrap();
+        consume_responses_sse(
+            br#"data: {"type":"response.completed","response":{"status":"completed"}}"#,
+            &mut reply,
+            &mut calls,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(reply.stop_reason, Some(StopReason::ToolCalls));
+    }
+    {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = ResponsesStreamState::default();
+        consume_responses_sse(
+            br#"data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":300,"output_tokens":8192,"total_tokens":8492}}}"#,
+            &mut reply,
+            &mut calls,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(reply.stop_reason, Some(StopReason::Length));
+        assert!(reply.is_truncated());
+        assert_eq!(reply.usage.unwrap().total_tokens, 8492);
+    }
+    {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = ResponsesStreamState::default();
+        consume_responses_sse(
+            br#"data: {"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#,
+            &mut reply,
+            &mut calls,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(reply.stop_reason, Some(StopReason::Length));
+    }
+    {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = ResponsesStreamState::default();
+        consume_responses_sse(
+            br#"data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}"#,
+            &mut reply,
+            &mut calls,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(reply.stop_reason, Some(StopReason::Other("content_filter".into())));
+        assert!(!reply.is_truncated());
+    }
+}
+
+#[test]
+fn translates_and_parses_google_gemini_native_api() {
+    let messages = vec![
+        json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "Inspect this screenshot and read Cargo.toml" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw==" } }
+            ]
+        }),
+        json!({
+            "role": "assistant",
+            "content": "Let me inspect Cargo.toml.",
+            "reasoning": "Need workspace metadata first.",
+            "reasoning_signature": "sig_gem_123",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "read", "arguments": r#"{"path":"Cargo.toml"}"# }
+            }]
+        }),
+        json!({
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": "[workspace]\nmembers = []"
+        }),
+    ];
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a file",
+            "parameters": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "path": { "type": "string", "default": "Cargo.toml" }
+                },
+                "required": ["path"]
+            }
+        }
+    })];
+
+    let req = build_gemini_request_with_effort(
+        "You are Entropy.",
+        &messages,
+        &tools,
+        None,
+        None,
+        ReasoningEffort::Medium,
+    );
+    assert_eq!(req["systemInstruction"]["parts"][0]["text"], "You are Entropy.");
+    assert_eq!(req["contents"][0]["role"], "user");
+    assert_eq!(req["contents"][0]["parts"][1]["inlineData"]["mimeType"], "image/png");
+    assert_eq!(req["contents"][1]["role"], "model");
+    assert_eq!(req["contents"][1]["parts"][0]["thought"], true);
+    assert_eq!(req["contents"][1]["parts"][0]["thoughtSignature"], "sig_gem_123");
+    assert_eq!(req["contents"][1]["parts"][2]["functionCall"]["name"], "read");
+    assert_eq!(req["contents"][1]["parts"][2]["thoughtSignature"], "sig_gem_123");
+    assert_eq!(req["contents"][2]["role"], "user");
+    assert_eq!(req["contents"][2]["parts"][0]["functionResponse"]["name"], "read");
+    assert_eq!(req["contents"][2]["parts"][0]["functionResponse"]["id"], "call_1");
+    // Unsupported JSON Schema keywords stripped for Gemini compatibility.
+    let params = &req["tools"][0]["functionDeclarations"][0]["parameters"];
+    assert!(params.get("$schema").is_none());
+    assert!(params.get("additionalProperties").is_none());
+    assert!(params["properties"]["path"].get("default").is_none());
+    assert_eq!(req["generationConfig"]["thinkingConfig"]["thinkingBudget"], 8_192);
+    assert_eq!(req["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
+
+    // Streamed SSE with thought + thoughtSignature + functionCall + cachedContentTokenCount.
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    for ev in [
+        r#"data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Check lib.rs.","thoughtSignature":"sig_out_9"}]}}]}"#,
+        r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Reading lib.rs."},{"functionCall":{"id":"fc_g1","name":"read","args":{"path":"src/lib.rs"}},"thoughtSignature":"sig_out_9"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1200,"candidatesTokenCount":40,"thoughtsTokenCount":60,"totalTokenCount":1300,"cachedContentTokenCount":900}}"#,
+    ] {
+        consume_gemini_sse(ev.as_bytes(), &mut reply, &mut calls).unwrap();
+    }
+    assert_eq!(reply.reasoning, "Check lib.rs.");
+    assert_eq!(reply.reasoning_signature.as_deref(), Some("sig_out_9"));
+    assert_eq!(reply.content, "Reading lib.rs.");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "fc_g1");
+    assert_eq!(calls[0].name, "read");
+    assert_eq!(calls[0].arguments, r#"{"path":"src/lib.rs"}"#);
+    assert_eq!(reply.stop_reason, Some(StopReason::ToolCalls));
+    let usage = reply.usage.unwrap();
+    assert_eq!(usage.prompt_tokens, 1200);
+    assert_eq!(usage.completion_tokens, 100);
+    assert_eq!(usage.cached_tokens, 900);
+
+    // MAX_TOKENS truncation maps to StopReason::Length and non-streaming text extracts cleanly.
+    let mut trunc = StreamReply::default();
+    let mut trunc_calls = Vec::new();
+    consume_gemini_sse(
+        br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]},"finishReason":"MAX_TOKENS"}]}"#,
+        &mut trunc,
+        &mut trunc_calls,
+    )
+    .unwrap();
+    assert_eq!(trunc.stop_reason, Some(StopReason::Length));
+    assert!(trunc.is_truncated());
+
+    let non_stream = json!({
+        "candidates": [{
+            "content": {
+                "parts": [
+                    { "thought": true, "text": "hidden thought" },
+                    { "text": "Concise commit title" }
+                ]
+            }
+        }]
+    });
+    assert_eq!(
+        extract_text_response(WireProtocol::GoogleGenAi, &non_stream),
+        "Concise commit title"
+    );
+}
+
+#[test]
+fn resolves_google_gemini_stream_and_non_stream_urls() {
+    let ep = ModelEndpoint::new(
+        "https://generativelanguage.googleapis.com/v1beta",
+        "key",
+        "models/gemini-2.5-pro",
+        1_048_576,
+    );
+    assert_eq!(ep.wire_protocol(), WireProtocol::GoogleGenAi);
+    assert_eq!(
+        resolve_request_url(&ep, WireProtocol::GoogleGenAi, true),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(
+        resolve_request_url(&ep, WireProtocol::GoogleGenAi, false),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+    );
+}

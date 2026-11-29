@@ -1,0 +1,395 @@
+//! Google Gemini Native API (`/v1beta/models/{model}:streamGenerateContent`) translation and SSE parsing.
+
+use std::collections::HashMap;
+
+use anyhow::bail;
+use serde_json::{Value, json};
+
+use crate::engine::{StopReason, StreamReply, ToolCall};
+use crate::models::ReasoningEffort;
+use super::{parse_data_image_url, update_usage_with_cache};
+
+pub fn build_gemini_request(
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_output_tokens: Option<u32>,
+    temperature: Option<f32>,
+) -> Value {
+    build_gemini_request_with_effort(
+        system_prompt,
+        messages,
+        tools,
+        max_output_tokens,
+        temperature,
+        ReasoningEffort::Auto,
+    )
+}
+
+pub fn build_gemini_request_with_effort(
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_output_tokens: Option<u32>,
+    temperature: Option<f32>,
+    reasoning_effort: ReasoningEffort,
+) -> Value {
+    // Map `tool_call_id -> tool_name` so `role: "tool"` messages always emit the required
+    // `functionResponse.name` field.
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    for msg in messages {
+        if msg["role"].as_str() == Some("assistant")
+            && let Some(calls) = msg["tool_calls"].as_array()
+        {
+            for call in calls {
+                if let (Some(id), Some(name)) =
+                    (call["id"].as_str(), call["function"]["name"].as_str())
+                {
+                    call_names.insert(id.to_string(), name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut contents: Vec<Value> = Vec::new();
+    for msg in messages {
+        let role = msg["role"].as_str().unwrap_or("");
+        match role {
+            "user" => {
+                let parts = translate_gemini_user_parts(&msg["content"]);
+                if !parts.is_empty() {
+                    push_or_merge_gemini_turn(&mut contents, "user", parts);
+                }
+            }
+            "assistant" => {
+                let mut parts: Vec<Value> = Vec::new();
+                let sig = msg["reasoning_signature"]
+                    .as_str()
+                    .filter(|s| !s.is_empty());
+                if let Some(thinking) = msg["reasoning"].as_str()
+                    && !thinking.is_empty()
+                    && let Some(sig) = sig
+                {
+                    parts.push(json!({
+                        "thought": true,
+                        "text": thinking,
+                        "thoughtSignature": sig,
+                    }));
+                }
+                if let Some(text) = msg["content"].as_str()
+                    && !text.is_empty()
+                {
+                    parts.push(json!({ "text": text }));
+                }
+                if let Some(calls) = msg["tool_calls"].as_array() {
+                    for (idx, call) in calls.iter().enumerate() {
+                        let name = call["function"]["name"].as_str().unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
+                        let args: Value = serde_json::from_str::<Value>(raw_args)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}));
+                        let mut fc = json!({
+                            "name": name,
+                            "args": args,
+                        });
+                        if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
+                            fc["id"] = json!(id);
+                        }
+                        let mut part = json!({ "functionCall": fc });
+                        // Gemini 2.5/3 requires the turn's `thoughtSignature` echoed on the
+                        // first functionCall part when continuing multi-turn thinking + tools.
+                        if idx == 0
+                            && let Some(sig) = sig
+                        {
+                            part["thoughtSignature"] = json!(sig);
+                        }
+                        parts.push(part);
+                    }
+                }
+                if !parts.is_empty() {
+                    push_or_merge_gemini_turn(&mut contents, "model", parts);
+                }
+            }
+            "tool" => {
+                let call_id = msg["tool_call_id"].as_str().unwrap_or("");
+                let name = call_names
+                    .get(call_id)
+                    .map(String::as_str)
+                    .unwrap_or("tool");
+                let content = msg["content"].as_str().unwrap_or("");
+                let mut fr = json!({
+                    "name": name,
+                    "response": { "output": content },
+                });
+                if !call_id.is_empty() {
+                    fr["id"] = json!(call_id);
+                }
+                push_or_merge_gemini_turn(
+                    &mut contents,
+                    "user",
+                    vec![json!({ "functionResponse": fr })],
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut body = json!({ "contents": contents });
+
+    if !system_prompt.trim().is_empty() {
+        body["systemInstruction"] = json!({
+            "parts": [{ "text": system_prompt }]
+        });
+    }
+
+    if !tools.is_empty() {
+        let decls: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let func = t.get("function").unwrap_or(t);
+                let name = func["name"].as_str()?;
+                let desc = func["description"].as_str().unwrap_or("");
+                let params = func
+                    .get("parameters")
+                    .map(sanitize_gemini_schema)
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                Some(json!({
+                    "name": name,
+                    "description": desc,
+                    "parameters": params,
+                }))
+            })
+            .collect();
+        if !decls.is_empty() {
+            body["tools"] = json!([{ "functionDeclarations": decls }]);
+        }
+    }
+
+    let mut gen_cfg = serde_json::Map::new();
+    if let Some(max) = max_output_tokens {
+        gen_cfg.insert("maxOutputTokens".into(), json!(max));
+    }
+    if let Some(temp) = temperature {
+        gen_cfg.insert("temperature".into(), json!(temp));
+    }
+    match reasoning_effort {
+        ReasoningEffort::Auto => {}
+        ReasoningEffort::Off => {
+            gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingBudget": 0 }));
+        }
+        ReasoningEffort::Low => {
+            gen_cfg.insert(
+                "thinkingConfig".into(),
+                json!({ "thinkingBudget": 2_048, "includeThoughts": true }),
+            );
+        }
+        ReasoningEffort::Medium => {
+            gen_cfg.insert(
+                "thinkingConfig".into(),
+                json!({ "thinkingBudget": 8_192, "includeThoughts": true }),
+            );
+        }
+        ReasoningEffort::High => {
+            gen_cfg.insert(
+                "thinkingConfig".into(),
+                json!({ "thinkingBudget": 24_576, "includeThoughts": true }),
+            );
+        }
+    }
+    if !gen_cfg.is_empty() {
+        body["generationConfig"] = Value::Object(gen_cfg);
+    }
+
+    body
+}
+
+fn translate_gemini_user_parts(content: &Value) -> Vec<Value> {
+    match content {
+        Value::String(s) => {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({ "text": s })]
+            }
+        }
+        Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                match item["type"].as_str().unwrap_or("") {
+                    "text" | "input_text" => {
+                        if let Some(t) = item["text"].as_str()
+                            && !t.is_empty()
+                        {
+                            parts.push(json!({ "text": t }));
+                        }
+                    }
+                    "image_url" | "input_image" => {
+                        let url = item["image_url"]["url"]
+                            .as_str()
+                            .or_else(|| item["image_url"].as_str())
+                            .unwrap_or("");
+                        if let Some((mime_type, data)) = parse_data_image_url(url) {
+                            parts.push(json!({
+                                "inlineData": {
+                                    "mimeType": mime_type,
+                                    "data": data,
+                                }
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            parts
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn push_or_merge_gemini_turn(contents: &mut Vec<Value>, role: &str, mut parts: Vec<Value>) {
+    if let Some(last) = contents.last_mut()
+        && last["role"].as_str() == Some(role)
+        && let Some(arr) = last["parts"].as_array_mut()
+    {
+        arr.append(&mut parts);
+        return;
+    }
+    contents.push(json!({
+        "role": role,
+        "parts": parts,
+    }));
+}
+
+/// Strips JSON Schema keywords that Google's Gemini `functionDeclarations.parameters` validator
+/// rejects (`$schema`, `additionalProperties`, `default`, `$id`, `$defs`, `title`, `const`).
+fn sanitize_gemini_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut clean = serde_json::Map::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "$schema"
+                        | "$id"
+                        | "$defs"
+                        | "definitions"
+                        | "additionalProperties"
+                        | "default"
+                        | "title"
+                        | "const"
+                ) {
+                    continue;
+                }
+                clean.insert(k.clone(), sanitize_gemini_schema(v));
+            }
+            Value::Object(clean)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_gemini_schema).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Consumes one SSE event block emitted by Google Gemini `:streamGenerateContent?alt=sse`.
+pub fn consume_gemini_sse(
+    raw: &[u8],
+    reply: &mut StreamReply,
+    calls: &mut Vec<ToolCall>,
+) -> anyhow::Result<()> {
+    let event = String::from_utf8_lossy(raw);
+    for data in event
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .map(str::trim)
+    {
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let chunk: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if let Some(err) = chunk.get("error") {
+            let msg = err["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| err.to_string());
+            bail!("Gemini stream error: {msg}");
+        }
+
+        if let Some(candidate) = chunk["candidates"].as_array().and_then(|c| c.first()) {
+            if let Some(parts) = candidate["content"]["parts"].as_array() {
+                for part in parts {
+                    if let Some(sig) = part["thoughtSignature"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        reply.reasoning_signature = Some(sig.to_string());
+                    }
+                    if part["thought"].as_bool() == Some(true) {
+                        if let Some(t) = part["text"].as_str() {
+                            reply.reasoning.push_str(t);
+                        }
+                    } else if let Some(t) = part["text"].as_str() {
+                        reply.content.push_str(t);
+                    }
+                    if let Some(fc) = part.get("functionCall").filter(|v| v.is_object()) {
+                        let name = fc["name"].as_str().unwrap_or("").to_string();
+                        if !name.is_empty() {
+                            let id = fc["id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("gemini_call_{}", calls.len()));
+                            let arguments = fc
+                                .get("args")
+                                .filter(|v| !v.is_null())
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "{}".to_string());
+                            calls.push(ToolCall {
+                                id,
+                                name,
+                                arguments,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = candidate["finishReason"]
+                .as_str()
+                .filter(|r| !r.is_empty())
+            {
+                reply.stop_reason = Some(match reason {
+                    "STOP" => {
+                        if !calls.is_empty() {
+                            StopReason::ToolCalls
+                        } else {
+                            StopReason::Stop
+                        }
+                    }
+                    "MAX_TOKENS" => StopReason::Length,
+                    other => StopReason::Other(other.to_ascii_lowercase()),
+                });
+            }
+        }
+
+        if let Some(usage) = chunk.get("usageMetadata").filter(|v| v.is_object()) {
+            let prompt = usage["promptTokenCount"].as_u64().unwrap_or(0);
+            let candidates = usage["candidatesTokenCount"].as_u64().unwrap_or(0);
+            let thoughts = usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
+            let total = usage["totalTokenCount"].as_u64().unwrap_or(0);
+            let completion = if candidates + thoughts > 0 {
+                candidates + thoughts
+            } else {
+                total.saturating_sub(prompt)
+            };
+            let cached = usage["cachedContentTokenCount"].as_u64().unwrap_or(0);
+            update_usage_with_cache(reply, prompt, completion, cached, 0);
+        }
+    }
+    Ok(())
+}
+

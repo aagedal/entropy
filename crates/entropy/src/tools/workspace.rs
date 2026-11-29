@@ -1,0 +1,880 @@
+//! Sandboxed workspace file tools (`read`, `glob`, `grep`, `write`, `edit`, `bash`),
+//! stale-file modification tracking, and batched post-edit checks.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::checkpoint::CheckpointRecorder;
+use crate::edit::{self, EditSpec};
+use super::process::{
+    CommandRunner, DEFAULT_TIMEOUT, MAX_TIMEOUT, OutputCallback, shell_single_quote,
+};
+use super::{
+    MAX_RESULT, PathMapper, WorkspaceFolder, clip, clip_inline, is_offloaded_output_file,
+    offload_if_large, tail_diagnostic,
+};
+
+const POST_EDIT_TAIL_LINES: usize = 30;
+const POST_EDIT_TAIL_CHARS: usize = 2_000;
+const MAX_READ_LINES: usize = 2000;
+const MAX_LINE: usize = 2000;
+const MAX_MATCHES: usize = 200;
+const MAX_LISTED: usize = 500;
+const MAX_READ_FILE: u64 = 16 << 20;
+const MAX_SEARCHED_FILE: u64 = 2 << 20;
+
+/// Lightweight content fingerprint for detecting external modifications between `read` and `edit`/`write`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: usize,
+    hash: u64,
+}
+
+impl FileStamp {
+    fn of(bytes: &[u8]) -> Self {
+        // Fast FNV-1a 64-bit hash — catches same-millisecond external edits without extra deps.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        Self { len: bytes.len(), hash: h }
+    }
+}
+
+/// Thread-safe session tracker recording content fingerprints of files read or written by the agent.
+///
+/// Prevents `edit`/`write` from silently clobbering files that were modified externally (e.g. by
+/// the user, `cargo fmt`, or `git checkout`) after the agent last read them.
+#[derive(Debug, Default)]
+pub struct FileReadTracker {
+    stamps: Mutex<HashMap<PathBuf, FileStamp>>,
+}
+
+impl FileReadTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, canonical_path: &Path, bytes: &[u8]) {
+        self.stamps
+            .lock()
+            .unwrap()
+            .insert(canonical_path.to_path_buf(), FileStamp::of(bytes));
+    }
+
+    /// Returns `false` when `canonical_path` was previously observed in this session and its
+    /// on-disk contents have changed since then.
+    pub fn is_fresh(&self, canonical_path: &Path, current_bytes: &[u8]) -> bool {
+        let guard = self.stamps.lock().unwrap();
+        if let Some(&recorded) = guard.get(canonical_path) {
+            recorded == FileStamp::of(current_bytes)
+        } else {
+            true
+        }
+    }
+
+    /// Updates the recorded stamp from disk if `canonical_path` is already tracked (used after a
+    /// `post-edit` auto-formatter like `rustfmt` reformats an edited file).
+    pub fn refresh_from_disk(&self, canonical_path: &Path) {
+        let mut guard = self.stamps.lock().unwrap();
+        if guard.contains_key(canonical_path)
+            && let Ok(bytes) = std::fs::read(canonical_path)
+        {
+            guard.insert(canonical_path.to_path_buf(), FileStamp::of(&bytes));
+        }
+    }
+
+    pub fn clear(&self) {
+        self.stamps.lock().unwrap().clear();
+    }
+}
+
+/// Optional post-edit checker command (e.g. `cargo check --message-format=short` or `tsc --noEmit`).
+#[derive(Debug, Clone)]
+pub struct PostEditChecker {
+    pub command: String,
+    pub timeout: Duration,
+}
+
+/// The folders the agent works in, and how it may use them.
+pub struct Workspace {
+    /// With symlinks resolved; the first is the main folder.
+    folders: Vec<WorkspaceFolder>,
+    /// Pluggable shell runner; `None` when commands are off.
+    runner: Option<Arc<dyn CommandRunner>>,
+    /// Optional virtual-path mapper (e.g. Linux VM `/workspace` → host path).
+    path_mapper: Option<Arc<dyn PathMapper>>,
+    /// Optional per-turn file checkpoint recorder for `/undo` and turn rewind.
+    checkpoint: Option<Arc<CheckpointRecorder>>,
+    /// Optional post-edit checker executed after successful `write`/`edit` calls.
+    post_edit_check: Option<PostEditChecker>,
+    /// Optional persistent LSP diagnostics manager queried after successful `write`/`edit` calls.
+    lsp: Option<Arc<crate::lsp::LspManager>>,
+    /// Session file-read tracker guarding against clobbering externally modified files.
+    read_tracker: Arc<FileReadTracker>,
+    edits: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Read,
+    Write,
+}
+
+impl Workspace {
+    /// `folders` must exist; the first is the main one.
+    pub fn new(
+        folders: &[WorkspaceFolder],
+        runner: Option<Arc<dyn CommandRunner>>,
+        edits: bool,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(!folders.is_empty(), "a project needs a folder");
+        let folders = folders
+            .iter()
+            .map(|f| {
+                Ok(WorkspaceFolder {
+                    path: std::fs::canonicalize(&f.path)
+                        .map_err(|e| anyhow::anyhow!("{}: {e}", f.path.display()))?,
+                    writable: f.writable,
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Self {
+            folders,
+            runner,
+            path_mapper: None,
+            checkpoint: None,
+            post_edit_check: None,
+            lsp: None,
+            read_tracker: Arc::new(FileReadTracker::new()),
+            edits,
+        })
+    }
+
+    pub fn with_read_tracker(mut self, tracker: Arc<FileReadTracker>) -> Self {
+        self.read_tracker = tracker;
+        self
+    }
+
+    /// Refreshes tracked file stamps from disk for `raw_paths` (call after `post-edit` auto-formatters).
+    pub fn refresh_tracked_paths(&self, raw_paths: &[String]) {
+        for raw in raw_paths {
+            if let Ok(resolved) = self.resolve(raw, Access::Read) {
+                self.read_tracker.refresh_from_disk(&resolved);
+            }
+        }
+    }
+
+    pub fn with_path_mapper(mut self, mapper: Arc<dyn PathMapper>) -> Self {
+        self.path_mapper = Some(mapper);
+        self
+    }
+
+    pub fn with_checkpoint(mut self, checkpoint: Arc<CheckpointRecorder>) -> Self {
+        self.checkpoint = Some(checkpoint);
+        self
+    }
+
+    pub fn with_post_edit_check(mut self, command: impl Into<String>, timeout: Duration) -> Self {
+        let cmd = command.into();
+        if !cmd.trim().is_empty() {
+            self.post_edit_check = Some(PostEditChecker { command: cmd, timeout });
+        }
+        self
+    }
+
+    /// Attaches a persistent [`crate::lsp::LspManager`] for sub-second post-edit diagnostics.
+    pub fn with_lsp(mut self, lsp: Arc<crate::lsp::LspManager>) -> Self {
+        if lsp.is_active() {
+            self.lsp = Some(lsp);
+        }
+        self
+    }
+
+    pub fn main(&self) -> &Path {
+        &self.folders[0].path
+    }
+
+    /// The tools to offer the model, in OpenAI function-calling format.
+    pub fn definitions(&self) -> Vec<Value> {
+        let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": description,
+                    "parameters": {
+                        "type": "object",
+                        "properties": properties,
+                        "required": required
+                    }
+                }
+            })
+        };
+        let mut tools = vec![
+            tool(
+                "read",
+                "Read a text file or list a directory.",
+                json!({
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer", "description": "1-based start line" },
+                    "limit": { "type": "integer", "description": "Max lines (default 2000)" }
+                }),
+                &["path"],
+            ),
+            tool(
+                "glob",
+                "Find files by glob pattern (e.g. `**/*.rs`). Respects .gitignore.",
+                json!({
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string", "description": "Base dir (default: main folder)" }
+                }),
+                &["pattern"],
+            ),
+            tool(
+                "grep",
+                "Regex search across files (`file:line: text`). Respects .gitignore.",
+                json!({
+                    "pattern": { "type": "string", "description": "Regex; `(?i)` for case-insensitive" },
+                    "path": { "type": "string" },
+                    "include": { "type": "string", "description": "File glob filter, e.g. `*.rs`" }
+                }),
+                &["pattern"],
+            ),
+        ];
+        if self.edits {
+            tools.push(tool(
+                "write",
+                "Create or overwrite a file. Prefer `edit` for existing files.",
+                json!({
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                }),
+                &["path", "content"],
+            ));
+            tools.push(tool(
+                "edit",
+                "Replace text in a file (`old_string`/`new_string`, or atomic `edits` list). Read first.",
+                json!({
+                    "path": { "type": "string" },
+                    "old_string": { "type": "string" },
+                    "new_string": { "type": "string" },
+                    "replace_all": { "type": "boolean" },
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "old_string": { "type": "string" },
+                                "new_string": { "type": "string" },
+                                "replace_all": { "type": "boolean" }
+                            },
+                            "required": ["old_string", "new_string"]
+                        }
+                    }
+                }),
+                &["path"],
+            ));
+        }
+        if let Some(runner) = &self.runner {
+            let desc = if runner.is_sandboxed() {
+                format!("Run a sandboxed {} command from the main folder.", runner.shell_description())
+            } else {
+                format!("Run a {} command in the main folder.", runner.shell_description())
+            };
+            tools.push(tool(
+                "bash",
+                &desc,
+                json!({
+                    "command": { "type": "string" },
+                    "timeout": { "type": "integer", "description": "Timeout secs (default 120, max 600)" }
+                }),
+                &["command"],
+            ));
+        }
+        tools
+    }
+
+    /// Runs a tool call; the returned text is what the model reads, errors included.
+    pub async fn run(&self, name: &str, arguments: &str, cancel: watch::Receiver<bool>) -> String {
+        self.run_streaming(name, arguments, cancel, None).await
+    }
+
+    /// Runs a tool call while optionally streaming live output chunks (e.g. for `bash`).
+    pub async fn run_streaming(
+        &self,
+        name: &str,
+        arguments: &str,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> String {
+        self.run_streaming_for_call("", name, arguments, None, cancel, on_output)
+            .await
+    }
+
+    /// Runs a tool call with optional temp-file output offloading capped at `max_inline_chars`.
+    /// When `max_inline_chars` is `Some(cap)` and `call_id` is non-empty, oversized outputs are
+    /// written in full to `<tmp>/entropy-out-<call_id>.txt` and a bounded head/tail + path is returned.
+    pub async fn run_streaming_for_call(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        max_inline_chars: Option<usize>,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> String {
+        self.run_streaming_for_call_opts(
+            call_id,
+            name,
+            arguments,
+            max_inline_chars,
+            false,
+            cancel,
+            on_output,
+        )
+        .await
+    }
+
+    /// Variant of [`Workspace::run_streaming_for_call`] allowing callers (such as `engine::run_turn`)
+    /// to defer `post_edit_check` across contiguous `edit`/`write` calls so project-wide checkers
+    /// run once per edit batch instead of failing noisily mid-refactor.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_streaming_for_call_opts(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        max_inline_chars: Option<usize>,
+        defer_post_edit: bool,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> String {
+        let raw_args = if arguments.trim().is_empty() { "{}" } else { arguments };
+        let parsed = serde_json::from_str::<Value>(raw_args).or_else(|_| {
+            let repaired = crate::wire::repair_tool_arguments(raw_args);
+            serde_json::from_str::<Value>(&repaired)
+        });
+        let args: Value = match parsed {
+            Ok(Value::Object(map)) => Value::Object(map),
+            _ => return format!("Error: the arguments aren't a JSON object: {}", clip(arguments, 200)),
+        };
+        let read_budget = max_inline_chars.unwrap_or(MAX_RESULT);
+        let result = match name {
+            "read" => self.read(&args, read_budget),
+            "glob" => self.glob(&args),
+            "grep" => self.grep(&args),
+            "write" if self.edits => self.write(&args),
+            "edit" if self.edits => self.edit(&args),
+            "bash" if self.runner.is_some() => self.bash(&args, cancel.clone(), on_output).await,
+            _ => Err(format!("there is no tool called `{name}` here")),
+        };
+        match result {
+            Ok(mut text) => {
+                // `read` already enforces the exact line-boundary byte budget with an explicit
+                // continuation header — never middle-chop it with `clip()` or `offload_if_large()`.
+                if name == "read" {
+                    return text;
+                }
+                if !defer_post_edit
+                    && matches!(name, "write" | "edit")
+                    && let Some(tail) = self.run_post_edit_check(&args, cancel).await
+                {
+                    text.push_str(&tail);
+                }
+                if let Some(cap) = max_inline_chars {
+                    if !call_id.is_empty() {
+                        offload_if_large(&text, call_id, cap)
+                    } else {
+                        clip(&text, cap)
+                    }
+                } else {
+                    clip(&text, MAX_RESULT)
+                }
+            }
+            Err(e) => format!("Error: {e}"),
+        }
+    }
+
+    /// Runs the configured LSP diagnostics manager and/or shell `post_edit_check` once for a batch
+    /// of edited paths.
+    pub async fn run_post_edit_check_batch(
+        &self,
+        paths: &[String],
+        cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
+        let mut combined = String::new();
+
+        if let Some(lsp) = &self.lsp {
+            let resolved: Vec<PathBuf> = paths
+                .iter()
+                .filter_map(|raw| self.resolve(raw, Access::Read).ok())
+                .collect();
+            if let Some(lsp_diag) = lsp.diagnostics_for_paths(&resolved, cancel.clone()).await {
+                combined.push_str(&lsp_diag);
+            }
+        }
+
+        if let (Some(checker), Some(runner)) = (self.post_edit_check.as_ref(), self.runner.as_ref()) {
+            let shell_diag = if checker.command.contains("{{path}}") {
+                let mut diags = Vec::new();
+                for raw_path in paths {
+                    let cmd = checker
+                        .command
+                        .replace("{{path}}", &shell_single_quote(raw_path));
+                    if let Some(d) =
+                        exec_post_edit_cmd(runner.as_ref(), &cmd, checker.timeout, cancel.clone())
+                            .await
+                    {
+                        diags.push(d);
+                    }
+                }
+                (!diags.is_empty()).then(|| diags.join("\n"))
+            } else {
+                exec_post_edit_cmd(runner.as_ref(), &checker.command, checker.timeout, cancel).await
+            };
+            if let Some(d) = shell_diag {
+                combined.push_str(&d);
+            }
+        }
+
+        (!combined.is_empty()).then_some(combined)
+    }
+
+    async fn run_post_edit_check(&self, args: &Value, cancel: watch::Receiver<bool>) -> Option<String> {
+        let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+        self.run_post_edit_check_batch(&[raw_path.to_string()], cancel).await
+    }
+
+    /// `path` (relative to the main folder unless absolute) with symlinks resolved, if the
+    /// project lets the agent use it so.
+    fn resolve(&self, path: &str, access: Access) -> Result<PathBuf, String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("no path given".into());
+        }
+        let mapped = self
+            .path_mapper
+            .as_ref()
+            .and_then(|m| m.to_host(Path::new(path)));
+        let path = match mapped {
+            Some(host) => host,
+            None => path.strip_prefix("~/").map_or_else(
+                || PathBuf::from(path),
+                |rest| directories::BaseDirs::new().map_or(PathBuf::from(path), |d| d.home_dir().join(rest)),
+            ),
+        };
+        let joined = if path.is_absolute() { path } else { self.main().join(path) };
+        let real = real_path(&joined).ok_or_else(|| format!("{}: can't resolve it", joined.display()))?;
+        if access == Access::Read && is_offloaded_output_file(&real) {
+            return Ok(real);
+        }
+        let folder = self
+            .folders
+            .iter()
+            .filter(|f| real.starts_with(&f.path))
+            .max_by_key(|f| f.path.as_os_str().len())
+            .ok_or_else(|| format!("{} is outside the project's folders", real.display()))?;
+        if access == Access::Write && !folder.writable {
+            return Err(format!("{} is in a read-only folder of this project", real.display()));
+        }
+        Ok(real)
+    }
+
+    fn show(&self, path: &Path) -> String {
+        match path.strip_prefix(self.main()) {
+            Ok(rest) if rest.as_os_str().is_empty() => ".".into(),
+            Ok(rest) => rest.display().to_string(),
+            Err(_) => path.display().to_string(),
+        }
+    }
+
+    fn read(&self, args: &Value, byte_budget: usize) -> Result<String, String> {
+        let path = self.resolve(str_arg(args, "path")?, Access::Read)?;
+        if path.is_dir() {
+            return self.list(&path);
+        }
+        let shown = self.show(&path);
+        let meta = std::fs::metadata(&path).map_err(|e| format!("{shown}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{shown} is not a regular file"));
+        }
+        if meta.len() > MAX_READ_FILE {
+            return Err(format!("{shown} is too large to read ({} bytes)", meta.len()));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("{shown}: {e}"))?;
+        self.read_tracker.record(&path, &bytes);
+        if bytes[..bytes.len().min(8000)].contains(&0) {
+            return Ok(format!("{shown} is a binary file ({} bytes).", bytes.len()));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.is_empty() {
+            return Ok(format!("[{shown} — 0 lines (empty file)]\n"));
+        }
+        let total = lines.len();
+        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map_or(MAX_READ_LINES, |l| (l as usize).clamp(1, MAX_READ_LINES));
+        if offset > total {
+            return Err(format!("{shown} has only {total} lines"));
+        }
+        let max_end = (offset - 1 + limit).min(total);
+        let num_width = total.to_string().len().max(3);
+        // Reserve headroom for the header line so the full response stays within `byte_budget`.
+        let header_reserve = shown.len() + 128;
+        let body_budget = byte_budget.saturating_sub(header_reserve).max(512);
+
+        let mut body = String::new();
+        let mut end = offset - 1;
+        let mut truncated_by_budget = false;
+
+        for (i, line) in lines[offset - 1..max_end].iter().enumerate() {
+            let line_no = offset + i;
+            let formatted = format!(
+                "{line_no:>num_width$} | {}\n",
+                clip_inline(line, MAX_LINE)
+            );
+            if !body.is_empty() && body.len() + formatted.len() > body_budget {
+                truncated_by_budget = true;
+                break;
+            }
+            body.push_str(&formatted);
+            end = line_no;
+        }
+
+        let header = if truncated_by_budget {
+            let next = end + 1;
+            format!(
+                "[{shown} — lines {offset}–{end} of {total} (truncated at byte budget; call read(path={shown:?}, offset={next}) to continue)]\n"
+            )
+        } else if offset == 1 && end == total {
+            format!("[{shown} — lines 1–{total} of {total} (complete file)]\n")
+        } else if end < total {
+            let next = end + 1;
+            format!(
+                "[{shown} — lines {offset}–{end} of {total} (call read(path={shown:?}, offset={next}) to continue)]\n"
+            )
+        } else {
+            format!("[{shown} — lines {offset}–{end} of {total} (end of file)]\n")
+        };
+
+        let mut out = String::with_capacity(header.len() + body.len());
+        out.push_str(&header);
+        out.push_str(&body);
+        Ok(out)
+    }
+
+    fn list(&self, dir: &Path) -> Result<String, String> {
+        let mut entries: Vec<String> = std::fs::read_dir(dir)
+            .map_err(|e| format!("{}: {e}", self.show(dir)))?
+            .flatten()
+            .map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if e.file_type().is_ok_and(|t| t.is_dir()) { format!("{name}/") } else { name }
+            })
+            .collect();
+        entries.sort();
+        let total = entries.len();
+        entries.truncate(MAX_LISTED);
+        let mut out = format!("{}/ ({total} entries)\n{}\n", self.show(dir), entries.join("\n"));
+        if total > MAX_LISTED {
+            out.push_str(&format!("({} more not shown)\n", total - MAX_LISTED));
+        }
+        Ok(out)
+    }
+
+    fn walk(&self, root: &Path, include: Option<&str>) -> Result<impl Iterator<Item = PathBuf>, String> {
+        let mut builder = ignore::WalkBuilder::new(root);
+        builder
+            .hidden(false)
+            .require_git(false)
+            .filter_entry(|e| e.file_name() != ".git");
+        // Build the include glob matcher separately instead of passing it to `builder.overrides(...)`:
+        // in the `ignore` crate, positive `OverrideBuilder` rules take precedence over `.gitignore`
+        // and would otherwise un-ignore `target/`, `node_modules/`, etc. on patterns like `*`.
+        let matcher = match include {
+            Some(pattern) => {
+                let mut overrides = ignore::overrides::OverrideBuilder::new(root);
+                overrides
+                    .add(pattern)
+                    .map_err(|e| format!("bad pattern {pattern}: {e}"))?;
+                Some(overrides.build().map_err(|e| e.to_string())?)
+            }
+            None => None,
+        };
+        let root_owned = root.to_path_buf();
+        Ok(builder
+            .build()
+            .flatten()
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .map(|e| e.into_path())
+            .filter(move |path| match &matcher {
+                Some(m) => {
+                    let rel = path.strip_prefix(&root_owned).unwrap_or(path);
+                    m.matched(rel, false).is_whitelist()
+                }
+                None => true,
+            }))
+    }
+
+    fn glob(&self, args: &Value) -> Result<String, String> {
+        let pattern = str_arg(args, "pattern")?;
+        let root = self.resolve(args.get("path").and_then(Value::as_str).unwrap_or("."), Access::Read)?;
+        let mut found: Vec<String> = self.walk(&root, Some(pattern))?.map(|p| self.show(&p)).collect();
+        found.sort();
+        if found.is_empty() {
+            return Ok(format!("No files match {pattern}."));
+        }
+        let total = found.len();
+        found.truncate(MAX_MATCHES);
+        let mut out = found.join("\n") + "\n";
+        if total > MAX_MATCHES {
+            out.push_str(&format!("({} more; narrow the pattern)\n", total - MAX_MATCHES));
+        }
+        Ok(out)
+    }
+
+    fn grep(&self, args: &Value) -> Result<String, String> {
+        let pattern = str_arg(args, "pattern")?;
+        let regex = regex::Regex::new(pattern).map_err(|e| format!("bad regular expression: {e}"))?;
+        let root = self.resolve(args.get("path").and_then(Value::as_str).unwrap_or("."), Access::Read)?;
+        let files: Vec<PathBuf> = if root.is_file() {
+            vec![root.clone()]
+        } else {
+            self.walk(&root, args.get("include").and_then(Value::as_str))?.collect()
+        };
+        let mut out = String::new();
+        let mut matches = 0;
+        for file in files {
+            if std::fs::metadata(&file).map_or(true, |m| m.len() > MAX_SEARCHED_FILE) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&file) else { continue };
+            if bytes[..bytes.len().min(8000)].contains(&0) {
+                continue;
+            }
+            for (i, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+                if regex.is_match(line) {
+                    matches += 1;
+                    if matches <= MAX_MATCHES {
+                        out.push_str(&format!("{}:{}: {}\n", self.show(&file), i + 1, clip_inline(line.trim(), 300)));
+                    }
+                }
+            }
+        }
+        if matches == 0 {
+            return Ok(format!("No matches for {pattern}."));
+        }
+        if matches > MAX_MATCHES {
+            out.push_str(&format!("({} more matches; narrow the search)\n", matches - MAX_MATCHES));
+        }
+        Ok(out)
+    }
+
+    fn write(&self, args: &Value) -> Result<String, String> {
+        let path = self.resolve(str_arg(args, "path")?, Access::Write)?;
+        let content = str_arg(args, "content")?;
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{} is a symlink", self.show(&path)));
+        }
+        let existed = path.exists();
+        let before_bytes = existed.then(|| std::fs::read(&path).ok()).flatten();
+        if let Some(bytes) = &before_bytes
+            && !self.read_tracker.is_fresh(&path, bytes)
+        {
+            return Err(format!(
+                "{} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {} first before overwriting.",
+                self.show(&path),
+                self.show(&path),
+            ));
+        }
+        let before = before_bytes.and_then(|b| String::from_utf8(b).ok());
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", self.show(parent)))?;
+        }
+        if let Some(ckpt) = &self.checkpoint {
+            ckpt.record_before_write(&path);
+        }
+        std::fs::write(&path, content).map_err(|e| format!("{}: {e}", self.show(&path)))?;
+        self.read_tracker.record(&path, content.as_bytes());
+        let shown = self.show(&path);
+        let mut msg = format!(
+            "{} {} ({} lines).",
+            if existed { "Replaced" } else { "Created" },
+            shown,
+            content.lines().count()
+        );
+        if let Some(prev) = before {
+            let diff = edit::unified_diff(&shown, &prev, content, 2, 80);
+            if !diff.is_empty() {
+                msg.push_str("\n\n");
+                msg.push_str(&diff);
+            }
+        }
+        Ok(msg)
+    }
+
+    fn edit(&self, args: &Value) -> Result<String, String> {
+        let path = self.resolve(str_arg(args, "path")?, Access::Write)?;
+        let shown = self.show(&path);
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?;
+        if !self.read_tracker.is_fresh(&path, text.as_bytes()) {
+            return Err(format!(
+                "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before editing."
+            ));
+        }
+
+        let outcome = if let Some(raw_edits) = args.get("edits") {
+            let specs: Vec<EditSpec> = serde_json::from_value(raw_edits.clone())
+                .map_err(|e| format!("invalid `edits` array: {e}"))?;
+            edit::apply_multi_edit(&shown, &text, &specs)?
+        } else {
+            let old = str_arg(args, "old_string")?;
+            let new = str_arg(args, "new_string")?;
+            let all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+            edit::apply_edit(&shown, &text, old, new, all)?
+        };
+
+        if let Some(ckpt) = &self.checkpoint {
+            ckpt.record_before_write(&path);
+        }
+        std::fs::write(&path, &outcome.updated).map_err(|e| format!("{shown}: {e}"))?;
+        self.read_tracker.record(&path, outcome.updated.as_bytes());
+        let note = if outcome.strategy == edit::MatchStrategy::Exact {
+            String::new()
+        } else {
+            format!(" [{}]", outcome.strategy.label())
+        };
+        let mut summary = format!(
+            "Edited {shown} ({} replacement{}){note}.",
+            outcome.replacements,
+            if outcome.replacements == 1 { "" } else { "s" }
+        );
+        if !outcome.diff.is_empty() {
+            summary.push_str("\n\n");
+            summary.push_str(&outcome.diff);
+        }
+        Ok(summary)
+    }
+
+    async fn bash(
+        &self,
+        args: &Value,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> Result<String, String> {
+        let command = str_arg(args, "command")?;
+        let timeout = args
+            .get("timeout")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TIMEOUT)
+            .clamp(1, MAX_TIMEOUT);
+        let runner = self
+            .runner
+            .as_ref()
+            .ok_or("commands are turned off for this project")?;
+        let output = runner
+            .run_streaming(command, Duration::from_secs(timeout), cancel, on_output)
+            .await?;
+        Ok(output.format())
+    }
+}
+
+async fn exec_post_edit_cmd(
+    runner: &dyn CommandRunner,
+    cmd: &str,
+    timeout: Duration,
+    cancel: watch::Receiver<bool>,
+) -> Option<String> {
+    match runner.run(cmd, timeout, cancel).await {
+        Ok(out) => {
+            if out.exit_summary == "exit code 0" {
+                None
+            } else {
+                let tail = tail_diagnostic(&out.output, POST_EDIT_TAIL_LINES, POST_EDIT_TAIL_CHARS);
+                if tail.is_empty() {
+                    Some(format!("\n\n[Post-edit check failed ({})]", out.exit_summary))
+                } else {
+                    Some(format!(
+                        "\n\n[Post-edit check failed ({})]:\n{}",
+                        out.exit_summary, tail
+                    ))
+                }
+            }
+        }
+        Err(err) => Some(format!("\n\n[Post-edit check error: {err}]")),
+    }
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("`{key}` is missing"))
+}
+
+/// `path` with symlinks resolved: its nearest existing ancestor resolved, the rest added.
+/// Dangling symlinks are followed iteratively so a link inside the project cannot point
+/// outside it; symlink loops and unresolved `..` climbs return `None`.
+fn real_path(path: &Path) -> Option<PathBuf> {
+    const MAX_SYMLINKS: usize = 40;
+    let mut current = path.to_path_buf();
+    let mut hops = 0usize;
+    'resolve: loop {
+        let mut existing = current.clone();
+        let mut rest = Vec::new();
+        loop {
+            if let Ok(resolved) = std::fs::canonicalize(&existing) {
+                return Some(rest.into_iter().rev().fold(resolved, |p: PathBuf, part| p.join(part)));
+            }
+            if std::fs::symlink_metadata(&existing).is_ok_and(|m| m.file_type().is_symlink()) {
+                hops += 1;
+                if hops > MAX_SYMLINKS {
+                    return None;
+                }
+                let target = std::fs::read_link(&existing).ok()?;
+                let base = if target.is_absolute() {
+                    target
+                } else {
+                    let parent = existing.parent()?;
+                    let resolved_parent = std::fs::canonicalize(parent).ok()?;
+                    lexical_join(&resolved_parent, &target)?
+                };
+                current = rest.into_iter().rev().fold(base, |p: PathBuf, part| p.join(part));
+                continue 'resolve;
+            }
+            match existing.components().next_back()? {
+                std::path::Component::Normal(name) => rest.push(name.to_owned()),
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+            existing = existing.parent()?.to_path_buf();
+        }
+    }
+}
+
+fn lexical_join(base: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut out = base.to_path_buf();
+    for component in rel.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(part) => out.push(part),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+

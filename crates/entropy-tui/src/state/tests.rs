@@ -1,0 +1,448 @@
+use super::*;
+
+fn test_state() -> AppState {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("entropy-tui-state-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p1");
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: vec![ModelInfo {
+            id: "qwen3-coder".into(),
+            context_window: Some(65_536),
+        }],
+        source_label: "test".into(),
+        profile: None,
+        provider: Some("llama-server".into()),
+        wire: WireProtocol::OpenAiCompletions,
+        reasoning_effort: ReasoningEffort::Auto,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        startup_warning: None,
+    };
+    AppState::new(
+        root,
+        store,
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    )
+}
+
+#[test]
+fn composer_handles_utf8_cursor_and_history() {
+    let mut c = Composer::default();
+    c.insert_str("café");
+    c.move_left();
+    c.insert_char('!');
+    assert_eq!(c.text, "caf!é");
+    c.backspace();
+    assert_eq!(c.text, "café");
+
+    let sent = c.take_and_record();
+    assert_eq!(sent, "café");
+    assert!(c.text.is_empty());
+
+    c.history_prev();
+    assert_eq!(c.text, "café");
+    c.history_next();
+    assert!(c.text.is_empty());
+
+    // Multiline cursor movement & word jump.
+    c.insert_str("line one\nsecond line");
+    assert!(c.move_up());
+    assert_eq!(c.cursor_line_col().0, 0);
+    assert!(!c.move_up()); // Already on line 0.
+    assert!(c.move_down());
+    assert_eq!(c.cursor_line_col().0, 1);
+    assert!(!c.move_down()); // Already on last line.
+    c.move_home();
+    c.move_word_right();
+    c.kill_to_end();
+    assert_eq!(c.text, "line one\nsecond");
+}
+
+#[test]
+fn slash_commands_update_state_cleanly() {
+    let mut state = test_state();
+    assert!(matches!(state.handle_slash_command("/approvals never"), CommandAction::None));
+    assert_eq!(state.approvals, ApprovalPolicy::Never);
+
+    assert!(matches!(state.handle_slash_command("/thinking"), CommandAction::None));
+    assert!(state.show_thinking);
+
+    assert!(matches!(state.handle_slash_command("/model gemma-4"), CommandAction::None));
+    assert_eq!(state.connection.model, "gemma-4");
+
+    assert!(matches!(state.handle_slash_command("/help"), CommandAction::None));
+    assert!(matches!(state.overlay, Some(Overlay::Help)));
+
+    assert!(matches!(
+        state.handle_slash_command("/connect"),
+        CommandAction::Connect(ref spec) if spec.url.is_none() && spec.api_key.is_none()
+    ));
+    assert!(matches!(
+        state.handle_slash_command("/connect http://127.0.0.1:1234/v1 sk-abc"),
+        CommandAction::Connect(ref spec)
+            if spec.url.as_deref() == Some("http://127.0.0.1:1234/v1")
+                && spec.api_key.as_deref() == Some("sk-abc")
+    ));
+    assert!(matches!(
+        state.handle_slash_command("/connect openrouter sk-or-test"),
+        CommandAction::Connect(ref spec)
+            if spec.provider.as_deref() == Some("openrouter")
+                && spec.url.as_deref() == Some("https://openrouter.ai/api/v1")
+                && spec.api_key.as_deref() == Some("sk-or-test")
+    ));
+    assert!(matches!(state.handle_slash_command("/provider"), CommandAction::None));
+    assert!(matches!(state.overlay, Some(Overlay::Providers { .. })));
+    state.overlay = None;
+
+    // `/plan` toggles read-only Plan mode and back to Build mode.
+    assert!(!state.plan_mode);
+    assert!(matches!(state.handle_slash_command("/plan"), CommandAction::None));
+    assert!(state.plan_mode && !state.capabilities.edits && !state.capabilities.bash);
+    assert!(matches!(state.handle_slash_command("/build"), CommandAction::None));
+    assert!(!state.plan_mode && state.capabilities.edits && state.capabilities.bash);
+
+    // `/context` emits a local breakdown without error.
+    let before = state.notices.len();
+    assert!(matches!(state.handle_slash_command("/context"), CommandAction::None));
+    assert_eq!(state.notices.len(), before + 1);
+    assert!(state.notices.last().unwrap().text.contains("Thresholds:"));
+
+    // `/config project` pins provider/model into `.entropy/config.toml` without raw secrets.
+    state.connection.api_key = "sk-secret-do-not-write".into();
+    state.connection.provider = Some("openrouter".into());
+    state.connection.api_key_env = Some("OPENROUTER_API_KEY".into());
+    assert!(matches!(state.handle_slash_command("/config project"), CommandAction::None));
+    let proj_raw = std::fs::read_to_string(EntropyConfig::project_path(&state.workspace_root)).unwrap();
+    assert!(proj_raw.contains("provider = \"openrouter\""));
+    assert!(!proj_raw.contains("sk-secret-do-not-write"));
+    assert!(matches!(
+        state.handle_slash_command("/commit Fix bug"),
+        CommandAction::GitCommit { message: Some(ref m) } if m == "Fix bug"
+    ));
+    assert!(matches!(
+        state.handle_slash_command("/commit"),
+        CommandAction::GitCommit { message: None }
+    ));
+    assert!(matches!(state.handle_slash_command("/push"), CommandAction::GitPush));
+    assert!(matches!(
+        state.handle_slash_command("/pr --draft Add TUI"),
+        CommandAction::GitPr { title: Some(ref t), draft: true } if t == "Add TUI"
+    ));
+    assert!(matches!(state.handle_slash_command("/agents"), CommandAction::None));
+    assert!(matches!(state.overlay, Some(Overlay::Agents { detail: None, .. })));
+    assert!(matches!(
+        state.handle_slash_command("/diff --stat"),
+        CommandAction::GitDiff { ref args } if args == &vec!["--stat".to_string()]
+    ));
+    assert!(matches!(state.handle_slash_command("/copy"), CommandAction::CopyLastResponse));
+    assert!(matches!(
+        state.handle_slash_command("/check cargo check --message-format=short"),
+        CommandAction::None
+    ));
+    assert_eq!(
+        state.post_edit_check.as_deref(),
+        Some("cargo check --message-format=short")
+    );
+    assert!(matches!(state.handle_slash_command("/check off"), CommandAction::None));
+    assert!(state.post_edit_check.is_none());
+    assert!(matches!(state.handle_slash_command("/check lsp"), CommandAction::None));
+    assert_eq!(state.post_edit_check.as_deref(), Some("lsp"));
+    assert!(state.lsp_manager.is_some());
+
+    // `/think` sets reasoning effort and shows up in `/context` + `/think ` suggestions.
+    assert!(matches!(state.handle_slash_command("/think high"), CommandAction::None));
+    assert_eq!(state.connection.reasoning_effort, ReasoningEffort::High);
+    state.usage_used = 10_000;
+    state.usage_cached = 8_000;
+    let ctx_text = state.context_breakdown();
+    assert!(ctx_text.contains("think: high"), "{ctx_text}");
+    assert!(ctx_text.contains("80% hit"), "{ctx_text}");
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn undo_and_rewind_restore_checkpoints_and_branch_cleanly() {
+    let mut state = test_state();
+    let file_path = state.workspace_root.join("demo.txt");
+    std::fs::write(&file_path, "v1\n").unwrap();
+
+    state.chat.messages.push(json!({"role": "user", "content": "First turn"}));
+    state.chat.messages.push(json!({"role": "assistant", "content": "First reply"}));
+
+    let rec = entropy::CheckpointRecorder::new(0, "First turn");
+    rec.record_before_write(&file_path);
+    std::fs::write(&file_path, "v2\n").unwrap();
+    state.checkpoints.push(rec.finish().unwrap());
+
+    assert_eq!(state.last_assistant_response().as_deref(), Some("First reply"));
+
+    // `/undo` reverts file to v1.
+    assert!(state.undo_last_checkpoint());
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "v1\n");
+
+    // Rewind fork creates a branch and prefills composer.
+    state.chat.messages.push(json!({"role": "user", "content": "Second turn"}));
+    state.chat.messages.push(json!({"role": "assistant", "content": "Second reply"}));
+    let turns = state.collect_rewind_turns();
+    assert_eq!(turns.len(), 2);
+    assert!(state.rewind_to_turn(turns[1].message_index, false, true));
+    assert_eq!(state.chat.messages.len(), 2);
+    assert_eq!(state.composer.text, "Second turn");
+    assert!(state.chat.parent_id.is_some());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn slash_autosuggest_filters_commands_and_subargs() {
+    let mut state = test_state();
+    state.overlay = None;
+
+    // Typing `/` lists all built-in commands.
+    state.composer.insert_str("/");
+    let all = state.slash_suggestions();
+    assert!(all.len() >= 10);
+
+    // Filtering `/co` prioritizes prefix matches (`/context`, `/connect`, `/compact`, `/config`).
+    state.composer.insert_str("co");
+    let co = state.slash_suggestions();
+    assert!(co.iter().any(|s| s.label == "/connect"));
+    assert!(co.iter().any(|s| s.label == "/compact"));
+    assert!(co.iter().any(|s| s.label == "/context"));
+
+    // Navigating and Tab-completing `/approvals` opens policy sub-suggestions.
+    state.composer.clear();
+    state.composer.insert_str("/app");
+    let chosen = state.apply_slash_suggestion().unwrap();
+    assert_eq!(chosen.insert, "/approvals ");
+    assert!(chosen.needs_more_input);
+    let modes = state.slash_suggestions();
+    assert_eq!(modes.len(), 5);
+    assert!(modes.iter().any(|m| m.insert == "/approvals never"));
+    assert!(modes.iter().any(|m| m.insert == "/approvals reset"));
+
+    // Pressing `[p]` on a pending `bash` approval records its prefix in SessionManager,
+    // and `/approvals reset` clears it.
+    state.pending_approval = Some(PendingApproval {
+        chat: state.chat.id.clone(),
+        call: "c1".into(),
+        name: "bash".into(),
+        arguments: r#"{"command":"cargo fmt --all"}"#.into(),
+    });
+    assert_eq!(
+        state.pending_approval.as_ref().and_then(PendingApproval::suggested_prefix).as_deref(),
+        Some("cargo fmt")
+    );
+    state.answer_approval_allow_prefix();
+    assert_eq!(state.sessions.session_allowed_prefixes(), vec!["cargo fmt"]);
+    assert!(matches!(state.handle_slash_command("/approvals reset"), CommandAction::None));
+    assert!(state.sessions.session_allowed_prefixes().is_empty());
+
+    // Sub-suggestions for `/model ` list loaded models.
+    state.composer.clear();
+    state.composer.insert_str("/model ");
+    let models = state.slash_suggestions();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].insert, "/model qwen3-coder");
+
+    // `@file` autocomplete matches workspace files and replaces only the `@query` token.
+    state.workspace_files = vec![
+        "Cargo.toml".into(),
+        "crates/entropy/src/engine.rs".into(),
+        "crates/entropy-tui/src/ui.rs".into(),
+    ];
+    state.composer.clear();
+    state.composer.insert_str("Inspect @eng");
+    let files = state.at_suggestions();
+    assert_eq!(files, vec!["crates/entropy/src/engine.rs"]);
+    assert!(state.apply_at_suggestion());
+    assert_eq!(state.composer.text, "Inspect @crates/entropy/src/engine.rs ");
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn builds_hierarchical_session_tree_with_orphans_and_filtering() {
+    let items = vec![
+        ChatSummary {
+            id: "root_a".into(),
+            title: "Refactor engine".into(),
+            updated: 100,
+            parent_id: None,
+            forked_at: None,
+            message_count: 6,
+        },
+        ChatSummary {
+            id: "child_a1".into(),
+            title: "Try async streaming".into(),
+            updated: 300,
+            parent_id: Some("root_a".into()),
+            forked_at: Some(4),
+            message_count: 10,
+        },
+        ChatSummary {
+            id: "grandchild_a1".into(),
+            title: "Add Anthropic caching".into(),
+            updated: 350,
+            parent_id: Some("child_a1".into()),
+            forked_at: Some(8),
+            message_count: 14,
+        },
+        ChatSummary {
+            id: "root_b".into(),
+            title: "Write docs".into(),
+            updated: 200,
+            parent_id: None,
+            forked_at: None,
+            message_count: 2,
+        },
+        ChatSummary {
+            id: "orphan_c".into(),
+            title: "Old experiment".into(),
+            updated: 50,
+            parent_id: Some("deleted_parent".into()),
+            forked_at: Some(2),
+            message_count: 4,
+        },
+    ];
+
+    let tree = build_session_tree(&items, "");
+    assert_eq!(tree.len(), 5);
+    // `root_a` tree has latest descendant updated=350, so it floats to the top!
+    assert_eq!(tree[0].summary.id, "root_a");
+    assert_eq!(tree[0].depth, 0);
+    assert_eq!(tree[1].summary.id, "child_a1");
+    assert_eq!(tree[1].prefix, "└─ ");
+    assert_eq!(tree[2].summary.id, "grandchild_a1");
+    assert_eq!(tree[2].prefix, "   └─ ");
+    assert_eq!(tree[3].summary.id, "root_b");
+    assert_eq!(tree[4].summary.id, "orphan_c");
+    assert!(tree[4].orphaned_branch);
+
+    // Filtering for grandchild retains its ancestor chain cleanly!
+    let filtered = build_session_tree(&items, "anthropic");
+    let ids: Vec<&str> = filtered.iter().map(|r| r.summary.id.as_str()).collect();
+    assert_eq!(ids, vec!["root_a", "child_a1", "grandchild_a1"]);
+}
+
+#[test]
+fn persisted_checkpoints_survive_session_reload_and_continue_command_works() {
+    let mut state = test_state();
+    let file = state.workspace_root.join("persisted.txt");
+    std::fs::write(&file, "before\n").unwrap();
+
+    let rec = entropy::CheckpointRecorder::new(0, "Edit persisted.txt");
+    rec.record_before_write(&file);
+    std::fs::write(&file, "after\n").unwrap();
+    let ckpt = rec.finish().unwrap();
+
+    state.chat.messages = vec![
+        json!({"role": "user", "content": "Edit persisted.txt"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c_tail", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+        }),
+    ];
+    state.store.save(&mut state.chat).unwrap();
+    state
+        .store
+        .save_checkpoints(&state.project_id, &state.chat.id, std::slice::from_ref(&ckpt))
+        .unwrap();
+
+    let chat_id = state.chat.id.clone();
+    state.start_new_chat();
+    assert!(state.checkpoints.is_empty());
+
+    // Switching back hydrates persisted checkpoints and notices the interrupted tail call.
+    state.switch_to_session(&chat_id);
+    assert_eq!(state.checkpoints.len(), 1);
+    assert!(
+        state
+            .notices
+            .iter()
+            .any(|n| n.text.contains("/continue")),
+        "expected /continue recovery hint in notices: {:?}",
+        state.notices
+    );
+    assert!(matches!(
+        state.handle_slash_command("/continue"),
+        CommandAction::ContinueTurn
+    ));
+
+    // Undoing restores the file and clears the persisted checkpoint file on disk.
+    assert!(state.undo_last_checkpoint());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+    assert!(state.store.load_checkpoints(&state.project_id, &chat_id).is_empty());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn context_breakdown_surfaces_turn_and_session_latency_and_cost() {
+    let mut state = test_state();
+    let chat_id = state.chat.id.clone();
+    state.apply_event(TuiEvent::Harness(HarnessEvent::Metrics {
+        chat: chat_id.clone(),
+        metrics: TurnMetrics {
+            steps: 2,
+            tool_calls: 1,
+            elapsed_ms: 4_200,
+            llm_ms: 3_500,
+            tool_ms: 700,
+            prompt_tokens: 10_000,
+            completion_tokens: 175,
+            cached_tokens: 8_000,
+            cache_write_tokens: 0,
+            estimated_cost_usd: Some(0.0042),
+        },
+    }));
+    let single = state.context_breakdown();
+    assert!(single.contains("Last turn: 4.2s"), "missing last turn line:\n{single}");
+    assert!(single.contains("LLM 3.5s"), "missing LLM ms:\n{single}");
+    assert!(single.contains("tools 700ms"), "missing tools ms:\n{single}");
+    assert!(single.contains("50 tok/s"), "missing tok/s:\n{single}");
+    assert!(single.contains("~$0.0042"), "missing cost:\n{single}");
+    assert!(!single.contains("\nSession:"));
+
+    // Second turn surfaces cumulative Session summary too.
+    state.apply_event(TuiEvent::Harness(HarnessEvent::Metrics {
+        chat: chat_id,
+        metrics: TurnMetrics {
+            steps: 1,
+            tool_calls: 0,
+            elapsed_ms: 1_800,
+            llm_ms: 1_800,
+            tool_ms: 0,
+            prompt_tokens: 10_000,
+            completion_tokens: 100,
+            cached_tokens: 9_000,
+            cache_write_tokens: 0,
+            estimated_cost_usd: Some(0.0038),
+        },
+    }));
+    let multi = state.context_breakdown();
+    assert!(multi.contains("\nSession: 6.0s (2 turns"), "missing session line:\n{multi}");
+    assert!(multi.contains("85% cached"), "missing session cache pct:\n{multi}");
+    assert!(multi.contains("~$0.0080"), "missing cumulative cost:\n{multi}");
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

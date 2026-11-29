@@ -1,0 +1,253 @@
+//! OpenAI-compatible SSE stream parsing, token usage telemetry, and stop-reason normalization.
+
+use anyhow::bail;
+use serde_json::Value;
+
+use super::ToolCall;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    /// Prompt tokens served from provider prompt cache (`cached_tokens` / `cache_read_input_tokens`)
+    /// or local KV cache (`llama-server` `timings.cache_n`).
+    pub cached_tokens: u64,
+    /// Prompt tokens written into provider prompt cache (e.g. Anthropic `cache_creation_input_tokens`).
+    pub cache_write_tokens: u64,
+}
+
+impl TokenUsage {
+    /// Percentage of prompt tokens served from cache, when both prompt and cached tokens are known.
+    pub fn cache_hit_percent(&self) -> Option<u64> {
+        if self.prompt_tokens > 0 && self.cached_tokens > 0 {
+            Some(((self.cached_tokens.min(self.prompt_tokens) as f64 / self.prompt_tokens as f64) * 100.0).round() as u64)
+        } else {
+            None
+        }
+    }
+}
+
+/// Normalized reason a model stopped generating a streamed reply across wire protocols.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    /// Normal end of turn (`"stop"`, `"end_turn"`, `"stop_sequence"`, `"completed"`).
+    Stop,
+    /// Model paused to invoke tool calls (`"tool_calls"`, `"tool_use"`, `"function_call"`).
+    ToolCalls,
+    /// Output or context token limit reached (`"length"`, `"max_tokens"`, `"max_output_tokens"`).
+    Length,
+    /// Provider-specific or unrecognized stop reason (e.g. `"content_filter"`, `"refusal"`).
+    Other(String),
+}
+
+impl StopReason {
+    pub fn is_length(&self) -> bool {
+        matches!(self, Self::Length)
+    }
+
+    pub fn from_openai_finish_reason(raw: &str) -> Self {
+        match raw {
+            "stop" => Self::Stop,
+            "tool_calls" | "function_call" => Self::ToolCalls,
+            "length" => Self::Length,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn from_anthropic_stop_reason(raw: &str) -> Self {
+        match raw {
+            "end_turn" | "stop_sequence" => Self::Stop,
+            "tool_use" => Self::ToolCalls,
+            "max_tokens" | "model_context_window_exceeded" => Self::Length,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn from_responses_status(
+        status: Option<&str>,
+        incomplete_reason: Option<&str>,
+        has_calls: bool,
+    ) -> Option<Self> {
+        if matches!(incomplete_reason, Some("max_output_tokens" | "length")) {
+            return Some(Self::Length);
+        }
+        match status {
+            Some("incomplete") => Some(match incomplete_reason {
+                Some(r) if !r.is_empty() => Self::Other(r.to_string()),
+                _ => Self::Length,
+            }),
+            Some("completed") => Some(if has_calls {
+                Self::ToolCalls
+            } else {
+                Self::Stop
+            }),
+            Some(other) if !other.is_empty() => Some(Self::Other(other.to_string())),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct StreamReply {
+    pub content: String,
+    pub reasoning: String,
+    /// Optional cryptographic signature for Anthropic `thinking` blocks (required for multi-step tool turns).
+    pub reasoning_signature: Option<String>,
+    pub calls: Vec<ToolCall>,
+    pub usage: Option<TokenUsage>,
+    /// Normalized stop/finish reason reported by the wire adapter (`Stop`, `ToolCalls`, `Length`, `Other`).
+    pub stop_reason: Option<StopReason>,
+}
+
+impl StreamReply {
+    /// Returns true when the server reported output or context truncation (`StopReason::Length`).
+    pub fn is_truncated(&self) -> bool {
+        self.stop_reason.as_ref().is_some_and(StopReason::is_length)
+    }
+}
+
+fn is_valid_json_object(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok_and(|v| v.is_object())
+}
+
+pub(super) fn is_truncated_tool_call(reply: &StreamReply, call: &ToolCall) -> bool {
+    reply.is_truncated() && !is_valid_json_object(&call.arguments)
+}
+
+/// Finds the first `\n\n` or `\r\n\r\n` boundary in a raw byte buffer so multi-byte UTF-8
+/// characters split across HTTP chunks are never decoded mid-sequence.
+pub fn find_sse_event_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, i + 2));
+        }
+        if i + 3 < buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+            return Some((i, i + 4));
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn consume_sse_event(
+    raw: &[u8],
+    reply: &mut StreamReply,
+    calls: &mut Vec<ToolCall>,
+) -> anyhow::Result<()> {
+    let event = String::from_utf8_lossy(raw);
+    for data in event.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim) {
+        if data == "[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
+        if let Some(error) = value.get("error") {
+            bail!(
+                "the model server said: {}",
+                error["message"].as_str().unwrap_or("an error")
+            );
+        }
+        if let Some(usage) = value.get("usage").and_then(Value::as_object) {
+            let prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let completion_tokens = usage.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let cached_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    value
+                        .get("timings")
+                        .and_then(|t| t.get("cache_n"))
+                        .and_then(Value::as_u64)
+                })
+                .unwrap_or_else(|| reply.usage.map_or(0, |u| u.cached_tokens));
+            let total_tokens = usage
+                .get("total_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(prompt_tokens + completion_tokens);
+            if total_tokens > 0 {
+                reply.usage = Some(TokenUsage {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    cached_tokens,
+                    cache_write_tokens: 0,
+                });
+            }
+        } else if let Some(cache_n) = value
+            .get("timings")
+            .and_then(|t| t.get("cache_n"))
+            .and_then(Value::as_u64)
+            && cache_n > 0
+        {
+            if let Some(u) = reply.usage.as_mut() {
+                u.cached_tokens = cache_n;
+            } else {
+                let prompt_n = value
+                    .get("timings")
+                    .and_then(|t| t.get("prompt_n"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let pred_n = value
+                    .get("timings")
+                    .and_then(|t| t.get("predicted_n"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let prompt_tokens = cache_n + prompt_n;
+                if prompt_tokens + pred_n > 0 {
+                    reply.usage = Some(TokenUsage {
+                        prompt_tokens,
+                        completion_tokens: pred_n,
+                        total_tokens: prompt_tokens + pred_n,
+                        cached_tokens: cache_n,
+                        cache_write_tokens: 0,
+                    });
+                }
+            }
+        }
+        if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                if let Some(reason) = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    reply.stop_reason = Some(StopReason::from_openai_finish_reason(reason));
+                }
+            }
+        }
+        read_delta(&value["choices"][0]["delta"], reply, calls);
+    }
+    Ok(())
+}
+
+pub fn read_delta(delta: &Value, reply: &mut StreamReply, calls: &mut Vec<ToolCall>) {
+    if let Some(text) = delta["content"].as_str() {
+        reply.content.push_str(text);
+    }
+    if let Some(text) = delta["reasoning_content"]
+        .as_str()
+        .or_else(|| delta["reasoning"].as_str())
+    {
+        reply.reasoning.push_str(text);
+    }
+    for part in delta["tool_calls"].as_array().into_iter().flatten() {
+        let index = part["index"].as_u64().unwrap_or(calls.len() as u64) as usize;
+        if calls.len() <= index {
+            calls.resize(index + 1, ToolCall::default());
+        }
+        let call = &mut calls[index];
+        if let Some(id) = part["id"].as_str() {
+            call.id = id.to_string();
+        }
+        if let Some(name) = part["function"]["name"].as_str() {
+            call.name.push_str(name);
+        }
+        if let Some(arguments) = part["function"]["arguments"].as_str() {
+            call.arguments.push_str(arguments);
+        }
+    }
+}
+

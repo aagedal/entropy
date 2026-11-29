@@ -1,0 +1,639 @@
+//! Multi-line text composer and live `/` + `@file` autosuggest logic.
+
+use entropy::files;
+
+use super::{AppState, SlashSuggestion};
+
+/// Multi-line text composer with cursor & prompt history.
+#[derive(Debug, Default)]
+pub struct Composer {
+    pub text: String,
+    /// Byte offset into `text` (always on a UTF-8 char boundary).
+    pub cursor: usize,
+    pub history: Vec<String>,
+    pub history_idx: Option<usize>,
+    pub draft_before_history: String,
+}
+
+impl Composer {
+    pub fn insert_char(&mut self, ch: char) {
+        self.text.insert(self.cursor, ch);
+        self.cursor += ch.len_utf8();
+        self.history_idx = None;
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        self.text.insert_str(self.cursor, s);
+        self.cursor += s.len();
+        self.history_idx = None;
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = prev_char_boundary(&self.text, self.cursor);
+        self.text.drain(prev..self.cursor);
+        self.cursor = prev;
+        self.history_idx = None;
+    }
+
+    pub fn delete(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        let next = next_char_boundary(&self.text, self.cursor);
+        self.text.drain(self.cursor..next);
+        self.history_idx = None;
+    }
+
+    pub fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor = prev_char_boundary(&self.text, self.cursor);
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        if self.cursor < self.text.len() {
+            self.cursor = next_char_boundary(&self.text, self.cursor);
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        let before = &self.text[..self.cursor];
+        self.cursor = before.rfind('\n').map_or(0, |i| i + 1);
+    }
+
+    pub fn move_end(&mut self) {
+        let after = &self.text[self.cursor..];
+        if let Some(rel) = after.find('\n') {
+            self.cursor += rel;
+        } else {
+            self.cursor = self.text.len();
+        }
+    }
+
+    /// Moves cursor up one logical line, preserving visual column. Returns `false` if already on line 0.
+    pub fn move_up(&mut self) -> bool {
+        let before = &self.text[..self.cursor];
+        let Some(cur_line_start) = before.rfind('\n').map(|i| i + 1) else {
+            return false;
+        };
+        let target_col = unicode_width::UnicodeWidthStr::width(&self.text[cur_line_start..self.cursor]);
+        let prev_line_end = cur_line_start - 1;
+        let prev_line_start = self.text[..prev_line_end].rfind('\n').map_or(0, |i| i + 1);
+        self.cursor = byte_offset_for_col(&self.text[prev_line_start..prev_line_end], target_col)
+            + prev_line_start;
+        true
+    }
+
+    /// Moves cursor down one logical line, preserving visual column. Returns `false` if already on last line.
+    pub fn move_down(&mut self) -> bool {
+        let after = &self.text[self.cursor..];
+        let Some(rel_nl) = after.find('\n') else {
+            return false;
+        };
+        let before = &self.text[..self.cursor];
+        let cur_line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let target_col = unicode_width::UnicodeWidthStr::width(&self.text[cur_line_start..self.cursor]);
+        let next_line_start = self.cursor + rel_nl + 1;
+        let next_line_end = self.text[next_line_start..]
+            .find('\n')
+            .map_or(self.text.len(), |r| next_line_start + r);
+        self.cursor = byte_offset_for_col(&self.text[next_line_start..next_line_end], target_col)
+            + next_line_start;
+        true
+    }
+
+    pub fn move_word_left(&mut self) {
+        let mut idx = self.cursor;
+        while idx > 0 {
+            let p = prev_char_boundary(&self.text, idx);
+            if !self.text[p..idx].chars().all(char::is_whitespace) {
+                break;
+            }
+            idx = p;
+        }
+        while idx > 0 {
+            let p = prev_char_boundary(&self.text, idx);
+            if self.text[p..idx].chars().all(char::is_whitespace) {
+                break;
+            }
+            idx = p;
+        }
+        self.cursor = idx;
+    }
+
+    pub fn move_word_right(&mut self) {
+        let mut idx = self.cursor;
+        while idx < self.text.len() {
+            let n = next_char_boundary(&self.text, idx);
+            if !self.text[idx..n].chars().all(char::is_whitespace) {
+                break;
+            }
+            idx = n;
+        }
+        while idx < self.text.len() {
+            let n = next_char_boundary(&self.text, idx);
+            if self.text[idx..n].chars().all(char::is_whitespace) {
+                break;
+            }
+            idx = n;
+        }
+        self.cursor = idx;
+    }
+
+    pub fn kill_to_end(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        let after = &self.text[self.cursor..];
+        let end = match after.find('\n') {
+            Some(0) => self.cursor + 1,
+            Some(rel) => self.cursor + rel,
+            None => self.text.len(),
+        };
+        self.text.drain(self.cursor..end);
+        self.history_idx = None;
+    }
+
+    pub fn delete_word_back(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let mut idx = self.cursor;
+        while idx > 0 {
+            let p = prev_char_boundary(&self.text, idx);
+            if !self.text[p..idx].chars().all(char::is_whitespace) {
+                break;
+            }
+            idx = p;
+        }
+        while idx > 0 {
+            let p = prev_char_boundary(&self.text, idx);
+            if self.text[p..idx].chars().all(char::is_whitespace) {
+                break;
+            }
+            idx = p;
+        }
+        self.text.drain(idx..self.cursor);
+        self.cursor = idx;
+    }
+
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.history_idx = None;
+    }
+
+    pub fn take_and_record(&mut self) -> String {
+        let submitted = self.text.trim().to_string();
+        if !submitted.is_empty() && self.history.last().map(String::as_str) != Some(submitted.as_str()) {
+            self.history.push(submitted.clone());
+        }
+        self.clear();
+        submitted
+    }
+
+    pub fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next_idx = match self.history_idx {
+            None => {
+                self.draft_before_history = self.text.clone();
+                self.history.len() - 1
+            }
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.history_idx = Some(next_idx);
+        self.text = self.history[next_idx].clone();
+        self.cursor = self.text.len();
+    }
+
+    pub fn history_next(&mut self) {
+        let Some(idx) = self.history_idx else {
+            return;
+        };
+        if idx + 1 < self.history.len() {
+            self.history_idx = Some(idx + 1);
+            self.text = self.history[idx + 1].clone();
+        } else {
+            self.history_idx = None;
+            self.text = std::mem::take(&mut self.draft_before_history);
+        }
+        self.cursor = self.text.len();
+    }
+
+    pub fn is_multiline(&self) -> bool {
+        self.text.contains('\n')
+    }
+
+    /// Returns `(line_index, column_chars)` of the cursor in `text`.
+    #[allow(dead_code)]
+    pub fn cursor_line_col(&self) -> (usize, usize) {
+        let before = &self.text[..self.cursor];
+        let line = before.matches('\n').count();
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let col = unicode_width::UnicodeWidthStr::width(&before[line_start..]);
+        (line, col)
+    }
+
+    /// Computes visually wrapped rows and the `(row, col)` cursor position for a composer box of `width` columns.
+    pub fn wrapped_layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
+        let max_w = width.max(1);
+        let mut rows: Vec<String> = Vec::new();
+        let mut cur_row = String::new();
+        let mut cur_w = 0usize;
+        let mut cursor_pos: Option<(usize, usize)> = None;
+
+        for (byte_idx, ch) in self.text.char_indices() {
+            if byte_idx == self.cursor {
+                cursor_pos = Some((rows.len(), cur_w));
+            }
+            if ch == '\n' {
+                rows.push(std::mem::take(&mut cur_row));
+                cur_w = 0;
+                continue;
+            }
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cur_w + cw > max_w && !cur_row.is_empty() {
+                rows.push(std::mem::take(&mut cur_row));
+                cur_w = 0;
+                if byte_idx == self.cursor {
+                    cursor_pos = Some((rows.len(), 0));
+                }
+            }
+            cur_row.push(ch);
+            cur_w += cw;
+        }
+        if cursor_pos.is_none() {
+            cursor_pos = Some((rows.len(), cur_w));
+        }
+        rows.push(cur_row);
+        (rows, cursor_pos.unwrap_or((0, 0)))
+    }
+}
+
+fn byte_offset_for_col(line: &str, target_col: usize) -> usize {
+    let mut col = 0usize;
+    for (idx, ch) in line.char_indices() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col + cw > target_col {
+            return idx;
+        }
+        col += cw;
+    }
+    line.len()
+}
+
+fn prev_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.saturating_sub(1);
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn next_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = (idx + 1).min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+#[cfg(target_os = "macos")]
+const PROVIDER_CMD_DESC: &str = "Switch local server, cloud API provider, or profile (Opt+P)";
+#[cfg(not(target_os = "macos"))]
+const PROVIDER_CMD_DESC: &str = "Switch local server, cloud API provider, or profile (Alt+P)";
+
+#[cfg(target_os = "macos")]
+const MODEL_CMD_DESC: &str = "Pick or switch the active model (Opt+M)";
+#[cfg(not(target_os = "macos"))]
+const MODEL_CMD_DESC: &str = "Pick or switch the active model (Alt+M)";
+
+const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
+    ("provider", "[name]", PROVIDER_CMD_DESC, false),
+    ("model", "[id]", MODEL_CMD_DESC, false),
+    ("plan", "", "Toggle read-only Plan mode vs Build mode (Shift+Tab)", false),
+    ("context", "", "Show live context token breakdown & thresholds", false),
+    ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),
+    ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
+    ("diff", "[args]", "Show colored working-tree git diff", false),
+    ("undo", "", "Revert file edits from the last agent turn", false),
+    ("rewind", "", "Rewind or fork from any prior user turn (Esc Esc)", false),
+    ("check", "[cmd|lsp|auto|off]", "Set post-edit checker (e.g. `lsp`, `auto`, or `cargo check`)", false),
+    ("sessions", "", "Browse, resume, or delete saved sessions (Ctrl+S)", false),
+    ("continue", "", "Resume an interrupted turn (replays safe read-only calls)", false),
+    ("new", "", "Start a fresh session", false),
+    ("fork", "", "Branch the current chat into a new session", false),
+    ("compact", "[focus]", "Compact earlier turns into a summary checkpoint (optional focus)", false),
+    ("copy", "", "Copy last assistant response to clipboard (Ctrl+O)", false),
+    ("commit", "[message]", "Stage all & commit (auto-drafts message if omitted)", false),
+    ("push", "", "Push current branch to remote (auto-sets upstream)", false),
+    ("pr", "[--draft] [title]", "Push & open a GitHub PR via `gh` (or show open PR)", false),
+    ("git", "", "Show Git working tree status and current PR", false),
+    ("approvals", "<mode>", "Set approvals: commands | everything | never", true),
+    ("sandbox", "<mode>", "Set OS shell sandbox: workspace | workspace-net | off", true),
+    ("attach", "<path>", "Attach a PNG/JPEG/WebP/GIF image to next message", true),
+    ("detach", "", "Clear pending image attachments", false),
+    ("tools", "", "Toggle expanded vs compact tool output (Ctrl+E)", false),
+    ("mcp", "", "Inspect connected MCP servers and custom tools", false),
+    ("config", "[save|project|show]", "Save defaults globally or pin provider/model to .entropy/config.toml", false),
+    ("skills", "", "Browse discovered SKILL.md skills", false),
+    ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high", true),
+    ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
+    ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
+    ("help", "", "Show slash commands", false),
+    ("quit", "", "Exit Entropy", false),
+];
+
+const APPROVAL_OPTIONS: &[(&str, &str)] = &[
+    ("commands", "Ask before shell commands (auto-allows safe read/test commands)"),
+    ("everything", "Ask before both file edits and shell commands"),
+    ("never", "Auto-run all tools (destructive safety denylist still enforced)"),
+    ("show", "Show active policy, [permissions] rules, and session-allowed prefixes"),
+    ("reset", "Clear session-allowed command prefixes and tool overrides"),
+];
+
+const SANDBOX_OPTIONS: &[(&str, &str)] = &[
+    ("workspace", "OS sandbox: workspace+temp writes only, no outbound network"),
+    ("workspace-net", "OS sandbox: workspace+temp writes only, network allowed"),
+    ("off", "Host shell without OS sandbox wrapper"),
+];
+
+const CONFIG_OPTIONS: &[(&str, &str)] = &[
+    ("save", "Save current defaults to ~/.config/entropy/config.toml"),
+    ("project", "Pin active profile/provider/model to .entropy/config.toml (no secrets)"),
+    ("show", "Show active endpoint, profile, approvals, and extensions"),
+];
+
+const THINK_OPTIONS: &[(&str, &str)] = &[
+    ("auto", "Use model/server default reasoning behavior"),
+    ("off", "Disable thinking tokens where supported (fast local replies)"),
+    ("low", "Light reasoning budget (Anthropic 2k / OpenAI low)"),
+    ("medium", "Balanced reasoning budget (Anthropic 8k / OpenAI medium)"),
+    ("high", "Deep reasoning budget (Anthropic 16k / OpenAI high)"),
+];
+
+impl AppState {
+    /// Finds the active `@query` token ending at `self.composer.cursor`, returning `(at_byte_index, query)`.
+    pub fn active_at_mention(&self) -> Option<(usize, &str)> {
+        if self.at_dismissed
+            || self.overlay.is_some()
+            || self.pending_approval.is_some()
+            || self.workspace_files.is_empty()
+        {
+            return None;
+        }
+        let before = &self.composer.text[..self.composer.cursor];
+        let token_start = before
+            .rfind(|c: char| c.is_whitespace())
+            .map_or(0, |i| i + 1);
+        let token = &before[token_start..];
+        let query = token.strip_prefix('@')?;
+        Some((token_start, query))
+    }
+
+    /// Returns matching workspace file paths for the active `@file` mention at the cursor.
+    pub fn at_suggestions(&self) -> Vec<String> {
+        let Some((_, query)) = self.active_at_mention() else {
+            return Vec::new();
+        };
+        files::match_files(&self.workspace_files, query, 10)
+    }
+
+    pub fn move_at_selection(&mut self, delta: isize) -> bool {
+        let len = self.at_suggestions().len();
+        if len == 0 {
+            return false;
+        }
+        let cur = self.at_selected.min(len - 1) as isize;
+        self.at_selected = (cur + delta).rem_euclid(len as isize) as usize;
+        true
+    }
+
+    /// Replaces the active `@query` at the cursor with `@selected/path `.
+    pub fn apply_at_suggestion(&mut self) -> bool {
+        let Some((start, _)) = self.active_at_mention() else {
+            return false;
+        };
+        let items = self.at_suggestions();
+        if items.is_empty() {
+            return false;
+        }
+        let chosen = &items[self.at_selected.min(items.len() - 1)];
+        let replacement = format!("@{chosen} ");
+        let end = self.composer.cursor;
+        self.composer.text.replace_range(start..end, &replacement);
+        self.composer.cursor = start + replacement.len();
+        self.at_selected = 0;
+        self.at_dismissed = false;
+        true
+    }
+
+    /// Returns matching slash-command / argument / skill suggestions for the current composer text.
+    pub fn slash_suggestions(&self) -> Vec<SlashSuggestion> {
+        if self.slash_dismissed
+            || self.overlay.is_some()
+            || self.pending_approval.is_some()
+            || self.composer.is_multiline()
+        {
+            return Vec::new();
+        }
+        let Some(after_slash) = self.composer.text.strip_prefix('/') else {
+            return Vec::new();
+        };
+
+        // Sub-command argument suggestions (e.g. `/approvals <mode>` or `/model <id>`).
+        if let Some((cmd_raw, rest_raw)) = after_slash.split_once(char::is_whitespace) {
+            let cmd = cmd_raw.trim().to_ascii_lowercase();
+            let arg_q = rest_raw.trim_start().to_ascii_lowercase();
+            match cmd.as_str() {
+                "approvals" | "approve" => {
+                    return APPROVAL_OPTIONS
+                        .iter()
+                        .filter(|(mode, _)| arg_q.is_empty() || mode.contains(&arg_q))
+                        .map(|(mode, desc)| SlashSuggestion {
+                            insert: format!("/approvals {mode}"),
+                            label: format!("/approvals {mode}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Policy".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "sandbox" => {
+                    return SANDBOX_OPTIONS
+                        .iter()
+                        .filter(|(mode, _)| arg_q.is_empty() || mode.contains(&arg_q))
+                        .map(|(mode, desc)| SlashSuggestion {
+                            insert: format!("/sandbox {mode}"),
+                            label: format!("/sandbox {mode}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Sandbox".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "config" => {
+                    return CONFIG_OPTIONS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/config {opt}"),
+                            label: format!("/config {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Config".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "think" | "effort" => {
+                    return THINK_OPTIONS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/think {opt}"),
+                            label: format!("/think {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some(
+                                if *opt == self.connection.reasoning_effort.config_value() {
+                                    "Active".into()
+                                } else {
+                                    "Think".into()
+                                },
+                            ),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "connect" | "provider" | "providers" | "profile" => {
+                    let prefix_cmd = if cmd == "connect" { "/connect" } else { "/provider" };
+                    let mut out = Vec::new();
+                    for opt in self.provider_options() {
+                        let hay = format!("{} {} {}", opt.target, opt.label, opt.detail).to_ascii_lowercase();
+                        if arg_q.is_empty() || hay.contains(&arg_q) {
+                            out.push(SlashSuggestion {
+                                insert: format!("{prefix_cmd} {}", opt.target),
+                                label: format!("{prefix_cmd} {}", opt.target),
+                                arg_hint: String::new(),
+                                description: format!("{} · {}", opt.label, opt.status),
+                                badge: Some(if opt.is_active {
+                                    "Active".into()
+                                } else {
+                                    opt.category.into()
+                                }),
+                                needs_more_input: false,
+                            });
+                        }
+                    }
+                    return out;
+                }
+                "model" | "models" => {
+                    let mut matches: Vec<SlashSuggestion> = self
+                        .connection
+                        .available_models
+                        .iter()
+                        .filter(|m| arg_q.is_empty() || m.id.to_ascii_lowercase().contains(&arg_q))
+                        .map(|m| SlashSuggestion {
+                            insert: format!("/model {}", m.id),
+                            label: format!("/model {}", m.id),
+                            arg_hint: String::new(),
+                            description: m
+                                .context_window
+                                .map(|c| format!("{}k ctx", c / 1_000))
+                                .unwrap_or_else(|| "loaded model".into()),
+                            badge: (m.id == self.connection.model).then(|| "Active".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                    matches.sort_by_key(|s| {
+                        let id = s.label.trim_start_matches("/model ").to_ascii_lowercase();
+                        (!id.starts_with(&arg_q), id)
+                    });
+                    return matches;
+                }
+                _ => return Vec::new(),
+            }
+        }
+
+        let query = after_slash.to_ascii_lowercase();
+        let mut prefix_matches = Vec::new();
+        let mut contains_matches = Vec::new();
+
+        for &(name, hint, desc, needs_arg) in BUILTIN_SLASH_COMMANDS {
+            let item = SlashSuggestion {
+                insert: if needs_arg {
+                    format!("/{name} ")
+                } else {
+                    format!("/{name}")
+                },
+                label: format!("/{name}"),
+                arg_hint: hint.to_string(),
+                description: desc.to_string(),
+                badge: None,
+                needs_more_input: needs_arg,
+            };
+            if query.is_empty() || name.starts_with(&query) {
+                prefix_matches.push(item);
+            } else if name.contains(&query) || desc.to_ascii_lowercase().contains(&query) {
+                contains_matches.push(item);
+            }
+        }
+
+        for skill in &self.skills {
+            let item = SlashSuggestion {
+                insert: format!("/{} ", skill.name),
+                label: format!("/{}", skill.name),
+                arg_hint: "[args]".into(),
+                description: skill.description.clone(),
+                badge: Some(format!("Skill · {}", skill.scope.label())),
+                needs_more_input: false,
+            };
+            let name_l = skill.name.to_ascii_lowercase();
+            if query.is_empty() || name_l.starts_with(&query) {
+                prefix_matches.push(item);
+            } else if name_l.contains(&query) || skill.description.to_ascii_lowercase().contains(&query) {
+                contains_matches.push(item);
+            }
+        }
+
+        prefix_matches.extend(contains_matches);
+        prefix_matches
+    }
+
+    /// Moves selection up or down in the active slash autosuggest list (wrapping cleanly).
+    pub fn move_slash_selection(&mut self, delta: isize) -> bool {
+        let len = self.slash_suggestions().len();
+        if len == 0 {
+            return false;
+        }
+        let cur = self.slash_selected.min(len - 1) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.slash_selected = next;
+        true
+    }
+
+    /// Applies the currently highlighted slash suggestion into the composer (used by `Tab`).
+    pub fn apply_slash_suggestion(&mut self) -> Option<SlashSuggestion> {
+        let items = self.slash_suggestions();
+        if items.is_empty() {
+            return None;
+        }
+        let idx = self.slash_selected.min(items.len() - 1);
+        let chosen = items[idx].clone();
+        self.composer.text = chosen.insert.clone();
+        self.composer.cursor = self.composer.text.len();
+        self.composer.history_idx = None;
+        self.slash_selected = 0;
+        self.slash_dismissed = false;
+        Some(chosen)
+    }
+}

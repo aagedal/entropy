@@ -1,0 +1,439 @@
+//! Background event ingestion (`apply_event`), interactive approval replies, and turn steering.
+
+use std::time::Instant;
+
+use entropy::{ApprovalPolicy, HarnessEvent, SubagentEvent};
+use serde_json::json;
+
+use super::{
+    ActiveSubagent, AppState, Overlay, PendingApproval, SubagentStep, TuiEvent, filtered_models,
+    truncate_inline,
+};
+
+impl AppState {
+    /// Applies a `TuiEvent` from background tasks.
+    pub fn apply_event(&mut self, event: TuiEvent) {
+        match event {
+            TuiEvent::Harness(he) => match he {
+                HarnessEvent::Message { chat, message } if chat == self.chat.id => {
+                    self.streaming_content.clear();
+                    self.streaming_reasoning.clear();
+                    if message["role"].as_str() == Some("tool")
+                        && let Some(id) = message["tool_call_id"].as_str()
+                    {
+                        self.live_tool_outputs.remove(id);
+                    }
+                    self.chat.messages.push(message);
+                    if self.auto_follow {
+                        self.scroll_from_bottom = 0;
+                    }
+                }
+                HarnessEvent::Delta { chat, content, reasoning } if chat == self.chat.id => {
+                    self.streaming_content = content;
+                    self.streaming_reasoning = reasoning;
+                    if self.auto_follow {
+                        self.scroll_from_bottom = 0;
+                    }
+                }
+                HarnessEvent::ToolOutput { chat, call, chunk } if chat == self.chat.id => {
+                    let entry = self.live_tool_outputs.entry(call).or_default();
+                    entry.push_str(&chunk);
+                    // Keep the most recent ~16 KiB of live streaming output per call.
+                    const MAX_LIVE: usize = 16_384;
+                    if entry.len() > MAX_LIVE {
+                        let mut cut = entry.len() - MAX_LIVE;
+                        while cut < entry.len() && !entry.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        entry.drain(..cut);
+                    }
+                    if self.auto_follow {
+                        self.scroll_from_bottom = 0;
+                    }
+                }
+                HarnessEvent::Approval { chat, call, name, arguments } if chat == self.chat.id => {
+                    self.pending_approval = Some(PendingApproval {
+                        chat,
+                        call,
+                        name,
+                        arguments,
+                    });
+                }
+                HarnessEvent::Usage { chat, used, size, cached, cache_write, .. }
+                    if chat == self.chat.id =>
+                {
+                    self.usage_used = used;
+                    self.usage_size = size;
+                    if cached > 0 || cache_write > 0 {
+                        self.usage_cached = cached;
+                        self.usage_cache_write = cache_write;
+                    }
+                }
+                HarnessEvent::Metrics { chat, metrics } if chat == self.chat.id => {
+                    self.session_metrics.accumulate(&metrics);
+                    self.session_turns = self.session_turns.saturating_add(1);
+                    self.last_turn_metrics = Some(metrics);
+                }
+                HarnessEvent::Notice { chat, text } if chat == self.chat.id => {
+                    self.push_notice(text, false);
+                }
+                HarnessEvent::State { chat, busy, error } if chat == self.chat.id => {
+                    self.busy = busy;
+                    if !busy {
+                        self.streaming_content.clear();
+                        self.streaming_reasoning.clear();
+                        self.pending_approval = None;
+                    }
+                    if let Some(err) = error {
+                        self.push_notice(err, true);
+                    }
+                }
+                _ => {}
+            },
+            TuiEvent::Subagent(se) => match se {
+                SubagentEvent::Started {
+                    id,
+                    child_chat,
+                    role,
+                    title,
+                    prompt,
+                    model_label,
+                    ..
+                } => {
+                    if !self.subagent_order.contains(&id) {
+                        self.subagent_order.push(id.clone());
+                    }
+                    self.active_subagents.insert(
+                        id.clone(),
+                        ActiveSubagent {
+                            id,
+                            child_chat_id: child_chat,
+                            role,
+                            title,
+                            prompt,
+                            model: model_label,
+                            status: "running".into(),
+                            started_at: Some(Instant::now()),
+                            elapsed_ms: 0,
+                            tokens: 0,
+                            steps: Vec::new(),
+                            live_text: None,
+                            result: None,
+                        },
+                    );
+                }
+                SubagentEvent::StepStarted { id, step_id, verb, subject } => {
+                    if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        sub.steps.push(SubagentStep {
+                            step_id,
+                            verb,
+                            subject,
+                            status: "running".into(),
+                            output: String::new(),
+                        });
+                    }
+                }
+                SubagentEvent::StepFinished {
+                    id,
+                    step_id,
+                    failed,
+                    full_output,
+                    ..
+                } => {
+                    if let Some(sub) = self.active_subagents.get_mut(&id)
+                        && let Some(step) = sub.steps.iter_mut().find(|s| s.step_id == step_id)
+                    {
+                        step.status = if failed { "failed" } else { "done" }.into();
+                        step.output = full_output;
+                    }
+                }
+                SubagentEvent::Usage { id, usage } => {
+                    if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        sub.tokens = usage.total_tokens;
+                    }
+                }
+                SubagentEvent::LiveText { id, text } => {
+                    if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        sub.live_text = Some(text);
+                    }
+                }
+                SubagentEvent::Completed {
+                    id,
+                    result,
+                    usage,
+                    child_chat,
+                } => {
+                    if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        sub.elapsed_ms = sub.elapsed_ms_now();
+                        sub.started_at = None;
+                        sub.status = "done".into();
+                        sub.live_text = None;
+                        sub.result = Some(result);
+                        if let Some(u) = usage {
+                            sub.tokens = u.total_tokens;
+                        }
+                        if child_chat.is_some() {
+                            sub.child_chat_id = child_chat;
+                        }
+                    }
+                }
+                SubagentEvent::Cancelled {
+                    id,
+                    reason,
+                    usage,
+                    child_chat,
+                } => {
+                    if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        sub.elapsed_ms = sub.elapsed_ms_now();
+                        sub.started_at = None;
+                        sub.status = "cancelled".into();
+                        sub.live_text = None;
+                        sub.result = Some(reason);
+                        if let Some(u) = usage {
+                            sub.tokens = u.total_tokens;
+                        }
+                        if child_chat.is_some() {
+                            sub.child_chat_id = child_chat;
+                        }
+                    }
+                }
+                SubagentEvent::Failed {
+                    id,
+                    error,
+                    usage,
+                    child_chat,
+                } => {
+                    if let Some(sub) = self.active_subagents.get_mut(&id) {
+                        sub.elapsed_ms = sub.elapsed_ms_now();
+                        sub.started_at = None;
+                        sub.status = format!("failed: {error}");
+                        sub.live_text = None;
+                        sub.result = Some(error);
+                        if let Some(u) = usage {
+                            sub.tokens = u.total_tokens;
+                        }
+                        if child_chat.is_some() {
+                            sub.child_chat_id = child_chat;
+                        }
+                    }
+                }
+            },
+            TuiEvent::SkillsLoaded(skills) => {
+                self.skills = skills;
+            }
+            TuiEvent::GitUpdated(git) => {
+                self.git = git;
+            }
+            TuiEvent::GitActionFinished { message, is_error } => {
+                self.push_notice(message, is_error);
+            }
+            TuiEvent::DiffLoaded { title, result } => match result {
+                Ok(diff) => {
+                    if diff.trim().is_empty() {
+                        self.push_notice("Working tree has no diff.", false);
+                    } else {
+                        let lines = diff.lines().map(str::to_string).collect();
+                        self.overlay = Some(Overlay::Diff {
+                            title,
+                            lines,
+                            scroll: 0,
+                        });
+                    }
+                }
+                Err(e) => self.push_notice(format!("Diff failed: {e}"), true),
+            },
+            TuiEvent::ShellFinished {
+                command,
+                output,
+                is_error,
+            } => {
+                let text = format!("$ {command}\n{output}");
+                self.push_notice(text, is_error);
+            }
+            TuiEvent::FilesIndexed(files) => {
+                self.workspace_files = files;
+            }
+            TuiEvent::McpReady(mgr) => {
+                self.mcp_statuses = mgr.statuses().to_vec();
+                let connected = self.mcp_statuses.iter().filter(|s| s.connected).count();
+                let tool_count = mgr.tool_count();
+                self.mcp_manager = Some(mgr);
+                if connected > 0 {
+                    self.push_notice(
+                        format!("MCP ready: {connected} server(s), {tool_count} tool(s). Run `/mcp` to inspect."),
+                        false,
+                    );
+                } else if !self.mcp_statuses.is_empty() {
+                    self.push_notice(
+                        "Some configured MCP servers failed to connect. Run `/mcp` for details.",
+                        true,
+                    );
+                }
+            }
+            TuiEvent::Connected(conn) => {
+                let was_warning = conn.startup_warning.clone();
+                let reachable = conn.reachable;
+                let had_prior = !self.connection.base_url.is_empty() || !self.chat.messages.is_empty();
+                let summary = if reachable && !conn.model.is_empty() {
+                    Some(format!(
+                        "Connected to {} ({}) · model `{}`.",
+                        conn.source_label, conn.base_url, conn.model
+                    ))
+                } else {
+                    was_warning.or_else(|| Some(format!("Updated endpoint to {}.", conn.base_url)))
+                };
+                self.usage_size = conn.context_window;
+                self.connection = conn;
+                // Keep initial empty-chat startup ultra-clean when background discovery succeeds quietly;
+                // always surface warnings, offline status, or explicit reconnect notices.
+                if let Some(msg) = summary
+                    && (!reachable || had_prior || self.connection.startup_warning.is_some())
+                {
+                    self.push_notice(msg, !reachable);
+                }
+            }
+            TuiEvent::ModelsLoaded(res) => match res {
+                Ok(models) => {
+                    self.connection.reachable = true;
+                    self.connection.available_models = models.clone();
+                    if self.connection.model.is_empty()
+                        && let Some(first) = models.first()
+                    {
+                        self.connection.model = first.id.clone();
+                        if let Some(ctx) = first.context_window {
+                            self.connection.context_window = ctx;
+                            self.usage_size = ctx;
+                        }
+                    }
+                    if let Some(Overlay::Models { items, filter, selected, loading, error }) = &mut self.overlay {
+                        *items = models;
+                        let filtered = filtered_models(items, filter);
+                        *selected = filtered
+                            .iter()
+                            .position(|m| m.id == self.connection.model)
+                            .unwrap_or(0);
+                        *loading = false;
+                        *error = None;
+                    }
+                }
+                Err(err) => {
+                    self.connection.reachable = false;
+                    if let Some(Overlay::Models { loading, error, .. }) = &mut self.overlay {
+                        *loading = false;
+                        *error = Some(err);
+                    } else {
+                        self.push_notice(format!("Model refresh failed: {err}"), true);
+                    }
+                }
+            },
+            TuiEvent::CompactFinished { chat_id, result } => {
+                if chat_id != self.chat.id {
+                    return;
+                }
+                match result {
+                    Ok(Some(_)) => {
+                        if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
+                            self.chat = reloaded;
+                        }
+                        self.push_notice("Compacted earlier turns into a summary checkpoint.", false);
+                    }
+                    Ok(None) => {
+                        self.push_notice("Conversation is already compact enough.", false);
+                    }
+                    Err(e) => {
+                        self.push_notice(format!("Compaction failed: {e}"), true);
+                    }
+                }
+            }
+            TuiEvent::TurnFinished {
+                chat_id,
+                error,
+                checkpoint,
+            } => {
+                if chat_id == self.chat.id {
+                    self.busy = false;
+                    self.turn_started_at = None;
+                    self.streaming_content.clear();
+                    self.streaming_reasoning.clear();
+                    self.live_tool_outputs.clear();
+                    self.pending_approval = None;
+                    if let Some(ckpt) = checkpoint {
+                        self.checkpoints.push(ckpt);
+                        let _ = self.store.save_checkpoints(
+                            &self.project_id,
+                            &self.chat.id,
+                            &self.checkpoints,
+                        );
+                    }
+                    if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
+                        self.chat = reloaded;
+                    }
+                    self.load_persisted_subagents();
+                    if let Some(err) = error {
+                        self.push_notice(err, true);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn answer_approval(&mut self, allow: bool, auto_allow_rest: bool) {
+        if let Some(pending) = self.pending_approval.take() {
+            if auto_allow_rest {
+                self.approvals = ApprovalPolicy::Never;
+                self.sessions.set_auto_allow_session(true);
+                self.push_notice(
+                    "Auto-allowing remaining tool calls for this session (destructive safety rules remain active).",
+                    false,
+                );
+            }
+            self.sessions.answer(&pending.chat, &pending.call, allow);
+        }
+    }
+
+    /// Approves the pending call AND grants a session-scoped prefix/tool override (`[p]`).
+    pub fn answer_approval_allow_prefix(&mut self) {
+        if let Some(pending) = self.pending_approval.take() {
+            if pending.name == "bash" {
+                let cmd = entropy::extract_bash_command(&pending.arguments);
+                if let Some(prefix) = entropy::suggest_command_prefix(&cmd) {
+                    self.sessions.allow_command_prefix(prefix.clone());
+                    self.push_notice(
+                        format!("Allowed `{prefix} …` for this session (`/approvals reset` to clear)."),
+                        false,
+                    );
+                }
+            } else {
+                self.sessions.allow_tool(pending.name.clone());
+                self.push_notice(
+                    format!("Allowed tool `{}` for this session (`/approvals reset` to clear).", pending.name),
+                    false,
+                );
+            }
+            self.sessions.answer(&pending.chat, &pending.call, true);
+        }
+    }
+
+    pub fn steer_running_turn(&mut self, text: &str) -> bool {
+        let msg = json!({ "role": "user", "content": text });
+        if self.sessions.steer(&self.chat.id, msg) {
+            self.push_notice(format!("Queued mid-turn steer: {}", truncate_inline(text, 70)), false);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn queue_follow_up(&mut self, text: &str) -> bool {
+        let msg = json!({ "role": "user", "content": text });
+        if self.sessions.follow_up(&self.chat.id, msg) {
+            self.push_notice(
+                format!("Queued follow-up (runs after current turn): {}", truncate_inline(text, 64)),
+                false,
+            );
+            true
+        } else {
+            false
+        }
+    }
+}

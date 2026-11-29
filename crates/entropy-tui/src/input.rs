@@ -1,0 +1,1027 @@
+//! Terminal keyboard input handling, modal overlay navigation, and slash-command action dispatch.
+
+use std::collections::HashSet;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use entropy::{compact_chat_with_focus, git};
+use tokio::sync::mpsc;
+
+use crate::connect::{Connection, ConnectionSpec, resolve_connection_spec};
+use crate::state::{
+    AgentDetailView, AppState, CommandAction, Overlay, TuiEvent, filtered_models,
+    filtered_providers, filtered_sessions,
+};
+use crate::{
+    resume_interrupted_turn, spawn_git_probe, spawn_model_refresh, spawn_quick_shell,
+    submit_user_message,
+};
+
+/// Effects returned by key/command handlers that need direct terminal access.
+pub(crate) enum LoopEffect {
+    None,
+    OpenEditor,
+    RawScrollback,
+    CopyLastResponse,
+}
+
+
+/// Cross-platform Alt/Option shortcuts, including macOS terminals that send composed Unicode
+/// characters (`π`, `µ`, `®`) or Emacs word-jump chords (`Alt+B` / `Alt+F`) instead of raw Alt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AltShortcut {
+    Provider,
+    Model,
+    RawScrollback,
+    WordLeft,
+    WordRight,
+    FollowUpEnter,
+}
+
+pub(crate) fn match_alt_shortcut(key: KeyEvent) -> Option<AltShortcut> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return None;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        match key.code {
+            KeyCode::Char('p' | 'P') => return Some(AltShortcut::Provider),
+            KeyCode::Char('m' | 'M') => return Some(AltShortcut::Model),
+            KeyCode::Char('r' | 'R') => return Some(AltShortcut::RawScrollback),
+            KeyCode::Left | KeyCode::Char('b' | 'B') => return Some(AltShortcut::WordLeft),
+            KeyCode::Right | KeyCode::Char('f' | 'F') => return Some(AltShortcut::WordRight),
+            KeyCode::Enter => return Some(AltShortcut::FollowUpEnter),
+            _ => {}
+        }
+    }
+
+    // Default macOS terminals (without "Use Option as Meta") translate Opt+P -> `π`,
+    // Opt+M -> `µ`, and Opt+R -> `®` with no ALT modifier flag.
+    #[cfg(target_os = "macos")]
+    match key.code {
+        KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
+        KeyCode::Char('µ' | 'μ') => return Some(AltShortcut::Model),
+        KeyCode::Char('®') => return Some(AltShortcut::RawScrollback),
+        _ => {}
+    }
+
+    None
+}
+
+pub(crate) fn handle_key_event(
+    state: &mut AppState,
+    key: KeyEvent,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) -> LoopEffect {
+    // Global quit shortcut.
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
+        state.should_quit = true;
+        return LoopEffect::None;
+    }
+
+    // Ctrl+C: stop running turn if busy; otherwise require double-tap within ~1.5s to quit.
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if state.busy {
+            state.sessions.stop(&state.chat.id);
+            state.push_notice("Stopping current turn…", false);
+            return LoopEffect::None;
+        }
+        if let Some(prev) = state.last_ctrl_c_tick
+            && state.tick.saturating_sub(prev) < 20
+        {
+            state.should_quit = true;
+            return LoopEffect::None;
+        }
+        state.last_ctrl_c_tick = Some(state.tick);
+        state.push_notice("Press Ctrl+C again (or Ctrl+Q) to quit.", false);
+        return LoopEffect::None;
+    }
+
+    // Overlay navigation takes precedence.
+    if state.overlay.is_some() {
+        handle_overlay_key(state, key, tx);
+        return LoopEffect::None;
+    }
+
+    // Pending approval prompt takes precedence over typing.
+    if state.pending_approval.is_some() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                state.answer_approval(true, false);
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                state.answer_approval_allow_prefix();
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                state.answer_approval(true, true);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                state.answer_approval(false, false);
+            }
+            _ => {}
+        }
+        return LoopEffect::None;
+    }
+
+    // Alt / macOS Option shortcuts when composer is focused.
+    if let Some(shortcut) = match_alt_shortcut(key) {
+        match shortcut {
+            AltShortcut::RawScrollback => return LoopEffect::RawScrollback,
+            AltShortcut::Provider => {
+                state.open_providers_overlay();
+                return LoopEffect::None;
+            }
+            AltShortcut::Model => {
+                let action = state.open_models_overlay();
+                return dispatch_action(state, action, tx);
+            }
+            AltShortcut::WordLeft => {
+                state.composer.move_word_left();
+                return LoopEffect::None;
+            }
+            AltShortcut::WordRight => {
+                state.composer.move_word_right();
+                return LoopEffect::None;
+            }
+            AltShortcut::FollowUpEnter if state.busy => {
+                let input = state.composer.take_and_record();
+                state.on_composer_edited();
+                if !input.is_empty() {
+                    state.queue_follow_up(&input);
+                }
+                return LoopEffect::None;
+            }
+            AltShortcut::FollowUpEnter => {
+                state.composer.insert_char('\n');
+                state.on_composer_edited();
+                return LoopEffect::None;
+            }
+        }
+    }
+
+    // Global Ctrl shortcuts when composer is focused.
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        match key.code {
+            KeyCode::Char('a') => {
+                state.open_agents_overlay();
+                return LoopEffect::None;
+            }
+            KeyCode::Char('g') => {
+                return LoopEffect::OpenEditor;
+            }
+            KeyCode::Char('k') => {
+                state.composer.kill_to_end();
+                state.on_composer_edited();
+                return LoopEffect::None;
+            }
+            KeyCode::Char('o') => {
+                return LoopEffect::CopyLastResponse;
+            }
+            KeyCode::Char('t') => {
+                state.show_thinking = !state.show_thinking;
+                return LoopEffect::None;
+            }
+            KeyCode::Char('e') => {
+                if state.composer.text.is_empty() {
+                    state.expand_tools = !state.expand_tools;
+                } else {
+                    state.composer.move_end();
+                }
+                return LoopEffect::None;
+            }
+            KeyCode::Char('s') => {
+                state.open_sessions_overlay();
+                return LoopEffect::None;
+            }
+            KeyCode::Char('u') => {
+                state.scroll_up(10);
+                return LoopEffect::None;
+            }
+            KeyCode::Char('d') => {
+                state.scroll_down(10);
+                return LoopEffect::None;
+            }
+            KeyCode::Char('p') => {
+                if state.move_slash_selection(-1) || state.move_at_selection(-1) {
+                    return LoopEffect::None;
+                }
+            }
+            KeyCode::Char('n') => {
+                if state.move_slash_selection(1) || state.move_at_selection(1) {
+                    return LoopEffect::None;
+                }
+            }
+            KeyCode::Char('w') => {
+                state.composer.delete_word_back();
+                state.on_composer_edited();
+                return LoopEffect::None;
+            }
+            _ => {}
+        }
+    }
+
+    let has_slash_suggestions = !state.slash_suggestions().is_empty();
+    let has_at_suggestions = !has_slash_suggestions && !state.at_suggestions().is_empty();
+
+    match key.code {
+        KeyCode::Esc => {
+            if has_slash_suggestions {
+                state.slash_dismissed = true;
+                state.last_esc_tick = None;
+            } else if has_at_suggestions {
+                state.at_dismissed = true;
+                state.last_esc_tick = None;
+            } else if let Some(queued) = state.queued_prompt.take() {
+                if state.composer.text.is_empty() {
+                    state.composer.text = queued.text;
+                    state.composer.cursor = state.composer.text.len();
+                    state.on_composer_edited();
+                }
+                if state.pending_images.is_empty() {
+                    state.pending_images = queued.images;
+                }
+                state.push_notice("Cancelled queued prompt and restored draft to composer.", false);
+                state.last_esc_tick = None;
+            } else if state.busy {
+                state.sessions.stop(&state.chat.id);
+                state.push_notice("Stopping current turn…", false);
+                state.last_esc_tick = None;
+            } else if !state.composer.text.is_empty() {
+                state.composer.clear();
+                state.on_composer_edited();
+                state.last_esc_tick = None;
+            } else {
+                // `Esc Esc` double-tap opens the rewind/fork overlay.
+                if let Some(prev) = state.last_esc_tick
+                    && state.tick.saturating_sub(prev) <= 10
+                {
+                    state.last_esc_tick = None;
+                    state.open_rewind_overlay();
+                } else {
+                    state.last_esc_tick = Some(state.tick);
+                }
+            }
+        }
+        KeyCode::Tab if has_slash_suggestions => {
+            state.apply_slash_suggestion();
+        }
+        KeyCode::Tab if has_at_suggestions => {
+            state.apply_at_suggestion();
+        }
+        KeyCode::BackTab if has_slash_suggestions => {
+            state.move_slash_selection(-1);
+        }
+        KeyCode::BackTab if has_at_suggestions => {
+            state.move_at_selection(-1);
+        }
+        KeyCode::BackTab => {
+            state.toggle_plan_mode();
+        }
+        KeyCode::PageUp => state.scroll_up(10),
+        KeyCode::PageDown => state.scroll_down(10),
+        KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) || state.composer.text.is_empty() => {
+            state.scroll_to_bottom();
+        }
+        KeyCode::Enter
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                || key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            state.composer.insert_char('\n');
+            state.on_composer_edited();
+        }
+        KeyCode::Enter => {
+            state.last_esc_tick = None;
+            if has_at_suggestions {
+                state.apply_at_suggestion();
+                return LoopEffect::None;
+            }
+            if has_slash_suggestions {
+                let current_trimmed = state.composer.text.trim().to_string();
+                let items = state.slash_suggestions();
+                let chosen = items[state.slash_selected.min(items.len() - 1)].clone();
+                if chosen.needs_more_input && current_trimmed != chosen.insert.trim() {
+                    state.apply_slash_suggestion();
+                    return LoopEffect::None;
+                }
+                if current_trimmed != chosen.insert.trim() {
+                    state.composer.text = chosen.insert.trim().to_string();
+                    state.composer.cursor = state.composer.text.len();
+                }
+            }
+            let input = state.composer.take_and_record();
+            state.on_composer_edited();
+            if input.is_empty() && state.pending_images.is_empty() {
+                return LoopEffect::None;
+            }
+            if let Some(shell_cmd) = input.strip_prefix('!')
+                && !state.busy
+            {
+                let cmd = shell_cmd.trim().to_string();
+                if cmd.is_empty() {
+                    state.push_notice("Usage: `!<command>` runs a local shell command directly.", false);
+                } else if !state.capabilities.bash {
+                    state.push_notice("Shell execution is disabled (`--no-bash`).", true);
+                } else {
+                    spawn_quick_shell(&state.workspace_root, state.sandbox, cmd, tx);
+                }
+                return LoopEffect::None;
+            }
+            if input.starts_with('/') {
+                let action = state.handle_slash_command(&input);
+                return dispatch_action(state, action, tx);
+            } else {
+                submit_user_message(state, input, tx);
+            }
+        }
+        KeyCode::Backspace => {
+            state.composer.backspace();
+            state.on_composer_edited();
+        }
+        KeyCode::Delete => {
+            state.composer.delete();
+            state.on_composer_edited();
+        }
+        KeyCode::Left => state.composer.move_left(),
+        KeyCode::Right => state.composer.move_right(),
+        KeyCode::Home => state.composer.move_home(),
+        KeyCode::End => state.composer.move_end(),
+        KeyCode::Up => {
+            if has_slash_suggestions {
+                state.move_slash_selection(-1);
+            } else if has_at_suggestions {
+                state.move_at_selection(-1);
+            } else if key.modifiers.contains(KeyModifiers::SHIFT) {
+                state.scroll_up(3);
+            } else if !state.composer.move_up() {
+                state.composer.history_prev();
+            }
+        }
+        KeyCode::Down => {
+            if has_slash_suggestions {
+                state.move_slash_selection(1);
+            } else if has_at_suggestions {
+                state.move_at_selection(1);
+            } else if key.modifiers.contains(KeyModifiers::SHIFT) {
+                state.scroll_down(3);
+            } else if !state.composer.move_down() {
+                state.composer.history_next();
+            }
+        }
+        KeyCode::F(1) => {
+            state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+        }
+        KeyCode::Char('?') if state.composer.text.is_empty() => {
+            state.last_esc_tick = None;
+            state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+        }
+        KeyCode::Char(ch) => {
+            state.last_esc_tick = None;
+            state.composer.insert_char(ch);
+            state.on_composer_edited();
+        }
+        _ => {}
+    }
+    LoopEffect::None
+}
+
+fn handle_overlay_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
+    let Some(mut overlay) = state.overlay.take() else {
+        return;
+    };
+
+    // Handle `Esc` carefully: inside AgentDetailView return to list; inside filterable modals clear filter first.
+    if key.code == KeyCode::Esc {
+        match &mut overlay {
+            Overlay::Agents { selected, detail } if detail.is_some() => {
+                if let Some(view) = detail.take() {
+                    *selected = view.index.min(state.subagent_order.len().saturating_sub(1));
+                }
+                state.overlay = Some(overlay);
+                return;
+            }
+            Overlay::Models { filter, selected, .. }
+            | Overlay::Sessions { filter, selected, .. }
+            | Overlay::Providers { filter, selected, .. }
+                if !filter.is_empty() =>
+            {
+                filter.clear();
+                *selected = 0;
+                state.overlay = Some(overlay);
+                return;
+            }
+            _ => return,
+        }
+    }
+
+    match &mut overlay {
+        Overlay::Help => match key.code {
+            KeyCode::Enter | KeyCode::Char('q') => return,
+            KeyCode::Char('?') | KeyCode::F(1) => {
+                state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+                return;
+            }
+            _ => {}
+        },
+        Overlay::Mcp => {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char('q')) {
+                return;
+            }
+        }
+        Overlay::Shortcuts { scroll } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *scroll = scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *scroll = scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                *scroll = scroll.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                *scroll = scroll.saturating_add(10);
+            }
+            KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1) => {
+                return;
+            }
+            _ => {}
+        },
+        Overlay::Agents { selected, detail } => {
+            let total = state.subagent_order.len();
+            if let Some(view) = detail.as_mut() {
+                let idx = view.index.min(total.saturating_sub(1));
+                let step_count = state
+                    .subagent_order
+                    .get(idx)
+                    .and_then(|id| state.active_subagents.get(id))
+                    .map_or(0, |s| s.steps.len());
+
+                // `Alt+←` / `Alt+→` (macOS `Opt+←` / `Opt+→`, or `[` / `]`) cycles between sibling sub-agents.
+                if matches!(match_alt_shortcut(key), Some(AltShortcut::WordLeft))
+                    || key.code == KeyCode::Char('[')
+                {
+                    if total > 1 {
+                        view.index = if idx == 0 { total - 1 } else { idx - 1 };
+                        view.scroll = 0;
+                        view.focused_step = 0;
+                        view.expanded_steps.clear();
+                    }
+                } else if matches!(match_alt_shortcut(key), Some(AltShortcut::WordRight))
+                    || key.code == KeyCode::Char(']')
+                {
+                    if total > 1 {
+                        view.index = (idx + 1) % total;
+                        view.scroll = 0;
+                        view.focused_step = 0;
+                        view.expanded_steps.clear();
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            view.scroll = view.scroll.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            view.scroll = view.scroll.saturating_add(1);
+                        }
+                        KeyCode::PageUp => {
+                            view.scroll = view.scroll.saturating_sub(12);
+                        }
+                        KeyCode::PageDown => {
+                            view.scroll = view.scroll.saturating_add(12);
+                        }
+                        KeyCode::Tab | KeyCode::Char('n') => {
+                            if step_count > 0 {
+                                view.focused_step = (view.focused_step + 1) % step_count;
+                            }
+                        }
+                        KeyCode::BackTab | KeyCode::Char('p') => {
+                            if step_count > 0 {
+                                view.focused_step = if view.focused_step == 0 {
+                                    step_count - 1
+                                } else {
+                                    view.focused_step - 1
+                                };
+                            }
+                        }
+                        KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char(' ') => {
+                            if step_count > 0 {
+                                let target = view.focused_step.min(step_count - 1);
+                                if !view.expanded_steps.remove(&target) {
+                                    view.expanded_steps.insert(target);
+                                }
+                            }
+                        }
+                        KeyCode::Char('a') => {
+                            view.expand_all = !view.expand_all;
+                        }
+                        KeyCode::Char('x') => {
+                            if let Some(sub_id) = state.subagent_order.get(idx).cloned()
+                                && state.sessions.cancel_subagent(&sub_id)
+                            {
+                                state.push_notice("Cancelling selected sub-agent…", false);
+                            }
+                        }
+                        KeyCode::Char('q') => {
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if total > 0 {
+                            *selected = (*selected + 1).min(total - 1);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if total > 0 {
+                            let idx = (*selected).min(total - 1);
+                            *detail = Some(AgentDetailView {
+                                index: idx,
+                                scroll: 0,
+                                expanded_steps: HashSet::new(),
+                                focused_step: 0,
+                                expand_all: false,
+                            });
+                        }
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some(sub_id) = state.subagent_order.get(*selected).cloned()
+                            && state.sessions.cancel_subagent(&sub_id)
+                        {
+                            state.push_notice("Cancelling selected sub-agent…", false);
+                        }
+                    }
+                    KeyCode::Char('q') => {
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Overlay::Diff { lines, scroll, .. } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *scroll = scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *scroll = scroll.saturating_add(1).min(lines.len());
+            }
+            KeyCode::PageUp => {
+                *scroll = scroll.saturating_sub(15);
+            }
+            KeyCode::PageDown => {
+                *scroll = scroll.saturating_add(15).min(lines.len());
+            }
+            KeyCode::Char('g') => {
+                *scroll = 0;
+            }
+            KeyCode::Char('G') => {
+                *scroll = lines.len();
+            }
+            KeyCode::Char('q') => {
+                return;
+            }
+            _ => {}
+        },
+        Overlay::Rewind { turns, selected } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *selected = selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !turns.is_empty() {
+                    *selected = (*selected + 1).min(turns.len() - 1);
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(turn) = turns.get(*selected).cloned() {
+                    state.rewind_to_turn(turn.message_index, false, true);
+                }
+                return;
+            }
+            KeyCode::Char('r') => {
+                if let Some(turn) = turns.get(*selected).cloned() {
+                    state.rewind_to_turn(turn.message_index, true, true);
+                    spawn_git_probe(&state.workspace_root, tx);
+                }
+                return;
+            }
+            KeyCode::Char('f') => {
+                if let Some(turn) = turns.get(*selected).cloned() {
+                    state.rewind_to_turn(turn.message_index, false, false);
+                }
+                return;
+            }
+            KeyCode::Char('q') => {
+                return;
+            }
+            _ => {}
+        },
+        Overlay::Sessions { items, filter, selected } => {
+            let filtered_len = filtered_sessions(items, filter).len();
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('n') => {
+                        state.start_new_chat();
+                        return;
+                    }
+                    KeyCode::Char('d') => {
+                        let chosen = filtered_sessions(items, filter)
+                            .get((*selected).min(filtered_len.saturating_sub(1)))
+                            .map(|c| (*c).clone());
+                        if let Some(item) = chosen {
+                            let _ = state.store.delete(&state.project_id, &item.id);
+                            if item.id == state.chat.id {
+                                state.start_new_chat();
+                            }
+                            *items = state.store.list(&state.project_id);
+                            let new_len = filtered_sessions(items, filter).len();
+                            if *selected >= new_len {
+                                *selected = new_len.saturating_sub(1);
+                            }
+                        }
+                    }
+                    KeyCode::Char('p') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if filtered_len > 0 {
+                            *selected = (*selected + 1).min(filtered_len - 1);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        let chosen = filtered_sessions(items, filter)
+                            .get((*selected).min(filtered_len.saturating_sub(1)))
+                            .map(|c| c.id.clone());
+                        if let Some(id) = chosen {
+                            state.switch_to_session(&id);
+                        }
+                        return;
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                        filter.push(ch);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Overlay::Models { items, filter, selected, loading, error } => {
+            if matches!(match_alt_shortcut(key), Some(AltShortcut::Provider)) {
+                state.open_providers_overlay();
+                return;
+            }
+            let filtered_len = filtered_models(items, filter).len();
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('r') => {
+                        *loading = true;
+                        *error = None;
+                        spawn_model_refresh(state, tx);
+                    }
+                    KeyCode::Char('p') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('n') if filtered_len > 0 => {
+                        *selected = (*selected + 1).min(filtered_len - 1);
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if filtered_len > 0 {
+                            *selected = (*selected + 1).min(filtered_len - 1);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        let chosen = filtered_models(items, filter)
+                            .get((*selected).min(filtered_len.saturating_sub(1)))
+                            .map(|m| (*m).clone());
+                        if let Some(model) = chosen {
+                            state.select_model(model);
+                        }
+                        return;
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                        filter.push(ch);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Overlay::Providers { items, filter, selected } => {
+            if matches!(match_alt_shortcut(key), Some(AltShortcut::Model)) {
+                let action = state.open_models_overlay();
+                let _ = dispatch_action(state, action, tx);
+                return;
+            }
+            let filtered_len = filtered_providers(items, filter).len();
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('p') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('n') if filtered_len > 0 => {
+                        *selected = (*selected + 1).min(filtered_len - 1);
+                    }
+                    KeyCode::Char('s') => {
+                        let chosen = filtered_providers(items, filter)
+                            .get((*selected).min(filtered_len.saturating_sub(1)))
+                            .map(|p| (*p).clone());
+                        if let Some(opt) = chosen {
+                            let spec = ConnectionSpec::from_connect_target(
+                                &state.config,
+                                Some(&opt.target),
+                                None,
+                            );
+                            state.connection = Connection::pending(&spec);
+                            state.save_project_config();
+                            let _ = dispatch_action(state, CommandAction::Connect(spec), tx);
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if filtered_len > 0 {
+                            *selected = (*selected + 1).min(filtered_len - 1);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        let chosen = filtered_providers(items, filter)
+                            .get((*selected).min(filtered_len.saturating_sub(1)))
+                            .map(|p| (*p).clone());
+                        if let Some(opt) = chosen {
+                            let spec = ConnectionSpec::from_connect_target(
+                                &state.config,
+                                Some(&opt.target),
+                                None,
+                            );
+                            state.connection.connecting = true;
+                            state.push_notice(format!("Switching to {}…", opt.label), false);
+                            let _ = dispatch_action(state, CommandAction::Connect(spec), tx);
+                        }
+                        return;
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                        filter.push(ch);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Overlay::Skills { items, selected } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *selected = selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !items.is_empty() {
+                    *selected = (*selected + 1).min(items.len() - 1);
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(skill) = items.get(*selected).cloned() {
+                    state.composer.clear();
+                    state.composer.insert_str(&format!("/{} ", skill.name));
+                }
+                return;
+            }
+            _ => {}
+        },
+    }
+
+    state.overlay = Some(overlay);
+}
+
+pub(crate) fn dispatch_action(
+    state: &mut AppState,
+    action: CommandAction,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) -> LoopEffect {
+    match action {
+        CommandAction::None => {}
+        CommandAction::Quit => state.should_quit = true,
+        CommandAction::CopyLastResponse => return LoopEffect::CopyLastResponse,
+        CommandAction::RefreshGit => spawn_git_probe(&state.workspace_root, tx),
+        CommandAction::SendPrompt(prompt) => submit_user_message(state, prompt, tx),
+        CommandAction::ContinueTurn => resume_interrupted_turn(state, tx),
+        CommandAction::RefreshModels => spawn_model_refresh(state, tx),
+        CommandAction::Connect(spec) => {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let conn = resolve_connection_spec(spec).await;
+                let _ = tx.send(TuiEvent::Connected(conn));
+            });
+        }
+        CommandAction::GitDiff { args } => {
+            let root = state.workspace_root.clone();
+            let title = if args.is_empty() {
+                "git diff HEAD".to_string()
+            } else {
+                format!("git diff {}", args.join(" "))
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let res = git::working_diff(&root, &args)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiEvent::DiffLoaded { title, result: res });
+            });
+        }
+        CommandAction::GitStatus => {
+            let root = state.workspace_root.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let summary = git::status_summary(&root).await;
+                let _ = tx.send(TuiEvent::GitUpdated(summary.clone()));
+                let Some(st) = summary else {
+                    let _ = tx.send(TuiEvent::GitActionFinished {
+                        message: "This workspace is not a Git repository.".into(),
+                        is_error: true,
+                    });
+                    return;
+                };
+                let files = git::status_short(&root).await.unwrap_or_default();
+                let pr = git::current_pr(&root).await;
+                let mut lines = vec![format!("Branch: {}", st.badge())];
+                if let Some(pr) = pr {
+                    lines.push(format!("PR #{}: {} ({}) — {}", pr.number, pr.title, pr.state, pr.url));
+                }
+                if files.is_empty() {
+                    lines.push("Working tree clean.".into());
+                } else {
+                    lines.push(format!("Changes ({}):", files.len()));
+                    for f in files.iter().take(15) {
+                        lines.push(format!("  {f}"));
+                    }
+                    if files.len() > 15 {
+                        lines.push(format!("  … and {} more", files.len() - 15));
+                    }
+                }
+                let _ = tx.send(TuiEvent::GitActionFinished {
+                    message: lines.join("\n"),
+                    is_error: false,
+                });
+            });
+        }
+        CommandAction::GitCommit { message } => {
+            let root = state.workspace_root.clone();
+            let endpoint = state.connection.is_ready().then(|| state.connection.endpoint());
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let msg = match message {
+                    Some(m) => m,
+                    None => {
+                        let Some(ep) = endpoint else {
+                            let _ = tx.send(TuiEvent::GitActionFinished {
+                                message: "No model connected to draft a commit message. Pass one explicitly: `/commit <message>`.".into(),
+                                is_error: true,
+                            });
+                            return;
+                        };
+                        match git::generate_commit_message(&ep, &root).await {
+                            Ok(drafted) => drafted,
+                            Err(e) => {
+                                let _ = tx.send(TuiEvent::GitActionFinished {
+                                    message: format!("{e:#}"),
+                                    is_error: true,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                };
+                match git::commit(&root, &msg, true).await {
+                    Ok(res) => {
+                        let _ = tx.send(TuiEvent::GitUpdated(git::status_summary(&root).await));
+                        let _ = tx.send(TuiEvent::GitActionFinished {
+                            message: format!("Committed {}: {}", res.hash, res.summary),
+                            is_error: false,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(TuiEvent::GitActionFinished {
+                            message: format!("{e:#}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+        }
+        CommandAction::GitPush => {
+            let root = state.workspace_root.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                match git::push(&root).await {
+                    Ok(res) => {
+                        let _ = tx.send(TuiEvent::GitUpdated(git::status_summary(&root).await));
+                        let upstream_note = if res.set_upstream {
+                            format!(" (set upstream to {}/{})", res.remote, res.branch)
+                        } else {
+                            String::new()
+                        };
+                        let _ = tx.send(TuiEvent::GitActionFinished {
+                            message: format!("Pushed `{}` to `{}`{upstream_note}.", res.branch, res.remote),
+                            is_error: false,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(TuiEvent::GitActionFinished {
+                            message: format!("{e:#}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+        }
+        CommandAction::GitPr { title, draft } => {
+            let root = state.workspace_root.clone();
+            let endpoint = state.connection.is_ready().then(|| state.connection.endpoint());
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                if let Some(existing) = git::current_pr(&root).await {
+                    let _ = tx.send(TuiEvent::GitActionFinished {
+                        message: format!(
+                            "PR #{} already open ({}): {} — {}",
+                            existing.number, existing.state, existing.title, existing.url
+                        ),
+                        is_error: false,
+                    });
+                    return;
+                }
+                let pr_draft = git::generate_pr_draft(endpoint.as_ref(), &root).await;
+                let final_title = title.unwrap_or(pr_draft.title);
+                match git::create_pr(&root, &final_title, &pr_draft.body, draft).await {
+                    Ok(pr) => {
+                        let _ = tx.send(TuiEvent::GitUpdated(git::status_summary(&root).await));
+                        let _ = tx.send(TuiEvent::GitActionFinished {
+                            message: format!(
+                                "Opened PR #{} ({}): {} — {}",
+                                pr.number, pr.state, pr.title, pr.url
+                            ),
+                            is_error: false,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(TuiEvent::GitActionFinished {
+                            message: format!("{e:#}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+        }
+        CommandAction::Compact { focus } => {
+            let store = state.store.clone();
+            let endpoint = state.connection.endpoint();
+            let mut chat = state.chat.clone();
+            let chat_id = chat.id.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let res = compact_chat_with_focus(&store, &endpoint, &mut chat, 4, focus.as_deref())
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiEvent::CompactFinished {
+                    chat_id,
+                    result: res,
+                });
+            });
+        }
+    }
+    LoopEffect::None
+}
+
