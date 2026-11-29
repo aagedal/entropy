@@ -609,7 +609,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("sessions", "", "Browse, resume, or delete saved sessions (Ctrl+S)", false),
     ("new", "", "Start a fresh session", false),
     ("fork", "", "Branch the current chat into a new session", false),
-    ("compact", "", "Compact earlier turns into a summary checkpoint", false),
+    ("compact", "[focus]", "Compact earlier turns into a summary checkpoint (optional focus)", false),
     ("copy", "", "Copy last assistant response to clipboard (Ctrl+O)", false),
     ("commit", "[message]", "Stage all & commit (auto-drafts message if omitted)", false),
     ("push", "", "Push current branch to remote (auto-sets upstream)", false),
@@ -677,7 +677,9 @@ pub enum CommandAction {
         title: Option<String>,
         draft: bool,
     },
-    Compact,
+    Compact {
+        focus: Option<String>,
+    },
     CopyLastResponse,
     RefreshGit,
     Quit,
@@ -1616,7 +1618,10 @@ impl AppState {
 
     /// Computes a local, zero-LLM-call context token breakdown for `/context`.
     pub fn context_breakdown(&self) -> String {
-        let budget = ContextBudget::for_window(self.connection.context_window);
+        let budget = ContextBudget::for_window_and_wire(
+            self.connection.context_window,
+            self.connection.wire,
+        );
         let active = context::active_messages(&self.chat);
         let mut prompt_cfg = entropy::PromptConfig::local(
             &self.project_name,
@@ -1642,7 +1647,17 @@ impl AppState {
             .chat
             .compaction
             .as_ref()
-            .map_or("none".to_string(), |c| format!("compacted first {} msgs", c.before_index));
+            .map_or("none".to_string(), |c| {
+                let mut note = format!("compacted first {} msgs", c.before_index);
+                if !c.modified_files.is_empty() || !c.read_files.is_empty() {
+                    note.push_str(&format!(
+                        " ({} modified, {} read files tracked)",
+                        c.modified_files.len(),
+                        c.read_files.len()
+                    ));
+                }
+                note
+            });
         let profile_note = self
             .connection
             .profile
@@ -1913,8 +1928,13 @@ impl AppState {
                     self.push_notice("No model selected. Run `/model` first.", true);
                     return CommandAction::None;
                 }
-                self.push_notice("Compacting earlier turns…", false);
-                CommandAction::Compact
+                let focus = (!rest.trim().is_empty()).then(|| rest.trim().to_string());
+                if focus.is_some() {
+                    self.push_notice("Compacting earlier turns with custom focus…", false);
+                } else {
+                    self.push_notice("Compacting earlier turns…", false);
+                }
+                CommandAction::Compact { focus }
             }
             "git" | "status" => {
                 self.push_notice("Checking Git status…", false);

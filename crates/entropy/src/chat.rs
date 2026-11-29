@@ -23,6 +23,12 @@ pub struct Compaction {
     pub summary: String,
     /// Seconds since 1970 when compaction ran.
     pub created: u64,
+    /// Cumulative sorted list of files read (and not modified) across compacted turns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_files: Vec<String>,
+    /// Cumulative sorted list of files written or edited across compacted turns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_files: Vec<String>,
 }
 
 /// Metadata linking a persisted sub-agent transcript back to its parent chat and tool call.
@@ -285,10 +291,23 @@ impl Chat {
 
     /// Records a new compaction checkpoint replacing messages before `before_index`.
     pub fn set_compaction(&mut self, before_index: usize, summary: String) {
+        self.set_compaction_with_files(before_index, summary, Vec::new(), Vec::new());
+    }
+
+    /// Records a new compaction checkpoint along with cumulative read/modified file lists.
+    pub fn set_compaction_with_files(
+        &mut self,
+        before_index: usize,
+        summary: String,
+        read_files: Vec<String>,
+        modified_files: Vec<String>,
+    ) {
         self.compaction = Some(Compaction {
             before_index: before_index.min(self.messages.len()),
             summary,
             created: now(),
+            read_files,
+            modified_files,
         });
         self.prune_state.reset();
     }
