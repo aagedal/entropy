@@ -244,11 +244,13 @@ pub fn for_model(message: &Value) -> Value {
 pub fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
     let mut message = message.clone();
     if let Some(object) = message.as_object_mut() {
-        let keep_signed_thinking = wire == WireProtocol::AnthropicMessages
-            && object
-                .get("reasoning_signature")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
+        let keep_signed_thinking = matches!(
+            wire,
+            WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi
+        ) && object
+            .get("reasoning_signature")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
         if !keep_signed_thinking {
             object.remove("reasoning");
             object.remove("reasoning_signature");
@@ -290,7 +292,7 @@ pub fn active_messages(chat: &Chat) -> Vec<Value> {
 /// (`reasoning` + `reasoning_signature`) for [`WireProtocol::AnthropicMessages`] while keeping
 /// OpenAI-compatible and Responses payloads stripped.
 pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
-    match &chat.compaction {
+    let mut out = match &chat.compaction {
         Some(Compaction {
             before_index,
             summary,
@@ -321,7 +323,73 @@ pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
             out
         }
         None => chat.messages.iter().map(|m| for_model_with_wire(m, wire)).collect(),
+    };
+    repair_dangling_wire_tool_calls(&mut out);
+    out
+}
+
+/// Ensures no `role: "assistant"` message with `tool_calls` goes out over the wire without
+/// matching `role: "tool"` results immediately following it (which Anthropic Messages, OpenAI
+/// Responses, and strict Jinja templates reject with HTTP 400). Zero allocations when clean.
+fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
+    let mut needs_repair = false;
+    let len = messages.len();
+    let mut i = 0usize;
+    while i < len {
+        let calls = crate::chat::extract_tool_calls_from_message(&messages[i]);
+        if calls.is_empty() {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        let mut answered: BTreeSet<&str> = BTreeSet::new();
+        while j < len && messages[j]["role"].as_str() == Some("tool") {
+            if let Some(id) = messages[j]["tool_call_id"].as_str() {
+                answered.insert(id);
+            }
+            j += 1;
+        }
+        if calls.iter().any(|c| !answered.contains(c.id.as_str())) {
+            needs_repair = true;
+            break;
+        }
+        i = j;
     }
+    if !needs_repair {
+        return;
+    }
+
+    let mut rebuilt = Vec::with_capacity(messages.len() + 2);
+    let mut idx = 0usize;
+    while idx < len {
+        let calls = crate::chat::extract_tool_calls_from_message(&messages[idx]);
+        rebuilt.push(messages[idx].clone());
+        if calls.is_empty() {
+            idx += 1;
+            continue;
+        }
+        let mut j = idx + 1;
+        let mut answered: BTreeSet<String> = BTreeSet::new();
+        while j < len && messages[j]["role"].as_str() == Some("tool") {
+            if let Some(id) = messages[j]["tool_call_id"].as_str() {
+                answered.insert(id.to_string());
+            }
+            rebuilt.push(messages[j].clone());
+            j += 1;
+        }
+        for call in calls {
+            if !answered.contains(&call.id) {
+                let policy = crate::tools::replay_policy(&call.name);
+                rebuilt.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": crate::chat::interrupted_tool_receipt(&call.name, policy),
+                }));
+            }
+        }
+        idx = j;
+    }
+    *messages = rebuilt;
 }
 
 const MIN_PRUNABLE_CHARS: usize = 800;
@@ -1377,5 +1445,27 @@ mod tests {
             sanitized["tool_calls"][1]["function"]["arguments"].as_str(),
             Some("{}")
         );
+    }
+
+    #[test]
+    fn active_messages_for_wire_defensively_repairs_dangling_tool_calls() {
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "edit file"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "t1", "type": "function", "function": {"name": "edit", "arguments": "{}"}}
+                ]
+            }),
+            json!({"role": "user", "content": "still there?"}),
+        ];
+        let wire = active_messages_for_wire(&chat, WireProtocol::AnthropicMessages);
+        assert_eq!(wire.len(), 4);
+        assert_eq!(wire[2]["role"], "tool");
+        assert_eq!(wire[2]["tool_call_id"], "t1");
+        assert!(wire[2]["content"].as_str().unwrap().contains("may have partially executed"));
+        assert_eq!(wire[3]["role"], "user");
     }
 }

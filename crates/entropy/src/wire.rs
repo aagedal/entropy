@@ -7,6 +7,9 @@
 //!   `tool_use`/`tool_result`, `thinking` deltas, and base64 image blocks.
 //! - [`WireProtocol::OpenAiResponses`]: native `/v1/responses` with `instructions`, flat function
 //!   tools, `function_call`/`function_call_output` items, reasoning summary deltas, and usage.
+//! - [`WireProtocol::GoogleGenAi`]: native `/v1beta/models/{model}:streamGenerateContent?alt=sse`
+//!   with `systemInstruction`, signed `thought`/`thoughtSignature` round-tripping,
+//!   `functionCall`/`functionResponse`, inline base64 images, and `cachedContentTokenCount` telemetry.
 //!
 //! Internal transcripts remain in canonical OpenAI message JSON (`Chat.messages`), so switching
 //! models/providers mid-session across local and cloud APIs works seamlessly.
@@ -113,7 +116,8 @@ pub async fn stream_chat_with_options(
         tools,
         endpoint.reasoning_effort,
     );
-    let response = send_request_with_retry(client, endpoint, wire, &body, options, on_retry).await?;
+    let response =
+        send_request_with_retry(client, endpoint, wire, &body, true, options, on_retry).await?;
 
     let mut reply = StreamReply::default();
     let mut calls: Vec<ToolCall> = Vec::new();
@@ -158,6 +162,9 @@ pub async fn stream_chat_with_options(
                         &mut responses_state,
                     )?;
                 }
+                WireProtocol::GoogleGenAi => {
+                    consume_gemini_sse(&event[..start], &mut reply, &mut calls)?;
+                }
             }
         }
         if last.elapsed() >= delta_every
@@ -177,6 +184,9 @@ pub async fn stream_chat_with_options(
             }
             WireProtocol::OpenAiResponses => {
                 consume_responses_sse(&buffer, &mut reply, &mut calls, &mut responses_state)?;
+            }
+            WireProtocol::GoogleGenAi => {
+                consume_gemini_sse(&buffer, &mut reply, &mut calls)?;
             }
         }
     }
@@ -223,7 +233,8 @@ pub async fn complete_text(
     let wire = endpoint.wire_protocol();
     let body = build_text_request(wire, &endpoint.model, system_prompt, user_prompt, max_tokens, temperature);
     let response =
-        send_request_with_retry(client, endpoint, wire, &body, StreamOptions::default(), None).await?;
+        send_request_with_retry(client, endpoint, wire, &body, false, StreamOptions::default(), None)
+            .await?;
     let payload: Value = response.json().await.context("invalid JSON response from model")?;
     Ok(extract_text_response(wire, &payload))
 }
@@ -269,8 +280,57 @@ pub fn is_context_overflow_message(msg: &str) -> bool {
         "reduce the length of the messages",
         "token limit exceeded",
         "prompt too long",
+        "exceeds the maximum number of tokens",
+        "input token count",
+        "token count exceeds",
     ];
     PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Resolves the concrete POST URL for `endpoint` and `wire`.
+///
+/// For [`WireProtocol::GoogleGenAi`], appends `/models/{model}:streamGenerateContent?alt=sse`
+/// (or `:generateContent` for non-streaming text calls) unless `endpoint.completions_url`
+/// already specifies a concrete Gemini action URL.
+pub fn resolve_request_url(endpoint: &ModelEndpoint, wire: WireProtocol, streaming: bool) -> String {
+    if wire != WireProtocol::GoogleGenAi {
+        return endpoint.completions_url.clone();
+    }
+    let raw = endpoint.completions_url.trim().trim_end_matches('/');
+    let path_part = raw.split('?').next().unwrap_or(raw);
+    let lower_path = path_part.to_ascii_lowercase();
+    if lower_path.ends_with(":streamgeneratecontent") || lower_path.ends_with(":generatecontent") {
+        if streaming {
+            if lower_path.ends_with(":streamgeneratecontent") {
+                if raw.contains("alt=sse") {
+                    raw.to_string()
+                } else if raw.contains('?') {
+                    format!("{raw}&alt=sse")
+                } else {
+                    format!("{raw}?alt=sse")
+                }
+            } else {
+                let prefix = &path_part[..path_part.len() - ":generateContent".len()];
+                format!("{prefix}:streamGenerateContent?alt=sse")
+            }
+        } else if lower_path.ends_with(":generatecontent") {
+            path_part.to_string()
+        } else {
+            let prefix = &path_part[..path_part.len() - ":streamGenerateContent".len()];
+            format!("{prefix}:generateContent")
+        }
+    } else {
+        let model = endpoint
+            .model
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(endpoint.model.trim());
+        if streaming {
+            format!("{path_part}/models/{model}:streamGenerateContent?alt=sse")
+        } else {
+            format!("{path_part}/models/{model}:generateContent")
+        }
+    }
 }
 
 async fn send_request_with_retry(
@@ -278,18 +338,25 @@ async fn send_request_with_retry(
     endpoint: &ModelEndpoint,
     wire: WireProtocol,
     body: &Value,
+    streaming: bool,
     options: StreamOptions,
     mut on_retry: Option<RetryCallback<'_>>,
 ) -> anyhow::Result<reqwest::Response> {
+    let url = resolve_request_url(endpoint, wire, streaming);
     let mut attempt = 0usize;
     loop {
-        let mut req = client.post(&endpoint.completions_url).json(body);
+        let mut req = client.post(&url).json(body);
         let key = endpoint.api_key.trim();
         match wire {
             WireProtocol::AnthropicMessages => {
                 req = req.header("anthropic-version", ANTHROPIC_VERSION);
                 if !key.is_empty() {
                     req = req.header("x-api-key", key);
+                }
+            }
+            WireProtocol::GoogleGenAi => {
+                if !key.is_empty() {
+                    req = req.header("x-goog-api-key", key);
                 }
             }
             WireProtocol::OpenAiCompletions | WireProtocol::OpenAiResponses => {
@@ -421,6 +488,14 @@ pub fn build_stream_request_with_effort(
             None,
             reasoning_effort,
         ),
+        WireProtocol::GoogleGenAi => build_gemini_request_with_effort(
+            system_prompt,
+            messages,
+            tools,
+            None,
+            None,
+            reasoning_effort,
+        ),
     }
 }
 
@@ -467,6 +542,17 @@ pub fn build_text_request(
                 body["temperature"] = json!(t);
             }
             body
+        }
+        WireProtocol::GoogleGenAi => {
+            let msgs = vec![json!({ "role": "user", "content": user_prompt })];
+            build_gemini_request_with_effort(
+                system_prompt,
+                &msgs,
+                &[],
+                Some(max_tokens),
+                temperature,
+                ReasoningEffort::Off,
+            )
         }
     }
 }
@@ -517,6 +603,19 @@ pub fn extract_text_response(wire: WireProtocol, payload: &Value) -> String {
                 .trim()
                 .to_string()
         }
+        WireProtocol::GoogleGenAi => payload["candidates"][0]["content"]["parts"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|p| p["thought"].as_bool() != Some(true))
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
     }
 }
 
@@ -1188,6 +1287,394 @@ fn update_usage_with_cache(
             cache_write_tokens,
         });
     }
+}
+
+// ---------------------------------------------------------------------------
+// Google Gemini Native API (`/v1beta/models/{model}:streamGenerateContent`)
+// ---------------------------------------------------------------------------
+
+pub fn build_gemini_request(
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_output_tokens: Option<u32>,
+    temperature: Option<f32>,
+) -> Value {
+    build_gemini_request_with_effort(
+        system_prompt,
+        messages,
+        tools,
+        max_output_tokens,
+        temperature,
+        ReasoningEffort::Auto,
+    )
+}
+
+pub fn build_gemini_request_with_effort(
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_output_tokens: Option<u32>,
+    temperature: Option<f32>,
+    reasoning_effort: ReasoningEffort,
+) -> Value {
+    // Map `tool_call_id -> tool_name` so `role: "tool"` messages always emit the required
+    // `functionResponse.name` field.
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    for msg in messages {
+        if msg["role"].as_str() == Some("assistant")
+            && let Some(calls) = msg["tool_calls"].as_array()
+        {
+            for call in calls {
+                if let (Some(id), Some(name)) =
+                    (call["id"].as_str(), call["function"]["name"].as_str())
+                {
+                    call_names.insert(id.to_string(), name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut contents: Vec<Value> = Vec::new();
+    for msg in messages {
+        let role = msg["role"].as_str().unwrap_or("");
+        match role {
+            "user" => {
+                let parts = translate_gemini_user_parts(&msg["content"]);
+                if !parts.is_empty() {
+                    push_or_merge_gemini_turn(&mut contents, "user", parts);
+                }
+            }
+            "assistant" => {
+                let mut parts: Vec<Value> = Vec::new();
+                let sig = msg["reasoning_signature"]
+                    .as_str()
+                    .filter(|s| !s.is_empty());
+                if let Some(thinking) = msg["reasoning"].as_str()
+                    && !thinking.is_empty()
+                    && let Some(sig) = sig
+                {
+                    parts.push(json!({
+                        "thought": true,
+                        "text": thinking,
+                        "thoughtSignature": sig,
+                    }));
+                }
+                if let Some(text) = msg["content"].as_str()
+                    && !text.is_empty()
+                {
+                    parts.push(json!({ "text": text }));
+                }
+                if let Some(calls) = msg["tool_calls"].as_array() {
+                    for (idx, call) in calls.iter().enumerate() {
+                        let name = call["function"]["name"].as_str().unwrap_or("");
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
+                        let args: Value = serde_json::from_str::<Value>(raw_args)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}));
+                        let mut fc = json!({
+                            "name": name,
+                            "args": args,
+                        });
+                        if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
+                            fc["id"] = json!(id);
+                        }
+                        let mut part = json!({ "functionCall": fc });
+                        // Gemini 2.5/3 requires the turn's `thoughtSignature` echoed on the
+                        // first functionCall part when continuing multi-turn thinking + tools.
+                        if idx == 0
+                            && let Some(sig) = sig
+                        {
+                            part["thoughtSignature"] = json!(sig);
+                        }
+                        parts.push(part);
+                    }
+                }
+                if !parts.is_empty() {
+                    push_or_merge_gemini_turn(&mut contents, "model", parts);
+                }
+            }
+            "tool" => {
+                let call_id = msg["tool_call_id"].as_str().unwrap_or("");
+                let name = call_names
+                    .get(call_id)
+                    .map(String::as_str)
+                    .unwrap_or("tool");
+                let content = msg["content"].as_str().unwrap_or("");
+                let mut fr = json!({
+                    "name": name,
+                    "response": { "output": content },
+                });
+                if !call_id.is_empty() {
+                    fr["id"] = json!(call_id);
+                }
+                push_or_merge_gemini_turn(
+                    &mut contents,
+                    "user",
+                    vec![json!({ "functionResponse": fr })],
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut body = json!({ "contents": contents });
+
+    if !system_prompt.trim().is_empty() {
+        body["systemInstruction"] = json!({
+            "parts": [{ "text": system_prompt }]
+        });
+    }
+
+    if !tools.is_empty() {
+        let decls: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let func = t.get("function").unwrap_or(t);
+                let name = func["name"].as_str()?;
+                let desc = func["description"].as_str().unwrap_or("");
+                let params = func
+                    .get("parameters")
+                    .map(sanitize_gemini_schema)
+                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                Some(json!({
+                    "name": name,
+                    "description": desc,
+                    "parameters": params,
+                }))
+            })
+            .collect();
+        if !decls.is_empty() {
+            body["tools"] = json!([{ "functionDeclarations": decls }]);
+        }
+    }
+
+    let mut gen_cfg = serde_json::Map::new();
+    if let Some(max) = max_output_tokens {
+        gen_cfg.insert("maxOutputTokens".into(), json!(max));
+    }
+    if let Some(temp) = temperature {
+        gen_cfg.insert("temperature".into(), json!(temp));
+    }
+    match reasoning_effort {
+        ReasoningEffort::Auto => {}
+        ReasoningEffort::Off => {
+            gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingBudget": 0 }));
+        }
+        ReasoningEffort::Low => {
+            gen_cfg.insert(
+                "thinkingConfig".into(),
+                json!({ "thinkingBudget": 2_048, "includeThoughts": true }),
+            );
+        }
+        ReasoningEffort::Medium => {
+            gen_cfg.insert(
+                "thinkingConfig".into(),
+                json!({ "thinkingBudget": 8_192, "includeThoughts": true }),
+            );
+        }
+        ReasoningEffort::High => {
+            gen_cfg.insert(
+                "thinkingConfig".into(),
+                json!({ "thinkingBudget": 24_576, "includeThoughts": true }),
+            );
+        }
+    }
+    if !gen_cfg.is_empty() {
+        body["generationConfig"] = Value::Object(gen_cfg);
+    }
+
+    body
+}
+
+fn translate_gemini_user_parts(content: &Value) -> Vec<Value> {
+    match content {
+        Value::String(s) => {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({ "text": s })]
+            }
+        }
+        Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                match item["type"].as_str().unwrap_or("") {
+                    "text" | "input_text" => {
+                        if let Some(t) = item["text"].as_str()
+                            && !t.is_empty()
+                        {
+                            parts.push(json!({ "text": t }));
+                        }
+                    }
+                    "image_url" | "input_image" => {
+                        let url = item["image_url"]["url"]
+                            .as_str()
+                            .or_else(|| item["image_url"].as_str())
+                            .unwrap_or("");
+                        if let Some((mime_type, data)) = parse_data_image_url(url) {
+                            parts.push(json!({
+                                "inlineData": {
+                                    "mimeType": mime_type,
+                                    "data": data,
+                                }
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            parts
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn push_or_merge_gemini_turn(contents: &mut Vec<Value>, role: &str, mut parts: Vec<Value>) {
+    if let Some(last) = contents.last_mut()
+        && last["role"].as_str() == Some(role)
+        && let Some(arr) = last["parts"].as_array_mut()
+    {
+        arr.append(&mut parts);
+        return;
+    }
+    contents.push(json!({
+        "role": role,
+        "parts": parts,
+    }));
+}
+
+/// Strips JSON Schema keywords that Google's Gemini `functionDeclarations.parameters` validator
+/// rejects (`$schema`, `additionalProperties`, `default`, `$id`, `$defs`, `title`, `const`).
+fn sanitize_gemini_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => {
+            let mut clean = serde_json::Map::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "$schema"
+                        | "$id"
+                        | "$defs"
+                        | "definitions"
+                        | "additionalProperties"
+                        | "default"
+                        | "title"
+                        | "const"
+                ) {
+                    continue;
+                }
+                clean.insert(k.clone(), sanitize_gemini_schema(v));
+            }
+            Value::Object(clean)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_gemini_schema).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Consumes one SSE event block emitted by Google Gemini `:streamGenerateContent?alt=sse`.
+pub fn consume_gemini_sse(
+    raw: &[u8],
+    reply: &mut StreamReply,
+    calls: &mut Vec<ToolCall>,
+) -> anyhow::Result<()> {
+    let event = String::from_utf8_lossy(raw);
+    for data in event
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .map(str::trim)
+    {
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let chunk: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if let Some(err) = chunk.get("error") {
+            let msg = err["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| err.to_string());
+            bail!("Gemini stream error: {msg}");
+        }
+
+        if let Some(candidate) = chunk["candidates"].as_array().and_then(|c| c.first()) {
+            if let Some(parts) = candidate["content"]["parts"].as_array() {
+                for part in parts {
+                    if let Some(sig) = part["thoughtSignature"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                    {
+                        reply.reasoning_signature = Some(sig.to_string());
+                    }
+                    if part["thought"].as_bool() == Some(true) {
+                        if let Some(t) = part["text"].as_str() {
+                            reply.reasoning.push_str(t);
+                        }
+                    } else if let Some(t) = part["text"].as_str() {
+                        reply.content.push_str(t);
+                    }
+                    if let Some(fc) = part.get("functionCall").filter(|v| v.is_object()) {
+                        let name = fc["name"].as_str().unwrap_or("").to_string();
+                        if !name.is_empty() {
+                            let id = fc["id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("gemini_call_{}", calls.len()));
+                            let arguments = fc
+                                .get("args")
+                                .filter(|v| !v.is_null())
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "{}".to_string());
+                            calls.push(ToolCall {
+                                id,
+                                name,
+                                arguments,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(reason) = candidate["finishReason"]
+                .as_str()
+                .filter(|r| !r.is_empty())
+            {
+                reply.stop_reason = Some(match reason {
+                    "STOP" => {
+                        if !calls.is_empty() {
+                            StopReason::ToolCalls
+                        } else {
+                            StopReason::Stop
+                        }
+                    }
+                    "MAX_TOKENS" => StopReason::Length,
+                    other => StopReason::Other(other.to_ascii_lowercase()),
+                });
+            }
+        }
+
+        if let Some(usage) = chunk.get("usageMetadata").filter(|v| v.is_object()) {
+            let prompt = usage["promptTokenCount"].as_u64().unwrap_or(0);
+            let candidates = usage["candidatesTokenCount"].as_u64().unwrap_or(0);
+            let thoughts = usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
+            let total = usage["totalTokenCount"].as_u64().unwrap_or(0);
+            let completion = if candidates + thoughts > 0 {
+                candidates + thoughts
+            } else {
+                total.saturating_sub(prompt)
+            };
+            let cached = usage["cachedContentTokenCount"].as_u64().unwrap_or(0);
+            update_usage_with_cache(reply, prompt, completion, cached, 0);
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1903,5 +2390,145 @@ data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read
             assert_eq!(reply.stop_reason, Some(StopReason::Other("content_filter".into())));
             assert!(!reply.is_truncated());
         }
+    }
+
+    #[test]
+    fn translates_and_parses_google_gemini_native_api() {
+        let messages = vec![
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "Inspect this screenshot and read Cargo.toml" },
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw==" } }
+                ]
+            }),
+            json!({
+                "role": "assistant",
+                "content": "Let me inspect Cargo.toml.",
+                "reasoning": "Need workspace metadata first.",
+                "reasoning_signature": "sig_gem_123",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "read", "arguments": r#"{"path":"Cargo.toml"}"# }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "[workspace]\nmembers = []"
+            }),
+        ];
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file",
+                "parameters": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "path": { "type": "string", "default": "Cargo.toml" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        })];
+
+        let req = build_gemini_request_with_effort(
+            "You are Entropy.",
+            &messages,
+            &tools,
+            None,
+            None,
+            ReasoningEffort::Medium,
+        );
+        assert_eq!(req["systemInstruction"]["parts"][0]["text"], "You are Entropy.");
+        assert_eq!(req["contents"][0]["role"], "user");
+        assert_eq!(req["contents"][0]["parts"][1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(req["contents"][1]["role"], "model");
+        assert_eq!(req["contents"][1]["parts"][0]["thought"], true);
+        assert_eq!(req["contents"][1]["parts"][0]["thoughtSignature"], "sig_gem_123");
+        assert_eq!(req["contents"][1]["parts"][2]["functionCall"]["name"], "read");
+        assert_eq!(req["contents"][1]["parts"][2]["thoughtSignature"], "sig_gem_123");
+        assert_eq!(req["contents"][2]["role"], "user");
+        assert_eq!(req["contents"][2]["parts"][0]["functionResponse"]["name"], "read");
+        assert_eq!(req["contents"][2]["parts"][0]["functionResponse"]["id"], "call_1");
+        // Unsupported JSON Schema keywords stripped for Gemini compatibility.
+        let params = &req["tools"][0]["functionDeclarations"][0]["parameters"];
+        assert!(params.get("$schema").is_none());
+        assert!(params.get("additionalProperties").is_none());
+        assert!(params["properties"]["path"].get("default").is_none());
+        assert_eq!(req["generationConfig"]["thinkingConfig"]["thinkingBudget"], 8_192);
+        assert_eq!(req["generationConfig"]["thinkingConfig"]["includeThoughts"], true);
+
+        // Streamed SSE with thought + thoughtSignature + functionCall + cachedContentTokenCount.
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        for ev in [
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Check lib.rs.","thoughtSignature":"sig_out_9"}]}}]}"#,
+            r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Reading lib.rs."},{"functionCall":{"id":"fc_g1","name":"read","args":{"path":"src/lib.rs"}},"thoughtSignature":"sig_out_9"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1200,"candidatesTokenCount":40,"thoughtsTokenCount":60,"totalTokenCount":1300,"cachedContentTokenCount":900}}"#,
+        ] {
+            consume_gemini_sse(ev.as_bytes(), &mut reply, &mut calls).unwrap();
+        }
+        assert_eq!(reply.reasoning, "Check lib.rs.");
+        assert_eq!(reply.reasoning_signature.as_deref(), Some("sig_out_9"));
+        assert_eq!(reply.content, "Reading lib.rs.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "fc_g1");
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(calls[0].arguments, r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(reply.stop_reason, Some(StopReason::ToolCalls));
+        let usage = reply.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 1200);
+        assert_eq!(usage.completion_tokens, 100);
+        assert_eq!(usage.cached_tokens, 900);
+
+        // MAX_TOKENS truncation maps to StopReason::Length and non-streaming text extracts cleanly.
+        let mut trunc = StreamReply::default();
+        let mut trunc_calls = Vec::new();
+        consume_gemini_sse(
+            br#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]},"finishReason":"MAX_TOKENS"}]}"#,
+            &mut trunc,
+            &mut trunc_calls,
+        )
+        .unwrap();
+        assert_eq!(trunc.stop_reason, Some(StopReason::Length));
+        assert!(trunc.is_truncated());
+
+        let non_stream = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "hidden thought" },
+                        { "text": "Concise commit title" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(
+            extract_text_response(WireProtocol::GoogleGenAi, &non_stream),
+            "Concise commit title"
+        );
+    }
+
+    #[test]
+    fn resolves_google_gemini_stream_and_non_stream_urls() {
+        let ep = ModelEndpoint::new(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "key",
+            "models/gemini-2.5-pro",
+            1_048_576,
+        );
+        assert_eq!(ep.wire_protocol(), WireProtocol::GoogleGenAi);
+        assert_eq!(
+            resolve_request_url(&ep, WireProtocol::GoogleGenAi, true),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(
+            resolve_request_url(&ep, WireProtocol::GoogleGenAi, false),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+        );
     }
 }

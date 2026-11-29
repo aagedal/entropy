@@ -9,15 +9,70 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+
+/// Maximum single-file snapshot size persisted in a checkpoint (4 MiB).
+/// Larger files are skipped during snapshot recording to avoid bloating disk/RAM.
+const MAX_CHECKPOINT_FILE_BYTES: u64 = 4 << 20;
+
 /// Immutable snapshot of all files touched during a single agent turn.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCheckpoint {
     /// Message index in `Chat::messages` where this turn began (the triggering user message).
     pub turn_message_index: usize,
     /// Short human-readable label (e.g. first line of the user prompt).
     pub label: String,
     /// Original file bytes before the turn began (`None` means the file was created in this turn).
+    #[serde(with = "base64_snapshot_map")]
     pub files: BTreeMap<PathBuf, Option<Vec<u8>>>,
+}
+
+mod base64_snapshot_map {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S>(
+        map: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let encoded: BTreeMap<String, Option<String>> = map
+            .iter()
+            .map(|(path, bytes)| {
+                let key = path.to_string_lossy().into_owned();
+                let val = bytes
+                    .as_ref()
+                    .map(|b| base64::engine::general_purpose::STANDARD.encode(b));
+                (key, val)
+            })
+            .collect();
+        encoded.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<PathBuf, Option<Vec<u8>>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let encoded = BTreeMap::<String, Option<String>>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (path, b64) in encoded {
+            let bytes = match b64 {
+                Some(s) => Some(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(&s)
+                        .map_err(serde::de::Error::custom)?,
+                ),
+                None => None,
+            };
+            out.insert(PathBuf::from(path), bytes);
+        }
+        Ok(out)
+    }
 }
 
 /// Summary of restoring a [`TurnCheckpoint`].
@@ -84,6 +139,9 @@ impl CheckpointRecorder {
             return;
         }
         let snapshot = if path.exists() {
+            if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_CHECKPOINT_FILE_BYTES) {
+                return;
+            }
             std::fs::read(path).ok()
         } else {
             None
@@ -140,5 +198,20 @@ mod tests {
         assert!(!created.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkpoint_roundtrips_json_including_binary_and_created_files() {
+        let mut files = BTreeMap::new();
+        files.insert(PathBuf::from("/tmp/bin.dat"), Some(vec![0u8, 1, 255, 42]));
+        files.insert(PathBuf::from("/tmp/new.rs"), None);
+        let ckpt = TurnCheckpoint {
+            turn_message_index: 3,
+            label: "Modify binary and create file".into(),
+            files,
+        };
+        let encoded = serde_json::to_string(&ckpt).unwrap();
+        let decoded: TurnCheckpoint = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, ckpt);
     }
 }

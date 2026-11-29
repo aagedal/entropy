@@ -9,15 +9,15 @@ Entropy keeps base prompt + tool schema overhead under **~850 tokens** so local 
 ## Features
 
 - **Instant launch & prompt queueing** — Opens the TUI in milliseconds without blocking on network probes, skill/file scans, or MCP startup; you can type and submit immediately and Entropy auto-dispatches once the backend connects.
-- **Lean prompt & 7 focused tools** — `read`, `glob`, `grep`, `write`, `edit` (forgiving multi-strategy matching, atomic multi-hunk edits, stale-file modification guard, closest-snippet hints, unified diffs, batched `post_edit_check` / `/check`), streaming `bash`, and isolated read-only `subagent` delegation.
-- **Zero-config local discovery + native cloud API wire adapters** — Probes **Agent Superviser** (`:8787`, reading its local API key automatically), **llama-server** (`:8080`), **LM Studio** (`:1234`), **Ollama** (`:11434`), and **oMLX** (`:8000`) in parallel with priority short-circuiting, OR switches in one step (`Opt+P` on macOS / `Alt+P` on Linux & Windows, `/provider`, `--profile`, `--provider`) to built-in cloud presets (**OpenAI** via native Responses API, **Anthropic** via native Messages API with automatic ephemeral prompt caching & signed thinking blocks, **OpenRouter**, **Gemini**, **DeepSeek**, **Groq**, **xAI**, **Mistral**, **Together**, **Fireworks**) or named `[profiles.<name>]` — pin local vs. API per repo in `.entropy/config.toml` (`/config project`).
-- **Context management & turn resilience** — Live visual token meter, rolling tokenizer calibration (`TokenCalibrator`), prompt/KV-cache hit telemetry (`cache_read`, `cached_tokens`, `llama-server` `timings.cache_n`), `/context` breakdown, window-aware `ContextBudget` (`65% → 45%` hysteresis pruning on `<=64k` local windows; deferred pruning on `>=100k` windows), tool-aware pruning stubs prioritizing superseded reads, dynamic output offloading, lazy MCP tool discovery (>5 tools), reactive context-overflow recovery, typed `StopReason` truncation recovery (mid-tool-call synthetic retry + single-shot mid-text continuation across all 3 wire adapters), exponential-backoff retries with SSE idle timeout, deterministic JSON tool-argument repair, reasoning effort control (`--think` / `/think auto|off|low|medium|high`), and token-budgeted split-turn auto/manual (`/compact [focus]`) compaction with cumulative `<read_files>`/`<modified_files>` tracking.
+- **Lean prompt & 7 focused tools** — `read`, `glob`, `grep`, `write`, `edit` (forgiving multi-strategy matching, atomic multi-hunk edits, stale-file modification guard, closest-snippet hints, unified diffs, batched `post_edit_check` / `/check`, plus optional zero-schema **lightweight stdio LSP diagnostics** via `/check lsp` or `[lsp.<name>]`), streaming `bash`, and isolated read-only `subagent` delegation.
+- **Zero-config local discovery + 4 native cloud API wire adapters** — Probes **Agent Superviser** (`:8787`, reading its local API key automatically), **llama-server** (`:8080`), **LM Studio** (`:1234`), **Ollama** (`:11434`), and **oMLX** (`:8000`) in parallel with priority short-circuiting, OR switches in one step (`Opt+P` on macOS / `Alt+P` on Linux & Windows, `/provider`, `--profile`, `--provider`) to built-in cloud presets (**OpenAI** via native Responses API, **Anthropic** via native Messages API with automatic ephemeral prompt caching & signed thinking blocks, **Google Gemini** via native `streamGenerateContent` API with signed thought blocks & cache telemetry, **OpenRouter**, **DeepSeek**, **Groq**, **xAI**, **Mistral**, **Together**, **Fireworks**) or named `[profiles.<name>]` — pin local vs. API per repo in `.entropy/config.toml` (`/config project`).
+- **Context management, crash recovery & turn telemetry** — Live visual token meter, rolling tokenizer calibration (`TokenCalibrator`), prompt/KV-cache hit telemetry (`cache_read`, `cached_tokens`, `cachedContentTokenCount`, `llama-server` `timings.cache_n`), per-turn & cumulative session latency (`llm_ms` vs `tool_ms`, `tok/s`) and cloud USD cost estimates in `/context`, footer, JSONL, and RPC, window-aware `ContextBudget` (`65% → 45%` hysteresis pruning on `<=64k` local windows; deferred pruning on `>=100k` windows), tool-aware pruning stubs prioritizing superseded reads, dynamic output offloading, lazy MCP tool discovery (>5 tools), reactive context-overflow recovery, typed `StopReason` truncation recovery (mid-tool-call synthetic retry + single-shot mid-text continuation across all 4 wire adapters), Pi-Durable-style **crash-safe transcript reconciliation & `ReplayPolicy`** (automatically replays `Safe` read-only dangling calls on `/continue` while marking `Unsafe` calls interrupted without duplicating side effects, plus orphaned sub-agent recovery), exponential-backoff retries with SSE idle timeout, deterministic JSON tool-argument repair, reasoning effort control (`--think` / `/think auto|off|low|medium|high`), and token-budgeted split-turn auto/manual (`/compact [focus]`) compaction with cumulative `<read_files>`/`<modified_files>` tracking.
 - **Granular approvals & built-in OS sandbox** — Fine-grained `[permissions]` allow/deny/ask rules, interactive `p` allow-prefix approval, hardcoded catastrophic-command denylist, plus `--sandbox` (`/sandbox workspace|workspace-net|off`) to confine shell writes to the workspace + temp and mask sensitive credentials (`~/.ssh`, `~/.aws`, `~/.gnupg`, etc.) via macOS Seatbelt or Linux Bubblewrap.
 - **Sub-agent parity & dedicated routing** — Read-only `subagent` runs with parallel tool batches, doom-loop nudges, and overflow recovery; optionally route sub-agents to a dedicated fast/local model via `[subagent]` in `config.toml` and inspect/cycle/cancel live runs with `Ctrl+A`.
-- **Chat-window TUI** — Right-aligned user bubbles, left-aligned Entropy cards, syntax-highlighted code blocks, colored `+`/`-` unified diffs, live streaming `bash` output, read-only **Plan mode** (`Shift+Tab` / `/plan`), filterable provider/model modals (`Opt+P`/`Opt+M` on macOS, `Alt+P`/`Alt+M` elsewhere), **Pi-style tree-view `/sessions` navigator**, collapsible reasoning (`Ctrl+T`), expandable tool cards (`Ctrl+E`), Pi-style mid-turn steering & follow-ups (`Opt+Enter` / `Alt+Enter`), bracketed paste, file checkpoints (`/undo`, `Esc×2` `/rewind`), chat branching (`/fork`), and `--inline` / `Opt+R` (`Alt+R`) native scrollback.
+- **Chat-window TUI** — Right-aligned user bubbles, left-aligned Entropy cards, syntax-highlighted code blocks, colored `+`/`-` unified diffs, live streaming `bash` output, read-only **Plan mode** (`Shift+Tab` / `/plan`), filterable provider/model modals (`Opt+P`/`Opt+M` on macOS, `Alt+P`/`Alt+M` elsewhere), **Pi-style tree-view `/sessions` navigator**, collapsible reasoning (`Ctrl+T`), expandable tool cards (`Ctrl+E`), Pi-style mid-turn steering & follow-ups (`Opt+Enter` / `Alt+Enter`), bracketed paste, persisted per-turn file checkpoints (`/undo`, `Esc×2` `/rewind` surviving restarts), crash-resume (`/continue`), chat branching (`/fork`), and `--inline` / `Opt+R` (`Alt+R`) native scrollback.
 - **Live autocomplete & Git/GitHub workflow** — `/` slash-command & argument autosuggest (including discovered `SKILL.md` skills and provider presets), `@file` fuzzy workspace path autocomplete, header branch/dirty badge, and `/diff`, `/commit [msg]` (with AI commit-message drafting), `/push`, `/pr [--draft] [title]`, and `/git`.
-- **Headless scripting & benchmarks** — Scriptable `-p` mode with `--output text|jsonl` and `--max-steps` for CI/automation, plus a zero-dependency multi-harness context-use benchmark suite under [`benchmarks/context-bench/`](benchmarks/context-bench/README.md).
-- **Extensible** — Persistent `~/.config/entropy/config.toml` + `.entropy/config.toml`, parallel stdio & **Streamable HTTP** MCP servers (`[mcp.<name>]`), user-defined **custom tools** (`[[tools]]`), lifecycle **hooks** (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `post-turn`), `AGENTS.md` / `CLAUDE.md` / `.entropy/SYSTEM.md`, `SKILL.md` skills, and multimodal image attachments (`/attach`, `--image`).
+- **Headless scripting, bidirectional RPC & benchmarks** — Scriptable `-p` mode with `--output text|jsonl` and `--max-steps`, bidirectional **`--rpc` JSON-lines mode** backed by cursor-resumable `EventLog` (sequenced events, mid-turn `steer`/`follow_up`, interactive `approve`, `replay`, `continue`, `undo`), plus a zero-dependency multi-harness context-use benchmark suite under [`benchmarks/context-bench/`](benchmarks/context-bench/README.md).
+- **Extensible** — Persistent `~/.config/entropy/config.toml` + `.entropy/config.toml`, parallel stdio & **Streamable HTTP** MCP servers (`[mcp.<name>]`), persistent lazy-started stdio **LSP servers** (`[lsp.<name>]`), user-defined **custom tools** (`[[tools]]`), lifecycle **hooks** (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `post-turn`), `AGENTS.md` / `CLAUDE.md` / `.entropy/SYSTEM.md`, `SKILL.md` skills, and multimodal image attachments (`/attach`, `--image`).
 
 See [COMPARISON.md](COMPARISON.md) for a detailed comparison with **Pi**, **OpenCode**, **Codex CLI**, and **Claude Code** (including measured Step-0 wire overhead).
 
@@ -36,6 +36,7 @@ cargo run -p entropy-tui -- --provider openrouter --model anthropic/claude-sonne
 cargo run -p entropy-tui -- --profile claude --plan --think medium
 cargo run -p entropy-tui -- --sandbox workspace
 cargo run -p entropy-tui -- -p "Summarize Cargo.toml" --output jsonl
+cargo run -p entropy-tui -- --rpc --profile local
 ```
 
 ## Configuration (`~/.config/entropy/config.toml` & `.entropy/config.toml`)
@@ -46,7 +47,7 @@ Define reusable local and cloud API profiles once in `~/.config/entropy/config.t
 profile = "local"
 approvals = "commands" # commands | everything | never
 reasoning_effort = "auto" # auto | off | low | medium | high
-post_edit_check = "cargo check --message-format=short"
+post_edit_check = "lsp" # or "auto" or "cargo check --message-format=short"
 
 [profiles.local]
 provider = "superviser" # or llama-server | lmstudio | ollama | omlx
@@ -55,6 +56,10 @@ model = "gemma-4-12b-it"
 [profiles.claude]
 provider = "anthropic"  # reads ANTHROPIC_API_KEY automatically
 model = "claude-sonnet-4-5"
+
+[profiles.gemini]
+provider = "gemini"     # native Google GenAI API; reads GEMINI_API_KEY automatically
+model = "gemini-2.5-pro"
 
 [profiles.openrouter]
 provider = "openrouter" # reads OPENROUTER_API_KEY automatically
@@ -87,6 +92,11 @@ command = "cargo check --workspace"
 [[hooks]]
 event = "post-edit" # pre-tool | post-edit | post-tool | post-turn
 command = "cargo fmt --check"
+
+# Optional custom stdio LSP servers (or set `post_edit_check = "lsp"` to auto-detect)
+[lsp.rust]
+command = "rust-analyzer"
+extensions = ["rs"]
 ```
 
 Then pin any individual project to a specific local or API profile in `.entropy/config.toml` (safe to commit — no raw secrets; or run `/config project` / `Opt+P` (`Alt+P`) → `Ctrl+S`):

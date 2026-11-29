@@ -1887,28 +1887,84 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         ));
     }
 
-    let mut right: Vec<Span<'static>> = Vec::new();
-    right.push(Span::styled(
-        "?",
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-    ));
-    right.push(Span::styled(" shortcuts", Style::default().fg(MUTED)));
-    if !state.busy {
-        right.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
-        right.push(Span::styled(
-            "/",
-            Style::default().fg(BOT_FG).add_modifier(Modifier::BOLD),
+    let full_chip = if !state.busy
+        && let Some(last) = &state.last_turn_metrics
+    {
+        let mut chip = if last.tool_ms > 0 {
+            format!(
+                "{} (llm {} · tools {})",
+                crate::state::fmt_duration_ms(last.elapsed_ms),
+                crate::state::fmt_duration_ms(last.llm_ms),
+                crate::state::fmt_duration_ms(last.tool_ms),
+            )
+        } else {
+            crate::state::fmt_duration_ms(last.elapsed_ms)
+        };
+        if let Some(usd) = state.session_metrics.estimated_cost_usd {
+            chip.push_str(&format!(" · {}", entropy::format_usd(usd)));
+        }
+        Some(chip)
+    } else {
+        None
+    };
+
+    let short_chip = if !state.busy
+        && let Some(last) = &state.last_turn_metrics
+    {
+        let mut chip = crate::state::fmt_duration_ms(last.elapsed_ms);
+        if let Some(usd) = state.session_metrics.estimated_cost_usd {
+            chip.push_str(&format!(" · {}", entropy::format_usd(usd)));
+        }
+        Some(chip)
+    } else {
+        None
+    };
+
+    let build_right = |chip: Option<&str>, include_commands: bool| -> Vec<Span<'static>> {
+        let mut r = Vec::new();
+        if let Some(c) = chip {
+            r.push(Span::styled(c.to_string(), Style::default().fg(MUTED)));
+            r.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
+        }
+        r.push(Span::styled(
+            "?",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ));
-        right.push(Span::styled(" commands", Style::default().fg(MUTED)));
-    }
-    right.push(Span::raw(" "));
+        r.push(Span::styled(" shortcuts", Style::default().fg(MUTED)));
+        if include_commands && !state.busy {
+            r.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
+            r.push(Span::styled(
+                "/",
+                Style::default().fg(BOT_FG).add_modifier(Modifier::BOLD),
+            ));
+            r.push(Span::styled(" commands", Style::default().fg(MUTED)));
+        }
+        r.push(Span::raw(" "));
+        r
+    };
 
     let total_w = area.width as usize;
     let left_w: usize = left.iter().map(|s| s.content.width()).sum();
-    let right_w: usize = right.iter().map(|s| s.content.width()).sum();
+
+    let candidates: Vec<Vec<Span<'static>>> = match (&full_chip, &short_chip) {
+        (Some(full), Some(short)) => vec![
+            build_right(Some(full), true),
+            build_right(Some(short), true),
+            build_right(Some(short), false),
+            build_right(None, true),
+        ],
+        _ => vec![build_right(None, true)],
+    };
 
     let mut combined = left;
-    if left_w + right_w + 2 <= total_w {
+    if let Some((right, right_w)) = candidates
+        .into_iter()
+        .map(|r| {
+            let w: usize = r.iter().map(|s| s.content.width()).sum();
+            (r, w)
+        })
+        .find(|(_, w)| left_w + *w + 2 <= total_w)
+    {
         combined.push(Span::raw(" ".repeat(total_w - left_w - right_w)));
         combined.extend(right);
     } else if left_w + 12 <= total_w {
@@ -3146,6 +3202,47 @@ mod tests {
         assert!(screen.contains("Tool Approval Required"), "approval bar missing:\n{screen}");
         assert!(screen.contains("cargo test"), "approval command missing:\n{screen}");
         assert!(screen.contains("1 agent") && screen.contains("Ctrl+A /agents"), "compact subagent pill missing:\n{screen}");
+
+        // Verify footer telemetry chip renders cleanly when idle on a wide terminal.
+        state.busy = false;
+        state.pending_approval = None;
+        let metrics = entropy::TurnMetrics {
+            steps: 2,
+            tool_calls: 1,
+            elapsed_ms: 3_800,
+            llm_ms: 3_100,
+            tool_ms: 700,
+            prompt_tokens: 8_000,
+            completion_tokens: 200,
+            cached_tokens: 6_000,
+            cache_write_tokens: 0,
+            estimated_cost_usd: Some(0.015),
+        };
+        state.session_metrics.accumulate(&metrics);
+        state.last_turn_metrics = Some(metrics);
+        // Verify compact footer telemetry chip on 100-col terminal and full breakdown on 140-col.
+        terminal.draw(|f| draw(f, &state)).unwrap();
+        let foot_buf = terminal.backend().buffer().clone();
+        let foot_screen: String = (0..foot_buf.area.height)
+            .map(|y| (0..foot_buf.area.width).map(|x| foot_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            foot_screen.contains("3.8s · $0.015"),
+            "100-col footer missing compact latency/cost chip:\n{foot_screen}"
+        );
+        let mut wide_terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
+        wide_terminal.draw(|f| draw(f, &state)).unwrap();
+        let wide_buf = wide_terminal.backend().buffer().clone();
+        let wide_screen: String = (0..wide_buf.area.height)
+            .map(|y| (0..wide_buf.area.width).map(|x| wide_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            wide_screen.contains("3.8s (llm 3.1s · tools 700ms) · $0.015"),
+            "140-col footer missing full latency/cost chip:\n{wide_screen}"
+        );
+        state.busy = true;
 
         // Render Plan mode badge, queued prompt strip, and /provider overlay.
         state.toggle_plan_mode();

@@ -2,6 +2,7 @@
 
 mod connect;
 mod highlight;
+mod rpc;
 mod state;
 mod ui;
 
@@ -25,8 +26,8 @@ use crossterm::terminal::{
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, CommandRunner, CustomToolRegistry,
     DefaultSubagentHandler, EntropyConfig, EventSink, HarnessEvent, HookRunner, ImageAttachment,
-    LocalShellRunner, MAX_STEPS, McpManager, PromptConfig, ReasoningEffort, SandboxMode,
-    SandboxedShellRunner,
+    LocalShellRunner, LspManager, MAX_STEPS, McpManager, PromptConfig, ReasoningEffort,
+    SandboxMode, SandboxedShellRunner,
     SessionManager, SubagentHandler, SubagentPersistence, ToolProvider, TurnConfig, Workspace,
     WorkspaceFolder, build_user_message, compact_chat_with_focus, files, git, models,
     project_id_for_path, run_turn, skills,
@@ -172,6 +173,10 @@ struct Cli {
     #[arg(short = 'p', long)]
     prompt: Option<String>,
 
+    /// Run in bidirectional JSON-lines RPC mode over stdin/stdout (sequenced events, steer, approvals, replay).
+    #[arg(long)]
+    rpc: bool,
+
     /// Output format for non-interactive `-p` runs: `text` (default) or `jsonl` (structured event stream + summary).
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     output: OutputFormat,
@@ -277,6 +282,23 @@ async fn main() -> anyhow::Result<()> {
         Chat::new(&project_id)
     };
 
+    if cli.rpc {
+        let connection = resolve_connection_spec(spec).await;
+        return rpc::run_rpc_stdio(rpc::RpcConfig {
+            workspace_root,
+            store,
+            connection,
+            config,
+            approvals,
+            sandbox,
+            capabilities,
+            initial_chat,
+            max_steps: cli.max_steps.unwrap_or(MAX_STEPS).max(1),
+            include_deltas: true,
+        })
+        .await;
+    }
+
     if let Some(prompt_text) = cli.prompt {
         let connection = resolve_connection_spec(spec).await;
         return run_headless(
@@ -351,6 +373,9 @@ struct JsonlStats {
     cache_write_tokens: u64,
     first_prompt_tokens: Option<u64>,
     peak_prompt_tokens: u64,
+    llm_ms: u64,
+    tool_ms: u64,
+    estimated_cost_usd: Option<f64>,
 }
 
 struct JsonlSink {
@@ -396,6 +421,11 @@ impl JsonlSink {
         } else {
             None
         };
+        let tokens_per_sec = if stats.completion_tokens > 0 && stats.llm_ms > 0 {
+            Some(((stats.completion_tokens as f64) / (stats.llm_ms as f64 / 1_000.0) * 10.0).round() / 10.0)
+        } else {
+            None
+        };
         let summary = serde_json::json!({
             "type": "summary",
             "chat": chat_id,
@@ -413,6 +443,10 @@ impl JsonlSink {
             "cache_write_tokens": stats.cache_write_tokens,
             "cache_hit_pct": cache_hit_pct,
             "elapsed_ms": elapsed.as_millis() as u64,
+            "llm_ms": stats.llm_ms,
+            "tool_ms": stats.tool_ms,
+            "tokens_per_sec": tokens_per_sec,
+            "estimated_cost_usd": stats.estimated_cost_usd,
             "ok": error.is_none(),
             "error": error,
         });
@@ -454,6 +488,14 @@ impl EventSink for JsonlSink {
                 stats.total_tokens = stats.total_tokens.saturating_add(*used);
                 stats.cached_tokens = stats.cached_tokens.saturating_add(*cached);
                 stats.cache_write_tokens = stats.cache_write_tokens.saturating_add(*cache_write);
+            }
+            HarnessEvent::Metrics { metrics, .. } => {
+                let mut stats = self.stats.lock().unwrap();
+                stats.llm_ms = stats.llm_ms.saturating_add(metrics.llm_ms);
+                stats.tool_ms = stats.tool_ms.saturating_add(metrics.tool_ms);
+                if let Some(cost) = metrics.estimated_cost_usd {
+                    stats.estimated_cost_usd = Some(stats.estimated_cost_usd.unwrap_or(0.0) + cost);
+                }
             }
             _ => {}
         }
@@ -504,6 +546,13 @@ async fn run_headless(
         .unwrap_or("workspace")
         .to_string();
     let project_id = chat.project.clone();
+    let lsp_auto = entropy::is_lsp_post_edit_mode(config.post_edit_check.as_deref());
+    let lsp = if lsp_auto || !config.lsp.is_empty() {
+        let mgr = LspManager::new(&workspace_root, config.lsp.clone(), lsp_auto);
+        mgr.is_active().then(|| Arc::new(mgr))
+    } else {
+        None
+    };
     let mut cfg = build_turn_config(
         &project_name,
         &project_id,
@@ -513,6 +562,7 @@ async fn run_headless(
         &config,
         config.post_edit_check.as_deref(),
         mcp,
+        lsp,
         approvals,
         config.sandbox_mode().unwrap_or(SandboxMode::Off),
         capabilities,
@@ -558,6 +608,7 @@ fn build_turn_config(
     config: &EntropyConfig,
     post_edit_check: Option<&str>,
     mcp: Option<Arc<McpManager>>,
+    lsp: Option<Arc<LspManager>>,
     approvals: ApprovalPolicy,
     sandbox: SandboxMode,
     capabilities: WorkspaceCapabilities,
@@ -605,6 +656,9 @@ fn build_turn_config(
     if let Some(cmd) = entropy::resolve_post_edit_check(post_edit_check, workspace_root) {
         let timeout = Duration::from_secs(config.post_edit_check_timeout_secs.unwrap_or(15));
         workspace = workspace.with_post_edit_check(cmd, timeout);
+    }
+    if let Some(lsp_mgr) = lsp {
+        workspace = workspace.with_lsp(lsp_mgr);
     }
 
     let endpoint = connection.endpoint();
@@ -1913,6 +1967,7 @@ fn dispatch_action(
         CommandAction::CopyLastResponse => return LoopEffect::CopyLastResponse,
         CommandAction::RefreshGit => spawn_git_probe(&state.workspace_root, tx),
         CommandAction::SendPrompt(prompt) => submit_user_message(state, prompt, tx),
+        CommandAction::ContinueTurn => resume_interrupted_turn(state, tx),
         CommandAction::RefreshModels => spawn_model_refresh(state, tx),
         CommandAction::Connect(spec) => {
             let tx = tx.clone();
@@ -2257,6 +2312,60 @@ fn submit_user_message(
         return;
     }
 
+    launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx);
+}
+
+fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    if state.connection.missing_required_key() {
+        let env_hint = state
+            .connection
+            .api_key_env
+            .as_deref()
+            .unwrap_or("ENTROPY_API_KEY");
+        state.push_notice(
+            format!(
+                "Missing API key for {}. Export `{env_hint}` or run `/connect <provider> <key>` ({} to switch).",
+                state.connection.source_label,
+                ui::ALT_P_LABEL,
+            ),
+            true,
+        );
+        return;
+    }
+    if !state.connection.is_ready() {
+        state.push_notice(
+            format!(
+                "No model selected yet. Press {} (`/model`) to pick a model, or {} (`/provider`) to switch backend.",
+                ui::ALT_M_LABEL,
+                ui::ALT_P_LABEL,
+            ),
+            true,
+        );
+        return;
+    }
+
+    let (stopped, steer_rx, follow_up_rx) =
+        match state.sessions.begin_turn(&state.chat.id, &state.project_id) {
+            Ok(chans) => chans,
+            Err(e) => {
+                state.push_notice(format!("{e:#}"), true);
+                return;
+            }
+        };
+
+    let turn_message_index = state.chat.messages.len();
+    let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, "Resumed turn"));
+    launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx);
+}
+
+fn launch_turn_task(
+    state: &mut AppState,
+    stopped: tokio::sync::watch::Receiver<bool>,
+    steer_rx: mpsc::UnboundedReceiver<serde_json::Value>,
+    follow_up_rx: mpsc::UnboundedReceiver<serde_json::Value>,
+    checkpoint: Arc<CheckpointRecorder>,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
     let cfg = match build_turn_config(
         &state.project_name,
         &state.project_id,
@@ -2266,6 +2375,7 @@ fn submit_user_message(
         &state.config,
         state.post_edit_check.as_deref(),
         state.mcp_manager.clone(),
+        state.lsp_manager.clone(),
         state.approvals,
         state.sandbox,
         state.capabilities,
@@ -2386,6 +2496,21 @@ mod tests {
             chat: "c1".into(),
             message: serde_json::json!({"role": "assistant", "content": "Done."}),
         });
+        sink.emit(HarnessEvent::Metrics {
+            chat: "c1".into(),
+            metrics: entropy::TurnMetrics {
+                steps: 2,
+                tool_calls: 1,
+                elapsed_ms: 420,
+                llm_ms: 300,
+                tool_ms: 120,
+                prompt_tokens: 3_000,
+                completion_tokens: 300,
+                cached_tokens: 1_800,
+                cache_write_tokens: 800,
+                estimated_cost_usd: Some(0.0055),
+            },
+        });
 
         let conn = Connection::pending(&ConnectionSpec {
             model: Some("qwen3-coder".into()),
@@ -2399,12 +2524,15 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        // 3 usage events + 2 messages + 1 summary = 6 lines (delta skipped).
-        assert_eq!(lines.len(), 6);
+        // 3 usage events + 2 messages + 1 metrics + 1 summary = 7 lines (delta skipped).
+        assert_eq!(lines.len(), 7);
         let summary = lines.last().unwrap();
         assert_eq!(summary["type"], "summary");
         assert_eq!(summary["steps"], 2);
         assert_eq!(summary["tool_calls"], 1);
+        assert_eq!(summary["llm_ms"], 300);
+        assert_eq!(summary["tool_ms"], 120);
+        assert!((summary["estimated_cost_usd"].as_f64().unwrap() - 0.0055).abs() < 1e-6);
         assert_eq!(summary["first_prompt_tokens"], 1_000);
         assert_eq!(summary["peak_prompt_tokens"], 2_000);
         assert_eq!(summary["prompt_tokens"], 3_000);

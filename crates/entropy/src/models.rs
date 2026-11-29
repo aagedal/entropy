@@ -63,6 +63,9 @@ pub enum WireProtocol {
     AnthropicMessages,
     /// Native OpenAI `/v1/responses` API (Responses streaming, reasoning summaries, function_call).
     OpenAiResponses,
+    /// Native Google Gemini `/v1beta/models/{model}:streamGenerateContent` API (native thoughts,
+    /// thought signatures, functionCall/functionResponse, inline multimodal, and cache telemetry).
+    GoogleGenAi,
 }
 
 impl WireProtocol {
@@ -73,6 +76,7 @@ impl WireProtocol {
             }
             "anthropic-messages" | "anthropic" | "messages" => Some(Self::AnthropicMessages),
             "openai-responses" | "responses" => Some(Self::OpenAiResponses),
+            "google-genai" | "google" | "gemini" | "genai" => Some(Self::GoogleGenAi),
             _ => None,
         }
     }
@@ -82,16 +86,23 @@ impl WireProtocol {
             Self::OpenAiCompletions => "chat/completions",
             Self::AnthropicMessages => "anthropic/messages",
             Self::OpenAiResponses => "openai/responses",
+            Self::GoogleGenAi => "google/genai",
         }
     }
 
     /// Infers the wire protocol from a full endpoint URL.
     pub fn from_endpoint_url(url: &str) -> Self {
         let trimmed = url.trim().trim_end_matches('/').to_ascii_lowercase();
-        if trimmed.ends_with("/messages") {
+        let path = trimmed.split('?').next().unwrap_or(&trimmed);
+        if path.ends_with("/messages") {
             Self::AnthropicMessages
-        } else if trimmed.ends_with("/responses") {
+        } else if path.ends_with("/responses") {
             Self::OpenAiResponses
+        } else if path.ends_with(":streamgeneratecontent")
+            || path.ends_with(":generatecontent")
+            || (path.contains("generativelanguage.googleapis.com") && !path.contains("/openai"))
+        {
+            Self::GoogleGenAi
         } else {
             Self::OpenAiCompletions
         }
@@ -198,8 +209,8 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "gemini",
         label: "Google Gemini",
-        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-        wire: WireProtocol::OpenAiCompletions,
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        wire: WireProtocol::GoogleGenAi,
         api_key_env: Some("GEMINI_API_KEY"),
         default_model: Some("gemini-2.5-pro"),
         is_local: false,
@@ -328,19 +339,27 @@ pub struct ModelInfo {
     pub context_window: Option<u64>,
 }
 
-/// Normalizes a base URL (`http://host:port`, `http://host:port/v1`, `.../v1beta/openai`, or a
-/// full `/chat/completions`, `/messages`, or `/responses` URL) into its API root (without trailing slash).
+/// Normalizes a base URL (`http://host:port`, `http://host:port/v1`, `.../v1beta`, `.../v1beta/openai`,
+/// or a full `/chat/completions`, `/messages`, `/responses`, or `:streamGenerateContent` URL) into
+/// its API root (without trailing slash).
 pub fn normalize_base_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
+    let without_query = trimmed.split('?').next().unwrap_or(trimmed).trim_end_matches('/');
     for suffix in ["/chat/completions", "/messages", "/responses"] {
-        if let Some(root) = trimmed.strip_suffix(suffix) {
+        if let Some(root) = without_query.strip_suffix(suffix) {
             return root.to_string();
         }
     }
-    if has_api_root_suffix(trimmed) {
-        trimmed.to_string()
+    let lower = without_query.to_ascii_lowercase();
+    if (lower.ends_with(":streamgeneratecontent") || lower.ends_with(":generatecontent"))
+        && let Some((root, _)) = without_query.rsplit_once("/models/")
+    {
+        return root.to_string();
+    }
+    if has_api_root_suffix(without_query) {
+        without_query.to_string()
     } else {
-        format!("{trimmed}/v1")
+        format!("{without_query}/v1")
     }
 }
 
@@ -360,6 +379,10 @@ pub fn completions_url(base_url: &str) -> String {
 }
 
 /// Returns the full request endpoint URL for `base_url` and `wire`.
+///
+/// For [`WireProtocol::GoogleGenAi`], Google embeds the model name in the request path
+/// (`{root}/models/{model}:streamGenerateContent?alt=sse`), so this returns the normalized API
+/// root (or preserves an explicit `:streamGenerateContent`/`:generateContent` URL verbatim).
 pub fn endpoint_url(base_url: &str, wire: WireProtocol) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     match wire {
@@ -382,6 +405,14 @@ pub fn endpoint_url(base_url: &str, wire: WireProtocol) -> String {
                 trimmed.to_string()
             } else {
                 format!("{}/responses", normalize_base_url(trimmed))
+            }
+        }
+        WireProtocol::GoogleGenAi => {
+            let lower = trimmed.split('?').next().unwrap_or(trimmed).to_ascii_lowercase();
+            if lower.ends_with(":streamgeneratecontent") || lower.ends_with(":generatecontent") {
+                trimmed.to_string()
+            } else {
+                normalize_base_url(trimmed)
             }
         }
     }
@@ -408,12 +439,17 @@ pub async fn fetch_models_with_timeout(
     let mut req = client.get(&url);
     let key = api_key.trim();
     if !key.is_empty() {
-        req = req.bearer_auth(key);
-        // Anthropic's `/v1/models` endpoint uses `x-api-key` + `anthropic-version`.
-        if url.contains("api.anthropic.com") {
-            req = req
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01");
+        // Google Gemini native `/v1beta/models` expects `x-goog-api-key` rather than Bearer auth.
+        if url.contains("generativelanguage.googleapis.com") && !url.contains("/openai/") {
+            req = req.header("x-goog-api-key", key);
+        } else {
+            req = req.bearer_auth(key);
+            // Anthropic's `/v1/models` endpoint uses `x-api-key` + `anthropic-version`.
+            if url.contains("api.anthropic.com") {
+                req = req
+                    .header("x-api-key", key)
+                    .header("anthropic-version", "2023-06-01");
+            }
         }
     }
     let resp = req
@@ -429,7 +465,8 @@ pub async fn fetch_models_with_timeout(
     Ok(parse_models_response(&body))
 }
 
-/// Parses OpenAI `/v1/models` (`{"data": [...]}`) or llama.cpp (`{"models": [...]}`) responses.
+/// Parses OpenAI `/v1/models` (`{"data": [...]}`), llama.cpp (`{"models": [...]}`), and
+/// Google Gemini `/v1beta/models` (`{"models": [{"name": "models/...", "inputTokenLimit": ...}]}`) responses.
 pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
     let items = body["data"]
         .as_array()
@@ -439,7 +476,15 @@ pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
     };
     let mut out = Vec::new();
     for item in items {
-        let Some(id) = item["id"]
+        // Skip non-generative Google models (e.g. embedding/aqa) when capabilities are declared.
+        if let Some(methods) = item["supportedGenerationMethods"].as_array()
+            && !methods
+                .iter()
+                .any(|m| m.as_str() == Some("generateContent"))
+        {
+            continue;
+        }
+        let Some(raw_id) = item["id"]
             .as_str()
             .or_else(|| item["model"].as_str())
             .or_else(|| item["name"].as_str())
@@ -448,10 +493,12 @@ pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
         else {
             continue;
         };
+        let id = raw_id.strip_prefix("models/").unwrap_or(raw_id);
         let context_window = item["context_window"]
             .as_u64()
             .or_else(|| item["context_length"].as_u64())
             .or_else(|| item["max_context_length"].as_u64())
+            .or_else(|| item["inputTokenLimit"].as_u64())
             .or_else(|| item["meta"]["n_ctx"].as_u64())
             .or_else(|| item["meta"]["n_ctx_train"].as_u64())
             .or_else(|| infer_context_window(id));
@@ -461,6 +508,154 @@ pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
         });
     }
     out
+}
+
+/// Estimated cloud API pricing in USD per 1,000,000 tokens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    pub input_per_mtok: f64,
+    pub output_per_mtok: f64,
+    pub cache_read_per_mtok: f64,
+    pub cache_write_per_mtok: f64,
+}
+
+impl ModelPricing {
+    /// Computes estimated USD cost from token counts.
+    ///
+    /// `prompt_tokens` is treated as total input tokens (including `cached_tokens` and
+    /// `cache_write_tokens` when reported). Uncached input tokens are billed at
+    /// `input_per_mtok`, cached reads at `cache_read_per_mtok`, cache writes at
+    /// `cache_write_per_mtok`, and `completion_tokens` at `output_per_mtok`.
+    pub fn cost_usd(
+        self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cached_tokens: u64,
+        cache_write_tokens: u64,
+    ) -> f64 {
+        let uncached_input = prompt_tokens
+            .saturating_sub(cached_tokens)
+            .saturating_sub(cache_write_tokens);
+        (uncached_input as f64 * self.input_per_mtok
+            + cached_tokens as f64 * self.cache_read_per_mtok
+            + cache_write_tokens as f64 * self.cache_write_per_mtok
+            + completion_tokens as f64 * self.output_per_mtok)
+            / 1_000_000.0
+    }
+}
+
+/// Returns `true` when `url` targets a local / loopback inference server (`localhost`,
+/// `127.0.0.1`, `[::1]`, `0.0.0.0`, `host.docker.internal`).
+pub fn is_local_url(url: &str) -> bool {
+    let trimmed = url.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(&trimmed);
+    let host_port = without_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host,
+        "" | "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "host.docker.internal"
+    ) || host.ends_with(".local")
+}
+
+/// Best-effort USD pricing lookup for common cloud API models.
+///
+/// Returns `None` for local endpoints (`is_local == true`) or unrecognized models so Entropy
+/// never displays fabricated dollar amounts for local hardware or unknown gateways.
+pub fn estimate_model_pricing(model: &str, is_local: bool) -> Option<ModelPricing> {
+    if is_local {
+        return None;
+    }
+    let normalized = model.trim().to_ascii_lowercase();
+    // Strip optional gateway prefix (e.g. `anthropic/claude-sonnet-4.5` -> `claude-sonnet-4.5`).
+    let m = normalized.rsplit('/').next().unwrap_or(&normalized);
+
+    let pricing = if m.contains("claude") {
+        if m.contains("opus-4-5") || m.contains("opus-4.5") || m.contains("opus-4-6") || m.contains("opus-4.6") {
+            ModelPricing { input_per_mtok: 5.0, output_per_mtok: 25.0, cache_read_per_mtok: 0.50, cache_write_per_mtok: 6.25 }
+        } else if m.contains("opus") {
+            ModelPricing { input_per_mtok: 15.0, output_per_mtok: 75.0, cache_read_per_mtok: 1.50, cache_write_per_mtok: 18.75 }
+        } else if m.contains("haiku-4") || m.contains("haiku-4.5") || m.contains("haiku-4-5") {
+            ModelPricing { input_per_mtok: 1.0, output_per_mtok: 5.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 1.25 }
+        } else if m.contains("haiku") {
+            ModelPricing { input_per_mtok: 0.80, output_per_mtok: 4.0, cache_read_per_mtok: 0.08, cache_write_per_mtok: 1.0 }
+        } else {
+            // Sonnet 3.5 / 3.7 / 4 / 4.5 / 4.6
+            ModelPricing { input_per_mtok: 3.0, output_per_mtok: 15.0, cache_read_per_mtok: 0.30, cache_write_per_mtok: 3.75 }
+        }
+    } else if m.starts_with("gpt-5") || m.contains("gpt-5") {
+        if m.contains("nano") {
+            ModelPricing { input_per_mtok: 0.05, output_per_mtok: 0.40, cache_read_per_mtok: 0.005, cache_write_per_mtok: 0.05 }
+        } else if m.contains("mini") {
+            ModelPricing { input_per_mtok: 0.25, output_per_mtok: 2.0, cache_read_per_mtok: 0.025, cache_write_per_mtok: 0.25 }
+        } else {
+            ModelPricing { input_per_mtok: 1.25, output_per_mtok: 10.0, cache_read_per_mtok: 0.125, cache_write_per_mtok: 1.25 }
+        }
+    } else if m.contains("gpt-4.1") {
+        if m.contains("nano") {
+            ModelPricing { input_per_mtok: 0.10, output_per_mtok: 0.40, cache_read_per_mtok: 0.025, cache_write_per_mtok: 0.10 }
+        } else if m.contains("mini") {
+            ModelPricing { input_per_mtok: 0.40, output_per_mtok: 1.60, cache_read_per_mtok: 0.10, cache_write_per_mtok: 0.40 }
+        } else {
+            ModelPricing { input_per_mtok: 2.0, output_per_mtok: 8.0, cache_read_per_mtok: 0.50, cache_write_per_mtok: 2.0 }
+        }
+    } else if m.contains("gpt-4o") {
+        if m.contains("mini") {
+            ModelPricing { input_per_mtok: 0.15, output_per_mtok: 0.60, cache_read_per_mtok: 0.075, cache_write_per_mtok: 0.15 }
+        } else {
+            ModelPricing { input_per_mtok: 2.50, output_per_mtok: 10.0, cache_read_per_mtok: 1.25, cache_write_per_mtok: 2.50 }
+        }
+    } else if m.starts_with("o4-mini") {
+        ModelPricing { input_per_mtok: 1.10, output_per_mtok: 4.40, cache_read_per_mtok: 0.275, cache_write_per_mtok: 1.10 }
+    } else if m.starts_with("o3") {
+        ModelPricing { input_per_mtok: 2.0, output_per_mtok: 8.0, cache_read_per_mtok: 0.50, cache_write_per_mtok: 2.0 }
+    } else if m.contains("gemini-2.5-pro") {
+        ModelPricing { input_per_mtok: 1.25, output_per_mtok: 10.0, cache_read_per_mtok: 0.3125, cache_write_per_mtok: 1.25 }
+    } else if m.contains("gemini-2.5-flash") {
+        ModelPricing { input_per_mtok: 0.30, output_per_mtok: 2.50, cache_read_per_mtok: 0.075, cache_write_per_mtok: 0.30 }
+    } else if m.contains("gemini-2.0-flash") {
+        ModelPricing { input_per_mtok: 0.10, output_per_mtok: 0.40, cache_read_per_mtok: 0.025, cache_write_per_mtok: 0.10 }
+    } else if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
+        ModelPricing { input_per_mtok: 0.55, output_per_mtok: 2.19, cache_read_per_mtok: 0.14, cache_write_per_mtok: 0.55 }
+    } else if m.contains("deepseek") {
+        ModelPricing { input_per_mtok: 0.27, output_per_mtok: 1.10, cache_read_per_mtok: 0.07, cache_write_per_mtok: 0.27 }
+    } else {
+        return None;
+    };
+    Some(pricing)
+}
+
+/// Estimates USD cost for one usage sample on `(model, completions_url)`.
+pub fn estimate_cost_usd(
+    model: &str,
+    endpoint_url: &str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: u64,
+    cache_write_tokens: u64,
+) -> Option<f64> {
+    if prompt_tokens == 0 && completion_tokens == 0 {
+        return None;
+    }
+    let pricing = estimate_model_pricing(model, is_local_url(endpoint_url))?;
+    Some(pricing.cost_usd(prompt_tokens, completion_tokens, cached_tokens, cache_write_tokens))
+}
+
+/// Formats a USD cost cleanly for terminal display (e.g. `$0.0042`, `$0.123`, `$1.25`).
+pub fn format_usd(usd: f64) -> String {
+    if usd < 0.01 {
+        format!("${usd:.4}")
+    } else if usd < 1.0 {
+        format!("${usd:.3}")
+    } else {
+        format!("${usd:.2}")
+    }
 }
 
 #[cfg(test)]
@@ -517,5 +712,69 @@ mod tests {
         assert_eq!(models[0], ModelInfo { id: "qwen3-coder".into(), context_window: Some(65536) });
         assert_eq!(models[1], ModelInfo { id: "gemma-4".into(), context_window: Some(32768) });
         assert_eq!(models[2], ModelInfo { id: "claude-sonnet-4-5".into(), context_window: Some(200_000) });
+
+        // Native Google Gemini `/v1beta/models` format strips `models/`, reads `inputTokenLimit`,
+        // and filters out embedding-only models.
+        let gemini_payload = json!({
+            "models": [
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "inputTokenLimit": 1048576,
+                    "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "inputTokenLimit": 2048,
+                    "supportedGenerationMethods": ["embedContent"]
+                }
+            ]
+        });
+        let gemini_models = parse_models_response(&gemini_payload);
+        assert_eq!(
+            gemini_models,
+            vec![ModelInfo {
+                id: "gemini-2.5-pro".into(),
+                context_window: Some(1_048_576),
+            }]
+        );
+        assert_eq!(
+            WireProtocol::from_endpoint_url("https://generativelanguage.googleapis.com/v1beta"),
+            WireProtocol::GoogleGenAi
+        );
+        assert_eq!(
+            WireProtocol::from_endpoint_url(
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+            ),
+            WireProtocol::OpenAiCompletions
+        );
+    }
+
+    #[test]
+    fn estimates_cloud_pricing_with_cache_discount_and_skips_local_servers() {
+        assert!(is_local_url("http://127.0.0.1:8787/v1/chat/completions"));
+        assert!(is_local_url("http://localhost:8080/v1"));
+        assert!(!is_local_url("https://api.anthropic.com/v1/messages"));
+
+        // Local endpoints never produce fake API dollars.
+        assert_eq!(
+            estimate_cost_usd("claude-sonnet-4-5", "http://127.0.0.1:8080/v1", 10_000, 1_000, 0, 0),
+            None
+        );
+
+        // Cloud Sonnet with 80% prompt cache hit:
+        // 2,000 uncached @ $3/M ($0.006) + 8,000 cached @ $0.30/M ($0.0024) + 1,000 out @ $15/M ($0.015) = $0.0234
+        let cost = estimate_cost_usd(
+            "anthropic/claude-sonnet-4.5",
+            "https://openrouter.ai/api/v1/chat/completions",
+            10_000,
+            1_000,
+            8_000,
+            0,
+        )
+        .unwrap();
+        assert!((cost - 0.0234).abs() < 1e-6, "unexpected cost: {cost}");
+        assert_eq!(format_usd(0.00421), "$0.0042");
+        assert_eq!(format_usd(0.0234), "$0.023");
+        assert_eq!(format_usd(1.5), "$1.50");
     }
 }

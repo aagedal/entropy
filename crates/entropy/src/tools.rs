@@ -59,6 +59,29 @@ pub fn kind(name: &str) -> Kind {
     }
 }
 
+/// Whether an interrupted tool call can be automatically re-executed on crash recovery
+/// (Pi-Durable-style replay policy).
+///
+/// Defaults to [`ReplayPolicy::Unsafe`] so side-effecting tools are never silently replayed
+/// after an unexpected process termination; instead they settle as an explicit interrupted
+/// receipt so the model inspects state before retrying.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplayPolicy {
+    /// Purely read-only / idempotent tool that is safe to re-run automatically if interrupted.
+    Safe,
+    /// Potentially side-effecting tool; must NOT be silently re-run on crash recovery.
+    #[default]
+    Unsafe,
+}
+
+/// Default replay policy for built-in Entropy tools.
+pub fn replay_policy(name: &str) -> ReplayPolicy {
+    match name {
+        "read" | "glob" | "grep" | "subagent" | "mcp_discover" => ReplayPolicy::Safe,
+        _ => ReplayPolicy::Unsafe,
+    }
+}
+
 /// Output of a shell command run through a [`CommandRunner`].
 #[derive(Debug, Clone)]
 pub struct CommandOutput {
@@ -118,6 +141,11 @@ pub trait ToolProvider: Send + Sync {
     fn handles(&self, name: &str) -> bool;
     /// Whether calling `name` requires interactive user approval under `policy`.
     fn needs_approval(&self, name: &str, policy: crate::engine::ApprovalPolicy) -> bool;
+    /// Whether `name` is safe to automatically replay if interrupted mid-execution.
+    /// Defaults to [`ReplayPolicy::Unsafe`] so side-effecting tools are never duplicated.
+    fn replay_policy(&self, _name: &str) -> ReplayPolicy {
+        ReplayPolicy::Unsafe
+    }
     /// Executes the tool call and returns its output string.
     fn run(
         &self,
@@ -180,6 +208,19 @@ impl ToolProvider for CustomToolRegistry {
             crate::engine::ApprovalPolicy::Never => false,
             crate::engine::ApprovalPolicy::Commands => !read_only,
             crate::engine::ApprovalPolicy::Everything => !read_only,
+        }
+    }
+
+    fn replay_policy(&self, name: &str) -> ReplayPolicy {
+        let read_only = self
+            .tools
+            .iter()
+            .find(|t| t.name == name)
+            .is_some_and(|t| t.read_only);
+        if read_only {
+            ReplayPolicy::Safe
+        } else {
+            ReplayPolicy::Unsafe
         }
     }
 
@@ -526,6 +567,8 @@ pub struct Workspace {
     checkpoint: Option<Arc<CheckpointRecorder>>,
     /// Optional post-edit checker executed after successful `write`/`edit` calls.
     post_edit_check: Option<PostEditChecker>,
+    /// Optional persistent LSP diagnostics manager queried after successful `write`/`edit` calls.
+    lsp: Option<Arc<crate::lsp::LspManager>>,
     /// Session file-read tracker guarding against clobbering externally modified files.
     read_tracker: Arc<FileReadTracker>,
     edits: bool,
@@ -561,6 +604,7 @@ impl Workspace {
             path_mapper: None,
             checkpoint: None,
             post_edit_check: None,
+            lsp: None,
             read_tracker: Arc::new(FileReadTracker::new()),
             edits,
         })
@@ -594,6 +638,14 @@ impl Workspace {
         let cmd = command.into();
         if !cmd.trim().is_empty() {
             self.post_edit_check = Some(PostEditChecker { command: cmd, timeout });
+        }
+        self
+    }
+
+    /// Attaches a persistent [`crate::lsp::LspManager`] for sub-second post-edit diagnostics.
+    pub fn with_lsp(mut self, lsp: Arc<crate::lsp::LspManager>) -> Self {
+        if lsp.is_active() {
+            self.lsp = Some(lsp);
         }
         self
     }
@@ -803,30 +855,49 @@ impl Workspace {
         }
     }
 
-    /// Runs the configured `post_edit_check` once for a batch of edited paths.
-    /// If the command references `{{path}}`, it runs once per unique path; otherwise it runs once
-    /// for the entire batch.
+    /// Runs the configured LSP diagnostics manager and/or shell `post_edit_check` once for a batch
+    /// of edited paths.
     pub async fn run_post_edit_check_batch(
         &self,
         paths: &[String],
         cancel: watch::Receiver<bool>,
     ) -> Option<String> {
-        let checker = self.post_edit_check.as_ref()?;
-        let runner = self.runner.as_ref()?;
-        if checker.command.contains("{{path}}") {
-            let mut diags = Vec::new();
-            for raw_path in paths {
-                let cmd = checker
-                    .command
-                    .replace("{{path}}", &shell_single_quote(raw_path));
-                if let Some(d) = exec_post_edit_cmd(runner.as_ref(), &cmd, checker.timeout, cancel.clone()).await {
-                    diags.push(d);
-                }
+        let mut combined = String::new();
+
+        if let Some(lsp) = &self.lsp {
+            let resolved: Vec<PathBuf> = paths
+                .iter()
+                .filter_map(|raw| self.resolve(raw, Access::Read).ok())
+                .collect();
+            if let Some(lsp_diag) = lsp.diagnostics_for_paths(&resolved, cancel.clone()).await {
+                combined.push_str(&lsp_diag);
             }
-            (!diags.is_empty()).then(|| diags.join("\n"))
-        } else {
-            exec_post_edit_cmd(runner.as_ref(), &checker.command, checker.timeout, cancel).await
         }
+
+        if let (Some(checker), Some(runner)) = (self.post_edit_check.as_ref(), self.runner.as_ref()) {
+            let shell_diag = if checker.command.contains("{{path}}") {
+                let mut diags = Vec::new();
+                for raw_path in paths {
+                    let cmd = checker
+                        .command
+                        .replace("{{path}}", &shell_single_quote(raw_path));
+                    if let Some(d) =
+                        exec_post_edit_cmd(runner.as_ref(), &cmd, checker.timeout, cancel.clone())
+                            .await
+                    {
+                        diags.push(d);
+                    }
+                }
+                (!diags.is_empty()).then(|| diags.join("\n"))
+            } else {
+                exec_post_edit_cmd(runner.as_ref(), &checker.command, checker.timeout, cancel).await
+            };
+            if let Some(d) = shell_diag {
+                combined.push_str(&d);
+            }
+        }
+
+        (!combined.is_empty()).then_some(combined)
     }
 
     async fn run_post_edit_check(&self, args: &Value, cancel: watch::Receiver<bool>) -> Option<String> {
@@ -1689,5 +1760,42 @@ mod tests {
         assert!(fresh_edit.starts_with("Edited src/lib.rs"), "{fresh_edit}");
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn replay_policy_defaults_unsafe_except_readonly_tools() {
+        assert_eq!(replay_policy("read"), ReplayPolicy::Safe);
+        assert_eq!(replay_policy("glob"), ReplayPolicy::Safe);
+        assert_eq!(replay_policy("grep"), ReplayPolicy::Safe);
+        assert_eq!(replay_policy("subagent"), ReplayPolicy::Safe);
+        assert_eq!(replay_policy("mcp_discover"), ReplayPolicy::Safe);
+
+        assert_eq!(replay_policy("edit"), ReplayPolicy::Unsafe);
+        assert_eq!(replay_policy("write"), ReplayPolicy::Unsafe);
+        assert_eq!(replay_policy("bash"), ReplayPolicy::Unsafe);
+        assert_eq!(replay_policy("unknown_custom_tool"), ReplayPolicy::Unsafe);
+
+        let runner = Arc::new(LocalShellRunner::new(std::env::temp_dir()));
+        let reg = CustomToolRegistry::new(
+            vec![
+                crate::config::CustomToolConfig {
+                    name: "status".into(),
+                    description: "read-only status".into(),
+                    command: "echo ok".into(),
+                    read_only: true,
+                    parameters: None,
+                },
+                crate::config::CustomToolConfig {
+                    name: "deploy".into(),
+                    description: "deploy".into(),
+                    command: "echo deploy".into(),
+                    read_only: false,
+                    parameters: None,
+                },
+            ],
+            runner,
+        );
+        assert_eq!(reg.replay_policy("status"), ReplayPolicy::Safe);
+        assert_eq!(reg.replay_policy("deploy"), ReplayPolicy::Unsafe);
     }
 }

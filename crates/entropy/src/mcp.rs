@@ -847,6 +847,14 @@ impl ToolProvider for McpManager {
         policy != ApprovalPolicy::Never
     }
 
+    fn replay_policy(&self, name: &str) -> crate::tools::ReplayPolicy {
+        if name == "mcp_discover" {
+            crate::tools::ReplayPolicy::Safe
+        } else {
+            crate::tools::ReplayPolicy::Unsafe
+        }
+    }
+
     fn run(
         &self,
         name: &str,

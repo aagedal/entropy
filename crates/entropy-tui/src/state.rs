@@ -8,10 +8,10 @@ use std::time::Instant;
 
 use entropy::{
     ApprovalPolicy, BUILTIN_PROVIDERS, Chat, ChatStore, ChatSummary, ContextBudget, EntropyConfig,
-    EventSink, GitSummary, HarnessEvent, ImageAttachment, MAX_IMAGES_PER_MESSAGE, McpManager,
-    McpServerStatus, ModelInfo, ReasoningEffort, SandboxMode, SandboxedShellRunner,
-    SessionManager, Skill, SubagentEvent, SubagentObserver, TurnCheckpoint, WireProtocol, context,
-    files, find_provider_preset, skills,
+    EventSink, GitSummary, HarnessEvent, ImageAttachment, LspManager, MAX_IMAGES_PER_MESSAGE,
+    McpManager, McpServerStatus, ModelInfo, ReasoningEffort, SandboxMode, SandboxedShellRunner,
+    SessionManager, Skill, SubagentEvent, SubagentObserver, TurnCheckpoint, TurnMetrics,
+    WireProtocol, context, files, find_provider_preset, format_usd, skills,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -605,8 +605,9 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("diff", "[args]", "Show colored working-tree git diff", false),
     ("undo", "", "Revert file edits from the last agent turn", false),
     ("rewind", "", "Rewind or fork from any prior user turn (Esc Esc)", false),
-    ("check", "[cmd|auto|off]", "Set post-edit checker (e.g. `auto` or `cargo check`)", false),
+    ("check", "[cmd|lsp|auto|off]", "Set post-edit checker (e.g. `lsp`, `auto`, or `cargo check`)", false),
     ("sessions", "", "Browse, resume, or delete saved sessions (Ctrl+S)", false),
+    ("continue", "", "Resume an interrupted turn (replays safe read-only calls)", false),
     ("new", "", "Start a fresh session", false),
     ("fork", "", "Branch the current chat into a new session", false),
     ("compact", "[focus]", "Compact earlier turns into a summary checkpoint (optional focus)", false),
@@ -663,6 +664,7 @@ const THINK_OPTIONS: &[(&str, &str)] = &[
 pub enum CommandAction {
     None,
     SendPrompt(String),
+    ContinueTurn,
     RefreshModels,
     Connect(ConnectionSpec),
     GitStatus,
@@ -717,12 +719,16 @@ pub struct AppState {
     pub usage_size: u64,
     pub usage_cached: u64,
     pub usage_cache_write: u64,
+    pub last_turn_metrics: Option<TurnMetrics>,
+    pub session_metrics: TurnMetrics,
+    pub session_turns: usize,
     pub pending_approval: Option<PendingApproval>,
     pub pending_images: Vec<ImageAttachment>,
     pub active_subagents: HashMap<String, ActiveSubagent>,
     pub subagent_order: Vec<String>,
     pub checkpoints: Vec<TurnCheckpoint>,
     pub post_edit_check: Option<String>,
+    pub lsp_manager: Option<Arc<LspManager>>,
 
     pub composer: Composer,
     pub slash_selected: usize,
@@ -781,6 +787,14 @@ impl AppState {
         }
 
         let has_existing_messages = !initial_chat.messages.is_empty();
+        let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
+        let lsp_manager = if lsp_auto || !config.lsp.is_empty() {
+            let mgr = LspManager::new(&workspace_root, config.lsp.clone(), lsp_auto);
+            mgr.is_active().then(|| Arc::new(mgr))
+        } else {
+            None
+        };
+
         let mut state = Self {
             workspace_root,
             project_name,
@@ -812,12 +826,16 @@ impl AppState {
             usage_size,
             usage_cached: 0,
             usage_cache_write: 0,
+            last_turn_metrics: None,
+            session_metrics: TurnMetrics::default(),
+            session_turns: 0,
             pending_approval: None,
             pending_images: Vec::new(),
             active_subagents: HashMap::new(),
             subagent_order: Vec::new(),
             checkpoints: Vec::new(),
             post_edit_check,
+            lsp_manager,
             composer: Composer::default(),
             slash_selected: 0,
             slash_dismissed: false,
@@ -838,9 +856,48 @@ impl AppState {
             last_esc_tick: None,
         };
         if has_existing_messages {
-            state.load_persisted_subagents();
+            state.hydrate_loaded_session();
         }
         state
+    }
+
+    /// Reconciles orphaned sub-agents, restores persisted per-turn file checkpoints, and flags
+    /// any dangling tool calls left behind by a previous unexpected termination.
+    pub fn hydrate_loaded_session(&mut self) {
+        let orphaned_subs = self
+            .store
+            .reconcile_orphaned_subagents(&self.project_id, &self.chat.id);
+        self.checkpoints = self.store.load_checkpoints(&self.project_id, &self.chat.id);
+        self.load_persisted_subagents();
+
+        let dangling = self.chat.dangling_tool_calls();
+        if !dangling.is_empty() {
+            let n = dangling.len();
+            let s = if n == 1 { "" } else { "s" };
+            if dangling.iter().all(|d| d.at_tail) {
+                self.push_notice(
+                    format!(
+                        "Previous turn was interrupted mid-tool-call ({n} call{s}). Run `/continue` to resume or send a new message."
+                    ),
+                    false,
+                );
+            } else {
+                self.push_notice(
+                    format!(
+                        "Detected {n} interrupted tool call{s} in session history; will reconcile automatically on the next turn."
+                    ),
+                    false,
+                );
+            }
+        } else if orphaned_subs > 0 {
+            self.push_notice(
+                format!(
+                    "Marked {orphaned_subs} interrupted sub-agent run{} from an earlier session.",
+                    if orphaned_subs == 1 { "" } else { "s" }
+                ),
+                false,
+            );
+        }
     }
 
     pub fn push_notice(&mut self, text: impl Into<String>, is_error: bool) {
@@ -1204,6 +1261,9 @@ impl AppState {
         self.usage_used = 0;
         self.usage_cached = 0;
         self.usage_cache_write = 0;
+        self.last_turn_metrics = None;
+        self.session_metrics = TurnMetrics::default();
+        self.session_turns = 0;
         self.busy = false;
         self.scroll_to_bottom();
         self.push_notice("Started a fresh session.", false);
@@ -1325,6 +1385,9 @@ impl AppState {
                 self.chat.compaction = None;
             }
             let _ = self.store.save(&mut self.chat);
+            let _ = self
+                .store
+                .save_checkpoints(&self.project_id, &self.chat.id, &self.checkpoints);
             self.notices.retain(|n| n.after_message <= msg_idx);
             let file_note = if restored_files + removed_files > 0 {
                 format!(" (reverted {restored_files} modified, {removed_files} created file(s))")
@@ -1374,6 +1437,9 @@ impl AppState {
         };
         match ckpt.restore() {
             Ok(report) => {
+                let _ = self
+                    .store
+                    .save_checkpoints(&self.project_id, &self.chat.id, &self.checkpoints);
                 let mut parts = Vec::new();
                 if !report.restored.is_empty() {
                     parts.push(format!("restored {} file(s)", report.restored.len()));
@@ -1708,10 +1774,53 @@ impl AppState {
                 )
             })
             .unwrap_or_default();
+        let telemetry_line = if let Some(last) = &self.last_turn_metrics {
+            let mut parts = vec![
+                format!("LLM {}", fmt_duration_ms(last.llm_ms)),
+                format!("tools {}", fmt_duration_ms(last.tool_ms)),
+                format!(
+                    "{} step{}",
+                    last.steps,
+                    if last.steps == 1 { "" } else { "s" }
+                ),
+            ];
+            if let Some(tps) = last.tokens_per_sec() {
+                parts.push(format!("{tps:.0} tok/s"));
+            }
+            if let Some(usd) = last.estimated_cost_usd {
+                parts.push(format!("~{}", format_usd(usd)));
+            }
+            let mut line = format!(
+                "\nLast turn: {} ({})",
+                fmt_duration_ms(last.elapsed_ms),
+                parts.join(" · ")
+            );
+            if self.session_turns > 1 {
+                let mut sess_parts = vec![
+                    format!("{} turns", self.session_turns),
+                    format!("LLM {}", fmt_duration_ms(self.session_metrics.llm_ms)),
+                    format!("tools {}", fmt_duration_ms(self.session_metrics.tool_ms)),
+                ];
+                if let Some(hit) = self.session_metrics.cache_hit_percent() {
+                    sess_parts.push(format!("{hit}% cached"));
+                }
+                if let Some(usd) = self.session_metrics.estimated_cost_usd {
+                    sess_parts.push(format!("~{}", format_usd(usd)));
+                }
+                line.push_str(&format!(
+                    "\nSession: {} ({})",
+                    fmt_duration_ms(self.session_metrics.elapsed_ms),
+                    sess_parts.join(" · ")
+                ));
+            }
+            line
+        } else {
+            String::new()
+        };
         format!(
             "Context: ~{used}/{} tok ({pct}%) · mode: {mode} · think: {} · sandbox: {}{profile_note}\n\
              Endpoint: {} ({} · {}) · model: {}{subagent_line}\n\
-             Breakdown: system ~{sys_toks} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}{cache_line}\n\
+             Breakdown: system ~{sys_toks} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}{cache_line}{telemetry_line}\n\
              Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%) · history: {compacted}{prune_note}",
             budget.context_window,
             self.connection.reasoning_effort.config_value(),
@@ -1756,7 +1865,10 @@ impl AppState {
                 self.usage_used = 0;
                 self.usage_cached = 0;
                 self.usage_cache_write = 0;
-                self.load_persisted_subagents();
+                self.last_turn_metrics = None;
+                self.session_metrics = TurnMetrics::default();
+                self.session_turns = 0;
+                self.hydrate_loaded_session();
                 self.scroll_to_bottom();
                 self.push_notice(format!("Resumed session \"{}\".", self.chat.title), false);
             }
@@ -1853,17 +1965,35 @@ impl AppState {
                 if rest.is_empty() {
                     match &self.post_edit_check {
                         Some(c) => self.push_notice(
-                            format!("Post-edit checker: `{c}` (run `/check off` to disable or `/check auto` to auto-detect)."),
+                            format!("Post-edit checker: `{c}` (run `/check off` to disable, `/check lsp` for LSP diagnostics, or `/check auto` to auto-detect)."),
                             false,
                         ),
                         None => self.push_notice(
-                            "Post-edit checker: off (use `/check auto` or `/check cargo check --message-format=short`).",
+                            "Post-edit checker: off (use `/check lsp`, `/check auto`, or `/check cargo check --message-format=short`).",
                             false,
                         ),
                     }
                 } else if matches!(rest.to_ascii_lowercase().as_str(), "off" | "none" | "disable") {
                     self.post_edit_check = None;
+                    self.lsp_manager = (!self.config.lsp.is_empty()).then(|| {
+                        Arc::new(LspManager::new(
+                            &self.workspace_root,
+                            self.config.lsp.clone(),
+                            false,
+                        ))
+                    });
                     self.push_notice("Post-edit checker disabled.", false);
+                } else if rest.eq_ignore_ascii_case("lsp") {
+                    self.post_edit_check = Some("lsp".to_string());
+                    self.lsp_manager = Some(Arc::new(LspManager::new(
+                        &self.workspace_root,
+                        self.config.lsp.clone(),
+                        true,
+                    )));
+                    self.push_notice(
+                        "Post-edit checker set to lightweight LSP diagnostics (lazy-starts installed language servers on edit).",
+                        false,
+                    );
                 } else if rest.eq_ignore_ascii_case("auto") {
                     match entropy::detect_post_edit_check(&self.workspace_root) {
                         Some(detected) => {
@@ -1894,6 +2024,17 @@ impl AppState {
             "sessions" | "history" | "resume" => {
                 self.open_sessions_overlay();
                 CommandAction::None
+            }
+            "continue" => {
+                if self.busy {
+                    self.push_notice("A turn is already running.", false);
+                    return CommandAction::None;
+                }
+                if self.chat.messages.is_empty() {
+                    self.push_notice("Nothing to continue yet.", false);
+                    return CommandAction::None;
+                }
+                CommandAction::ContinueTurn
             }
             "fork" | "branch" => {
                 if self.busy {
@@ -2316,6 +2457,11 @@ impl AppState {
                         self.usage_cache_write = cache_write;
                     }
                 }
+                HarnessEvent::Metrics { chat, metrics } if chat == self.chat.id => {
+                    self.session_metrics.accumulate(&metrics);
+                    self.session_turns = self.session_turns.saturating_add(1);
+                    self.last_turn_metrics = Some(metrics);
+                }
                 HarnessEvent::Notice { chat, text } if chat == self.chat.id => {
                     self.push_notice(text, false);
                 }
@@ -2601,6 +2747,11 @@ impl AppState {
                     self.pending_approval = None;
                     if let Some(ckpt) = checkpoint {
                         self.checkpoints.push(ckpt);
+                        let _ = self.store.save_checkpoints(
+                            &self.project_id,
+                            &self.chat.id,
+                            &self.checkpoints,
+                        );
                     }
                     if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
                         self.chat = reloaded;
@@ -2672,6 +2823,20 @@ impl AppState {
         } else {
             false
         }
+    }
+}
+
+/// Formats a duration in milliseconds compactly (`320ms`, `4.2s`, `1m 12s`).
+pub fn fmt_duration_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let total_secs = ms / 1_000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs:02}s")
     }
 }
 
@@ -3194,6 +3359,9 @@ mod tests {
         );
         assert!(matches!(state.handle_slash_command("/check off"), CommandAction::None));
         assert!(state.post_edit_check.is_none());
+        assert!(matches!(state.handle_slash_command("/check lsp"), CommandAction::None));
+        assert_eq!(state.post_edit_check.as_deref(), Some("lsp"));
+        assert!(state.lsp_manager.is_some());
 
         // `/think` sets reasoning effort and shows up in `/context` + `/think ` suggestions.
         assert!(matches!(state.handle_slash_command("/think high"), CommandAction::None));
@@ -3370,5 +3538,109 @@ mod tests {
         let filtered = build_session_tree(&items, "anthropic");
         let ids: Vec<&str> = filtered.iter().map(|r| r.summary.id.as_str()).collect();
         assert_eq!(ids, vec!["root_a", "child_a1", "grandchild_a1"]);
+    }
+
+    #[test]
+    fn persisted_checkpoints_survive_session_reload_and_continue_command_works() {
+        let mut state = test_state();
+        let file = state.workspace_root.join("persisted.txt");
+        std::fs::write(&file, "before\n").unwrap();
+
+        let rec = entropy::CheckpointRecorder::new(0, "Edit persisted.txt");
+        rec.record_before_write(&file);
+        std::fs::write(&file, "after\n").unwrap();
+        let ckpt = rec.finish().unwrap();
+
+        state.chat.messages = vec![
+            json!({"role": "user", "content": "Edit persisted.txt"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c_tail", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+            }),
+        ];
+        state.store.save(&mut state.chat).unwrap();
+        state
+            .store
+            .save_checkpoints(&state.project_id, &state.chat.id, std::slice::from_ref(&ckpt))
+            .unwrap();
+
+        let chat_id = state.chat.id.clone();
+        state.start_new_chat();
+        assert!(state.checkpoints.is_empty());
+
+        // Switching back hydrates persisted checkpoints and notices the interrupted tail call.
+        state.switch_to_session(&chat_id);
+        assert_eq!(state.checkpoints.len(), 1);
+        assert!(
+            state
+                .notices
+                .iter()
+                .any(|n| n.text.contains("/continue")),
+            "expected /continue recovery hint in notices: {:?}",
+            state.notices
+        );
+        assert!(matches!(
+            state.handle_slash_command("/continue"),
+            CommandAction::ContinueTurn
+        ));
+
+        // Undoing restores the file and clears the persisted checkpoint file on disk.
+        assert!(state.undo_last_checkpoint());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+        assert!(state.store.load_checkpoints(&state.project_id, &chat_id).is_empty());
+
+        let _ = std::fs::remove_dir_all(&state.workspace_root);
+    }
+
+    #[test]
+    fn context_breakdown_surfaces_turn_and_session_latency_and_cost() {
+        let mut state = test_state();
+        let chat_id = state.chat.id.clone();
+        state.apply_event(TuiEvent::Harness(HarnessEvent::Metrics {
+            chat: chat_id.clone(),
+            metrics: TurnMetrics {
+                steps: 2,
+                tool_calls: 1,
+                elapsed_ms: 4_200,
+                llm_ms: 3_500,
+                tool_ms: 700,
+                prompt_tokens: 10_000,
+                completion_tokens: 175,
+                cached_tokens: 8_000,
+                cache_write_tokens: 0,
+                estimated_cost_usd: Some(0.0042),
+            },
+        }));
+        let single = state.context_breakdown();
+        assert!(single.contains("Last turn: 4.2s"), "missing last turn line:\n{single}");
+        assert!(single.contains("LLM 3.5s"), "missing LLM ms:\n{single}");
+        assert!(single.contains("tools 700ms"), "missing tools ms:\n{single}");
+        assert!(single.contains("50 tok/s"), "missing tok/s:\n{single}");
+        assert!(single.contains("~$0.0042"), "missing cost:\n{single}");
+        assert!(!single.contains("\nSession:"));
+
+        // Second turn surfaces cumulative Session summary too.
+        state.apply_event(TuiEvent::Harness(HarnessEvent::Metrics {
+            chat: chat_id,
+            metrics: TurnMetrics {
+                steps: 1,
+                tool_calls: 0,
+                elapsed_ms: 1_800,
+                llm_ms: 1_800,
+                tool_ms: 0,
+                prompt_tokens: 10_000,
+                completion_tokens: 100,
+                cached_tokens: 9_000,
+                cache_write_tokens: 0,
+                estimated_cost_usd: Some(0.0038),
+            },
+        }));
+        let multi = state.context_breakdown();
+        assert!(multi.contains("\nSession: 6.0s (2 turns"), "missing session line:\n{multi}");
+        assert!(multi.contains("85% cached"), "missing session cache pct:\n{multi}");
+        assert!(multi.contains("~$0.0080"), "missing cumulative cost:\n{multi}");
+
+        let _ = std::fs::remove_dir_all(&state.workspace_root);
     }
 }

@@ -5,13 +5,61 @@
 //! a [`Compaction`] checkpoint is stored alongside the messages so the UI keeps the full history
 //! while subsequent model requests start from the summary plus newer messages.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::checkpoint::TurnCheckpoint;
 use crate::context::PruneState;
+use crate::engine::ToolCall;
+use crate::tools::{ReplayPolicy, replay_policy};
+
+/// Maximum number of per-turn file checkpoints persisted per chat.
+const MAX_PERSISTED_CHECKPOINTS: usize = 50;
+
+/// An unanswered assistant `tool_call` left behind when a process died or exited mid-turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DanglingToolCall {
+    /// Index of the `role: "assistant"` message containing this tool call.
+    pub assistant_index: usize,
+    /// The tool call that lacks a matching `role: "tool"` result.
+    pub call: ToolCall,
+    /// `true` when this assistant turn is at the tail of the chat (no subsequent user/assistant
+    /// message follows it), meaning `ReplayPolicy::Safe` calls can be replayed on resume.
+    pub at_tail: bool,
+}
+
+/// Summary of crash-recovery reconciliation performed on a chat (and its sub-agents).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// Total synthetic interrupted `role: "tool"` receipts inserted.
+    pub repaired_calls: usize,
+    /// Subset of `repaired_calls` whose tool had [`ReplayPolicy::Unsafe`].
+    pub interrupted_unsafe_calls: usize,
+    /// Persisted child sub-agent chats stuck in `"running"` that were marked `"interrupted"`.
+    pub orphaned_subagents: usize,
+}
+
+impl ReconcileReport {
+    pub fn is_empty(&self) -> bool {
+        self.repaired_calls == 0 && self.orphaned_subagents == 0
+    }
+}
+
+/// Formats the model-facing interrupted receipt for a dangling tool call based on its [`ReplayPolicy`].
+pub fn interrupted_tool_receipt(name: &str, policy: ReplayPolicy) -> String {
+    match policy {
+        ReplayPolicy::Safe => format!(
+            "Interrupted: this read-only `{name}` call did not complete before process termination. Re-run if still needed."
+        ),
+        ReplayPolicy::Unsafe => format!(
+            "Interrupted: this `{name}` call was cut off by process termination and may have partially executed. Inspect workspace/system state before retrying."
+        ),
+    }
+}
 
 /// A saved conversation compaction checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +195,9 @@ impl ChatStore {
     }
 
     /// A project's top-level chats (excluding sub-agent child transcripts), most recently updated first.
+    ///
+    /// Uses a lightweight header deserializer that counts `messages` without allocating full
+    /// `serde_json::Value` trees for every transcript in the project directory.
     pub fn list(&self, project: &str) -> Vec<ChatSummary> {
         let Ok(dir) = self.folder(project) else {
             return Vec::new();
@@ -155,7 +206,11 @@ impl ChatStore {
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|e| serde_json::from_str::<Chat>(&std::fs::read_to_string(e.path()).ok()?).ok())
+            .filter(|e| is_chat_json_path(&e.path()))
+            .filter_map(|e| {
+                let raw = std::fs::read_to_string(e.path()).ok()?;
+                serde_json::from_str::<ChatListHeader>(&raw).ok()
+            })
             .filter(|c| c.subagent.is_none())
             .map(|c| ChatSummary {
                 id: c.id,
@@ -163,7 +218,7 @@ impl ChatStore {
                 updated: c.updated,
                 parent_id: c.parent_id,
                 forked_at: c.forked_at,
-                message_count: c.messages.len(),
+                message_count: c.messages,
             })
             .collect();
         chats.sort_by_key(|c| std::cmp::Reverse(c.updated));
@@ -179,6 +234,7 @@ impl ChatStore {
             .into_iter()
             .flatten()
             .flatten()
+            .filter(|e| is_chat_json_path(&e.path()))
             .filter_map(|e| serde_json::from_str::<Chat>(&std::fs::read_to_string(e.path()).ok()?).ok())
             .filter(|c| {
                 c.subagent
@@ -190,6 +246,30 @@ impl ChatStore {
         children
     }
 
+    /// Marks any persisted child sub-agent chats for `parent_chat` that were left in `"running"`
+    /// state (e.g. after a crash or unclean exit) as `"interrupted"`, repairs any dangling tool
+    /// calls in their transcripts, and saves them back to disk.
+    pub fn reconcile_orphaned_subagents(&self, project: &str, parent_chat: &str) -> usize {
+        let mut repaired = 0usize;
+        for mut child in self.list_children(project, parent_chat) {
+            let was_running = child
+                .subagent
+                .as_ref()
+                .is_some_and(|m| m.status.as_deref() == Some("running"));
+            let transcript_report = child.reconcile_interrupted();
+            if was_running {
+                if let Some(meta) = &mut child.subagent {
+                    meta.status = Some("interrupted".to_string());
+                }
+                repaired += 1;
+            }
+            if was_running || !transcript_report.is_empty() {
+                let _ = self.save(&mut child);
+            }
+        }
+        repaired
+    }
+
     /// Finds the persisted sub-agent child chat for a given `(parent_chat, call_id)`.
     pub fn find_child_by_call(&self, project: &str, parent_chat: &str, call_id: &str) -> Option<Chat> {
         self.list_children(project, parent_chat)
@@ -197,9 +277,57 @@ impl ChatStore {
             .find(|c| c.subagent.as_ref().is_some_and(|m| m.call_id == call_id))
     }
 
+    /// Loads persisted per-turn file checkpoints for `chat_id` (empty if none exist or unreadable).
+    pub fn load_checkpoints(&self, project: &str, chat_id: &str) -> Vec<TurnCheckpoint> {
+        if !valid_id(chat_id) {
+            return Vec::new();
+        }
+        let Ok(dir) = self.folder(project) else {
+            return Vec::new();
+        };
+        let path = dir.join(format!("{chat_id}.checkpoints.json"));
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<TurnCheckpoint>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persists per-turn file checkpoints for `chat_id` (retaining at most the newest 50 turns).
+    /// Removes the checkpoint file if `checkpoints` is empty.
+    pub fn save_checkpoints(
+        &self,
+        project: &str,
+        chat_id: &str,
+        checkpoints: &[TurnCheckpoint],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(valid_id(chat_id), "bad chat id");
+        let dir = self.folder(project)?;
+        let path = dir.join(format!("{chat_id}.checkpoints.json"));
+        if checkpoints.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return Ok(());
+        }
+        let start = checkpoints.len().saturating_sub(MAX_PERSISTED_CHECKPOINTS);
+        let slice = &checkpoints[start..];
+        ensure_private_dir(&dir)?;
+        write_private(&path, serde_json::to_string(slice)?.as_bytes())?;
+        Ok(())
+    }
+
+    /// Deletes any persisted checkpoint file for `chat_id`.
+    pub fn delete_checkpoints(&self, project: &str, chat_id: &str) {
+        if valid_id(chat_id)
+            && let Ok(dir) = self.folder(project)
+        {
+            let _ = std::fs::remove_file(dir.join(format!("{chat_id}.checkpoints.json")));
+        }
+    }
+
     pub fn delete(&self, project: &str, id: &str) -> anyhow::Result<()> {
         anyhow::ensure!(valid_id(id), "bad chat id");
-        std::fs::remove_file(self.folder(project)?.join(format!("{id}.json")))?;
+        let dir = self.folder(project)?;
+        std::fs::remove_file(dir.join(format!("{id}.json")))?;
+        let _ = std::fs::remove_file(dir.join(format!("{id}.checkpoints.json")));
         Ok(())
     }
 
@@ -312,6 +440,109 @@ impl Chat {
         self.prune_state.reset();
     }
 
+    /// Inspects `self.messages` for any assistant `tool_calls` that are missing matching
+    /// `role: "tool"` results in the contiguous tool-result run immediately following them.
+    pub fn dangling_tool_calls(&self) -> Vec<DanglingToolCall> {
+        let mut out = Vec::new();
+        let len = self.messages.len();
+        let mut i = 0usize;
+        while i < len {
+            let calls = extract_tool_calls_from_message(&self.messages[i]);
+            if calls.is_empty() {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            let mut answered: HashSet<&str> = HashSet::new();
+            while j < len && self.messages[j]["role"].as_str() == Some("tool") {
+                if let Some(id) = self.messages[j]["tool_call_id"].as_str() {
+                    answered.insert(id);
+                }
+                j += 1;
+            }
+            let at_tail = j == len;
+            for call in calls {
+                if !answered.contains(call.id.as_str()) {
+                    out.push(DanglingToolCall {
+                        assistant_index: i,
+                        call,
+                        at_tail,
+                    });
+                }
+            }
+            i = j;
+        }
+        out
+    }
+
+    /// Repairs any dangling assistant `tool_calls` using the default built-in [`replay_policy`].
+    pub fn reconcile_interrupted(&mut self) -> ReconcileReport {
+        self.reconcile_interrupted_with(replay_policy)
+    }
+
+    /// Repairs any dangling assistant `tool_calls` in `self.messages` by inserting synthetic
+    /// interrupted `role: "tool"` receipts right after each incomplete tool-result block
+    /// (before any subsequent user/assistant message) so every wire adapter receives a valid
+    /// transcript. Adjusts `compaction.before_index` if insertions occur before it.
+    pub fn reconcile_interrupted_with<F>(&mut self, policy_for: F) -> ReconcileReport
+    where
+        F: Fn(&str) -> ReplayPolicy,
+    {
+        let mut report = ReconcileReport::default();
+        let mut rebuilt = Vec::with_capacity(self.messages.len());
+        let mut new_before_index = self.compaction.as_ref().map(|c| c.before_index);
+        let orig_before = new_before_index.unwrap_or(0);
+        let len = self.messages.len();
+        let mut i = 0usize;
+        let mut inserted_before_compaction = 0usize;
+
+        while i < len {
+            let calls = extract_tool_calls_from_message(&self.messages[i]);
+            rebuilt.push(self.messages[i].clone());
+            if calls.is_empty() {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            let mut answered: HashSet<String> = HashSet::new();
+            while j < len && self.messages[j]["role"].as_str() == Some("tool") {
+                if let Some(id) = self.messages[j]["tool_call_id"].as_str() {
+                    answered.insert(id.to_string());
+                }
+                rebuilt.push(self.messages[j].clone());
+                j += 1;
+            }
+            for call in calls {
+                if !answered.contains(&call.id) {
+                    let policy = policy_for(&call.name);
+                    if policy == ReplayPolicy::Unsafe {
+                        report.interrupted_unsafe_calls += 1;
+                    }
+                    report.repaired_calls += 1;
+                    if j <= orig_before {
+                        inserted_before_compaction += 1;
+                    }
+                    rebuilt.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "content": interrupted_tool_receipt(&call.name, policy),
+                    }));
+                }
+            }
+            i = j;
+        }
+
+        if report.repaired_calls > 0 {
+            self.messages = rebuilt;
+            if let Some(comp) = &mut self.compaction
+                && let Some(orig) = new_before_index.take()
+            {
+                comp.before_index = (orig + inserted_before_compaction).min(self.messages.len());
+            }
+        }
+        report
+    }
+
     /// Convenience wrappers matching the legacy `Chat::load`/`save`/`list`/`delete`/`delete_all` API
     /// when given a data directory.
     pub fn load_in(data_dir: &Path, project: &str, id: &str) -> anyhow::Result<Self> {
@@ -341,6 +572,86 @@ pub(crate) fn now() -> u64 {
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_chat_json_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.strip_suffix(".json").is_some_and(valid_id)
+}
+
+/// Extracts parsed [`ToolCall`]s from an assistant message's `tool_calls` array.
+pub(crate) fn extract_tool_calls_from_message(msg: &Value) -> Vec<ToolCall> {
+    if msg["role"].as_str() != Some("assistant") {
+        return Vec::new();
+    }
+    let Some(calls) = msg["tool_calls"].as_array() else {
+        return Vec::new();
+    };
+    calls
+        .iter()
+        .filter_map(|c| {
+            let id = c["id"].as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = c["function"]["name"].as_str().unwrap_or("").to_string();
+            let arguments = match &c["function"]["arguments"] {
+                Value::String(s) => s.clone(),
+                other if !other.is_null() => other.to_string(),
+                _ => String::new(),
+            };
+            Some(ToolCall {
+                id: id.to_string(),
+                name,
+                arguments,
+            })
+        })
+        .collect()
+}
+
+/// Lightweight header representation used by [`ChatStore::list`] to avoid allocating full
+/// `serde_json::Value` trees for every message in every chat file on disk.
+#[derive(Deserialize)]
+struct ChatListHeader {
+    id: String,
+    title: String,
+    updated: u64,
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    forked_at: Option<usize>,
+    #[serde(default)]
+    subagent: Option<serde::de::IgnoredAny>,
+    #[serde(default, deserialize_with = "deserialize_array_len")]
+    messages: usize,
+}
+
+fn deserialize_array_len<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct LenVisitor;
+    impl<'de> serde::de::Visitor<'de> for LenVisitor {
+        type Value = usize;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON array of messages")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<usize, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut count = 0usize;
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                count += 1;
+            }
+            Ok(count)
+        }
+    }
+    deserializer.deserialize_seq(LenVisitor)
 }
 
 fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -549,6 +860,111 @@ mod tests {
         let mut compacted = reloaded;
         compacted.set_compaction(2, "Summary".into());
         assert!(compacted.prune_state.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_and_reconciles_dangling_tool_calls_with_replay_policy() {
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "check and run"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"a.rs"}"#}},
+                    {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}
+                ]
+            }),
+            // Only c1 finished before crash; c2 is missing, and a new user prompt follows.
+            json!({"role": "tool", "tool_call_id": "c1", "content": "fn main() {}"}),
+            json!({"role": "user", "content": "what happened?"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c3", "type": "function", "function": {"name": "grep", "arguments": r#"{"pattern":"foo"}"#}}
+                ]
+            }),
+        ];
+        chat.set_compaction(3, "Earlier summary".into());
+
+        let dangling = chat.dangling_tool_calls();
+        assert_eq!(dangling.len(), 2);
+        assert_eq!(dangling[0].call.id, "c2");
+        assert!(!dangling[0].at_tail);
+        assert_eq!(dangling[1].call.id, "c3");
+        assert!(dangling[1].at_tail);
+
+        let report = chat.reconcile_interrupted();
+        assert_eq!(report.repaired_calls, 2);
+        assert_eq!(report.interrupted_unsafe_calls, 1);
+        assert!(chat.dangling_tool_calls().is_empty());
+        // Synthetic receipt for `c2` inserted right after `c1`, BEFORE the follow-up user message.
+        assert_eq!(chat.messages[3]["role"], "tool");
+        assert_eq!(chat.messages[3]["tool_call_id"], "c2");
+        assert!(chat.messages[3]["content"].as_str().unwrap().contains("may have partially executed"));
+        // Compaction `before_index` shifted by +1 because c2 was inserted before index 3.
+        assert_eq!(chat.compaction.as_ref().unwrap().before_index, 4);
+        assert_eq!(chat.messages[4]["role"], "user");
+        // Synthetic receipt for `c3` (safe read-only) appended at tail.
+        assert_eq!(chat.messages[6]["role"], "tool");
+        assert_eq!(chat.messages[6]["tool_call_id"], "c3");
+        assert!(chat.messages[6]["content"].as_str().unwrap().contains("read-only"));
+    }
+
+    #[test]
+    fn persists_checkpoints_reconciles_orphaned_subagents_and_skips_sidecars_in_list() {
+        let root = std::env::temp_dir().join(format!("entropy-durable-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::in_data_dir(&root);
+
+        let mut parent = Chat::new("p1");
+        parent.messages.push(json!({"role": "user", "content": "Refactor module"}));
+        parent.messages.push(json!({"role": "assistant", "content": "Done."}));
+        store.save(&mut parent).unwrap();
+
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(PathBuf::from("/tmp/demo.rs"), Some(b"fn old() {}".to_vec()));
+        let ckpt = TurnCheckpoint {
+            turn_message_index: 0,
+            label: "Refactor module".into(),
+            files,
+        };
+        store
+            .save_checkpoints("p1", &parent.id, std::slice::from_ref(&ckpt))
+            .unwrap();
+
+        let loaded_ckpts = store.load_checkpoints("p1", &parent.id);
+        assert_eq!(loaded_ckpts, vec![ckpt]);
+
+        // Orphaned running sub-agent with a dangling tool call gets marked interrupted.
+        let mut child = Chat::new_subagent("p1", &parent.id, "call_sub", "Explore", "Scan", "local");
+        child.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "s1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+        }));
+        store.save(&mut child).unwrap();
+
+        assert_eq!(store.reconcile_orphaned_subagents("p1", &parent.id), 1);
+        let reloaded_child = store.find_child_by_call("p1", &parent.id, "call_sub").unwrap();
+        assert_eq!(
+            reloaded_child.subagent.as_ref().unwrap().status.as_deref(),
+            Some("interrupted")
+        );
+        assert!(reloaded_child.dangling_tool_calls().is_empty());
+
+        // `list` uses lightweight header parsing, counts messages, and ignores `.checkpoints.json`.
+        let list = store.list("p1");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, parent.id);
+        assert_eq!(list[0].message_count, 2);
+
+        // Deleting the chat cleans up its checkpoint sidecar.
+        store.delete("p1", &parent.id).unwrap();
+        assert!(store.load_checkpoints("p1", &parent.id).is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

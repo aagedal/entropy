@@ -309,10 +309,20 @@ pub fn detect_post_edit_check(workspace_root: &Path) -> Option<String> {
     None
 }
 
-/// Resolves a configured `post_edit_check` string, expanding `"auto"` via [`detect_post_edit_check`].
+/// Returns `true` when `post_edit_check` is explicitly set to `"lsp"` (lightweight LSP diagnostics).
+pub fn is_lsp_post_edit_mode(configured: Option<&str>) -> bool {
+    configured.is_some_and(|raw| raw.trim().eq_ignore_ascii_case("lsp"))
+}
+
+/// Resolves a configured `post_edit_check` shell command, expanding `"auto"` via
+/// [`detect_post_edit_check`] and returning `None` for `"off"`, `"none"`, or `"lsp"`.
 pub fn resolve_post_edit_check(configured: Option<&str>, workspace_root: &Path) -> Option<String> {
     let raw = configured?.trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") {
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("none")
+        || raw.eq_ignore_ascii_case("lsp")
+    {
         return None;
     }
     if raw.eq_ignore_ascii_case("auto") {
@@ -400,6 +410,10 @@ mod tests {
         let empty_dir = root.join("empty");
         std::fs::create_dir_all(&empty_dir).unwrap();
         assert_eq!(detect_post_edit_check(&empty_dir), None);
+        assert!(is_lsp_post_edit_mode(Some("lsp")));
+        assert!(is_lsp_post_edit_mode(Some(" LSP ")));
+        assert!(!is_lsp_post_edit_mode(Some("auto")));
+        assert_eq!(resolve_post_edit_check(Some("lsp"), &rust_dir), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }
