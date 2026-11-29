@@ -48,8 +48,8 @@ pub use context::{CompactionPlan, ContextBudget, PruneReport, PruneState, TokenC
 pub use edit::{EditOutcome, EditSpec, MatchStrategy, apply_edit, apply_multi_edit, unified_diff};
 pub use engine::{
     ApprovalPolicy, DoomLoopGuard, EventSink, HarnessEvent, MAX_STEPS, ModelEndpoint,
-    SessionManager, StreamReply, SubagentHandler, TokenUsage, ToolCall, TurnConfig, compact_chat,
-    compact_chat_with_focus, run_turn,
+    SessionManager, StopReason, StreamReply, SubagentHandler, TokenUsage, ToolCall, TurnConfig,
+    compact_chat, compact_chat_with_focus, run_turn,
 };
 pub use git::{CommitResult, GitSummary, PrDraft, PullRequestInfo, PushResult};
 pub use hooks::{

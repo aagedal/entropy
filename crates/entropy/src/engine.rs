@@ -35,6 +35,10 @@ const HEADLESS_DECLINED: &str =
 const NOT_RUN: &str = "Not run: the user stopped the agent.";
 const SKIPPED_STEERED: &str =
     "Skipped: the user sent a new steering message. Follow their updated instruction.";
+const CONTINUE_TRUNCATED: &str =
+    "Your previous response was cut off at the token limit. Continue concisely from where you stopped without repeating earlier text.";
+const CONTINUE_TRUNCATED_EMPTY: &str =
+    "Your previous response hit the token limit before producing a final answer. Provide your concise final answer or next tool call now.";
 
 /// When the harness asks the user before running a tool call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -524,8 +528,9 @@ pub async fn run_turn(
     let mut last_reported_prompt_tokens: Option<u64> = None;
     let mut calibrator = TokenCalibrator::default();
     let mut doom_guard = DoomLoopGuard::default();
+    let mut truncation_recovered = false;
 
-    for _ in 0..cfg.max_steps {
+    for step in 0..cfg.max_steps {
         if *stopped.borrow() {
             return Ok(());
         }
@@ -769,11 +774,108 @@ pub async fn run_turn(
         append_and_save(sessions, sink.as_ref(), &cfg.store, chat, message)?;
 
         if reply.calls.is_empty() {
-            // Drain any steering message first, then queued follow-ups (only when model finished tool calls).
+            // Drain any steering message first, then handle single-shot mid-text truncation
+            // recovery, then queued follow-ups (only when model finished tool calls).
             if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
                 continue;
             }
+            if reply.is_truncated() && !*stopped.borrow() {
+                if !truncation_recovered && step + 1 < cfg.max_steps {
+                    truncation_recovered = true;
+                    let mut post_active = context::active_messages_for_wire(chat, wire);
+                    let mut post_est = calibrator.adjust(context::estimate_request_tokens(
+                        &system,
+                        &post_active,
+                        &tools,
+                    ));
+                    let used_after = last_reported_prompt_tokens.map_or(post_est, |r| r.max(post_est));
+                    let mut freed_note: Option<String> = None;
+
+                    if used_after >= budget.compact_threshold() {
+                        let pruned = context::emergency_prune_tool_outputs(
+                            &mut post_active,
+                            &mut chat.prune_state,
+                        );
+                        if pruned > 0 {
+                            last_reported_prompt_tokens = None;
+                            if !sessions.is_deleted(&chat.id) {
+                                let _ = cfg.store.save(chat);
+                            }
+                            post_est = calibrator.adjust(context::estimate_request_tokens(
+                                &system,
+                                &post_active,
+                                &tools,
+                            ));
+                            freed_note = Some(format!(
+                                "pruned {pruned} older tool output{}",
+                                if pruned == 1 { "" } else { "s" }
+                            ));
+                        }
+                        if post_est >= budget.compact_threshold() {
+                            let emergency_keep = (budget.keep_recent_tokens / 2).max(1_500);
+                            if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
+                                let summary = match run_compaction_summary_with_plan(
+                                    &client,
+                                    &cfg.endpoint,
+                                    chat,
+                                    &plan,
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok(s) => s,
+                                    Err(_) => {
+                                        context::fallback_extractive_summary(chat, plan.split_index)
+                                    }
+                                };
+                                chat.set_compaction_with_files(
+                                    plan.split_index,
+                                    summary,
+                                    plan.read_files,
+                                    plan.modified_files,
+                                );
+                                last_reported_prompt_tokens = None;
+                                if !sessions.is_deleted(&chat.id) {
+                                    let _ = cfg.store.save(chat);
+                                }
+                                freed_note = Some("compacted earlier turns".to_string());
+                            }
+                        }
+                    }
+
+                    let notice = match freed_note {
+                        Some(note) => format!(
+                            "Response hit token limit; {note} and continuing automatically…"
+                        ),
+                        None => "Response hit token limit; continuing automatically…".to_string(),
+                    };
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: notice,
+                    });
+                    let prompt = if reply.content.trim().is_empty() {
+                        CONTINUE_TRUNCATED_EMPTY
+                    } else {
+                        CONTINUE_TRUNCATED
+                    };
+                    append_and_save(
+                        sessions,
+                        sink.as_ref(),
+                        &cfg.store,
+                        chat,
+                        json!({ "role": "user", "content": prompt }),
+                    )?;
+                    continue;
+                } else {
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: "Response reached the token limit again; send a message to continue."
+                            .to_string(),
+                    });
+                }
+            }
             if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)? > 0 {
+                truncation_recovered = false;
                 continue;
             }
             if let Some(hooks) = &cfg.hooks
@@ -829,9 +931,14 @@ pub async fn run_turn(
             }
 
             // Detect a contiguous run of >=2 purely read-only calls safe for concurrent `join_all`.
-            if !*stopped.borrow() && is_parallel_readonly_call(&reply.calls[idx], &cfg) {
+            if !*stopped.borrow()
+                && !is_truncated_tool_call(&reply, &reply.calls[idx])
+                && is_parallel_readonly_call(&reply.calls[idx], &cfg)
+            {
                 let mut run_end = idx + 1;
-                while run_end < total_calls && is_parallel_readonly_call(&reply.calls[run_end], &cfg)
+                while run_end < total_calls
+                    && !is_truncated_tool_call(&reply, &reply.calls[run_end])
+                    && is_parallel_readonly_call(&reply.calls[run_end], &cfg)
                 {
                     run_end += 1;
                 }
@@ -896,6 +1003,18 @@ pub async fn run_turn(
             let mut executed = false;
             let mut result = if *stopped.borrow() {
                 NOT_RUN.to_string()
+            } else if is_truncated_tool_call(&reply, call) {
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!(
+                        "Truncated `{}` arguments (token limit); asking model to retry with a smaller call.",
+                        call.name
+                    ),
+                });
+                format!(
+                    "Error: Your `{}` tool call arguments were truncated at the output/context token limit and could not be parsed. Retry with a smaller edit or shorter arguments.",
+                    call.name
+                )
             } else if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PreTool)
                 && let PreToolHookOutcome::Block { reason } = hooks
@@ -1259,6 +1378,66 @@ impl TokenUsage {
     }
 }
 
+/// Normalized reason a model stopped generating a streamed reply across wire protocols.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    /// Normal end of turn (`"stop"`, `"end_turn"`, `"stop_sequence"`, `"completed"`).
+    Stop,
+    /// Model paused to invoke tool calls (`"tool_calls"`, `"tool_use"`, `"function_call"`).
+    ToolCalls,
+    /// Output or context token limit reached (`"length"`, `"max_tokens"`, `"max_output_tokens"`).
+    Length,
+    /// Provider-specific or unrecognized stop reason (e.g. `"content_filter"`, `"refusal"`).
+    Other(String),
+}
+
+impl StopReason {
+    pub fn is_length(&self) -> bool {
+        matches!(self, Self::Length)
+    }
+
+    pub fn from_openai_finish_reason(raw: &str) -> Self {
+        match raw {
+            "stop" => Self::Stop,
+            "tool_calls" | "function_call" => Self::ToolCalls,
+            "length" => Self::Length,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn from_anthropic_stop_reason(raw: &str) -> Self {
+        match raw {
+            "end_turn" | "stop_sequence" => Self::Stop,
+            "tool_use" => Self::ToolCalls,
+            "max_tokens" | "model_context_window_exceeded" => Self::Length,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn from_responses_status(
+        status: Option<&str>,
+        incomplete_reason: Option<&str>,
+        has_calls: bool,
+    ) -> Option<Self> {
+        if matches!(incomplete_reason, Some("max_output_tokens" | "length")) {
+            return Some(Self::Length);
+        }
+        match status {
+            Some("incomplete") => Some(match incomplete_reason {
+                Some(r) if !r.is_empty() => Self::Other(r.to_string()),
+                _ => Self::Length,
+            }),
+            Some("completed") => Some(if has_calls {
+                Self::ToolCalls
+            } else {
+                Self::Stop
+            }),
+            Some(other) if !other.is_empty() => Some(Self::Other(other.to_string())),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct StreamReply {
     pub content: String,
@@ -1267,6 +1446,24 @@ pub struct StreamReply {
     pub reasoning_signature: Option<String>,
     pub calls: Vec<ToolCall>,
     pub usage: Option<TokenUsage>,
+    /// Normalized stop/finish reason reported by the wire adapter (`Stop`, `ToolCalls`, `Length`, `Other`).
+    pub stop_reason: Option<StopReason>,
+}
+
+impl StreamReply {
+    /// Returns true when the server reported output or context truncation (`StopReason::Length`).
+    pub fn is_truncated(&self) -> bool {
+        self.stop_reason.as_ref().is_some_and(StopReason::is_length)
+    }
+}
+
+fn is_valid_json_object(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok_and(|v| v.is_object())
+}
+
+fn is_truncated_tool_call(reply: &StreamReply, call: &ToolCall) -> bool {
+    reply.is_truncated() && !is_valid_json_object(&call.arguments)
 }
 
 /// Finds the first `\n\n` or `\r\n\r\n` boundary in a raw byte buffer so multi-byte UTF-8
@@ -1357,6 +1554,17 @@ pub fn consume_sse_event(
                         cached_tokens: cache_n,
                         cache_write_tokens: 0,
                     });
+                }
+            }
+        }
+        if let Some(choices) = value.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                if let Some(reason) = choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    reply.stop_reason = Some(StopReason::from_openai_finish_reason(reason));
                 }
             }
         }
@@ -2231,6 +2439,417 @@ mod tests {
         let comp = chat.compaction.as_ref().expect("expected compaction checkpoint");
         assert_eq!(comp.modified_files, vec!["app.rs"]);
         assert_eq!(comp.read_files, vec!["notes.txt"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn captures_openai_finish_reason_variants_and_preserves_across_usage_chunk() {
+        for (raw, expected) in [
+            ("stop", StopReason::Stop),
+            ("tool_calls", StopReason::ToolCalls),
+            ("length", StopReason::Length),
+            ("content_filter", StopReason::Other("content_filter".into())),
+        ] {
+            let mut reply = StreamReply::default();
+            let mut calls = Vec::new();
+            let finish_ev = format!(
+                r#"data: {{"choices":[{{"index":0,"delta":{{}},"finish_reason":"{raw}"}}]}}"#
+            );
+            consume_sse_event(finish_ev.as_bytes(), &mut reply, &mut calls).unwrap();
+            assert_eq!(reply.stop_reason, Some(expected.clone()));
+            // Trailing usage chunk with empty choices must not clear stop_reason.
+            consume_sse_event(
+                br#"data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}"#,
+                &mut reply,
+                &mut calls,
+            )
+            .unwrap();
+            assert_eq!(reply.stop_reason, Some(expected));
+        }
+    }
+
+    async fn spawn_engine_mock_sse_at(
+        path: &str,
+        responses: Vec<String>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_srv = captured.clone();
+        tokio::spawn(async move {
+            for sse_body in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if let Some(end) = header_end {
+                    captured_srv
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&raw[end..]).into_owned());
+                }
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}{path}"), captured)
+    }
+
+    #[tokio::test]
+    async fn recovers_from_truncated_tool_call_across_all_three_wire_formats() {
+        let cases: Vec<(&str, &str, Vec<String>)> = vec![
+            (
+                "openai",
+                "/v1/chat/completions",
+                vec![
+                    concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+                        "{\"index\":0,\"id\":\"e_trunc\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"old_string\\\":\\\"hello\\\",\\\"new_string\\\":\\\"cut off\"}}",
+                        "]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+                    )
+                    .to_string(),
+                    concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+                        "{\"index\":0,\"id\":\"e_ok\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"old_string\\\":\\\"hello\\\",\\\"new_string\\\":\\\"world\\\"}\"}}",
+                        "]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                    )
+                    .to_string(),
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Patched a.txt.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+                ],
+            ),
+            (
+                "anthropic",
+                "/v1/messages",
+                vec![
+                    concat!(
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50}}}\n\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_trunc\",\"name\":\"edit\",\"input\":{}}}\n\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"new_string\\\":\\\"cut\"}}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":200}}\n\n"
+                    )
+                    .to_string(),
+                    concat!(
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":90}}}\n\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_ok\",\"name\":\"edit\",\"input\":{}}}\n\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"old_string\\\":\\\"hello\\\",\\\"new_string\\\":\\\"world\\\"}\"}}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":40}}\n\n"
+                    )
+                    .to_string(),
+                    concat!(
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120}}}\n\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Patched a.txt.\"}}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n"
+                    )
+                    .to_string(),
+                ],
+            ),
+            (
+                "responses",
+                "/v1/responses",
+                vec![
+                    concat!(
+                        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_trunc\",\"name\":\"edit\",\"arguments\":\"\"}}\n\n",
+                        "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"new_string\\\":\\\"cut\"}\n\n",
+                        "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":60,\"output_tokens\":180,\"total_tokens\":240}}}\n\n"
+                    )
+                    .to_string(),
+                    concat!(
+                        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"fc_ok\",\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"old_string\\\":\\\"hello\\\",\\\"new_string\\\":\\\"world\\\"}\"}}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"output_tokens\":40,\"total_tokens\":140}}}\n\n"
+                    )
+                    .to_string(),
+                    concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Patched a.txt.\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":130,\"output_tokens\":12,\"total_tokens\":142}}}\n\n"
+                    )
+                    .to_string(),
+                ],
+            ),
+        ];
+
+        for (label, path, responses) in cases {
+            let dir = std::env::temp_dir().join(format!(
+                "entropy-trunc-tool-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+
+            let (url, captured) = spawn_engine_mock_sse_at(path, responses).await;
+            let store = ChatStore::at(dir.join("chats"));
+            let mut chat = Chat::new("p1");
+            chat.messages.push(json!({"role": "user", "content": "patch a.txt"}));
+            store.save(&mut chat).unwrap();
+
+            let sessions = SessionManager::new();
+            let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+            let ws = Workspace::new(
+                &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+                None,
+                true,
+            )
+            .unwrap();
+            let cfg = TurnConfig {
+                store,
+                endpoint: ModelEndpoint::new(url, "", "test-model", 32_768),
+                system_prompt: "sys".into(),
+                workspace: ws,
+                approvals: ApprovalPolicy::Never,
+                approval_rules: ApprovalRules::default(),
+                non_interactive: true,
+                subagents: None,
+                extra_tools: Vec::new(),
+                hooks: None,
+                max_steps: 6,
+            };
+
+            run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+                .await
+                .unwrap();
+            sessions.end_turn(&chat.id);
+
+            let tool_msgs: Vec<&str> = chat
+                .messages
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .filter_map(|m| m["content"].as_str())
+                .collect();
+            assert_eq!(tool_msgs.len(), 2, "{label}: expected 2 tool messages");
+            assert!(
+                tool_msgs[0].contains("truncated") && tool_msgs[0].contains("smaller edit"),
+                "{label}: expected truncation guidance, got: {}",
+                tool_msgs[0]
+            );
+            assert!(
+                tool_msgs[1].starts_with("Edited a.txt"),
+                "{label}: expected retry edit to succeed, got: {}",
+                tool_msgs[1]
+            );
+            assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "world\n");
+            assert_eq!(
+                chat.messages.last().unwrap()["content"].as_str(),
+                Some("Patched a.txt.")
+            );
+
+            // Second outgoing request must carry the synthetic truncation error and valid JSON arguments.
+            let bodies = captured.lock().unwrap();
+            assert_eq!(bodies.len(), 3, "{label}: expected 3 LLM requests");
+            assert!(bodies[1].contains("truncated"), "{label}: retry request missing synthetic error");
+            assert!(
+                !bodies[1].contains("cut off"),
+                "{label}: truncated raw JSON must be sanitized in outgoing history"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn recovers_from_truncated_mid_text_once_across_wire_formats_and_prunes_near_ceiling() {
+        // Part 1: Verify single-shot continuation across OpenAI, Anthropic, and Responses,
+        // even if the continuation itself ALSO hits StopReason::Length (must stop after 1 recovery).
+        let wire_cases: Vec<(&str, &str, Vec<String>)> = vec![
+            (
+                "openai",
+                "/v1/chat/completions",
+                vec![
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"First half of answer...\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n".to_string(),
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Second half still long...\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n".to_string(),
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Should not be requested\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+                ],
+            ),
+            (
+                "anthropic",
+                "/v1/messages",
+                vec![
+                    concat!(
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50}}}\n\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Part 1.\"}}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":100}}\n\n"
+                    )
+                    .to_string(),
+                    concat!(
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":80}}}\n\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Part 2.\"}}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":40}}\n\n"
+                    )
+                    .to_string(),
+                ],
+            ),
+            (
+                "responses",
+                "/v1/responses",
+                vec![
+                    concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Part 1.\"}\n\n",
+                        "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":50,\"output_tokens\":100,\"total_tokens\":150}}}\n\n"
+                    )
+                    .to_string(),
+                    concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Part 2.\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":80,\"output_tokens\":40,\"total_tokens\":120}}}\n\n"
+                    )
+                    .to_string(),
+                ],
+            ),
+        ];
+
+        for (label, path, responses) in wire_cases {
+            let dir = std::env::temp_dir().join(format!(
+                "entropy-trunc-text-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (url, captured) = spawn_engine_mock_sse_at(path, responses).await;
+            let store = ChatStore::at(dir.join("chats"));
+            let mut chat = Chat::new("p1");
+            chat.messages.push(json!({"role": "user", "content": "explain architecture"}));
+            store.save(&mut chat).unwrap();
+
+            let sessions = SessionManager::new();
+            let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+            let ws = Workspace::new(
+                &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+                None,
+                true,
+            )
+            .unwrap();
+            let cfg = TurnConfig {
+                store,
+                endpoint: ModelEndpoint::new(url, "", "test-model", 32_768),
+                system_prompt: "sys".into(),
+                workspace: ws,
+                approvals: ApprovalPolicy::Never,
+                approval_rules: ApprovalRules::default(),
+                non_interactive: true,
+                subagents: None,
+                extra_tools: Vec::new(),
+                hooks: None,
+                max_steps: 6,
+            };
+
+            run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+                .await
+                .unwrap();
+            sessions.end_turn(&chat.id);
+
+            let bodies = captured.lock().unwrap();
+            assert_eq!(bodies.len(), 2, "{label}: expected exactly 2 requests (at most 1 continuation)");
+            assert!(
+                bodies[1].contains("cut off at the token limit"),
+                "{label}: expected continuation prompt in request #2"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Part 2: When near the context ceiling on mid-text truncation, emergency prune runs
+        // BEFORE sending the continuation request.
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-trunc-ceiling-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let step1 = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Halfway through...\"},\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":6000,\"completion_tokens\":800,\"total_tokens\":6800}}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_string();
+        let step2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Finished cleanly.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+        let (url, captured) =
+            spawn_engine_mock_sse_at("/v1/chat/completions", vec![step1, step2]).await;
+
+        let store = ChatStore::at(dir.join("chats"));
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "inspect"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"big.rs"}"#}}]}),
+            json!({"role": "tool", "tool_call_id": "t1", "content": "big line\n".repeat(400)}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"small.rs"}"#}}]}),
+            json!({"role": "tool", "tool_call_id": "t2", "content": "recent small"}),
+            json!({"role": "user", "content": "summarize everything"}),
+        ];
+        store.save(&mut chat).unwrap();
+
+        let sessions = SessionManager::new();
+        let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+        let ws = Workspace::new(
+            &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+            None,
+            false,
+        )
+        .unwrap();
+        let cfg = TurnConfig {
+            store,
+            endpoint: ModelEndpoint::new(url, "", "local-12b", 8_000),
+            system_prompt: "sys".into(),
+            workspace: ws,
+            approvals: ApprovalPolicy::Never,
+            approval_rules: ApprovalRules::default(),
+            non_interactive: true,
+            subagents: None,
+            extra_tools: Vec::new(),
+            hooks: None,
+            max_steps: 5,
+        };
+
+        run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+            .await
+            .unwrap();
+        sessions.end_turn(&chat.id);
+
+        assert!(
+            chat.prune_state.pruned_count() >= 1,
+            "expected emergency prune before continuation when near context ceiling"
+        );
+        assert_eq!(
+            chat.messages.last().unwrap()["content"].as_str(),
+            Some("Finished cleanly.")
+        );
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1].contains("Earlier tool output pruned"));
+        assert!(bodies[1].contains("cut off at the token limit"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -19,7 +19,8 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use crate::engine::{
-    ModelEndpoint, StreamReply, TokenUsage, ToolCall, consume_sse_event, find_sse_event_end,
+    ModelEndpoint, StopReason, StreamReply, TokenUsage, ToolCall, consume_sse_event,
+    find_sse_event_end,
 };
 use crate::models::{ReasoningEffort, WireProtocol};
 
@@ -179,12 +180,19 @@ pub async fn stream_chat_with_options(
             }
         }
     }
+    let truncated = reply.is_truncated();
+    let last_call_idx = calls.len().saturating_sub(1);
     for (i, call) in calls.iter_mut().enumerate() {
         if call.id.is_empty() {
             call.id = format!("call_{i}");
         }
         if call.arguments.trim().is_empty() {
-            call.arguments = "{}".to_string();
+            // If the stream hit the output/context limit right after starting the final tool call
+            // before any arguments arrived, keep it empty so `run_turn` emits a truncation error
+            // instead of running the tool with `{}`.
+            if !(truncated && i == last_call_idx) {
+                call.arguments = "{}".to_string();
+            }
         } else {
             call.arguments = repair_tool_arguments(&call.arguments);
         }
@@ -873,6 +881,12 @@ pub fn consume_anthropic_sse(
                 }
             }
             "message_delta" => {
+                if let Some(reason) = value["delta"]["stop_reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    reply.stop_reason = Some(StopReason::from_anthropic_stop_reason(reason));
+                }
                 if let Some(out) = value["usage"]["output_tokens"].as_u64() {
                     state.output_tokens = out;
                     update_usage_with_cache(
@@ -1113,8 +1127,22 @@ pub fn consume_responses_sse(
                     call.arguments = args.to_string();
                 }
             }
-            "response.completed" => {
-                if let Some(usage) = value["response"]["usage"].as_object() {
+            ev_type @ ("response.completed" | "response.incomplete") => {
+                let resp = &value["response"];
+                let status = resp["status"].as_str().or(Some(if ev_type == "response.incomplete" {
+                    "incomplete"
+                } else {
+                    "completed"
+                }));
+                let incomplete_reason = resp["incomplete_details"]["reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty());
+                if let Some(reason) =
+                    StopReason::from_responses_status(status, incomplete_reason, !calls.is_empty())
+                {
+                    reply.stop_reason = Some(reason);
+                }
+                if let Some(usage) = resp["usage"].as_object() {
                     let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let output = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let cached = usage
@@ -1778,5 +1806,102 @@ data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read
         .await
         .unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn captures_stop_reason_across_anthropic_and_openai_responses() {
+        // Anthropic: end_turn, tool_use, max_tokens, and other.
+        for (raw, expected) in [
+            ("end_turn", StopReason::Stop),
+            ("tool_use", StopReason::ToolCalls),
+            ("max_tokens", StopReason::Length),
+            ("refusal", StopReason::Other("refusal".into())),
+        ] {
+            let mut reply = StreamReply::default();
+            let mut calls = Vec::new();
+            let mut state = AnthropicStreamState::default();
+            let ev = format!(
+                r#"data: {{"type":"message_delta","delta":{{"stop_reason":"{raw}"}},"usage":{{"output_tokens":42}}}}"#
+            );
+            consume_anthropic_sse(ev.as_bytes(), &mut reply, &mut calls, &mut state).unwrap();
+            assert_eq!(reply.stop_reason, Some(expected));
+        }
+
+        // OpenAI Responses: completed (stop vs tool_calls) and incomplete (max_output_tokens vs content_filter).
+        {
+            let mut reply = StreamReply::default();
+            let mut calls = Vec::new();
+            let mut state = ResponsesStreamState::default();
+            consume_responses_sse(
+                br#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}}"#,
+                &mut reply,
+                &mut calls,
+                &mut state,
+            )
+            .unwrap();
+            assert_eq!(reply.stop_reason, Some(StopReason::Stop));
+        }
+        {
+            let mut reply = StreamReply::default();
+            let mut calls = Vec::new();
+            let mut state = ResponsesStreamState::default();
+            consume_responses_sse(
+                br#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"fc_1","name":"read","arguments":"{\"path\":\"a.rs\"}"}}"#,
+                &mut reply,
+                &mut calls,
+                &mut state,
+            )
+            .unwrap();
+            consume_responses_sse(
+                br#"data: {"type":"response.completed","response":{"status":"completed"}}"#,
+                &mut reply,
+                &mut calls,
+                &mut state,
+            )
+            .unwrap();
+            assert_eq!(reply.stop_reason, Some(StopReason::ToolCalls));
+        }
+        {
+            let mut reply = StreamReply::default();
+            let mut calls = Vec::new();
+            let mut state = ResponsesStreamState::default();
+            consume_responses_sse(
+                br#"data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":300,"output_tokens":8192,"total_tokens":8492}}}"#,
+                &mut reply,
+                &mut calls,
+                &mut state,
+            )
+            .unwrap();
+            assert_eq!(reply.stop_reason, Some(StopReason::Length));
+            assert!(reply.is_truncated());
+            assert_eq!(reply.usage.unwrap().total_tokens, 8492);
+        }
+        {
+            let mut reply = StreamReply::default();
+            let mut calls = Vec::new();
+            let mut state = ResponsesStreamState::default();
+            consume_responses_sse(
+                br#"data: {"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#,
+                &mut reply,
+                &mut calls,
+                &mut state,
+            )
+            .unwrap();
+            assert_eq!(reply.stop_reason, Some(StopReason::Length));
+        }
+        {
+            let mut reply = StreamReply::default();
+            let mut calls = Vec::new();
+            let mut state = ResponsesStreamState::default();
+            consume_responses_sse(
+                br#"data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}"#,
+                &mut reply,
+                &mut calls,
+                &mut state,
+            )
+            .unwrap();
+            assert_eq!(reply.stop_reason, Some(StopReason::Other("content_filter".into())));
+            assert!(!reply.is_truncated());
+        }
     }
 }
