@@ -16,7 +16,7 @@ Entropy keeps base prompt + tool schema overhead under **~850 tokens** so local 
 - **Chat-window TUI** — Right-aligned user bubbles, left-aligned Entropy cards, syntax-highlighted code blocks, colored `+`/`-` unified diffs, live streaming `bash` output, read-only **Plan mode** (`Shift+Tab` / `/plan`), filterable model/provider modals, **Pi-style tree-view `/sessions` navigator**, collapsible reasoning (`Ctrl+T`), expandable tool cards (`Ctrl+E`), Pi-style mid-turn steering & follow-ups, file checkpoints (`/undo`, `Esc×2` `/rewind`), chat branching (`/fork`), and `--inline` / `Alt+R` native scrollback.
 - **Live autocomplete** — `/` slash-command & argument autosuggest (including discovered `SKILL.md` skills and provider presets) and `@file` fuzzy workspace path autocomplete.
 - **Built-in Git & GitHub workflow** — Header branch/dirty badge plus `/diff`, `/commit [msg]` (with AI commit-message drafting), `/push`, `/pr [--draft] [title]`, and `/git`.
-- **Extensible** — Persistent `~/.config/entropy/config.toml` + `.entropy/config.toml`, stdio **MCP servers** (`[mcp.<name>]`), user-defined **custom tools** (`[[tools]]`), `AGENTS.md` / `CLAUDE.md` / `.entropy/SYSTEM.md`, `SKILL.md` skills, and multimodal image attachments (`/attach`, `--image`).
+- **Extensible** — Persistent `~/.config/entropy/config.toml` + `.entropy/config.toml`, parallel stdio & Streamable HTTP **MCP servers** (`[mcp.<name>]`), user-defined **custom tools** (`[[tools]]`), `AGENTS.md` / `CLAUDE.md` / `.entropy/SYSTEM.md`, `SKILL.md` skills, and multimodal image attachments (`/attach`, `--image`).
 
 See [COMPARISON.md](COMPARISON.md) for a detailed comparison with **Pi**, **OpenCode**, and **Codex CLI**.
 

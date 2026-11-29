@@ -158,16 +158,70 @@ impl SubagentConfig {
     }
 }
 
-/// Configuration for one stdio Model Context Protocol (MCP) server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Configuration for one Model Context Protocol (MCP) server — either local stdio (`command`)
+/// or remote Streamable HTTP (`url`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
+    /// Executable command for stdio MCP transport (omit when using `url`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Endpoint URL for MCP Streamable HTTP transport (e.g. `"https://mcp.example.com/mcp"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional custom HTTP headers sent on Streamable HTTP MCP requests.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Optional raw bearer token for Streamable HTTP MCP servers (prefer `bearer_token_env`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token: Option<String>,
+    /// Environment variable holding a bearer token for Streamable HTTP MCP servers (safe to commit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer_token_env: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl McpServerConfig {
+    /// True when this server uses Streamable HTTP transport (`url` is set).
+    pub fn is_http(&self) -> bool {
+        self.url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    }
+
+    /// Human-readable target label (URL for Streamable HTTP, executable for stdio).
+    pub fn target_display(&self) -> String {
+        if let Some(url) = self.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            url.to_string()
+        } else {
+            self.command.clone()
+        }
+    }
+
+    /// Resolves the bearer token from `bearer_token` or `bearer_token_env`, if configured.
+    pub fn resolved_bearer_token(&self) -> Option<String> {
+        if let Some(raw) = self
+            .bearer_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(raw.to_string());
+        }
+        let env_name = self
+            .bearer_token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        std::env::var(env_name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
 }
 
 /// Configuration for one user-defined custom command tool exposed to the model.
@@ -663,6 +717,11 @@ deny_commands = ["kubectl delete"]
 command = "npx"
 args = ["-y", "@example/docs-mcp"]
 
+[mcp.remote]
+url = "https://mcp.example.com/mcp"
+bearer_token_env = "REMOTE_MCP_TOKEN"
+headers = { "X-Team" = "core" }
+
 [[tools]]
 name = "lint"
 description = "Run clippy"
@@ -678,7 +737,11 @@ command = "rustfmt {{path}}"
         assert_eq!(cfg.model.as_deref(), Some("gemma-4"));
         assert_eq!(cfg.approval_policy(), Some(ApprovalPolicy::Commands));
         assert_eq!(cfg.profiles.len(), 2);
-        assert_eq!(cfg.mcp.len(), 1);
+        assert_eq!(cfg.mcp.len(), 2);
+        assert!(cfg.mcp["remote"].is_http());
+        assert_eq!(cfg.mcp["remote"].target_display(), "https://mcp.example.com/mcp");
+        assert_eq!(cfg.mcp["remote"].headers.get("X-Team").map(String::as_str), Some("core"));
+        assert!(!cfg.mcp["docs"].is_http());
         assert_eq!(cfg.tools.len(), 1);
         assert_eq!(cfg.hooks.len(), 1);
         assert_eq!(cfg.hooks[0].command, "rustfmt {{path}}");
