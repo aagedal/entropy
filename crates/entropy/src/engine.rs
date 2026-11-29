@@ -9,18 +9,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use futures_util::future::join_all;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::approval::{ApprovalDecision, ApprovalRules};
-use crate::chat::{Chat, ChatStore};
+use crate::chat::{Chat, ChatStore, interrupted_tool_receipt};
 use crate::context::{self, CompactionPlan, ContextBudget, TokenCalibrator};
 use crate::hooks::{HookEvent, HookRunner, PreToolHookOutcome};
 use crate::models::ReasoningEffort;
 use crate::tools::{
-    FileReadTracker, Kind, OutputCallback, ToolProvider, Workspace, inline_output_cap, kind,
-    offload_if_large,
+    FileReadTracker, Kind, OutputCallback, ReplayPolicy, ToolProvider, Workspace,
+    inline_output_cap, kind, offload_if_large, replay_policy,
 };
 
 /// Model replies in one turn before the agent pauses and hands back to the user.
@@ -62,6 +62,61 @@ impl ApprovalPolicy {
     }
 }
 
+/// Per-turn (or cumulative session) latency, throughput, token, and estimated cost telemetry.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnMetrics {
+    pub steps: usize,
+    pub tool_calls: usize,
+    pub elapsed_ms: u64,
+    pub llm_ms: u64,
+    pub tool_ms: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+}
+
+impl TurnMetrics {
+    /// Average generation throughput (`completion_tokens / llm_seconds`), when known.
+    pub fn tokens_per_sec(&self) -> Option<f64> {
+        if self.completion_tokens == 0 || self.llm_ms == 0 {
+            return None;
+        }
+        Some((self.completion_tokens as f64) / (self.llm_ms as f64 / 1_000.0))
+    }
+
+    /// Percentage of prompt tokens served from cache across this turn/session.
+    pub fn cache_hit_percent(&self) -> Option<u64> {
+        if self.prompt_tokens > 0 && self.cached_tokens > 0 {
+            Some(
+                ((self.cached_tokens.min(self.prompt_tokens) as f64 / self.prompt_tokens as f64)
+                    * 100.0)
+                    .round() as u64,
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Adds `other` into `self` (used to maintain cumulative session telemetry).
+    pub fn accumulate(&mut self, other: &Self) {
+        self.steps = self.steps.saturating_add(other.steps);
+        self.tool_calls = self.tool_calls.saturating_add(other.tool_calls);
+        self.elapsed_ms = self.elapsed_ms.saturating_add(other.elapsed_ms);
+        self.llm_ms = self.llm_ms.saturating_add(other.llm_ms);
+        self.tool_ms = self.tool_ms.saturating_add(other.tool_ms);
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self.completion_tokens.saturating_add(other.completion_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
+        if let Some(cost) = other.estimated_cost_usd {
+            self.estimated_cost_usd = Some(self.estimated_cost_usd.unwrap_or(0.0) + cost);
+        }
+    }
+}
+
 /// Events emitted by the harness during a turn.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -90,6 +145,8 @@ pub enum HarnessEvent {
         #[serde(default)]
         estimated: bool,
     },
+    /// Per-turn latency, token, and estimated cost breakdown emitted when a turn completes.
+    Metrics { chat: String, metrics: TurnMetrics },
     /// Informational status notice (e.g. automatic compaction or mid-turn steering applied).
     Notice { chat: String, text: String },
     /// Turn started or ended.
@@ -102,7 +159,7 @@ pub trait EventSink: Send + Sync {
 }
 
 /// A parsed tool call from the model.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -183,13 +240,19 @@ struct RunningTurn {
     follow_up_tx: mpsc::UnboundedSender<Value>,
 }
 
+struct PendingApprovalEntry {
+    chat: String,
+    call: ToolCall,
+    tx: oneshot::Sender<bool>,
+}
+
 /// Manages active turns, cancellation, Pi-style mid-turn steering, queued follow-ups,
 /// per-subagent cancellation, and tool approvals (including dynamic session allowlists).
 #[derive(Default)]
 pub struct SessionManager {
     running: Mutex<HashMap<String, RunningTurn>>,
     deleted: Mutex<HashSet<String>>,
-    approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
     subagent_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     session_allow_prefixes: Mutex<Vec<String>>,
     session_allow_tools: Mutex<Vec<String>>,
@@ -331,9 +394,20 @@ impl SessionManager {
     }
 
     pub fn answer(&self, chat: &str, call: &str, allow: bool) {
-        if let Some(answer) = self.approvals.lock().unwrap().remove(&format!("{chat}:{call}")) {
-            let _ = answer.send(allow);
+        if let Some(entry) = self.approvals.lock().unwrap().remove(&format!("{chat}:{call}")) {
+            let _ = entry.tx.send(allow);
         }
+    }
+
+    /// Returns any tool calls currently awaiting interactive approval for `chat`.
+    pub fn pending_approvals(&self, chat: &str) -> Vec<ToolCall> {
+        self.approvals
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.chat == chat)
+            .map(|entry| entry.call.clone())
+            .collect()
     }
 
     /// Grants a session-scoped `bash` command prefix override (e.g. `"cargo fmt"`, `"git add"`).
@@ -400,7 +474,14 @@ impl SessionManager {
     ) -> bool {
         let (answer, answered) = oneshot::channel();
         let key = format!("{chat}:{}", call.id);
-        self.approvals.lock().unwrap().insert(key.clone(), answer);
+        self.approvals.lock().unwrap().insert(
+            key.clone(),
+            PendingApprovalEntry {
+                chat: chat.to_string(),
+                call: call.clone(),
+                tx: answer,
+            },
+        );
         sink.emit(HarnessEvent::Approval {
             chat: chat.to_string(),
             call: call.id.clone(),
@@ -529,6 +610,130 @@ pub async fn run_turn(
     let mut calibrator = TokenCalibrator::default();
     let mut doom_guard = DoomLoopGuard::default();
     let mut truncation_recovered = false;
+    let turn_started = Instant::now();
+    let mut total_llm_ms: u64 = 0;
+    let mut total_tool_ms: u64 = 0;
+    let mut turn_steps: usize = 0;
+    let mut turn_tool_calls: usize = 0;
+    let mut turn_prompt_tokens: u64 = 0;
+    let mut turn_completion_tokens: u64 = 0;
+    let mut turn_cached_tokens: u64 = 0;
+    let mut turn_cache_write_tokens: u64 = 0;
+
+    // Pi-Durable-style crash recovery: reconcile any orphaned sub-agent statuses and unanswered
+    // assistant `tool_calls` left behind by an earlier unexpected process termination.
+    // - If dangling calls sit strictly at the tail (resuming an interrupted turn directly),
+    //   `ReplayPolicy::Safe` calls are re-executed transparently while `ReplayPolicy::Unsafe`
+    //   calls receive explicit interrupted receipts (never blindly replayed).
+    // - If dangling calls precede a newer user message, all missing receipts are inserted
+    //   in-place right after the interrupted assistant turn so every wire adapter stays valid.
+    let orphaned_subagents = cfg.store.reconcile_orphaned_subagents(&chat.project, &chat.id);
+    let dangling = chat.dangling_tool_calls();
+    if !dangling.is_empty() {
+        let all_at_tail = dangling.iter().all(|d| d.at_tail);
+        if all_at_tail {
+            let mut replayed = 0usize;
+            let mut interrupted_unsafe = 0usize;
+            let mut interrupted_other = 0usize;
+            for item in dangling {
+                let policy = replay_policy_for_call(&item.call.name, &cfg);
+                let can_replay = policy == ReplayPolicy::Safe
+                    && !*stopped.borrow()
+                    && !call_needs_approval(&item.call.name, &cfg);
+                let content = if can_replay {
+                    let call_path = extract_tool_path(&item.call.arguments);
+                    if let Some(hooks) = &cfg.hooks
+                        && hooks.has_event(HookEvent::PreTool)
+                        && let PreToolHookOutcome::Block { reason } = hooks
+                            .run_pre_tool(&item.call.name, call_path.as_deref(), stopped.clone())
+                            .await
+                    {
+                        interrupted_other += 1;
+                        format!("Error: Blocked by hook ({reason})")
+                    } else {
+                        replayed += 1;
+                        let t0 = Instant::now();
+                        let out = execute_readonly_call(
+                            &cfg,
+                            sink.clone(),
+                            &chat.id,
+                            &item.call,
+                            inline_cap,
+                            stopped.clone(),
+                        )
+                        .await;
+                        total_tool_ms += t0.elapsed().as_millis() as u64;
+                        out
+                    }
+                } else {
+                    if policy == ReplayPolicy::Unsafe {
+                        interrupted_unsafe += 1;
+                    } else {
+                        interrupted_other += 1;
+                    }
+                    interrupted_tool_receipt(&item.call.name, policy)
+                };
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({ "role": "tool", "tool_call_id": item.call.id, "content": content }),
+                )?;
+            }
+            let mut parts = Vec::new();
+            if replayed > 0 {
+                parts.push(format!(
+                    "replayed {replayed} read-only call{}",
+                    if replayed == 1 { "" } else { "s" }
+                ));
+            }
+            let marked = interrupted_unsafe + interrupted_other;
+            if marked > 0 {
+                parts.push(format!(
+                    "marked {marked} interrupted call{}",
+                    if marked == 1 { "" } else { "s" }
+                ));
+            }
+            if !parts.is_empty() {
+                tracing::info!(
+                    chat = %chat.id,
+                    phase = "reconcile_tail",
+                    replayed,
+                    interrupted_unsafe,
+                    orphaned_subagents,
+                    "recovered interrupted turn"
+                );
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!("Recovered interrupted turn: {}.", parts.join(", ")),
+                });
+            }
+        } else {
+            let report = chat.reconcile_interrupted_with(|name| replay_policy_for_call(name, &cfg));
+            if report.repaired_calls > 0 {
+                if !sessions.is_deleted(&chat.id) {
+                    cfg.store.save(chat)?;
+                }
+                tracing::info!(
+                    chat = %chat.id,
+                    phase = "reconcile_history",
+                    repaired_calls = report.repaired_calls,
+                    interrupted_unsafe = report.interrupted_unsafe_calls,
+                    orphaned_subagents,
+                    "reconciled interrupted tool calls in transcript"
+                );
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!(
+                        "Reconciled {} interrupted tool call{} from an earlier session.",
+                        report.repaired_calls,
+                        if report.repaired_calls == 1 { "" } else { "s" }
+                    ),
+                });
+            }
+        }
+    }
 
     for step in 0..cfg.max_steps {
         if *stopped.borrow() {
@@ -605,6 +810,7 @@ pub async fn run_turn(
             estimated: true,
         });
 
+        let llm_started = Instant::now();
         let reply = {
             let mut overflow_recovered = false;
             loop {
@@ -732,9 +938,28 @@ pub async fn run_turn(
             }
         };
 
+        let llm_ms = llm_started.elapsed().as_millis() as u64;
+        total_llm_ms += llm_ms;
+        turn_steps += 1;
+        turn_tool_calls += reply.calls.len();
+        tracing::debug!(
+            chat = %chat.id,
+            phase = "llm_stream",
+            step,
+            llm_ms,
+            tool_calls = reply.calls.len(),
+            prompt_tokens = reply.usage.map(|u| u.prompt_tokens).unwrap_or(0),
+            cached_tokens = reply.usage.map(|u| u.cached_tokens).unwrap_or(0),
+            "completed model step"
+        );
+
         if let Some(usage) = reply.usage {
             calibrator.record(raw_sent_est, usage.prompt_tokens);
             last_reported_prompt_tokens = Some(usage.total_tokens);
+            turn_prompt_tokens = turn_prompt_tokens.saturating_add(usage.prompt_tokens);
+            turn_completion_tokens = turn_completion_tokens.saturating_add(usage.completion_tokens);
+            turn_cached_tokens = turn_cached_tokens.saturating_add(usage.cached_tokens);
+            turn_cache_write_tokens = turn_cache_write_tokens.saturating_add(usage.cache_write_tokens);
             sink.emit(HarnessEvent::Usage {
                 chat: chat.id.clone(),
                 used: usage.total_tokens,
@@ -889,6 +1114,41 @@ pub async fn run_turn(
                     });
                 }
             }
+            let elapsed_ms = turn_started.elapsed().as_millis() as u64;
+            let estimated_cost_usd = crate::models::estimate_cost_usd(
+                &cfg.endpoint.model,
+                &cfg.endpoint.completions_url,
+                turn_prompt_tokens,
+                turn_completion_tokens,
+                turn_cached_tokens,
+                turn_cache_write_tokens,
+            );
+            let metrics = TurnMetrics {
+                steps: turn_steps,
+                tool_calls: turn_tool_calls,
+                elapsed_ms,
+                llm_ms: total_llm_ms,
+                tool_ms: total_tool_ms,
+                prompt_tokens: turn_prompt_tokens,
+                completion_tokens: turn_completion_tokens,
+                cached_tokens: turn_cached_tokens,
+                cache_write_tokens: turn_cache_write_tokens,
+                estimated_cost_usd,
+            };
+            tracing::info!(
+                chat = %chat.id,
+                phase = "turn_complete",
+                steps = metrics.steps,
+                elapsed_ms = metrics.elapsed_ms,
+                llm_ms = metrics.llm_ms,
+                tool_ms = metrics.tool_ms,
+                estimated_cost_usd = metrics.estimated_cost_usd,
+                "finished turn"
+            );
+            sink.emit(HarnessEvent::Metrics {
+                chat: chat.id.clone(),
+                metrics,
+            });
             return Ok(());
         }
 
@@ -896,6 +1156,7 @@ pub async fn run_turn(
         // `join_all` (preserving deterministic result order); mutating/approval calls execute
         // sequentially. Contiguous `edit`/`write` calls batch their `post-edit` hooks and
         // `post_edit_check` so project-wide checkers run ONCE per edit batch.
+        let tool_batch_started = Instant::now();
         let mut pending_steers: Vec<Value> = Vec::new();
         let mut pending_edited_paths: Vec<String> = Vec::new();
         let mut idx = 0usize;
@@ -1149,9 +1410,39 @@ pub async fn run_turn(
         for steer_msg in pending_steers {
             append_and_save(sessions, sink.as_ref(), &cfg.store, chat, steer_msg)?;
         }
+        let batch_ms = tool_batch_started.elapsed().as_millis() as u64;
+        total_tool_ms += batch_ms;
+        tracing::debug!(
+            chat = %chat.id,
+            phase = "tool_batch",
+            step,
+            tool_calls = total_calls,
+            tool_ms = batch_ms,
+            "completed tool batch"
+        );
     }
 
     bail!("The agent took {} steps without finishing; send a message to let it continue.", cfg.max_steps)
+}
+
+fn replay_policy_for_call(name: &str, cfg: &TurnConfig) -> ReplayPolicy {
+    if name == "subagent" && cfg.subagents.is_some() {
+        return ReplayPolicy::Safe;
+    }
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(name)) {
+        return provider.replay_policy(name);
+    }
+    replay_policy(name)
+}
+
+fn call_needs_approval(name: &str, cfg: &TurnConfig) -> bool {
+    if name == "subagent" && cfg.subagents.is_some() {
+        return false;
+    }
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(name)) {
+        return provider.needs_approval(name, cfg.approvals);
+    }
+    cfg.approvals.asks(name)
 }
 
 fn extract_tool_path(raw_args: &str) -> Option<String> {
@@ -2852,5 +3143,201 @@ mod tests {
         assert!(bodies[1].contains("cut off at the token limit"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_turn_replays_safe_tail_calls_and_marks_unsafe_calls_interrupted() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-tail-recovery-{}-{}",
+            std::process::id(),
+            crate::chat::now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.txt"), "hello durable world\n").unwrap();
+
+        let bash_marker = dir.join("bash-should-not-run.txt");
+        let step1 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Resumed cleanly after reading hello.txt.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+        let (url, captured) =
+            spawn_engine_mock_sse_at("/v1/chat/completions", vec![step1]).await;
+
+        let store = ChatStore::at(dir.join("chats"));
+        let mut chat = Chat::new("p1");
+        // Simulate a crash right after the model requested both a Safe (`read`) and Unsafe (`bash`) call.
+        chat.messages = vec![
+            json!({"role": "user", "content": "read hello.txt and run a command"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_read",
+                        "type": "function",
+                        "function": { "name": "read", "arguments": r#"{"path":"hello.txt"}"# }
+                    },
+                    {
+                        "id": "call_bash",
+                        "type": "function",
+                        "function": { "name": "bash", "arguments": format!(r#"{{"command":"touch {}"}}"#, bash_marker.display()) }
+                    }
+                ]
+            }),
+        ];
+        store.save(&mut chat).unwrap();
+
+        let sessions = SessionManager::new();
+        let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+        let runner = Arc::new(crate::tools::LocalShellRunner::new(&dir));
+        let ws = Workspace::new(
+            &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+            Some(runner),
+            true,
+        )
+        .unwrap();
+        let cfg = TurnConfig {
+            store,
+            endpoint: ModelEndpoint::new(url, "", "local-12b", 16_384),
+            system_prompt: "sys".into(),
+            workspace: ws,
+            approvals: ApprovalPolicy::Never,
+            approval_rules: ApprovalRules::default(),
+            non_interactive: true,
+            subagents: None,
+            extra_tools: Vec::new(),
+            hooks: None,
+            max_steps: 4,
+        };
+
+        run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+            .await
+            .unwrap();
+        sessions.end_turn(&chat.id);
+
+        // `read` was replayed automatically; `bash` was NEVER re-executed!
+        assert!(!bash_marker.exists(), "unsafe bash call must not be replayed on recovery");
+        assert!(chat.dangling_tool_calls().is_empty());
+        assert_eq!(chat.messages[2]["tool_call_id"], "call_read");
+        assert!(chat.messages[2]["content"].as_str().unwrap().contains("hello durable world"));
+        assert_eq!(chat.messages[3]["tool_call_id"], "call_bash");
+        assert!(chat.messages[3]["content"].as_str().unwrap().contains("may have partially executed"));
+        assert_eq!(
+            chat.messages.last().unwrap()["content"].as_str(),
+            Some("Resumed cleanly after reading hello.txt.")
+        );
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("hello durable world"));
+        assert!(bodies[0].contains("may have partially executed"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_turn_reconciles_historical_dangling_calls_before_new_user_prompt() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-history-recovery-{}-{}",
+            std::process::id(),
+            crate::chat::now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let step1 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Got it, moving on.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+        let (url, captured) =
+            spawn_engine_mock_sse_at("/v1/chat/completions", vec![step1]).await;
+
+        let store = ChatStore::at(dir.join("chats"));
+        let mut chat = Chat::new("p1");
+        // Crash happened mid-edit, then user opened the session and sent a new prompt.
+        chat.messages = vec![
+            json!({"role": "user", "content": "edit a.rs"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_edit", "type": "function", "function": {"name": "edit", "arguments": "{}"}}
+                ]
+            }),
+            json!({"role": "user", "content": "never mind, just summarize"}),
+        ];
+        store.save(&mut chat).unwrap();
+
+        let sessions = SessionManager::new();
+        let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+        let ws = Workspace::new(
+            &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+            None,
+            false,
+        )
+        .unwrap();
+        let cfg = TurnConfig {
+            store,
+            endpoint: ModelEndpoint::new(url, "", "local-12b", 16_384),
+            system_prompt: "sys".into(),
+            workspace: ws,
+            approvals: ApprovalPolicy::Never,
+            approval_rules: ApprovalRules::default(),
+            non_interactive: true,
+            subagents: None,
+            extra_tools: Vec::new(),
+            hooks: None,
+            max_steps: 4,
+        };
+
+        run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+            .await
+            .unwrap();
+        sessions.end_turn(&chat.id);
+
+        assert!(chat.dangling_tool_calls().is_empty());
+        assert_eq!(chat.messages[2]["role"], "tool");
+        assert_eq!(chat.messages[2]["tool_call_id"], "call_edit");
+        assert_eq!(chat.messages[3]["role"], "user");
+        assert_eq!(chat.messages[4]["content"].as_str(), Some("Got it, moving on."));
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].contains("call_edit"));
+        assert!(bodies[0].contains("may have partially executed"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_metrics_accumulates_throughput_cache_and_cost() {
+        let m1 = TurnMetrics {
+            steps: 2,
+            tool_calls: 1,
+            elapsed_ms: 2_500,
+            llm_ms: 2_000,
+            tool_ms: 500,
+            prompt_tokens: 4_000,
+            completion_tokens: 100,
+            cached_tokens: 3_000,
+            cache_write_tokens: 0,
+            estimated_cost_usd: Some(0.012),
+        };
+        assert!((m1.tokens_per_sec().unwrap() - 50.0).abs() < 1e-6);
+        assert_eq!(m1.cache_hit_percent(), Some(75));
+
+        let mut session = TurnMetrics::default();
+        session.accumulate(&m1);
+        session.accumulate(&TurnMetrics {
+            steps: 1,
+            tool_calls: 0,
+            elapsed_ms: 1_000,
+            llm_ms: 1_000,
+            tool_ms: 0,
+            prompt_tokens: 6_000,
+            completion_tokens: 200,
+            cached_tokens: 5_000,
+            cache_write_tokens: 0,
+            estimated_cost_usd: Some(0.008),
+        });
+        assert_eq!(session.steps, 3);
+        assert_eq!(session.llm_ms, 3_000);
+        assert_eq!(session.tool_ms, 500);
+        assert_eq!(session.cache_hit_percent(), Some(80));
+        assert!((session.tokens_per_sec().unwrap() - 100.0).abs() < 1e-6);
+        assert!((session.estimated_cost_usd.unwrap() - 0.020).abs() < 1e-6);
     }
 }

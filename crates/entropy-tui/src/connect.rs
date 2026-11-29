@@ -59,10 +59,18 @@ impl ConnectionSpec {
                 .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|s| !s.trim().is_empty()))
                 .or_else(|| config.api_key.clone());
             let model = cli_model.or_else(|| config.model.clone());
-            let wire = if raw_url.trim().trim_end_matches('/').ends_with("/messages") {
+            let lower_url = raw_url.trim().trim_end_matches('/').to_ascii_lowercase();
+            let path_url = lower_url.split('?').next().unwrap_or(&lower_url);
+            let wire = if path_url.ends_with("/messages") {
                 Some(WireProtocol::AnthropicMessages)
-            } else if raw_url.trim().trim_end_matches('/').ends_with("/responses") {
+            } else if path_url.ends_with("/responses") {
                 Some(WireProtocol::OpenAiResponses)
+            } else if path_url.ends_with(":streamgeneratecontent")
+                || path_url.ends_with(":generatecontent")
+                || (path_url.contains("generativelanguage.googleapis.com")
+                    && !path_url.contains("/openai"))
+            {
+                Some(WireProtocol::GoogleGenAi)
             } else {
                 config.wire.or_else(|| preset.map(|p| p.wire))
             };
@@ -213,10 +221,18 @@ impl ConnectionSpec {
                 .and_then(|env| std::env::var(env).ok())
                 .filter(|s| !s.trim().is_empty())
         });
-        let wire = if raw.trim().trim_end_matches('/').ends_with("/messages") {
+        let lower_raw = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+        let path_raw = lower_raw.split('?').next().unwrap_or(&lower_raw);
+        let wire = if path_raw.ends_with("/messages") {
             Some(WireProtocol::AnthropicMessages)
-        } else if raw.trim().trim_end_matches('/').ends_with("/responses") {
+        } else if path_raw.ends_with("/responses") {
             Some(WireProtocol::OpenAiResponses)
+        } else if path_raw.ends_with(":streamgeneratecontent")
+            || path_raw.ends_with(":generatecontent")
+            || (path_raw.contains("generativelanguage.googleapis.com")
+                && !path_raw.contains("/openai"))
+        {
+            Some(WireProtocol::GoogleGenAi)
         } else {
             preset.map(|p| p.wire)
         };

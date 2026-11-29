@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::approval::ApprovalRules;
 use crate::engine::{ApprovalPolicy, ModelEndpoint};
 use crate::hooks::HookConfig;
+use crate::lsp::LspServerConfig;
 use crate::models::{
     ReasoningEffort, WireProtocol, endpoint_url, find_provider_preset, infer_context_window,
     normalize_base_url,
@@ -292,6 +293,9 @@ pub struct EntropyConfig {
     /// Named stdio MCP servers (`[mcp.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: BTreeMap<String, McpServerConfig>,
+    /// Named stdio LSP diagnostics servers (`[lsp.<name>]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lsp: BTreeMap<String, LspServerConfig>,
     /// Custom user-defined tools (`[[tools]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<CustomToolConfig>,
@@ -416,6 +420,9 @@ impl EntropyConfig {
         }
         for (k, v) in other.mcp {
             self.mcp.insert(k, v);
+        }
+        for (k, v) in other.lsp {
+            self.lsp.insert(k, v);
         }
         for tool in other.tools {
             if let Some(existing) = self.tools.iter_mut().find(|t| t.name == tool.name) {
