@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::approval::{ApprovalDecision, ApprovalRules};
 use crate::chat::{Chat, ChatStore};
-use crate::context::{self, ContextBudget};
+use crate::context::{self, CompactionPlan, ContextBudget, TokenCalibrator};
 use crate::hooks::{HookEvent, HookRunner, PreToolHookOutcome};
 use crate::models::ReasoningEffort;
 use crate::tools::{
@@ -519,9 +519,10 @@ pub async fn run_turn(
     let system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
     let wire = cfg.endpoint.wire_protocol();
-    let budget = ContextBudget::for_window(cfg.endpoint.context_window);
+    let budget = ContextBudget::for_window_and_wire(cfg.endpoint.context_window, wire);
     let inline_cap = inline_output_cap(cfg.endpoint.context_window);
     let mut last_reported_prompt_tokens: Option<u64> = None;
+    let mut calibrator = TokenCalibrator::default();
     let mut doom_guard = DoomLoopGuard::default();
 
     for _ in 0..cfg.max_steps {
@@ -532,33 +533,9 @@ pub async fn run_turn(
         // Drain any Pi-style mid-turn steering messages queued before this step.
         drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
 
-        // Check context usage and auto-compact if crossing the compaction threshold.
+        // Build active request history and apply Stage 1 KV-cache-friendly pruning epochs FIRST
+        // so already-pruned tool outputs are never double-counted toward Stage 2 compaction.
         let mut active = context::active_messages_for_wire(chat, wire);
-        let est_before = context::estimate_request_tokens(&system, &active, &tools);
-        let effective_used = last_reported_prompt_tokens.map_or(est_before, |r| r.max(est_before));
-
-        if effective_used >= budget.compact_threshold()
-            && let Some(split) = context::compaction_split_index(chat, budget.keep_recent_messages)
-            && let Ok(summary) = run_compaction_summary(&client, &cfg.endpoint, chat, split).await
-        {
-            chat.set_compaction(split, summary);
-            if !sessions.is_deleted(&chat.id) {
-                cfg.store.save(chat)?;
-            }
-            active = context::active_messages_for_wire(chat, wire);
-            let est_after = context::estimate_request_tokens(&system, &active, &tools);
-            sink.emit(HarnessEvent::Notice {
-                chat: chat.id.clone(),
-                text: format!(
-                    "Compacted earlier turns to keep context lean (~{}k → ~{}k tokens).",
-                    effective_used.div_ceil(1_000),
-                    est_after.div_ceil(1_000)
-                ),
-            });
-        }
-
-        // Stage 1 KV-cache-friendly discrete pruning epochs with hysteresis, persisted on `chat`
-        // so prefixes remain byte-for-byte identical across consecutive user turns.
         let prune_report = context::apply_pruning_epoch(
             &system,
             &mut active,
@@ -566,7 +543,52 @@ pub async fn run_turn(
             &budget,
             &mut chat.prune_state,
         );
-        let est_now = context::estimate_request_tokens(&system, &active, &tools);
+        if prune_report.epoch_triggered {
+            // A fresh pruning epoch shrank the outgoing prompt; discard the stale pre-prune server total.
+            last_reported_prompt_tokens = None;
+            if !sessions.is_deleted(&chat.id) {
+                let _ = cfg.store.save(chat);
+            }
+            tracing::debug!(
+                chat = %chat.id,
+                epoch = prune_report.epoch,
+                newly_pruned = prune_report.newly_pruned,
+                "triggered Stage 1 pruning epoch"
+            );
+        }
+
+        // Stage 2: only auto-compact if context STILL crosses the compaction threshold after Stage 1 pruning.
+        let mut raw_sent_est = context::estimate_request_tokens(&system, &active, &tools);
+        let mut est_now = calibrator.adjust(raw_sent_est);
+        let effective_used = last_reported_prompt_tokens.map_or(est_now, |r| r.max(est_now));
+
+        if effective_used >= budget.compact_threshold()
+            && let Some(plan) = context::plan_compaction(chat, budget.keep_recent_tokens, 2)
+            && let Ok(summary) =
+                run_compaction_summary_with_plan(&client, &cfg.endpoint, chat, &plan, None).await
+        {
+            chat.set_compaction_with_files(
+                plan.split_index,
+                summary,
+                plan.read_files,
+                plan.modified_files,
+            );
+            if !sessions.is_deleted(&chat.id) {
+                cfg.store.save(chat)?;
+            }
+            active = context::active_messages_for_wire(chat, wire);
+            raw_sent_est = context::estimate_request_tokens(&system, &active, &tools);
+            est_now = calibrator.adjust(raw_sent_est);
+            sink.emit(HarnessEvent::Notice {
+                chat: chat.id.clone(),
+                text: format!(
+                    "Compacted earlier turns to keep context lean (~{}k → ~{}k tokens).",
+                    effective_used.div_ceil(1_000),
+                    est_now.div_ceil(1_000)
+                ),
+            });
+        }
+
         sink.emit(HarnessEvent::Usage {
             chat: chat.id.clone(),
             used: est_now,
@@ -577,18 +599,6 @@ pub async fn run_turn(
             cache_write: 0,
             estimated: true,
         });
-        if prune_report.epoch_triggered {
-            if !sessions.is_deleted(&chat.id) {
-                let _ = cfg.store.save(chat);
-            }
-            tracing::debug!(
-                chat = %chat.id,
-                epoch = prune_report.epoch,
-                newly_pruned = prune_report.newly_pruned,
-                est_now,
-                "triggered Stage 1 pruning epoch"
-            );
-        }
 
         let reply = {
             let mut overflow_recovered = false;
@@ -641,8 +651,9 @@ pub async fn run_turn(
                             if !sessions.is_deleted(&chat.id) {
                                 let _ = cfg.store.save(chat);
                             }
-                            let est_recovered =
+                            raw_sent_est =
                                 context::estimate_request_tokens(&system, &active, &tools);
+                            let est_recovered = calibrator.adjust(raw_sent_est);
                             sink.emit(HarnessEvent::Usage {
                                 chat: chat.id.clone(),
                                 used: est_recovered,
@@ -663,21 +674,33 @@ pub async fn run_turn(
                             continue;
                         }
                         // 2. Otherwise force an emergency Stage 2 compaction (with deterministic fallback).
-                        if let Some(split) = context::compaction_split_index(chat, 2) {
-                            let summary =
-                                match run_compaction_summary(&client, &cfg.endpoint, chat, split)
-                                    .await
-                                {
-                                    Ok(s) => s,
-                                    Err(_) => context::fallback_extractive_summary(chat, split),
-                                };
-                            chat.set_compaction(split, summary);
+                        let emergency_keep = (budget.keep_recent_tokens / 2).max(1_500);
+                        if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
+                            let summary = match run_compaction_summary_with_plan(
+                                &client,
+                                &cfg.endpoint,
+                                chat,
+                                &plan,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(s) => s,
+                                Err(_) => context::fallback_extractive_summary(chat, plan.split_index),
+                            };
+                            chat.set_compaction_with_files(
+                                plan.split_index,
+                                summary,
+                                plan.read_files,
+                                plan.modified_files,
+                            );
                             if !sessions.is_deleted(&chat.id) {
                                 let _ = cfg.store.save(chat);
                             }
                             active = context::active_messages_for_wire(chat, wire);
-                            let est_recovered =
+                            raw_sent_est =
                                 context::estimate_request_tokens(&system, &active, &tools);
+                            let est_recovered = calibrator.adjust(raw_sent_est);
                             sink.emit(HarnessEvent::Usage {
                                 chat: chat.id.clone(),
                                 used: est_recovered,
@@ -705,6 +728,7 @@ pub async fn run_turn(
         };
 
         if let Some(usage) = reply.usage {
+            calibrator.record(raw_sent_est, usage.prompt_tokens);
             last_reported_prompt_tokens = Some(usage.total_tokens);
             sink.emit(HarnessEvent::Usage {
                 chat: chat.id.clone(),
@@ -1118,23 +1142,52 @@ pub async fn compact_chat(
     chat: &mut Chat,
     keep_recent_messages: usize,
 ) -> anyhow::Result<Option<String>> {
-    let Some(split) = context::compaction_split_index(chat, keep_recent_messages) else {
+    compact_chat_with_focus(store, endpoint, chat, keep_recent_messages, None).await
+}
+
+/// Runs an explicit manual compaction with optional user focus instructions (`/compact <focus>`),
+/// using token-budgeted split-turn planning and cumulative read/modified file tracking.
+pub async fn compact_chat_with_focus(
+    store: &ChatStore,
+    endpoint: &ModelEndpoint,
+    chat: &mut Chat,
+    keep_recent_messages: usize,
+    focus_instructions: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let budget = ContextBudget::for_window_and_wire(endpoint.context_window, endpoint.wire_protocol());
+    let Some(plan) = context::plan_compaction(
+        chat,
+        budget.keep_recent_tokens,
+        keep_recent_messages.max(2),
+    ) else {
         return Ok(None);
     };
     let client = crate::wire::http_client();
-    let summary = run_compaction_summary(&client, endpoint, chat, split).await?;
-    chat.set_compaction(split, summary.clone());
+    let summary =
+        run_compaction_summary_with_plan(&client, endpoint, chat, &plan, focus_instructions).await?;
+    chat.set_compaction_with_files(
+        plan.split_index,
+        summary.clone(),
+        plan.read_files,
+        plan.modified_files,
+    );
     store.save(chat)?;
     Ok(Some(summary))
 }
 
-async fn run_compaction_summary(
+async fn run_compaction_summary_with_plan(
     client: &reqwest::Client,
     endpoint: &ModelEndpoint,
     chat: &Chat,
-    split_index: usize,
+    plan: &CompactionPlan,
+    focus_instructions: Option<&str>,
 ) -> anyhow::Result<String> {
-    let prompt_msgs = context::build_compaction_prompt(chat, split_index);
+    let prompt_msgs = context::build_compaction_prompt_with_options(
+        chat,
+        plan,
+        endpoint.context_window,
+        focus_instructions,
+    );
     let system_prompt = prompt_msgs
         .first()
         .and_then(|m| m["content"].as_str())
@@ -2020,6 +2073,164 @@ mod tests {
 
         // `post-turn` hook ran when the turn finished.
         assert_eq!(std::fs::read_to_string(&turn_log).unwrap().trim(), "done");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn auto_compaction_resets_stale_reported_tokens_and_tracks_files() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("entropy-compact-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "beta\n").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let compaction_calls = Arc::new(AtomicUsize::new(0));
+        let compaction_calls_srv = compaction_calls.clone();
+
+        tokio::spawn(async move {
+            let mut stream_step = 0usize;
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let body_str = header_end
+                    .map(|e| String::from_utf8_lossy(&raw[e..]).to_string())
+                    .unwrap_or_default();
+                let req_json: Value = serde_json::from_str(&body_str).unwrap_or_default();
+                let is_stream = req_json["stream"].as_bool().unwrap_or(false);
+
+                let http = if !is_stream {
+                    compaction_calls_srv.fetch_add(1, Ordering::SeqCst);
+                    let json_body = r#"{"choices":[{"message":{"content":"Compacted summary of earlier work."}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        json_body.len(),
+                        json_body
+                    )
+                } else {
+                    stream_step += 1;
+                    let sse = match stream_step {
+                        1 => concat!(
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                            "{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}",
+                            "]}}]}\n\n",
+                            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":6600,\"completion_tokens\":200,\"total_tokens\":6800}}\n\n",
+                            "data: [DONE]\n\n"
+                        ),
+                        2 => concat!(
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                            "{\"index\":0,\"id\":\"r2\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}",
+                            "]}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        ),
+                        _ => "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\ndata: [DONE]\n\n",
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                };
+                let _ = sock.write_all(http.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let store = ChatStore::at(dir.join("chats"));
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "Inspect notes and edit app.rs"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "h1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"notes.txt"}"#}},
+                    {"id": "h2", "type": "function", "function": {"name": "edit", "arguments": r#"{"path":"app.rs","old_text":"a","new_text":"b"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "h1", "content": "notes content"}),
+            json!({"role": "tool", "tool_call_id": "h2", "content": "Edited app.rs"}),
+            json!({"role": "assistant", "content": "Updated app.rs."}),
+            json!({"role": "user", "content": "Now inspect a.txt and b.txt"}),
+        ];
+        store.save(&mut chat).unwrap();
+
+        let sessions = SessionManager::new();
+        let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+        let ws = Workspace::new(
+            &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+            None,
+            false,
+        )
+        .unwrap();
+
+        let cfg = TurnConfig {
+            store,
+            endpoint: ModelEndpoint::new(
+                format!("http://{addr}/v1/chat/completions"),
+                "",
+                "local-12b",
+                8_000,
+            ),
+            system_prompt: "sys".into(),
+            workspace: ws,
+            approvals: ApprovalPolicy::Never,
+            approval_rules: ApprovalRules::default(),
+            non_interactive: true,
+            subagents: None,
+            extra_tools: Vec::new(),
+            hooks: None,
+            max_steps: 5,
+        };
+
+        run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+            .await
+            .unwrap();
+        sessions.end_turn(&chat.id);
+
+        assert_eq!(
+            compaction_calls.load(Ordering::SeqCst),
+            1,
+            "expected exactly 1 compaction (stale reported tokens must be cleared after compacting)"
+        );
+        let comp = chat.compaction.as_ref().expect("expected compaction checkpoint");
+        assert_eq!(comp.modified_files, vec!["app.rs"]);
+        assert_eq!(comp.read_files, vec!["notes.txt"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -9,13 +9,19 @@
 //!    `/compact`), older turns are summarized into a [`Compaction`] checkpoint preserving goals,
 //!    modified files, decisions, and open tasks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::chat::{Chat, Compaction};
 use crate::models::WireProtocol;
+
+/// Context window threshold above which Entropy switches to large-window / cloud-cache-friendly
+/// ratios (avoiding premature mid-session Stage 1 prefix invalidation on 128k–200k+ models).
+const LARGE_WINDOW_THRESHOLD: u64 = 100_000;
+/// Minimum headroom reserved before auto-compaction on large windows (matches Pi's 16k reserve).
+const LARGE_WINDOW_COMPACT_RESERVE: u64 = 16_384;
 
 /// Thresholds controlling pruning and automatic compaction.
 #[derive(Debug, Clone, Copy)]
@@ -32,20 +38,50 @@ pub struct ContextBudget {
     pub compact_ratio: f32,
     /// Minimum number of most-recent `role: "tool"` messages left verbatim during pruning.
     pub keep_recent_tools: usize,
-    /// Minimum number of trailing messages kept un-compacted during auto-compaction.
+    /// Minimum number of trailing messages kept un-compacted during legacy count-based compaction.
     pub keep_recent_messages: usize,
+    /// Token budget for retained trailing messages during token-budgeted compaction.
+    pub keep_recent_tokens: u64,
 }
 
 impl ContextBudget {
+    /// Builds a window-aware [`ContextBudget`]:
+    /// - Small/medium local windows (`<= 65k` / `< 100k`, primary 12B–40B target):
+    ///   aggressive Stage 1 hysteresis pruning (`65% → 45%`) + compaction at `80%`, keeping
+    ///   smaller models in their peak attention sweet spot and protecting local KV caches.
+    /// - Large windows (`>= 100k`, e.g. large local or 200k cloud models):
+    ///   defers Stage 1 pruning (`82% → 62%`) and compacts at `88%` (or `window - 16k`),
+    ///   avoiding premature cloud prompt-cache invalidation on typical multi-step tasks.
     pub fn for_window(context_window: u64) -> Self {
-        Self {
-            context_window: context_window.max(4_096),
-            prune_ratio: 0.65,
-            prune_target_ratio: 0.45,
-            compact_ratio: 0.80,
-            keep_recent_tools: 4,
-            keep_recent_messages: 6,
+        let window = context_window.max(4_096);
+        let keep_recent_tokens = (window / 4).clamp(2_000, 20_000);
+        if window >= LARGE_WINDOW_THRESHOLD {
+            Self {
+                context_window: window,
+                prune_ratio: 0.82,
+                prune_target_ratio: 0.62,
+                compact_ratio: 0.88,
+                keep_recent_tools: 6,
+                keep_recent_messages: 6,
+                keep_recent_tokens,
+            }
+        } else {
+            Self {
+                context_window: window,
+                prune_ratio: 0.65,
+                prune_target_ratio: 0.45,
+                compact_ratio: 0.80,
+                keep_recent_tools: 4,
+                keep_recent_messages: 6,
+                keep_recent_tokens,
+            }
         }
+    }
+
+    /// Wire-aware variant of [`Self::for_window`]. Cloud prompt-caching protocols on large
+    /// windows (`>= 100k`) use deferred pruning; smaller local windows stay tuned for 12B–40B.
+    pub fn for_window_and_wire(context_window: u64, _wire: WireProtocol) -> Self {
+        Self::for_window(context_window)
     }
 
     pub fn prune_threshold(&self) -> u64 {
@@ -57,7 +93,54 @@ impl ContextBudget {
     }
 
     pub fn compact_threshold(&self) -> u64 {
-        ((self.context_window as f64) * (self.compact_ratio as f64)) as u64
+        let ratio_cap = ((self.context_window as f64) * (self.compact_ratio as f64)) as u64;
+        if self.context_window >= LARGE_WINDOW_THRESHOLD {
+            ratio_cap.min(self.context_window.saturating_sub(LARGE_WINDOW_COMPACT_RESERVE))
+        } else {
+            ratio_cap
+        }
+    }
+}
+
+/// Rolling tokenizer calibration tracker (`actual_prompt_tokens / estimated_tokens`) so local
+/// `chars/4` estimates adapt to Gemma, Qwen, Llama, and Claude tokenizers without extra deps.
+#[derive(Debug, Clone, Copy)]
+pub struct TokenCalibrator {
+    ratio: f64,
+    samples: u32,
+}
+
+impl Default for TokenCalibrator {
+    fn default() -> Self {
+        Self {
+            ratio: 1.0,
+            samples: 0,
+        }
+    }
+}
+
+impl TokenCalibrator {
+    /// Updates the calibration factor from one server-reported `(estimated, actual)` pair.
+    pub fn record(&mut self, estimated: u64, actual_prompt_tokens: u64) {
+        if estimated < 200 || actual_prompt_tokens == 0 {
+            return;
+        }
+        let sample = (actual_prompt_tokens as f64 / estimated as f64).clamp(0.6, 1.6);
+        if self.samples == 0 {
+            self.ratio = sample;
+        } else {
+            self.ratio = 0.6 * self.ratio + 0.4 * sample;
+        }
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    /// Applies the learned tokenizer ratio to a local `chars/4` token estimate.
+    pub fn adjust(&self, estimated: u64) -> u64 {
+        ((estimated as f64) * self.ratio).round() as u64
+    }
+
+    pub fn ratio(&self) -> f64 {
+        self.ratio
     }
 }
 
@@ -193,14 +276,31 @@ pub fn active_messages(chat: &Chat) -> Vec<Value> {
 /// OpenAI-compatible and Responses payloads stripped.
 pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
     match &chat.compaction {
-        Some(Compaction { before_index, summary, .. }) => {
+        Some(Compaction {
+            before_index,
+            summary,
+            read_files,
+            modified_files,
+            ..
+        }) => {
             let start = (*before_index).min(chat.messages.len());
             let mut out = Vec::with_capacity(1 + chat.messages.len().saturating_sub(start));
+            let mut body = format!(
+                "[Conversation summary of earlier turns — continue from here]\n\n{summary}"
+            );
+            if !read_files.is_empty() && !summary.contains("<read_files>") {
+                body.push_str("\n\n<read_files>\n");
+                body.push_str(&read_files.join("\n"));
+                body.push_str("\n</read_files>");
+            }
+            if !modified_files.is_empty() && !summary.contains("<modified_files>") {
+                body.push_str("\n\n<modified_files>\n");
+                body.push_str(&modified_files.join("\n"));
+                body.push_str("\n</modified_files>");
+            }
             out.push(json!({
                 "role": "user",
-                "content": format!(
-                    "[Conversation summary of earlier turns — continue from here]\n\n{summary}"
-                )
+                "content": body
             }));
             out.extend(chat.messages[start..].iter().map(|m| for_model_with_wire(m, wire)));
             out
@@ -212,7 +312,167 @@ pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
 const MIN_PRUNABLE_CHARS: usize = 800;
 const STUB_PREVIEW_CHARS: usize = 160;
 
-fn format_pruned_stub(content: &str) -> String {
+fn is_pruned_stub(content: &str) -> bool {
+    content.starts_with("[Earlier tool output pruned")
+        || content.starts_with("[Pruned tool output:")
+}
+
+#[derive(Debug, Clone)]
+struct ToolCallMeta {
+    /// Human-readable short description (e.g. `read src/engine.rs:1-200`, `bash "cargo test"`).
+    summary: String,
+    /// Normalized file path touched by `read` / `edit` / `write`, if applicable.
+    file_path: Option<String>,
+    /// True if this call is a `read` (eligible to be marked superseded by a later read/edit/write).
+    is_read: bool,
+    /// Optional `(offset, limit)` range for `read` calls.
+    read_range: Option<(Option<u64>, Option<u64>)>,
+    /// True if this call mutates `file_path` (`edit` or `write`).
+    is_write: bool,
+}
+
+fn build_tool_call_meta_map(messages: &[Value]) -> HashMap<String, ToolCallMeta> {
+    let mut map = HashMap::new();
+    for msg in messages {
+        if msg["role"].as_str() != Some("assistant") {
+            continue;
+        }
+        let Some(calls) = msg["tool_calls"].as_array() else {
+            continue;
+        };
+        for call in calls {
+            let Some(id) = call["id"].as_str() else {
+                continue;
+            };
+            let name = call["function"]["name"].as_str().unwrap_or("tool");
+            let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
+            let parsed = serde_json::from_str::<Value>(raw_args).ok();
+            let path = parsed
+                .as_ref()
+                .and_then(|v| v.get("path").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let meta = match name {
+                "read" => {
+                    let offset = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("offset").and_then(Value::as_u64));
+                    let limit = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("limit").and_then(Value::as_u64));
+                    let range_suffix = match (offset, limit) {
+                        (Some(o), Some(l)) => format!(":{o}-{}", o.saturating_add(l).saturating_sub(1)),
+                        (Some(o), None) => format!(":{o}-"),
+                        (None, Some(l)) => format!(":1-{l}"),
+                        (None, None) => String::new(),
+                    };
+                    let target = path.as_deref().unwrap_or("?");
+                    ToolCallMeta {
+                        summary: format!("read {target}{range_suffix}"),
+                        file_path: path,
+                        is_read: true,
+                        read_range: Some((offset, limit)),
+                        is_write: false,
+                    }
+                }
+                "edit" | "write" => {
+                    let target = path.as_deref().unwrap_or("?");
+                    ToolCallMeta {
+                        summary: format!("{name} {target}"),
+                        file_path: path,
+                        is_read: false,
+                        read_range: None,
+                        is_write: true,
+                    }
+                }
+                "grep" => {
+                    let pattern = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("pattern").and_then(Value::as_str))
+                        .unwrap_or("");
+                    let pat_clip: String = pattern.chars().take(40).collect();
+                    let summary = match path.as_deref() {
+                        Some(p) => format!("grep {pat_clip:?} in {p}"),
+                        None => format!("grep {pat_clip:?}"),
+                    };
+                    ToolCallMeta {
+                        summary,
+                        file_path: None,
+                        is_read: false,
+                        read_range: None,
+                        is_write: false,
+                    }
+                }
+                "glob" => {
+                    let pattern = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("pattern").and_then(Value::as_str))
+                        .unwrap_or("*");
+                    ToolCallMeta {
+                        summary: format!("glob {pattern}"),
+                        file_path: None,
+                        is_read: false,
+                        read_range: None,
+                        is_write: false,
+                    }
+                }
+                "bash" => {
+                    let cmd = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("command").and_then(Value::as_str))
+                        .unwrap_or("")
+                        .trim();
+                    let cmd_clip: String = cmd.chars().take(60).collect();
+                    ToolCallMeta {
+                        summary: format!("bash {cmd_clip:?}"),
+                        file_path: None,
+                        is_read: false,
+                        read_range: None,
+                        is_write: false,
+                    }
+                }
+                "subagent" => {
+                    let role = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("role").and_then(Value::as_str))
+                        .unwrap_or("research");
+                    ToolCallMeta {
+                        summary: format!("subagent ({role})"),
+                        file_path: None,
+                        is_read: false,
+                        read_range: None,
+                        is_write: false,
+                    }
+                }
+                other => ToolCallMeta {
+                    summary: other.to_string(),
+                    file_path: None,
+                    is_read: false,
+                    read_range: None,
+                    is_write: false,
+                },
+            };
+            map.insert(id.to_string(), meta);
+        }
+    }
+    map
+}
+
+fn extract_offload_path(content: &str) -> Option<&str> {
+    let idx = content.find("saved to ")?;
+    let rest = &content[idx + "saved to ".len()..];
+    let end = rest
+        .find(" — ")
+        .or_else(|| rest.find('\n'))
+        .or_else(|| rest.find(']'))
+        .unwrap_or(rest.len());
+    let path = rest[..end].trim();
+    (!path.is_empty()).then_some(path)
+}
+
+fn format_pruned_stub(meta: Option<&ToolCallMeta>, content: &str) -> String {
     let preview: String = content
         .lines()
         .next()
@@ -220,6 +480,21 @@ fn format_pruned_stub(content: &str) -> String {
         .chars()
         .take(STUB_PREVIEW_CHARS)
         .collect();
+    if let Some(m) = meta {
+        if let Some(offload) = extract_offload_path(content) {
+            return format!(
+                "[Earlier tool output pruned: {} ({} chars; full output at {offload}). Re-run or `read` if needed.]",
+                m.summary,
+                content.len()
+            );
+        }
+        return format!(
+            "[Earlier tool output pruned: {} ({} chars). First line: {:?}. Re-run if needed.]",
+            m.summary,
+            content.len(),
+            preview
+        );
+    }
     format!(
         "[Earlier tool output pruned to save context ({} chars). First line: {:?}. Re-run tool if needed.]",
         content.len(),
@@ -227,13 +502,50 @@ fn format_pruned_stub(content: &str) -> String {
     )
 }
 
+/// Identifies indices of older `read` tool messages whose file/range was superseded by a later
+/// `read` of the same file/range or a later `edit`/`write` of that file.
+fn find_superseded_tool_indices(
+    messages: &[Value],
+    tool_indices: &[usize],
+    call_meta: &HashMap<String, ToolCallMeta>,
+) -> BTreeSet<usize> {
+    let mut superseded = BTreeSet::new();
+    let mut seen_writes: BTreeSet<String> = BTreeSet::new();
+    let mut seen_reads: BTreeSet<(String, Option<u64>, Option<u64>)> = BTreeSet::new();
+
+    for &idx in tool_indices.iter().rev() {
+        let Some(call_id) = messages[idx]["tool_call_id"].as_str() else {
+            continue;
+        };
+        let Some(meta) = call_meta.get(call_id) else {
+            continue;
+        };
+        let Some(path) = meta.file_path.as_ref() else {
+            continue;
+        };
+        if meta.is_write {
+            seen_writes.insert(path.clone());
+        } else if meta.is_read {
+            let (off, lim) = meta.read_range.unwrap_or((None, None));
+            let key = (path.clone(), off, lim);
+            if seen_writes.contains(path) || seen_reads.contains(&key) {
+                superseded.insert(idx);
+            } else {
+                seen_reads.insert(key);
+            }
+        }
+    }
+    superseded
+}
+
 /// Stage 1 (KV-cache-friendly discrete epochs with hysteresis):
 ///
 /// 1. Deterministically re-applies stubs for every `tool_call_id` already pruned in earlier
 ///    epochs so the prompt prefix stays byte-for-byte identical between epochs.
 /// 2. Only triggers a new pruning epoch when estimated tokens cross `budget.prune_threshold()`
-///    (e.g. 65%), batch-pruning eligible older tool outputs down to `budget.prune_target()`
-///    (e.g. 45%) in one shot so subsequent steps enjoy uninterrupted KV-cache prefix hits.
+///    (e.g. 65% on local windows, 82% on >=100k windows), batch-pruning eligible older tool
+///    outputs (superseded file reads first, then oldest-first) down to `budget.prune_target()`
+///    in one shot so subsequent steps enjoy uninterrupted KV-cache prefix hits.
 pub fn apply_pruning_epoch(
     system: &Value,
     messages: &mut [Value],
@@ -241,6 +553,7 @@ pub fn apply_pruning_epoch(
     budget: &ContextBudget,
     state: &mut PruneState,
 ) -> PruneReport {
+    let call_meta = build_tool_call_meta_map(messages);
     let mut total_stubbed = 0usize;
 
     // 1. Deterministically re-apply already-pruned tool outputs so the prefix never drifts.
@@ -256,9 +569,10 @@ pub fn apply_pruning_epoch(
                 continue;
             }
             if let Some(content) = msg["content"].as_str()
-                && !content.starts_with("[Earlier tool output pruned")
+                && !is_pruned_stub(content)
             {
-                msg["content"] = Value::String(format_pruned_stub(content));
+                let stub = format_pruned_stub(call_meta.get(call_id), content);
+                msg["content"] = Value::String(stub);
                 total_stubbed += 1;
             }
         }
@@ -281,18 +595,34 @@ pub fn apply_pruning_epoch(
         .collect();
     let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
     let target = budget.prune_target();
-    let mut newly_pruned = 0usize;
+    let superseded = find_superseded_tool_indices(messages, &tool_indices, &call_meta);
 
+    // Order candidates: superseded reads first (oldest→newest), then remaining older tool outputs (oldest→newest).
+    let mut ordered_candidates: Vec<usize> = Vec::with_capacity(cutoff);
     for &idx in &tool_indices[..cutoff] {
+        if superseded.contains(&idx) {
+            ordered_candidates.push(idx);
+        }
+    }
+    for &idx in &tool_indices[..cutoff] {
+        if !superseded.contains(&idx) {
+            ordered_candidates.push(idx);
+        }
+    }
+
+    let mut newly_pruned = 0usize;
+    for idx in ordered_candidates {
         let Some(content) = messages[idx]["content"].as_str() else {
             continue;
         };
-        if content.len() < MIN_PRUNABLE_CHARS || content.starts_with("[Earlier tool output pruned") {
+        if content.len() < MIN_PRUNABLE_CHARS || is_pruned_stub(content) {
             continue;
         }
-        let stub = format_pruned_stub(content);
-        if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
-            state.pruned_call_ids.insert(call_id.to_string());
+        let call_id = messages[idx]["tool_call_id"].as_str().map(str::to_string);
+        let meta = call_id.as_deref().and_then(|id| call_meta.get(id));
+        let stub = format_pruned_stub(meta, content);
+        if let Some(id) = call_id {
+            state.pruned_call_ids.insert(id);
         }
         messages[idx]["content"] = Value::String(stub);
         newly_pruned += 1;
@@ -331,6 +661,7 @@ pub fn prune_stale_tool_outputs(
 /// Aggressive emergency Stage 1 pruning used when the model server rejects a prompt for exceeding
 /// its real context window. Stubs every large tool output except the single most recent tool reply.
 pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneState) -> usize {
+    let call_meta = build_tool_call_meta_map(messages);
     let tool_indices: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -343,12 +674,14 @@ pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneSta
         let Some(content) = messages[idx]["content"].as_str() else {
             continue;
         };
-        if content.len() < 240 || content.starts_with("[Earlier tool output pruned") {
+        if content.len() < 240 || is_pruned_stub(content) {
             continue;
         }
-        let stub = format_pruned_stub(content);
-        if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
-            state.pruned_call_ids.insert(call_id.to_string());
+        let call_id = messages[idx]["tool_call_id"].as_str().map(str::to_string);
+        let meta = call_id.as_deref().and_then(|id| call_meta.get(id));
+        let stub = format_pruned_stub(meta, content);
+        if let Some(id) = call_id {
+            state.pruned_call_ids.insert(id);
         }
         messages[idx]["content"] = Value::String(stub);
         newly_pruned += 1;
@@ -405,6 +738,156 @@ pub fn fallback_extractive_summary(chat: &Chat, split_index: usize) -> String {
     out
 }
 
+/// Computed compaction cut point, split-turn metadata, and cumulative file operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionPlan {
+    /// Index in `chat.messages` where the retained tail begins (`before_index`).
+    pub split_index: usize,
+    /// True when `split_index` lands inside an in-progress user turn rather than at a `user`
+    /// message boundary.
+    pub is_split_turn: bool,
+    /// Index of the originating `user` message for the active turn when `is_split_turn` is true.
+    pub turn_user_index: Option<usize>,
+    /// Cumulative sorted files read (and not modified) across compacted turns.
+    pub read_files: Vec<String>,
+    /// Cumulative sorted files written or edited across compacted turns.
+    pub modified_files: Vec<String>,
+}
+
+/// Deterministically extracts cumulative `(read_files, modified_files)` from prior compaction
+/// metadata plus `chat.messages[start..split_index]`. Files that were modified are placed only in
+/// `modified_files` so paths aren't duplicated across both lists.
+pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>, Vec<String>) {
+    let mut read_set: BTreeSet<String> = BTreeSet::new();
+    let mut modified_set: BTreeSet<String> = BTreeSet::new();
+    if let Some(prev) = &chat.compaction {
+        read_set.extend(prev.read_files.iter().cloned());
+        modified_set.extend(prev.modified_files.iter().cloned());
+    }
+    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index);
+    let end = split_index.min(chat.messages.len());
+    for msg in &chat.messages[start..end] {
+        if msg["role"].as_str() != Some("assistant") {
+            continue;
+        }
+        let Some(calls) = msg["tool_calls"].as_array() else {
+            continue;
+        };
+        for call in calls {
+            let name = call["function"]["name"].as_str().unwrap_or("");
+            if !matches!(name, "read" | "edit" | "write") {
+                continue;
+            }
+            let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
+            let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
+                continue;
+            };
+            let Some(path) = parsed
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if name == "read" {
+                read_set.insert(path.to_string());
+            } else {
+                modified_set.insert(path.to_string());
+            }
+        }
+    }
+    for path in &modified_set {
+        read_set.remove(path);
+    }
+    (
+        read_set.into_iter().collect(),
+        modified_set.into_iter().collect(),
+    )
+}
+
+/// Chooses a token-budgeted compaction cut point in `chat.messages` keeping roughly
+/// `keep_recent_tokens` (and at least `min_keep_messages` when possible) in the retained tail.
+///
+/// Guarantees:
+/// - Never starts the retained tail on a `role: "tool"` message (preventing orphaned `tool_call_id`s).
+/// - Compacts at least 2 messages (`split_index > start + 1`).
+/// - Detects when the cut lands mid-turn (`is_split_turn`) and locates the originating user message.
+/// - Deterministically computes cumulative `read_files` and `modified_files`.
+pub fn plan_compaction(
+    chat: &Chat,
+    keep_recent_tokens: u64,
+    min_keep_messages: usize,
+) -> Option<CompactionPlan> {
+    let start = chat
+        .compaction
+        .as_ref()
+        .map_or(0, |c| c.before_index)
+        .min(chat.messages.len());
+    let total = chat.messages.len();
+    let active_len = total.saturating_sub(start);
+    if active_len <= 3 {
+        return None;
+    }
+
+    let min_keep = min_keep_messages.max(1).min(active_len.saturating_sub(2));
+    let mut kept_tokens = 0u64;
+    let mut kept_msgs = 0usize;
+    let mut split = total;
+
+    for idx in (start..total).rev() {
+        let msg_tokens = estimate_value_tokens(&chat.messages[idx]);
+        let would_exceed = kept_msgs >= min_keep && kept_tokens.saturating_add(msg_tokens) > keep_recent_tokens;
+        if would_exceed {
+            break;
+        }
+        kept_tokens = kept_tokens.saturating_add(msg_tokens);
+        kept_msgs += 1;
+        split = idx;
+        if kept_msgs >= min_keep && kept_tokens >= keep_recent_tokens {
+            break;
+        }
+    }
+
+    // Never start the retained tail on a `tool` message (which would orphan its `tool_call_id`).
+    while split > start && chat.messages[split]["role"].as_str() == Some("tool") {
+        split -= 1;
+    }
+
+    // If the token budget wanted to keep nearly everything (e.g. emergency compaction on a
+    // tight window or manual `/compact`), fall back to keeping `min_keep` safe trailing messages.
+    if split <= start + 1 {
+        let mut fallback_split = total.saturating_sub(min_keep);
+        while fallback_split > start
+            && chat.messages[fallback_split]["role"].as_str() == Some("tool")
+        {
+            fallback_split -= 1;
+        }
+        if fallback_split <= start + 1 {
+            return None;
+        }
+        split = fallback_split;
+    }
+
+    let is_split_turn = chat.messages[split]["role"].as_str() != Some("user");
+    let turn_user_index = if is_split_turn {
+        (start..split)
+            .rev()
+            .find(|&i| chat.messages[i]["role"].as_str() == Some("user"))
+    } else {
+        None
+    };
+
+    let (read_files, modified_files) = collect_compacted_files(chat, split);
+    Some(CompactionPlan {
+        split_index: split,
+        is_split_turn,
+        turn_user_index,
+        read_files,
+        modified_files,
+    })
+}
+
 /// Chooses a clean compaction cut index in `chat.messages` that keeps at least
 /// `keep_recent_messages` trailing messages and never splits an assistant `tool_calls`
 /// message from its corresponding `role: "tool"` replies.
@@ -419,24 +902,15 @@ pub fn compaction_split_index(chat: &Chat, keep_recent_messages: usize) -> Optio
     while split > start && chat.messages[split]["role"].as_str() == Some("tool") {
         split -= 1;
     }
-    // Also don't split right onto an assistant message with tool calls without pulling back if needed,
-    // or ensure we actually compact at least 2 messages.
     if split <= start + 1 {
         return None;
     }
     Some(split)
 }
 
-/// Builds the OpenAI chat-completions messages for summarizing `chat.messages[..split_index]`.
-pub fn build_compaction_prompt(chat: &Chat, split_index: usize) -> Vec<Value> {
-    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index);
-    let mut transcript = String::new();
-    if let Some(prev) = &chat.compaction {
-        transcript.push_str("## Previous summary\n");
-        transcript.push_str(&prev.summary);
-        transcript.push_str("\n\n## Subsequent turns to fold in\n");
-    }
-    for msg in &chat.messages[start..split_index.min(chat.messages.len())] {
+fn format_messages_for_compaction(messages: &[Value], per_msg_clip: usize) -> String {
+    let mut out = String::new();
+    for msg in messages {
         let role = msg["role"].as_str().unwrap_or("unknown");
         let content = match &msg["content"] {
             Value::String(s) => s.clone(),
@@ -447,35 +921,124 @@ pub fn build_compaction_prompt(chat: &Chat, split_index: usize) -> Vec<Value> {
                 .join("\n"),
             _ => String::new(),
         };
-        let snippet = crate::tools::clip(content.trim(), 1_200);
+        let snippet = crate::tools::clip(content.trim(), per_msg_clip);
         if !snippet.is_empty() {
-            transcript.push_str(&format!("[{role}]: {snippet}\n"));
+            out.push_str(&format!("[{role}]: {snippet}\n"));
         }
         if let Some(calls) = msg["tool_calls"].as_array() {
             for call in calls {
                 let name = call["function"]["name"].as_str().unwrap_or("tool");
                 let args = call["function"]["arguments"].as_str().unwrap_or("");
-                transcript.push_str(&format!("[tool_call {name}]: {}\n", crate::tools::clip(args, 240)));
+                out.push_str(&format!(
+                    "[tool_call {name}]: {}\n",
+                    crate::tools::clip(args, 240)
+                ));
             }
         }
     }
+    out
+}
+
+/// Builds the OpenAI chat-completions messages for summarizing `chat.messages[..plan.split_index]`,
+/// scaling transcript capacity to `context_window`, preserving split-turn user intent, and
+/// optionally incorporating user-provided focus instructions (`/compact <focus>`).
+pub fn build_compaction_prompt_with_options(
+    chat: &Chat,
+    plan: &CompactionPlan,
+    context_window: u64,
+    focus_instructions: Option<&str>,
+) -> Vec<Value> {
+    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index);
+    let split_end = plan.split_index.min(chat.messages.len());
+    let mut transcript = String::new();
+
+    if let Some(prev) = &chat.compaction {
+        transcript.push_str("## Previous summary\n");
+        transcript.push_str(prev.summary.trim());
+        transcript.push_str("\n\n");
+    }
+
+    if plan.is_split_turn
+        && let Some(turn_user) = plan.turn_user_index
+        && turn_user >= start
+        && turn_user < split_end
+    {
+        if turn_user > start {
+            transcript.push_str("## Earlier conversation history\n");
+            transcript.push_str(&format_messages_for_compaction(
+                &chat.messages[start..turn_user],
+                1_200,
+            ));
+            transcript.push('\n');
+        }
+        transcript.push_str("## Current in-progress turn (prefix being compacted)\n");
+        // Preserve the originating user prompt generously so smaller models stay anchored.
+        transcript.push_str(&format_messages_for_compaction(
+            &chat.messages[turn_user..=turn_user],
+            3_000,
+        ));
+        if turn_user + 1 < split_end {
+            transcript.push_str(&format_messages_for_compaction(
+                &chat.messages[turn_user + 1..split_end],
+                1_200,
+            ));
+        }
+    } else {
+        if chat.compaction.is_some() {
+            transcript.push_str("## Subsequent turns to fold in\n");
+        }
+        transcript.push_str(&format_messages_for_compaction(
+            &chat.messages[start..split_end],
+            1_200,
+        ));
+    }
+
+    if let Some(focus) = focus_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        transcript.push_str(&format!(
+            "\n## Additional user focus instructions\nPrioritize preserving: {focus}\n"
+        ));
+    }
+
+    // Scale compaction transcript budget to the model's context window (leaving room for system + output).
+    let char_cap = ((context_window as usize).saturating_mul(2)).clamp(16_000, 96_000);
+    let split_turn_clause = if plan.is_split_turn {
+        "\n- Current in-progress turn: exact user request and work already completed before this cut"
+    } else {
+        ""
+    };
+    let system_prompt = format!(
+        "Summarize this coding session tightly so the coding agent can continue seamlessly. \
+         Keep ONLY high-signal facts in short bullet points:\n\
+         - Goal & user constraints\n\
+         - Key findings (exact file paths, symbols, errors)\n\
+         - Changes already made\n\
+         - Remaining work / next steps{split_turn_clause}\n\
+         Be concise (under 400 words). Do not invent facts. Note: read/modified file paths are tracked separately."
+    );
 
     vec![
         json!({
             "role": "system",
-            "content": "Summarize this coding session tightly so the coding agent can continue seamlessly. \
-                        Keep ONLY high-signal facts in short bullet points:\n\
-                        - Goal & user constraints\n\
-                        - Key findings (exact file paths, symbols, errors)\n\
-                        - Changes already made\n\
-                        - Remaining work / next steps\n\
-                        Be concise (under 400 words). Do not invent facts."
+            "content": system_prompt
         }),
         json!({
             "role": "user",
-            "content": crate::tools::clip(&transcript, 24_000)
+            "content": crate::tools::clip(&transcript, char_cap)
         }),
     ]
+}
+
+/// Builds the OpenAI chat-completions messages for summarizing `chat.messages[..split_index]`.
+pub fn build_compaction_prompt(chat: &Chat, split_index: usize) -> Vec<Value> {
+    let (read_files, modified_files) = collect_compacted_files(chat, split_index);
+    let plan = CompactionPlan {
+        split_index,
+        is_split_turn: false,
+        turn_user_index: None,
+        read_files,
+        modified_files,
+    };
+    build_compaction_prompt_with_options(chat, &plan, 65_536, None)
 }
 
 #[cfg(test)]
@@ -499,6 +1062,7 @@ mod tests {
             compact_ratio: 0.80,
             keep_recent_tools: 1,
             keep_recent_messages: 4,
+            keep_recent_tokens: 2_000,
         };
         let pruned = prune_stale_tool_outputs(&system, &mut msgs, &[], &budget);
         assert!(pruned >= 1);
@@ -526,6 +1090,7 @@ mod tests {
             compact_ratio: 0.85,
             keep_recent_tools: 1,
             keep_recent_messages: 4,
+            keep_recent_tokens: 2_000,
         };
         let mut state = PruneState::default();
 
@@ -619,5 +1184,154 @@ mod tests {
         let est = estimate_request_tokens(&system, &msgs, &tools);
         assert!(est < 1_000, "base prompt + 7 tools + 'Hi' estimated {est} tokens (expected < 1000)");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_budget_adapts_for_local_vs_large_windows() {
+        let local_32k = ContextBudget::for_window(32_768);
+        assert!((local_32k.prune_ratio - 0.65).abs() < 1e-6);
+        assert!((local_32k.compact_ratio - 0.80).abs() < 1e-6);
+        assert_eq!(local_32k.keep_recent_tokens, 8_192);
+
+        let cloud_200k = ContextBudget::for_window(200_000);
+        assert!((cloud_200k.prune_ratio - 0.82).abs() < 1e-6);
+        assert_eq!(cloud_200k.keep_recent_tokens, 20_000);
+        assert!(cloud_200k.compact_threshold() <= 200_000 - LARGE_WINDOW_COMPACT_RESERVE);
+    }
+
+    #[test]
+    fn token_calibrator_tracks_tokenizer_ratio_and_clamps() {
+        let mut cal = TokenCalibrator::default();
+        assert_eq!(cal.adjust(1_000), 1_000);
+        // Server reports 25% more tokens than chars/4 estimate.
+        cal.record(1_000, 1_250);
+        assert_eq!(cal.adjust(1_000), 1_250);
+        // Extreme outlier is clamped to 1.6x max.
+        let mut extreme = TokenCalibrator::default();
+        extreme.record(1_000, 9_000);
+        assert_eq!(extreme.adjust(1_000), 1_600);
+    }
+
+    #[test]
+    fn pruning_stubs_include_tool_context_and_prioritize_superseded_reads() {
+        let system = json!({"role": "system", "content": "sys"});
+        let big_b = "b_line\n".repeat(1_200); // ~8,400 chars ≈ 2,100 tokens
+        let big_a = format!(
+            "a_line\n{}\n… [5000 chars omitted; full output (9999 bytes, 400 lines) saved to /tmp/entropy-tool-t2.txt — use `read(path, offset, limit)` or `grep`] …\ntail",
+            "a".repeat(8_000)
+        );
+        let mut msgs = vec![
+            json!({"role": "user", "content": "check both files"}),
+            // Older read of fresh file `src/b.rs` (NOT superseded).
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"src/b.rs","offset":1,"limit":100}"#}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "t1", "content": big_b}),
+            // Newer read of `src/a.rs`, which is THEN edited by t3 -> superseded!
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"src/a.rs","offset":1,"limit":120}"#}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "t2", "content": big_a}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "t3", "type": "function", "function": {"name": "edit", "arguments": r#"{"path":"src/a.rs","old_text":"x","new_text":"y"}"#}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "t3", "content": "edited src/a.rs"}),
+        ];
+
+        // Total ≈ 4,200 tokens. Window = 6,000 -> threshold 3,900, target 2,700.
+        // Pruning ONLY superseded t2 (~2,100 tok) brings total to ~2,200 <= 2,700,
+        // so fresh read t1 (`src/b.rs`) stays completely untouched!
+        let budget = ContextBudget {
+            context_window: 6_000,
+            prune_ratio: 0.65,
+            prune_target_ratio: 0.45,
+            compact_ratio: 0.85,
+            keep_recent_tools: 1,
+            keep_recent_messages: 4,
+            keep_recent_tokens: 2_000,
+        };
+        let mut state = PruneState::default();
+        let report = apply_pruning_epoch(&system, &mut msgs, &[], &budget, &mut state);
+        assert!(report.epoch_triggered);
+        assert_eq!(report.newly_pruned, 1);
+
+        // `t1` (fresh read of src/b.rs) was NOT pruned.
+        assert!(msgs[2]["content"].as_str().unwrap().starts_with("b_line"));
+        // `t2` (superseded read of src/a.rs) WAS pruned with tool metadata + offload path.
+        let stub = msgs[4]["content"].as_str().unwrap();
+        assert!(stub.contains("Earlier tool output pruned: read src/a.rs:1-120"), "got: {stub}");
+        assert!(stub.contains("/tmp/entropy-tool-t2.txt"), "got: {stub}");
+    }
+
+    #[test]
+    fn plan_compaction_tracks_cumulative_files_and_detects_split_turn() {
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "Refactor the auth middleware and run tests."}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"src/auth.rs"}"#}},
+                    {"id": "c2", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"src/config.rs"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "x".repeat(4_000)}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "y".repeat(4_000)}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c3", "type": "function", "function": {"name": "edit", "arguments": r#"{"path":"src/auth.rs","old_text":"a","new_text":"b"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c3", "content": "z".repeat(4_000)}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c4", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c4", "content": "test result: ok"}),
+        ];
+
+        // Keep ~400 tokens in tail -> cuts mid-turn before c4 (leaving c4 + tool result in tail,
+        // while compacting c1, c2, and c3).
+        let plan = plan_compaction(&chat, 400, 2).expect("expected compaction plan");
+        assert!(plan.is_split_turn);
+        assert_eq!(plan.turn_user_index, Some(0));
+        assert_ne!(chat.messages[plan.split_index]["role"].as_str(), Some("tool"));
+        assert_eq!(plan.modified_files, vec!["src/auth.rs"]);
+        assert_eq!(plan.read_files, vec!["src/config.rs"]);
+
+        let prompt = build_compaction_prompt_with_options(
+            &chat,
+            &plan,
+            32_768,
+            Some("preserve auth middleware invariants"),
+        );
+        let user_prompt = prompt[1]["content"].as_str().unwrap();
+        assert!(user_prompt.contains("Current in-progress turn"));
+        assert!(user_prompt.contains("Refactor the auth middleware"));
+        assert!(user_prompt.contains("preserve auth middleware invariants"));
+
+        // Verify active_messages_for_wire renders `<read_files>` and `<modified_files>`.
+        chat.set_compaction_with_files(
+            plan.split_index,
+            "Refactored auth middleware.".into(),
+            plan.read_files.clone(),
+            plan.modified_files.clone(),
+        );
+        let active = active_messages(&chat);
+        let summary_msg = active[0]["content"].as_str().unwrap();
+        assert!(summary_msg.contains("<read_files>\nsrc/config.rs\n</read_files>"));
+        assert!(summary_msg.contains("<modified_files>\nsrc/auth.rs\n</modified_files>"));
     }
 }

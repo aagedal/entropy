@@ -28,8 +28,8 @@ use entropy::{
     LocalShellRunner, MAX_STEPS, McpManager, PromptConfig, ReasoningEffort, SandboxMode,
     SandboxedShellRunner,
     SessionManager, SubagentHandler, SubagentPersistence, ToolProvider, TurnConfig, Workspace,
-    WorkspaceFolder, build_user_message, compact_chat, files, git, models, project_id_for_path,
-    run_turn, skills,
+    WorkspaceFolder, build_user_message, compact_chat_with_focus, files, git, models,
+    project_id_for_path, run_turn, skills,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -2079,14 +2079,14 @@ fn dispatch_action(
                 }
             });
         }
-        CommandAction::Compact => {
+        CommandAction::Compact { focus } => {
             let store = state.store.clone();
             let endpoint = state.connection.endpoint();
             let mut chat = state.chat.clone();
             let chat_id = chat.id.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
-                let res = compact_chat(&store, &endpoint, &mut chat, 4)
+                let res = compact_chat_with_focus(&store, &endpoint, &mut chat, 4, focus.as_deref())
                     .await
                     .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(TuiEvent::CompactFinished {
