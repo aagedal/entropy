@@ -219,7 +219,7 @@ pub async fn run_subagent_loop_with_options(
     let outcome: anyhow::Result<SubagentOutcome> = async {
         let workspace = Workspace::new(folders, None, false)?;
         let tools = workspace.definitions();
-        let client = reqwest::Client::new();
+        let client = crate::wire::http_client();
         let system = json!({
             "role": "system",
             "content": format!(
@@ -472,6 +472,10 @@ fn record_usage(
         .completion_tokens
         .saturating_add(u.completion_tokens);
     cumulative.total_tokens = cumulative.total_tokens.saturating_add(u.total_tokens);
+    cumulative.cached_tokens = cumulative.cached_tokens.saturating_add(u.cached_tokens);
+    cumulative.cache_write_tokens = cumulative
+        .cache_write_tokens
+        .saturating_add(u.cache_write_tokens);
     if let Some(obs) = observer {
         obs.on_event(SubagentEvent::Usage {
             id: sub_id.to_string(),
@@ -758,12 +762,7 @@ mod tests {
         .to_string();
 
         let (url, captured) = spawn_mock_sse_server(vec![step1_sse, synth_sse]).await;
-        let endpoint = ModelEndpoint {
-            completions_url: url,
-            api_key: String::new(),
-            model: "local-qwen".into(),
-            context_window: 32_768,
-        };
+        let endpoint = ModelEndpoint::new(url, "", "local-qwen", 32_768);
         let store = ChatStore::at(dir.join("chats"));
         let persistence = SubagentPersistence {
             store: store.clone(),

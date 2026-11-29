@@ -9,9 +9,9 @@ use std::time::Instant;
 use entropy::{
     ApprovalPolicy, BUILTIN_PROVIDERS, Chat, ChatStore, ChatSummary, ContextBudget, EntropyConfig,
     EventSink, GitSummary, HarnessEvent, ImageAttachment, MAX_IMAGES_PER_MESSAGE, McpManager,
-    McpServerStatus, ModelInfo, SandboxMode, SandboxedShellRunner, SessionManager, Skill,
-    SubagentEvent, SubagentObserver, TurnCheckpoint, WireProtocol, context, files,
-    find_provider_preset, skills,
+    McpServerStatus, ModelInfo, ReasoningEffort, SandboxMode, SandboxedShellRunner,
+    SessionManager, Skill, SubagentEvent, SubagentObserver, TurnCheckpoint, WireProtocol, context,
+    files, find_provider_preset, skills,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -600,6 +600,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("mcp", "", "Inspect connected MCP servers and custom tools", false),
     ("config", "[save|project|show]", "Save defaults globally or pin provider/model to .entropy/config.toml", false),
     ("skills", "", "Browse discovered SKILL.md skills", false),
+    ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high", true),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
     ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
     ("help", "", "Show slash commands", false),
@@ -622,6 +623,14 @@ const CONFIG_OPTIONS: &[(&str, &str)] = &[
     ("save", "Save current defaults to ~/.config/entropy/config.toml"),
     ("project", "Pin active profile/provider/model to .entropy/config.toml (no secrets)"),
     ("show", "Show active endpoint, profile, approvals, and extensions"),
+];
+
+const THINK_OPTIONS: &[(&str, &str)] = &[
+    ("auto", "Use model/server default reasoning behavior"),
+    ("off", "Disable thinking tokens where supported (fast local replies)"),
+    ("low", "Light reasoning budget (Anthropic 2k / OpenAI low)"),
+    ("medium", "Balanced reasoning budget (Anthropic 8k / OpenAI medium)"),
+    ("high", "Deep reasoning budget (Anthropic 16k / OpenAI high)"),
 ];
 
 /// Action returned by `AppState::handle_slash_command` for the async runtime loop to execute.
@@ -679,6 +688,8 @@ pub struct AppState {
     pub live_tool_outputs: HashMap<String, String>,
     pub usage_used: u64,
     pub usage_size: u64,
+    pub usage_cached: u64,
+    pub usage_cache_write: u64,
     pub pending_approval: Option<PendingApproval>,
     pub pending_images: Vec<ImageAttachment>,
     pub active_subagents: HashMap<String, ActiveSubagent>,
@@ -772,6 +783,8 @@ impl AppState {
             live_tool_outputs: HashMap::new(),
             usage_used: 0,
             usage_size,
+            usage_cached: 0,
+            usage_cache_write: 0,
             pending_approval: None,
             pending_images: Vec::new(),
             active_subagents: HashMap::new(),
@@ -978,6 +991,26 @@ impl AppState {
                         })
                         .collect();
                 }
+                "think" | "effort" => {
+                    return THINK_OPTIONS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/think {opt}"),
+                            label: format!("/think {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some(
+                                if *opt == self.connection.reasoning_effort.config_value() {
+                                    "Active".into()
+                                } else {
+                                    "Think".into()
+                                },
+                            ),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
                 "connect" | "provider" | "providers" | "profile" => {
                     let prefix_cmd = if cmd == "connect" { "/connect" } else { "/provider" };
                     let mut out = Vec::new();
@@ -1141,6 +1174,8 @@ impl AppState {
         self.checkpoints.clear();
         self.emitted_message_count = 0;
         self.usage_used = 0;
+        self.usage_cached = 0;
+        self.usage_cache_write = 0;
         self.busy = false;
         self.scroll_to_bottom();
         self.push_notice("Started a fresh session.", false);
@@ -1535,6 +1570,11 @@ impl AppState {
             proj.model = Some(self.connection.model.clone());
         }
         proj.context_window = Some(self.connection.context_window);
+        if self.connection.reasoning_effort != ReasoningEffort::Auto {
+            proj.reasoning_effort = Some(self.connection.reasoning_effort);
+        } else {
+            proj.reasoning_effort = None;
+        }
 
         match proj.save_file(&path) {
             Ok(()) => self.push_notice(
@@ -1583,12 +1623,41 @@ impl AppState {
             .as_deref()
             .map(|p| format!(" · profile `{p}`"))
             .unwrap_or_default();
+        let prune_note = if self.chat.prune_state.pruned_count() > 0 {
+            format!(
+                " · pruned: {} tool outputs (epoch {})",
+                self.chat.prune_state.pruned_count(),
+                self.chat.prune_state.epoch
+            )
+        } else {
+            String::new()
+        };
+        let cache_line = if self.usage_cached > 0 || self.usage_cache_write > 0 {
+            let hit_note = if self.usage_used > 0 && self.usage_cached > 0 {
+                let pct_hit = ((self.usage_cached.min(self.usage_used) as f64
+                    / self.usage_used as f64)
+                    * 100.0)
+                    .round() as u64;
+                format!("{pct_hit}% hit ({} cached)", self.usage_cached)
+            } else {
+                format!("{} cached", self.usage_cached)
+            };
+            let write_note = if self.usage_cache_write > 0 {
+                format!(" · {} written", self.usage_cache_write)
+            } else {
+                String::new()
+            };
+            format!("\nCache: {hit_note}{write_note}")
+        } else {
+            String::new()
+        };
         format!(
-            "Context: ~{used}/{} tok ({pct}%) · mode: {mode} · sandbox: {}{profile_note}\n\
+            "Context: ~{used}/{} tok ({pct}%) · mode: {mode} · think: {} · sandbox: {}{profile_note}\n\
              Endpoint: {} ({} · {}) · model: {}\n\
-             Breakdown: system ~{sys_toks} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}\n\
-             Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%) · history: {compacted}",
+             Breakdown: system ~{sys_toks} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}{cache_line}\n\
+             Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%) · history: {compacted}{prune_note}",
             budget.context_window,
+            self.connection.reasoning_effort.config_value(),
             self.sandbox.config_value(),
             self.connection.source_label,
             self.connection.base_url,
@@ -1628,6 +1697,8 @@ impl AppState {
                 self.emitted_message_count = 0;
                 self.busy = false;
                 self.usage_used = 0;
+                self.usage_cached = 0;
+                self.usage_cache_write = 0;
                 self.load_persisted_subagents();
                 self.scroll_to_bottom();
                 self.push_notice(format!("Resumed session \"{}\".", self.chat.title), false);
@@ -1917,6 +1988,29 @@ impl AppState {
                 }
                 CommandAction::None
             }
+            "think" | "effort" => {
+                if rest.is_empty() {
+                    self.push_notice(
+                        format!(
+                            "Reasoning budget: `{}`. Use `/think auto|off|low|medium|high`.",
+                            self.connection.reasoning_effort.config_value()
+                        ),
+                        false,
+                    );
+                } else if let Some(effort) = ReasoningEffort::parse(rest) {
+                    self.connection.reasoning_effort = effort;
+                    self.push_notice(
+                        format!("Reasoning budget set to `{}`.", effort.config_value()),
+                        false,
+                    );
+                } else {
+                    self.push_notice(
+                        "Usage: `/think auto|off|low|medium|high`.",
+                        true,
+                    );
+                }
+                CommandAction::None
+            }
             "thinking" | "reasoning" => {
                 self.show_thinking = !self.show_thinking;
                 self.push_notice(
@@ -2010,6 +2104,9 @@ impl AppState {
                         .to_string(),
                     );
                     to_save.sandbox = Some(self.sandbox.config_value().to_string());
+                    to_save.reasoning_effort =
+                        (self.connection.reasoning_effort != ReasoningEffort::Auto)
+                            .then_some(self.connection.reasoning_effort);
                     to_save.show_thinking = Some(self.show_thinking);
                     to_save.expand_tools = Some(self.expand_tools);
                     to_save.post_edit_check = self.post_edit_check.clone();
@@ -2094,9 +2191,15 @@ impl AppState {
                         arguments,
                     });
                 }
-                HarnessEvent::Usage { chat, used, size } if chat == self.chat.id => {
+                HarnessEvent::Usage { chat, used, size, cached, cache_write }
+                    if chat == self.chat.id =>
+                {
                     self.usage_used = used;
                     self.usage_size = size;
+                    if cached > 0 || cache_write > 0 {
+                        self.usage_cached = cached;
+                        self.usage_cache_write = cache_write;
+                    }
                 }
                 HarnessEvent::Notice { chat, text } if chat == self.chat.id => {
                     self.push_notice(text, false);
@@ -2808,6 +2911,7 @@ mod tests {
             profile: None,
             provider: Some("llama-server".into()),
             wire: WireProtocol::OpenAiCompletions,
+            reasoning_effort: ReasoningEffort::Auto,
             api_key_env: None,
             reachable: true,
             connecting: false,
@@ -2948,6 +3052,15 @@ mod tests {
         );
         assert!(matches!(state.handle_slash_command("/check off"), CommandAction::None));
         assert!(state.post_edit_check.is_none());
+
+        // `/think` sets reasoning effort and shows up in `/context` + `/think ` suggestions.
+        assert!(matches!(state.handle_slash_command("/think high"), CommandAction::None));
+        assert_eq!(state.connection.reasoning_effort, ReasoningEffort::High);
+        state.usage_used = 10_000;
+        state.usage_cached = 8_000;
+        let ctx_text = state.context_breakdown();
+        assert!(ctx_text.contains("think: high"), "{ctx_text}");
+        assert!(ctx_text.contains("80% hit"), "{ctx_text}");
 
         let _ = std::fs::remove_dir_all(&state.workspace_root);
     }

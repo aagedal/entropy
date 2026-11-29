@@ -338,18 +338,40 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     };
     let bar = context_meter_bar(pct, 5);
     let usage_text = if state.usage_used > 0 {
-        format!("{bar} {pct}%")
+        if state.usage_cached > 0 {
+            let hit_pct = ((state.usage_cached.min(state.usage_used) as f64
+                / state.usage_used as f64)
+                * 100.0)
+                .round() as u64;
+            format!("{bar} {pct}% ⚡{hit_pct}%")
+        } else {
+            format!("{bar} {pct}%")
+        }
     } else {
         format!("{bar} {}", fmt_tokens(state.usage_size))
     };
 
-    let right: Vec<Span<'static>> = vec![
+    let think_span = if state.connection.reasoning_effort != entropy::ReasoningEffort::Auto {
+        Some(Span::styled(
+            format!(" · think:{}", state.connection.reasoning_effort.short_label()),
+            Style::default().fg(MUTED),
+        ))
+    } else {
+        None
+    };
+
+    let mut right: Vec<Span<'static>> = vec![
         Span::styled(model_display, Style::default().fg(ACCENT_ALT)),
         status_span,
+    ];
+    if let Some(span) = think_span {
+        right.push(span);
+    }
+    right.extend([
         Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)),
         Span::styled(usage_text, Style::default().fg(usage_color)),
         Span::raw(" "),
-    ];
+    ]);
 
     let total_w = area.width as usize;
     let left_w: usize = left.iter().map(|s| s.content.width()).sum();
@@ -2243,6 +2265,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
                 Line::from("  /push · /pr [--draft] Push branch · open/view GitHub PR"),
                 Line::from("  /check [cmd|off]     Run post-edit checker (e.g. cargo check)"),
                 Line::from("  /copy · /attach      Copy last response · attach image (/detach)"),
+                Line::from("  /think [level]       Set reasoning budget: auto | off | low | medium | high"),
                 Line::from("  /tools · /thinking   Toggle expanded tool output · reasoning blocks"),
                 Line::from("  /mcp · /skills       Inspect MCP/custom tools · browse SKILL.md skills"),
                 Line::from("  /keys · /quit        Open keyboard shortcuts viewer · exit Entropy"),
@@ -2993,6 +3016,7 @@ mod tests {
             profile: None,
             provider: Some("superviser".into()),
             wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Auto,
             api_key_env: None,
             reachable: true,
             connecting: false,

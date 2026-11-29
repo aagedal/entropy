@@ -9,11 +9,13 @@
 //!    `/compact`), older turns are summarized into a [`Compaction`] checkpoint preserving goals,
 //!    modified files, decisions, and open tasks.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::chat::{Chat, Compaction};
+use crate::models::WireProtocol;
 
 /// Thresholds controlling pruning and automatic compaction.
 #[derive(Debug, Clone, Copy)]
@@ -59,13 +61,15 @@ impl ContextBudget {
     }
 }
 
-/// Persistent per-turn pruning epoch state keeping pruned prefixes byte-for-byte stable
-/// across consecutive requests so `llama-server` retains its KV cache prefix.
-#[derive(Debug, Default, Clone)]
+/// Persistent pruning epoch state keeping pruned prefixes byte-for-byte stable
+/// across consecutive steps and user turns so `llama-server` / MLX retain their KV cache prefix.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PruneState {
     /// `tool_call_id`s already stubbed in previous epochs.
-    pruned_call_ids: HashSet<String>,
+    #[serde(default)]
+    pruned_call_ids: BTreeSet<String>,
     /// Number of discrete pruning epochs triggered so far.
+    #[serde(default)]
     pub epoch: usize,
 }
 
@@ -75,8 +79,28 @@ impl PruneState {
         self.epoch = 0;
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.pruned_call_ids.is_empty() && self.epoch == 0
+    }
+
     pub fn pruned_count(&self) -> usize {
         self.pruned_call_ids.len()
+    }
+
+    /// Retains only `tool_call_id`s still present in `messages` (used when branching/forking a chat).
+    pub fn retain_existing_calls(&mut self, messages: &[Value]) {
+        if self.pruned_call_ids.is_empty() {
+            return;
+        }
+        let present: BTreeSet<&str> = messages
+            .iter()
+            .filter(|m| m["role"].as_str() == Some("tool"))
+            .filter_map(|m| m["tool_call_id"].as_str())
+            .collect();
+        self.pruned_call_ids.retain(|id| present.contains(id.as_str()));
+        if self.pruned_call_ids.is_empty() {
+            self.epoch = 0;
+        }
     }
 }
 
@@ -131,9 +155,21 @@ pub fn estimate_request_tokens(system: &Value, messages: &[Value], tools: &[Valu
 
 /// Strips internal harness/UI metadata from a message before sending it to the model.
 pub fn for_model(message: &Value) -> Value {
+    for_model_with_wire(message, WireProtocol::OpenAiCompletions)
+}
+
+fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
     let mut message = message.clone();
     if let Some(object) = message.as_object_mut() {
-        object.remove("reasoning");
+        let keep_signed_thinking = wire == WireProtocol::AnthropicMessages
+            && object
+                .get("reasoning_signature")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+        if !keep_signed_thinking {
+            object.remove("reasoning");
+            object.remove("reasoning_signature");
+        }
         if let Some(parts) = object.get_mut("content").and_then(Value::as_array_mut) {
             for part in parts {
                 if let Some(part_obj) = part.as_object_mut() {
@@ -149,6 +185,13 @@ pub fn for_model(message: &Value) -> Value {
 /// Builds the active message list sent to the model (after the system prompt), honoring any
 /// saved [`Compaction`] checkpoint on `chat`.
 pub fn active_messages(chat: &Chat) -> Vec<Value> {
+    active_messages_for_wire(chat, WireProtocol::OpenAiCompletions)
+}
+
+/// Wire-aware variant of [`active_messages`] that preserves Anthropic signed `thinking` blocks
+/// (`reasoning` + `reasoning_signature`) for [`WireProtocol::AnthropicMessages`] while keeping
+/// OpenAI-compatible and Responses payloads stripped.
+pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
     match &chat.compaction {
         Some(Compaction { before_index, summary, .. }) => {
             let start = (*before_index).min(chat.messages.len());
@@ -159,10 +202,10 @@ pub fn active_messages(chat: &Chat) -> Vec<Value> {
                     "[Conversation summary of earlier turns — continue from here]\n\n{summary}"
                 )
             }));
-            out.extend(chat.messages[start..].iter().map(for_model));
+            out.extend(chat.messages[start..].iter().map(|m| for_model_with_wire(m, wire)));
             out
         }
-        None => chat.messages.iter().map(for_model).collect(),
+        None => chat.messages.iter().map(|m| for_model_with_wire(m, wire)).collect(),
     }
 }
 
@@ -283,6 +326,83 @@ pub fn prune_stale_tool_outputs(
 ) -> usize {
     let mut state = PruneState::default();
     apply_pruning_epoch(system, messages, tools, budget, &mut state).newly_pruned
+}
+
+/// Aggressive emergency Stage 1 pruning used when the model server rejects a prompt for exceeding
+/// its real context window. Stubs every large tool output except the single most recent tool reply.
+pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneState) -> usize {
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m["role"].as_str() == Some("tool")).then_some(i))
+        .collect();
+    let cutoff = tool_indices.len().saturating_sub(1);
+    let mut newly_pruned = 0usize;
+
+    for &idx in &tool_indices[..cutoff] {
+        let Some(content) = messages[idx]["content"].as_str() else {
+            continue;
+        };
+        if content.len() < 240 || content.starts_with("[Earlier tool output pruned") {
+            continue;
+        }
+        let stub = format_pruned_stub(content);
+        if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
+            state.pruned_call_ids.insert(call_id.to_string());
+        }
+        messages[idx]["content"] = Value::String(stub);
+        newly_pruned += 1;
+    }
+
+    if newly_pruned > 0 {
+        state.epoch += 1;
+    }
+    newly_pruned
+}
+
+/// Deterministic zero-LLM-call fallback summary used if an emergency compaction summary request
+/// itself fails or overflows the model's context window.
+pub fn fallback_extractive_summary(chat: &Chat, split_index: usize) -> String {
+    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index);
+    let end = split_index.min(chat.messages.len());
+    let mut out = String::new();
+    if let Some(prev) = &chat.compaction {
+        out.push_str(crate::tools::clip(prev.summary.trim(), 1_500).as_str());
+        out.push_str("\n\n");
+    }
+    out.push_str("## Compacted earlier turns (automatic fallback)\n");
+    for msg in &chat.messages[start..end] {
+        let role = msg["role"].as_str().unwrap_or("");
+        match role {
+            "user" => {
+                if let Some(text) = crate::chat::user_message_title_source(&msg["content"]) {
+                    out.push_str(&format!("- User: {}\n", crate::tools::clip(&text, 240)));
+                }
+            }
+            "assistant" => {
+                if let Some(text) = msg["content"].as_str()
+                    && !text.trim().is_empty()
+                {
+                    out.push_str(&format!("- Assistant: {}\n", crate::tools::clip(text.trim(), 240)));
+                }
+                if let Some(calls) = msg["tool_calls"].as_array() {
+                    let names: Vec<&str> = calls
+                        .iter()
+                        .filter_map(|c| c["function"]["name"].as_str())
+                        .collect();
+                    if !names.is_empty() {
+                        out.push_str(&format!("- Tools called: {}\n", names.join(", ")));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if out.len() >= 4_000 {
+            out.push_str("- … (earlier details omitted to fit context window)\n");
+            break;
+        }
+    }
+    out
 }
 
 /// Chooses a clean compaction cut index in `chat.messages` that keeps at least
@@ -485,12 +605,7 @@ mod tests {
         let sub = crate::subagent::DefaultSubagentHandler {
             project_name: "demo".into(),
             folders: vec![],
-            endpoint: crate::engine::ModelEndpoint {
-                completions_url: String::new(),
-                api_key: String::new(),
-                model: String::new(),
-                context_window: 65_536,
-            },
+            endpoint: crate::engine::ModelEndpoint::new("", "", "", 65_536),
             observer: None,
             persistence: None,
             sessions: None,

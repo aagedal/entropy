@@ -647,7 +647,12 @@ impl Workspace {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> String {
-        let args: Value = match serde_json::from_str(if arguments.trim().is_empty() { "{}" } else { arguments }) {
+        let raw_args = if arguments.trim().is_empty() { "{}" } else { arguments };
+        let parsed = serde_json::from_str::<Value>(raw_args).or_else(|_| {
+            let repaired = crate::wire::repair_tool_arguments(raw_args);
+            serde_json::from_str::<Value>(&repaired)
+        });
+        let args: Value = match parsed {
             Ok(Value::Object(map)) => Value::Object(map),
             _ => return format!("Error: the arguments aren't a JSON object: {}", clip(arguments, 200)),
         };

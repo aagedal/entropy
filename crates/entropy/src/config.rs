@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::engine::ApprovalPolicy;
-use crate::models::{WireProtocol, find_provider_preset, normalize_base_url};
+use crate::models::{ReasoningEffort, WireProtocol, find_provider_preset, normalize_base_url};
 use crate::sandbox::SandboxMode;
 
 /// A named model/provider profile (`[profiles.<name>]` in `config.toml`).
@@ -40,6 +40,9 @@ pub struct ProfileConfig {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Effective endpoint settings resolved from config, active profile, and provider preset.
@@ -54,6 +57,7 @@ pub struct ResolvedEndpointConfig {
     pub api_key_env: Option<String>,
     pub model: Option<String>,
     pub context_window: Option<u64>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Configuration for one stdio Model Context Protocol (MCP) server.
@@ -107,6 +111,9 @@ pub struct EntropyConfig {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// `"commands"`, `"everything"`, or `"never"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<String>,
@@ -195,6 +202,7 @@ impl EntropyConfig {
             self.api_key_env = None;
             self.model = None;
             self.context_window = None;
+            self.reasoning_effort = None;
         }
         if other.profile.is_some() {
             self.profile = other.profile;
@@ -219,6 +227,9 @@ impl EntropyConfig {
         }
         if other.context_window.is_some() {
             self.context_window = other.context_window;
+        }
+        if other.reasoning_effort.is_some() {
+            self.reasoning_effort = other.reasoning_effort;
         }
         if other.approvals.is_some() {
             self.approvals = other.approvals;
@@ -293,6 +304,9 @@ impl EntropyConfig {
                     if let Some(ctx) = self.context_window {
                         out.context_window = Some(ctx);
                     }
+                    if let Some(effort) = self.reasoning_effort {
+                        out.reasoning_effort = Some(effort);
+                    }
                 }
                 return out;
             }
@@ -331,6 +345,9 @@ impl EntropyConfig {
         }
         if let Some(ctx) = self.context_window {
             out.context_window = Some(ctx);
+        }
+        if let Some(effort) = self.reasoning_effort {
+            out.reasoning_effort = Some(effort);
         }
         out
     }
@@ -396,6 +413,9 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
     if let Some(ctx) = prof.context_window {
         out.context_window = Some(ctx);
     }
+    if let Some(effort) = prof.reasoning_effort {
+        out.reasoning_effort = Some(effort);
+    }
     out.label = Some(match &out.label {
         Some(provider_label) => format!("{name} ({provider_label})"),
         None => name.to_string(),
@@ -420,10 +440,12 @@ approvals = "commands"
 [profiles.local]
 provider = "llama-server"
 model = "qwen3-coder"
+reasoning_effort = "off"
 
 [profiles.claude]
 provider = "anthropic"
 model = "claude-sonnet-4-5"
+reasoning_effort = "high"
 
 [mcp.docs]
 command = "npx"
@@ -458,11 +480,13 @@ command = "cargo clippy"
         assert_eq!(proj_resolved.base_url.as_deref(), Some("https://api.anthropic.com/v1"));
         assert_eq!(proj_resolved.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
         assert_eq!(proj_resolved.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(proj_resolved.reasoning_effort, Some(ReasoningEffort::High));
 
         // Explicit CLI `--profile` also resolves cleanly.
         let cli_resolved = cfg.resolve_endpoint(Some("local"), None);
         assert_eq!(cli_resolved.base_url.as_deref(), Some("http://127.0.0.1:8080/v1"));
         assert_eq!(cli_resolved.model.as_deref(), Some("qwen3-coder"));
+        assert_eq!(cli_resolved.reasoning_effort, Some(ReasoningEffort::Off));
 
         // Direct `--provider openrouter` bypasses profile.
         let prov = cfg.resolve_endpoint(None, Some("openrouter"));

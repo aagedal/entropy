@@ -25,7 +25,8 @@ use crossterm::terminal::{
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, CommandRunner, CustomToolRegistry,
     DefaultSubagentHandler, EntropyConfig, EventSink, HarnessEvent, ImageAttachment,
-    LocalShellRunner, MAX_STEPS, McpManager, PromptConfig, SandboxMode, SandboxedShellRunner,
+    LocalShellRunner, MAX_STEPS, McpManager, PromptConfig, ReasoningEffort, SandboxMode,
+    SandboxedShellRunner,
     SessionManager, SubagentHandler, SubagentPersistence, ToolProvider, TurnConfig, Workspace,
     WorkspaceFolder, build_user_message, compact_chat, files, git, models, project_id_for_path,
     run_turn, skills,
@@ -76,6 +77,27 @@ impl From<SandboxArg> for SandboxMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ThinkArg {
+    Auto,
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl From<ThinkArg> for ReasoningEffort {
+    fn from(value: ThinkArg) -> Self {
+        match value {
+            ThinkArg::Auto => ReasoningEffort::Auto,
+            ThinkArg::Off => ReasoningEffort::Off,
+            ThinkArg::Low => ReasoningEffort::Low,
+            ThinkArg::Medium => ReasoningEffort::Medium,
+            ThinkArg::High => ReasoningEffort::High,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "entropy",
@@ -110,6 +132,10 @@ struct Cli {
     /// Context window in tokens (auto-detected when the server reports it, else 65536).
     #[arg(long, env = "ENTROPY_CONTEXT_WINDOW")]
     context: Option<u64>,
+
+    /// Reasoning / thinking budget: auto (server default), off, low, medium, or high.
+    #[arg(long, value_enum, env = "ENTROPY_THINK")]
+    think: Option<ThinkArg>,
 
     /// Tool approval policy: ask before shell commands, everything, or never.
     #[arg(long, value_enum)]
@@ -192,6 +218,7 @@ async fn main() -> anyhow::Result<()> {
         cli.api_key,
         cli.model,
         cli.context,
+        cli.think.map(Into::into),
     );
     let approvals: ApprovalPolicy = cli
         .approvals
