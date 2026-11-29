@@ -24,6 +24,9 @@ use crate::engine::ApprovalPolicy;
 use crate::tools::{OutputCallback, ToolProvider, clip};
 
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// When more than this many MCP tools are configured, expose deferred `mcp_discover` + `mcp_call`
+/// (~120 tokens) instead of injecting every MCP tool schema into the base request.
+pub const LAZY_MCP_THRESHOLD: usize = 5;
 
 /// Metadata for a single discovered MCP tool.
 #[derive(Debug, Clone)]
@@ -288,10 +291,134 @@ impl McpManager {
     pub fn tool_count(&self) -> usize {
         self.tools.len()
     }
+
+    /// Returns true when MCP tools are exposed lazily via `mcp_discover` + `mcp_call`.
+    pub fn is_lazy(&self) -> bool {
+        self.tools.len() > LAZY_MCP_THRESHOLD
+    }
+
+    fn discover_tools(&self, args: &Value) -> String {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let server_filter = args
+            .get("server")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let matched: Vec<&McpToolInfo> = self
+            .tools
+            .iter()
+            .filter(|t| {
+                if let Some(sf) = &server_filter
+                    && !t.server.to_ascii_lowercase().contains(sf)
+                {
+                    return false;
+                }
+                if let Some(q) = &query {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        t.qualified_name, t.server, t.remote_name, t.description
+                    )
+                    .to_ascii_lowercase();
+                    return hay.contains(q);
+                }
+                true
+            })
+            .collect();
+
+        if matched.is_empty() {
+            return format!(
+                "No MCP tools matched (total configured: {}). Call `mcp_discover` with no query to list all.",
+                self.tools.len()
+            );
+        }
+
+        let mut out = format!(
+            "Found {} of {} MCP tool(s) (invoke with `mcp_call`):\n",
+            matched.len(),
+            self.tools.len()
+        );
+        for t in matched.iter().take(25) {
+            let desc = if t.description.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", t.description.lines().next().unwrap_or(""))
+            };
+            out.push_str(&format!(
+                "- `{}` [server: {}]{desc}\n  params: {}\n",
+                t.qualified_name, t.server, t.input_schema
+            ));
+        }
+        if matched.len() > 25 {
+            out.push_str(&format!(
+                "({} more tools; pass `query` or `server` to narrow results)\n",
+                matched.len() - 25
+            ));
+        }
+        out
+    }
+
+    fn resolve_tool(&self, requested: &str) -> Option<McpToolInfo> {
+        let req = requested.trim();
+        if let Some(t) = self.tools.iter().find(|t| t.qualified_name == req) {
+            return Some(t.clone());
+        }
+        if let Some((srv, tool)) = req.split_once(':').or_else(|| req.split_once('/'))
+            && let Some(t) = self
+                .tools
+                .iter()
+                .find(|t| t.server == srv && t.remote_name == tool)
+        {
+            return Some(t.clone());
+        }
+        let by_remote: Vec<&McpToolInfo> = self.tools.iter().filter(|t| t.remote_name == req).collect();
+        if by_remote.len() == 1 {
+            return Some(by_remote[0].clone());
+        }
+        None
+    }
 }
 
 impl ToolProvider for McpManager {
     fn definitions(&self) -> Vec<Value> {
+        if self.is_lazy() {
+            let server_count = self.statuses.iter().filter(|s| s.connected).count().max(1);
+            return vec![
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": "mcp_discover",
+                        "description": format!("Search {} MCP tools ({} server(s)) and get their schemas.", self.tools.len(), server_count),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": { "type": "string", "description": "Filter by name/description" },
+                                "server": { "type": "string", "description": "Filter by server" }
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": "mcp_call",
+                        "description": "Invoke an MCP tool discovered via mcp_discover.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "Tool name from mcp_discover" },
+                                "arguments": { "type": "object" }
+                            },
+                            "required": ["name"]
+                        }
+                    }
+                }),
+            ];
+        }
         self.tools
             .iter()
             .map(|t| {
@@ -308,10 +435,14 @@ impl ToolProvider for McpManager {
     }
 
     fn handles(&self, name: &str) -> bool {
-        self.tools.iter().any(|t| t.qualified_name == name)
+        (self.is_lazy() && matches!(name, "mcp_discover" | "mcp_call"))
+            || self.tools.iter().any(|t| t.qualified_name == name)
     }
 
-    fn needs_approval(&self, _name: &str, policy: ApprovalPolicy) -> bool {
+    fn needs_approval(&self, name: &str, policy: ApprovalPolicy) -> bool {
+        if name == "mcp_discover" {
+            return false;
+        }
         policy != ApprovalPolicy::Never
     }
 
@@ -322,26 +453,53 @@ impl ToolProvider for McpManager {
         mut cancel: watch::Receiver<bool>,
         _on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
-        let info = self.tools.iter().find(|t| t.qualified_name == name).cloned();
         let name = name.to_string();
         let args_str = arguments.to_string();
         Box::pin(async move {
-            let Some(info) = info else {
-                return format!("Error: unknown MCP tool `{name}`");
-            };
-            let Some(client) = self.clients.get(&info.server) else {
-                return format!("Error: MCP server `{}` is not connected", info.server);
-            };
-            let args_val: Value = serde_json::from_str(if args_str.trim().is_empty() {
+            let parsed_args: Value = serde_json::from_str(if args_str.trim().is_empty() {
                 "{}"
             } else {
                 &args_str
             })
             .unwrap_or_else(|_| json!({}));
 
+            if name == "mcp_discover" {
+                return self.discover_tools(&parsed_args);
+            }
+
+            let (target_name, call_args) = if name == "mcp_call" {
+                let Some(tname) = parsed_args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return "Error: `mcp_call` requires a non-empty `name`.".into();
+                };
+                let inner_args = match parsed_args.get("arguments") {
+                    Some(Value::String(s)) => {
+                        serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                    }
+                    Some(v) if v.is_object() => v.clone(),
+                    _ => json!({}),
+                };
+                (tname.to_string(), inner_args)
+            } else {
+                (name.clone(), parsed_args)
+            };
+
+            let Some(info) = self.resolve_tool(&target_name) else {
+                return format!(
+                    "Error: unknown MCP tool `{target_name}`. Use `mcp_discover` to inspect available tools."
+                );
+            };
+            let Some(client) = self.clients.get(&info.server) else {
+                return format!("Error: MCP server `{}` is not connected", info.server);
+            };
+
             tokio::select! {
-                res = client.call_tool(&info.remote_name, args_val) => match res {
-                    Ok(out) => clip(&out, 30_000),
+                res = client.call_tool(&info.remote_name, call_args) => match res {
+                    Ok(out) => clip(&out, 128_000),
                     Err(e) => format!("Error: {e:#}"),
                 },
                 _ = cancel.wait_for(|s| *s) => "Not run: the user stopped the agent.".into(),
@@ -395,5 +553,57 @@ mod tests {
             "isError": true
         });
         assert_eq!(format_mcp_result(&err), "Error: boom");
+    }
+
+    fn fake_manager(count: usize) -> McpManager {
+        let tools = (0..count)
+            .map(|i| McpToolInfo {
+                qualified_name: format!("mcp__srv__tool_{i}"),
+                server: "srv".into(),
+                remote_name: format!("tool_{i}"),
+                description: format!("Performs action #{i} on docs"),
+                input_schema: json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+            })
+            .collect();
+        McpManager {
+            clients: HashMap::new(),
+            tools,
+            statuses: vec![McpServerStatus {
+                name: "srv".into(),
+                command: "fake".into(),
+                connected: true,
+                tools: Vec::new(),
+                error: None,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn switches_to_lazy_mcp_discovery_above_five_tools() {
+        let small = fake_manager(5);
+        assert!(!small.is_lazy());
+        assert_eq!(small.definitions().len(), 5);
+
+        let large = fake_manager(20);
+        assert!(large.is_lazy());
+        let defs = large.definitions();
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[0]["function"]["name"], "mcp_discover");
+        assert_eq!(defs[1]["function"]["name"], "mcp_call");
+        assert!(!large.needs_approval("mcp_discover", ApprovalPolicy::Everything));
+        assert!(large.needs_approval("mcp_call", ApprovalPolicy::Commands));
+
+        // Ensure lazy schema overhead stays around ~120 tokens (< 160 tokens).
+        let est_tokens: u64 = defs
+            .iter()
+            .map(|d| (d.to_string().len() as u64).div_ceil(4))
+            .sum();
+        assert!(est_tokens <= 160, "lazy MCP schemas used {est_tokens} tokens");
+
+        let found = large
+            .run("mcp_discover", r#"{"query":"tool_17"}"#, watch::channel(false).1, None)
+            .await;
+        assert!(found.contains("mcp__srv__tool_17"), "{found}");
+        assert!(!found.contains("mcp__srv__tool_2\n"), "{found}");
     }
 }

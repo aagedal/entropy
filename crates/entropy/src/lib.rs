@@ -12,6 +12,7 @@
 
 pub mod attachments;
 pub mod chat;
+pub mod checkpoint;
 pub mod config;
 pub mod context;
 pub mod edit;
@@ -26,25 +27,30 @@ pub mod subagent;
 pub mod tools;
 
 pub use attachments::{ImageAttachment, MAX_IMAGES_PER_MESSAGE, build_user_message};
-pub use chat::{Chat, ChatStore, ChatSummary, Compaction, project_id_for_path, user_message_title_source};
+pub use chat::{
+    Chat, ChatStore, ChatSummary, Compaction, SubagentMeta, project_id_for_path,
+    user_message_title_source,
+};
+pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
 pub use config::{CustomToolConfig, EntropyConfig, McpServerConfig};
-pub use context::ContextBudget;
+pub use context::{ContextBudget, PruneReport, PruneState};
 pub use edit::{EditOutcome, EditSpec, MatchStrategy, apply_edit, apply_multi_edit, unified_diff};
 pub use engine::{
-    ApprovalPolicy, EventSink, HarnessEvent, MAX_STEPS, ModelEndpoint, SessionManager, StreamReply,
-    SubagentHandler, TokenUsage, ToolCall, TurnConfig, compact_chat, run_turn,
+    ApprovalPolicy, DoomLoopGuard, EventSink, HarnessEvent, MAX_STEPS, ModelEndpoint,
+    SessionManager, StreamReply, SubagentHandler, TokenUsage, ToolCall, TurnConfig, compact_chat,
+    run_turn,
 };
 pub use git::{CommitResult, GitSummary, PrDraft, PullRequestInfo, PushResult};
-pub use mcp::{McpManager, McpServerStatus, McpToolInfo};
+pub use mcp::{LAZY_MCP_THRESHOLD, McpManager, McpServerStatus, McpToolInfo};
 pub use models::{ModelInfo, completions_url, fetch_models, normalize_base_url};
 pub use prompt::PromptConfig;
 pub use skills::{Skill, SkillScope};
 pub use subagent::{
-    DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentEvent, SubagentObserver, SubagentRequest,
-    run_subagent_loop,
+    DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentEvent, SubagentObserver,
+    SubagentPersistence, SubagentRequest, run_subagent_loop, run_subagent_loop_with_options,
 };
 pub use tools::{
     CommandOutput, CommandRunner, CustomToolRegistry, Kind, LocalShellRunner, OutputCallback,
-    PathMapper, ToolProvider, Workspace, WorkspaceFolder, clip, kind, run_process,
-    run_process_streaming,
+    PathMapper, PostEditChecker, ToolProvider, Workspace, WorkspaceFolder, clip, clip_inline,
+    inline_output_cap, kind, offload_if_large, run_process, run_process_streaming,
 };

@@ -9,6 +9,8 @@
 //!    `/compact`), older turns are summarized into a [`Compaction`] checkpoint preserving goals,
 //!    modified files, decisions, and open tasks.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 
 use crate::chat::{Chat, Compaction};
@@ -18,8 +20,12 @@ use crate::chat::{Chat, Compaction};
 pub struct ContextBudget {
     /// Model context window in tokens.
     pub context_window: u64,
-    /// Fraction of `context_window` at which stale tool outputs begin being pruned (e.g. 0.65).
+    /// Fraction of `context_window` at which a Stage 1 pruning epoch triggers (e.g. 0.65).
     pub prune_ratio: f32,
+    /// Target fraction of `context_window` to prune down to within a single epoch (e.g. 0.45),
+    /// creating hysteresis so subsequent steps keep an identical KV-cache prefix until `prune_ratio`
+    /// is crossed again.
+    pub prune_target_ratio: f32,
     /// Fraction of `context_window` at which automatic compaction triggers (e.g. 0.80).
     pub compact_ratio: f32,
     /// Minimum number of most-recent `role: "tool"` messages left verbatim during pruning.
@@ -33,6 +39,7 @@ impl ContextBudget {
         Self {
             context_window: context_window.max(4_096),
             prune_ratio: 0.65,
+            prune_target_ratio: 0.45,
             compact_ratio: 0.80,
             keep_recent_tools: 4,
             keep_recent_messages: 6,
@@ -43,9 +50,47 @@ impl ContextBudget {
         ((self.context_window as f64) * (self.prune_ratio as f64)) as u64
     }
 
+    pub fn prune_target(&self) -> u64 {
+        ((self.context_window as f64) * (self.prune_target_ratio.min(self.prune_ratio) as f64)) as u64
+    }
+
     pub fn compact_threshold(&self) -> u64 {
         ((self.context_window as f64) * (self.compact_ratio as f64)) as u64
     }
+}
+
+/// Persistent per-turn pruning epoch state keeping pruned prefixes byte-for-byte stable
+/// across consecutive requests so `llama-server` retains its KV cache prefix.
+#[derive(Debug, Default, Clone)]
+pub struct PruneState {
+    /// `tool_call_id`s already stubbed in previous epochs.
+    pruned_call_ids: HashSet<String>,
+    /// Number of discrete pruning epochs triggered so far.
+    pub epoch: usize,
+}
+
+impl PruneState {
+    pub fn reset(&mut self) {
+        self.pruned_call_ids.clear();
+        self.epoch = 0;
+    }
+
+    pub fn pruned_count(&self) -> usize {
+        self.pruned_call_ids.len()
+    }
+}
+
+/// Result of calling [`apply_pruning_epoch`] on an outgoing request's active messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Whether a brand-new pruning epoch fired on this step (meaning the prefix changed).
+    pub epoch_triggered: bool,
+    /// Number of newly pruned tool messages in this epoch (0 when reusing prior stubs only).
+    pub newly_pruned: usize,
+    /// Total number of tool messages stubbed in the outgoing request.
+    pub total_stubbed: usize,
+    /// Current epoch number.
+    pub epoch: usize,
 }
 
 /// Fast local token estimate (~4 chars/token + light structural overhead, aligned with typical BPE/SentencePiece tokenizers).
@@ -121,20 +166,69 @@ pub fn active_messages(chat: &Chat) -> Vec<Value> {
     }
 }
 
-/// Stage 1: Replaces large stale `role: "tool"` outputs (older than `budget.keep_recent_tools`)
-/// with compact stubs when the estimated prompt exceeds `budget.prune_threshold()`.
-/// Returns the number of tool messages pruned.
-pub fn prune_stale_tool_outputs(
+const MIN_PRUNABLE_CHARS: usize = 800;
+const STUB_PREVIEW_CHARS: usize = 160;
+
+fn format_pruned_stub(content: &str) -> String {
+    let preview: String = content
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(STUB_PREVIEW_CHARS)
+        .collect();
+    format!(
+        "[Earlier tool output pruned to save context ({} chars). First line: {:?}. Re-run tool if needed.]",
+        content.len(),
+        preview
+    )
+}
+
+/// Stage 1 (KV-cache-friendly discrete epochs with hysteresis):
+///
+/// 1. Deterministically re-applies stubs for every `tool_call_id` already pruned in earlier
+///    epochs so the prompt prefix stays byte-for-byte identical between epochs.
+/// 2. Only triggers a new pruning epoch when estimated tokens cross `budget.prune_threshold()`
+///    (e.g. 65%), batch-pruning eligible older tool outputs down to `budget.prune_target()`
+///    (e.g. 45%) in one shot so subsequent steps enjoy uninterrupted KV-cache prefix hits.
+pub fn apply_pruning_epoch(
     system: &Value,
     messages: &mut [Value],
     tools: &[Value],
     budget: &ContextBudget,
-) -> usize {
-    const MIN_PRUNABLE_CHARS: usize = 800;
-    const STUB_PREVIEW_CHARS: usize = 160;
+    state: &mut PruneState,
+) -> PruneReport {
+    let mut total_stubbed = 0usize;
 
+    // 1. Deterministically re-apply already-pruned tool outputs so the prefix never drifts.
+    if !state.pruned_call_ids.is_empty() {
+        for msg in messages.iter_mut() {
+            if msg["role"].as_str() != Some("tool") {
+                continue;
+            }
+            let Some(call_id) = msg["tool_call_id"].as_str() else {
+                continue;
+            };
+            if !state.pruned_call_ids.contains(call_id) {
+                continue;
+            }
+            if let Some(content) = msg["content"].as_str()
+                && !content.starts_with("[Earlier tool output pruned")
+            {
+                msg["content"] = Value::String(format_pruned_stub(content));
+                total_stubbed += 1;
+            }
+        }
+    }
+
+    // 2. Hysteresis check: only open a new epoch if we crossed the high-water threshold.
     if estimate_request_tokens(system, messages, tools) < budget.prune_threshold() {
-        return 0;
+        return PruneReport {
+            epoch_triggered: false,
+            newly_pruned: 0,
+            total_stubbed,
+            epoch: state.epoch,
+        };
     }
 
     let tool_indices: Vec<usize> = messages
@@ -143,35 +237,52 @@ pub fn prune_stale_tool_outputs(
         .filter_map(|(i, m)| (m["role"].as_str() == Some("tool")).then_some(i))
         .collect();
     let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
-    let mut pruned = 0;
+    let target = budget.prune_target();
+    let mut newly_pruned = 0usize;
 
     for &idx in &tool_indices[..cutoff] {
         let Some(content) = messages[idx]["content"].as_str() else {
             continue;
         };
-        if content.len() < MIN_PRUNABLE_CHARS {
+        if content.len() < MIN_PRUNABLE_CHARS || content.starts_with("[Earlier tool output pruned") {
             continue;
         }
-        let preview: String = content
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(STUB_PREVIEW_CHARS)
-            .collect();
-        let stub = format!(
-            "[Earlier tool output pruned to save context ({} chars). First line: {:?}. Re-run tool if needed.]",
-            content.len(),
-            preview
-        );
+        let stub = format_pruned_stub(content);
+        if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
+            state.pruned_call_ids.insert(call_id.to_string());
+        }
         messages[idx]["content"] = Value::String(stub);
-        pruned += 1;
+        newly_pruned += 1;
+        total_stubbed += 1;
 
-        if estimate_request_tokens(system, messages, tools) < budget.prune_threshold() {
+        if estimate_request_tokens(system, messages, tools) <= target {
             break;
         }
     }
-    pruned
+
+    if newly_pruned > 0 {
+        state.epoch += 1;
+    }
+
+    PruneReport {
+        epoch_triggered: newly_pruned > 0,
+        newly_pruned,
+        total_stubbed,
+        epoch: state.epoch,
+    }
+}
+
+/// Stage 1 (stateless single-shot helper): Replaces large stale `role: "tool"` outputs
+/// (older than `budget.keep_recent_tools`) with compact stubs when the estimated prompt exceeds
+/// `budget.prune_threshold()`. Returns the number of tool messages pruned.
+pub fn prune_stale_tool_outputs(
+    system: &Value,
+    messages: &mut [Value],
+    tools: &[Value],
+    budget: &ContextBudget,
+) -> usize {
+    let mut state = PruneState::default();
+    apply_pruning_epoch(system, messages, tools, budget, &mut state).newly_pruned
 }
 
 /// Chooses a clean compaction cut index in `chat.messages` that keeps at least
@@ -264,6 +375,7 @@ mod tests {
         let budget = ContextBudget {
             context_window: 8_000,
             prune_ratio: 0.50,
+            prune_target_ratio: 0.30,
             compact_ratio: 0.80,
             keep_recent_tools: 1,
             keep_recent_messages: 4,
@@ -272,6 +384,57 @@ mod tests {
         assert!(pruned >= 1);
         assert!(msgs[1]["content"].as_str().unwrap().contains("pruned to save context"));
         assert_eq!(msgs[3]["content"].as_str().unwrap(), "recent output");
+    }
+
+    #[test]
+    fn pruning_epochs_preserve_prefix_stability_with_hysteresis() {
+        let system = json!({"role": "system", "content": "sys"});
+        let chunk = "abcd\n".repeat(1_200); // 6,000 chars ≈ 1,500 tokens each
+        let base_msgs = vec![
+            json!({"role": "user", "content": "inspect"}),
+            json!({"role": "tool", "tool_call_id": "t1", "content": chunk}),
+            json!({"role": "tool", "tool_call_id": "t2", "content": chunk}),
+            json!({"role": "tool", "tool_call_id": "t3", "content": chunk}),
+            json!({"role": "tool", "tool_call_id": "t4", "content": "small recent"}),
+        ];
+        // Window = 6,000 -> threshold 65% = 3,900, target 45% = 2,700.
+        // Initial tokens ≈ 4,500 (> 3,900). Epoch 1 should prune t1 + t2 to get <= 2,700.
+        let budget = ContextBudget {
+            context_window: 6_000,
+            prune_ratio: 0.65,
+            prune_target_ratio: 0.45,
+            compact_ratio: 0.85,
+            keep_recent_tools: 1,
+            keep_recent_messages: 4,
+        };
+        let mut state = PruneState::default();
+
+        let mut step1 = base_msgs.clone();
+        let r1 = apply_pruning_epoch(&system, &mut step1, &[], &budget, &mut state);
+        assert!(r1.epoch_triggered);
+        assert_eq!(r1.epoch, 1);
+        assert_eq!(r1.newly_pruned, 2);
+
+        // Step 2 adds ~800 tokens (still below 65% threshold): NO new epoch should fire,
+        // and messages[..base_msgs.len()] must be byte-for-byte identical to step1!
+        let mut step2 = base_msgs.clone();
+        step2.push(json!({"role": "assistant", "content": "x".repeat(3_000)}));
+        let r2 = apply_pruning_epoch(&system, &mut step2, &[], &budget, &mut state);
+        assert!(!r2.epoch_triggered);
+        assert_eq!(r2.epoch, 1);
+        assert_eq!(r2.newly_pruned, 0);
+        assert_eq!(r2.total_stubbed, 2);
+        assert_eq!(step2[..base_msgs.len()], step1[..]);
+
+        // Step 3 pushes usage back over 65% threshold -> Epoch 2 fires and prunes t3.
+        let mut step3 = step2.clone();
+        step3[1] = base_msgs[1].clone();
+        step3[2] = base_msgs[2].clone();
+        step3.push(json!({"role": "tool", "tool_call_id": "t5", "content": "y".repeat(8_000)}));
+        let r3 = apply_pruning_epoch(&system, &mut step3, &[], &budget, &mut state);
+        assert!(r3.epoch_triggered);
+        assert_eq!(r3.epoch, 2);
+        assert_eq!(r3.newly_pruned, 1);
     }
 
     #[test]
@@ -329,6 +492,8 @@ mod tests {
                 context_window: 65_536,
             },
             observer: None,
+            persistence: None,
+            sessions: None,
         };
         tools.push(crate::engine::SubagentHandler::tool_definition(&sub));
 

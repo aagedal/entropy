@@ -5,12 +5,14 @@ mod highlight;
 mod state;
 mod ui;
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use base64::Engine as _;
 use clap::{Parser, ValueEnum};
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
@@ -21,21 +23,21 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use entropy::{
-    ApprovalPolicy, Chat, ChatStore, CommandRunner, CustomToolRegistry, DefaultSubagentHandler,
-    EntropyConfig, EventSink, HarnessEvent, ImageAttachment, LocalShellRunner, MAX_STEPS,
-    McpManager, PromptConfig, SessionManager, SubagentHandler, ToolProvider, TurnConfig, Workspace,
-    WorkspaceFolder, build_user_message, compact_chat, files, git, models, project_id_for_path,
-    run_turn,
+    ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, CommandRunner, CustomToolRegistry,
+    DefaultSubagentHandler, EntropyConfig, EventSink, HarnessEvent, ImageAttachment,
+    LocalShellRunner, MAX_STEPS, McpManager, PromptConfig, SessionManager, SubagentHandler,
+    SubagentPersistence, ToolProvider, TurnConfig, Workspace, WorkspaceFolder, build_user_message,
+    compact_chat, files, git, models, project_id_for_path, run_turn,
 };
 use futures_util::StreamExt;
-use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
 
 use crate::connect::resolve_connection;
 use crate::state::{
-    AppState, CommandAction, Overlay, TuiEvent, TuiEventSink, TuiSubagentObserver,
-    WorkspaceCapabilities,
+    AgentDetailView, AppState, CommandAction, Overlay, TuiEvent, TuiEventSink,
+    TuiSubagentObserver, WorkspaceCapabilities,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -114,6 +116,14 @@ struct Cli {
     #[arg(long)]
     no_subagents: bool,
 
+    /// Run in inline terminal viewport mode (preserves native terminal scrollback and text selection).
+    #[arg(long)]
+    inline: bool,
+
+    /// Optional post-edit checker command (e.g. `cargo check --message-format=short`).
+    #[arg(long)]
+    check: Option<String>,
+
     /// Custom directory for storing Entropy chat transcripts.
     #[arg(long)]
     chats_dir: Option<PathBuf>,
@@ -134,7 +144,10 @@ async fn main() -> anyhow::Result<()> {
         None => ChatStore::default_store()?,
     };
 
-    let config = EntropyConfig::load(Some(&workspace_root));
+    let mut config = EntropyConfig::load(Some(&workspace_root));
+    if let Some(check_cmd) = cli.check {
+        config.post_edit_check = Some(check_cmd);
+    }
 
     let url = cli
         .url
@@ -206,6 +219,7 @@ async fn main() -> anyhow::Result<()> {
         capabilities,
         initial_chat,
         initial_images,
+        cli.inline,
     )
     .await
 }
@@ -264,8 +278,8 @@ async fn run_headless(
         None
     };
 
-    let sessions = SessionManager::new();
-    let (stopped, steer_rx) = sessions.begin_turn(&chat.id, &chat.project)?;
+    let sessions = Arc::new(SessionManager::new());
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, &chat.project)?;
     chat.messages
         .push(build_user_message(&prompt_text, &images, None));
     store.save(&mut chat)?;
@@ -275,19 +289,33 @@ async fn run_headless(
         .and_then(|n| n.to_str())
         .unwrap_or("workspace")
         .to_string();
+    let project_id = chat.project.clone();
     let cfg = build_turn_config(
         &project_name,
+        &project_id,
         &workspace_root,
         store,
         &connection,
         &config,
+        config.post_edit_check.as_deref(),
         mcp,
         approvals,
         capabilities,
+        Some(sessions.clone()),
+        None,
         None,
     )?;
 
-    let res = run_turn(&sessions, Arc::new(StdoutSink), cfg, &mut chat, stopped, steer_rx).await;
+    let res = run_turn(
+        &sessions,
+        Arc::new(StdoutSink),
+        cfg,
+        &mut chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    )
+    .await;
     sessions.end_turn(&chat.id);
     io::stdout().flush().ok();
     res
@@ -296,13 +324,17 @@ async fn run_headless(
 #[allow(clippy::too_many_arguments)]
 fn build_turn_config(
     project_name: &str,
+    project_id: &str,
     workspace_root: &PathBuf,
     store: ChatStore,
     connection: &connect::Connection,
     config: &EntropyConfig,
+    post_edit_check: Option<&str>,
     mcp: Option<Arc<McpManager>>,
     approvals: ApprovalPolicy,
     capabilities: WorkspaceCapabilities,
+    sessions: Option<Arc<SessionManager>>,
+    checkpoint: Option<Arc<CheckpointRecorder>>,
     subagent_tx: Option<mpsc::UnboundedSender<TuiEvent>>,
 ) -> anyhow::Result<TurnConfig> {
     let folders = vec![WorkspaceFolder {
@@ -320,7 +352,15 @@ fn build_turn_config(
     prompt_cfg.edits = capabilities.edits;
     prompt_cfg.subagents = capabilities.subagents;
 
-    let workspace = Workspace::new(&folders, runner, capabilities.edits)?;
+    let mut workspace = Workspace::new(&folders, runner, capabilities.edits)?;
+    if let Some(ckpt) = checkpoint {
+        workspace = workspace.with_checkpoint(ckpt);
+    }
+    if let Some(cmd) = post_edit_check.filter(|s| !s.trim().is_empty()) {
+        let timeout = Duration::from_secs(config.post_edit_check_timeout_secs.unwrap_or(15));
+        workspace = workspace.with_post_edit_check(cmd, timeout);
+    }
+
     let endpoint = connection.endpoint();
     let subagents: Option<Arc<dyn SubagentHandler>> = capabilities.subagents.then(|| {
         Arc::new(DefaultSubagentHandler {
@@ -330,6 +370,11 @@ fn build_turn_config(
             observer: subagent_tx.map(|tx| {
                 Arc::new(TuiSubagentObserver { tx }) as Arc<dyn entropy::SubagentObserver>
             }),
+            persistence: Some(SubagentPersistence {
+                store: store.clone(),
+                project_id: project_id.to_string(),
+            }),
+            sessions,
         }) as Arc<dyn SubagentHandler>
     });
 
@@ -358,6 +403,14 @@ fn build_turn_config(
     })
 }
 
+/// Effects returned by key/command handlers that need direct terminal access.
+enum LoopEffect {
+    None,
+    OpenEditor,
+    RawScrollback,
+    CopyLastResponse,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tui(
     workspace_root: PathBuf,
@@ -368,12 +421,25 @@ async fn run_tui(
     capabilities: WorkspaceCapabilities,
     initial_chat: Chat,
     initial_images: Vec<ImageAttachment>,
+    inline_mode: bool,
 ) -> anyhow::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let mut terminal = if inline_mode {
+        let (_, rows) = crossterm::terminal::size().unwrap_or((100, 28));
+        let inline_h = rows.saturating_sub(4).clamp(10, 18);
+        let backend = CrosstermBackend::new(stdout);
+        Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Inline(inline_h),
+            },
+        )?
+    } else {
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        let backend = CrosstermBackend::new(stdout);
+        Terminal::new(backend)?
+    };
 
     let mut app_state = AppState::new(
         workspace_root,
@@ -385,16 +451,19 @@ async fn run_tui(
         initial_chat,
     );
     app_state.pending_images = initial_images;
+    app_state.inline_mode = inline_mode;
 
     // Ensure terminal is always restored even on error.
     let result = tui_event_loop(&mut terminal, app_state).await;
 
     disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
+    if !inline_mode {
+        execute!(
+            terminal.backend_mut(),
+            LeaveAlternateScreen,
+            DisableMouseCapture
+        )?;
+    }
     terminal.show_cursor()?;
     result
 }
@@ -428,6 +497,9 @@ async fn tui_event_loop(
     }
 
     while !state.should_quit {
+        if state.inline_mode {
+            flush_inline_messages(terminal, &mut state)?;
+        }
         terminal.draw(|f| ui::draw(f, &state))?;
 
         tokio::select! {
@@ -435,10 +507,10 @@ async fn tui_event_loop(
                 state.tick = state.tick.wrapping_add(1);
             }
             Some(ev) = rx.recv() => {
-                let mut refresh_git = matches!(&ev, TuiEvent::TurnFinished { .. });
+                let mut refresh_git = matches!(&ev, TuiEvent::TurnFinished { .. } | TuiEvent::ShellFinished { .. });
                 state.apply_event(ev);
                 while let Ok(next) = rx.try_recv() {
-                    if matches!(&next, TuiEvent::TurnFinished { .. }) {
+                    if matches!(&next, TuiEvent::TurnFinished { .. } | TuiEvent::ShellFinished { .. }) {
                         refresh_git = true;
                     }
                     state.apply_event(next);
@@ -453,7 +525,34 @@ async fn tui_event_loop(
                 };
                 match ev {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
-                        handle_key_event(&mut state, key, &tx);
+                        match handle_key_event(&mut state, key, &tx) {
+                            LoopEffect::None => {}
+                            LoopEffect::OpenEditor => {
+                                drop(term_events);
+                                open_external_editor(terminal, &mut state)?;
+                                term_events = EventStream::new();
+                            }
+                            LoopEffect::RawScrollback => {
+                                if state.inline_mode {
+                                    state.raw_mode = !state.raw_mode;
+                                    state.push_notice(
+                                        if state.raw_mode {
+                                            "Raw borderless rendering: on (copy-friendly)."
+                                        } else {
+                                            "Raw borderless rendering: off."
+                                        },
+                                        false,
+                                    );
+                                } else {
+                                    drop(term_events);
+                                    enter_raw_scrollback_view(terminal, &state)?;
+                                    term_events = EventStream::new();
+                                }
+                            }
+                            LoopEffect::CopyLastResponse => {
+                                copy_last_response(&mut state);
+                            }
+                        }
                     }
                     Event::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollUp => state.scroll_up(3),
@@ -476,15 +575,236 @@ async fn tui_event_loop(
     Ok(())
 }
 
+/// Flushes newly finalized messages directly into native terminal scrollback in `--inline` mode.
+fn flush_inline_messages(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &mut AppState,
+) -> anyhow::Result<()> {
+    let total = state.chat.messages.len();
+    if state.emitted_message_count >= total {
+        return Ok(());
+    }
+    let mut call_meta: HashMap<String, (String, String)> = HashMap::new();
+    for msg in &state.chat.messages {
+        if let Some(calls) = msg["tool_calls"].as_array() {
+            for c in calls {
+                if let Some(id) = c["id"].as_str() {
+                    let name = c["function"]["name"].as_str().unwrap_or("tool").to_string();
+                    let args = c["function"]["arguments"].as_str().unwrap_or("").to_string();
+                    call_meta.insert(id.to_string(), (name, args));
+                }
+            }
+        }
+    }
+    let width = terminal.size().map(|s| s.width as usize).unwrap_or(100).max(20);
+    for idx in state.emitted_message_count..total {
+        let lines = ui::render_message_for_scrollback(
+            &state.chat.messages[idx],
+            &call_meta,
+            state.show_thinking,
+            state.expand_tools,
+            state.raw_mode,
+            width,
+        );
+        if !lines.is_empty() {
+            let h = lines.len().min(u16::MAX as usize) as u16;
+            terminal.insert_before(h, |buf| {
+                use ratatui::widgets::Widget;
+                ratatui::widgets::Paragraph::new(lines).render(buf.area, buf);
+            })?;
+        }
+    }
+    state.emitted_message_count = total;
+    Ok(())
+}
+
+/// Leaves alternate screen & disables mouse capture so the user can natively scroll, select,
+/// and copy any part of the plain-text transcript, then restores the TUI on keypress.
+fn enter_raw_scrollback_view(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &AppState,
+) -> anyhow::Result<()> {
+    disable_raw_mode()?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
+    terminal.show_cursor()?;
+
+    let plain = ui::format_plain_transcript(state);
+    let mut out = io::stdout();
+    writeln!(out, "\n--- Entropy Raw Scrollback (native select & copy active) ---")?;
+    if plain.trim().is_empty() {
+        writeln!(out, "(empty transcript)")?;
+    } else {
+        write!(out, "{plain}")?;
+    }
+    writeln!(
+        out,
+        "--- Press Enter, Esc, q, or Alt+R to return to Entropy ---"
+    )?;
+    out.flush()?;
+
+    enable_raw_mode()?;
+    loop {
+        if let Ok(Event::Key(key)) = crossterm::event::read()
+            && key.kind == KeyEventKind::Press
+        {
+            let exit = matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
+                || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('r'))
+                || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'));
+            if exit {
+                break;
+            }
+        }
+    }
+
+    execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableMouseCapture
+    )?;
+    terminal.clear()?;
+    Ok(())
+}
+
+/// Suspends the TUI to edit the current composer buffer in `$VISUAL` / `$EDITOR` (`Ctrl+G`).
+fn open_external_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &mut AppState,
+) -> anyhow::Result<()> {
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".into()
+            } else {
+                "vi".into()
+            }
+        });
+
+    let tmp_path = std::env::temp_dir().join(format!("entropy-prompt-{}.md", std::process::id()));
+    std::fs::write(&tmp_path, &state.composer.text)?;
+
+    disable_raw_mode()?;
+    if !state.inline_mode {
+        execute!(
+            terminal.backend_mut(),
+            LeaveAlternateScreen,
+            DisableMouseCapture
+        )?;
+    }
+    terminal.show_cursor()?;
+
+    let mut parts = editor.split_whitespace();
+    let program = parts.next().unwrap_or("vi");
+    let mut cmd = std::process::Command::new(program);
+    for arg in parts {
+        cmd.arg(arg);
+    }
+    cmd.arg(&tmp_path);
+    let status = cmd.status();
+
+    enable_raw_mode()?;
+    if !state.inline_mode {
+        execute!(
+            terminal.backend_mut(),
+            EnterAlternateScreen,
+            EnableMouseCapture
+        )?;
+    }
+    terminal.clear()?;
+
+    match status {
+        Ok(st) if st.success() => {
+            if let Ok(edited) = std::fs::read_to_string(&tmp_path) {
+                let cleaned = edited.trim_end_matches('\n').to_string();
+                state.composer.text = cleaned;
+                state.composer.cursor = state.composer.text.len();
+                state.on_composer_edited();
+            }
+        }
+        Ok(st) => {
+            state.push_notice(format!("Editor `{editor}` exited with {st}."), true);
+        }
+        Err(e) => {
+            state.push_notice(format!("Couldn't launch `{editor}`: {e}"), true);
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    Ok(())
+}
+
+/// Copies the last non-empty assistant response to the clipboard (OSC 52 + OS clipboard tool).
+fn copy_last_response(state: &mut AppState) {
+    let Some(text) = state.last_assistant_response() else {
+        state.push_notice("No assistant response to copy yet.", false);
+        return;
+    };
+
+    // 1. Emit OSC 52 escape sequence (works natively in Ghostty, Kitty, WezTerm, iTerm2, SSH, tmux).
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let mut out = io::stdout();
+    let _ = write!(out, "\x1b]52;c;{b64}\x07");
+    let _ = out.flush();
+
+    // 2. Best-effort OS clipboard command so local paste works even in terminals without OSC 52.
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut child) = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (prog, args) in [
+            ("wl-copy", &[][..]),
+            ("xclip", &["-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--input"][..]),
+        ] {
+            if let Ok(mut child) = std::process::Command::new(prog)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().is_ok_and(|s| s.success()) {
+                    break;
+                }
+            }
+        }
+    }
+
+    state.push_notice(
+        format!("Copied last response ({} chars) to clipboard.", text.chars().count()),
+        false,
+    );
+}
+
 fn handle_key_event(
     state: &mut AppState,
     key: KeyEvent,
     tx: &mpsc::UnboundedSender<TuiEvent>,
-) {
+) -> LoopEffect {
     // Global quit shortcut.
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
         state.should_quit = true;
-        return;
+        return LoopEffect::None;
     }
 
     // Ctrl+C: stop running turn if busy; otherwise require double-tap within ~1.5s to quit.
@@ -492,23 +812,23 @@ fn handle_key_event(
         if state.busy {
             state.sessions.stop(&state.chat.id);
             state.push_notice("Stopping current turn…", false);
-            return;
+            return LoopEffect::None;
         }
         if let Some(prev) = state.last_ctrl_c_tick
             && state.tick.saturating_sub(prev) < 20
         {
             state.should_quit = true;
-            return;
+            return LoopEffect::None;
         }
         state.last_ctrl_c_tick = Some(state.tick);
         state.push_notice("Press Ctrl+C again (or Ctrl+Q) to quit.", false);
-        return;
+        return LoopEffect::None;
     }
 
     // Overlay navigation takes precedence.
     if state.overlay.is_some() {
         handle_overlay_key(state, key, tx);
-        return;
+        return LoopEffect::None;
     }
 
     // Pending approval prompt takes precedence over typing.
@@ -525,15 +845,47 @@ fn handle_key_event(
             }
             _ => {}
         }
-        return;
+        return LoopEffect::None;
     }
 
-    // Global shortcuts when composer is focused.
+    // Alt shortcuts when composer is focused.
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        match key.code {
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                return LoopEffect::RawScrollback;
+            }
+            KeyCode::Char('m') | KeyCode::Char('M') => {
+                let action = state.open_models_overlay();
+                return dispatch_action(state, action, tx);
+            }
+            KeyCode::Enter if state.busy => {
+                let input = state.composer.take_and_record();
+                state.on_composer_edited();
+                if !input.is_empty() {
+                    state.queue_follow_up(&input);
+                }
+                return LoopEffect::None;
+            }
+            _ => {}
+        }
+    }
+
+    // Global Ctrl shortcuts when composer is focused.
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         match key.code {
+            KeyCode::Char('a') => {
+                state.open_agents_overlay();
+                return LoopEffect::None;
+            }
+            KeyCode::Char('g') => {
+                return LoopEffect::OpenEditor;
+            }
+            KeyCode::Char('o') => {
+                return LoopEffect::CopyLastResponse;
+            }
             KeyCode::Char('t') => {
                 state.show_thinking = !state.show_thinking;
-                return;
+                return LoopEffect::None;
             }
             KeyCode::Char('e') => {
                 if state.composer.text.is_empty() {
@@ -541,43 +893,34 @@ fn handle_key_event(
                 } else {
                     state.composer.move_end();
                 }
-                return;
+                return LoopEffect::None;
             }
             KeyCode::Char('s') => {
                 state.open_sessions_overlay();
-                return;
-            }
-            KeyCode::Char('o') => {
-                let action = state.open_models_overlay();
-                dispatch_action(state, action, tx);
-                return;
+                return LoopEffect::None;
             }
             KeyCode::Char('u') => {
                 state.scroll_up(10);
-                return;
+                return LoopEffect::None;
             }
             KeyCode::Char('d') => {
                 state.scroll_down(10);
-                return;
+                return LoopEffect::None;
             }
             KeyCode::Char('p') => {
                 if state.move_slash_selection(-1) || state.move_at_selection(-1) {
-                    return;
+                    return LoopEffect::None;
                 }
             }
             KeyCode::Char('n') => {
                 if state.move_slash_selection(1) || state.move_at_selection(1) {
-                    return;
+                    return LoopEffect::None;
                 }
             }
             KeyCode::Char('w') => {
                 state.composer.delete_word_back();
                 state.on_composer_edited();
-                return;
-            }
-            KeyCode::Char('a') => {
-                state.composer.move_home();
-                return;
+                return LoopEffect::None;
             }
             _ => {}
         }
@@ -590,14 +933,28 @@ fn handle_key_event(
         KeyCode::Esc => {
             if has_slash_suggestions {
                 state.slash_dismissed = true;
+                state.last_esc_tick = None;
             } else if has_at_suggestions {
                 state.at_dismissed = true;
+                state.last_esc_tick = None;
             } else if state.busy {
                 state.sessions.stop(&state.chat.id);
                 state.push_notice("Stopping current turn…", false);
+                state.last_esc_tick = None;
             } else if !state.composer.text.is_empty() {
                 state.composer.clear();
                 state.on_composer_edited();
+                state.last_esc_tick = None;
+            } else {
+                // `Esc Esc` double-tap opens the rewind/fork overlay.
+                if let Some(prev) = state.last_esc_tick
+                    && state.tick.saturating_sub(prev) <= 10
+                {
+                    state.last_esc_tick = None;
+                    state.open_rewind_overlay();
+                } else {
+                    state.last_esc_tick = Some(state.tick);
+                }
             }
         }
         KeyCode::Tab if has_slash_suggestions => {
@@ -625,9 +982,10 @@ fn handle_key_event(
             state.on_composer_edited();
         }
         KeyCode::Enter => {
+            state.last_esc_tick = None;
             if has_at_suggestions {
                 state.apply_at_suggestion();
-                return;
+                return LoopEffect::None;
             }
             if has_slash_suggestions {
                 let current_trimmed = state.composer.text.trim().to_string();
@@ -635,7 +993,7 @@ fn handle_key_event(
                 let chosen = items[state.slash_selected.min(items.len() - 1)].clone();
                 if chosen.needs_more_input && current_trimmed != chosen.insert.trim() {
                     state.apply_slash_suggestion();
-                    return;
+                    return LoopEffect::None;
                 }
                 if current_trimmed != chosen.insert.trim() {
                     state.composer.text = chosen.insert.trim().to_string();
@@ -645,11 +1003,24 @@ fn handle_key_event(
             let input = state.composer.take_and_record();
             state.on_composer_edited();
             if input.is_empty() && state.pending_images.is_empty() {
-                return;
+                return LoopEffect::None;
+            }
+            if let Some(shell_cmd) = input.strip_prefix('!')
+                && !state.busy
+            {
+                let cmd = shell_cmd.trim().to_string();
+                if cmd.is_empty() {
+                    state.push_notice("Usage: `!<command>` runs a local shell command directly.", false);
+                } else if !state.capabilities.bash {
+                    state.push_notice("Shell execution is disabled (`--no-bash`).", true);
+                } else {
+                    spawn_quick_shell(&state.workspace_root, cmd, tx);
+                }
+                return LoopEffect::None;
             }
             if input.starts_with('/') {
                 let action = state.handle_slash_command(&input);
-                dispatch_action(state, action, tx);
+                return dispatch_action(state, action, tx);
             } else {
                 submit_user_message(state, input, tx);
             }
@@ -689,11 +1060,13 @@ fn handle_key_event(
             }
         }
         KeyCode::Char(ch) => {
+            state.last_esc_tick = None;
             state.composer.insert_char(ch);
             state.on_composer_edited();
         }
         _ => {}
     }
+    LoopEffect::None
 }
 
 fn handle_overlay_key(
@@ -701,17 +1074,21 @@ fn handle_overlay_key(
     key: KeyEvent,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
-    match key.code {
-        KeyCode::Esc => {
-            state.overlay = None;
-            return;
-        }
-        _ => {}
-    }
-
     let Some(mut overlay) = state.overlay.take() else {
         return;
     };
+
+    // Handle `Esc` carefully: inside AgentDetailView, `Esc` returns to the `/agents` list first!
+    if key.code == KeyCode::Esc {
+        if let Overlay::Agents { selected, detail } = &mut overlay
+            && let Some(view) = detail.take()
+        {
+            *selected = view.index.min(state.subagent_order.len().saturating_sub(1));
+            state.overlay = Some(overlay);
+            return;
+        }
+        return;
+    }
 
     match &mut overlay {
         Overlay::Help | Overlay::Mcp => {
@@ -719,6 +1096,180 @@ fn handle_overlay_key(
                 return;
             }
         }
+        Overlay::Agents { selected, detail } => {
+            let total = state.subagent_order.len();
+            if let Some(view) = detail.as_mut() {
+                let idx = view.index.min(total.saturating_sub(1));
+                let step_count = state
+                    .subagent_order
+                    .get(idx)
+                    .and_then(|id| state.active_subagents.get(id))
+                    .map_or(0, |s| s.steps.len());
+
+                // `Alt+←` / `Alt+→` (or `[` / `]`) cycles between sibling sub-agents.
+                if (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Left)
+                    || key.code == KeyCode::Char('[')
+                {
+                    if total > 1 {
+                        view.index = if idx == 0 { total - 1 } else { idx - 1 };
+                        view.scroll = 0;
+                        view.focused_step = 0;
+                        view.expanded_steps.clear();
+                    }
+                } else if (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Right)
+                    || key.code == KeyCode::Char(']')
+                {
+                    if total > 1 {
+                        view.index = (idx + 1) % total;
+                        view.scroll = 0;
+                        view.focused_step = 0;
+                        view.expanded_steps.clear();
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            view.scroll = view.scroll.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            view.scroll = view.scroll.saturating_add(1);
+                        }
+                        KeyCode::PageUp => {
+                            view.scroll = view.scroll.saturating_sub(12);
+                        }
+                        KeyCode::PageDown => {
+                            view.scroll = view.scroll.saturating_add(12);
+                        }
+                        KeyCode::Tab | KeyCode::Char('n') => {
+                            if step_count > 0 {
+                                view.focused_step = (view.focused_step + 1) % step_count;
+                            }
+                        }
+                        KeyCode::BackTab | KeyCode::Char('p') => {
+                            if step_count > 0 {
+                                view.focused_step = if view.focused_step == 0 {
+                                    step_count - 1
+                                } else {
+                                    view.focused_step - 1
+                                };
+                            }
+                        }
+                        KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char(' ') => {
+                            if step_count > 0 {
+                                let target = view.focused_step.min(step_count - 1);
+                                if !view.expanded_steps.remove(&target) {
+                                    view.expanded_steps.insert(target);
+                                }
+                            }
+                        }
+                        KeyCode::Char('a') => {
+                            view.expand_all = !view.expand_all;
+                        }
+                        KeyCode::Char('x') => {
+                            if let Some(sub_id) = state.subagent_order.get(idx).cloned()
+                                && state.sessions.cancel_subagent(&sub_id)
+                            {
+                                state.push_notice("Cancelling selected sub-agent…", false);
+                            }
+                        }
+                        KeyCode::Char('q') => {
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if total > 0 {
+                            *selected = (*selected + 1).min(total - 1);
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if total > 0 {
+                            let idx = (*selected).min(total - 1);
+                            *detail = Some(AgentDetailView {
+                                index: idx,
+                                scroll: 0,
+                                expanded_steps: HashSet::new(),
+                                focused_step: 0,
+                                expand_all: false,
+                            });
+                        }
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some(sub_id) = state.subagent_order.get(*selected).cloned()
+                            && state.sessions.cancel_subagent(&sub_id)
+                        {
+                            state.push_notice("Cancelling selected sub-agent…", false);
+                        }
+                    }
+                    KeyCode::Char('q') => {
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Overlay::Diff { lines, scroll, .. } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *scroll = scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *scroll = scroll.saturating_add(1).min(lines.len());
+            }
+            KeyCode::PageUp => {
+                *scroll = scroll.saturating_sub(15);
+            }
+            KeyCode::PageDown => {
+                *scroll = scroll.saturating_add(15).min(lines.len());
+            }
+            KeyCode::Char('g') => {
+                *scroll = 0;
+            }
+            KeyCode::Char('G') => {
+                *scroll = lines.len();
+            }
+            KeyCode::Char('q') => {
+                return;
+            }
+            _ => {}
+        },
+        Overlay::Rewind { turns, selected } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *selected = selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !turns.is_empty() {
+                    *selected = (*selected + 1).min(turns.len() - 1);
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(turn) = turns.get(*selected).cloned() {
+                    state.rewind_to_turn(turn.message_index, false, true);
+                }
+                return;
+            }
+            KeyCode::Char('r') => {
+                if let Some(turn) = turns.get(*selected).cloned() {
+                    state.rewind_to_turn(turn.message_index, true, true);
+                    spawn_git_probe(&state.workspace_root, tx);
+                }
+                return;
+            }
+            KeyCode::Char('f') => {
+                if let Some(turn) = turns.get(*selected).cloned() {
+                    state.rewind_to_turn(turn.message_index, false, false);
+                }
+                return;
+            }
+            KeyCode::Char('q') => {
+                return;
+            }
+            _ => {}
+        },
         Overlay::Sessions { items, selected } => match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 *selected = selected.saturating_sub(1);
@@ -801,10 +1352,12 @@ fn dispatch_action(
     state: &mut AppState,
     action: CommandAction,
     tx: &mpsc::UnboundedSender<TuiEvent>,
-) {
+) -> LoopEffect {
     match action {
         CommandAction::None => {}
         CommandAction::Quit => state.should_quit = true,
+        CommandAction::CopyLastResponse => return LoopEffect::CopyLastResponse,
+        CommandAction::RefreshGit => spawn_git_probe(&state.workspace_root, tx),
         CommandAction::SendPrompt(prompt) => submit_user_message(state, prompt, tx),
         CommandAction::RefreshModels => spawn_model_refresh(state, tx),
         CommandAction::Connect { url, api_key } => {
@@ -812,6 +1365,21 @@ fn dispatch_action(
             tokio::spawn(async move {
                 let conn = resolve_connection(url, api_key, None, None).await;
                 let _ = tx.send(TuiEvent::Connected(conn));
+            });
+        }
+        CommandAction::GitDiff { args } => {
+            let root = state.workspace_root.clone();
+            let title = if args.is_empty() {
+                "git diff HEAD".to_string()
+            } else {
+                format!("git diff {}", args.join(" "))
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let res = git::working_diff(&root, &args)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiEvent::DiffLoaded { title, result: res });
             });
         }
         CommandAction::GitStatus => {
@@ -974,6 +1542,38 @@ fn dispatch_action(
             });
         }
     }
+    LoopEffect::None
+}
+
+fn spawn_quick_shell(
+    workspace_root: &std::path::Path,
+    command: String,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
+    let root = workspace_root.to_path_buf();
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let runner = LocalShellRunner::new(&root);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        match runner.run(&command, Duration::from_secs(60), cancel_rx).await {
+            Ok(out) => {
+                let is_error = out.exit_summary != "exit code 0";
+                let formatted = entropy::clip(&out.format(), 8_000);
+                let _ = tx.send(TuiEvent::ShellFinished {
+                    command,
+                    output: formatted,
+                    is_error,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(TuiEvent::ShellFinished {
+                    command,
+                    output: err,
+                    is_error: true,
+                });
+            }
+        }
+    });
 }
 
 fn spawn_git_probe(workspace_root: &std::path::Path, tx: &mpsc::UnboundedSender<TuiEvent>) {
@@ -1010,19 +1610,23 @@ fn submit_user_message(
 
     if !state.connection.is_ready() {
         state.push_notice(
-            "No model selected yet. Run `/model` (or Ctrl+O) to pick a model from your server.",
+            "No model selected yet. Run `/model` (or Alt+M) to pick a model from your server.",
             true,
         );
         return;
     }
 
-    let (stopped, steer_rx) = match state.sessions.begin_turn(&state.chat.id, &state.project_id) {
-        Ok(pair) => pair,
-        Err(e) => {
-            state.push_notice(format!("{e:#}"), true);
-            return;
-        }
-    };
+    let (stopped, steer_rx, follow_up_rx) =
+        match state.sessions.begin_turn(&state.chat.id, &state.project_id) {
+            Ok(chans) => chans,
+            Err(e) => {
+                state.push_notice(format!("{e:#}"), true);
+                return;
+            }
+        };
+
+    let turn_message_index = state.chat.messages.len();
+    let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, &text));
 
     let images = std::mem::take(&mut state.pending_images);
     let user_msg = build_user_message(&text, &images, None);
@@ -1036,13 +1640,17 @@ fn submit_user_message(
 
     let cfg = match build_turn_config(
         &state.project_name,
+        &state.project_id,
         &state.workspace_root,
         state.store.clone(),
         &state.connection,
         &state.config,
+        state.post_edit_check.as_deref(),
         state.mcp_manager.clone(),
         state.approvals,
         state.capabilities,
+        Some(state.sessions.clone()),
+        Some(checkpoint.clone()),
         Some(tx.clone()),
     ) {
         Ok(cfg) => cfg,
@@ -1057,8 +1665,6 @@ fn submit_user_message(
     state.streaming_content.clear();
     state.streaming_reasoning.clear();
     state.live_tool_outputs.clear();
-    state.active_subagents.clear();
-    state.subagent_order.clear();
     state.scroll_to_bottom();
 
     let sessions = state.sessions.clone();
@@ -1068,11 +1674,21 @@ fn submit_user_message(
 
     tokio::spawn(async move {
         let sink: Arc<dyn EventSink> = Arc::new(TuiEventSink { tx: tx.clone() });
-        let res = run_turn(&sessions, sink, cfg, &mut chat_clone, stopped, steer_rx).await;
+        let res = run_turn(
+            &sessions,
+            sink,
+            cfg,
+            &mut chat_clone,
+            stopped,
+            steer_rx,
+            follow_up_rx,
+        )
+        .await;
         sessions.end_turn(&chat_id);
         let _ = tx.send(TuiEvent::TurnFinished {
             chat_id,
             error: res.err().map(|e| format!("{e:#}")),
+            checkpoint: checkpoint.finish(),
         });
     });
 }

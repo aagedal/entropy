@@ -59,6 +59,13 @@ pub struct EntropyConfig {
     pub show_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expand_tools: Option<bool>,
+    /// Optional shell command run after `edit`/`write` to append diagnostics on non-zero exit
+    /// (e.g. `"cargo check --message-format=short"` or `"tsc --noEmit"`). Supports `{{path}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_edit_check: Option<String>,
+    /// Timeout in seconds for `post_edit_check` (defaults to 15s when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_edit_check_timeout_secs: Option<u64>,
     /// Named stdio MCP servers (`[mcp.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: BTreeMap<String, McpServerConfig>,
@@ -131,6 +138,12 @@ impl EntropyConfig {
         }
         if other.expand_tools.is_some() {
             self.expand_tools = other.expand_tools;
+        }
+        if other.post_edit_check.is_some() {
+            self.post_edit_check = other.post_edit_check;
+        }
+        if other.post_edit_check_timeout_secs.is_some() {
+            self.post_edit_check_timeout_secs = other.post_edit_check_timeout_secs;
         }
         for (k, v) in other.mcp {
             self.mcp.insert(k, v);

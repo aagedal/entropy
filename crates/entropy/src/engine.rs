@@ -9,13 +9,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::chat::{Chat, ChatStore};
-use crate::context::{self, ContextBudget};
-use crate::tools::{Kind, OutputCallback, ToolProvider, Workspace, kind};
+use crate::context::{self, ContextBudget, PruneState};
+use crate::tools::{
+    Kind, OutputCallback, ToolProvider, Workspace, inline_output_cap, kind, offload_if_large,
+};
 
 /// Model replies in one turn before the agent pauses and hands back to the user.
 pub const MAX_STEPS: usize = 60;
@@ -25,6 +28,8 @@ const DELTA_EVERY: Duration = Duration::from_millis(50);
 const DECLINED: &str =
     "The user declined this call. Ask what they'd like instead, or find another way they'd accept.";
 const NOT_RUN: &str = "Not run: the user stopped the agent.";
+const SKIPPED_STEERED: &str =
+    "Skipped: the user sent a new steering message. Follow their updated instruction.";
 
 /// When the harness asks the user before running a tool call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -126,14 +131,17 @@ struct RunningTurn {
     started_at: Instant,
     stop: watch::Sender<bool>,
     steer_tx: mpsc::UnboundedSender<Value>,
+    follow_up_tx: mpsc::UnboundedSender<Value>,
 }
 
-/// Manages active turns, cancellation, Pi-style mid-turn steering, and tool approvals.
+/// Manages active turns, cancellation, Pi-style mid-turn steering, queued follow-ups,
+/// per-subagent cancellation, and tool approvals.
 #[derive(Default)]
 pub struct SessionManager {
     running: Mutex<HashMap<String, RunningTurn>>,
     deleted: Mutex<HashSet<String>>,
     approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    subagent_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
 }
 
 impl SessionManager {
@@ -149,14 +157,19 @@ impl SessionManager {
         self.running.lock().unwrap().get(chat).map(|turn| turn.started_at)
     }
 
-    /// Registers a new running turn and returns `(stop_rx, steer_rx)`.
+    /// Registers a new running turn and returns `(stop_rx, steer_rx, follow_up_rx)`.
     pub fn begin_turn(
         &self,
         chat_id: &str,
         project_id: &str,
-    ) -> anyhow::Result<(watch::Receiver<bool>, mpsc::UnboundedReceiver<Value>)> {
+    ) -> anyhow::Result<(
+        watch::Receiver<bool>,
+        mpsc::UnboundedReceiver<Value>,
+        mpsc::UnboundedReceiver<Value>,
+    )> {
         let (stop, stop_rx) = watch::channel(false);
         let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let (follow_up_tx, follow_up_rx) = mpsc::unbounded_channel();
         {
             let mut running = self.running.lock().unwrap();
             if running.contains_key(chat_id) {
@@ -169,11 +182,12 @@ impl SessionManager {
                     started_at: Instant::now(),
                     stop,
                     steer_tx,
+                    follow_up_tx,
                 },
             );
         }
         self.deleted.lock().unwrap().remove(chat_id);
-        Ok((stop_rx, steer_rx))
+        Ok((stop_rx, steer_rx, follow_up_rx))
     }
 
     pub fn end_turn(&self, chat_id: &str) {
@@ -182,6 +196,7 @@ impl SessionManager {
     }
 
     /// Queues a steering user message into an already-running turn (Pi-style steering).
+    /// Steering messages are checked between tool calls in a batch and skip remaining unexecuted calls.
     /// Returns `true` if the chat was running and accepted the steering message.
     pub fn steer(&self, chat_id: &str, message: Value) -> bool {
         let running = self.running.lock().unwrap();
@@ -190,6 +205,41 @@ impl SessionManager {
         } else {
             false
         }
+    }
+
+    /// Queues a follow-up user message that is drained ONLY after the current turn finishes
+    /// its tool work (`reply.calls.is_empty()`).
+    pub fn follow_up(&self, chat_id: &str, message: Value) -> bool {
+        let running = self.running.lock().unwrap();
+        if let Some(turn) = running.get(chat_id) {
+            turn.follow_up_tx.send(message).is_ok()
+        } else {
+            false
+        }
+    }
+
+    /// Registers a per-subagent cancel token and returns its receiver.
+    pub fn register_subagent_cancel(&self, subagent_id: &str) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.subagent_cancels
+            .lock()
+            .unwrap()
+            .insert(subagent_id.to_string(), tx);
+        rx
+    }
+
+    /// Cancels an individual running sub-agent without stopping the parent turn.
+    pub fn cancel_subagent(&self, subagent_id: &str) -> bool {
+        if let Some(tx) = self.subagent_cancels.lock().unwrap().get(subagent_id) {
+            tx.send(true).is_ok()
+        } else {
+            false
+        }
+    }
+
+    /// Unregisters a completed/cancelled sub-agent cancel token.
+    pub fn unregister_subagent_cancel(&self, subagent_id: &str) {
+        self.subagent_cancels.lock().unwrap().remove(subagent_id);
     }
 
     pub fn stop(&self, chat: &str) {
@@ -271,8 +321,68 @@ pub struct TurnConfig {
     pub max_steps: usize,
 }
 
-/// Runs one full agent turn (streaming replies, running tools, draining mid-turn steering,
-/// pruning stale tool outputs, and auto-compacting when approaching the context limit).
+/// Detects doom loops when the model repeats the exact same `(tool, args)` 3× in a row
+/// (whether failing or returning identical results) and injects a concise nudge.
+#[derive(Debug, Default, Clone)]
+pub struct DoomLoopGuard {
+    last_signature: Option<(String, String)>,
+    streak: usize,
+}
+
+impl DoomLoopGuard {
+    pub const THRESHOLD: usize = 3;
+
+    /// Records a completed tool call and returns a short nudge string if a doom loop triggered.
+    pub fn record(&mut self, tool: &str, raw_args: &str, result: &str) -> Option<String> {
+        let canonical_args = canonicalize_args(raw_args);
+        let sig = (tool.to_string(), canonical_args);
+        if self.last_signature.as_ref() == Some(&sig) {
+            self.streak += 1;
+        } else {
+            self.last_signature = Some(sig);
+            self.streak = 1;
+        }
+        if self.streak >= Self::THRESHOLD && self.streak.is_multiple_of(Self::THRESHOLD) {
+            let failed = result.starts_with("Error:");
+            let kind_note = if failed { "failed" } else { "repeated identically" };
+            Some(format!(
+                "[Harness notice: `{tool}` with identical arguments {kind_note} {}× in a row. Stop repeating this call — try a different tool/arguments, inspect different context, or explain the blocker to the user.]",
+                self.streak
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+fn canonicalize_args(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| trimmed.to_string())
+}
+
+/// Returns true when a tool call is purely read-only and never requires interactive approval,
+/// making it safe to execute concurrently alongside other read-only calls in the same batch.
+fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
+    if call.name == "subagent" {
+        return cfg.subagents.is_some();
+    }
+    if matches!(call.name.as_str(), "read" | "glob" | "grep") {
+        return !cfg.approvals.asks(&call.name);
+    }
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+        return !provider.needs_approval(&call.name, ApprovalPolicy::Everything);
+    }
+    false
+}
+
+/// Runs one full agent turn (streaming replies, concurrent read-only tool batches, mid-batch
+/// steering, separate follow-up queue, KV-cache-friendly pruning epochs, doom-loop detection,
+/// temp-file output offloading, and auto-compacting when approaching the context limit).
 pub async fn run_turn(
     sessions: &SessionManager,
     sink: Arc<dyn EventSink>,
@@ -280,6 +390,7 @@ pub async fn run_turn(
     chat: &mut Chat,
     mut stopped: watch::Receiver<bool>,
     mut steer_rx: mpsc::UnboundedReceiver<Value>,
+    mut follow_up_rx: mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
     let mut tools = cfg.workspace.definitions();
     if let Some(sub) = &cfg.subagents {
@@ -291,15 +402,18 @@ pub async fn run_turn(
     let system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = reqwest::Client::new();
     let budget = ContextBudget::for_window(cfg.endpoint.context_window);
+    let inline_cap = inline_output_cap(cfg.endpoint.context_window);
     let mut last_reported_prompt_tokens: Option<u64> = None;
+    let mut prune_state = PruneState::default();
+    let mut doom_guard = DoomLoopGuard::default();
 
     for _ in 0..cfg.max_steps {
         if *stopped.borrow() {
             return Ok(());
         }
 
-        // Drain any Pi-style mid-turn steering messages queued while tools were running.
-        drain_steering(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
+        // Drain any Pi-style mid-turn steering messages queued before this step.
+        drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
 
         // Check context usage and auto-compact if crossing the compaction threshold.
         let mut active = context::active_messages(chat);
@@ -311,6 +425,7 @@ pub async fn run_turn(
             && let Ok(summary) = run_compaction_summary(&client, &cfg.endpoint, chat, split).await
         {
             chat.set_compaction(split, summary);
+            prune_state.reset();
             if !sessions.is_deleted(&chat.id) {
                 cfg.store.save(chat)?;
             }
@@ -326,16 +441,23 @@ pub async fn run_turn(
             });
         }
 
-        // Stage 1 soft prune of older large tool outputs if still above prune threshold.
-        let pruned = context::prune_stale_tool_outputs(&system, &mut active, &tools, &budget);
+        // Stage 1 KV-cache-friendly discrete pruning epochs with hysteresis.
+        let prune_report =
+            context::apply_pruning_epoch(&system, &mut active, &tools, &budget, &mut prune_state);
         let est_now = context::estimate_request_tokens(&system, &active, &tools);
         sink.emit(HarnessEvent::Usage {
             chat: chat.id.clone(),
             used: est_now,
             size: budget.context_window,
         });
-        if pruned > 0 {
-            tracing::debug!(chat = %chat.id, pruned, est_now, "pruned stale tool outputs for context budget");
+        if prune_report.epoch_triggered {
+            tracing::debug!(
+                chat = %chat.id,
+                epoch = prune_report.epoch,
+                newly_pruned = prune_report.newly_pruned,
+                est_now,
+                "triggered Stage 1 pruning epoch"
+            );
         }
 
         let mut messages = Vec::with_capacity(1 + active.len());
@@ -386,14 +508,96 @@ pub async fn run_turn(
         append_and_save(sessions, sink.as_ref(), &cfg.store, chat, message)?;
 
         if reply.calls.is_empty() {
-            // If a steering message arrived right as the model finished answering, continue the turn!
-            if drain_steering(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
+            // Drain any steering message first, then queued follow-ups (only when model finished tool calls).
+            if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
+                continue;
+            }
+            if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)? > 0 {
                 continue;
             }
             return Ok(());
         }
 
-        for call in &reply.calls {
+        // Execute tool calls: contiguous runs of purely read-only calls execute concurrently via
+        // `join_all` (preserving deterministic result order); mutating/approval calls execute
+        // sequentially. Mid-batch steering is checked between calls/groups and skips remaining calls.
+        let mut pending_steers: Vec<Value> = Vec::new();
+        let mut idx = 0usize;
+        let total_calls = reply.calls.len();
+
+        while idx < total_calls {
+            while let Ok(steer_msg) = steer_rx.try_recv() {
+                pending_steers.push(steer_msg);
+            }
+            if !pending_steers.is_empty() {
+                let skipped_count = total_calls - idx;
+                for skipped_call in &reply.calls[idx..] {
+                    append_and_save(
+                        sessions,
+                        sink.as_ref(),
+                        &cfg.store,
+                        chat,
+                        json!({
+                            "role": "tool",
+                            "tool_call_id": skipped_call.id,
+                            "content": SKIPPED_STEERED
+                        }),
+                    )?;
+                }
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!(
+                        "Applied mid-batch steer (skipped {skipped_count} queued tool call{}).",
+                        if skipped_count == 1 { "" } else { "s" }
+                    ),
+                });
+                break;
+            }
+
+            // Detect a contiguous run of >=2 purely read-only calls safe for concurrent `join_all`.
+            if !*stopped.borrow() && is_parallel_readonly_call(&reply.calls[idx], &cfg) {
+                let mut run_end = idx + 1;
+                while run_end < total_calls && is_parallel_readonly_call(&reply.calls[run_end], &cfg)
+                {
+                    run_end += 1;
+                }
+                if run_end - idx >= 2 {
+                    let slice = &reply.calls[idx..run_end];
+                    let chat_id = chat.id.clone();
+                    let futs = slice.iter().map(|call| {
+                        let sink = sink.clone();
+                        let chat_id = chat_id.clone();
+                        let stopped = stopped.clone();
+                        let cfg_ref = &cfg;
+                        async move {
+                            execute_readonly_call(cfg_ref, sink, &chat_id, call, inline_cap, stopped)
+                                .await
+                        }
+                    });
+                    let results = join_all(futs).await;
+                    for (call, mut result) in slice.iter().zip(results) {
+                        if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
+                            result.push_str("\n\n");
+                            result.push_str(&nudge);
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
+                            });
+                        }
+                        append_and_save(
+                            sessions,
+                            sink.as_ref(),
+                            &cfg.store,
+                            chat,
+                            json!({ "role": "tool", "tool_call_id": call.id, "content": result }),
+                        )?;
+                    }
+                    idx = run_end;
+                    continue;
+                }
+            }
+
+            let call = &reply.calls[idx];
             let make_output_cb = || -> OutputCallback {
                 let sink = sink.clone();
                 let chat_id = chat.id.clone();
@@ -409,19 +613,21 @@ pub async fn run_turn(
                 })
             };
 
-            let result = if *stopped.borrow() {
+            let mut result = if *stopped.borrow() {
                 NOT_RUN.to_string()
             } else if call.name == "subagent"
                 && let Some(sub) = &cfg.subagents
             {
-                sub.run(chat.id.clone(), call.clone(), stopped.clone()).await
+                let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
+                offload_if_large(&raw, &call.id, inline_cap)
             } else if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
                 if !provider.needs_approval(&call.name, cfg.approvals)
                     || sessions.wait_approval(sink.as_ref(), &chat.id, call, &mut stopped).await
                 {
-                    provider
+                    let raw = provider
                         .run(&call.name, &call.arguments, stopped.clone(), Some(make_output_cb()))
-                        .await
+                        .await;
+                    offload_if_large(&raw, &call.id, inline_cap)
                 } else if *stopped.borrow() {
                     NOT_RUN.to_string()
                 } else {
@@ -431,13 +637,30 @@ pub async fn run_turn(
                 || sessions.wait_approval(sink.as_ref(), &chat.id, call, &mut stopped).await
             {
                 cfg.workspace
-                    .run_streaming(&call.name, &call.arguments, stopped.clone(), Some(make_output_cb()))
+                    .run_streaming_for_call(
+                        &call.id,
+                        &call.name,
+                        &call.arguments,
+                        Some(inline_cap),
+                        stopped.clone(),
+                        Some(make_output_cb()),
+                    )
                     .await
             } else if *stopped.borrow() {
                 NOT_RUN.to_string()
             } else {
                 DECLINED.to_string()
             };
+
+            if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
+                result.push_str("\n\n");
+                result.push_str(&nudge);
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
+                });
+            }
+
             append_and_save(
                 sessions,
                 sink.as_ref(),
@@ -445,10 +668,56 @@ pub async fn run_turn(
                 chat,
                 json!({ "role": "tool", "tool_call_id": call.id, "content": result }),
             )?;
+            idx += 1;
+        }
+
+        // Persist any mid-batch steering messages immediately after the tool results.
+        for steer_msg in pending_steers {
+            append_and_save(sessions, sink.as_ref(), &cfg.store, chat, steer_msg)?;
         }
     }
 
     bail!("The agent took {} steps without finishing; send a message to let it continue.", cfg.max_steps)
+}
+
+async fn execute_readonly_call(
+    cfg: &TurnConfig,
+    sink: Arc<dyn EventSink>,
+    chat_id: &str,
+    call: &ToolCall,
+    inline_cap: usize,
+    stopped: watch::Receiver<bool>,
+) -> String {
+    if *stopped.borrow() {
+        return NOT_RUN.to_string();
+    }
+    if call.name == "subagent"
+        && let Some(sub) = &cfg.subagents
+    {
+        let raw = sub.run(chat_id.to_string(), call.clone(), stopped).await;
+        return offload_if_large(&raw, &call.id, inline_cap);
+    }
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+        let cb_sink = sink.clone();
+        let cb_chat = chat_id.to_string();
+        let cb_call = call.id.clone();
+        let cb: OutputCallback = Arc::new(move |chunk: &str| {
+            if !chunk.is_empty() {
+                cb_sink.emit(HarnessEvent::ToolOutput {
+                    chat: cb_chat.clone(),
+                    call: cb_call.clone(),
+                    chunk: chunk.to_string(),
+                });
+            }
+        });
+        let raw = provider
+            .run(&call.name, &call.arguments, stopped, Some(cb))
+            .await;
+        return offload_if_large(&raw, &call.id, inline_cap);
+    }
+    cfg.workspace
+        .run_streaming_for_call(&call.id, &call.name, &call.arguments, Some(inline_cap), stopped, None)
+        .await
 }
 
 /// Runs an explicit manual compaction (e.g. from `/compact`) on an idle chat.
@@ -501,15 +770,15 @@ async fn run_compaction_summary(
     Ok(summary)
 }
 
-fn drain_steering(
+fn drain_messages(
     sessions: &SessionManager,
     sink: &dyn EventSink,
     store: &ChatStore,
     chat: &mut Chat,
-    steer_rx: &mut mpsc::UnboundedReceiver<Value>,
+    rx: &mut mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<usize> {
     let mut count = 0;
-    while let Ok(msg) = steer_rx.try_recv() {
+    while let Ok(msg) = rx.try_recv() {
         append_and_save(sessions, sink, store, chat, msg)?;
         count += 1;
     }
@@ -711,14 +980,313 @@ mod tests {
     }
 
     #[test]
-    fn steering_delivers_message_into_running_turn() {
+    fn steering_and_follow_up_deliver_messages_into_running_turn() {
         let mgr = SessionManager::new();
         assert!(!mgr.steer("c1", json!({"role": "user", "content": "nope"})));
-        let (_stop, mut steer_rx) = mgr.begin_turn("c1", "p1").unwrap();
+        assert!(!mgr.follow_up("c1", json!({"role": "user", "content": "nope"})));
+        let (_stop, mut steer_rx, mut follow_up_rx) = mgr.begin_turn("c1", "p1").unwrap();
         assert!(mgr.steer("c1", json!({"role": "user", "content": "focus on tests"})));
+        assert!(mgr.follow_up("c1", json!({"role": "user", "content": "then format"})));
         let msg = steer_rx.try_recv().unwrap();
         assert_eq!(msg["content"], "focus on tests");
+        let fu = follow_up_rx.try_recv().unwrap();
+        assert_eq!(fu["content"], "then format");
+
+        // Per-subagent cancel token fires independently.
+        let sub_rx = mgr.register_subagent_cancel("sub_1");
+        assert!(!*sub_rx.borrow());
+        assert!(mgr.cancel_subagent("sub_1"));
+        assert!(*sub_rx.borrow());
+        mgr.unregister_subagent_cancel("sub_1");
+        assert!(!mgr.cancel_subagent("sub_1"));
+
         mgr.end_turn("c1");
+    }
+
+    #[test]
+    fn doom_loop_guard_nudges_on_third_identical_call() {
+        let mut guard = DoomLoopGuard::default();
+        assert!(guard.record("edit", r#"{"path": "a.rs"}"#, "Error: miss").is_none());
+        assert!(guard.record("edit", r#"{"path":"a.rs"}"#, "Error: miss").is_none());
+        let nudge = guard.record("edit", r#"{"path":"a.rs"}"#, "Error: miss");
+        assert!(nudge.is_some());
+        assert!(nudge.unwrap().contains("3× in a row"));
+        // Changing args resets streak.
+        assert!(guard.record("edit", r#"{"path":"b.rs"}"#, "ok").is_none());
+        assert!(guard.record("edit", r#"{"path":"b.rs"}"#, "ok").is_none());
+        assert!(guard.record("edit", r#"{"path":"b.rs"}"#, "ok").is_some());
+    }
+
+    struct NoopSink;
+    impl EventSink for NoopSink {
+        fn emit(&self, _event: HarnessEvent) {}
+    }
+
+    struct SlowSubagent {
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SubagentHandler for SlowSubagent {
+        fn run(
+            &self,
+            _chat_id: String,
+            call: ToolCall,
+            _cancel: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+            Box::pin(async move {
+                let cur = self.active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                self.peak.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                self.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                format!("sub-result:{}", call.id)
+            })
+        }
+    }
+
+    async fn spawn_engine_mock_sse(responses: Vec<String>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for sse_body in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_body.len(),
+                    sse_body
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}/v1/chat/completions")
+    }
+
+    #[tokio::test]
+    async fn readonly_batch_executes_concurrently_in_deterministic_order() {
+        let dir = std::env::temp_dir().join(format!("entropy-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+
+        let step1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"subagent\",\"arguments\":\"{\\\"description\\\":\\\"s1\\\",\\\"prompt\\\":\\\"p1\\\"}\"}},",
+            "{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}},",
+            "{\"index\":2,\"id\":\"c3\",\"function\":{\"name\":\"subagent\",\"arguments\":\"{\\\"description\\\":\\\"s2\\\",\\\"prompt\\\":\\\"p2\\\"}\"}}",
+            "]}}]}\n\ndata: [DONE]\n\n"
+        )
+        .to_string();
+        let step2 = "data: {\"choices\":[{\"delta\":{\"content\":\"All done.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+        let url = spawn_engine_mock_sse(vec![step1, step2]).await;
+
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sub = Arc::new(SlowSubagent {
+            active: active.clone(),
+            peak: peak.clone(),
+        });
+
+        let store = ChatStore::at(dir.join("chats"));
+        let mut chat = Chat::new("p1");
+        chat.messages.push(json!({"role": "user", "content": "check"}));
+        store.save(&mut chat).unwrap();
+
+        let sessions = SessionManager::new();
+        let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+        let ws = Workspace::new(
+            &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+            None,
+            true,
+        )
+        .unwrap();
+        let cfg = TurnConfig {
+            store,
+            endpoint: ModelEndpoint {
+                completions_url: url,
+                api_key: String::new(),
+                model: "test".into(),
+                context_window: 32_768,
+            },
+            system_prompt: "sys".into(),
+            workspace: ws,
+            approvals: ApprovalPolicy::Never,
+            subagents: Some(sub),
+            extra_tools: Vec::new(),
+            max_steps: 10,
+        };
+
+        run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+            .await
+            .unwrap();
+        sessions.end_turn(&chat.id);
+
+        // Both subagents ran concurrently!
+        assert!(peak.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        // Tool responses preserved exact deterministic call order: c1, c2, c3.
+        let tool_ids: Vec<&str> = chat
+            .messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["tool_call_id"].as_str())
+            .collect();
+        assert_eq!(tool_ids, vec!["c1", "c2", "c3"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mid_batch_steer_skips_remaining_calls_and_followup_waits_for_empty_calls() {
+        let dir = std::env::temp_dir().join(format!("entropy-steer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), "hello\n").unwrap();
+
+        // Step 1 issues two mutating write calls; steer is injected right before batch starts
+        // so both calls are skipped, and follow-up waits until step 2 finishes with empty calls!
+        let step1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"w1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"one.txt\\\",\\\"content\\\":\\\"1\\\"}\"}},",
+            "{\"index\":1,\"id\":\"w2\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"two.txt\\\",\\\"content\\\":\\\"2\\\"}\"}}",
+            "]}}]}\n\ndata: [DONE]\n\n"
+        )
+        .to_string();
+        let step2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Acknowledged steer.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+        let step3 = "data: {\"choices\":[{\"delta\":{\"content\":\"Handled follow-up.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+        let url = spawn_engine_mock_sse(vec![step1, step2, step3]).await;
+
+        let store = ChatStore::at(dir.join("chats"));
+        let mut chat = Chat::new("p1");
+        chat.messages.push(json!({"role": "user", "content": "write two files"}));
+        store.save(&mut chat).unwrap();
+
+        let sessions = Arc::new(SessionManager::new());
+        let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+        // Queue a follow-up right away; it must NOT fire until reply.calls is empty!
+        sessions.follow_up(&chat.id, json!({"role": "user", "content": "follow up task"}));
+
+        // Use a custom tool provider that triggers a steer on call #1 so call #2 is skipped mid-batch!
+        struct SteerInjectingTool {
+            sessions: Arc<SessionManager>,
+            chat_id: String,
+        }
+        impl ToolProvider for SteerInjectingTool {
+            fn definitions(&self) -> Vec<Value> {
+                vec![]
+            }
+            fn handles(&self, name: &str) -> bool {
+                name == "write"
+            }
+            fn needs_approval(&self, _name: &str, policy: ApprovalPolicy) -> bool {
+                policy != ApprovalPolicy::Never
+            }
+            fn run(
+                &self,
+                _name: &str,
+                arguments: &str,
+                _cancel: watch::Receiver<bool>,
+                _on_output: Option<OutputCallback>,
+            ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+                let args = arguments.to_string();
+                Box::pin(async move {
+                    if args.contains("one.txt") {
+                        self.sessions.steer(
+                            &self.chat_id,
+                            json!({"role": "user", "content": "stop writing, pivot now"}),
+                        );
+                    }
+                    format!("ran:{args}")
+                })
+            }
+        }
+
+        let ws = Workspace::new(
+            &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+            None,
+            true,
+        )
+        .unwrap();
+        let cfg = TurnConfig {
+            store,
+            endpoint: ModelEndpoint {
+                completions_url: url,
+                api_key: String::new(),
+                model: "test".into(),
+                context_window: 32_768,
+            },
+            system_prompt: "sys".into(),
+            workspace: ws,
+            approvals: ApprovalPolicy::Never,
+            subagents: None,
+            extra_tools: vec![Arc::new(SteerInjectingTool {
+                sessions: sessions.clone(),
+                chat_id: chat.id.clone(),
+            })],
+            max_steps: 10,
+        };
+
+        run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+            .await
+            .unwrap();
+        sessions.end_turn(&chat.id);
+
+        // Call w1 ran, call w2 was skipped due to mid-batch steer!
+        let w1 = chat.messages.iter().find(|m| m["tool_call_id"] == "w1").unwrap();
+        let w2 = chat.messages.iter().find(|m| m["tool_call_id"] == "w2").unwrap();
+        assert!(w1["content"].as_str().unwrap().starts_with("ran:"));
+        assert!(w2["content"].as_str().unwrap().contains("Skipped: the user sent a new steering message"));
+
+        // Follow-up appeared AFTER "Acknowledged steer." and was answered with "Handled follow-up."
+        let idx_ack = chat
+            .messages
+            .iter()
+            .position(|m| m["content"] == "Acknowledged steer.")
+            .unwrap();
+        let idx_fu = chat
+            .messages
+            .iter()
+            .position(|m| m["content"] == "follow up task")
+            .unwrap();
+        let idx_fu_reply = chat
+            .messages
+            .iter()
+            .position(|m| m["content"] == "Handled follow-up.")
+            .unwrap();
+        assert!(idx_ack < idx_fu && idx_fu < idx_fu_reply);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
