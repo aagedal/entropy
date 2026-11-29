@@ -17,7 +17,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::state::{
     AgentDetailView, AppState, Overlay, PendingApproval, SlashSuggestion, approval_label,
-    truncate_inline,
+    filtered_models, filtered_providers, filtered_sessions, truncate_inline,
 };
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -61,8 +61,11 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let area = frame.area();
     let subagent_pill_height = if state.subagent_order.is_empty() { 0 } else { 1 };
     let approval_height = if state.pending_approval.is_some() { 5 } else { 0 };
+    let queued_height = if state.queued_prompt.is_some() { 1 } else { 0 };
     let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
-    let composer_lines = state.composer.text.lines().count().clamp(1, 6);
+    let composer_inner_w = area.width.saturating_sub(2).max(1) as usize;
+    let (wrapped_rows, _) = state.composer.wrapped_layout(composer_inner_w);
+    let composer_lines = wrapped_rows.len().clamp(1, 6);
     let composer_height = (composer_lines as u16) + 2;
 
     let chunks = Layout::default()
@@ -72,6 +75,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
             Constraint::Min(3),                       // Chat transcript viewport
             Constraint::Length(subagent_pill_height), // Compact sub-agent status pill (0 when none)
             Constraint::Length(approval_height),      // Inline approval bar (0 when none)
+            Constraint::Length(queued_height),        // Queued prompt strip while connecting (0 when none)
             Constraint::Length(attach_height),        // Pending image chips (0 when none)
             Constraint::Length(composer_height),      // Multi-line composer
             Constraint::Length(1),                    // Bottom keybind footer
@@ -86,25 +90,53 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if let Some(pending) = &state.pending_approval {
         draw_approval_bar(frame, chunks[3], pending);
     }
-    if !state.pending_images.is_empty() {
-        draw_attachments_strip(frame, chunks[4], state);
+    if state.queued_prompt.is_some() {
+        draw_queued_prompt_strip(frame, chunks[4], state);
     }
-    draw_composer(frame, chunks[5], state);
-    draw_footer(frame, chunks[6], state);
+    if !state.pending_images.is_empty() {
+        draw_attachments_strip(frame, chunks[5], state);
+    }
+    draw_composer(frame, chunks[6], state);
+    draw_footer(frame, chunks[7], state);
 
     let suggestions = state.slash_suggestions();
     if !suggestions.is_empty() {
-        draw_slash_popup(frame, area, chunks[5], &suggestions, state.slash_selected);
+        draw_slash_popup(frame, area, chunks[6], &suggestions, state.slash_selected);
     } else {
         let at_items = state.at_suggestions();
         if !at_items.is_empty() {
-            draw_at_popup(frame, area, chunks[5], &at_items, state.at_selected);
+            draw_at_popup(frame, area, chunks[6], &at_items, state.at_selected);
         }
     }
 
     if let Some(overlay) = &state.overlay {
         draw_overlay(frame, area, state, overlay);
     }
+}
+
+fn draw_queued_prompt_strip(frame: &mut Frame, area: Rect, state: &AppState) {
+    let Some(queued) = &state.queued_prompt else {
+        return;
+    };
+    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let max_preview = area.width.saturating_sub(48) as usize;
+    let preview = truncate_inline(&queued.text, max_preview.max(12));
+    let spans = vec![
+        Span::raw(" "),
+        Span::styled(
+            format!(" {spin} Queued "),
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" \"{preview}\""), Style::default().fg(BOT_FG)),
+        Span::styled(
+            " · waiting for backend (Esc cancels)",
+            Style::default().fg(MUTED),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -182,16 +214,23 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
+    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
     let spinner = if state.busy {
-        format!("{} ", SPINNER[(state.tick as usize) % SPINNER.len()])
+        if let Some(started) = state.turn_started_at {
+            format!("{spin} {:.1}s ", started.elapsed().as_secs_f32())
+        } else {
+            format!("{spin} ")
+        }
     } else {
         String::new()
     };
 
-    let model_display = if state.connection.model.is_empty() {
-        "(no model)".to_string()
-    } else {
+    let model_display = if !state.connection.model.is_empty() {
         state.connection.model.clone()
+    } else if state.connection.connecting {
+        "connecting…".to_string()
+    } else {
+        "(no model)".to_string()
     };
 
     let pct = if state.usage_size > 0 {
@@ -206,16 +245,27 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         OK
     };
+    let bar = context_meter_bar(pct, 5);
     let usage_text = format!(
-        "{}/{} ({pct}%)",
+        "{bar} {}/{} ({pct}%)",
         fmt_tokens(state.usage_used),
         fmt_tokens(state.usage_size)
     );
 
-    let status_span = if state.connection.reachable {
+    let status_span = if state.connection.connecting {
+        Span::styled(
+            format!(" ({spin} {})", state.connection.source_label),
+            Style::default().fg(ACCENT),
+        )
+    } else if state.connection.reachable {
         Span::styled(
             format!(" ({})", state.connection.source_label),
             Style::default().fg(MUTED),
+        )
+    } else if state.connection.missing_required_key() {
+        Span::styled(
+            format!(" ({}: key needed)", state.connection.source_label),
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled(
@@ -232,13 +282,27 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
                 .bg(ACCENT)
                 .add_modifier(Modifier::BOLD),
         ),
+    ];
+
+    if state.plan_mode {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            " PLAN ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(WARN)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    spans.extend([
         Span::raw(" "),
         Span::styled(spinner, Style::default().fg(ACCENT)),
         Span::styled(
             &state.project_name,
             Style::default().add_modifier(Modifier::BOLD),
         ),
-    ];
+    ]);
 
     if let Some(git) = &state.git {
         let color = if git.dirty > 0 { WARN } else { Color::Magenta };
@@ -259,7 +323,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
                 Color::Reset
             }),
         ),
-        Span::styled(" · ctx ", Style::default().fg(MUTED)),
+        Span::styled(" · ", Style::default().fg(MUTED)),
         Span::styled(usage_text, Style::default().fg(usage_color)),
     ]);
 
@@ -284,6 +348,16 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
 
     let line = Line::from(spans);
     frame.render_widget(Paragraph::new(line), area);
+}
+
+fn context_meter_bar(pct: u64, slots: usize) -> String {
+    let clamped = pct.min(100) as usize;
+    let filled = (clamped * slots).div_ceil(100).min(slots);
+    let mut s = String::with_capacity(slots * 3);
+    for i in 0..slots {
+        s.push(if i < filled { '▓' } else { '░' });
+    }
+    s
 }
 
 fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -335,15 +409,69 @@ fn build_transcript_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
     {
         let card_max = width.saturating_sub(6).min(76);
         let card_inner = card_max.saturating_sub(4).max(16);
-        let mut body: Vec<Vec<Span<'static>>> = vec![
+        let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+        let backend_line = if state.connection.connecting {
             vec![
-                Span::styled("Lean local-model coding harness", Style::default().fg(BOT_FG)),
-            ],
+                Span::styled("Backend    ", Style::default().fg(MUTED)),
+                Span::styled(
+                    format!(
+                        "{spin} Connecting to {}… (type right away!)",
+                        state.connection.source_label
+                    ),
+                    Style::default().fg(ACCENT),
+                ),
+            ]
+        } else if state.connection.reachable {
+            vec![
+                Span::styled("Backend    ", Style::default().fg(MUTED)),
+                Span::styled(
+                    truncate_display(
+                        &format!(
+                            "{} · {}",
+                            state.connection.source_label,
+                            if state.connection.model.is_empty() {
+                                "(no model)"
+                            } else {
+                                &state.connection.model
+                            }
+                        ),
+                        card_inner.saturating_sub(11),
+                    ),
+                    Style::default().fg(OK),
+                ),
+            ]
+        } else {
+            vec![
+                Span::styled("Backend    ", Style::default().fg(MUTED)),
+                Span::styled(
+                    "offline — press Alt+P (`/provider`) or `/connect`",
+                    Style::default().fg(WARN),
+                ),
+            ]
+        };
+
+        let mut body: Vec<Vec<Span<'static>>> = vec![
+            vec![Span::styled(
+                "Lean local-first coding harness (local & cloud APIs)",
+                Style::default().fg(BOT_FG),
+            )],
+            backend_line,
             vec![
                 Span::styled("Workspace  ", Style::default().fg(MUTED)),
                 Span::styled(
                     truncate_display(&state.workspace_root.display().to_string(), card_inner.saturating_sub(11)),
                     Style::default().fg(ACCENT_ALT),
+                ),
+            ],
+            vec![
+                Span::styled("Mode       ", Style::default().fg(MUTED)),
+                Span::styled(
+                    if state.plan_mode {
+                        "Plan (read-only · Shift+Tab for Build)"
+                    } else {
+                        "Build (Shift+Tab for read-only Plan)"
+                    },
+                    Style::default().fg(if state.plan_mode { WARN } else { BOT_FG }),
                 ),
             ],
             vec![
@@ -369,7 +497,7 @@ fn build_transcript_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
         body.push(vec![]);
         body.push(vec![
             Span::styled(
-                "Type a prompt below, `/connect` to switch servers, or `/help` for commands.",
+                "Type below immediately · Alt+P switch local/API · /config project to pin · /help",
                 Style::default().fg(MUTED),
             ),
         ]);
@@ -1375,8 +1503,12 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &AppState) {
         (" Shell escape (!cmd runs locally without model) ", WARN)
     } else if state.busy {
         (" Steer (Enter) · Follow-up (Alt+Enter) · Esc stops ", ACCENT)
+    } else if state.connection.connecting {
+        (" Connecting in background — type & Enter to queue immediately ", ACCENT)
+    } else if state.plan_mode {
+        (" Plan Mode (read-only · Shift+Tab Build · /help) ", WARN)
     } else {
-        (" Message (/help · !cmd · Ctrl+G editor · Shift+Enter newline) ", ACCENT_ALT)
+        (" Message (/help · !cmd · @file · Shift+Tab Plan · Ctrl+G editor) ", ACCENT_ALT)
     };
 
     let block = Block::default()
@@ -1386,20 +1518,48 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &AppState) {
         .border_style(Style::default().fg(border_color));
     let inner = block.inner(area);
 
-    let display = if state.composer.text.is_empty() && !state.busy {
-        Paragraph::new(Span::styled(
-            "Ask Entropy to inspect, edit, or run tests…",
-            Style::default().fg(MUTED),
-        ))
-    } else {
-        Paragraph::new(state.composer.text.as_str())
-    };
-    frame.render_widget(display.block(block), area);
+    if state.composer.text.is_empty() && !state.busy {
+        let placeholder = if state.plan_mode {
+            "Ask Entropy to inspect, plan, or review (read-only)…"
+        } else {
+            "Ask Entropy to inspect, edit, or run tests…"
+        };
+        let display = Paragraph::new(Span::styled(placeholder, Style::default().fg(MUTED)));
+        frame.render_widget(display.block(block), area);
+        if state.overlay.is_none()
+            && state.pending_approval.is_none()
+            && inner.width > 0
+            && inner.height > 0
+        {
+            frame.set_cursor_position((inner.x, inner.y));
+        }
+        return;
+    }
 
-    if state.overlay.is_none() && state.pending_approval.is_none() && inner.width > 0 && inner.height > 0 {
-        let (line, col) = state.composer.cursor_line_col();
-        let x = inner.x + (col as u16).min(inner.width.saturating_sub(1));
-        let y = inner.y + (line as u16).min(inner.height.saturating_sub(1));
+    let inner_w = inner.width.max(1) as usize;
+    let inner_h = inner.height.max(1) as usize;
+    let (wrapped_rows, (cursor_row, cursor_col)) = state.composer.wrapped_layout(inner_w);
+    let scroll_y = if cursor_row >= inner_h {
+        cursor_row + 1 - inner_h
+    } else {
+        0
+    };
+    let visible_lines: Vec<Line<'static>> = wrapped_rows
+        .into_iter()
+        .skip(scroll_y)
+        .take(inner_h)
+        .map(Line::from)
+        .collect();
+    frame.render_widget(Paragraph::new(visible_lines).block(block), area);
+
+    if state.overlay.is_none()
+        && state.pending_approval.is_none()
+        && inner.width > 0
+        && inner.height > 0
+    {
+        let vis_row = cursor_row.saturating_sub(scroll_y);
+        let x = inner.x + (cursor_col as u16).min(inner.width.saturating_sub(1));
+        let y = inner.y + (vis_row as u16).min(inner.height.saturating_sub(1));
         frame.set_cursor_position((x, y));
     }
 }
@@ -1419,7 +1579,7 @@ fn draw_slash_popup(
         return;
     }
     let popup_h = height.min(max_above);
-    let popup_w = composer_area.width.min(78).max(34).min(screen.width);
+    let popup_w = composer_area.width.clamp(34, 78).min(screen.width);
     let popup_y = composer_area.y.saturating_sub(popup_h);
     let popup_area = Rect {
         x: composer_area.x,
@@ -1552,7 +1712,7 @@ fn draw_at_popup(
         return;
     }
     let popup_h = height.min(max_above);
-    let popup_w = composer_area.width.min(74).max(32).min(screen.width);
+    let popup_w = composer_area.width.clamp(32, 74).min(screen.width);
     let popup_y = composer_area.y.saturating_sub(popup_h);
     let popup_area = Rect {
         x: composer_area.x,
@@ -1614,23 +1774,59 @@ fn draw_at_popup(
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     let clamped = state.scroll_from_bottom.min(state.max_scroll.get());
-    let scroll_hint = if !state.auto_follow && clamped > 0 {
-        format!(" · scrolled +{clamped} (End to follow)")
-    } else {
-        String::new()
+    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+
+    let push_hint = |spans: &mut Vec<Span<'static>>, key: &str, label: &str| {
+        if spans.len() > 1 {
+            spans.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
+        }
+        spans.push(Span::styled(
+            key.to_string(),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!(" {label}"), Style::default().fg(MUTED)));
     };
-    let text = format!(
-        " Ctrl+A agents · Ctrl+O copy · Ctrl+G editor · Alt+R raw · Alt+M model · Ctrl+S sessions · Esc×2 rewind · Ctrl+Q quit{scroll_hint}"
-    );
-    frame.render_widget(
-        Paragraph::new(Span::styled(text, Style::default().fg(MUTED))),
-        area,
-    );
+
+    if state.busy {
+        push_hint(&mut spans, "Enter", "steer");
+        push_hint(&mut spans, "Alt+Enter", "follow-up");
+        push_hint(&mut spans, "Esc", "stop");
+        push_hint(&mut spans, "Ctrl+A", "agents");
+        push_hint(&mut spans, "Ctrl+T", "thinking");
+        push_hint(&mut spans, "Ctrl+E", "tools");
+    } else if state.queued_prompt.is_some() {
+        push_hint(&mut spans, "Esc", "cancel queued");
+        push_hint(&mut spans, "Alt+P", "provider");
+        push_hint(&mut spans, "Ctrl+Q", "quit");
+    } else {
+        push_hint(
+            &mut spans,
+            "Shift+Tab",
+            if state.plan_mode { "build" } else { "plan" },
+        );
+        push_hint(&mut spans, "Alt+P", "provider");
+        push_hint(&mut spans, "Alt+M", "model");
+        push_hint(&mut spans, "Ctrl+S", "sessions");
+        push_hint(&mut spans, "Ctrl+A", "agents");
+        push_hint(&mut spans, "Ctrl+O", "copy");
+        push_hint(&mut spans, "Esc×2", "rewind");
+        push_hint(&mut spans, "Ctrl+Q", "quit");
+    }
+
+    if !state.auto_follow && clamped > 0 {
+        spans.push(Span::styled(
+            format!(" · +{clamped} (End)"),
+            Style::default().fg(WARN),
+        ));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overlay) {
     let popup = match overlay {
         Overlay::Agents { .. } | Overlay::Diff { .. } => centered_rect(88, 82, area),
+        Overlay::Providers { .. } => centered_rect(82, 74, area),
         _ => centered_rect(74, 68, area),
     };
     frame.render_widget(Clear, popup);
@@ -1674,21 +1870,30 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
             list_state.select(Some((*selected).min(turns.len().saturating_sub(1))));
             frame.render_stateful_widget(list, popup, &mut list_state);
         }
-        Overlay::Sessions { items, selected } => {
+        Overlay::Sessions { items, filter, selected } => {
+            let filtered = filtered_sessions(items, filter);
             let block = Block::default()
-                .title(" Sessions (Enter resume · n new · d delete · Esc close) ")
+                .title(" Sessions (type to filter · Enter resume · Ctrl+N new · Ctrl+D delete · Esc close) ")
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(ACCENT));
-            if items.is_empty() {
-                frame.render_widget(
-                    Paragraph::new("No saved sessions in this workspace yet.\nPress `n` to start a new chat.")
-                        .block(block),
-                    popup,
-                );
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(inner);
+            draw_filter_bar(frame, chunks[0], filter, items.len(), filtered.len());
+            if filtered.is_empty() {
+                let msg = if items.is_empty() {
+                    "No saved sessions in this workspace yet.\nPress Ctrl+N to start a new chat."
+                } else {
+                    "No sessions match the filter."
+                };
+                frame.render_widget(Paragraph::new(msg).style(Style::default().fg(MUTED)), chunks[1]);
                 return;
             }
-            let list_items: Vec<ListItem> = items
+            let list_items: Vec<ListItem> = filtered
                 .iter()
                 .map(|c| {
                     let active = if c.id == state.chat.id { "● " } else { "  " };
@@ -1696,23 +1901,22 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
                     ListItem::new(format!("{active}{}{branch}", c.title))
                 })
                 .collect();
-            let list = List::new(list_items)
-                .block(block)
-                .highlight_style(
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                );
+            let list = List::new(list_items).highlight_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            );
             let mut list_state = ListState::default();
-            list_state.select(Some(*selected));
-            frame.render_stateful_widget(list, popup, &mut list_state);
+            list_state.select(Some((*selected).min(filtered.len().saturating_sub(1))));
+            frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
-        Overlay::Models { items, selected, loading, error } => {
+        Overlay::Models { items, filter, selected, loading, error } => {
+            let filtered = filtered_models(items, filter);
             let block = Block::default()
                 .title(format!(
-                    " Models from {} (Enter select · r refresh · Esc close) ",
-                    state.connection.base_url
+                    " Models · {} (type to filter · Enter select · Ctrl+R refresh · Esc close) ",
+                    state.connection.source_label
                 ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
@@ -1724,7 +1928,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
             if let Some(err) = error {
                 frame.render_widget(
                     Paragraph::new(format!(
-                        "Could not fetch models:\n{err}\n\nPress `r` to retry, or run `/connect` to scan local servers."
+                        "Could not fetch models:\n{err}\n\nPress Ctrl+R to retry, or Alt+P (`/provider`) to switch provider."
                     ))
                     .style(Style::default().fg(ERR))
                     .wrap(Wrap { trim: false })
@@ -1733,15 +1937,23 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
                 );
                 return;
             }
-            if items.is_empty() {
-                frame.render_widget(
-                    Paragraph::new("Server returned no loaded models.\nLoad a model and press `r` to refresh.")
-                        .block(block),
-                    popup,
-                );
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(inner);
+            draw_filter_bar(frame, chunks[0], filter, items.len(), filtered.len());
+            if filtered.is_empty() {
+                let msg = if items.is_empty() {
+                    "Server returned no loaded models.\nLoad a model and press Ctrl+R to refresh."
+                } else {
+                    "No models match the filter."
+                };
+                frame.render_widget(Paragraph::new(msg).style(Style::default().fg(MUTED)), chunks[1]);
                 return;
             }
-            let list_items: Vec<ListItem> = items
+            let list_items: Vec<ListItem> = filtered
                 .iter()
                 .map(|m| {
                     let active = if m.id == state.connection.model { "● " } else { "  " };
@@ -1752,17 +1964,78 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
                     ListItem::new(format!("{active}{}{ctx}", m.id))
                 })
                 .collect();
-            let list = List::new(list_items)
-                .block(block)
-                .highlight_style(
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(ACCENT)
-                        .add_modifier(Modifier::BOLD),
-                );
+            let list = List::new(list_items).highlight_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            );
             let mut list_state = ListState::default();
-            list_state.select(Some(*selected));
-            frame.render_stateful_widget(list, popup, &mut list_state);
+            list_state.select(Some((*selected).min(filtered.len().saturating_sub(1))));
+            frame.render_stateful_widget(list, chunks[1], &mut list_state);
+        }
+        Overlay::Providers { items, filter, selected } => {
+            let filtered = filtered_providers(items, filter);
+            let block = Block::default()
+                .title(" Providers & Profiles (type to filter · Enter switch · Ctrl+S pin to project · Esc close) ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(inner);
+            draw_filter_bar(frame, chunks[0], filter, items.len(), filtered.len());
+            if filtered.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("No providers or profiles match the filter.")
+                        .style(Style::default().fg(MUTED)),
+                    chunks[1],
+                );
+                return;
+            }
+            let inner_w = chunks[1].width.saturating_sub(2) as usize;
+            let list_items: Vec<ListItem> = filtered
+                .iter()
+                .map(|p| {
+                    let active = if p.is_active { "● " } else { "  " };
+                    let cat_color = match p.category {
+                        "Profile" => Color::Magenta,
+                        "Local" => OK,
+                        _ => ACCENT_ALT,
+                    };
+                    let status_color = if p.key_ready { OK } else { WARN };
+                    let status_text = format!(" [{}]", p.status);
+                    let detail_budget = inner_w
+                        .saturating_sub(p.label.width() + p.category.len() + status_text.width() + 10);
+                    ListItem::new(Line::from(vec![
+                        Span::styled(active, Style::default().fg(OK)),
+                        Span::styled(
+                            format!("[{:<7}] ", p.category),
+                            Style::default().fg(cat_color),
+                        ),
+                        Span::styled(
+                            p.label.clone(),
+                            Style::default().fg(BOT_FG).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("  {}", truncate_display(&p.detail, detail_budget.max(8))),
+                            Style::default().fg(MUTED),
+                        ),
+                        Span::styled(status_text, Style::default().fg(status_color)),
+                    ]))
+                })
+                .collect();
+            let list = List::new(list_items).highlight_style(
+                Style::default()
+                    .bg(USER_BG)
+                    .add_modifier(Modifier::BOLD),
+            );
+            let mut list_state = ListState::default();
+            list_state.select(Some((*selected).min(filtered.len().saturating_sub(1))));
+            frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
         Overlay::Skills { items, selected } => {
             let block = Block::default()
@@ -1858,33 +2131,36 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
         Overlay::Help => {
             let lines = vec![
                 Line::from(Span::styled("Slash Commands", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
+                Line::from("  /provider [name]     Switch local server, cloud API preset, or profile (Alt+P)"),
+                Line::from("  /model [id]          Pick or filter active model (Alt+M)"),
+                Line::from("  /plan · /build       Toggle read-only Plan mode vs Build mode (Shift+Tab)"),
+                Line::from("  /context             Show live token breakdown & prune/compact thresholds"),
+                Line::from("  /connect [tgt] [key] Connect to local, preset (openai/anthropic/openrouter/...), or URL"),
+                Line::from("  /config [save|project|show]  Save global defaults or pin project .entropy/config.toml"),
                 Line::from("  /agents              Inspect, navigate, or cancel sub-agents (Ctrl+A)"),
                 Line::from("  /diff [args]         Show colored working-tree git diff overlay"),
                 Line::from("  /undo · /rewind      Revert last turn's file edits · rewind/fork (Esc×2)"),
                 Line::from("  /copy · /check [cmd] Copy last response (Ctrl+O) · set post-edit checker"),
-                Line::from("  /connect [url] [key] Auto-detect local servers or switch endpoint"),
-                Line::from("  /model [id]          Pick or switch the active model (Alt+M)"),
-                Line::from("  /sessions            Browse, resume, or delete saved sessions (Ctrl+S)"),
+                Line::from("  /sessions            Browse, filter, resume, or delete saved sessions (Ctrl+S)"),
                 Line::from("  /new · /fork         Start a fresh session or branch current chat"),
                 Line::from("  /compact             Compact earlier turns into a summary checkpoint"),
                 Line::from("  /commit [msg]        Stage all & commit (auto-drafts message if omitted)"),
                 Line::from("  /push · /pr [title]  Push branch · open/view GitHub PR (supports --draft)"),
-                Line::from("  /git                 Show working tree status and open PR"),
-                Line::from("  /approvals <mode>    Set approvals: commands | everything | never"),
-                Line::from("  /attach <path>       Attach an image (/detach to clear)"),
+                Line::from("  /git · /approvals    Git status & open PR · approvals: commands|everything|never"),
+                Line::from("  /attach · /detach    Attach an image (/detach to clear)"),
                 Line::from("  /tools · /thinking   Toggle full tool output (Ctrl+E) / thinking (Ctrl+T)"),
-                Line::from("  /mcp · /config       Inspect MCP/custom tools · save config.toml defaults"),
-                Line::from("  /skills · /<skill>   List & run discovered SKILL.md skills"),
+                Line::from("  /mcp · /skills       Inspect MCP/custom tools · browse SKILL.md skills"),
                 Line::from("  /quit                Exit Entropy"),
                 Line::default(),
                 Line::from(Span::styled("Keybindings & Ergonomics", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
                 Line::from("  !cmd                 Run a quick shell command locally (no model call)"),
-                Line::from("  Ctrl+A · Alt+←/→     Open /agents · cycle sibling sub-agents in detail"),
+                Line::from("  Alt+P · Alt+M        Provider/profile switcher · filterable model picker"),
+                Line::from("  Shift+Tab            Toggle Plan (read-only) ↔ Build mode"),
+                Line::from("  Ctrl+A · Alt+←/→     Open /agents · word jump in composer (siblings in detail)"),
                 Line::from("  Alt+R · Ctrl+O       Toggle raw native scrollback · copy last response"),
-                Line::from("  Ctrl+G · Esc×2       Edit prompt in $EDITOR · rewind/fork prior turn"),
-                Line::from("  Enter · Alt+Enter    Send/steer turn · queue follow-up while busy"),
-                Line::from("  Shift+Enter          Insert newline · /cmd & @file live autocomplete"),
-                Line::from("  PageUp/Dn · Wheel    Scroll transcript (End snaps to bottom) · Ctrl+Q quit"),
+                Line::from("  Ctrl+G · Ctrl+K      Edit prompt in $EDITOR · kill to end of line"),
+                Line::from("  Enter · Alt+Enter    Send/steer (or queue while connecting) · queue follow-up"),
+                Line::from("  Shift+Enter · Esc×2  Insert newline · rewind/fork prior turn · Ctrl+Q quit"),
             ];
             let block = Block::default()
                 .title(" Entropy Help (Esc or Enter to close) ")
@@ -1894,6 +2170,31 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
             frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
         }
     }
+}
+
+fn draw_filter_bar(frame: &mut Frame, area: Rect, filter: &str, total: usize, shown: usize) {
+    let spans = if filter.is_empty() {
+        vec![
+            Span::styled(" ⌕ ", Style::default().fg(ACCENT)),
+            Span::styled(
+                format!("Type to filter ({total})…"),
+                Style::default().fg(MUTED),
+            ),
+        ]
+    } else {
+        vec![
+            Span::styled(" ⌕ ", Style::default().fg(ACCENT)),
+            Span::styled(
+                filter.to_string(),
+                Style::default().fg(USER_FG).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ({shown}/{total})"),
+                Style::default().fg(MUTED),
+            ),
+        ]
+    };
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, selected: usize) {
@@ -2479,7 +2780,11 @@ mod tests {
                 context_window: Some(65_536),
             }],
             source_label: "Agent Superviser".into(),
+            profile: None,
+            provider: Some("superviser".into()),
+            api_key_env: None,
             reachable: true,
+            connecting: false,
             startup_warning: None,
         };
         let mut state = AppState::new(
@@ -2555,6 +2860,26 @@ mod tests {
         assert!(screen.contains("Tool Approval Required"), "approval bar missing:\n{screen}");
         assert!(screen.contains("cargo test"), "approval command missing:\n{screen}");
         assert!(screen.contains("1 agent") && screen.contains("Ctrl+A /agents"), "compact subagent pill missing:\n{screen}");
+
+        // Render Plan mode badge, queued prompt strip, and /provider overlay.
+        state.toggle_plan_mode();
+        state.queued_prompt = Some(crate::state::QueuedPrompt {
+            text: "Explain Cargo.toml".into(),
+            images: Vec::new(),
+        });
+        state.open_providers_overlay();
+        terminal.draw(|f| draw(f, &state)).unwrap();
+        let prov_buf = terminal.backend().buffer().clone();
+        let prov_screen: String = (0..prov_buf.area.height)
+            .map(|y| (0..prov_buf.area.width).map(|x| prov_buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(prov_screen.contains("PLAN"), "header missing PLAN badge:\n{prov_screen}");
+        assert!(prov_screen.contains("Queued") && prov_screen.contains("Explain Cargo.toml"), "queued prompt strip missing:\n{prov_screen}");
+        assert!(prov_screen.contains("Providers & Profiles") && prov_screen.contains("OpenRouter"), "provider overlay missing:\n{prov_screen}");
+        state.overlay = None;
+        state.queued_prompt = None;
+        state.toggle_plan_mode();
 
         // Render /agents overlay list view and detail view with breadcrumb.
         state.overlay = Some(Overlay::Agents { selected: 0, detail: None });

@@ -932,7 +932,10 @@ pub fn read_delta(delta: &Value, reply: &mut StreamReply, calls: &mut Vec<ToolCa
     if let Some(text) = delta["content"].as_str() {
         reply.content.push_str(text);
     }
-    if let Some(text) = delta["reasoning_content"].as_str() {
+    if let Some(text) = delta["reasoning_content"]
+        .as_str()
+        .or_else(|| delta["reasoning"].as_str())
+    {
         reply.reasoning.push_str(text);
     }
     for part in delta["tool_calls"].as_array().into_iter().flatten() {

@@ -7,14 +7,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use entropy::{
-    ApprovalPolicy, Chat, ChatStore, ChatSummary, EntropyConfig, EventSink, GitSummary,
-    HarnessEvent, ImageAttachment, MAX_IMAGES_PER_MESSAGE, McpManager, McpServerStatus, ModelInfo,
-    SessionManager, Skill, SubagentEvent, SubagentObserver, TurnCheckpoint, files, skills,
+    ApprovalPolicy, BUILTIN_PROVIDERS, Chat, ChatStore, ChatSummary, ContextBudget, EntropyConfig,
+    EventSink, GitSummary, HarnessEvent, ImageAttachment, MAX_IMAGES_PER_MESSAGE, McpManager,
+    McpServerStatus, ModelInfo, SessionManager, Skill, SubagentEvent, SubagentObserver,
+    TurnCheckpoint, context, files, find_provider_preset, skills,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::connect::Connection;
+use crate::connect::{Connection, ConnectionSpec};
 
 /// Internal events fed from background harness tasks into the TUI loop.
 #[derive(Debug)]
@@ -23,6 +24,7 @@ pub enum TuiEvent {
     Subagent(SubagentEvent),
     ModelsLoaded(Result<Vec<ModelInfo>, String>),
     Connected(Connection),
+    SkillsLoaded(Vec<Skill>),
     GitUpdated(Option<GitSummary>),
     GitActionFinished {
         message: String,
@@ -175,18 +177,49 @@ pub struct NoticeEntry {
     pub text: String,
 }
 
+/// A prompt submitted by the user before the backend connection finished initializing.
+#[derive(Debug, Clone)]
+pub struct QueuedPrompt {
+    pub text: String,
+    pub images: Vec<ImageAttachment>,
+}
+
+/// One selectable entry in the `/provider` switcher overlay (profiles, local servers, cloud APIs).
+#[derive(Debug, Clone)]
+pub struct ProviderOption {
+    /// Target identifier passed to `ConnectionSpec::from_connect_target` (e.g. `"local"`, `"openrouter"`, `"claude"`).
+    pub target: String,
+    /// Display name.
+    pub label: String,
+    /// Group badge: `"Profile"`, `"Local"`, or `"API"`.
+    pub category: &'static str,
+    /// Endpoint URL or configured model hint.
+    pub detail: String,
+    /// Auth / availability badge (e.g. `"✓ key set"`, `"set OPENAI_API_KEY"`, `"local"`).
+    pub status: String,
+    pub key_ready: bool,
+    pub is_active: bool,
+}
+
 /// Interactive modal overlays triggered by slash commands or hotkeys.
 #[derive(Debug, Clone)]
 pub enum Overlay {
     Sessions {
         items: Vec<ChatSummary>,
+        filter: String,
         selected: usize,
     },
     Models {
         items: Vec<ModelInfo>,
+        filter: String,
         selected: usize,
         loading: bool,
         error: Option<String>,
+    },
+    Providers {
+        items: Vec<ProviderOption>,
+        filter: String,
+        selected: usize,
     },
     Agents {
         selected: usize,
@@ -278,6 +311,90 @@ impl Composer {
         }
     }
 
+    /// Moves cursor up one logical line, preserving visual column. Returns `false` if already on line 0.
+    pub fn move_up(&mut self) -> bool {
+        let before = &self.text[..self.cursor];
+        let Some(cur_line_start) = before.rfind('\n').map(|i| i + 1) else {
+            return false;
+        };
+        let target_col = unicode_width::UnicodeWidthStr::width(&self.text[cur_line_start..self.cursor]);
+        let prev_line_end = cur_line_start - 1;
+        let prev_line_start = self.text[..prev_line_end].rfind('\n').map_or(0, |i| i + 1);
+        self.cursor = byte_offset_for_col(&self.text[prev_line_start..prev_line_end], target_col)
+            + prev_line_start;
+        true
+    }
+
+    /// Moves cursor down one logical line, preserving visual column. Returns `false` if already on last line.
+    pub fn move_down(&mut self) -> bool {
+        let after = &self.text[self.cursor..];
+        let Some(rel_nl) = after.find('\n') else {
+            return false;
+        };
+        let before = &self.text[..self.cursor];
+        let cur_line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let target_col = unicode_width::UnicodeWidthStr::width(&self.text[cur_line_start..self.cursor]);
+        let next_line_start = self.cursor + rel_nl + 1;
+        let next_line_end = self.text[next_line_start..]
+            .find('\n')
+            .map_or(self.text.len(), |r| next_line_start + r);
+        self.cursor = byte_offset_for_col(&self.text[next_line_start..next_line_end], target_col)
+            + next_line_start;
+        true
+    }
+
+    pub fn move_word_left(&mut self) {
+        let mut idx = self.cursor;
+        while idx > 0 {
+            let p = prev_char_boundary(&self.text, idx);
+            if !self.text[p..idx].chars().all(char::is_whitespace) {
+                break;
+            }
+            idx = p;
+        }
+        while idx > 0 {
+            let p = prev_char_boundary(&self.text, idx);
+            if self.text[p..idx].chars().all(char::is_whitespace) {
+                break;
+            }
+            idx = p;
+        }
+        self.cursor = idx;
+    }
+
+    pub fn move_word_right(&mut self) {
+        let mut idx = self.cursor;
+        while idx < self.text.len() {
+            let n = next_char_boundary(&self.text, idx);
+            if !self.text[idx..n].chars().all(char::is_whitespace) {
+                break;
+            }
+            idx = n;
+        }
+        while idx < self.text.len() {
+            let n = next_char_boundary(&self.text, idx);
+            if self.text[idx..n].chars().all(char::is_whitespace) {
+                break;
+            }
+            idx = n;
+        }
+        self.cursor = idx;
+    }
+
+    pub fn kill_to_end(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        let after = &self.text[self.cursor..];
+        let end = match after.find('\n') {
+            Some(0) => self.cursor + 1,
+            Some(rel) => self.cursor + rel,
+            None => self.text.len(),
+        };
+        self.text.drain(self.cursor..end);
+        self.history_idx = None;
+    }
+
     pub fn delete_word_back(&mut self) {
         if self.cursor == 0 {
             return;
@@ -352,6 +469,7 @@ impl Composer {
     }
 
     /// Returns `(line_index, column_chars)` of the cursor in `text`.
+    #[allow(dead_code)]
     pub fn cursor_line_col(&self) -> (usize, usize) {
         let before = &self.text[..self.cursor];
         let line = before.matches('\n').count();
@@ -359,6 +477,53 @@ impl Composer {
         let col = unicode_width::UnicodeWidthStr::width(&before[line_start..]);
         (line, col)
     }
+
+    /// Computes visually wrapped rows and the `(row, col)` cursor position for a composer box of `width` columns.
+    pub fn wrapped_layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
+        let max_w = width.max(1);
+        let mut rows: Vec<String> = Vec::new();
+        let mut cur_row = String::new();
+        let mut cur_w = 0usize;
+        let mut cursor_pos: Option<(usize, usize)> = None;
+
+        for (byte_idx, ch) in self.text.char_indices() {
+            if byte_idx == self.cursor {
+                cursor_pos = Some((rows.len(), cur_w));
+            }
+            if ch == '\n' {
+                rows.push(std::mem::take(&mut cur_row));
+                cur_w = 0;
+                continue;
+            }
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cur_w + cw > max_w && !cur_row.is_empty() {
+                rows.push(std::mem::take(&mut cur_row));
+                cur_w = 0;
+                if byte_idx == self.cursor {
+                    cursor_pos = Some((rows.len(), 0));
+                }
+            }
+            cur_row.push(ch);
+            cur_w += cw;
+        }
+        if cursor_pos.is_none() {
+            cursor_pos = Some((rows.len(), cur_w));
+        }
+        rows.push(cur_row);
+        (rows, cursor_pos.unwrap_or((0, 0)))
+    }
+}
+
+fn byte_offset_for_col(line: &str, target_col: usize) -> usize {
+    let mut col = 0usize;
+    for (idx, ch) in line.char_indices() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if col + cw > target_col {
+            return idx;
+        }
+        col += cw;
+    }
+    line.len()
 }
 
 fn prev_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -404,13 +569,16 @@ pub struct SlashSuggestion {
 }
 
 const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
+    ("provider", "[name]", "Switch local server, cloud API provider, or profile (Alt+P)", false),
+    ("model", "[id]", "Pick or switch the active model (Alt+M)", false),
+    ("plan", "", "Toggle read-only Plan mode vs Build mode (Shift+Tab)", false),
+    ("context", "", "Show live context token breakdown & thresholds", false),
+    ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),
     ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
     ("diff", "[args]", "Show colored working-tree git diff", false),
     ("undo", "", "Revert file edits from the last agent turn", false),
     ("rewind", "", "Rewind or fork from any prior user turn (Esc Esc)", false),
     ("check", "[cmd|off]", "Set optional post-edit checker command (e.g. cargo check)", false),
-    ("connect", "[url] [key]", "Auto-detect local servers or switch endpoint", false),
-    ("model", "[id]", "Pick or switch the active model (Alt+M)", false),
     ("sessions", "", "Browse, resume, or delete saved sessions (Ctrl+S)", false),
     ("new", "", "Start a fresh session", false),
     ("fork", "", "Branch the current chat into a new session", false),
@@ -425,7 +593,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("detach", "", "Clear pending image attachments", false),
     ("tools", "", "Toggle expanded vs compact tool output (Ctrl+E)", false),
     ("mcp", "", "Inspect connected MCP servers and custom tools", false),
-    ("config", "[save|show]", "Save current settings to ~/.config/entropy/config.toml", false),
+    ("config", "[save|project|show]", "Save defaults globally or pin provider/model to .entropy/config.toml", false),
     ("skills", "", "Browse discovered SKILL.md skills", false),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
     ("help", "", "Show commands and keybindings", false),
@@ -438,16 +606,19 @@ const APPROVAL_OPTIONS: &[(&str, &str)] = &[
     ("never", "Auto-run all tools without interactive prompts"),
 ];
 
+const CONFIG_OPTIONS: &[(&str, &str)] = &[
+    ("save", "Save current defaults to ~/.config/entropy/config.toml"),
+    ("project", "Pin active profile/provider/model to .entropy/config.toml (no secrets)"),
+    ("show", "Show active endpoint, profile, approvals, and extensions"),
+];
+
 /// Action returned by `AppState::handle_slash_command` for the async runtime loop to execute.
 #[derive(Debug)]
 pub enum CommandAction {
     None,
     SendPrompt(String),
     RefreshModels,
-    Connect {
-        url: Option<String>,
-        api_key: Option<String>,
-    },
+    Connect(ConnectionSpec),
     GitStatus,
     GitDiff {
         args: Vec<String>,
@@ -476,6 +647,8 @@ pub struct AppState {
     pub connection: Connection,
     pub config: EntropyConfig,
     pub capabilities: WorkspaceCapabilities,
+    pub build_capabilities: WorkspaceCapabilities,
+    pub plan_mode: bool,
     pub approvals: ApprovalPolicy,
     pub skills: Vec<Skill>,
     pub workspace_files: Vec<String>,
@@ -486,6 +659,8 @@ pub struct AppState {
     pub chat: Chat,
     pub notices: Vec<NoticeEntry>,
     pub busy: bool,
+    pub turn_started_at: Option<Instant>,
+    pub queued_prompt: Option<QueuedPrompt>,
     pub streaming_content: String,
     pub streaming_reasoning: String,
     pub live_tool_outputs: HashMap<String, String>,
@@ -535,8 +710,6 @@ impl AppState {
             .unwrap_or("workspace")
             .to_string();
         let project_id = initial_chat.project.clone();
-        let global_skill_dirs = skills::default_global_dirs();
-        let discovered_skills = skills::discover_in(Some(&workspace_root), &global_skill_dirs);
         let usage_size = connection.context_window;
         let show_thinking = config.show_thinking.unwrap_or(false);
         let expand_tools = config.expand_tools.unwrap_or(false);
@@ -544,6 +717,7 @@ impl AppState {
             .post_edit_check
             .clone()
             .filter(|s| !s.trim().is_empty());
+        let plan_mode = !capabilities.edits && !capabilities.bash;
 
         let mut notices = Vec::new();
         if let Some(warn) = &connection.startup_warning {
@@ -554,6 +728,7 @@ impl AppState {
             });
         }
 
+        let has_existing_messages = !initial_chat.messages.is_empty();
         let mut state = Self {
             workspace_root,
             project_name,
@@ -563,8 +738,11 @@ impl AppState {
             connection,
             config,
             capabilities,
+            build_capabilities: capabilities,
+            plan_mode,
             approvals,
-            skills: discovered_skills,
+            // Skills are discovered asynchronously in the background after first render so TUI launch is instant.
+            skills: Vec::new(),
             workspace_files: Vec::new(),
             git: None,
             mcp_manager: None,
@@ -572,6 +750,8 @@ impl AppState {
             chat: initial_chat,
             notices,
             busy: false,
+            turn_started_at: None,
+            queued_prompt: None,
             streaming_content: String::new(),
             streaming_reasoning: String::new(),
             live_tool_outputs: HashMap::new(),
@@ -602,7 +782,9 @@ impl AppState {
             last_ctrl_c_tick: None,
             last_esc_tick: None,
         };
-        state.load_persisted_subagents();
+        if has_existing_messages {
+            state.load_persisted_subagents();
+        }
         state
     }
 
@@ -752,6 +934,42 @@ impl AppState {
                             needs_more_input: false,
                         })
                         .collect();
+                }
+                "config" => {
+                    return CONFIG_OPTIONS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/config {opt}"),
+                            label: format!("/config {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Config".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "connect" | "provider" | "providers" | "profile" => {
+                    let prefix_cmd = if cmd == "connect" { "/connect" } else { "/provider" };
+                    let mut out = Vec::new();
+                    for opt in self.provider_options() {
+                        let hay = format!("{} {} {}", opt.target, opt.label, opt.detail).to_ascii_lowercase();
+                        if arg_q.is_empty() || hay.contains(&arg_q) {
+                            out.push(SlashSuggestion {
+                                insert: format!("{prefix_cmd} {}", opt.target),
+                                label: format!("{prefix_cmd} {}", opt.target),
+                                arg_hint: String::new(),
+                                description: format!("{} · {}", opt.label, opt.status),
+                                badge: Some(if opt.is_active {
+                                    "Active".into()
+                                } else {
+                                    opt.category.into()
+                                }),
+                                needs_more_input: false,
+                            });
+                        }
+                    }
+                    return out;
                 }
                 "model" | "models" => {
                     let mut matches: Vec<SlashSuggestion> = self
@@ -1112,7 +1330,11 @@ impl AppState {
             .iter()
             .position(|c| c.id == self.chat.id)
             .unwrap_or(0);
-        self.overlay = Some(Overlay::Sessions { items, selected });
+        self.overlay = Some(Overlay::Sessions {
+            items,
+            filter: String::new(),
+            selected,
+        });
     }
 
     pub fn open_models_overlay(&mut self) -> CommandAction {
@@ -1123,11 +1345,224 @@ impl AppState {
             .unwrap_or(0);
         self.overlay = Some(Overlay::Models {
             items,
+            filter: String::new(),
             selected,
             loading: true,
             error: None,
         });
         CommandAction::RefreshModels
+    }
+
+    pub fn open_providers_overlay(&mut self) {
+        let items = self.provider_options();
+        let selected = items.iter().position(|p| p.is_active).unwrap_or(0);
+        self.overlay = Some(Overlay::Providers {
+            items,
+            filter: String::new(),
+            selected,
+        });
+    }
+
+    /// Builds the ordered list of switchable targets for `/provider` (profiles, local auto/servers, cloud APIs).
+    pub fn provider_options(&self) -> Vec<ProviderOption> {
+        let mut out = Vec::new();
+
+        // 1. User-defined `[profiles.<name>]` from global + project config.toml.
+        for (name, prof) in &self.config.profiles {
+            let preset = prof.provider.as_deref().and_then(find_provider_preset);
+            let env_name = prof
+                .api_key_env
+                .as_deref()
+                .or_else(|| preset.and_then(|p| p.api_key_env));
+            let has_key = prof.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+                || env_name.is_some_and(|e| std::env::var(e).is_ok_and(|v| !v.trim().is_empty()));
+            let is_local = preset.is_some_and(|p| p.is_local)
+                || (env_name.is_none()
+                    && prof.base_url.as_deref().is_some_and(|u| {
+                        u.contains("127.0.0.1") || u.contains("localhost")
+                    }));
+            let status = if is_local {
+                "local".into()
+            } else if has_key {
+                "✓ key set".into()
+            } else if let Some(env) = env_name {
+                format!("set {env}")
+            } else {
+                "configured".into()
+            };
+            let detail = match (&prof.model, &prof.provider, &prof.base_url) {
+                (Some(m), Some(p), _) => format!("{p} · {m}"),
+                (Some(m), None, Some(u)) => format!("{m} · {u}"),
+                (Some(m), None, None) => m.clone(),
+                (None, Some(p), _) => p.clone(),
+                (None, None, Some(u)) => u.clone(),
+                (None, None, None) => "profile".into(),
+            };
+            let is_active = self.connection.profile.as_deref() == Some(name.as_str());
+            out.push(ProviderOption {
+                target: name.clone(),
+                label: name.clone(),
+                category: "Profile",
+                detail,
+                status,
+                key_ready: is_local || has_key || env_name.is_none(),
+                is_active,
+            });
+        }
+
+        // 2. Local auto-discovery shortcut.
+        out.push(ProviderOption {
+            target: "local".into(),
+            label: "Auto-detect local servers".into(),
+            category: "Local",
+            detail: "Agent Superviser, llama-server, LM Studio, Ollama, oMLX".into(),
+            status: "auto".into(),
+            key_ready: true,
+            is_active: false,
+        });
+
+        // 3. Built-in local & cloud presets.
+        for preset in BUILTIN_PROVIDERS {
+            let has_key = preset.api_key_env.is_some_and(|env| {
+                std::env::var(env).is_ok_and(|v| !v.trim().is_empty())
+            });
+            let status = if preset.is_local {
+                "local".into()
+            } else if has_key {
+                "✓ key set".into()
+            } else if let Some(env) = preset.api_key_env {
+                format!("set {env}")
+            } else {
+                "ready".into()
+            };
+            let is_active = self.connection.profile.is_none()
+                && self.connection.provider.as_deref() == Some(preset.id);
+            out.push(ProviderOption {
+                target: preset.id.to_string(),
+                label: preset.label.to_string(),
+                category: if preset.is_local { "Local" } else { "API" },
+                detail: preset
+                    .default_model
+                    .map(|m| format!("{} · default {m}", preset.base_url))
+                    .unwrap_or_else(|| preset.base_url.to_string()),
+                status,
+                key_ready: preset.is_local || has_key,
+                is_active,
+            });
+        }
+
+        out
+    }
+
+    /// Toggles read-only Plan mode (disables `edit`/`write`/`bash` tools and shrinks tool schema tokens).
+    pub fn toggle_plan_mode(&mut self) {
+        self.plan_mode = !self.plan_mode;
+        if self.plan_mode {
+            self.capabilities.edits = false;
+            self.capabilities.bash = false;
+            self.push_notice(
+                "Switched to Plan mode (read-only: `read`, `glob`, `grep`, `subagent`; fewer schema tokens). Press Shift+Tab or `/plan` to return to Build mode.",
+                false,
+            );
+        } else {
+            self.capabilities = self.build_capabilities;
+            self.push_notice("Switched to Build mode (edits & commands enabled).", false);
+        }
+    }
+
+    /// Saves the active provider/profile/model choice to `<workspace>/.entropy/config.toml`
+    /// without ever writing raw API keys to disk.
+    pub fn save_project_config(&mut self) {
+        let path = EntropyConfig::project_path(&self.workspace_root);
+        let mut proj = EntropyConfig::load_file(&path).unwrap_or_default();
+        // Clear previous endpoint overrides so the newly pinned target is unambiguous.
+        proj.profile = None;
+        proj.provider = None;
+        proj.base_url = None;
+        proj.api_key = None;
+        proj.api_key_env = None;
+
+        if let Some(profile) = &self.connection.profile {
+            proj.profile = Some(profile.clone());
+        } else if let Some(provider) = &self.connection.provider {
+            proj.provider = Some(provider.clone());
+            if let Some(env) = &self.connection.api_key_env {
+                proj.api_key_env = Some(env.clone());
+            }
+        } else if !self.connection.base_url.is_empty() {
+            proj.base_url = Some(self.connection.base_url.clone());
+            if let Some(env) = &self.connection.api_key_env {
+                proj.api_key_env = Some(env.clone());
+            }
+        }
+        if !self.connection.model.is_empty() {
+            proj.model = Some(self.connection.model.clone());
+        }
+        proj.context_window = Some(self.connection.context_window);
+
+        match proj.save_file(&path) {
+            Ok(()) => self.push_notice(
+                format!(
+                    "Pinned project config to {} (no raw API keys written).",
+                    path.display()
+                ),
+                false,
+            ),
+            Err(e) => self.push_notice(format!("Couldn't save project config: {e:#}"), true),
+        }
+    }
+
+    /// Computes a local, zero-LLM-call context token breakdown for `/context`.
+    pub fn context_breakdown(&self) -> String {
+        let budget = ContextBudget::for_window(self.connection.context_window);
+        let active = context::active_messages(&self.chat);
+        let mut prompt_cfg = entropy::PromptConfig::local(
+            &self.project_name,
+            self.workspace_root.clone(),
+            "shell",
+        );
+        prompt_cfg.edits = self.capabilities.edits;
+        prompt_cfg.commands = self.capabilities.bash;
+        prompt_cfg.subagents = self.capabilities.subagents;
+        let system_val = json!({ "role": "system", "content": entropy::prompt::build(&prompt_cfg) });
+        let sys_toks = context::estimate_value_tokens(&system_val);
+        let msg_toks: u64 = active.iter().map(context::estimate_value_tokens).sum();
+        let tool_toks: u64 = if self.plan_mode { 360 } else { 620 }
+            + self.mcp_manager.as_ref().map_or(0, |m| {
+                let n = m.tool_count();
+                if n > entropy::LAZY_MCP_THRESHOLD { 120 } else { (n as u64) * 90 }
+            });
+        let est_total = sys_toks + msg_toks + tool_toks;
+        let used = self.usage_used.max(est_total);
+        let pct = ((used as f64 / budget.context_window as f64) * 100.0).round() as u64;
+        let mode = if self.plan_mode { "Plan (read-only)" } else { "Build" };
+        let compacted = self
+            .chat
+            .compaction
+            .as_ref()
+            .map_or("none".to_string(), |c| format!("compacted first {} msgs", c.before_index));
+        let profile_note = self
+            .connection
+            .profile
+            .as_deref()
+            .map(|p| format!(" · profile `{p}`"))
+            .unwrap_or_default();
+        format!(
+            "Context: ~{used}/{} tok ({pct}%) · mode: {mode}{profile_note}\n\
+             Endpoint: {} ({}) · model: {}\n\
+             Breakdown: system ~{sys_toks} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}\n\
+             Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%) · history: {compacted}",
+            budget.context_window,
+            self.connection.source_label,
+            self.connection.base_url,
+            if self.connection.model.is_empty() { "(none)" } else { &self.connection.model },
+            active.len(),
+            budget.prune_threshold(),
+            budget.prune_ratio * 100.0,
+            budget.prune_target_ratio * 100.0,
+            budget.compact_threshold(),
+            budget.compact_ratio * 100.0,
+        )
     }
 
     pub fn open_skills_overlay(&mut self) {
@@ -1187,6 +1622,42 @@ impl AppState {
             "help" | "?" => {
                 self.overlay = Some(Overlay::Help);
                 CommandAction::None
+            }
+            "plan" => {
+                self.toggle_plan_mode();
+                CommandAction::None
+            }
+            "build" => {
+                if self.plan_mode {
+                    self.toggle_plan_mode();
+                } else {
+                    self.push_notice("Already in Build mode.", false);
+                }
+                CommandAction::None
+            }
+            "context" | "ctx" => {
+                let report = self.context_breakdown();
+                self.push_notice(report, false);
+                CommandAction::None
+            }
+            "provider" | "providers" | "profile" | "profiles" => {
+                if rest.is_empty() {
+                    self.open_providers_overlay();
+                    CommandAction::None
+                } else {
+                    let mut parts = rest.split_whitespace();
+                    let target = parts.next();
+                    let api_key = parts.next();
+                    let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
+                    self.connection.connecting = true;
+                    let label = spec
+                        .label
+                        .clone()
+                        .or_else(|| target.map(str::to_string))
+                        .unwrap_or_else(|| "local servers".into());
+                    self.push_notice(format!("Switching to {label}…"), false);
+                    CommandAction::Connect(spec)
+                }
             }
             "agents" | "subagents" => {
                 self.open_agents_overlay();
@@ -1312,14 +1783,16 @@ impl AppState {
             }
             "connect" => {
                 let mut parts = rest.split_whitespace();
-                let url = parts.next().map(str::to_string);
-                let api_key = parts.next().map(str::to_string);
-                if let Some(u) = &url {
-                    self.push_notice(format!("Connecting to {u}…"), false);
+                let target = parts.next();
+                let api_key = parts.next();
+                let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
+                self.connection.connecting = true;
+                if let Some(t) = target {
+                    self.push_notice(format!("Connecting to {t}…"), false);
                 } else {
                     self.push_notice("Scanning local model servers…", false);
                 }
-                CommandAction::Connect { url, api_key }
+                CommandAction::Connect(spec)
             }
             "model" | "models" => {
                 if !rest.is_empty() {
@@ -1423,20 +1896,33 @@ impl AppState {
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "(unknown)".into());
+                    let prof = self
+                        .connection
+                        .profile
+                        .as_deref()
+                        .unwrap_or("(none)");
                     self.push_notice(
                         format!(
-                            "Config: {loc} · url={} · model={} · approvals={} · mcp={} · custom_tools={}",
+                            "Config: {loc} · profile={prof} · url={} · model={} · approvals={} · profiles={} · mcp={} · custom_tools={}",
                             self.connection.base_url,
                             if self.connection.model.is_empty() { "(none)" } else { &self.connection.model },
                             approval_label(self.approvals),
+                            self.config.profiles.len(),
                             self.config.mcp.len(),
                             self.config.tools.len(),
                         ),
                         false,
                     );
+                } else if matches!(rest.to_ascii_lowercase().as_str(), "project" | "save-project") {
+                    self.save_project_config();
                 } else if let Some(path) = path {
                     let mut to_save = EntropyConfig::load_file(&path).unwrap_or_default();
-                    if !self.connection.base_url.is_empty() {
+                    if let Some(profile) = &self.connection.profile {
+                        to_save.profile = Some(profile.clone());
+                    } else if let Some(provider) = &self.connection.provider {
+                        to_save.provider = Some(provider.clone());
+                        to_save.base_url = None;
+                    } else if !self.connection.base_url.is_empty() {
                         to_save.base_url = Some(self.connection.base_url.clone());
                     }
                     if !self.connection.model.is_empty() {
@@ -1604,11 +2090,11 @@ impl AppState {
                     full_output,
                     ..
                 } => {
-                    if let Some(sub) = self.active_subagents.get_mut(&id) {
-                        if let Some(step) = sub.steps.iter_mut().find(|s| s.step_id == step_id) {
-                            step.status = if failed { "failed" } else { "done" }.into();
-                            step.output = full_output;
-                        }
+                    if let Some(sub) = self.active_subagents.get_mut(&id)
+                        && let Some(step) = sub.steps.iter_mut().find(|s| s.step_id == step_id)
+                    {
+                        step.status = if failed { "failed" } else { "done" }.into();
+                        step.output = full_output;
                     }
                 }
                 SubagentEvent::Usage { id, usage } => {
@@ -1682,6 +2168,9 @@ impl AppState {
                     }
                 }
             },
+            TuiEvent::SkillsLoaded(skills) => {
+                self.skills = skills;
+            }
             TuiEvent::GitUpdated(git) => {
                 self.git = git;
             }
@@ -1734,17 +2223,24 @@ impl AppState {
             TuiEvent::Connected(conn) => {
                 let was_warning = conn.startup_warning.clone();
                 let reachable = conn.reachable;
+                let had_prior = !self.connection.base_url.is_empty() || !self.chat.messages.is_empty();
                 let summary = if reachable && !conn.model.is_empty() {
-                    format!(
+                    Some(format!(
                         "Connected to {} ({}) · model `{}`.",
                         conn.source_label, conn.base_url, conn.model
-                    )
+                    ))
                 } else {
-                    was_warning.unwrap_or_else(|| format!("Updated endpoint to {}.", conn.base_url))
+                    was_warning.or_else(|| Some(format!("Updated endpoint to {}.", conn.base_url)))
                 };
                 self.usage_size = conn.context_window;
                 self.connection = conn;
-                self.push_notice(summary, !reachable);
+                // Keep initial empty-chat startup ultra-clean when background discovery succeeds quietly;
+                // always surface warnings, offline status, or explicit reconnect notices.
+                if let Some(msg) = summary
+                    && (!reachable || had_prior || self.connection.startup_warning.is_some())
+                {
+                    self.push_notice(msg, !reachable);
+                }
             }
             TuiEvent::ModelsLoaded(res) => match res {
                 Ok(models) => {
@@ -1759,9 +2255,10 @@ impl AppState {
                             self.usage_size = ctx;
                         }
                     }
-                    if let Some(Overlay::Models { items, selected, loading, error }) = &mut self.overlay {
+                    if let Some(Overlay::Models { items, filter, selected, loading, error }) = &mut self.overlay {
                         *items = models;
-                        *selected = items
+                        let filtered = filtered_models(items, filter);
+                        *selected = filtered
                             .iter()
                             .position(|m| m.id == self.connection.model)
                             .unwrap_or(0);
@@ -1805,6 +2302,7 @@ impl AppState {
             } => {
                 if chat_id == self.chat.id {
                     self.busy = false;
+                    self.turn_started_at = None;
                     self.streaming_content.clear();
                     self.streaming_reasoning.clear();
                     self.live_tool_outputs.clear();
@@ -1939,6 +2437,55 @@ fn extract_subagent_steps_from_chat(child: &Chat) -> (String, Vec<SubagentStep>,
     (prompt, steps, result)
 }
 
+pub fn filtered_models<'a>(items: &'a [ModelInfo], filter: &str) -> Vec<&'a ModelInfo> {
+    let q = filter.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return items.iter().collect();
+    }
+    let mut prefix = Vec::new();
+    let mut contains = Vec::new();
+    for m in items {
+        let lower = m.id.to_ascii_lowercase();
+        if lower.starts_with(&q) {
+            prefix.push(m);
+        } else if lower.contains(&q) {
+            contains.push(m);
+        }
+    }
+    prefix.extend(contains);
+    prefix
+}
+
+pub fn filtered_sessions<'a>(items: &'a [ChatSummary], filter: &str) -> Vec<&'a ChatSummary> {
+    let q = filter.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return items.iter().collect();
+    }
+    items
+        .iter()
+        .filter(|s| s.title.to_ascii_lowercase().contains(&q) || s.id.contains(&q))
+        .collect()
+}
+
+pub fn filtered_providers<'a>(
+    items: &'a [ProviderOption],
+    filter: &str,
+) -> Vec<&'a ProviderOption> {
+    let q = filter.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return items.iter().collect();
+    }
+    items
+        .iter()
+        .filter(|p| {
+            p.target.to_ascii_lowercase().contains(&q)
+                || p.label.to_ascii_lowercase().contains(&q)
+                || p.detail.to_ascii_lowercase().contains(&q)
+                || p.category.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
 pub fn approval_label(policy: ApprovalPolicy) -> &'static str {
     match policy {
         ApprovalPolicy::Commands => "ask:cmd",
@@ -1979,7 +2526,11 @@ mod tests {
                 context_window: Some(65_536),
             }],
             source_label: "test".into(),
+            profile: None,
+            provider: Some("llama-server".into()),
+            api_key_env: None,
             reachable: true,
+            connecting: false,
             startup_warning: None,
         };
         AppState::new(
@@ -2015,6 +2566,19 @@ mod tests {
         assert_eq!(c.text, "café");
         c.history_next();
         assert!(c.text.is_empty());
+
+        // Multiline cursor movement & word jump.
+        c.insert_str("line one\nsecond line");
+        assert!(c.move_up());
+        assert_eq!(c.cursor_line_col().0, 0);
+        assert!(!c.move_up()); // Already on line 0.
+        assert!(c.move_down());
+        assert_eq!(c.cursor_line_col().0, 1);
+        assert!(!c.move_down()); // Already on last line.
+        c.move_home();
+        c.move_word_right();
+        c.kill_to_end();
+        assert_eq!(c.text, "line one\nsecond");
     }
 
     #[test]
@@ -2034,13 +2598,46 @@ mod tests {
 
         assert!(matches!(
             state.handle_slash_command("/connect"),
-            CommandAction::Connect { url: None, api_key: None }
+            CommandAction::Connect(ref spec) if spec.url.is_none() && spec.api_key.is_none()
         ));
         assert!(matches!(
             state.handle_slash_command("/connect http://127.0.0.1:1234/v1 sk-abc"),
-            CommandAction::Connect { url: Some(ref u), api_key: Some(ref k) }
-                if u == "http://127.0.0.1:1234/v1" && k == "sk-abc"
+            CommandAction::Connect(ref spec)
+                if spec.url.as_deref() == Some("http://127.0.0.1:1234/v1")
+                    && spec.api_key.as_deref() == Some("sk-abc")
         ));
+        assert!(matches!(
+            state.handle_slash_command("/connect openrouter sk-or-test"),
+            CommandAction::Connect(ref spec)
+                if spec.provider.as_deref() == Some("openrouter")
+                    && spec.url.as_deref() == Some("https://openrouter.ai/api/v1")
+                    && spec.api_key.as_deref() == Some("sk-or-test")
+        ));
+        assert!(matches!(state.handle_slash_command("/provider"), CommandAction::None));
+        assert!(matches!(state.overlay, Some(Overlay::Providers { .. })));
+        state.overlay = None;
+
+        // `/plan` toggles read-only Plan mode and back to Build mode.
+        assert!(!state.plan_mode);
+        assert!(matches!(state.handle_slash_command("/plan"), CommandAction::None));
+        assert!(state.plan_mode && !state.capabilities.edits && !state.capabilities.bash);
+        assert!(matches!(state.handle_slash_command("/build"), CommandAction::None));
+        assert!(!state.plan_mode && state.capabilities.edits && state.capabilities.bash);
+
+        // `/context` emits a local breakdown without error.
+        let before = state.notices.len();
+        assert!(matches!(state.handle_slash_command("/context"), CommandAction::None));
+        assert_eq!(state.notices.len(), before + 1);
+        assert!(state.notices.last().unwrap().text.contains("Thresholds:"));
+
+        // `/config project` pins provider/model into `.entropy/config.toml` without raw secrets.
+        state.connection.api_key = "sk-secret-do-not-write".into();
+        state.connection.provider = Some("openrouter".into());
+        state.connection.api_key_env = Some("OPENROUTER_API_KEY".into());
+        assert!(matches!(state.handle_slash_command("/config project"), CommandAction::None));
+        let proj_raw = std::fs::read_to_string(EntropyConfig::project_path(&state.workspace_root)).unwrap();
+        assert!(proj_raw.contains("provider = \"openrouter\""));
+        assert!(!proj_raw.contains("sk-secret-do-not-write"));
         assert!(matches!(
             state.handle_slash_command("/commit Fix bug"),
             CommandAction::GitCommit { message: Some(ref m) } if m == "Fix bug"
@@ -2118,11 +2715,12 @@ mod tests {
         let all = state.slash_suggestions();
         assert!(all.len() >= 10);
 
-        // Filtering `/co` prioritizes prefix matches (`/connect`, `/compact`).
+        // Filtering `/co` prioritizes prefix matches (`/context`, `/connect`, `/compact`, `/config`).
         state.composer.insert_str("co");
         let co = state.slash_suggestions();
-        assert_eq!(co[0].label, "/connect");
+        assert!(co.iter().any(|s| s.label == "/connect"));
         assert!(co.iter().any(|s| s.label == "/compact"));
+        assert!(co.iter().any(|s| s.label == "/context"));
 
         // Navigating and Tab-completing `/approvals` opens policy sub-suggestions.
         state.composer.clear();
