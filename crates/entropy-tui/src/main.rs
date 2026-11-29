@@ -98,6 +98,13 @@ impl From<ThinkArg> for ReasoningEffort {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    #[default]
+    Text,
+    Jsonl,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "entropy",
@@ -164,6 +171,14 @@ struct Cli {
     /// Run a single prompt non-interactively and print the response to stdout.
     #[arg(short = 'p', long)]
     prompt: Option<String>,
+
+    /// Output format for non-interactive `-p` runs: `text` (default) or `jsonl` (structured event stream + summary).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    output: OutputFormat,
+
+    /// Maximum model turns per prompt before stopping (default 60).
+    #[arg(long)]
+    max_steps: Option<usize>,
 
     /// Disable file write/edit tools (read-only mode).
     #[arg(long)]
@@ -274,6 +289,8 @@ async fn main() -> anyhow::Result<()> {
             initial_chat,
             prompt_text,
             initial_images,
+            cli.output,
+            cli.max_steps.unwrap_or(MAX_STEPS).max(1),
         )
         .await;
     }
@@ -323,6 +340,129 @@ impl EventSink for StdoutSink {
     }
 }
 
+#[derive(Debug, Default)]
+struct JsonlStats {
+    steps: usize,
+    tool_calls: usize,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    cached_tokens: u64,
+    cache_write_tokens: u64,
+    first_prompt_tokens: Option<u64>,
+    peak_prompt_tokens: u64,
+}
+
+struct JsonlSink {
+    stats: std::sync::Mutex<JsonlStats>,
+    writer: std::sync::Mutex<Box<dyn Write + Send>>,
+}
+
+impl JsonlSink {
+    fn stdout() -> Self {
+        Self::with_writer(Box::new(io::stdout()))
+    }
+
+    fn with_writer(writer: Box<dyn Write + Send>) -> Self {
+        Self {
+            stats: std::sync::Mutex::new(JsonlStats::default()),
+            writer: std::sync::Mutex::new(writer),
+        }
+    }
+
+    fn write_json_line(&self, value: &serde_json::Value) {
+        if let Ok(line) = serde_json::to_string(value)
+            && let Ok(mut w) = self.writer.lock()
+        {
+            let _ = writeln!(w, "{line}");
+            let _ = w.flush();
+        }
+    }
+
+    fn emit_summary(
+        &self,
+        chat_id: &str,
+        connection: &connect::Connection,
+        elapsed: Duration,
+        error: Option<&str>,
+    ) {
+        let stats = self.stats.lock().unwrap();
+        let cache_hit_pct = if stats.prompt_tokens > 0 && stats.cached_tokens > 0 {
+            Some(
+                ((stats.cached_tokens.min(stats.prompt_tokens) as f64 / stats.prompt_tokens as f64)
+                    * 100.0)
+                    .round() as u64,
+            )
+        } else {
+            None
+        };
+        let summary = serde_json::json!({
+            "type": "summary",
+            "chat": chat_id,
+            "model": connection.model,
+            "wire": connection.wire.label(),
+            "context_window": connection.context_window,
+            "steps": stats.steps,
+            "tool_calls": stats.tool_calls,
+            "first_prompt_tokens": stats.first_prompt_tokens,
+            "peak_prompt_tokens": stats.peak_prompt_tokens,
+            "prompt_tokens": stats.prompt_tokens,
+            "completion_tokens": stats.completion_tokens,
+            "total_tokens": stats.total_tokens,
+            "cached_tokens": stats.cached_tokens,
+            "cache_write_tokens": stats.cache_write_tokens,
+            "cache_hit_pct": cache_hit_pct,
+            "elapsed_ms": elapsed.as_millis() as u64,
+            "ok": error.is_none(),
+            "error": error,
+        });
+        self.write_json_line(&summary);
+    }
+}
+
+impl EventSink for JsonlSink {
+    fn emit(&self, event: HarnessEvent) {
+        match &event {
+            // Skip high-frequency partial text deltas so JSONL traces stay clean & compact.
+            HarnessEvent::Delta { .. } => return,
+            HarnessEvent::Message { message, .. } => {
+                if message["role"].as_str() == Some("assistant") {
+                    let mut stats = self.stats.lock().unwrap();
+                    stats.steps += 1;
+                    if let Some(calls) = message["tool_calls"].as_array() {
+                        stats.tool_calls += calls.len();
+                    }
+                }
+            }
+            HarnessEvent::Usage {
+                used,
+                prompt,
+                completion,
+                cached,
+                cache_write,
+                estimated,
+                ..
+            } if !*estimated => {
+                let mut stats = self.stats.lock().unwrap();
+                let p = if *prompt > 0 { *prompt } else { *used };
+                if stats.first_prompt_tokens.is_none() && p > 0 {
+                    stats.first_prompt_tokens = Some(p);
+                }
+                stats.peak_prompt_tokens = stats.peak_prompt_tokens.max(p);
+                stats.prompt_tokens = stats.prompt_tokens.saturating_add(p);
+                stats.completion_tokens = stats.completion_tokens.saturating_add(*completion);
+                stats.total_tokens = stats.total_tokens.saturating_add(*used);
+                stats.cached_tokens = stats.cached_tokens.saturating_add(*cached);
+                stats.cache_write_tokens = stats.cache_write_tokens.saturating_add(*cache_write);
+            }
+            _ => {}
+        }
+        if let Ok(val) = serde_json::to_value(&event) {
+            self.write_json_line(&val);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_headless(
     workspace_root: PathBuf,
@@ -334,7 +474,10 @@ async fn run_headless(
     mut chat: Chat,
     prompt_text: String,
     images: Vec<ImageAttachment>,
+    output: OutputFormat,
+    max_steps: usize,
 ) -> anyhow::Result<()> {
+    let started_at = Instant::now();
     if !connection.is_ready() {
         bail!(
             "{}",
@@ -361,7 +504,7 @@ async fn run_headless(
         .unwrap_or("workspace")
         .to_string();
     let project_id = chat.project.clone();
-    let cfg = build_turn_config(
+    let mut cfg = build_turn_config(
         &project_name,
         &project_id,
         &workspace_root,
@@ -378,10 +521,17 @@ async fn run_headless(
         None,
         true,
     )?;
+    cfg.max_steps = max_steps;
+
+    let jsonl_sink = (output == OutputFormat::Jsonl).then(|| Arc::new(JsonlSink::stdout()));
+    let sink: Arc<dyn EventSink> = match &jsonl_sink {
+        Some(js) => js.clone(),
+        None => Arc::new(StdoutSink),
+    };
 
     let res = run_turn(
         &sessions,
-        Arc::new(StdoutSink),
+        sink,
         cfg,
         &mut chat,
         stopped,
@@ -390,6 +540,10 @@ async fn run_headless(
     )
     .await;
     sessions.end_turn(&chat.id);
+    if let Some(js) = &jsonl_sink {
+        let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));
+        js.emit_summary(&chat.id, &connection, started_at.elapsed(), err_msg.as_deref());
+    }
     io::stdout().flush().ok();
     res
 }
@@ -2084,4 +2238,105 @@ fn submit_user_message(
             checkpoint: checkpoint.finish(),
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn jsonl_sink_filters_deltas_and_emits_real_usage_summary() {
+        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = JsonlSink::with_writer(Box::new(SharedBuf(buf.clone())));
+
+        // Partial delta is skipped.
+        sink.emit(HarnessEvent::Delta {
+            chat: "c1".into(),
+            content: "part".into(),
+            reasoning: String::new(),
+        });
+        // Estimated pre-flight usage is emitted as an event, but NOT summed into real totals.
+        sink.emit(HarnessEvent::Usage {
+            chat: "c1".into(),
+            used: 900,
+            size: 65_536,
+            prompt: 900,
+            completion: 0,
+            cached: 0,
+            cache_write: 0,
+            estimated: true,
+        });
+        // Real server usage for step 1 & step 2.
+        sink.emit(HarnessEvent::Usage {
+            chat: "c1".into(),
+            used: 1_100,
+            size: 65_536,
+            prompt: 1_000,
+            completion: 100,
+            cached: 0,
+            cache_write: 800,
+            estimated: false,
+        });
+        sink.emit(HarnessEvent::Message {
+            chat: "c1".into(),
+            message: serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+            }),
+        });
+        sink.emit(HarnessEvent::Usage {
+            chat: "c1".into(),
+            used: 2_200,
+            size: 65_536,
+            prompt: 2_000,
+            completion: 200,
+            cached: 1_800,
+            cache_write: 0,
+            estimated: false,
+        });
+        sink.emit(HarnessEvent::Message {
+            chat: "c1".into(),
+            message: serde_json::json!({"role": "assistant", "content": "Done."}),
+        });
+
+        let conn = Connection::pending(&ConnectionSpec {
+            model: Some("qwen3-coder".into()),
+            context_window: Some(65_536),
+            ..Default::default()
+        });
+        sink.emit_summary("c1", &conn, Duration::from_millis(420), None);
+
+        let raw = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let lines: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // 3 usage events + 2 messages + 1 summary = 6 lines (delta skipped).
+        assert_eq!(lines.len(), 6);
+        let summary = lines.last().unwrap();
+        assert_eq!(summary["type"], "summary");
+        assert_eq!(summary["steps"], 2);
+        assert_eq!(summary["tool_calls"], 1);
+        assert_eq!(summary["first_prompt_tokens"], 1_000);
+        assert_eq!(summary["peak_prompt_tokens"], 2_000);
+        assert_eq!(summary["prompt_tokens"], 3_000);
+        assert_eq!(summary["completion_tokens"], 300);
+        assert_eq!(summary["cached_tokens"], 1_800);
+        assert_eq!(summary["cache_write_tokens"], 800);
+        assert_eq!(summary["cache_hit_pct"], 60);
+        assert_eq!(summary["ok"], true);
+    }
 }

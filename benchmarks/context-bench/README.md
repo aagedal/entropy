@@ -1,0 +1,79 @@
+# Context-Use Benchmark Suite
+
+Reproducible, zero-dependency recording-proxy benchmark measuring real server-reported context overhead, tool schema size, cumulative prompt tokens, and KV/prompt cache hit rates across coding agent harnesses on realistic coding tasks (not just `"hi"`).
+
+## What It Measures
+
+Every LLM request passes through [`proxy.py`](proxy.py) on `127.0.0.1` and records:
+- **Step-0 `prompt_tokens`**: real server-tokenized initial prompt + system prompt + tool schemas on a real coding question.
+- **Tools (`# / KB`)**: exact tool count and serialized JSON schema size sent on every turn.
+- **Peak & Cumulative `prompt_tokens`**: total context pressure across multi-step tool loops.
+- **Cache Hit %**: prompt/KV-cache reuse across Anthropic (`cache_read_input_tokens`), OpenAI Completions/Responses (`cached_tokens`), and `llama-server` (`timings.cache_n`).
+
+## Scenarios (`run_bench.py`)
+
+1. **`S1-cold-question`**: Real cold-start coding question (0–2 tool calls) — measures base overhead on a real task.
+2. **`S2-multi-read-explore`**: Multi-file codebase trace (5–10 tool calls) — measures cumulative prompt growth and KV/prompt cache reuse.
+3. **`S3-long-context-pressure`**: Broad survey across `crates/entropy/src/` — stresses output offloading and Stage 1 pruning.
+
+## Quick Start
+
+### 1. Local model (`llama-server` / Ollama / LM Studio)
+
+```sh
+cargo build --release -p entropy-tui
+
+python3 benchmarks/context-bench/run_bench.py \
+  --harnesses entropy,pi,opencode,codex \
+  --upstream http://127.0.0.1:8080/v1 \
+  --model qwen3-coder \
+  --entropy-bin target/release/entropy
+```
+
+### 2. Cloud Anthropic (Entropy vs. Claude Code on identical model & prompt)
+
+Claude Code natively honors `ANTHROPIC_BASE_URL`, so both Entropy and Claude Code are measured identically through `proxy.py`:
+
+```sh
+python3 benchmarks/context-bench/run_bench.py \
+  --harnesses entropy,claude \
+  --upstream https://api.anthropic.com \
+  --model claude-sonnet-4-5 \
+  --entropy-bin target/release/entropy
+```
+
+### 3. Including Closed-Source Native Telemetry (e.g. Antigravity)
+
+For harnesses that communicate via private/OAuth endpoints rather than `OPENAI_BASE_URL`/`ANTHROPIC_BASE_URL`, record their native token usage on the same scenarios in a JSON file and pass `--import-telemetry`:
+
+```json
+[
+  {
+    "harness": "antigravity",
+    "scenario": "S1-cold-question",
+    "model": "gemini-4-neon",
+    "source": "native telemetry",
+    "steps": 2,
+    "step0_prompt_tokens": 14200,
+    "peak_prompt_tokens": 16800,
+    "cumulative_prompt_tokens": 31000,
+    "elapsed_s": 2.9
+  }
+]
+```
+
+```sh
+python3 benchmarks/context-bench/run_bench.py \
+  --harnesses entropy,claude \
+  --upstream https://api.anthropic.com \
+  --model claude-sonnet-4-5 \
+  --import-telemetry antigravity-telemetry.json
+```
+
+Native telemetry rows are explicitly labeled `native telemetry` in the generated `REPORT.md`.
+
+## Running the Benchmark Self-Tests
+
+```sh
+python3 -m unittest benchmarks/context-bench/test_bench.py -v
+```

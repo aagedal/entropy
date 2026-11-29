@@ -2276,7 +2276,7 @@ impl AppState {
                         arguments,
                     });
                 }
-                HarnessEvent::Usage { chat, used, size, cached, cache_write }
+                HarnessEvent::Usage { chat, used, size, cached, cache_write, .. }
                     if chat == self.chat.id =>
                 {
                     self.usage_used = used;

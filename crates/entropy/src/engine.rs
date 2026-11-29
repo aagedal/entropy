@@ -76,9 +76,15 @@ pub enum HarnessEvent {
         used: u64,
         size: u64,
         #[serde(default)]
+        prompt: u64,
+        #[serde(default)]
+        completion: u64,
+        #[serde(default)]
         cached: u64,
         #[serde(default)]
         cache_write: u64,
+        #[serde(default)]
+        estimated: bool,
     },
     /// Informational status notice (e.g. automatic compaction or mid-turn steering applied).
     Notice { chat: String, text: String },
@@ -565,8 +571,11 @@ pub async fn run_turn(
             chat: chat.id.clone(),
             used: est_now,
             size: budget.context_window,
+            prompt: est_now,
+            completion: 0,
             cached: 0,
             cache_write: 0,
+            estimated: true,
         });
         if prune_report.epoch_triggered {
             if !sessions.is_deleted(&chat.id) {
@@ -638,8 +647,11 @@ pub async fn run_turn(
                                 chat: chat.id.clone(),
                                 used: est_recovered,
                                 size: budget.context_window,
+                                prompt: est_recovered,
+                                completion: 0,
                                 cached: 0,
                                 cache_write: 0,
+                                estimated: true,
                             });
                             sink.emit(HarnessEvent::Notice {
                                 chat: chat.id.clone(),
@@ -670,8 +682,11 @@ pub async fn run_turn(
                                 chat: chat.id.clone(),
                                 used: est_recovered,
                                 size: budget.context_window,
+                                prompt: est_recovered,
+                                completion: 0,
                                 cached: 0,
                                 cache_write: 0,
+                                estimated: true,
                             });
                             sink.emit(HarnessEvent::Notice {
                                 chat: chat.id.clone(),
@@ -695,8 +710,11 @@ pub async fn run_turn(
                 chat: chat.id.clone(),
                 used: usage.total_tokens,
                 size: budget.context_window,
+                prompt: usage.prompt_tokens,
+                completion: usage.completion_tokens,
                 cached: usage.cached_tokens,
                 cache_write: usage.cache_write_tokens,
+                estimated: false,
             });
         } else {
             last_reported_prompt_tokens = None;
