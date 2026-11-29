@@ -10,11 +10,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::chat::{Chat, ChatStore};
-use crate::engine::{ModelEndpoint, SessionManager, StreamReply, SubagentHandler, TokenUsage, ToolCall};
+use crate::context::{self, ContextBudget, PruneState};
+use crate::engine::{
+    DoomLoopGuard, ModelEndpoint, SessionManager, StreamReply, SubagentHandler, TokenUsage,
+    ToolCall,
+};
 use crate::tools::{Workspace, WorkspaceFolder, inline_output_cap, offload_if_large};
 
 /// Maximum steps an isolated read-only sub-agent may take before summarizing.
@@ -220,34 +225,52 @@ pub async fn run_subagent_loop_with_options(
         let workspace = Workspace::new(folders, None, false)?;
         let tools = workspace.definitions();
         let client = crate::wire::http_client();
-        let system = json!({
-            "role": "system",
-            "content": format!(
-                "You are a focused read-only sub-agent ({}) helping a parent coding agent on project \"{}\". \
-                 Use `read`, `glob`, and `grep` to gather exact facts, file paths, and line numbers, then return a concise, structured summary directly answering the task.",
-                req.role,
-                project_name
-            )
-        });
-        let mut messages = vec![system, json!({ "role": "user", "content": req.prompt })];
+        let wire = endpoint.wire_protocol();
+        let budget = ContextBudget::for_window(endpoint.context_window);
+        let mut prune_state = PruneState::default();
+        let mut doom_guard = DoomLoopGuard::default();
+        let system_text = format!(
+            "You are a focused read-only sub-agent ({}) helping a parent coding agent on project \"{}\". \
+             Use `read`, `glob`, and `grep` to gather exact facts, file paths, and line numbers, then return a concise, structured summary directly answering the task.",
+            req.role,
+            project_name
+        );
+        let system = json!({ "role": "system", "content": system_text });
+        let mut messages = vec![json!({ "role": "user", "content": req.prompt })];
 
         for _ in 0..max_steps {
             if *parent_cancel.borrow() || *subagent_cancel.borrow() {
                 return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
             }
-            let system_str = messages
-                .first()
-                .and_then(|m| m["content"].as_str())
-                .unwrap_or("");
-            let active_slice = if messages.first().and_then(|m| m["role"].as_str()) == Some("system") {
-                &messages[1..]
-            } else {
-                &messages[..]
-            };
-            let reply = tokio::select! {
-                r = stream_subagent_reply(&req.id, &client, endpoint, system_str, active_slice, &tools, observer) => r?,
-                _ = parent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
-                _ = subagent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+            let mut active: Vec<Value> = messages
+                .iter()
+                .map(|m| context::for_model_with_wire(m, wire))
+                .collect();
+            context::apply_pruning_epoch(&system, &mut active, &tools, &budget, &mut prune_state);
+
+            let reply = {
+                let mut overflow_retried = false;
+                loop {
+                    let step_res = tokio::select! {
+                        r = stream_subagent_reply(&req.id, &client, endpoint, &system_text, &active, &tools, observer) => r,
+                        _ = parent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
+                        _ = subagent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                    };
+                    match step_res {
+                        Ok(r) => break r,
+                        Err(err)
+                            if !overflow_retried && crate::wire::is_context_overflow_error(&err) =>
+                        {
+                            overflow_retried = true;
+                            if context::emergency_prune_tool_outputs(&mut active, &mut prune_state) > 0
+                            {
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
             };
             record_usage(
                 &req.id,
@@ -272,10 +295,12 @@ pub async fn run_subagent_loop_with_options(
                 return Ok(SubagentOutcome::Completed(reply.content.trim().to_string()));
             }
 
+            if *parent_cancel.borrow() || *subagent_cancel.borrow() {
+                return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
+            }
+
+            // Execute all read-only sub-agent tool calls concurrently (preserving deterministic order).
             for sub_call in &reply.calls {
-                if *parent_cancel.borrow() || *subagent_cancel.borrow() {
-                    return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
-                }
                 let (verb, subject) = summarize_read_call(sub_call);
                 if let Some(obs) = observer {
                     obs.on_event(SubagentEvent::StepStarted {
@@ -285,17 +310,38 @@ pub async fn run_subagent_loop_with_options(
                         subject,
                     });
                 }
-                let tool_out = workspace
-                    .run_streaming_for_call(
-                        &sub_call.id,
-                        &sub_call.name,
-                        &sub_call.arguments,
-                        Some(inline_cap),
-                        subagent_cancel.clone(),
-                        None,
-                    )
-                    .await;
+            }
+
+            let futs = reply.calls.iter().map(|sub_call| {
+                let ws_ref = &workspace;
+                let cancel_rx = subagent_cancel.clone();
+                async move {
+                    ws_ref
+                        .run_streaming_for_call(
+                            &sub_call.id,
+                            &sub_call.name,
+                            &sub_call.arguments,
+                            Some(inline_cap),
+                            cancel_rx,
+                            None,
+                        )
+                        .await
+                }
+            });
+
+            let outputs: Vec<String> = tokio::select! {
+                res = join_all(futs) => res,
+                _ = parent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
+                _ = subagent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+            };
+
+            for (sub_call, mut tool_out) in reply.calls.iter().zip(outputs) {
                 let failed = tool_out.starts_with("Error:");
+                if let Some(nudge) = doom_guard.record(&sub_call.name, &sub_call.arguments, &tool_out)
+                {
+                    tool_out.push_str("\n\n");
+                    tool_out.push_str(&nudge);
+                }
                 if let Some(obs) = observer {
                     obs.on_event(SubagentEvent::StepFinished {
                         id: req.id.clone(),
@@ -340,19 +386,33 @@ pub async fn run_subagent_loop_with_options(
             started_at,
         );
 
-        let system_str = messages
-            .first()
-            .and_then(|m| m["content"].as_str())
-            .unwrap_or("");
-        let active_slice = if messages.first().and_then(|m| m["role"].as_str()) == Some("system") {
-            &messages[1..]
-        } else {
-            &messages[..]
-        };
-        let synth_reply = tokio::select! {
-            r = stream_subagent_reply(&req.id, &client, endpoint, system_str, active_slice, &[], observer) => r?,
-            _ = parent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
-            _ = subagent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+        let mut active: Vec<Value> = messages
+            .iter()
+            .map(|m| context::for_model_with_wire(m, wire))
+            .collect();
+        context::apply_pruning_epoch(&system, &mut active, &[], &budget, &mut prune_state);
+        let synth_reply = {
+            let mut overflow_retried = false;
+            loop {
+                let synth_res = tokio::select! {
+                    r = stream_subagent_reply(&req.id, &client, endpoint, &system_text, &active, &[], observer) => r,
+                    _ = parent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
+                    _ = subagent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                };
+                match synth_res {
+                    Ok(r) => break r,
+                    Err(err)
+                        if !overflow_retried && crate::wire::is_context_overflow_error(&err) =>
+                    {
+                        overflow_retried = true;
+                        if context::emergency_prune_tool_outputs(&mut active, &mut prune_state) > 0 {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         };
         record_usage(
             &req.id,
@@ -441,6 +501,11 @@ fn build_assistant_message(reply: &StreamReply) -> Value {
     let mut msg = json!({ "role": "assistant", "content": reply.content });
     if !reply.reasoning.is_empty() {
         msg["reasoning"] = json!(reply.reasoning);
+    }
+    if let Some(sig) = &reply.reasoning_signature
+        && !sig.is_empty()
+    {
+        msg["reasoning_signature"] = json!(sig);
     }
     if !reply.calls.is_empty() {
         msg["tool_calls"] = json!(
@@ -540,6 +605,8 @@ pub struct DefaultSubagentHandler {
     pub persistence: Option<SubagentPersistence>,
     /// Optional session manager enabling per-subagent cancellation (`cancel_subagent`).
     pub sessions: Option<Arc<SessionManager>>,
+    /// Optional step limit override (defaults to [`MAX_SUBAGENT_STEPS`] when `None`).
+    pub max_steps: Option<usize>,
 }
 
 impl SubagentHandler for DefaultSubagentHandler {
@@ -560,6 +627,7 @@ impl SubagentHandler for DefaultSubagentHandler {
                 let (tx, rx) = watch::channel(false);
                 (Some(tx), rx)
             };
+            let max_steps = self.max_steps.unwrap_or(MAX_SUBAGENT_STEPS).max(1);
             let result = run_subagent_loop_with_options(
                 &self.project_name,
                 &chat_id,
@@ -571,7 +639,7 @@ impl SubagentHandler for DefaultSubagentHandler {
                 sub_cancel,
                 self.observer.as_deref(),
                 self.persistence.as_ref(),
-                MAX_SUBAGENT_STEPS,
+                max_steps,
             )
             .await;
             if let Some(sessions) = &self.sessions {
@@ -821,6 +889,167 @@ mod tests {
         assert_eq!(meta.status.as_deref(), Some("done"));
         assert_eq!(meta.total_tokens, Some(325));
         assert!(child.messages.len() >= 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn subagent_batches_reads_nudges_doom_loop_and_recovers_from_overflow() {
+        let dir = std::env::temp_dir().join(format!("entropy-sub-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.rs"), "fn alpha() {}\n".repeat(120)).unwrap();
+        std::fs::write(dir.join("b.rs"), "fn beta() {}\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_clone = captured.clone();
+
+        tokio::spawn(async move {
+            let responses: Vec<(u16, String)> = vec![
+                // 0: Parallel batch read of a.rs and b.rs.
+                (
+                    200,
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+                        "{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}},",
+                        "{\"index\":1,\"id\":\"r2\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b.rs\\\"}\"}}",
+                        "]}}]}\n\ndata: [DONE]\n\n"
+                    )
+                    .to_string(),
+                ),
+                // 1..3: Repeat identical failing read 3x to trigger DoomLoopGuard.
+                (
+                    200,
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"m1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"missing.rs\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n".to_string(),
+                ),
+                (
+                    200,
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"m2\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"missing.rs\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n".to_string(),
+                ),
+                (
+                    200,
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"m3\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"missing.rs\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n".to_string(),
+                ),
+                // 4: Simulated server context overflow -> subagent must emergency-prune and retry!
+                (
+                    400,
+                    r#"{"error":{"message":"request exceeds the available context size (n_ctx=4096)"}}"#.to_string(),
+                ),
+                // 5: Retry after emergency pruning succeeds with final summary.
+                (
+                    200,
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Found alpha and beta.\"}}]}\n\ndata: [DONE]\n\n".to_string(),
+                ),
+            ];
+
+            for (status, body) in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if let Some(end) = header_end
+                    && let Ok(val) = serde_json::from_slice::<Value>(&raw[end..])
+                {
+                    captured_clone.lock().unwrap().push(val);
+                }
+                let http = if status == 200 {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(http.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let endpoint = ModelEndpoint::new(
+            format!("http://{addr}/v1/chat/completions"),
+            "",
+            "fast-local",
+            65_536,
+        );
+        let req = SubagentRequest {
+            id: "sub_parity".into(),
+            role: "Explore".into(),
+            title: "Inspect files".into(),
+            prompt: "Inspect a.rs and b.rs".into(),
+        };
+        let (_ptx, prx) = watch::channel(false);
+        let (_stx, srx) = watch::channel(false);
+
+        let out = run_subagent_loop_with_options(
+            "demo",
+            "p1",
+            &[WorkspaceFolder { path: dir.clone(), writable: false }],
+            &endpoint,
+            "fast-local",
+            &req,
+            prx,
+            srx,
+            None,
+            None,
+            8,
+        )
+        .await;
+
+        assert_eq!(out, "Found alpha and beta.");
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 6);
+        // Request #1 received both r1 and r2 in deterministic order.
+        let step2_msgs = reqs[1]["messages"].as_array().unwrap();
+        let tool_ids: Vec<&str> = step2_msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .filter_map(|m| m["tool_call_id"].as_str())
+            .collect();
+        assert_eq!(tool_ids, vec!["r1", "r2"]);
+
+        // Request #4 includes the DoomLoopGuard nudge on m3.
+        let req4_str = reqs[4].to_string();
+        assert!(req4_str.contains("3× in a row"), "expected doom-loop nudge in req4: {req4_str}");
+
+        // Request #5 (retry after 400 overflow) pruned the large `a.rs` output!
+        let req5_str = reqs[5].to_string();
+        assert!(req5_str.contains("Earlier tool output pruned"), "expected pruned stub in req5: {req5_str}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

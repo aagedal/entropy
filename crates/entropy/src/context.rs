@@ -158,7 +158,7 @@ pub fn for_model(message: &Value) -> Value {
     for_model_with_wire(message, WireProtocol::OpenAiCompletions)
 }
 
-fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
+pub fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
     let mut message = message.clone();
     if let Some(object) = message.as_object_mut() {
         let keep_signed_thinking = wire == WireProtocol::AnthropicMessages
@@ -609,6 +609,7 @@ mod tests {
             observer: None,
             persistence: None,
             sessions: None,
+            max_steps: None,
         };
         tools.push(crate::engine::SubagentHandler::tool_definition(&sub));
 

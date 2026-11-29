@@ -454,11 +454,14 @@ fn build_turn_config(
     }
 
     let endpoint = connection.endpoint();
+    let subagent_endpoint = config
+        .resolve_subagent_endpoint(&endpoint)
+        .unwrap_or_else(|| endpoint.clone());
     let subagents: Option<Arc<dyn SubagentHandler>> = capabilities.subagents.then(|| {
         Arc::new(DefaultSubagentHandler {
             project_name: project_name.to_string(),
             folders,
-            endpoint: endpoint.clone(),
+            endpoint: subagent_endpoint,
             observer: subagent_tx.map(|tx| {
                 Arc::new(TuiSubagentObserver { tx }) as Arc<dyn entropy::SubagentObserver>
             }),
@@ -467,6 +470,7 @@ fn build_turn_config(
                 project_id: project_id.to_string(),
             }),
             sessions,
+            max_steps: config.subagent.max_steps,
         }) as Arc<dyn SubagentHandler>
     });
 
