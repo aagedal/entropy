@@ -1,0 +1,729 @@
+//! Slash-command dispatch, project config pinning, and local `/context` token breakdown.
+
+use std::sync::Arc;
+
+use entropy::{
+    ApprovalPolicy, ContextBudget, EntropyConfig, LspManager, ModelInfo, ReasoningEffort,
+    SandboxMode, SandboxedShellRunner, context, format_usd, skills,
+};
+use serde_json::json;
+
+use super::{AppState, CommandAction, Overlay, approval_label, fmt_duration_ms};
+use crate::connect::ConnectionSpec;
+
+impl AppState {
+    /// Saves the active provider/profile/model choice to `<workspace>/.entropy/config.toml`
+    /// without ever writing raw API keys to disk.
+    pub fn save_project_config(&mut self) {
+        let path = EntropyConfig::project_path(&self.workspace_root);
+        let mut proj = EntropyConfig::load_file(&path).unwrap_or_default();
+        // Clear previous endpoint overrides so the newly pinned target is unambiguous.
+        proj.profile = None;
+        proj.provider = None;
+        proj.base_url = None;
+        proj.api_key = None;
+        proj.api_key_env = None;
+
+        if let Some(profile) = &self.connection.profile {
+            proj.profile = Some(profile.clone());
+        } else if let Some(provider) = &self.connection.provider {
+            proj.provider = Some(provider.clone());
+            if let Some(env) = &self.connection.api_key_env {
+                proj.api_key_env = Some(env.clone());
+            }
+        } else if !self.connection.base_url.is_empty() {
+            proj.base_url = Some(self.connection.base_url.clone());
+            if let Some(env) = &self.connection.api_key_env {
+                proj.api_key_env = Some(env.clone());
+            }
+        }
+        if !self.connection.model.is_empty() {
+            proj.model = Some(self.connection.model.clone());
+        }
+        proj.context_window = Some(self.connection.context_window);
+        if self.connection.reasoning_effort != ReasoningEffort::Auto {
+            proj.reasoning_effort = Some(self.connection.reasoning_effort);
+        } else {
+            proj.reasoning_effort = None;
+        }
+
+        match proj.save_file(&path) {
+            Ok(()) => self.push_notice(
+                format!(
+                    "Pinned project config to {} (no raw API keys written).",
+                    path.display()
+                ),
+                false,
+            ),
+            Err(e) => self.push_notice(format!("Couldn't save project config: {e:#}"), true),
+        }
+    }
+
+    /// Computes a local, zero-LLM-call context token breakdown for `/context`.
+    pub fn context_breakdown(&self) -> String {
+        let budget = ContextBudget::for_window_and_wire(
+            self.connection.context_window,
+            self.connection.wire,
+        );
+        let active = context::active_messages(&self.chat);
+        let mut prompt_cfg = entropy::PromptConfig::local(
+            &self.project_name,
+            self.workspace_root.clone(),
+            "shell",
+        );
+        prompt_cfg.edits = self.capabilities.edits;
+        prompt_cfg.commands = self.capabilities.bash;
+        prompt_cfg.subagents = self.capabilities.subagents;
+        let system_val = json!({ "role": "system", "content": entropy::prompt::build(&prompt_cfg) });
+        let sys_toks = context::estimate_value_tokens(&system_val);
+        let msg_toks: u64 = active.iter().map(context::estimate_value_tokens).sum();
+        let tool_toks: u64 = if self.plan_mode { 360 } else { 620 }
+            + self.mcp_manager.as_ref().map_or(0, |m| {
+                let n = m.tool_count();
+                if n > entropy::LAZY_MCP_THRESHOLD { 120 } else { (n as u64) * 90 }
+            });
+        let est_total = sys_toks + msg_toks + tool_toks;
+        let used = self.usage_used.max(est_total);
+        let pct = ((used as f64 / budget.context_window as f64) * 100.0).round() as u64;
+        let mode = if self.plan_mode { "Plan (read-only)" } else { "Build" };
+        let compacted = self
+            .chat
+            .compaction
+            .as_ref()
+            .map_or("none".to_string(), |c| {
+                let mut note = format!("compacted first {} msgs", c.before_index);
+                if !c.modified_files.is_empty() || !c.read_files.is_empty() {
+                    note.push_str(&format!(
+                        " ({} modified, {} read files tracked)",
+                        c.modified_files.len(),
+                        c.read_files.len()
+                    ));
+                }
+                note
+            });
+        let profile_note = self
+            .connection
+            .profile
+            .as_deref()
+            .map(|p| format!(" · profile `{p}`"))
+            .unwrap_or_default();
+        let prune_note = if self.chat.prune_state.pruned_count() > 0 {
+            format!(
+                " · pruned: {} tool outputs (epoch {})",
+                self.chat.prune_state.pruned_count(),
+                self.chat.prune_state.epoch
+            )
+        } else {
+            String::new()
+        };
+        let cache_line = if self.usage_cached > 0 || self.usage_cache_write > 0 {
+            let hit_note = if self.usage_used > 0 && self.usage_cached > 0 {
+                let pct_hit = ((self.usage_cached.min(self.usage_used) as f64
+                    / self.usage_used as f64)
+                    * 100.0)
+                    .round() as u64;
+                format!("{pct_hit}% hit ({} cached)", self.usage_cached)
+            } else {
+                format!("{} cached", self.usage_cached)
+            };
+            let write_note = if self.usage_cache_write > 0 {
+                format!(" · {} written", self.usage_cache_write)
+            } else {
+                String::new()
+            };
+            format!("\nCache: {hit_note}{write_note}")
+        } else {
+            String::new()
+        };
+        let subagent_line = self
+            .config
+            .resolve_subagent_endpoint(&self.connection.endpoint())
+            .map(|sub| {
+                format!(
+                    "\nSubagent: {} ({} · think: {} · max_steps: {})",
+                    sub.model,
+                    sub.wire_protocol().label(),
+                    sub.reasoning_effort.config_value(),
+                    self.config
+                        .subagent
+                        .max_steps
+                        .unwrap_or(entropy::MAX_SUBAGENT_STEPS)
+                )
+            })
+            .unwrap_or_default();
+        let telemetry_line = if let Some(last) = &self.last_turn_metrics {
+            let mut parts = vec![
+                format!("LLM {}", fmt_duration_ms(last.llm_ms)),
+                format!("tools {}", fmt_duration_ms(last.tool_ms)),
+                format!(
+                    "{} step{}",
+                    last.steps,
+                    if last.steps == 1 { "" } else { "s" }
+                ),
+            ];
+            if let Some(tps) = last.tokens_per_sec() {
+                parts.push(format!("{tps:.0} tok/s"));
+            }
+            if let Some(usd) = last.estimated_cost_usd {
+                parts.push(format!("~{}", format_usd(usd)));
+            }
+            let mut line = format!(
+                "\nLast turn: {} ({})",
+                fmt_duration_ms(last.elapsed_ms),
+                parts.join(" · ")
+            );
+            if self.session_turns > 1 {
+                let mut sess_parts = vec![
+                    format!("{} turns", self.session_turns),
+                    format!("LLM {}", fmt_duration_ms(self.session_metrics.llm_ms)),
+                    format!("tools {}", fmt_duration_ms(self.session_metrics.tool_ms)),
+                ];
+                if let Some(hit) = self.session_metrics.cache_hit_percent() {
+                    sess_parts.push(format!("{hit}% cached"));
+                }
+                if let Some(usd) = self.session_metrics.estimated_cost_usd {
+                    sess_parts.push(format!("~{}", format_usd(usd)));
+                }
+                line.push_str(&format!(
+                    "\nSession: {} ({})",
+                    fmt_duration_ms(self.session_metrics.elapsed_ms),
+                    sess_parts.join(" · ")
+                ));
+            }
+            line
+        } else {
+            String::new()
+        };
+        format!(
+            "Context: ~{used}/{} tok ({pct}%) · mode: {mode} · think: {} · sandbox: {}{profile_note}\n\
+             Endpoint: {} ({} · {}) · model: {}{subagent_line}\n\
+             Breakdown: system ~{sys_toks} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}{cache_line}{telemetry_line}\n\
+             Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%) · history: {compacted}{prune_note}",
+            budget.context_window,
+            self.connection.reasoning_effort.config_value(),
+            self.sandbox.config_value(),
+            self.connection.source_label,
+            self.connection.base_url,
+            self.connection.wire.label(),
+            if self.connection.model.is_empty() { "(none)" } else { &self.connection.model },
+            active.len(),
+            budget.prune_threshold(),
+            budget.prune_ratio * 100.0,
+            budget.prune_target_ratio * 100.0,
+            budget.compact_threshold(),
+            budget.compact_ratio * 100.0,
+        )
+    }
+
+    /// Processes a submitted input line starting with `/`.
+    pub fn handle_slash_command(&mut self, input: &str) -> CommandAction {
+        let trimmed = input.trim();
+        let without_slash = trimmed.trim_start_matches('/');
+        let (cmd, rest) = match without_slash.split_once(char::is_whitespace) {
+            Some((c, r)) => (c.trim(), r.trim()),
+            None => (without_slash.trim(), ""),
+        };
+
+        match cmd {
+            "help" => {
+                self.overlay = Some(Overlay::Help);
+                CommandAction::None
+            }
+            "keys" | "shortcuts" | "keybindings" | "?" => {
+                self.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+                CommandAction::None
+            }
+            "plan" => {
+                self.toggle_plan_mode();
+                CommandAction::None
+            }
+            "build" => {
+                if self.plan_mode {
+                    self.toggle_plan_mode();
+                } else {
+                    self.push_notice("Already in Build mode.", false);
+                }
+                CommandAction::None
+            }
+            "context" | "ctx" => {
+                let report = self.context_breakdown();
+                self.push_notice(report, false);
+                CommandAction::None
+            }
+            "provider" | "providers" | "profile" | "profiles" => {
+                if rest.is_empty() {
+                    self.open_providers_overlay();
+                    CommandAction::None
+                } else {
+                    let mut parts = rest.split_whitespace();
+                    let target = parts.next();
+                    let api_key = parts.next();
+                    let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
+                    self.connection.connecting = true;
+                    let label = spec
+                        .label
+                        .clone()
+                        .or_else(|| target.map(str::to_string))
+                        .unwrap_or_else(|| "local servers".into());
+                    self.push_notice(format!("Switching to {label}…"), false);
+                    CommandAction::Connect(spec)
+                }
+            }
+            "agents" | "subagents" => {
+                self.open_agents_overlay();
+                CommandAction::None
+            }
+            "diff" => {
+                let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+                CommandAction::GitDiff { args }
+            }
+            "undo" => {
+                if self.undo_last_checkpoint() {
+                    CommandAction::RefreshGit
+                } else {
+                    CommandAction::None
+                }
+            }
+            "rewind" => {
+                self.open_rewind_overlay();
+                CommandAction::None
+            }
+            "copy" => CommandAction::CopyLastResponse,
+            "check" => {
+                if rest.is_empty() {
+                    match &self.post_edit_check {
+                        Some(c) => self.push_notice(
+                            format!("Post-edit checker: `{c}` (run `/check off` to disable, `/check lsp` for LSP diagnostics, or `/check auto` to auto-detect)."),
+                            false,
+                        ),
+                        None => self.push_notice(
+                            "Post-edit checker: off (use `/check lsp`, `/check auto`, or `/check cargo check --message-format=short`).",
+                            false,
+                        ),
+                    }
+                } else if matches!(rest.to_ascii_lowercase().as_str(), "off" | "none" | "disable") {
+                    self.post_edit_check = None;
+                    self.lsp_manager = (!self.config.lsp.is_empty()).then(|| {
+                        Arc::new(LspManager::new(
+                            &self.workspace_root,
+                            self.config.lsp.clone(),
+                            false,
+                        ))
+                    });
+                    self.push_notice("Post-edit checker disabled.", false);
+                } else if rest.eq_ignore_ascii_case("lsp") {
+                    self.post_edit_check = Some("lsp".to_string());
+                    self.lsp_manager = Some(Arc::new(LspManager::new(
+                        &self.workspace_root,
+                        self.config.lsp.clone(),
+                        true,
+                    )));
+                    self.push_notice(
+                        "Post-edit checker set to lightweight LSP diagnostics (lazy-starts installed language servers on edit).",
+                        false,
+                    );
+                } else if rest.eq_ignore_ascii_case("auto") {
+                    match entropy::detect_post_edit_check(&self.workspace_root) {
+                        Some(detected) => {
+                            self.post_edit_check = Some(detected.clone());
+                            self.push_notice(
+                                format!("Post-edit checker auto-detected: `{detected}`."),
+                                false,
+                            );
+                        }
+                        None => {
+                            self.push_notice(
+                                "No project checker auto-detected (pass a custom command like `/check pytest`).",
+                                true,
+                            );
+                        }
+                    }
+                } else {
+                    self.post_edit_check = Some(rest.to_string());
+                    self.push_notice(format!("Post-edit checker set to `{rest}`."), false);
+                }
+                CommandAction::None
+            }
+            "quit" | "exit" | "q" => CommandAction::Quit,
+            "new" | "clear" => {
+                self.start_new_chat();
+                CommandAction::None
+            }
+            "sessions" | "history" | "resume" => {
+                self.open_sessions_overlay();
+                CommandAction::None
+            }
+            "continue" => {
+                if self.busy {
+                    self.push_notice("A turn is already running.", false);
+                    return CommandAction::None;
+                }
+                if self.chat.messages.is_empty() {
+                    self.push_notice("Nothing to continue yet.", false);
+                    return CommandAction::None;
+                }
+                CommandAction::ContinueTurn
+            }
+            "fork" | "branch" => {
+                if self.busy {
+                    self.push_notice("Wait for the current turn to finish before forking.", true);
+                    return CommandAction::None;
+                }
+                if self.chat.messages.is_empty() {
+                    self.push_notice("Nothing to fork yet.", false);
+                    return CommandAction::None;
+                }
+                let count = self.chat.messages.len();
+                let mut forked = self.chat.fork(count);
+                match self.store.save(&mut forked) {
+                    Ok(()) => {
+                        self.chat = forked;
+                        self.notices.clear();
+                        self.push_notice(
+                            format!("Forked into new branch \"{}\" ({count} messages).", self.chat.title),
+                            false,
+                        );
+                    }
+                    Err(e) => self.push_notice(format!("Fork failed: {e:#}"), true),
+                }
+                CommandAction::None
+            }
+            "compact" => {
+                if self.busy {
+                    self.push_notice("Wait for the current turn to finish before compacting.", true);
+                    return CommandAction::None;
+                }
+                if !self.connection.is_ready() {
+                    self.push_notice("No model selected. Run `/model` first.", true);
+                    return CommandAction::None;
+                }
+                let focus = (!rest.trim().is_empty()).then(|| rest.trim().to_string());
+                if focus.is_some() {
+                    self.push_notice("Compacting earlier turns with custom focus…", false);
+                } else {
+                    self.push_notice("Compacting earlier turns…", false);
+                }
+                CommandAction::Compact { focus }
+            }
+            "git" | "status" => {
+                self.push_notice("Checking Git status…", false);
+                CommandAction::GitStatus
+            }
+            "commit" | "git-commit" => {
+                let message = (!rest.is_empty()).then(|| rest.to_string());
+                if message.is_some() {
+                    self.push_notice("Staging and committing changes…", false);
+                } else {
+                    self.push_notice("Drafting commit message and committing changes…", false);
+                }
+                CommandAction::GitCommit { message }
+            }
+            "push" | "git-push" => {
+                self.push_notice("Pushing current branch…", false);
+                CommandAction::GitPush
+            }
+            "pr" | "git-pr" => {
+                let (draft, title_raw) = if let Some(after) = rest.strip_prefix("--draft") {
+                    (true, after.trim())
+                } else if let Some(after) = rest.strip_prefix("-d ") {
+                    (true, after.trim())
+                } else {
+                    (false, rest.trim())
+                };
+                let title = (!title_raw.is_empty()).then(|| title_raw.to_string());
+                self.push_notice(
+                    if draft {
+                        "Preparing draft pull request…"
+                    } else {
+                        "Preparing pull request…"
+                    },
+                    false,
+                );
+                CommandAction::GitPr { title, draft }
+            }
+            "connect" => {
+                let mut parts = rest.split_whitespace();
+                let target = parts.next();
+                let api_key = parts.next();
+                let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
+                self.connection.connecting = true;
+                if let Some(t) = target {
+                    self.push_notice(format!("Connecting to {t}…"), false);
+                } else {
+                    self.push_notice("Scanning local model servers…", false);
+                }
+                CommandAction::Connect(spec)
+            }
+            "model" | "models" => {
+                if !rest.is_empty() {
+                    let info = self
+                        .connection
+                        .available_models
+                        .iter()
+                        .find(|m| m.id == rest)
+                        .cloned()
+                        .unwrap_or(ModelInfo {
+                            id: rest.to_string(),
+                            context_window: None,
+                        });
+                    self.select_model(info);
+                    CommandAction::None
+                } else {
+                    self.open_models_overlay()
+                }
+            }
+            "sandbox" => {
+                if rest.is_empty() {
+                    self.push_notice(
+                        format!(
+                            "OS shell sandbox: {} (use `/sandbox workspace|workspace-net|off`).",
+                            self.sandbox.config_value()
+                        ),
+                        false,
+                    );
+                } else if let Some(mode) = SandboxMode::parse(rest) {
+                    if mode.is_enabled()
+                        && let Err(err) = SandboxedShellRunner::check_available()
+                    {
+                        self.push_notice(err, true);
+                    } else {
+                        self.sandbox = mode;
+                        let desc = match mode {
+                            SandboxMode::Off => "off (host shell)",
+                            SandboxMode::Workspace => "workspace (writes confined to workspace+temp, credentials hidden, network blocked)",
+                            SandboxMode::WorkspaceNet => "workspace-net (writes confined to workspace+temp, credentials hidden, network allowed)",
+                        };
+                        self.push_notice(format!("OS shell sandbox set to `{desc}`."), false);
+                    }
+                } else {
+                    self.push_notice(
+                        format!("Unknown sandbox mode `{rest}`. Use `workspace`, `workspace-net`, or `off`."),
+                        true,
+                    );
+                }
+                CommandAction::None
+            }
+            "approvals" | "approve" => {
+                match rest.to_ascii_lowercase().as_str() {
+                    "" | "show" => {
+                        let prefixes = self.sessions.session_allowed_prefixes();
+                        let tools = self.sessions.session_allowed_tools();
+                        let sess_note = if prefixes.is_empty() && tools.is_empty() {
+                            "none".to_string()
+                        } else {
+                            let mut parts = Vec::new();
+                            if !prefixes.is_empty() {
+                                parts.push(format!("prefixes=[{}]", prefixes.join(", ")));
+                            }
+                            if !tools.is_empty() {
+                                parts.push(format!("tools=[{}]", tools.join(", ")));
+                            }
+                            parts.join(", ")
+                        };
+                        self.push_notice(
+                            format!(
+                                "Approvals: {} · safe-read auto={} · danger-deny={} · config allow={} deny={} · session: {sess_note}\nUse `/approvals commands|everything|never|reset`.",
+                                approval_label(self.approvals),
+                                if self.config.permissions.default_allow_safe { "on" } else { "off" },
+                                if self.config.permissions.default_deny_dangerous { "on" } else { "off" },
+                                self.config.permissions.allow_commands.len(),
+                                self.config.permissions.deny_commands.len(),
+                            ),
+                            false,
+                        );
+                    }
+                    "commands" | "cmd" => {
+                        self.approvals = ApprovalPolicy::Commands;
+                        self.sessions.set_auto_allow_session(false);
+                        self.push_notice(
+                            "Approval policy set to `commands` (safe read/test commands auto-allowed; other shell commands ask).",
+                            false,
+                        );
+                    }
+                    "everything" | "all" => {
+                        self.approvals = ApprovalPolicy::Everything;
+                        self.sessions.set_auto_allow_session(false);
+                        self.push_notice(
+                            "Approval policy set to `everything` (ask before edits and commands).",
+                            false,
+                        );
+                    }
+                    "never" | "auto" | "yolo" => {
+                        self.approvals = ApprovalPolicy::Never;
+                        self.push_notice(
+                            "Approval policy set to `never` (auto-run tools; destructive safety rules remain active).",
+                            false,
+                        );
+                    }
+                    "reset" | "clear" => {
+                        self.sessions.clear_session_approvals();
+                        self.push_notice(
+                            "Cleared session-allowed command prefixes and tool overrides.",
+                            false,
+                        );
+                    }
+                    other => {
+                        self.push_notice(
+                            format!("Unknown approval policy `{other}`. Use `commands`, `everything`, `never`, `show`, or `reset`."),
+                            true,
+                        );
+                    }
+                }
+                CommandAction::None
+            }
+            "think" | "effort" => {
+                if rest.is_empty() {
+                    self.push_notice(
+                        format!(
+                            "Reasoning budget: `{}`. Use `/think auto|off|low|medium|high`.",
+                            self.connection.reasoning_effort.config_value()
+                        ),
+                        false,
+                    );
+                } else if let Some(effort) = ReasoningEffort::parse(rest) {
+                    self.connection.reasoning_effort = effort;
+                    self.push_notice(
+                        format!("Reasoning budget set to `{}`.", effort.config_value()),
+                        false,
+                    );
+                } else {
+                    self.push_notice(
+                        "Usage: `/think auto|off|low|medium|high`.",
+                        true,
+                    );
+                }
+                CommandAction::None
+            }
+            "thinking" | "reasoning" => {
+                self.show_thinking = !self.show_thinking;
+                self.push_notice(
+                    if self.show_thinking {
+                        "Reasoning blocks: visible."
+                    } else {
+                        "Reasoning blocks: collapsed."
+                    },
+                    false,
+                );
+                CommandAction::None
+            }
+            "tools" => {
+                self.expand_tools = !self.expand_tools;
+                self.push_notice(
+                    if self.expand_tools {
+                        "Tool output cards: expanded (full output)."
+                    } else {
+                        "Tool output cards: compact."
+                    },
+                    false,
+                );
+                CommandAction::None
+            }
+            "attach" => {
+                self.attach_image(rest);
+                CommandAction::None
+            }
+            "detach" => {
+                let n = self.pending_images.len();
+                self.pending_images.clear();
+                self.push_notice(
+                    if n == 0 {
+                        "No pending image attachments.".into()
+                    } else {
+                        format!("Cleared {n} pending image attachment(s).")
+                    },
+                    false,
+                );
+                CommandAction::None
+            }
+            "mcp" => {
+                self.overlay = Some(Overlay::Mcp);
+                CommandAction::None
+            }
+            "config" => {
+                let path = EntropyConfig::global_path();
+                if rest.eq_ignore_ascii_case("show") {
+                    let loc = path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "(unknown)".into());
+                    let prof = self
+                        .connection
+                        .profile
+                        .as_deref()
+                        .unwrap_or("(none)");
+                    self.push_notice(
+                        format!(
+                            "Config: {loc} · profile={prof} · url={} · model={} · approvals={} · profiles={} · mcp={} · custom_tools={} · hooks={}",
+                            self.connection.base_url,
+                            if self.connection.model.is_empty() { "(none)" } else { &self.connection.model },
+                            approval_label(self.approvals),
+                            self.config.profiles.len(),
+                            self.config.mcp.len(),
+                            self.config.tools.len(),
+                            self.config.hooks.len(),
+                        ),
+                        false,
+                    );
+                } else if matches!(rest.to_ascii_lowercase().as_str(), "project" | "save-project") {
+                    self.save_project_config();
+                } else if let Some(path) = path {
+                    let mut to_save = EntropyConfig::load_file(&path).unwrap_or_default();
+                    if let Some(profile) = &self.connection.profile {
+                        to_save.profile = Some(profile.clone());
+                    } else if let Some(provider) = &self.connection.provider {
+                        to_save.provider = Some(provider.clone());
+                        to_save.base_url = None;
+                    } else if !self.connection.base_url.is_empty() {
+                        to_save.base_url = Some(self.connection.base_url.clone());
+                    }
+                    if !self.connection.model.is_empty() {
+                        to_save.model = Some(self.connection.model.clone());
+                    }
+                    to_save.approvals = Some(
+                        match self.approvals {
+                            ApprovalPolicy::Commands => "commands",
+                            ApprovalPolicy::Everything => "everything",
+                            ApprovalPolicy::Never => "never",
+                        }
+                        .to_string(),
+                    );
+                    to_save.sandbox = Some(self.sandbox.config_value().to_string());
+                    to_save.reasoning_effort =
+                        (self.connection.reasoning_effort != ReasoningEffort::Auto)
+                            .then_some(self.connection.reasoning_effort);
+                    to_save.show_thinking = Some(self.show_thinking);
+                    to_save.expand_tools = Some(self.expand_tools);
+                    to_save.post_edit_check = self.post_edit_check.clone();
+                    match to_save.save_file(&path) {
+                        Ok(()) => self.push_notice(
+                            format!("Saved defaults to {}.", path.display()),
+                            false,
+                        ),
+                        Err(e) => self.push_notice(format!("Couldn't save config: {e:#}"), true),
+                    }
+                } else {
+                    self.push_notice("Couldn't determine home directory for config.toml.", true);
+                }
+                CommandAction::None
+            }
+            "skills" => {
+                self.open_skills_overlay();
+                CommandAction::None
+            }
+            other => {
+                self.refresh_skills();
+                let slug = skills::slugify(other);
+                if let Some(skill) = self.skills.iter().find(|s| s.name == slug).cloned() {
+                    let prompt = skills::format_skill_prompt(&skill, rest);
+                    CommandAction::SendPrompt(prompt)
+                } else {
+                    self.push_notice(
+                        format!("Unknown command `/{other}`. Type `/help` for commands or `/skills` for skills."),
+                        true,
+                    );
+                    CommandAction::None
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,1040 @@
+//! Streaming turn execution loop, concurrent read-only tool batches, approvals, hooks, and pruning/compaction.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::bail;
+use futures_util::future::join_all;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, watch};
+
+use crate::approval::ApprovalDecision;
+use crate::chat::{Chat, ChatStore, interrupted_tool_receipt};
+use crate::context::{self, ContextBudget, TokenCalibrator};
+use crate::hooks::{HookEvent, PreToolHookOutcome};
+use crate::tools::{OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large, replay_policy};
+use super::compact::run_compaction_summary_with_plan;
+use super::sse::is_truncated_tool_call;
+use super::{
+    ApprovalPolicy, CONTINUE_TRUNCATED, CONTINUE_TRUNCATED_EMPTY, DECLINED, DELTA_EVERY,
+    DoomLoopGuard, EventSink, HEADLESS_DECLINED, HarnessEvent, NOT_RUN, SKIPPED_STEERED,
+    SessionManager, ToolCall, TurnConfig, TurnMetrics,
+};
+
+/// Returns true when a tool call is purely read-only and never requires interactive approval,
+/// making it safe to execute concurrently alongside other read-only calls in the same batch.
+fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
+    if cfg.hooks.as_ref().is_some_and(|h| {
+        h.has_event(HookEvent::PreTool) || h.has_event(HookEvent::PostTool)
+    }) {
+        return false;
+    }
+    if call.name == "subagent" {
+        return cfg.subagents.is_some();
+    }
+    if matches!(call.name.as_str(), "read" | "glob" | "grep") {
+        return !cfg.approvals.asks(&call.name);
+    }
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+        return !provider.needs_approval(&call.name, ApprovalPolicy::Everything);
+    }
+    false
+}
+
+/// Runs one full agent turn (streaming replies, concurrent read-only tool batches, mid-batch
+/// steering, separate follow-up queue, KV-cache-friendly pruning epochs, doom-loop detection,
+/// temp-file output offloading, and auto-compacting when approaching the context limit).
+pub async fn run_turn(
+    sessions: &SessionManager,
+    sink: Arc<dyn EventSink>,
+    cfg: TurnConfig,
+    chat: &mut Chat,
+    mut stopped: watch::Receiver<bool>,
+    mut steer_rx: mpsc::UnboundedReceiver<Value>,
+    mut follow_up_rx: mpsc::UnboundedReceiver<Value>,
+) -> anyhow::Result<()> {
+    let mut tools = cfg.workspace.definitions();
+    if let Some(sub) = &cfg.subagents {
+        tools.push(sub.tool_definition());
+    }
+    for provider in &cfg.extra_tools {
+        tools.extend(provider.definitions());
+    }
+    let system = json!({ "role": "system", "content": cfg.system_prompt });
+    let client = crate::wire::http_client();
+    let wire = cfg.endpoint.wire_protocol();
+    let budget = ContextBudget::for_window_and_wire(cfg.endpoint.context_window, wire);
+    let inline_cap = inline_output_cap(cfg.endpoint.context_window);
+    let mut last_reported_prompt_tokens: Option<u64> = None;
+    let mut calibrator = TokenCalibrator::default();
+    let mut doom_guard = DoomLoopGuard::default();
+    let mut truncation_recovered = false;
+    let turn_started = Instant::now();
+    let mut total_llm_ms: u64 = 0;
+    let mut total_tool_ms: u64 = 0;
+    let mut turn_steps: usize = 0;
+    let mut turn_tool_calls: usize = 0;
+    let mut turn_prompt_tokens: u64 = 0;
+    let mut turn_completion_tokens: u64 = 0;
+    let mut turn_cached_tokens: u64 = 0;
+    let mut turn_cache_write_tokens: u64 = 0;
+
+    // Pi-Durable-style crash recovery: reconcile any orphaned sub-agent statuses and unanswered
+    // assistant `tool_calls` left behind by an earlier unexpected process termination.
+    // - If dangling calls sit strictly at the tail (resuming an interrupted turn directly),
+    //   `ReplayPolicy::Safe` calls are re-executed transparently while `ReplayPolicy::Unsafe`
+    //   calls receive explicit interrupted receipts (never blindly replayed).
+    // - If dangling calls precede a newer user message, all missing receipts are inserted
+    //   in-place right after the interrupted assistant turn so every wire adapter stays valid.
+    let orphaned_subagents = cfg.store.reconcile_orphaned_subagents(&chat.project, &chat.id);
+    let dangling = chat.dangling_tool_calls();
+    if !dangling.is_empty() {
+        let all_at_tail = dangling.iter().all(|d| d.at_tail);
+        if all_at_tail {
+            let mut replayed = 0usize;
+            let mut interrupted_unsafe = 0usize;
+            let mut interrupted_other = 0usize;
+            for item in dangling {
+                let policy = replay_policy_for_call(&item.call.name, &cfg);
+                let can_replay = policy == ReplayPolicy::Safe
+                    && !*stopped.borrow()
+                    && !call_needs_approval(&item.call.name, &cfg);
+                let content = if can_replay {
+                    let call_path = extract_tool_path(&item.call.arguments);
+                    if let Some(hooks) = &cfg.hooks
+                        && hooks.has_event(HookEvent::PreTool)
+                        && let PreToolHookOutcome::Block { reason } = hooks
+                            .run_pre_tool(&item.call.name, call_path.as_deref(), stopped.clone())
+                            .await
+                    {
+                        interrupted_other += 1;
+                        format!("Error: Blocked by hook ({reason})")
+                    } else {
+                        replayed += 1;
+                        let t0 = Instant::now();
+                        let out = execute_readonly_call(
+                            &cfg,
+                            sink.clone(),
+                            &chat.id,
+                            &item.call,
+                            inline_cap,
+                            stopped.clone(),
+                        )
+                        .await;
+                        total_tool_ms += t0.elapsed().as_millis() as u64;
+                        out
+                    }
+                } else {
+                    if policy == ReplayPolicy::Unsafe {
+                        interrupted_unsafe += 1;
+                    } else {
+                        interrupted_other += 1;
+                    }
+                    interrupted_tool_receipt(&item.call.name, policy)
+                };
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({ "role": "tool", "tool_call_id": item.call.id, "content": content }),
+                )?;
+            }
+            let mut parts = Vec::new();
+            if replayed > 0 {
+                parts.push(format!(
+                    "replayed {replayed} read-only call{}",
+                    if replayed == 1 { "" } else { "s" }
+                ));
+            }
+            let marked = interrupted_unsafe + interrupted_other;
+            if marked > 0 {
+                parts.push(format!(
+                    "marked {marked} interrupted call{}",
+                    if marked == 1 { "" } else { "s" }
+                ));
+            }
+            if !parts.is_empty() {
+                tracing::info!(
+                    chat = %chat.id,
+                    phase = "reconcile_tail",
+                    replayed,
+                    interrupted_unsafe,
+                    orphaned_subagents,
+                    "recovered interrupted turn"
+                );
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!("Recovered interrupted turn: {}.", parts.join(", ")),
+                });
+            }
+        } else {
+            let report = chat.reconcile_interrupted_with(|name| replay_policy_for_call(name, &cfg));
+            if report.repaired_calls > 0 {
+                if !sessions.is_deleted(&chat.id) {
+                    cfg.store.save(chat)?;
+                }
+                tracing::info!(
+                    chat = %chat.id,
+                    phase = "reconcile_history",
+                    repaired_calls = report.repaired_calls,
+                    interrupted_unsafe = report.interrupted_unsafe_calls,
+                    orphaned_subagents,
+                    "reconciled interrupted tool calls in transcript"
+                );
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!(
+                        "Reconciled {} interrupted tool call{} from an earlier session.",
+                        report.repaired_calls,
+                        if report.repaired_calls == 1 { "" } else { "s" }
+                    ),
+                });
+            }
+        }
+    }
+
+    for step in 0..cfg.max_steps {
+        if *stopped.borrow() {
+            return Ok(());
+        }
+
+        // Drain any Pi-style mid-turn steering messages queued before this step.
+        drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
+
+        // Build active request history and apply Stage 1 KV-cache-friendly pruning epochs FIRST
+        // so already-pruned tool outputs are never double-counted toward Stage 2 compaction.
+        let mut active = context::active_messages_for_wire(chat, wire);
+        let prune_report = context::apply_pruning_epoch(
+            &system,
+            &mut active,
+            &tools,
+            &budget,
+            &mut chat.prune_state,
+        );
+        if prune_report.epoch_triggered {
+            // A fresh pruning epoch shrank the outgoing prompt; discard the stale pre-prune server total.
+            last_reported_prompt_tokens = None;
+            if !sessions.is_deleted(&chat.id) {
+                let _ = cfg.store.save(chat);
+            }
+            tracing::debug!(
+                chat = %chat.id,
+                epoch = prune_report.epoch,
+                newly_pruned = prune_report.newly_pruned,
+                "triggered Stage 1 pruning epoch"
+            );
+        }
+
+        // Stage 2: only auto-compact if context STILL crosses the compaction threshold after Stage 1 pruning.
+        let mut raw_sent_est = context::estimate_request_tokens(&system, &active, &tools);
+        let mut est_now = calibrator.adjust(raw_sent_est);
+        let effective_used = last_reported_prompt_tokens.map_or(est_now, |r| r.max(est_now));
+
+        if effective_used >= budget.compact_threshold()
+            && let Some(plan) = context::plan_compaction(chat, budget.keep_recent_tokens, 2)
+            && let Ok(summary) =
+                run_compaction_summary_with_plan(&client, &cfg.endpoint, chat, &plan, None).await
+        {
+            chat.set_compaction_with_files(
+                plan.split_index,
+                summary,
+                plan.read_files,
+                plan.modified_files,
+            );
+            if !sessions.is_deleted(&chat.id) {
+                cfg.store.save(chat)?;
+            }
+            active = context::active_messages_for_wire(chat, wire);
+            raw_sent_est = context::estimate_request_tokens(&system, &active, &tools);
+            est_now = calibrator.adjust(raw_sent_est);
+            sink.emit(HarnessEvent::Notice {
+                chat: chat.id.clone(),
+                text: format!(
+                    "Compacted earlier turns to keep context lean (~{}k → ~{}k tokens).",
+                    effective_used.div_ceil(1_000),
+                    est_now.div_ceil(1_000)
+                ),
+            });
+        }
+
+        sink.emit(HarnessEvent::Usage {
+            chat: chat.id.clone(),
+            used: est_now,
+            size: budget.context_window,
+            prompt: est_now,
+            completion: 0,
+            cached: 0,
+            cache_write: 0,
+            estimated: true,
+        });
+
+        let llm_started = Instant::now();
+        let reply = {
+            let mut overflow_recovered = false;
+            loop {
+                let chat_id_for_delta = chat.id.clone();
+                let sink_for_delta = sink.clone();
+                let mut emit_delta = |content: &str, reasoning: &str| {
+                    sink_for_delta.emit(HarnessEvent::Delta {
+                        chat: chat_id_for_delta.clone(),
+                        content: content.to_string(),
+                        reasoning: reasoning.to_string(),
+                    });
+                };
+                let chat_id_for_retry = chat.id.clone();
+                let sink_for_retry = sink.clone();
+                let mut emit_retry = |attempt: usize, max: usize, delay: Duration, reason: &str| {
+                    sink_for_retry.emit(HarnessEvent::Notice {
+                        chat: chat_id_for_retry.clone(),
+                        text: format!(
+                            "Model server {reason}; retrying in {:.1}s ({attempt}/{max})…",
+                            delay.as_secs_f32()
+                        ),
+                    });
+                };
+                let result = tokio::select! {
+                    r = crate::wire::stream_chat_with_options(
+                        &client,
+                        &cfg.endpoint,
+                        &cfg.system_prompt,
+                        &active,
+                        &tools,
+                        DELTA_EVERY,
+                        crate::wire::StreamOptions::default(),
+                        Some(&mut emit_delta),
+                        Some(&mut emit_retry),
+                    ) => r,
+                    _ = stopped.wait_for(|s| *s) => return Ok(()),
+                };
+
+                match result {
+                    Ok(reply) => break reply,
+                    Err(err) if !overflow_recovered && crate::wire::is_context_overflow_error(&err) => {
+                        overflow_recovered = true;
+                        // 1. Try aggressive Stage 1 pruning first (zero LLM calls).
+                        let pruned = context::emergency_prune_tool_outputs(
+                            &mut active,
+                            &mut chat.prune_state,
+                        );
+                        if pruned > 0 {
+                            if !sessions.is_deleted(&chat.id) {
+                                let _ = cfg.store.save(chat);
+                            }
+                            raw_sent_est =
+                                context::estimate_request_tokens(&system, &active, &tools);
+                            let est_recovered = calibrator.adjust(raw_sent_est);
+                            sink.emit(HarnessEvent::Usage {
+                                chat: chat.id.clone(),
+                                used: est_recovered,
+                                size: budget.context_window,
+                                prompt: est_recovered,
+                                completion: 0,
+                                cached: 0,
+                                cache_write: 0,
+                                estimated: true,
+                            });
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: format!(
+                                    "Server context limit hit; pruned {pruned} older tool output{} and retrying…",
+                                    if pruned == 1 { "" } else { "s" }
+                                ),
+                            });
+                            continue;
+                        }
+                        // 2. Otherwise force an emergency Stage 2 compaction (with deterministic fallback).
+                        let emergency_keep = (budget.keep_recent_tokens / 2).max(1_500);
+                        if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
+                            let summary = match run_compaction_summary_with_plan(
+                                &client,
+                                &cfg.endpoint,
+                                chat,
+                                &plan,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(s) => s,
+                                Err(_) => context::fallback_extractive_summary(chat, plan.split_index),
+                            };
+                            chat.set_compaction_with_files(
+                                plan.split_index,
+                                summary,
+                                plan.read_files,
+                                plan.modified_files,
+                            );
+                            if !sessions.is_deleted(&chat.id) {
+                                let _ = cfg.store.save(chat);
+                            }
+                            active = context::active_messages_for_wire(chat, wire);
+                            raw_sent_est =
+                                context::estimate_request_tokens(&system, &active, &tools);
+                            let est_recovered = calibrator.adjust(raw_sent_est);
+                            sink.emit(HarnessEvent::Usage {
+                                chat: chat.id.clone(),
+                                used: est_recovered,
+                                size: budget.context_window,
+                                prompt: est_recovered,
+                                completion: 0,
+                                cached: 0,
+                                cache_write: 0,
+                                estimated: true,
+                            });
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: format!(
+                                    "Server context limit hit; compacted earlier turns (~{}k tok) and retrying…",
+                                    est_recovered.div_ceil(1_000)
+                                ),
+                            });
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+
+        let llm_ms = llm_started.elapsed().as_millis() as u64;
+        total_llm_ms += llm_ms;
+        turn_steps += 1;
+        turn_tool_calls += reply.calls.len();
+        tracing::debug!(
+            chat = %chat.id,
+            phase = "llm_stream",
+            step,
+            llm_ms,
+            tool_calls = reply.calls.len(),
+            prompt_tokens = reply.usage.map(|u| u.prompt_tokens).unwrap_or(0),
+            cached_tokens = reply.usage.map(|u| u.cached_tokens).unwrap_or(0),
+            "completed model step"
+        );
+
+        if let Some(usage) = reply.usage {
+            calibrator.record(raw_sent_est, usage.prompt_tokens);
+            last_reported_prompt_tokens = Some(usage.total_tokens);
+            turn_prompt_tokens = turn_prompt_tokens.saturating_add(usage.prompt_tokens);
+            turn_completion_tokens = turn_completion_tokens.saturating_add(usage.completion_tokens);
+            turn_cached_tokens = turn_cached_tokens.saturating_add(usage.cached_tokens);
+            turn_cache_write_tokens = turn_cache_write_tokens.saturating_add(usage.cache_write_tokens);
+            sink.emit(HarnessEvent::Usage {
+                chat: chat.id.clone(),
+                used: usage.total_tokens,
+                size: budget.context_window,
+                prompt: usage.prompt_tokens,
+                completion: usage.completion_tokens,
+                cached: usage.cached_tokens,
+                cache_write: usage.cache_write_tokens,
+                estimated: false,
+            });
+        } else {
+            last_reported_prompt_tokens = None;
+        }
+
+        let mut message = json!({ "role": "assistant", "content": reply.content });
+        if !reply.reasoning.is_empty() {
+            message["reasoning"] = json!(reply.reasoning);
+        }
+        if let Some(sig) = &reply.reasoning_signature
+            && !sig.is_empty()
+        {
+            message["reasoning_signature"] = json!(sig);
+        }
+        if !reply.calls.is_empty() {
+            message["tool_calls"] = json!(
+                reply
+                    .calls
+                    .iter()
+                    .map(|c| json!({
+                        "id": c.id,
+                        "type": "function",
+                        "function": { "name": c.name, "arguments": c.arguments }
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        append_and_save(sessions, sink.as_ref(), &cfg.store, chat, message)?;
+
+        if reply.calls.is_empty() {
+            // Drain any steering message first, then handle single-shot mid-text truncation
+            // recovery, then queued follow-ups (only when model finished tool calls).
+            if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
+                continue;
+            }
+            if reply.is_truncated() && !*stopped.borrow() {
+                if !truncation_recovered && step + 1 < cfg.max_steps {
+                    truncation_recovered = true;
+                    let mut post_active = context::active_messages_for_wire(chat, wire);
+                    let mut post_est = calibrator.adjust(context::estimate_request_tokens(
+                        &system,
+                        &post_active,
+                        &tools,
+                    ));
+                    let used_after = last_reported_prompt_tokens.map_or(post_est, |r| r.max(post_est));
+                    let mut freed_note: Option<String> = None;
+
+                    if used_after >= budget.compact_threshold() {
+                        let pruned = context::emergency_prune_tool_outputs(
+                            &mut post_active,
+                            &mut chat.prune_state,
+                        );
+                        if pruned > 0 {
+                            last_reported_prompt_tokens = None;
+                            if !sessions.is_deleted(&chat.id) {
+                                let _ = cfg.store.save(chat);
+                            }
+                            post_est = calibrator.adjust(context::estimate_request_tokens(
+                                &system,
+                                &post_active,
+                                &tools,
+                            ));
+                            freed_note = Some(format!(
+                                "pruned {pruned} older tool output{}",
+                                if pruned == 1 { "" } else { "s" }
+                            ));
+                        }
+                        if post_est >= budget.compact_threshold() {
+                            let emergency_keep = (budget.keep_recent_tokens / 2).max(1_500);
+                            if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
+                                let summary = match run_compaction_summary_with_plan(
+                                    &client,
+                                    &cfg.endpoint,
+                                    chat,
+                                    &plan,
+                                    None,
+                                )
+                                .await
+                                {
+                                    Ok(s) => s,
+                                    Err(_) => {
+                                        context::fallback_extractive_summary(chat, plan.split_index)
+                                    }
+                                };
+                                chat.set_compaction_with_files(
+                                    plan.split_index,
+                                    summary,
+                                    plan.read_files,
+                                    plan.modified_files,
+                                );
+                                last_reported_prompt_tokens = None;
+                                if !sessions.is_deleted(&chat.id) {
+                                    let _ = cfg.store.save(chat);
+                                }
+                                freed_note = Some("compacted earlier turns".to_string());
+                            }
+                        }
+                    }
+
+                    let notice = match freed_note {
+                        Some(note) => format!(
+                            "Response hit token limit; {note} and continuing automatically…"
+                        ),
+                        None => "Response hit token limit; continuing automatically…".to_string(),
+                    };
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: notice,
+                    });
+                    let prompt = if reply.content.trim().is_empty() {
+                        CONTINUE_TRUNCATED_EMPTY
+                    } else {
+                        CONTINUE_TRUNCATED
+                    };
+                    append_and_save(
+                        sessions,
+                        sink.as_ref(),
+                        &cfg.store,
+                        chat,
+                        json!({ "role": "user", "content": prompt }),
+                    )?;
+                    continue;
+                } else {
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: "Response reached the token limit again; send a message to continue."
+                            .to_string(),
+                    });
+                }
+            }
+            if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)? > 0 {
+                truncation_recovered = false;
+                continue;
+            }
+            if let Some(hooks) = &cfg.hooks
+                && hooks.has_event(HookEvent::PostTurn)
+                && !*stopped.borrow()
+            {
+                for note in hooks.run_post_turn(stopped.clone()).await {
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: note.trim().to_string(),
+                    });
+                }
+            }
+            let elapsed_ms = turn_started.elapsed().as_millis() as u64;
+            let estimated_cost_usd = crate::models::estimate_cost_usd(
+                &cfg.endpoint.model,
+                &cfg.endpoint.completions_url,
+                turn_prompt_tokens,
+                turn_completion_tokens,
+                turn_cached_tokens,
+                turn_cache_write_tokens,
+            );
+            let metrics = TurnMetrics {
+                steps: turn_steps,
+                tool_calls: turn_tool_calls,
+                elapsed_ms,
+                llm_ms: total_llm_ms,
+                tool_ms: total_tool_ms,
+                prompt_tokens: turn_prompt_tokens,
+                completion_tokens: turn_completion_tokens,
+                cached_tokens: turn_cached_tokens,
+                cache_write_tokens: turn_cache_write_tokens,
+                estimated_cost_usd,
+            };
+            tracing::info!(
+                chat = %chat.id,
+                phase = "turn_complete",
+                steps = metrics.steps,
+                elapsed_ms = metrics.elapsed_ms,
+                llm_ms = metrics.llm_ms,
+                tool_ms = metrics.tool_ms,
+                estimated_cost_usd = metrics.estimated_cost_usd,
+                "finished turn"
+            );
+            sink.emit(HarnessEvent::Metrics {
+                chat: chat.id.clone(),
+                metrics,
+            });
+            return Ok(());
+        }
+
+        // Execute tool calls: contiguous runs of purely read-only calls execute concurrently via
+        // `join_all` (preserving deterministic result order); mutating/approval calls execute
+        // sequentially. Contiguous `edit`/`write` calls batch their `post-edit` hooks and
+        // `post_edit_check` so project-wide checkers run ONCE per edit batch.
+        let tool_batch_started = Instant::now();
+        let mut pending_steers: Vec<Value> = Vec::new();
+        let mut pending_edited_paths: Vec<String> = Vec::new();
+        let mut idx = 0usize;
+        let total_calls = reply.calls.len();
+
+        while idx < total_calls {
+            while let Ok(steer_msg) = steer_rx.try_recv() {
+                pending_steers.push(steer_msg);
+            }
+            if !pending_steers.is_empty() {
+                let skipped_count = total_calls - idx;
+                for skipped_call in &reply.calls[idx..] {
+                    append_and_save(
+                        sessions,
+                        sink.as_ref(),
+                        &cfg.store,
+                        chat,
+                        json!({
+                            "role": "tool",
+                            "tool_call_id": skipped_call.id,
+                            "content": SKIPPED_STEERED
+                        }),
+                    )?;
+                }
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!(
+                        "Applied mid-batch steer (skipped {skipped_count} queued tool call{}).",
+                        if skipped_count == 1 { "" } else { "s" }
+                    ),
+                });
+                break;
+            }
+
+            // Detect a contiguous run of >=2 purely read-only calls safe for concurrent `join_all`.
+            if !*stopped.borrow()
+                && !is_truncated_tool_call(&reply, &reply.calls[idx])
+                && is_parallel_readonly_call(&reply.calls[idx], &cfg)
+            {
+                let mut run_end = idx + 1;
+                while run_end < total_calls
+                    && !is_truncated_tool_call(&reply, &reply.calls[run_end])
+                    && is_parallel_readonly_call(&reply.calls[run_end], &cfg)
+                {
+                    run_end += 1;
+                }
+                if run_end - idx >= 2 {
+                    let slice = &reply.calls[idx..run_end];
+                    let chat_id = chat.id.clone();
+                    let futs = slice.iter().map(|call| {
+                        let sink = sink.clone();
+                        let chat_id = chat_id.clone();
+                        let stopped = stopped.clone();
+                        let cfg_ref = &cfg;
+                        async move {
+                            execute_readonly_call(cfg_ref, sink, &chat_id, call, inline_cap, stopped)
+                                .await
+                        }
+                    });
+                    let results = join_all(futs).await;
+                    for (call, mut result) in slice.iter().zip(results) {
+                        if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
+                            result.push_str("\n\n");
+                            result.push_str(&nudge);
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
+                            });
+                        }
+                        append_and_save(
+                            sessions,
+                            sink.as_ref(),
+                            &cfg.store,
+                            chat,
+                            json!({ "role": "tool", "tool_call_id": call.id, "content": result }),
+                        )?;
+                    }
+                    idx = run_end;
+                    continue;
+                }
+            }
+
+            let call = &reply.calls[idx];
+            let call_path = extract_tool_path(&call.arguments);
+            let is_edit_call = matches!(call.name.as_str(), "write" | "edit");
+            let next_is_edit = reply
+                .calls
+                .get(idx + 1)
+                .is_some_and(|c| matches!(c.name.as_str(), "write" | "edit"));
+            let make_output_cb = || -> OutputCallback {
+                let sink = sink.clone();
+                let chat_id = chat.id.clone();
+                let call_id = call.id.clone();
+                Arc::new(move |chunk: &str| {
+                    if !chunk.is_empty() {
+                        sink.emit(HarnessEvent::ToolOutput {
+                            chat: chat_id.clone(),
+                            call: call_id.clone(),
+                            chunk: chunk.to_string(),
+                        });
+                    }
+                })
+            };
+
+            let mut executed = false;
+            let mut result = if *stopped.borrow() {
+                NOT_RUN.to_string()
+            } else if is_truncated_tool_call(&reply, call) {
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!(
+                        "Truncated `{}` arguments (token limit); asking model to retry with a smaller call.",
+                        call.name
+                    ),
+                });
+                format!(
+                    "Error: Your `{}` tool call arguments were truncated at the output/context token limit and could not be parsed. Retry with a smaller edit or shorter arguments.",
+                    call.name
+                )
+            } else if let Some(hooks) = &cfg.hooks
+                && hooks.has_event(HookEvent::PreTool)
+                && let PreToolHookOutcome::Block { reason } = hooks
+                    .run_pre_tool(&call.name, call_path.as_deref(), stopped.clone())
+                    .await
+            {
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!("Hook blocked `{}`: {reason}", call.name),
+                });
+                format!("Error: Blocked by hook ({reason})")
+            } else if call.name == "subagent"
+                && let Some(sub) = &cfg.subagents
+            {
+                executed = true;
+                let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
+                offload_if_large(&raw, &call.id, inline_cap)
+            } else if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+                match authorize_call(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg,
+                    &chat.id,
+                    call,
+                    Some(provider.needs_approval(&call.name, cfg.approvals)),
+                    &mut stopped,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        executed = true;
+                        let raw = provider
+                            .run(&call.name, &call.arguments, stopped.clone(), Some(make_output_cb()))
+                            .await;
+                        offload_if_large(&raw, &call.id, inline_cap)
+                    }
+                    Err(msg) => msg,
+                }
+            } else {
+                match authorize_call(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg,
+                    &chat.id,
+                    call,
+                    None,
+                    &mut stopped,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        executed = true;
+                        cfg.workspace
+                            .run_streaming_for_call_opts(
+                                &call.id,
+                                &call.name,
+                                &call.arguments,
+                                Some(inline_cap),
+                                is_edit_call,
+                                stopped.clone(),
+                                Some(make_output_cb()),
+                            )
+                            .await
+                    }
+                    Err(msg) => msg,
+                }
+            };
+
+            // Track successful edits in this contiguous run so post-edit hooks and `post_edit_check`
+            // execute once when the edit batch completes.
+            if executed && is_edit_call && !result.starts_with("Error:") {
+                let p = call_path.clone().unwrap_or_default();
+                if !pending_edited_paths.contains(&p) {
+                    pending_edited_paths.push(p);
+                }
+            }
+
+            if !next_is_edit && !pending_edited_paths.is_empty() && !*stopped.borrow() {
+                if let Some(hooks) = &cfg.hooks
+                    && hooks.has_event(HookEvent::PostEdit)
+                {
+                    if let Some(diag) = hooks
+                        .run_post_edit(&call.name, &pending_edited_paths, stopped.clone())
+                        .await
+                    {
+                        result.push_str(&diag);
+                    }
+                    // Refresh tracked file stamps in case a `post-edit` auto-formatter modified disk.
+                    cfg.workspace.refresh_tracked_paths(&pending_edited_paths);
+                }
+                if let Some(diag) = cfg
+                    .workspace
+                    .run_post_edit_check_batch(&pending_edited_paths, stopped.clone())
+                    .await
+                {
+                    result.push_str(&diag);
+                }
+                pending_edited_paths.clear();
+            }
+
+            if executed
+                && !*stopped.borrow()
+                && let Some(hooks) = &cfg.hooks
+                && hooks.has_event(HookEvent::PostTool)
+                && let Some(diag) = hooks
+                    .run_post_tool(&call.name, call_path.as_deref(), stopped.clone())
+                    .await
+            {
+                result.push_str(&diag);
+            }
+
+            if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
+                result.push_str("\n\n");
+                result.push_str(&nudge);
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
+                });
+            }
+
+            append_and_save(
+                sessions,
+                sink.as_ref(),
+                &cfg.store,
+                chat,
+                json!({ "role": "tool", "tool_call_id": call.id, "content": result }),
+            )?;
+            idx += 1;
+        }
+
+        // Persist any mid-batch steering messages immediately after the tool results.
+        for steer_msg in pending_steers {
+            append_and_save(sessions, sink.as_ref(), &cfg.store, chat, steer_msg)?;
+        }
+        let batch_ms = tool_batch_started.elapsed().as_millis() as u64;
+        total_tool_ms += batch_ms;
+        tracing::debug!(
+            chat = %chat.id,
+            phase = "tool_batch",
+            step,
+            tool_calls = total_calls,
+            tool_ms = batch_ms,
+            "completed tool batch"
+        );
+    }
+
+    bail!("The agent took {} steps without finishing; send a message to let it continue.", cfg.max_steps)
+}
+
+fn replay_policy_for_call(name: &str, cfg: &TurnConfig) -> ReplayPolicy {
+    if name == "subagent" && cfg.subagents.is_some() {
+        return ReplayPolicy::Safe;
+    }
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(name)) {
+        return provider.replay_policy(name);
+    }
+    replay_policy(name)
+}
+
+fn call_needs_approval(name: &str, cfg: &TurnConfig) -> bool {
+    if name == "subagent" && cfg.subagents.is_some() {
+        return false;
+    }
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(name)) {
+        return provider.needs_approval(name, cfg.approvals);
+    }
+    cfg.approvals.asks(name)
+}
+
+fn extract_tool_path(raw_args: &str) -> Option<String> {
+    serde_json::from_str::<Value>(raw_args)
+        .ok()
+        .and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_string))
+}
+
+async fn authorize_call(
+    sessions: &SessionManager,
+    sink: &dyn EventSink,
+    cfg: &TurnConfig,
+    chat_id: &str,
+    call: &ToolCall,
+    provider_needs_approval: Option<bool>,
+    stopped: &mut watch::Receiver<bool>,
+) -> Result<(), String> {
+    let session_prefixes = sessions.session_allowed_prefixes();
+    let session_tools = sessions.session_allowed_tools();
+    let session_auto = sessions.is_auto_allow_session();
+
+    match cfg.approval_rules.evaluate(
+        &call.name,
+        &call.arguments,
+        cfg.approvals,
+        provider_needs_approval,
+        &session_prefixes,
+        &session_tools,
+        session_auto,
+    ) {
+        ApprovalDecision::Allow => Ok(()),
+        ApprovalDecision::Deny { reason } => {
+            sink.emit(HarnessEvent::Notice {
+                chat: chat_id.to_string(),
+                text: format!("Blocked `{}` by safety rule: {reason}.", call.name),
+            });
+            Err(format!(
+                "Error: Blocked by safety rule ({reason}). Ask the user to run this manually if truly intended."
+            ))
+        }
+        ApprovalDecision::Ask => {
+            if cfg.non_interactive {
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat_id.to_string(),
+                    text: format!(
+                        "Declined `{}` in headless mode (requires approval; pass --approvals never or allow in [permissions]).",
+                        call.name
+                    ),
+                });
+                return Err(HEADLESS_DECLINED.to_string());
+            }
+            if sessions.wait_approval(sink, chat_id, call, stopped).await {
+                Ok(())
+            } else if *stopped.borrow() {
+                Err(NOT_RUN.to_string())
+            } else {
+                Err(DECLINED.to_string())
+            }
+        }
+    }
+}
+
+async fn execute_readonly_call(
+    cfg: &TurnConfig,
+    sink: Arc<dyn EventSink>,
+    chat_id: &str,
+    call: &ToolCall,
+    inline_cap: usize,
+    stopped: watch::Receiver<bool>,
+) -> String {
+    if *stopped.borrow() {
+        return NOT_RUN.to_string();
+    }
+    if call.name == "subagent"
+        && let Some(sub) = &cfg.subagents
+    {
+        let raw = sub.run(chat_id.to_string(), call.clone(), stopped).await;
+        return offload_if_large(&raw, &call.id, inline_cap);
+    }
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+        let cb_sink = sink.clone();
+        let cb_chat = chat_id.to_string();
+        let cb_call = call.id.clone();
+        let cb: OutputCallback = Arc::new(move |chunk: &str| {
+            if !chunk.is_empty() {
+                cb_sink.emit(HarnessEvent::ToolOutput {
+                    chat: cb_chat.clone(),
+                    call: cb_call.clone(),
+                    chunk: chunk.to_string(),
+                });
+            }
+        });
+        let raw = provider
+            .run(&call.name, &call.arguments, stopped, Some(cb))
+            .await;
+        return offload_if_large(&raw, &call.id, inline_cap);
+    }
+    cfg.workspace
+        .run_streaming_for_call(&call.id, &call.name, &call.arguments, Some(inline_cap), stopped, None)
+        .await
+}
+
+
+fn drain_messages(
+    sessions: &SessionManager,
+    sink: &dyn EventSink,
+    store: &ChatStore,
+    chat: &mut Chat,
+    rx: &mut mpsc::UnboundedReceiver<Value>,
+) -> anyhow::Result<usize> {
+    let mut count = 0;
+    while let Ok(msg) = rx.try_recv() {
+        append_and_save(sessions, sink, store, chat, msg)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn append_and_save(
+    sessions: &SessionManager,
+    sink: &dyn EventSink,
+    store: &ChatStore,
+    chat: &mut Chat,
+    message: Value,
+) -> anyhow::Result<()> {
+    if sessions.is_deleted(&chat.id) {
+        return Ok(());
+    }
+    sink.emit(HarnessEvent::Message {
+        chat: chat.id.clone(),
+        message: message.clone(),
+    });
+    chat.messages.push(message);
+    store.save(chat)
+}
+

@@ -1,0 +1,667 @@
+//! Native multi-protocol LLM wire adapters:
+//!
+//! - [`WireProtocol::OpenAiCompletions`]: standard `/v1/chat/completions` (default for local servers
+//!   and OpenAI-compatible gateways like OpenRouter, Groq, DeepSeek, Gemini, Ollama, llama-server).
+//! - [`WireProtocol::AnthropicMessages`]: native `/v1/messages` with automatic ephemeral prompt
+//!   caching (`cache_control`) on system prompt, tool catalog, and latest user turn, plus native
+//!   `tool_use`/`tool_result`, `thinking` deltas, and base64 image blocks.
+//! - [`WireProtocol::OpenAiResponses`]: native `/v1/responses` with `instructions`, flat function
+//!   tools, `function_call`/`function_call_output` items, reasoning summary deltas, and usage.
+//! - [`WireProtocol::GoogleGenAi`]: native `/v1beta/models/{model}:streamGenerateContent?alt=sse`
+//!   with `systemInstruction`, signed `thought`/`thoughtSignature` round-tripping,
+//!   `functionCall`/`functionResponse`, inline base64 images, and `cachedContentTokenCount` telemetry.
+//!
+//! Internal transcripts remain in canonical OpenAI message JSON (`Chat.messages`), so switching
+//! models/providers mid-session across local and cloud APIs works seamlessly.
+
+
+mod anthropic;
+mod gemini;
+mod repair;
+mod responses;
+#[cfg(test)]
+mod tests;
+
+pub use anthropic::{
+    AnthropicStreamState, build_anthropic_request, build_anthropic_request_with_effort,
+    consume_anthropic_sse,
+};
+pub use gemini::{build_gemini_request, build_gemini_request_with_effort, consume_gemini_sse};
+pub use repair::{extract_text_tool_calls, repair_tool_arguments};
+pub use responses::{
+    ResponsesStreamState, build_responses_request, build_responses_request_with_effort,
+    consume_responses_sse,
+};
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+
+use crate::engine::{
+    ModelEndpoint, StreamReply, TokenUsage, ToolCall, consume_sse_event, find_sse_event_end,
+};
+use crate::models::{ReasoningEffort, WireProtocol};
+
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 8_192;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+/// Default maximum time to wait for the next SSE chunk before treating a stream as stalled.
+/// Generous enough for slow local prompt prefill (32k+ tokens on CPU/GPU) while preventing infinite hangs.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
+
+/// Streaming callback receiving `(content_so_far, reasoning_so_far)` periodically during generation.
+pub type DeltaCallback<'a> = &'a mut (dyn FnMut(&str, &str) + Send);
+
+/// Optional callback invoked before sleeping on a transient retry: `(attempt, max_retries, delay, reason)`.
+pub type RetryCallback<'a> = &'a mut (dyn FnMut(usize, usize, Duration, &str) + Send);
+
+/// Resilience settings for HTTP streaming requests (retries, backoff, and per-chunk idle timeout).
+#[derive(Debug, Clone, Copy)]
+pub struct StreamOptions {
+    pub max_retries: usize,
+    pub base_backoff: Duration,
+    pub idle_timeout: Duration,
+}
+
+impl Default for StreamOptions {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            base_backoff: Duration::from_millis(500),
+            idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
+        }
+    }
+}
+
+/// Builds a shared `reqwest::Client` configured with connect timeout and TCP keepalive.
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .tcp_keepalive(HTTP_TCP_KEEPALIVE)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Streams a chat turn over whichever [`WireProtocol`] matches `endpoint.wire_protocol()`.
+pub async fn stream_chat(
+    client: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    delta_every: Duration,
+    on_delta: Option<DeltaCallback<'_>>,
+) -> anyhow::Result<StreamReply> {
+    stream_chat_with_options(
+        client,
+        endpoint,
+        system_prompt,
+        messages,
+        tools,
+        delta_every,
+        StreamOptions::default(),
+        on_delta,
+        None,
+    )
+    .await
+}
+
+/// Streams a chat turn with configurable retry/backoff, per-chunk idle timeout, local tool-call
+/// repair, and optional retry notifications.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_chat_with_options(
+    client: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    delta_every: Duration,
+    options: StreamOptions,
+    mut on_delta: Option<DeltaCallback<'_>>,
+    on_retry: Option<RetryCallback<'_>>,
+) -> anyhow::Result<StreamReply> {
+    let wire = endpoint.wire_protocol();
+    let body = build_stream_request_with_effort(
+        wire,
+        &endpoint.model,
+        system_prompt,
+        messages,
+        tools,
+        endpoint.reasoning_effort,
+    );
+    let response =
+        send_request_with_retry(client, endpoint, wire, &body, true, options, on_retry).await?;
+
+    let mut reply = StreamReply::default();
+    let mut calls: Vec<ToolCall> = Vec::new();
+    let mut anthropic_state = AnthropicStreamState::default();
+    let mut responses_state = ResponsesStreamState::default();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut last = Instant::now();
+    let mut stream = response.bytes_stream();
+
+    loop {
+        let next = tokio::time::timeout(options.idle_timeout, stream.next())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "model stream timed out after {}s with no data",
+                    options.idle_timeout.as_secs()
+                )
+            })?;
+        let Some(chunk) = next else {
+            break;
+        };
+        buffer.extend_from_slice(&chunk.context("the reply was cut off")?);
+        while let Some((start, end)) = find_sse_event_end(&buffer) {
+            let event: Vec<u8> = buffer.drain(..end).collect();
+            match wire {
+                WireProtocol::OpenAiCompletions => {
+                    consume_sse_event(&event[..start], &mut reply, &mut calls)?;
+                }
+                WireProtocol::AnthropicMessages => {
+                    consume_anthropic_sse(
+                        &event[..start],
+                        &mut reply,
+                        &mut calls,
+                        &mut anthropic_state,
+                    )?;
+                }
+                WireProtocol::OpenAiResponses => {
+                    consume_responses_sse(
+                        &event[..start],
+                        &mut reply,
+                        &mut calls,
+                        &mut responses_state,
+                    )?;
+                }
+                WireProtocol::GoogleGenAi => {
+                    consume_gemini_sse(&event[..start], &mut reply, &mut calls)?;
+                }
+            }
+        }
+        if last.elapsed() >= delta_every
+            && let Some(cb) = on_delta.as_deref_mut()
+        {
+            cb(&reply.content, &reply.reasoning);
+            last = Instant::now();
+        }
+    }
+    if !buffer.is_empty() {
+        match wire {
+            WireProtocol::OpenAiCompletions => {
+                consume_sse_event(&buffer, &mut reply, &mut calls)?;
+            }
+            WireProtocol::AnthropicMessages => {
+                consume_anthropic_sse(&buffer, &mut reply, &mut calls, &mut anthropic_state)?;
+            }
+            WireProtocol::OpenAiResponses => {
+                consume_responses_sse(&buffer, &mut reply, &mut calls, &mut responses_state)?;
+            }
+            WireProtocol::GoogleGenAi => {
+                consume_gemini_sse(&buffer, &mut reply, &mut calls)?;
+            }
+        }
+    }
+    let truncated = reply.is_truncated();
+    let last_call_idx = calls.len().saturating_sub(1);
+    for (i, call) in calls.iter_mut().enumerate() {
+        if call.id.is_empty() {
+            call.id = format!("call_{i}");
+        }
+        if call.arguments.trim().is_empty() {
+            // If the stream hit the output/context limit right after starting the final tool call
+            // before any arguments arrived, keep it empty so `run_turn` emits a truncation error
+            // instead of running the tool with `{}`.
+            if !(truncated && i == last_call_idx) {
+                call.arguments = "{}".to_string();
+            }
+        } else {
+            call.arguments = repair_tool_arguments(&call.arguments);
+        }
+    }
+    reply.calls = calls.into_iter().filter(|c| !c.name.is_empty()).collect();
+
+    // Fallback for local models that occasionally emit `<tool_call>{...}</tool_call>` in text
+    // when server-side tool-call parsing slips.
+    if reply.calls.is_empty() && !tools.is_empty() && reply.content.contains("<tool_call>") {
+        let (cleaned, extracted) = extract_text_tool_calls(&reply.content, tools);
+        if !extracted.is_empty() {
+            reply.content = cleaned;
+            reply.calls = extracted;
+        }
+    }
+    Ok(reply)
+}
+
+/// Runs a non-streaming, tool-free text completion (used by compaction, commit/PR drafting, skills).
+pub async fn complete_text(
+    client: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+    temperature: Option<f32>,
+) -> anyhow::Result<String> {
+    let wire = endpoint.wire_protocol();
+    let body = build_text_request(wire, &endpoint.model, system_prompt, user_prompt, max_tokens, temperature);
+    let response =
+        send_request_with_retry(client, endpoint, wire, &body, false, StreamOptions::default(), None)
+            .await?;
+    let payload: Value = response.json().await.context("invalid JSON response from model")?;
+    Ok(extract_text_response(wire, &payload))
+}
+
+fn is_transient_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status.as_u16(),
+        408 | 429 | 500 | 502 | 503 | 504 | 529
+    )
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
+fn retry_backoff(base: Duration, attempt: usize) -> Duration {
+    let mult = 1u32.checked_shl((attempt.saturating_sub(1)).min(4) as u32).unwrap_or(16);
+    base.saturating_mul(mult).min(MAX_RETRY_AFTER)
+}
+
+/// Returns true when an error indicates the model server rejected the request because the prompt
+/// exceeded its context window (across llama.cpp, Ollama, vLLM, OpenAI, Anthropic, and gateways).
+pub fn is_context_overflow_error(err: &anyhow::Error) -> bool {
+    is_context_overflow_message(&format!("{err:#}"))
+}
+
+/// String-level matcher for context-window overflow errors.
+pub fn is_context_overflow_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "context_length_exceeded",
+        "maximum context length",
+        "exceeds the available context",
+        "exceed context limit",
+        "prompt is too long",
+        "input is too long",
+        "too many tokens",
+        "context window",
+        "n_ctx",
+        "context size",
+        "reduce the length of the messages",
+        "token limit exceeded",
+        "prompt too long",
+        "exceeds the maximum number of tokens",
+        "input token count",
+        "token count exceeds",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Resolves the concrete POST URL for `endpoint` and `wire`.
+///
+/// For [`WireProtocol::GoogleGenAi`], appends `/models/{model}:streamGenerateContent?alt=sse`
+/// (or `:generateContent` for non-streaming text calls) unless `endpoint.completions_url`
+/// already specifies a concrete Gemini action URL.
+pub fn resolve_request_url(endpoint: &ModelEndpoint, wire: WireProtocol, streaming: bool) -> String {
+    if wire != WireProtocol::GoogleGenAi {
+        return endpoint.completions_url.clone();
+    }
+    let raw = endpoint.completions_url.trim().trim_end_matches('/');
+    let path_part = raw.split('?').next().unwrap_or(raw);
+    let lower_path = path_part.to_ascii_lowercase();
+    if lower_path.ends_with(":streamgeneratecontent") || lower_path.ends_with(":generatecontent") {
+        if streaming {
+            if lower_path.ends_with(":streamgeneratecontent") {
+                if raw.contains("alt=sse") {
+                    raw.to_string()
+                } else if raw.contains('?') {
+                    format!("{raw}&alt=sse")
+                } else {
+                    format!("{raw}?alt=sse")
+                }
+            } else {
+                let prefix = &path_part[..path_part.len() - ":generateContent".len()];
+                format!("{prefix}:streamGenerateContent?alt=sse")
+            }
+        } else if lower_path.ends_with(":generatecontent") {
+            path_part.to_string()
+        } else {
+            let prefix = &path_part[..path_part.len() - ":streamGenerateContent".len()];
+            format!("{prefix}:generateContent")
+        }
+    } else {
+        let model = endpoint
+            .model
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(endpoint.model.trim());
+        if streaming {
+            format!("{path_part}/models/{model}:streamGenerateContent?alt=sse")
+        } else {
+            format!("{path_part}/models/{model}:generateContent")
+        }
+    }
+}
+
+async fn send_request_with_retry(
+    client: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    wire: WireProtocol,
+    body: &Value,
+    streaming: bool,
+    options: StreamOptions,
+    mut on_retry: Option<RetryCallback<'_>>,
+) -> anyhow::Result<reqwest::Response> {
+    let url = resolve_request_url(endpoint, wire, streaming);
+    let mut attempt = 0usize;
+    loop {
+        let mut req = client.post(&url).json(body);
+        let key = endpoint.api_key.trim();
+        match wire {
+            WireProtocol::AnthropicMessages => {
+                req = req.header("anthropic-version", ANTHROPIC_VERSION);
+                if !key.is_empty() {
+                    req = req.header("x-api-key", key);
+                }
+            }
+            WireProtocol::GoogleGenAi => {
+                if !key.is_empty() {
+                    req = req.header("x-goog-api-key", key);
+                }
+            }
+            WireProtocol::OpenAiCompletions | WireProtocol::OpenAiResponses => {
+                if !key.is_empty() {
+                    req = req.bearer_auth(key);
+                }
+            }
+        }
+        match req.send().await {
+            Ok(response) if response.status().is_success() => return Ok(response),
+            Ok(response) => {
+                let status = response.status();
+                let retry_after = parse_retry_after(response.headers());
+                let text = response.text().await.unwrap_or_default();
+                let message = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| {
+                        v["error"]["message"]
+                            .as_str()
+                            .or_else(|| v["message"].as_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or(text);
+                if is_transient_status(status) && attempt < options.max_retries {
+                    attempt += 1;
+                    let delay = retry_after.unwrap_or_else(|| retry_backoff(options.base_backoff, attempt));
+                    let reason = format!("HTTP {status}");
+                    if let Some(cb) = on_retry.as_deref_mut() {
+                        cb(attempt, options.max_retries, delay, &reason);
+                    }
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                bail!("the model server said {status}: {message}");
+            }
+            Err(err) => {
+                let retryable = err.is_connect() || err.is_timeout() || err.is_request();
+                if retryable && attempt < options.max_retries {
+                    attempt += 1;
+                    let delay = retry_backoff(options.base_backoff, attempt);
+                    let reason = if err.is_timeout() {
+                        "connection timed out"
+                    } else {
+                        "connection error"
+                    };
+                    if let Some(cb) = on_retry.as_deref_mut() {
+                        cb(attempt, options.max_retries, delay, reason);
+                    }
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err(err).context("couldn't reach the model server");
+            }
+        }
+    }
+}
+
+/// Builds a streaming request payload for the selected [`WireProtocol`] with default reasoning effort.
+pub fn build_stream_request(
+    wire: WireProtocol,
+    model: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+) -> Value {
+    build_stream_request_with_effort(
+        wire,
+        model,
+        system_prompt,
+        messages,
+        tools,
+        ReasoningEffort::Auto,
+    )
+}
+
+/// Builds a streaming request payload for the selected [`WireProtocol`] and [`ReasoningEffort`].
+pub fn build_stream_request_with_effort(
+    wire: WireProtocol,
+    model: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    reasoning_effort: ReasoningEffort,
+) -> Value {
+    match wire {
+        WireProtocol::OpenAiCompletions => {
+            let mut full = Vec::with_capacity(1 + messages.len());
+            if !system_prompt.is_empty() {
+                full.push(json!({ "role": "system", "content": system_prompt }));
+            }
+            full.extend(messages.iter().cloned());
+            let mut body = json!({
+                "model": model,
+                "messages": full,
+                "stream": true,
+                "stream_options": { "include_usage": true }
+            });
+            if !tools.is_empty() {
+                body["tools"] = json!(tools);
+            }
+            match reasoning_effort {
+                ReasoningEffort::Auto => {}
+                ReasoningEffort::Off => {
+                    body["reasoning_effort"] = json!("none");
+                    body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+                }
+                ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
+                    body["reasoning_effort"] = json!(reasoning_effort.config_value());
+                    body["chat_template_kwargs"] = json!({ "enable_thinking": true });
+                }
+            }
+            body
+        }
+        WireProtocol::AnthropicMessages => build_anthropic_request_with_effort(
+            model,
+            system_prompt,
+            messages,
+            tools,
+            true,
+            ANTHROPIC_DEFAULT_MAX_TOKENS,
+            reasoning_effort,
+        ),
+        WireProtocol::OpenAiResponses => build_responses_request_with_effort(
+            model,
+            system_prompt,
+            messages,
+            tools,
+            true,
+            None,
+            reasoning_effort,
+        ),
+        WireProtocol::GoogleGenAi => build_gemini_request_with_effort(
+            system_prompt,
+            messages,
+            tools,
+            None,
+            None,
+            reasoning_effort,
+        ),
+    }
+}
+
+/// Builds a non-streaming single-turn text completion payload for the selected [`WireProtocol`].
+pub fn build_text_request(
+    wire: WireProtocol,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+    temperature: Option<f32>,
+) -> Value {
+    match wire {
+        WireProtocol::OpenAiCompletions => {
+            let mut body = json!({
+                "model": model,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": user_prompt }
+                ],
+                "stream": false,
+                "max_tokens": max_tokens
+            });
+            if let Some(t) = temperature {
+                body["temperature"] = json!(t);
+                // Keep local thinking models snappy for short commit/PR/skill side requests.
+                body["reasoning_effort"] = json!("none");
+                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            }
+            body
+        }
+        WireProtocol::AnthropicMessages => {
+            let msgs = vec![json!({ "role": "user", "content": user_prompt })];
+            let mut body = build_anthropic_request(model, system_prompt, &msgs, &[], false, max_tokens);
+            if let Some(t) = temperature {
+                body["temperature"] = json!(t);
+            }
+            body
+        }
+        WireProtocol::OpenAiResponses => {
+            let msgs = vec![json!({ "role": "user", "content": user_prompt })];
+            let mut body = build_responses_request(model, system_prompt, &msgs, &[], false, Some(max_tokens));
+            if let Some(t) = temperature {
+                body["temperature"] = json!(t);
+            }
+            body
+        }
+        WireProtocol::GoogleGenAi => {
+            let msgs = vec![json!({ "role": "user", "content": user_prompt })];
+            build_gemini_request_with_effort(
+                system_prompt,
+                &msgs,
+                &[],
+                Some(max_tokens),
+                temperature,
+                ReasoningEffort::Off,
+            )
+        }
+    }
+}
+
+/// Extracts plain text from a non-streaming response payload for any [`WireProtocol`].
+pub fn extract_text_response(wire: WireProtocol, payload: &Value) -> String {
+    match wire {
+        WireProtocol::OpenAiCompletions => payload["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        WireProtocol::AnthropicMessages => payload["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|b| b["type"].as_str() == Some("text"))
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        WireProtocol::OpenAiResponses => {
+            if let Some(direct) = payload["output_text"].as_str()
+                && !direct.trim().is_empty()
+            {
+                return direct.trim().to_string();
+            }
+            payload["output"]
+                .as_array()
+                .map(|items| {
+                    let mut out = String::new();
+                    for item in items {
+                        if let Some(parts) = item["content"].as_array() {
+                            for p in parts {
+                                if let Some(t) = p["text"].as_str() {
+                                    out.push_str(t);
+                                }
+                            }
+                        }
+                    }
+                    out
+                })
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        }
+        WireProtocol::GoogleGenAi => payload["candidates"][0]["content"]["parts"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|p| p["thought"].as_bool() != Some(true))
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    }
+}
+
+
+pub(super) fn parse_data_image_url(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("data:")?;
+    let (header, data) = rest.split_once(',')?;
+    let media_type = header.strip_suffix(";base64")?;
+    if media_type.is_empty() || data.is_empty() {
+        return None;
+    }
+    Some((media_type, data))
+}
+
+pub(super) fn update_usage_with_cache(
+    reply: &mut StreamReply,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    cached_tokens: u64,
+    cache_write_tokens: u64,
+) {
+    let total_tokens = prompt_tokens + completion_tokens;
+    if total_tokens > 0 {
+        reply.usage = Some(TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cached_tokens,
+            cache_write_tokens,
+        });
+    }
+}

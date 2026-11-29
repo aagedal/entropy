@@ -1,0 +1,273 @@
+//! OpenAI Responses API (`/v1/responses`) request translation and SSE stream parsing.
+
+use std::collections::HashMap;
+
+use anyhow::bail;
+use serde_json::{Value, json};
+
+use crate::engine::{StopReason, StreamReply, TokenUsage, ToolCall};
+use crate::models::ReasoningEffort;
+
+pub fn build_responses_request(
+    model: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    stream: bool,
+    max_output_tokens: Option<u32>,
+) -> Value {
+    build_responses_request_with_effort(
+        model,
+        system_prompt,
+        messages,
+        tools,
+        stream,
+        max_output_tokens,
+        ReasoningEffort::Auto,
+    )
+}
+
+pub fn build_responses_request_with_effort(
+    model: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    stream: bool,
+    max_output_tokens: Option<u32>,
+    reasoning_effort: ReasoningEffort,
+) -> Value {
+    let input = translate_messages_to_responses_input(messages);
+    let mut body = json!({
+        "model": model,
+        "input": input,
+        "stream": stream,
+        "store": false,
+    });
+    if !system_prompt.trim().is_empty() {
+        body["instructions"] = json!(system_prompt);
+    }
+    if let Some(max) = max_output_tokens {
+        body["max_output_tokens"] = json!(max);
+    }
+    match reasoning_effort {
+        ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
+            body["reasoning"] = json!({
+                "effort": reasoning_effort.config_value(),
+                "summary": "auto",
+            });
+        }
+        ReasoningEffort::Auto | ReasoningEffort::Off => {}
+    }
+    let resp_tools: Vec<Value> = tools
+        .iter()
+        .filter_map(|t| {
+            let func = t.get("function")?;
+            let name = func.get("name")?.as_str()?;
+            let description = func.get("description").and_then(Value::as_str).unwrap_or("");
+            let parameters = func
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            Some(json!({
+                "type": "function",
+                "name": name,
+                "description": description,
+                "parameters": parameters,
+            }))
+        })
+        .collect();
+    if !resp_tools.is_empty() {
+        body["tools"] = Value::Array(resp_tools);
+    }
+    body
+}
+
+fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
+    let mut input: Vec<Value> = Vec::new();
+    for msg in messages {
+        match msg["role"].as_str().unwrap_or("") {
+            "user" => {
+                let parts = match &msg["content"] {
+                    Value::String(s) => vec![json!({ "type": "input_text", "text": s })],
+                    Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(|p| match p["type"].as_str().unwrap_or("") {
+                            "text" => p["text"]
+                                .as_str()
+                                .map(|t| json!({ "type": "input_text", "text": t })),
+                            "image_url" => p["image_url"]["url"]
+                                .as_str()
+                                .map(|u| json!({ "type": "input_image", "image_url": u })),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if !parts.is_empty() {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": parts,
+                    }));
+                }
+            }
+            "assistant" => {
+                if let Some(text) = msg["content"].as_str()
+                    && !text.is_empty()
+                {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": text }],
+                    }));
+                }
+                if let Some(calls) = msg["tool_calls"].as_array() {
+                    for call in calls {
+                        let call_id = call["id"].as_str().unwrap_or("call_0");
+                        let name = call["function"]["name"].as_str().unwrap_or("tool");
+                        let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
+                        input.push(json!({
+                            "type": "function_call",
+                            "call_id": call_id,
+                            "name": name,
+                            "arguments": arguments,
+                        }));
+                    }
+                }
+            }
+            "tool" => {
+                let call_id = msg["tool_call_id"].as_str().unwrap_or("call_0");
+                let output = msg["content"].as_str().unwrap_or("");
+                input.push(json!({
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output,
+                }));
+            }
+            _ => {}
+        }
+    }
+    input
+}
+
+#[derive(Default)]
+pub struct ResponsesStreamState {
+    /// Maps Responses `output_index` -> index inside `calls` for `function_call` items.
+    output_to_call: HashMap<usize, usize>,
+}
+
+pub fn consume_responses_sse(
+    raw: &[u8],
+    reply: &mut StreamReply,
+    calls: &mut Vec<ToolCall>,
+    state: &mut ResponsesStreamState,
+) -> anyhow::Result<()> {
+    let event = String::from_utf8_lossy(raw);
+    for data in event.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim) {
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
+        match value["type"].as_str().unwrap_or("") {
+            "error" => {
+                let msg = value["error"]["message"]
+                    .as_str()
+                    .or_else(|| value["message"].as_str())
+                    .unwrap_or("Responses stream error");
+                bail!("the model server said: {msg}");
+            }
+            "response.failed" => {
+                let msg = value["response"]["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Response failed");
+                bail!("the model server said: {msg}");
+            }
+            "response.output_text.delta" => {
+                if let Some(d) = value["delta"].as_str() {
+                    reply.content.push_str(d);
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(d) = value["delta"].as_str() {
+                    reply.reasoning.push_str(d);
+                }
+            }
+            "response.output_item.added" => {
+                let out_idx = value["output_index"].as_u64().unwrap_or(0) as usize;
+                let item = &value["item"];
+                if item["type"].as_str() == Some("function_call") {
+                    let call_idx = calls.len();
+                    let id = item["call_id"]
+                        .as_str()
+                        .or_else(|| item["id"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let name = item["name"].as_str().unwrap_or("").to_string();
+                    let arguments = item["arguments"].as_str().unwrap_or("").to_string();
+                    calls.push(ToolCall { id, name, arguments });
+                    state.output_to_call.insert(out_idx, call_idx);
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let out_idx = value["output_index"].as_u64().unwrap_or(0) as usize;
+                if let Some(d) = value["delta"].as_str()
+                    && let Some(&call_idx) = state.output_to_call.get(&out_idx)
+                    && let Some(call) = calls.get_mut(call_idx)
+                {
+                    call.arguments.push_str(d);
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let out_idx = value["output_index"].as_u64().unwrap_or(0) as usize;
+                if let Some(args) = value["arguments"].as_str()
+                    && let Some(&call_idx) = state.output_to_call.get(&out_idx)
+                    && let Some(call) = calls.get_mut(call_idx)
+                    && call.arguments.is_empty()
+                {
+                    call.arguments = args.to_string();
+                }
+            }
+            ev_type @ ("response.completed" | "response.incomplete") => {
+                let resp = &value["response"];
+                let status = resp["status"].as_str().or(Some(if ev_type == "response.incomplete" {
+                    "incomplete"
+                } else {
+                    "completed"
+                }));
+                let incomplete_reason = resp["incomplete_details"]["reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty());
+                if let Some(reason) =
+                    StopReason::from_responses_status(status, incomplete_reason, !calls.is_empty())
+                {
+                    reply.stop_reason = Some(reason);
+                }
+                if let Some(usage) = resp["usage"].as_object() {
+                    let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let output = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cached = usage
+                        .get("input_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let total = usage
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(input + output);
+                    if total > 0 {
+                        reply.usage = Some(TokenUsage {
+                            prompt_tokens: input,
+                            completion_tokens: output,
+                            total_tokens: total,
+                            cached_tokens: cached,
+                            cache_write_tokens: 0,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+

@@ -1,0 +1,187 @@
+//! Coding agent tools: `read`, `glob`, `grep`, `write`, `edit`, and sandboxed `bash`.
+//!
+//! Paths outside the project's folders are refused (with iterative symlink resolution so dangling
+//! links cannot escape), and writes go only to writable folders. Shell execution is abstracted
+//! behind [`CommandRunner`] so macOS Seatbelt, Linux VM (`container`), or test runners plug in
+//! cleanly with zero platform coupling inside the harness.
+
+mod process;
+mod workspace;
+#[cfg(test)]
+mod tests;
+
+pub use process::{
+    CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_TIMEOUT, LocalShellRunner,
+    MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback, ToolProvider, run_process,
+    run_process_streaming,
+};
+pub use workspace::{FileReadTracker, PostEditChecker, Workspace};
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Characters of a tool result the model reads when no dynamic cap is supplied.
+pub(super) const MAX_RESULT: usize = 30_000;
+
+/// One folder visible to the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFolder {
+    pub path: PathBuf,
+    pub writable: bool,
+}
+
+/// What a tool does, for deciding whether to ask first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Reads,
+    Changes,
+    Runs,
+}
+
+pub fn kind(name: &str) -> Kind {
+    match name {
+        "write" | "edit" => Kind::Changes,
+        "bash" => Kind::Runs,
+        _ => Kind::Reads,
+    }
+}
+
+/// Whether an interrupted tool call can be automatically re-executed on crash recovery
+/// (Pi-Durable-style replay policy).
+///
+/// Defaults to [`ReplayPolicy::Unsafe`] so side-effecting tools are never silently replayed
+/// after an unexpected process termination; instead they settle as an explicit interrupted
+/// receipt so the model inspects state before retrying.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplayPolicy {
+    /// Purely read-only / idempotent tool that is safe to re-run automatically if interrupted.
+    Safe,
+    /// Potentially side-effecting tool; must NOT be silently re-run on crash recovery.
+    #[default]
+    Unsafe,
+}
+
+/// Default replay policy for built-in Entropy tools.
+pub fn replay_policy(name: &str) -> ReplayPolicy {
+    match name {
+        "read" | "glob" | "grep" | "subagent" | "mcp_discover" => ReplayPolicy::Safe,
+        _ => ReplayPolicy::Unsafe,
+    }
+}
+
+
+/// Optional mapper translating virtual paths (such as `/workspace/...` in a Linux VM) to host paths.
+pub trait PathMapper: Send + Sync {
+    fn to_host(&self, path: &Path) -> Option<PathBuf>;
+}
+
+/// Dynamic inline tool-output character cap scaled to the model's context window:
+/// ~10 KB at 32k, ~20 KB at 64k, up to 30 KB at 128k+.
+pub fn inline_output_cap(context_window: u64) -> usize {
+    if context_window <= 16_384 {
+        6_000
+    } else if context_window <= 32_768 {
+        let t = (context_window - 16_384) as f64 / 16_384.0;
+        (8_000.0 + t * 2_000.0).round() as usize
+    } else if context_window <= 65_536 {
+        let t = (context_window - 32_768) as f64 / 32_768.0;
+        (10_000.0 + t * 10_000.0).round() as usize
+    } else {
+        let t = ((context_window - 65_536) as f64 / 65_536.0).min(1.0);
+        (20_000.0 + t * 10_000.0).round() as usize
+    }
+}
+
+/// If `text` exceeds `max_inline_chars`, writes the full output to `<tmp>/entropy-out-<call_id>.txt`
+/// and returns a bounded head/tail snippet pointing to the file for on-demand `read(offset, limit)` / `grep`.
+pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_inline_chars {
+        return text.to_string();
+    }
+    let safe_id: String = call_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
+        .collect();
+    let safe_id = if safe_id.is_empty() { "call".to_string() } else { safe_id };
+    let path = std::env::temp_dir().join(format!("entropy-out-{safe_id}.txt"));
+
+    let head_len = (max_inline_chars * 3) / 5;
+    let tail_len = max_inline_chars.saturating_sub(head_len);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
+    let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
+    let total_lines = text.lines().count();
+
+    if std::fs::write(&path, text).is_ok() {
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        format!(
+            "{head}\n… [{omitted} chars omitted; full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",
+            text.len(),
+            canonical.display()
+        )
+    } else {
+        format!("{head}\n… [{omitted} characters cut] …\n{tail}")
+    }
+}
+
+pub(super) fn is_offloaded_output_file(real: &Path) -> bool {
+    let Ok(tmp_dir) = std::fs::canonicalize(std::env::temp_dir()) else {
+        return false;
+    };
+    if real.parent() != Some(tmp_dir.as_path()) {
+        return false;
+    }
+    real.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("entropy-out-") && name.ends_with(".txt"))
+}
+
+pub(super) fn tail_diagnostic(output: &str, max_lines: usize, max_chars: usize) -> String {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let joined = lines[start..].join("\n");
+    if joined.chars().count() <= max_chars {
+        joined
+    } else {
+        let count = joined.chars().count();
+        let tail: String = joined.chars().skip(count.saturating_sub(max_chars)).collect();
+        format!("…{tail}")
+    }
+}
+
+/// `line` cut to about `max` characters **inline on a single line** with no embedded newlines,
+/// keeping its start and end (`{head} … [N chars omitted] … {tail}`).
+pub fn clip_inline(line: &str, max: usize) -> String {
+    let count = line.chars().count();
+    if count <= max {
+        return line.to_string();
+    }
+    let head_len = max * 2 / 3;
+    let tail_len = max / 3;
+    let head: String = line.chars().take(head_len).collect();
+    let tail: String = line.chars().skip(count.saturating_sub(tail_len)).collect();
+    let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
+    format!("{head} … [{omitted} chars omitted] … {tail}")
+}
+
+/// `text` cut to about `max` characters, keeping its start and end.
+pub fn clip(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max * 2 / 3).collect();
+    let tail: String = text.chars().skip(count - max / 3).collect();
+    format!(
+        "{head}\n… [{} characters cut] …\n{tail}",
+        count - head.chars().count() - tail.chars().count()
+    )
+}
+

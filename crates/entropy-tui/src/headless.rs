@@ -1,0 +1,280 @@
+//! Headless CLI execution (`-p` / `--output text|jsonl`) for scripting and benchmarks.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::bail;
+use entropy::{
+    ApprovalPolicy, Chat, ChatStore, EntropyConfig, EventSink, HarnessEvent, ImageAttachment,
+    LspManager, McpManager, SandboxMode, SessionManager, build_user_message, run_turn,
+};
+
+use crate::connect;
+use crate::state::WorkspaceCapabilities;
+use crate::{OutputFormat, build_turn_config};
+
+struct StdoutSink;
+
+impl EventSink for StdoutSink {
+    fn emit(&self, event: HarnessEvent) {
+        match event {
+            HarnessEvent::Message { message, .. } => {
+                if message["role"].as_str() == Some("assistant") {
+                    if let Some(text) = message["content"].as_str()
+                        && !text.trim().is_empty()
+                    {
+                        println!("{text}");
+                    }
+                    if let Some(calls) = message["tool_calls"].as_array() {
+                        for call in calls {
+                            let name = call["function"]["name"].as_str().unwrap_or("tool");
+                            eprintln!("[tool] {name}");
+                        }
+                    }
+                }
+            }
+            HarnessEvent::Notice { text, .. } => {
+                eprintln!("[entropy] {text}");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct JsonlStats {
+    steps: usize,
+    tool_calls: usize,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    cached_tokens: u64,
+    cache_write_tokens: u64,
+    first_prompt_tokens: Option<u64>,
+    peak_prompt_tokens: u64,
+    llm_ms: u64,
+    tool_ms: u64,
+    estimated_cost_usd: Option<f64>,
+}
+
+pub(crate) struct JsonlSink {
+    stats: std::sync::Mutex<JsonlStats>,
+    writer: std::sync::Mutex<Box<dyn Write + Send>>,
+}
+
+impl JsonlSink {
+    fn stdout() -> Self {
+        Self::with_writer(Box::new(io::stdout()))
+    }
+
+    pub(crate) fn with_writer(writer: Box<dyn Write + Send>) -> Self {
+        Self {
+            stats: std::sync::Mutex::new(JsonlStats::default()),
+            writer: std::sync::Mutex::new(writer),
+        }
+    }
+
+    fn write_json_line(&self, value: &serde_json::Value) {
+        if let Ok(line) = serde_json::to_string(value)
+            && let Ok(mut w) = self.writer.lock()
+        {
+            let _ = writeln!(w, "{line}");
+            let _ = w.flush();
+        }
+    }
+
+    pub(crate) fn emit_summary(
+        &self,
+        chat_id: &str,
+        connection: &connect::Connection,
+        elapsed: Duration,
+        error: Option<&str>,
+    ) {
+        let stats = self.stats.lock().unwrap();
+        let cache_hit_pct = if stats.prompt_tokens > 0 && stats.cached_tokens > 0 {
+            Some(
+                ((stats.cached_tokens.min(stats.prompt_tokens) as f64 / stats.prompt_tokens as f64)
+                    * 100.0)
+                    .round() as u64,
+            )
+        } else {
+            None
+        };
+        let tokens_per_sec = if stats.completion_tokens > 0 && stats.llm_ms > 0 {
+            Some(((stats.completion_tokens as f64) / (stats.llm_ms as f64 / 1_000.0) * 10.0).round() / 10.0)
+        } else {
+            None
+        };
+        let summary = serde_json::json!({
+            "type": "summary",
+            "chat": chat_id,
+            "model": connection.model,
+            "wire": connection.wire.label(),
+            "context_window": connection.context_window,
+            "steps": stats.steps,
+            "tool_calls": stats.tool_calls,
+            "first_prompt_tokens": stats.first_prompt_tokens,
+            "peak_prompt_tokens": stats.peak_prompt_tokens,
+            "prompt_tokens": stats.prompt_tokens,
+            "completion_tokens": stats.completion_tokens,
+            "total_tokens": stats.total_tokens,
+            "cached_tokens": stats.cached_tokens,
+            "cache_write_tokens": stats.cache_write_tokens,
+            "cache_hit_pct": cache_hit_pct,
+            "elapsed_ms": elapsed.as_millis() as u64,
+            "llm_ms": stats.llm_ms,
+            "tool_ms": stats.tool_ms,
+            "tokens_per_sec": tokens_per_sec,
+            "estimated_cost_usd": stats.estimated_cost_usd,
+            "ok": error.is_none(),
+            "error": error,
+        });
+        self.write_json_line(&summary);
+    }
+}
+
+impl EventSink for JsonlSink {
+    fn emit(&self, event: HarnessEvent) {
+        match &event {
+            // Skip high-frequency partial text deltas so JSONL traces stay clean & compact.
+            HarnessEvent::Delta { .. } => return,
+            HarnessEvent::Message { message, .. } => {
+                if message["role"].as_str() == Some("assistant") {
+                    let mut stats = self.stats.lock().unwrap();
+                    stats.steps += 1;
+                    if let Some(calls) = message["tool_calls"].as_array() {
+                        stats.tool_calls += calls.len();
+                    }
+                }
+            }
+            HarnessEvent::Usage {
+                used,
+                prompt,
+                completion,
+                cached,
+                cache_write,
+                estimated,
+                ..
+            } if !*estimated => {
+                let mut stats = self.stats.lock().unwrap();
+                let p = if *prompt > 0 { *prompt } else { *used };
+                if stats.first_prompt_tokens.is_none() && p > 0 {
+                    stats.first_prompt_tokens = Some(p);
+                }
+                stats.peak_prompt_tokens = stats.peak_prompt_tokens.max(p);
+                stats.prompt_tokens = stats.prompt_tokens.saturating_add(p);
+                stats.completion_tokens = stats.completion_tokens.saturating_add(*completion);
+                stats.total_tokens = stats.total_tokens.saturating_add(*used);
+                stats.cached_tokens = stats.cached_tokens.saturating_add(*cached);
+                stats.cache_write_tokens = stats.cache_write_tokens.saturating_add(*cache_write);
+            }
+            HarnessEvent::Metrics { metrics, .. } => {
+                let mut stats = self.stats.lock().unwrap();
+                stats.llm_ms = stats.llm_ms.saturating_add(metrics.llm_ms);
+                stats.tool_ms = stats.tool_ms.saturating_add(metrics.tool_ms);
+                if let Some(cost) = metrics.estimated_cost_usd {
+                    stats.estimated_cost_usd = Some(stats.estimated_cost_usd.unwrap_or(0.0) + cost);
+                }
+            }
+            _ => {}
+        }
+        if let Ok(val) = serde_json::to_value(&event) {
+            self.write_json_line(&val);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_headless(
+    workspace_root: PathBuf,
+    store: ChatStore,
+    connection: connect::Connection,
+    config: EntropyConfig,
+    approvals: ApprovalPolicy,
+    capabilities: WorkspaceCapabilities,
+    mut chat: Chat,
+    prompt_text: String,
+    images: Vec<ImageAttachment>,
+    output: OutputFormat,
+    max_steps: usize,
+) -> anyhow::Result<()> {
+    let started_at = Instant::now();
+    if !connection.is_ready() {
+        bail!(
+            "{}",
+            connection
+                .startup_warning
+                .unwrap_or_else(|| "No model configured. Pass --url and --model.".into())
+        );
+    }
+    let mcp = if !config.mcp.is_empty() {
+        Some(Arc::new(McpManager::connect_all(&config.mcp, &workspace_root).await))
+    } else {
+        None
+    };
+
+    let sessions = Arc::new(SessionManager::new());
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, &chat.project)?;
+    chat.messages
+        .push(build_user_message(&prompt_text, &images, None));
+    store.save(&mut chat)?;
+
+    let project_name = workspace_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace")
+        .to_string();
+    let project_id = chat.project.clone();
+    let lsp_auto = entropy::is_lsp_post_edit_mode(config.post_edit_check.as_deref());
+    let lsp = if lsp_auto || !config.lsp.is_empty() {
+        let mgr = LspManager::new(&workspace_root, config.lsp.clone(), lsp_auto);
+        mgr.is_active().then(|| Arc::new(mgr))
+    } else {
+        None
+    };
+    let mut cfg = build_turn_config(
+        &project_name,
+        &project_id,
+        &workspace_root,
+        store,
+        &connection,
+        &config,
+        config.post_edit_check.as_deref(),
+        mcp,
+        lsp,
+        approvals,
+        config.sandbox_mode().unwrap_or(SandboxMode::Off),
+        capabilities,
+        Some(sessions.clone()),
+        None,
+        None,
+        true,
+    )?;
+    cfg.max_steps = max_steps;
+
+    let jsonl_sink = (output == OutputFormat::Jsonl).then(|| Arc::new(JsonlSink::stdout()));
+    let sink: Arc<dyn EventSink> = match &jsonl_sink {
+        Some(js) => js.clone(),
+        None => Arc::new(StdoutSink),
+    };
+
+    let res = run_turn(
+        &sessions,
+        sink,
+        cfg,
+        &mut chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    )
+    .await;
+    sessions.end_turn(&chat.id);
+    if let Some(js) = &jsonl_sink {
+        let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));
+        js.emit_summary(&chat.id, &connection, started_at.elapsed(), err_msg.as_deref());
+    }
+    io::stdout().flush().ok();
+    res
+}

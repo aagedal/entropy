@@ -1,0 +1,278 @@
+//! Active turn registry, cancellation, mid-turn steering/follow-ups, and tool approval state.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use anyhow::bail;
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::tools::FileReadTracker;
+use super::{EventSink, HarnessEvent, ToolCall};
+
+struct RunningTurn {
+    project: String,
+    started_at: Instant,
+    stop: watch::Sender<bool>,
+    steer_tx: mpsc::UnboundedSender<Value>,
+    follow_up_tx: mpsc::UnboundedSender<Value>,
+}
+
+struct PendingApprovalEntry {
+    chat: String,
+    call: ToolCall,
+    tx: oneshot::Sender<bool>,
+}
+
+/// Manages active turns, cancellation, Pi-style mid-turn steering, queued follow-ups,
+/// per-subagent cancellation, and tool approvals (including dynamic session allowlists).
+#[derive(Default)]
+pub struct SessionManager {
+    running: Mutex<HashMap<String, RunningTurn>>,
+    deleted: Mutex<HashSet<String>>,
+    approvals: Mutex<HashMap<String, PendingApprovalEntry>>,
+    subagent_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    session_allow_prefixes: Mutex<Vec<String>>,
+    session_allow_tools: Mutex<Vec<String>>,
+    session_auto_allow: Mutex<bool>,
+    file_tracker: Arc<FileReadTracker>,
+}
+
+impl SessionManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn busy(&self, chat: &str) -> bool {
+        self.running.lock().unwrap().contains_key(chat)
+    }
+
+    pub fn busy_since(&self, chat: &str) -> Option<Instant> {
+        self.running.lock().unwrap().get(chat).map(|turn| turn.started_at)
+    }
+
+    /// Registers a new running turn and returns `(stop_rx, steer_rx, follow_up_rx)`.
+    pub fn begin_turn(
+        &self,
+        chat_id: &str,
+        project_id: &str,
+    ) -> anyhow::Result<(
+        watch::Receiver<bool>,
+        mpsc::UnboundedReceiver<Value>,
+        mpsc::UnboundedReceiver<Value>,
+    )> {
+        let (stop, stop_rx) = watch::channel(false);
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        let (follow_up_tx, follow_up_rx) = mpsc::unbounded_channel();
+        {
+            let mut running = self.running.lock().unwrap();
+            if running.contains_key(chat_id) {
+                bail!("The agent is still working on this chat.");
+            }
+            running.insert(
+                chat_id.to_string(),
+                RunningTurn {
+                    project: project_id.to_string(),
+                    started_at: Instant::now(),
+                    stop,
+                    steer_tx,
+                    follow_up_tx,
+                },
+            );
+        }
+        self.deleted.lock().unwrap().remove(chat_id);
+        Ok((stop_rx, steer_rx, follow_up_rx))
+    }
+
+    pub fn end_turn(&self, chat_id: &str) {
+        self.running.lock().unwrap().remove(chat_id);
+        self.deleted.lock().unwrap().remove(chat_id);
+    }
+
+    /// Queues a steering user message into an already-running turn (Pi-style steering).
+    /// Steering messages are checked between tool calls in a batch and skip remaining unexecuted calls.
+    /// Returns `true` if the chat was running and accepted the steering message.
+    pub fn steer(&self, chat_id: &str, message: Value) -> bool {
+        let running = self.running.lock().unwrap();
+        if let Some(turn) = running.get(chat_id) {
+            turn.steer_tx.send(message).is_ok()
+        } else {
+            false
+        }
+    }
+
+    /// Queues a follow-up user message that is drained ONLY after the current turn finishes
+    /// its tool work (`reply.calls.is_empty()`).
+    pub fn follow_up(&self, chat_id: &str, message: Value) -> bool {
+        let running = self.running.lock().unwrap();
+        if let Some(turn) = running.get(chat_id) {
+            turn.follow_up_tx.send(message).is_ok()
+        } else {
+            false
+        }
+    }
+
+    /// Registers a per-subagent cancel token and returns its receiver.
+    pub fn register_subagent_cancel(&self, subagent_id: &str) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.subagent_cancels
+            .lock()
+            .unwrap()
+            .insert(subagent_id.to_string(), tx);
+        rx
+    }
+
+    /// Cancels an individual running sub-agent without stopping the parent turn.
+    pub fn cancel_subagent(&self, subagent_id: &str) -> bool {
+        if let Some(tx) = self.subagent_cancels.lock().unwrap().get(subagent_id) {
+            tx.send(true).is_ok()
+        } else {
+            false
+        }
+    }
+
+    /// Unregisters a completed/cancelled sub-agent cancel token.
+    pub fn unregister_subagent_cancel(&self, subagent_id: &str) {
+        self.subagent_cancels.lock().unwrap().remove(subagent_id);
+    }
+
+    pub fn stop(&self, chat: &str) {
+        if let Some(turn) = self.running.lock().unwrap().get(chat) {
+            let _ = turn.stop.send(true);
+        }
+    }
+
+    pub fn stop_and_delete(&self, chat: &str) {
+        let running = self.running.lock().unwrap();
+        if let Some(turn) = running.get(chat) {
+            self.deleted.lock().unwrap().insert(chat.to_string());
+            let _ = turn.stop.send(true);
+        }
+    }
+
+    pub fn stop_project(&self, project: &str) {
+        let running = self.running.lock().unwrap();
+        let mut deleted = self.deleted.lock().unwrap();
+        for (chat, turn) in running.iter() {
+            if turn.project == project {
+                deleted.insert(chat.clone());
+                let _ = turn.stop.send(true);
+            }
+        }
+    }
+
+    pub fn stop_all(&self) {
+        for turn in self.running.lock().unwrap().values() {
+            let _ = turn.stop.send(true);
+        }
+    }
+
+    pub fn is_deleted(&self, chat: &str) -> bool {
+        self.deleted.lock().unwrap().contains(chat)
+    }
+
+    pub fn answer(&self, chat: &str, call: &str, allow: bool) {
+        if let Some(entry) = self.approvals.lock().unwrap().remove(&format!("{chat}:{call}")) {
+            let _ = entry.tx.send(allow);
+        }
+    }
+
+    /// Returns any tool calls currently awaiting interactive approval for `chat`.
+    pub fn pending_approvals(&self, chat: &str) -> Vec<ToolCall> {
+        self.approvals
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.chat == chat)
+            .map(|entry| entry.call.clone())
+            .collect()
+    }
+
+    /// Grants a session-scoped `bash` command prefix override (e.g. `"cargo fmt"`, `"git add"`).
+    /// Takes effect immediately for remaining calls in the current turn and future turns.
+    pub fn allow_command_prefix(&self, prefix: impl Into<String>) {
+        let prefix = prefix.into().trim().to_string();
+        if prefix.is_empty() {
+            return;
+        }
+        let mut guard = self.session_allow_prefixes.lock().unwrap();
+        if !guard.contains(&prefix) {
+            guard.push(prefix);
+        }
+    }
+
+    /// Grants a session-scoped override for a specific non-bash tool name (e.g. an MCP/custom tool).
+    pub fn allow_tool(&self, tool_name: impl Into<String>) {
+        let name = tool_name.into().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let mut guard = self.session_allow_tools.lock().unwrap();
+        if !guard.contains(&name) {
+            guard.push(name);
+        }
+    }
+
+    /// Enables or disables immediate session-wide auto-allow (e.g. when pressing `[a]` mid-turn).
+    /// Hard safety deny rules in [`ApprovalRules`] still apply.
+    pub fn set_auto_allow_session(&self, enabled: bool) {
+        *self.session_auto_allow.lock().unwrap() = enabled;
+    }
+
+    pub fn is_auto_allow_session(&self) -> bool {
+        *self.session_auto_allow.lock().unwrap()
+    }
+
+    pub fn session_allowed_prefixes(&self) -> Vec<String> {
+        self.session_allow_prefixes.lock().unwrap().clone()
+    }
+
+    pub fn session_allowed_tools(&self) -> Vec<String> {
+        self.session_allow_tools.lock().unwrap().clone()
+    }
+
+    /// Clears all session-scoped command prefixes, tool overrides, and session auto-allow.
+    pub fn clear_session_approvals(&self) {
+        self.session_allow_prefixes.lock().unwrap().clear();
+        self.session_allow_tools.lock().unwrap().clear();
+        *self.session_auto_allow.lock().unwrap() = false;
+    }
+
+    /// Returns the shared session [`FileReadTracker`] for cross-turn stale-file detection.
+    pub fn file_tracker(&self) -> Arc<FileReadTracker> {
+        self.file_tracker.clone()
+    }
+
+    pub(super) async fn wait_approval(
+        &self,
+        sink: &dyn EventSink,
+        chat: &str,
+        call: &ToolCall,
+        stopped: &mut watch::Receiver<bool>,
+    ) -> bool {
+        let (answer, answered) = oneshot::channel();
+        let key = format!("{chat}:{}", call.id);
+        self.approvals.lock().unwrap().insert(
+            key.clone(),
+            PendingApprovalEntry {
+                chat: chat.to_string(),
+                call: call.clone(),
+                tx: answer,
+            },
+        );
+        sink.emit(HarnessEvent::Approval {
+            chat: chat.to_string(),
+            call: call.id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        });
+        let allowed = tokio::select! {
+            answer = answered => answer.unwrap_or(false),
+            _ = stopped.wait_for(|s| *s) => false,
+        };
+        self.approvals.lock().unwrap().remove(&key);
+        allowed
+    }
+}
+

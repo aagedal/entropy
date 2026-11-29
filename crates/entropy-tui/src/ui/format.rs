@@ -1,0 +1,219 @@
+//! Text sanitization, wrapping, truncation, and tool/token formatting helpers for the TUI.
+
+use serde_json::Value;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::state::truncate_inline;
+
+pub(super) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
+    let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
+    match name {
+        "read" => {
+            let path = args["path"].as_str().unwrap_or("");
+            match (args["start_line"].as_u64(), args["end_line"].as_u64()) {
+                (Some(s), Some(e)) => format!("{path}:{s}-{e}"),
+                (Some(s), None) => format!("{path}:{s}+"),
+                _ => path.to_string(),
+            }
+        }
+        "write" | "edit" => args["path"].as_str().unwrap_or("").to_string(),
+        "glob" => args["pattern"].as_str().unwrap_or("").to_string(),
+        "grep" => {
+            let pat = args["pattern"].as_str().unwrap_or("");
+            if let Some(p) = args["path"].as_str().filter(|s| !s.is_empty()) {
+                format!("/{pat}/ in {p}")
+            } else {
+                format!("/{pat}/")
+            }
+        }
+        "bash" => truncate_inline(args["command"].as_str().unwrap_or(""), 90),
+        "subagent" => {
+            let role = args["role"].as_str().unwrap_or("Explore");
+            let desc = args["description"].as_str().unwrap_or("");
+            format!("[{role}] {desc}")
+        }
+        _ => truncate_inline(raw_args, 80),
+    }
+}
+
+pub(super) fn extract_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|p| {
+                !p.get("entropy_meta").and_then(Value::as_bool).unwrap_or(false)
+                    && !p.get("superviser_meta").and_then(Value::as_bool).unwrap_or(false)
+            })
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+pub(super) fn extract_image_names(content: &Value) -> Vec<String> {
+    let Some(parts) = content.as_array() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        if matches!(
+            part.get("type").and_then(Value::as_str),
+            Some("image_url" | "input_image" | "image")
+        ) {
+            let name = part
+                .get("entropy_image_name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("image-{}", idx + 1));
+            names.push(name);
+        }
+    }
+    names
+}
+
+pub(super) fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000 {
+        format!("{:.1}k", (n as f64) / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+pub(super) fn fmt_relative_age(now_secs: u64, ts_secs: u64) -> String {
+    let diff = now_secs.saturating_sub(ts_secs);
+    if diff < 60 {
+        "now".into()
+    } else if diff < 3_600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3_600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
+/// Strips ANSI escape sequences, expands tabs to spaces, and removes control chars on one line
+/// so `ratatui`'s cell buffer never desynchronizes from the terminal emulator during scrolling.
+pub(super) fn sanitize_terminal_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => {
+                // Skip CSI (`ESC [ ... <final>`) or OSC (`ESC ] ... BEL/ST`) or single escape byte.
+                match chars.peek().copied() {
+                    Some('[') => {
+                        chars.next();
+                        for c in chars.by_ref() {
+                            if ('@'..='~').contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        while let Some(c) = chars.next() {
+                            if c == '\x07' {
+                                break;
+                            }
+                            if c == '\x1b' && chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        chars.next();
+                    }
+                    None => {}
+                }
+            }
+            '\t' => out.push_str("  "),
+            '\r' | '\n' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Sanitizes multi-line text while preserving `\n` line breaks.
+pub(super) fn sanitize_terminal_multiline(s: &str) -> String {
+    s.split('\n')
+        .map(sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Truncates `s` to fit within `max_width` terminal display columns.
+pub(super) fn truncate_display(s: &str, max_width: usize) -> String {
+    let clean = sanitize_terminal_text(s);
+    if max_width == 0 {
+        return String::new();
+    }
+    if clean.width() <= max_width {
+        return clean;
+    }
+    let limit = max_width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in clean.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Display-width-aware word wrapper so rounded bubbles never overflow or misalign.
+pub(super) fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
+    let clean = sanitize_terminal_multiline(text);
+    let max_w = max_width.max(8);
+    let mut lines = Vec::new();
+    for para in clean.split('\n') {
+        if para.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_w = 0usize;
+        for word in para.split_inclusive(char::is_whitespace) {
+            let word_w = word.width();
+            if !current.is_empty() && current_w + word_w > max_w {
+                lines.push(current.trim_end().to_string());
+                current.clear();
+                current_w = 0;
+            }
+            if word.trim_end().width() > max_w {
+                // Hard-wrap very long unbroken tokens (URLs, paths, hashes).
+                for ch in word.chars() {
+                    let cw = ch.width().unwrap_or(0);
+                    if current_w + cw > max_w && !current.is_empty() {
+                        lines.push(current.trim_end().to_string());
+                        current.clear();
+                        current_w = 0;
+                    }
+                    current.push(ch);
+                    current_w += cw;
+                }
+            } else {
+                current.push_str(word);
+                current_w += word_w;
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current.trim_end().to_string());
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
