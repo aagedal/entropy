@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::chat::{Chat, ChatStore};
-use crate::context::{self, ContextBudget, PruneState};
+use crate::context::{self, ContextBudget};
+use crate::models::ReasoningEffort;
 use crate::tools::{
     Kind, OutputCallback, ToolProvider, Workspace, inline_output_cap, kind, offload_if_large,
 };
@@ -65,7 +66,15 @@ pub enum HarnessEvent {
     /// A tool call waits for user approval.
     Approval { chat: String, call: String, name: String, arguments: String },
     /// Current context usage for the chat (real server tokens when available, else estimate).
-    Usage { chat: String, used: u64, size: u64 },
+    Usage {
+        chat: String,
+        used: u64,
+        size: u64,
+        #[serde(default)]
+        cached: u64,
+        #[serde(default)]
+        cache_write: u64,
+    },
     /// Informational status notice (e.g. automatic compaction or mid-turn steering applied).
     Notice { chat: String, text: String },
     /// Turn started or ended.
@@ -124,9 +133,27 @@ pub struct ModelEndpoint {
     pub api_key: String,
     pub model: String,
     pub context_window: u64,
+    /// Optional reasoning/thinking effort override (`Auto` leaves server defaults untouched).
+    pub reasoning_effort: ReasoningEffort,
 }
 
 impl ModelEndpoint {
+    /// Creates an endpoint with default (`Auto`) reasoning effort.
+    pub fn new(
+        completions_url: impl Into<String>,
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+        context_window: u64,
+    ) -> Self {
+        Self {
+            completions_url: completions_url.into(),
+            api_key: api_key.into(),
+            model: model.into(),
+            context_window,
+            reasoning_effort: ReasoningEffort::Auto,
+        }
+    }
+
     /// Returns the wire protocol implied by `completions_url`.
     pub fn wire_protocol(&self) -> crate::models::WireProtocol {
         crate::models::WireProtocol::from_endpoint_url(&self.completions_url)
@@ -407,11 +434,11 @@ pub async fn run_turn(
         tools.extend(provider.definitions());
     }
     let system = json!({ "role": "system", "content": cfg.system_prompt });
-    let client = reqwest::Client::new();
+    let client = crate::wire::http_client();
+    let wire = cfg.endpoint.wire_protocol();
     let budget = ContextBudget::for_window(cfg.endpoint.context_window);
     let inline_cap = inline_output_cap(cfg.endpoint.context_window);
     let mut last_reported_prompt_tokens: Option<u64> = None;
-    let mut prune_state = PruneState::default();
     let mut doom_guard = DoomLoopGuard::default();
 
     for _ in 0..cfg.max_steps {
@@ -423,7 +450,7 @@ pub async fn run_turn(
         drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
 
         // Check context usage and auto-compact if crossing the compaction threshold.
-        let mut active = context::active_messages(chat);
+        let mut active = context::active_messages_for_wire(chat, wire);
         let est_before = context::estimate_request_tokens(&system, &active, &tools);
         let effective_used = last_reported_prompt_tokens.map_or(est_before, |r| r.max(est_before));
 
@@ -432,11 +459,10 @@ pub async fn run_turn(
             && let Ok(summary) = run_compaction_summary(&client, &cfg.endpoint, chat, split).await
         {
             chat.set_compaction(split, summary);
-            prune_state.reset();
             if !sessions.is_deleted(&chat.id) {
                 cfg.store.save(chat)?;
             }
-            active = context::active_messages(chat);
+            active = context::active_messages_for_wire(chat, wire);
             let est_after = context::estimate_request_tokens(&system, &active, &tools);
             sink.emit(HarnessEvent::Notice {
                 chat: chat.id.clone(),
@@ -448,16 +474,27 @@ pub async fn run_turn(
             });
         }
 
-        // Stage 1 KV-cache-friendly discrete pruning epochs with hysteresis.
-        let prune_report =
-            context::apply_pruning_epoch(&system, &mut active, &tools, &budget, &mut prune_state);
+        // Stage 1 KV-cache-friendly discrete pruning epochs with hysteresis, persisted on `chat`
+        // so prefixes remain byte-for-byte identical across consecutive user turns.
+        let prune_report = context::apply_pruning_epoch(
+            &system,
+            &mut active,
+            &tools,
+            &budget,
+            &mut chat.prune_state,
+        );
         let est_now = context::estimate_request_tokens(&system, &active, &tools);
         sink.emit(HarnessEvent::Usage {
             chat: chat.id.clone(),
             used: est_now,
             size: budget.context_window,
+            cached: 0,
+            cache_write: 0,
         });
         if prune_report.epoch_triggered {
+            if !sessions.is_deleted(&chat.id) {
+                let _ = cfg.store.save(chat);
+            }
             tracing::debug!(
                 chat = %chat.id,
                 epoch = prune_report.epoch,
@@ -467,26 +504,112 @@ pub async fn run_turn(
             );
         }
 
-        let chat_id_for_delta = chat.id.clone();
-        let sink_for_delta = sink.clone();
-        let mut emit_delta = |content: &str, reasoning: &str| {
-            sink_for_delta.emit(HarnessEvent::Delta {
-                chat: chat_id_for_delta.clone(),
-                content: content.to_string(),
-                reasoning: reasoning.to_string(),
-            });
-        };
-        let reply = tokio::select! {
-            reply = crate::wire::stream_chat(
-                &client,
-                &cfg.endpoint,
-                &cfg.system_prompt,
-                &active,
-                &tools,
-                DELTA_EVERY,
-                Some(&mut emit_delta),
-            ) => reply?,
-            _ = stopped.wait_for(|s| *s) => return Ok(()),
+        let reply = {
+            let mut overflow_recovered = false;
+            loop {
+                let chat_id_for_delta = chat.id.clone();
+                let sink_for_delta = sink.clone();
+                let mut emit_delta = |content: &str, reasoning: &str| {
+                    sink_for_delta.emit(HarnessEvent::Delta {
+                        chat: chat_id_for_delta.clone(),
+                        content: content.to_string(),
+                        reasoning: reasoning.to_string(),
+                    });
+                };
+                let chat_id_for_retry = chat.id.clone();
+                let sink_for_retry = sink.clone();
+                let mut emit_retry = |attempt: usize, max: usize, delay: Duration, reason: &str| {
+                    sink_for_retry.emit(HarnessEvent::Notice {
+                        chat: chat_id_for_retry.clone(),
+                        text: format!(
+                            "Model server {reason}; retrying in {:.1}s ({attempt}/{max})…",
+                            delay.as_secs_f32()
+                        ),
+                    });
+                };
+                let result = tokio::select! {
+                    r = crate::wire::stream_chat_with_options(
+                        &client,
+                        &cfg.endpoint,
+                        &cfg.system_prompt,
+                        &active,
+                        &tools,
+                        DELTA_EVERY,
+                        crate::wire::StreamOptions::default(),
+                        Some(&mut emit_delta),
+                        Some(&mut emit_retry),
+                    ) => r,
+                    _ = stopped.wait_for(|s| *s) => return Ok(()),
+                };
+
+                match result {
+                    Ok(reply) => break reply,
+                    Err(err) if !overflow_recovered && crate::wire::is_context_overflow_error(&err) => {
+                        overflow_recovered = true;
+                        // 1. Try aggressive Stage 1 pruning first (zero LLM calls).
+                        let pruned = context::emergency_prune_tool_outputs(
+                            &mut active,
+                            &mut chat.prune_state,
+                        );
+                        if pruned > 0 {
+                            if !sessions.is_deleted(&chat.id) {
+                                let _ = cfg.store.save(chat);
+                            }
+                            let est_recovered =
+                                context::estimate_request_tokens(&system, &active, &tools);
+                            sink.emit(HarnessEvent::Usage {
+                                chat: chat.id.clone(),
+                                used: est_recovered,
+                                size: budget.context_window,
+                                cached: 0,
+                                cache_write: 0,
+                            });
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: format!(
+                                    "Server context limit hit; pruned {pruned} older tool output{} and retrying…",
+                                    if pruned == 1 { "" } else { "s" }
+                                ),
+                            });
+                            continue;
+                        }
+                        // 2. Otherwise force an emergency Stage 2 compaction (with deterministic fallback).
+                        if let Some(split) = context::compaction_split_index(chat, 2) {
+                            let summary =
+                                match run_compaction_summary(&client, &cfg.endpoint, chat, split)
+                                    .await
+                                {
+                                    Ok(s) => s,
+                                    Err(_) => context::fallback_extractive_summary(chat, split),
+                                };
+                            chat.set_compaction(split, summary);
+                            if !sessions.is_deleted(&chat.id) {
+                                let _ = cfg.store.save(chat);
+                            }
+                            active = context::active_messages_for_wire(chat, wire);
+                            let est_recovered =
+                                context::estimate_request_tokens(&system, &active, &tools);
+                            sink.emit(HarnessEvent::Usage {
+                                chat: chat.id.clone(),
+                                used: est_recovered,
+                                size: budget.context_window,
+                                cached: 0,
+                                cache_write: 0,
+                            });
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: format!(
+                                    "Server context limit hit; compacted earlier turns (~{}k tok) and retrying…",
+                                    est_recovered.div_ceil(1_000)
+                                ),
+                            });
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
         };
 
         if let Some(usage) = reply.usage {
@@ -495,6 +618,8 @@ pub async fn run_turn(
                 chat: chat.id.clone(),
                 used: usage.total_tokens,
                 size: budget.context_window,
+                cached: usage.cached_tokens,
+                cache_write: usage.cache_write_tokens,
             });
         } else {
             last_reported_prompt_tokens = None;
@@ -503,6 +628,11 @@ pub async fn run_turn(
         let mut message = json!({ "role": "assistant", "content": reply.content });
         if !reply.reasoning.is_empty() {
             message["reasoning"] = json!(reply.reasoning);
+        }
+        if let Some(sig) = &reply.reasoning_signature
+            && !sig.is_empty()
+        {
+            message["reasoning_signature"] = json!(sig);
         }
         if !reply.calls.is_empty() {
             message["tool_calls"] = json!(
@@ -742,7 +872,7 @@ pub async fn compact_chat(
     let Some(split) = context::compaction_split_index(chat, keep_recent_messages) else {
         return Ok(None);
     };
-    let client = reqwest::Client::new();
+    let client = crate::wire::http_client();
     let summary = run_compaction_summary(&client, endpoint, chat, split).await?;
     chat.set_compaction(split, summary.clone());
     store.save(chat)?;
@@ -804,17 +934,35 @@ fn append_and_save(
     store.save(chat)
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TokenUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    /// Prompt tokens served from provider prompt cache (`cached_tokens` / `cache_read_input_tokens`)
+    /// or local KV cache (`llama-server` `timings.cache_n`).
+    pub cached_tokens: u64,
+    /// Prompt tokens written into provider prompt cache (e.g. Anthropic `cache_creation_input_tokens`).
+    pub cache_write_tokens: u64,
+}
+
+impl TokenUsage {
+    /// Percentage of prompt tokens served from cache, when both prompt and cached tokens are known.
+    pub fn cache_hit_percent(&self) -> Option<u64> {
+        if self.prompt_tokens > 0 && self.cached_tokens > 0 {
+            Some(((self.cached_tokens.min(self.prompt_tokens) as f64 / self.prompt_tokens as f64) * 100.0).round() as u64)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct StreamReply {
     pub content: String,
     pub reasoning: String,
+    /// Optional cryptographic signature for Anthropic `thinking` blocks (required for multi-step tool turns).
+    pub reasoning_signature: Option<String>,
     pub calls: Vec<ToolCall>,
     pub usage: Option<TokenUsage>,
 }
@@ -855,6 +1003,17 @@ pub fn consume_sse_event(
         if let Some(usage) = value.get("usage").and_then(Value::as_object) {
             let prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
             let completion_tokens = usage.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let cached_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    value
+                        .get("timings")
+                        .and_then(|t| t.get("cache_n"))
+                        .and_then(Value::as_u64)
+                })
+                .unwrap_or_else(|| reply.usage.map_or(0, |u| u.cached_tokens));
             let total_tokens = usage
                 .get("total_tokens")
                 .and_then(Value::as_u64)
@@ -864,7 +1023,39 @@ pub fn consume_sse_event(
                     prompt_tokens,
                     completion_tokens,
                     total_tokens,
+                    cached_tokens,
+                    cache_write_tokens: 0,
                 });
+            }
+        } else if let Some(cache_n) = value
+            .get("timings")
+            .and_then(|t| t.get("cache_n"))
+            .and_then(Value::as_u64)
+            && cache_n > 0
+        {
+            if let Some(u) = reply.usage.as_mut() {
+                u.cached_tokens = cache_n;
+            } else {
+                let prompt_n = value
+                    .get("timings")
+                    .and_then(|t| t.get("prompt_n"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let pred_n = value
+                    .get("timings")
+                    .and_then(|t| t.get("predicted_n"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let prompt_tokens = cache_n + prompt_n;
+                if prompt_tokens + pred_n > 0 {
+                    reply.usage = Some(TokenUsage {
+                        prompt_tokens,
+                        completion_tokens: pred_n,
+                        total_tokens: prompt_tokens + pred_n,
+                        cached_tokens: cache_n,
+                        cache_write_tokens: 0,
+                    });
+                }
             }
         }
         read_delta(&value["choices"][0]["delta"], reply, calls);
@@ -1081,12 +1272,7 @@ mod tests {
         .unwrap();
         let cfg = TurnConfig {
             store,
-            endpoint: ModelEndpoint {
-                completions_url: url,
-                api_key: String::new(),
-                model: "test".into(),
-                context_window: 32_768,
-            },
+            endpoint: ModelEndpoint::new(url, "", "test", 32_768),
             system_prompt: "sys".into(),
             workspace: ws,
             approvals: ApprovalPolicy::Never,
@@ -1187,12 +1373,7 @@ mod tests {
         .unwrap();
         let cfg = TurnConfig {
             store,
-            endpoint: ModelEndpoint {
-                completions_url: url,
-                api_key: String::new(),
-                model: "test".into(),
-                context_window: 32_768,
-            },
+            endpoint: ModelEndpoint::new(url, "", "test", 32_768),
             system_prompt: "sys".into(),
             workspace: ws,
             approvals: ApprovalPolicy::Never,
@@ -1260,5 +1441,152 @@ mod tests {
             consume_sse_event(&buffer, &mut reply, &mut calls).unwrap();
         }
         assert_eq!(reply.content, "café — done!");
+    }
+
+    #[test]
+    fn captures_cached_tokens_from_openai_and_llamacpp_timings() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let openai_ev = br#"data: {"choices":[],"usage":{"prompt_tokens":2000,"completion_tokens":100,"total_tokens":2100,"prompt_tokens_details":{"cached_tokens":1600}}}"#;
+        consume_sse_event(openai_ev, &mut reply, &mut calls).unwrap();
+        let u = reply.usage.unwrap();
+        assert_eq!(u.cached_tokens, 1600);
+        assert_eq!(u.cache_hit_percent(), Some(80));
+
+        let mut llama_reply = StreamReply::default();
+        let llama_ev = br#"data: {"choices":[],"timings":{"cache_n":900,"prompt_n":100,"predicted_n":40}}"#;
+        consume_sse_event(llama_ev, &mut llama_reply, &mut calls).unwrap();
+        let lu = llama_reply.usage.unwrap();
+        assert_eq!(lu.prompt_tokens, 1000);
+        assert_eq!(lu.cached_tokens, 900);
+        assert_eq!(lu.cache_hit_percent(), Some(90));
+    }
+
+    #[tokio::test]
+    async fn recovers_from_server_context_overflow_and_persists_prune_state() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("entropy-overflow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_clone = captured_bodies.clone();
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                if let Some(end) = header_end {
+                    let body = String::from_utf8_lossy(&raw[end..]).into_owned();
+                    captured_clone.lock().unwrap().push(body);
+                }
+                let http = if attempt == 0 {
+                    let body = r#"{"error":{"message":"request exceeds the available context size (n_ctx=8192)"}}"#;
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered after pruning.\"}}]}\n\ndata: [DONE]\n\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(http.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let store = ChatStore::at(dir.join("chats"));
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "inspect"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "t1", "content": "big line\n".repeat(400)}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "t2", "content": "recent small"}),
+            json!({"role": "user", "content": "continue"}),
+        ];
+        store.save(&mut chat).unwrap();
+
+        let sessions = SessionManager::new();
+        let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+        let ws = Workspace::new(
+            &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+            None,
+            true,
+        )
+        .unwrap();
+        let cfg = TurnConfig {
+            store: store.clone(),
+            endpoint: ModelEndpoint::new(
+                format!("http://{addr}/v1/chat/completions"),
+                "",
+                "local",
+                65_536,
+            ),
+            system_prompt: "sys".into(),
+            workspace: ws,
+            approvals: ApprovalPolicy::Never,
+            subagents: None,
+            extra_tools: Vec::new(),
+            max_steps: 5,
+        };
+
+        run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+            .await
+            .unwrap();
+        sessions.end_turn(&chat.id);
+
+        assert_eq!(
+            chat.messages.last().unwrap()["content"].as_str(),
+            Some("Recovered after pruning.")
+        );
+        // PruneState persisted on `chat` and on disk so the next turn reuses the pruned prefix!
+        assert_eq!(chat.prune_state.pruned_count(), 1);
+        let reloaded = store.load("p1", &chat.id).unwrap();
+        assert_eq!(reloaded.prune_state.pruned_count(), 1);
+        assert_eq!(reloaded.prune_state.epoch, 1);
+
+        let bodies = captured_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1].contains("Earlier tool output pruned"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,51 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Desired reasoning / thinking budget for models that support configurable thinking.
+///
+/// - [`ReasoningEffort::Auto`] leaves server/model defaults untouched (safest across all gateways).
+/// - [`ReasoningEffort::Off`] disables thinking tokens where supported (e.g. `reasoning_effort: "none"`
+///   and `chat_template_kwargs.enable_thinking = false` on local Qwen3/Gemma/DeepSeek servers).
+/// - [`ReasoningEffort::Low`] / [`ReasoningEffort::Medium`] / [`ReasoningEffort::High`] configure
+///   native thinking budgets across OpenAI Completions, Anthropic Messages, and OpenAI Responses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReasoningEffort {
+    #[default]
+    Auto,
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "off" | "none" | "false" | "0" | "disabled" => Some(Self::Off),
+            "low" | "min" | "minimal" => Some(Self::Low),
+            "medium" | "med" | "normal" => Some(Self::Medium),
+            "high" | "max" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn config_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        self.config_value()
+    }
+}
+
 /// Wire protocol used to talk to a model server or cloud API.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

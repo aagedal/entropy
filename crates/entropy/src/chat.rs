@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::context::PruneState;
+
 /// A saved conversation compaction checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Compaction {
@@ -56,6 +58,9 @@ pub struct Chat {
     /// Latest compaction checkpoint, if this chat was compacted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Compaction>,
+    /// Persistent Stage 1 pruning epoch state so KV-cache prefixes stay stable across turns.
+    #[serde(default, skip_serializing_if = "PruneState::is_empty")]
+    pub prune_state: PruneState,
     /// Parent chat id when forked from an earlier chat (Pi-style branching).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
@@ -221,6 +226,7 @@ impl Chat {
             updated: now,
             messages: Vec::new(),
             compaction: None,
+            prune_state: PruneState::default(),
             parent_id: None,
             forked_at: None,
             subagent: None,
@@ -269,6 +275,8 @@ impl Chat {
         {
             forked.compaction = Some(comp.clone());
         }
+        forked.prune_state = self.prune_state.clone();
+        forked.prune_state.retain_existing_calls(&forked.messages);
         if self.title != "New chat" {
             forked.title = format!("{} (branch)", self.title.trim_end_matches(" (branch)"));
         }
@@ -282,6 +290,7 @@ impl Chat {
             summary,
             created: now(),
         });
+        self.prune_state.reset();
     }
 
     /// Convenience wrappers matching the legacy `Chat::load`/`save`/`list`/`delete`/`delete_all` API
@@ -487,6 +496,40 @@ mod tests {
         assert_eq!(meta.role, "Explore");
         assert_eq!(meta.model, "qwen3-coder");
         assert!(store.find_child_by_call("p1", &parent.id, "call_1").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_state_persists_resets_on_compaction_and_trims_on_fork() {
+        let root = std::env::temp_dir().join(format!("entropy-prune-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::in_data_dir(&root);
+
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "one"}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "x".repeat(1000)}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "y".repeat(1000)}),
+            json!({"role": "tool", "tool_call_id": "c3", "content": "recent"}),
+        ];
+        let mut active = crate::context::active_messages(&chat);
+        let pruned = crate::context::emergency_prune_tool_outputs(&mut active, &mut chat.prune_state);
+        assert_eq!(pruned, 2);
+        store.save(&mut chat).unwrap();
+
+        let reloaded = store.load("p1", &chat.id).unwrap();
+        assert_eq!(reloaded.prune_state.pruned_count(), 2);
+        assert_eq!(reloaded.prune_state.epoch, 1);
+
+        // Forking before `c2` retains only `c1` in prune_state.
+        let forked = reloaded.fork(2);
+        assert_eq!(forked.prune_state.pruned_count(), 1);
+
+        // Compaction resets prune_state.
+        let mut compacted = reloaded;
+        compacted.set_compaction(2, "Summary".into());
+        assert!(compacted.prune_state.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

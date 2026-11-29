@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use entropy::{
-    EntropyConfig, ModelEndpoint, ModelInfo, WireProtocol, endpoint_url, find_provider_by_url,
-    find_provider_preset, infer_context_window, models,
+    EntropyConfig, ModelEndpoint, ModelInfo, ReasoningEffort, WireProtocol, endpoint_url,
+    find_provider_by_url, find_provider_preset, infer_context_window, models,
 };
 use tokio::sync::mpsc;
 
@@ -27,6 +27,7 @@ pub struct ConnectionSpec {
     pub api_key_env: Option<String>,
     pub model: Option<String>,
     pub context_window: Option<u64>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl ConnectionSpec {
@@ -40,6 +41,7 @@ impl ConnectionSpec {
         cli_api_key: Option<String>,
         cli_model: Option<String>,
         cli_context: Option<u64>,
+        cli_think: Option<ReasoningEffort>,
     ) -> Self {
         // Explicit `--url` (or `ENTROPY_BASE_URL` via clap) overrides profile/provider URL.
         if let Some(raw_url) = cli_url.filter(|s| !s.trim().is_empty()) {
@@ -74,6 +76,7 @@ impl ConnectionSpec {
                 api_key_env,
                 model,
                 context_window: cli_context.or(config.context_window),
+                reasoning_effort: cli_think.or(config.reasoning_effort),
             };
         }
 
@@ -133,6 +136,7 @@ impl ConnectionSpec {
             api_key_env,
             model,
             context_window,
+            reasoning_effort: cli_think.or(resolved.reasoning_effort),
         }
     }
 
@@ -172,6 +176,7 @@ impl ConnectionSpec {
                 key_override,
                 None,
                 None,
+                None,
             );
             spec.profile = Some(raw.to_string());
             return spec;
@@ -195,6 +200,7 @@ impl ConnectionSpec {
                 api_key_env,
                 model: preset.default_model.map(str::to_string),
                 context_window: None,
+                reasoning_effort: None,
             };
         }
 
@@ -224,6 +230,7 @@ impl ConnectionSpec {
             api_key_env,
             model: preset.and_then(|p| p.default_model.map(str::to_string)),
             context_window: None,
+            reasoning_effort: None,
         }
     }
 }
@@ -244,6 +251,8 @@ pub struct Connection {
     pub provider: Option<String>,
     /// Active wire protocol (`OpenAiCompletions`, `AnthropicMessages`, or `OpenAiResponses`).
     pub wire: WireProtocol,
+    /// Reasoning/thinking budget override (`Auto` leaves model/server defaults untouched).
+    pub reasoning_effort: ReasoningEffort,
     /// Environment variable name used for auth (kept so `/config save-project` never writes raw keys).
     pub api_key_env: Option<String>,
     /// Whether the last `/v1/models` probe reached this server.
@@ -282,6 +291,7 @@ impl Connection {
             profile: spec.profile.clone(),
             provider: spec.provider.clone(),
             wire: spec.wire.unwrap_or_default(),
+            reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
             api_key_env: spec.api_key_env.clone(),
             reachable: false,
             connecting: true,
@@ -295,6 +305,7 @@ impl Connection {
             api_key: self.api_key.clone(),
             model: self.model.clone(),
             context_window: self.context_window,
+            reasoning_effort: self.reasoning_effort,
         }
     }
 
@@ -336,6 +347,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             .wire
             .or_else(|| preset.map(|p| p.wire))
             .unwrap_or_default();
+        let reasoning_effort = spec.reasoning_effort.unwrap_or_default();
 
         // If a cloud provider preset needs an API key and none is set, return fast with a clear hint.
         if !is_local && api_key.trim().is_empty() && let Some(env_name) = &spec.api_key_env {
@@ -354,6 +366,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 profile: spec.profile,
                 provider: spec.provider,
                 wire,
+                reasoning_effort,
                 api_key_env: spec.api_key_env.clone(),
                 reachable: false,
                 connecting: false,
@@ -378,6 +391,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             spec.profile,
             spec.provider.or_else(|| preset.map(|p| p.id.to_string())),
             wire,
+            reasoning_effort,
             spec.api_key_env,
             timeout,
         )
@@ -460,6 +474,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 profile: spec.profile,
                 provider: Some((*prov_id).to_string()),
                 wire: WireProtocol::OpenAiCompletions,
+                reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
@@ -485,6 +500,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 profile: spec.profile,
                 provider: Some((*prov_id).to_string()),
                 wire: WireProtocol::OpenAiCompletions,
+                reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
@@ -506,6 +522,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         profile: spec.profile,
         provider: None,
         wire: WireProtocol::OpenAiCompletions,
+        reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
         api_key_env: None,
         reachable: false,
         connecting: false,
@@ -526,6 +543,7 @@ async fn finalize_connection(
     profile: Option<String>,
     provider: Option<String>,
     wire: WireProtocol,
+    reasoning_effort: ReasoningEffort,
     api_key_env: Option<String>,
     timeout: Duration,
 ) -> Connection {
@@ -558,6 +576,7 @@ async fn finalize_connection(
                 profile,
                 provider,
                 wire,
+                reasoning_effort,
                 api_key_env,
                 reachable: true,
                 connecting: false,
@@ -589,6 +608,7 @@ async fn finalize_connection(
                 profile,
                 provider,
                 wire,
+                reasoning_effort,
                 api_key_env,
                 reachable: false,
                 connecting: false,

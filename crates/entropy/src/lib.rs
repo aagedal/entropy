@@ -47,8 +47,8 @@ pub use engine::{
 pub use git::{CommitResult, GitSummary, PrDraft, PullRequestInfo, PushResult};
 pub use mcp::{LAZY_MCP_THRESHOLD, McpManager, McpServerStatus, McpToolInfo};
 pub use models::{
-    BUILTIN_PROVIDERS, ModelInfo, ProviderPreset, WireProtocol, completions_url, endpoint_url,
-    fetch_models, find_provider_by_url, find_provider_preset, infer_context_window,
+    BUILTIN_PROVIDERS, ModelInfo, ProviderPreset, ReasoningEffort, WireProtocol, completions_url,
+    endpoint_url, fetch_models, find_provider_by_url, find_provider_preset, infer_context_window,
     normalize_base_url,
 };
 pub use prompt::PromptConfig;
@@ -57,6 +57,10 @@ pub use skills::{Skill, SkillScope};
 pub use subagent::{
     DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentEvent, SubagentObserver,
     SubagentPersistence, SubagentRequest, run_subagent_loop, run_subagent_loop_with_options,
+};
+pub use wire::{
+    DEFAULT_STREAM_IDLE_TIMEOUT, StreamOptions, http_client, is_context_overflow_error,
+    repair_tool_arguments,
 };
 pub use tools::{
     CommandOutput, CommandRunner, CustomToolRegistry, Kind, LocalShellRunner, OutputCallback,
