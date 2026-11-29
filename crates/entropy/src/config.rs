@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::engine::ApprovalPolicy;
-use crate::models::{find_provider_preset, normalize_base_url};
+use crate::models::{WireProtocol, find_provider_preset, normalize_base_url};
+use crate::sandbox::SandboxMode;
 
 /// A named model/provider profile (`[profiles.<name>]` in `config.toml`).
 ///
@@ -25,6 +26,9 @@ pub struct ProfileConfig {
     /// `"deepseek"`, `"groq"`, `"ollama"`, `"llama-server"`, `"superviser"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`, `"openai-responses"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<WireProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,6 +47,7 @@ pub struct ProfileConfig {
 pub struct ResolvedEndpointConfig {
     pub profile: Option<String>,
     pub provider: Option<String>,
+    pub wire: Option<WireProtocol>,
     pub label: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
@@ -88,6 +93,9 @@ pub struct EntropyConfig {
     /// Active built-in provider preset (e.g. `"openai"`, `"anthropic"`, `"openrouter"`, `"gemini"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`, `"openai-responses"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<WireProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,6 +110,9 @@ pub struct EntropyConfig {
     /// `"commands"`, `"everything"`, or `"never"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<String>,
+    /// Built-in OS shell sandbox mode: `"off"`, `"workspace"`, or `"workspace-net"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +189,7 @@ impl EntropyConfig {
         if other.profile.is_some() || other.provider.is_some() {
             self.profile = None;
             self.provider = None;
+            self.wire = None;
             self.base_url = None;
             self.api_key = None;
             self.api_key_env = None;
@@ -189,6 +201,9 @@ impl EntropyConfig {
         }
         if other.provider.is_some() {
             self.provider = other.provider;
+        }
+        if other.wire.is_some() {
+            self.wire = other.wire;
         }
         if other.base_url.is_some() {
             self.base_url = other.base_url;
@@ -207,6 +222,9 @@ impl EntropyConfig {
         }
         if other.approvals.is_some() {
             self.approvals = other.approvals;
+        }
+        if other.sandbox.is_some() {
+            self.sandbox = other.sandbox;
         }
         if other.show_thinking.is_some() {
             self.show_thinking = other.show_thinking;
@@ -291,6 +309,9 @@ impl EntropyConfig {
         {
             apply_preset(&mut out, preset);
         }
+        if let Some(wire) = self.wire {
+            out.wire = Some(wire);
+        }
         if let Some(url) = self.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.base_url = Some(normalize_base_url(url));
         }
@@ -322,10 +343,15 @@ impl EntropyConfig {
             _ => None,
         }
     }
+
+    pub fn sandbox_mode(&self) -> Option<SandboxMode> {
+        self.sandbox.as_deref().and_then(SandboxMode::parse)
+    }
 }
 
 fn apply_preset(out: &mut ResolvedEndpointConfig, preset: &crate::models::ProviderPreset) {
     out.provider = Some(preset.id.to_string());
+    out.wire = Some(preset.wire);
     out.label = Some(preset.label.to_string());
     out.base_url = Some(preset.base_url.to_string());
     if let Some(env_name) = preset.api_key_env {
@@ -346,6 +372,9 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
         && let Some(preset) = find_provider_preset(prov_name)
     {
         apply_preset(out, preset);
+    }
+    if let Some(wire) = prof.wire {
+        out.wire = Some(wire);
     }
     if let Some(url) = prof.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         out.base_url = Some(normalize_base_url(url));

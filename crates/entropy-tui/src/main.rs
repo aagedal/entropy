@@ -25,9 +25,10 @@ use crossterm::terminal::{
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, CommandRunner, CustomToolRegistry,
     DefaultSubagentHandler, EntropyConfig, EventSink, HarnessEvent, ImageAttachment,
-    LocalShellRunner, MAX_STEPS, McpManager, PromptConfig, SessionManager, SubagentHandler,
-    SubagentPersistence, ToolProvider, TurnConfig, Workspace, WorkspaceFolder, build_user_message,
-    compact_chat, files, git, models, project_id_for_path, run_turn, skills,
+    LocalShellRunner, MAX_STEPS, McpManager, PromptConfig, SandboxMode, SandboxedShellRunner,
+    SessionManager, SubagentHandler, SubagentPersistence, ToolProvider, TurnConfig, Workspace,
+    WorkspaceFolder, build_user_message, compact_chat, files, git, models, project_id_for_path,
+    run_turn, skills,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -54,6 +55,23 @@ impl From<ApprovalArg> for ApprovalPolicy {
             ApprovalArg::Commands => ApprovalPolicy::Commands,
             ApprovalArg::Everything => ApprovalPolicy::Everything,
             ApprovalArg::Never => ApprovalPolicy::Never,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SandboxArg {
+    Off,
+    Workspace,
+    WorkspaceNet,
+}
+
+impl From<SandboxArg> for SandboxMode {
+    fn from(value: SandboxArg) -> Self {
+        match value {
+            SandboxArg::Off => SandboxMode::Off,
+            SandboxArg::Workspace => SandboxMode::Workspace,
+            SandboxArg::WorkspaceNet => SandboxMode::WorkspaceNet,
         }
     }
 }
@@ -96,6 +114,10 @@ struct Cli {
     /// Tool approval policy: ask before shell commands, everything, or never.
     #[arg(long, value_enum)]
     approvals: Option<ApprovalArg>,
+
+    /// OS shell sandbox (macOS Seatbelt / Linux bwrap): workspace (default when flag passed), workspace-net, or off.
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "workspace")]
+    sandbox: Option<SandboxArg>,
 
     /// Start in read-only Plan mode (disables edits and shell commands; toggle anytime with Shift+Tab).
     #[arg(long)]
@@ -176,6 +198,14 @@ async fn main() -> anyhow::Result<()> {
         .map(Into::into)
         .or_else(|| config.approval_policy())
         .unwrap_or(ApprovalPolicy::Commands);
+    let sandbox: SandboxMode = cli
+        .sandbox
+        .map(Into::into)
+        .or_else(|| config.sandbox_mode())
+        .unwrap_or(SandboxMode::Off);
+    if sandbox.is_enabled() {
+        config.sandbox = Some(sandbox.config_value().to_string());
+    }
 
     let mut initial_images = Vec::new();
     for path in &cli.images {
@@ -314,6 +344,7 @@ async fn run_headless(
         config.post_edit_check.as_deref(),
         mcp,
         approvals,
+        config.sandbox_mode().unwrap_or(SandboxMode::Off),
         capabilities,
         Some(sessions.clone()),
         None,
@@ -346,6 +377,7 @@ fn build_turn_config(
     post_edit_check: Option<&str>,
     mcp: Option<Arc<McpManager>>,
     approvals: ApprovalPolicy,
+    sandbox: SandboxMode,
     capabilities: WorkspaceCapabilities,
     sessions: Option<Arc<SessionManager>>,
     checkpoint: Option<Arc<CheckpointRecorder>>,
@@ -355,13 +387,27 @@ fn build_turn_config(
         path: workspace_root.clone(),
         writable: capabilities.edits,
     }];
-    let local_runner = Arc::new(LocalShellRunner::new(workspace_root));
-    let shell_label = local_runner.shell_label().to_string();
+    let (shell_runner, shell_label): (Arc<dyn CommandRunner>, String) = if sandbox.is_enabled() {
+        let sb = Arc::new(SandboxedShellRunner::new(workspace_root, sandbox));
+        let label = sb.shell_label().to_string();
+        (sb as Arc<dyn CommandRunner>, label)
+    } else {
+        let local = Arc::new(LocalShellRunner::new(workspace_root));
+        let label = local.shell_label().to_string();
+        (local as Arc<dyn CommandRunner>, label)
+    };
     let runner: Option<Arc<dyn CommandRunner>> = capabilities
         .bash
-        .then(|| local_runner.clone() as Arc<dyn CommandRunner>);
+        .then(|| shell_runner.clone());
 
     let mut prompt_cfg = PromptConfig::local(project_name, workspace_root.clone(), shell_label);
+    if sandbox.is_enabled() {
+        prompt_cfg.internet = sandbox.allows_network();
+        prompt_cfg.environment_note = Some(format!(
+            "Environment: commands run in an OS sandbox (writes confined to workspace + temp, credentials blocked; internet {}).",
+            if sandbox.allows_network() { "on" } else { "off" }
+        ));
+    }
     prompt_cfg.commands = capabilities.bash;
     prompt_cfg.edits = capabilities.edits;
     prompt_cfg.subagents = capabilities.subagents;
@@ -396,7 +442,7 @@ fn build_turn_config(
     if !config.tools.is_empty() && capabilities.bash {
         extra_tools.push(Arc::new(CustomToolRegistry::new(
             config.tools.clone(),
-            local_runner,
+            shell_runner,
         )));
     }
     if let Some(mcp_mgr) = mcp
@@ -1085,7 +1131,7 @@ fn handle_key_event(
                 } else if !state.capabilities.bash {
                     state.push_notice("Shell execution is disabled (`--no-bash`).", true);
                 } else {
-                    spawn_quick_shell(&state.workspace_root, cmd, tx);
+                    spawn_quick_shell(&state.workspace_root, state.sandbox, cmd, tx);
                 }
                 return LoopEffect::None;
             }
@@ -1749,15 +1795,24 @@ fn dispatch_action(
 
 fn spawn_quick_shell(
     workspace_root: &std::path::Path,
+    sandbox: SandboxMode,
     command: String,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
     let root = workspace_root.to_path_buf();
     let tx = tx.clone();
     tokio::spawn(async move {
-        let runner = LocalShellRunner::new(&root);
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        match runner.run(&command, Duration::from_secs(60), cancel_rx).await {
+        let result = if sandbox.is_enabled() {
+            SandboxedShellRunner::new(&root, sandbox)
+                .run(&command, Duration::from_secs(60), cancel_rx)
+                .await
+        } else {
+            LocalShellRunner::new(&root)
+                .run(&command, Duration::from_secs(60), cancel_rx)
+                .await
+        };
+        match result {
             Ok(out) => {
                 let is_error = out.exit_summary != "exit code 0";
                 let formatted = entropy::clip(&out.format(), 8_000);
@@ -1901,6 +1956,7 @@ fn submit_user_message(
         state.post_edit_check.as_deref(),
         state.mcp_manager.clone(),
         state.approvals,
+        state.sandbox,
         state.capabilities,
         Some(state.sessions.clone()),
         Some(checkpoint.clone()),

@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use entropy::{
-    EntropyConfig, ModelEndpoint, ModelInfo, completions_url, find_provider_by_url,
+    EntropyConfig, ModelEndpoint, ModelInfo, WireProtocol, endpoint_url, find_provider_by_url,
     find_provider_preset, infer_context_window, models,
 };
 use tokio::sync::mpsc;
@@ -20,6 +20,7 @@ pub const DEFAULT_CONTEXT_WINDOW: u64 = 65_536;
 pub struct ConnectionSpec {
     pub profile: Option<String>,
     pub provider: Option<String>,
+    pub wire: Option<WireProtocol>,
     pub label: Option<String>,
     pub url: Option<String>,
     pub api_key: Option<String>,
@@ -56,9 +57,17 @@ impl ConnectionSpec {
                 .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|s| !s.trim().is_empty()))
                 .or_else(|| config.api_key.clone());
             let model = cli_model.or_else(|| config.model.clone());
+            let wire = if raw_url.trim().trim_end_matches('/').ends_with("/messages") {
+                Some(WireProtocol::AnthropicMessages)
+            } else if raw_url.trim().trim_end_matches('/').ends_with("/responses") {
+                Some(WireProtocol::OpenAiResponses)
+            } else {
+                config.wire.or_else(|| preset.map(|p| p.wire))
+            };
             return Self {
                 profile: None,
                 provider: preset.map(|p| p.id.to_string()),
+                wire,
                 label: preset.map(|p| p.label.to_string()),
                 url: Some(base_url),
                 api_key,
@@ -113,6 +122,9 @@ impl ConnectionSpec {
             provider: resolved
                 .provider
                 .or_else(|| preset_from_url.map(|p| p.id.to_string())),
+            wire: resolved
+                .wire
+                .or_else(|| preset_from_url.map(|p| p.wire)),
             label: resolved
                 .label
                 .or_else(|| preset_from_url.map(|p| p.label.to_string())),
@@ -176,6 +188,7 @@ impl ConnectionSpec {
             return Self {
                 profile: None,
                 provider: Some(preset.id.to_string()),
+                wire: Some(preset.wire),
                 label: Some(preset.label.to_string()),
                 url: Some(preset.base_url.to_string()),
                 api_key,
@@ -194,9 +207,17 @@ impl ConnectionSpec {
                 .and_then(|env| std::env::var(env).ok())
                 .filter(|s| !s.trim().is_empty())
         });
+        let wire = if raw.trim().trim_end_matches('/').ends_with("/messages") {
+            Some(WireProtocol::AnthropicMessages)
+        } else if raw.trim().trim_end_matches('/').ends_with("/responses") {
+            Some(WireProtocol::OpenAiResponses)
+        } else {
+            preset.map(|p| p.wire)
+        };
         Self {
             profile: None,
             provider: preset.map(|p| p.id.to_string()),
+            wire,
             label: preset.map(|p| p.label.to_string()),
             url: Some(base_url),
             api_key,
@@ -221,6 +242,8 @@ pub struct Connection {
     pub profile: Option<String>,
     /// Canonical built-in provider preset ID, if recognized (e.g. `"openrouter"`, `"anthropic"`).
     pub provider: Option<String>,
+    /// Active wire protocol (`OpenAiCompletions`, `AnthropicMessages`, or `OpenAiResponses`).
+    pub wire: WireProtocol,
     /// Environment variable name used for auth (kept so `/config save-project` never writes raw keys).
     pub api_key_env: Option<String>,
     /// Whether the last `/v1/models` probe reached this server.
@@ -258,6 +281,7 @@ impl Connection {
             source_label,
             profile: spec.profile.clone(),
             provider: spec.provider.clone(),
+            wire: spec.wire.unwrap_or_default(),
             api_key_env: spec.api_key_env.clone(),
             reachable: false,
             connecting: true,
@@ -267,7 +291,7 @@ impl Connection {
 
     pub fn endpoint(&self) -> ModelEndpoint {
         ModelEndpoint {
-            completions_url: completions_url(&self.base_url),
+            completions_url: endpoint_url(&self.base_url, self.wire),
             api_key: self.api_key.clone(),
             model: self.model.clone(),
             context_window: self.context_window,
@@ -308,6 +332,10 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             .unwrap_or_default();
 
         let label = spec.label.unwrap_or_else(|| label_for_url(&base_url));
+        let wire = spec
+            .wire
+            .or_else(|| preset.map(|p| p.wire))
+            .unwrap_or_default();
 
         // If a cloud provider preset needs an API key and none is set, return fast with a clear hint.
         if !is_local && api_key.trim().is_empty() && let Some(env_name) = &spec.api_key_env {
@@ -325,6 +353,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 source_label: label.clone(),
                 profile: spec.profile,
                 provider: spec.provider,
+                wire,
                 api_key_env: spec.api_key_env.clone(),
                 reachable: false,
                 connecting: false,
@@ -348,6 +377,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             label,
             spec.profile,
             spec.provider.or_else(|| preset.map(|p| p.id.to_string())),
+            wire,
             spec.api_key_env,
             timeout,
         )
@@ -429,6 +459,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 source_label: (*label).to_string(),
                 profile: spec.profile,
                 provider: Some((*prov_id).to_string()),
+                wire: WireProtocol::OpenAiCompletions,
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
@@ -453,6 +484,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 source_label: (*label).to_string(),
                 profile: spec.profile,
                 provider: Some((*prov_id).to_string()),
+                wire: WireProtocol::OpenAiCompletions,
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
@@ -473,6 +505,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         source_label: "offline".into(),
         profile: spec.profile,
         provider: None,
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
         reachable: false,
         connecting: false,
@@ -492,6 +525,7 @@ async fn finalize_connection(
     source_label: String,
     profile: Option<String>,
     provider: Option<String>,
+    wire: WireProtocol,
     api_key_env: Option<String>,
     timeout: Duration,
 ) -> Connection {
@@ -523,6 +557,7 @@ async fn finalize_connection(
                 source_label,
                 profile,
                 provider,
+                wire,
                 api_key_env,
                 reachable: true,
                 connecting: false,
@@ -535,7 +570,7 @@ async fn finalize_connection(
                 .or_else(|| infer_context_window(&model))
                 .unwrap_or(DEFAULT_CONTEXT_WINDOW);
             let warning = if !model.is_empty() && !is_local_url(&base_url) {
-                // Some API proxies disable `/v1/models` while `/v1/chat/completions` still works.
+                // Some API proxies disable `/v1/models` while completions still work.
                 Some(format!(
                     "Couldn't list models from {base_url} ({err:#}), keeping `{model}`. You can still send prompts or run `/provider`."
                 ))
@@ -553,6 +588,7 @@ async fn finalize_connection(
                 source_label,
                 profile,
                 provider,
+                wire,
                 api_key_env,
                 reachable: false,
                 connecting: false,

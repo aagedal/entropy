@@ -4,17 +4,66 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// A built-in local or cloud OpenAI-compatible provider preset.
+/// Wire protocol used to talk to a model server or cloud API.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WireProtocol {
+    /// Standard OpenAI `/v1/chat/completions` (default for local servers & OpenAI-compat gateways).
+    #[default]
+    OpenAiCompletions,
+    /// Native Anthropic `/v1/messages` API (prompt caching, native tool_use/tool_result, thinking).
+    AnthropicMessages,
+    /// Native OpenAI `/v1/responses` API (Responses streaming, reasoning summaries, function_call).
+    OpenAiResponses,
+}
+
+impl WireProtocol {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai-completions" | "completions" | "chat" | "chat-completions" => {
+                Some(Self::OpenAiCompletions)
+            }
+            "anthropic-messages" | "anthropic" | "messages" => Some(Self::AnthropicMessages),
+            "openai-responses" | "responses" => Some(Self::OpenAiResponses),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAiCompletions => "chat/completions",
+            Self::AnthropicMessages => "anthropic/messages",
+            Self::OpenAiResponses => "openai/responses",
+        }
+    }
+
+    /// Infers the wire protocol from a full endpoint URL.
+    pub fn from_endpoint_url(url: &str) -> Self {
+        let trimmed = url.trim().trim_end_matches('/').to_ascii_lowercase();
+        if trimmed.ends_with("/messages") {
+            Self::AnthropicMessages
+        } else if trimmed.ends_with("/responses") {
+            Self::OpenAiResponses
+        } else {
+            Self::OpenAiCompletions
+        }
+    }
+}
+
+/// A built-in local or cloud provider preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderPreset {
     /// Short canonical identifier used in CLI flags, `/connect <id>`, and `config.toml`.
     pub id: &'static str,
     /// Human-readable display name shown in the TUI header and provider switcher.
     pub label: &'static str,
-    /// Normalized OpenAI-compatible API base URL.
+    /// Normalized API base URL.
     pub base_url: &'static str,
+    /// Native wire protocol for this provider.
+    pub wire: WireProtocol,
     /// Standard environment variable holding the API key (`None` for local keyless servers).
     pub api_key_env: Option<&'static str>,
     /// Suggested fallback model ID when `/v1/models` is empty or the user hasn't picked one yet.
@@ -26,12 +75,14 @@ pub struct ProviderPreset {
 /// Built-in local and cloud provider presets.
 ///
 /// Local servers are listed first (matching Entropy's local-model-first focus), followed by
-/// major OpenAI-compatible cloud API providers.
+/// major cloud API providers. Anthropic uses native Messages API (with prompt caching) and
+/// OpenAI uses native Responses API by default; both can be overridden via `wire = ...`.
 pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "superviser",
         label: "Agent Superviser",
         base_url: "http://127.0.0.1:8787/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
         default_model: None,
         is_local: true,
@@ -40,6 +91,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "llama-server",
         label: "llama-server",
         base_url: "http://127.0.0.1:8080/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
         default_model: None,
         is_local: true,
@@ -48,6 +100,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "lmstudio",
         label: "LM Studio",
         base_url: "http://127.0.0.1:1234/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
         default_model: None,
         is_local: true,
@@ -56,6 +109,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "ollama",
         label: "Ollama",
         base_url: "http://127.0.0.1:11434/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
         default_model: None,
         is_local: true,
@@ -64,6 +118,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "omlx",
         label: "oMLX",
         base_url: "http://127.0.0.1:8000/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: None,
         default_model: None,
         is_local: true,
@@ -72,6 +127,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "openai",
         label: "OpenAI",
         base_url: "https://api.openai.com/v1",
+        wire: WireProtocol::OpenAiResponses,
         api_key_env: Some("OPENAI_API_KEY"),
         default_model: Some("gpt-5"),
         is_local: false,
@@ -80,6 +136,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "anthropic",
         label: "Anthropic",
         base_url: "https://api.anthropic.com/v1",
+        wire: WireProtocol::AnthropicMessages,
         api_key_env: Some("ANTHROPIC_API_KEY"),
         default_model: Some("claude-sonnet-4-5"),
         is_local: false,
@@ -88,6 +145,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "openrouter",
         label: "OpenRouter",
         base_url: "https://openrouter.ai/api/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("OPENROUTER_API_KEY"),
         default_model: Some("anthropic/claude-sonnet-4.5"),
         is_local: false,
@@ -96,6 +154,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "gemini",
         label: "Google Gemini",
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("GEMINI_API_KEY"),
         default_model: Some("gemini-2.5-pro"),
         is_local: false,
@@ -104,6 +163,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "deepseek",
         label: "DeepSeek",
         base_url: "https://api.deepseek.com/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("DEEPSEEK_API_KEY"),
         default_model: Some("deepseek-chat"),
         is_local: false,
@@ -112,6 +172,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "groq",
         label: "Groq",
         base_url: "https://api.groq.com/openai/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("GROQ_API_KEY"),
         default_model: Some("llama-3.3-70b-versatile"),
         is_local: false,
@@ -120,6 +181,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "xai",
         label: "xAI",
         base_url: "https://api.x.ai/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("XAI_API_KEY"),
         default_model: Some("grok-3"),
         is_local: false,
@@ -128,6 +190,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "mistral",
         label: "Mistral",
         base_url: "https://api.mistral.ai/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("MISTRAL_API_KEY"),
         default_model: Some("codestral-latest"),
         is_local: false,
@@ -136,6 +199,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "together",
         label: "Together",
         base_url: "https://api.together.xyz/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("TOGETHER_API_KEY"),
         default_model: None,
         is_local: false,
@@ -144,6 +208,7 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         id: "fireworks",
         label: "Fireworks",
         base_url: "https://api.fireworks.ai/inference/v1",
+        wire: WireProtocol::OpenAiCompletions,
         api_key_env: Some("FIREWORKS_API_KEY"),
         default_model: None,
         is_local: false,
@@ -219,11 +284,13 @@ pub struct ModelInfo {
 }
 
 /// Normalizes a base URL (`http://host:port`, `http://host:port/v1`, `.../v1beta/openai`, or a
-/// full `/chat/completions` URL) into its API root (without trailing slash).
+/// full `/chat/completions`, `/messages`, or `/responses` URL) into its API root (without trailing slash).
 pub fn normalize_base_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if let Some(root) = trimmed.strip_suffix("/chat/completions") {
-        return root.to_string();
+    for suffix in ["/chat/completions", "/messages", "/responses"] {
+        if let Some(root) = trimmed.strip_suffix(suffix) {
+            return root.to_string();
+        }
     }
     if has_api_root_suffix(trimmed) {
         trimmed.to_string()
@@ -244,11 +311,34 @@ fn has_api_root_suffix(url: &str) -> bool {
 
 /// Returns the `/chat/completions` endpoint URL for `base_url`.
 pub fn completions_url(base_url: &str) -> String {
+    endpoint_url(base_url, WireProtocol::OpenAiCompletions)
+}
+
+/// Returns the full request endpoint URL for `base_url` and `wire`.
+pub fn endpoint_url(base_url: &str, wire: WireProtocol) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.ends_with("/chat/completions") {
-        trimmed.to_string()
-    } else {
-        format!("{}/chat/completions", normalize_base_url(trimmed))
+    match wire {
+        WireProtocol::OpenAiCompletions => {
+            if trimmed.ends_with("/chat/completions") {
+                trimmed.to_string()
+            } else {
+                format!("{}/chat/completions", normalize_base_url(trimmed))
+            }
+        }
+        WireProtocol::AnthropicMessages => {
+            if trimmed.ends_with("/messages") {
+                trimmed.to_string()
+            } else {
+                format!("{}/messages", normalize_base_url(trimmed))
+            }
+        }
+        WireProtocol::OpenAiResponses => {
+            if trimmed.ends_with("/responses") {
+                trimmed.to_string()
+            } else {
+                format!("{}/responses", normalize_base_url(trimmed))
+            }
+        }
     }
 }
 

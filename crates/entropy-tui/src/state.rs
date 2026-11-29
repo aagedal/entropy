@@ -9,8 +9,9 @@ use std::time::Instant;
 use entropy::{
     ApprovalPolicy, BUILTIN_PROVIDERS, Chat, ChatStore, ChatSummary, ContextBudget, EntropyConfig,
     EventSink, GitSummary, HarnessEvent, ImageAttachment, MAX_IMAGES_PER_MESSAGE, McpManager,
-    McpServerStatus, ModelInfo, SessionManager, Skill, SubagentEvent, SubagentObserver,
-    TurnCheckpoint, context, files, find_provider_preset, skills,
+    McpServerStatus, ModelInfo, SandboxMode, SandboxedShellRunner, SessionManager, Skill,
+    SubagentEvent, SubagentObserver, TurnCheckpoint, WireProtocol, context, files,
+    find_provider_preset, skills,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -589,6 +590,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("pr", "[--draft] [title]", "Push & open a GitHub PR via `gh` (or show open PR)", false),
     ("git", "", "Show Git working tree status and current PR", false),
     ("approvals", "<mode>", "Set approvals: commands | everything | never", true),
+    ("sandbox", "<mode>", "Set OS shell sandbox: workspace | workspace-net | off", true),
     ("attach", "<path>", "Attach a PNG/JPEG/WebP/GIF image to next message", true),
     ("detach", "", "Clear pending image attachments", false),
     ("tools", "", "Toggle expanded vs compact tool output (Ctrl+E)", false),
@@ -604,6 +606,12 @@ const APPROVAL_OPTIONS: &[(&str, &str)] = &[
     ("commands", "Ask before shell commands; allow file edits"),
     ("everything", "Ask before both file edits and shell commands"),
     ("never", "Auto-run all tools without interactive prompts"),
+];
+
+const SANDBOX_OPTIONS: &[(&str, &str)] = &[
+    ("workspace", "OS sandbox: workspace+temp writes only, no outbound network"),
+    ("workspace-net", "OS sandbox: workspace+temp writes only, network allowed"),
+    ("off", "Host shell without OS sandbox wrapper"),
 ];
 
 const CONFIG_OPTIONS: &[(&str, &str)] = &[
@@ -650,6 +658,7 @@ pub struct AppState {
     pub build_capabilities: WorkspaceCapabilities,
     pub plan_mode: bool,
     pub approvals: ApprovalPolicy,
+    pub sandbox: SandboxMode,
     pub skills: Vec<Skill>,
     pub workspace_files: Vec<String>,
     pub git: Option<GitSummary>,
@@ -717,6 +726,7 @@ impl AppState {
             .post_edit_check
             .clone()
             .filter(|s| !s.trim().is_empty());
+        let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
         let plan_mode = !capabilities.edits && !capabilities.bash;
 
         let mut notices = Vec::new();
@@ -741,6 +751,7 @@ impl AppState {
             build_capabilities: capabilities,
             plan_mode,
             approvals,
+            sandbox,
             // Skills are discovered asynchronously in the background after first render so TUI launch is instant.
             skills: Vec::new(),
             workspace_files: Vec::new(),
@@ -931,6 +942,20 @@ impl AppState {
                             arg_hint: String::new(),
                             description: (*desc).to_string(),
                             badge: Some("Policy".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "sandbox" => {
+                    return SANDBOX_OPTIONS
+                        .iter()
+                        .filter(|(mode, _)| arg_q.is_empty() || mode.contains(&arg_q))
+                        .map(|(mode, desc)| SlashSuggestion {
+                            insert: format!("/sandbox {mode}"),
+                            label: format!("/sandbox {mode}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Sandbox".into()),
                             needs_more_input: false,
                         })
                         .collect();
@@ -1326,9 +1351,9 @@ impl AppState {
 
     pub fn open_sessions_overlay(&mut self) {
         let items = self.store.list(&self.project_id);
-        let selected = items
+        let selected = build_session_tree(&items, "")
             .iter()
-            .position(|c| c.id == self.chat.id)
+            .position(|row| row.summary.id == self.chat.id)
             .unwrap_or(0);
         self.overlay = Some(Overlay::Sessions {
             items,
@@ -1437,14 +1462,21 @@ impl AppState {
             };
             let is_active = self.connection.profile.is_none()
                 && self.connection.provider.as_deref() == Some(preset.id);
+        let detail = preset
+                .default_model
+                .map(|m| {
+                    if preset.wire != WireProtocol::OpenAiCompletions {
+                        format!("{} · {} · {m}", preset.wire.label(), preset.base_url)
+                    } else {
+                        format!("{} · default {m}", preset.base_url)
+                    }
+                })
+                .unwrap_or_else(|| preset.base_url.to_string());
             out.push(ProviderOption {
                 target: preset.id.to_string(),
                 label: preset.label.to_string(),
                 category: if preset.is_local { "Local" } else { "API" },
-                detail: preset
-                    .default_model
-                    .map(|m| format!("{} · default {m}", preset.base_url))
-                    .unwrap_or_else(|| preset.base_url.to_string()),
+                detail,
                 status,
                 key_ready: preset.is_local || has_key,
                 is_active,
@@ -1548,13 +1580,15 @@ impl AppState {
             .map(|p| format!(" · profile `{p}`"))
             .unwrap_or_default();
         format!(
-            "Context: ~{used}/{} tok ({pct}%) · mode: {mode}{profile_note}\n\
-             Endpoint: {} ({}) · model: {}\n\
+            "Context: ~{used}/{} tok ({pct}%) · mode: {mode} · sandbox: {}{profile_note}\n\
+             Endpoint: {} ({} · {}) · model: {}\n\
              Breakdown: system ~{sys_toks} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}\n\
              Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%) · history: {compacted}",
             budget.context_window,
+            self.sandbox.config_value(),
             self.connection.source_label,
             self.connection.base_url,
+            self.connection.wire.label(),
             if self.connection.model.is_empty() { "(none)" } else { &self.connection.model },
             active.len(),
             budget.prune_threshold(),
@@ -1812,6 +1846,37 @@ impl AppState {
                     self.open_models_overlay()
                 }
             }
+            "sandbox" => {
+                if rest.is_empty() {
+                    self.push_notice(
+                        format!(
+                            "OS shell sandbox: {} (use `/sandbox workspace|workspace-net|off`).",
+                            self.sandbox.config_value()
+                        ),
+                        false,
+                    );
+                } else if let Some(mode) = SandboxMode::parse(rest) {
+                    if mode.is_enabled()
+                        && let Err(err) = SandboxedShellRunner::check_available()
+                    {
+                        self.push_notice(err, true);
+                    } else {
+                        self.sandbox = mode;
+                        let desc = match mode {
+                            SandboxMode::Off => "off (host shell)",
+                            SandboxMode::Workspace => "workspace (writes confined to workspace+temp, credentials hidden, network blocked)",
+                            SandboxMode::WorkspaceNet => "workspace-net (writes confined to workspace+temp, credentials hidden, network allowed)",
+                        };
+                        self.push_notice(format!("OS shell sandbox set to `{desc}`."), false);
+                    }
+                } else {
+                    self.push_notice(
+                        format!("Unknown sandbox mode `{rest}`. Use `workspace`, `workspace-net`, or `off`."),
+                        true,
+                    );
+                }
+                CommandAction::None
+            }
             "approvals" | "approve" => {
                 match rest.to_ascii_lowercase().as_str() {
                     "" => {
@@ -1936,6 +2001,7 @@ impl AppState {
                         }
                         .to_string(),
                     );
+                    to_save.sandbox = Some(self.sandbox.config_value().to_string());
                     to_save.show_thinking = Some(self.show_thinking);
                     to_save.expand_tools = Some(self.expand_tools);
                     to_save.post_edit_check = self.post_edit_check.clone();
@@ -2456,14 +2522,219 @@ pub fn filtered_models<'a>(items: &'a [ModelInfo], filter: &str) -> Vec<&'a Mode
     prefix
 }
 
-pub fn filtered_sessions<'a>(items: &'a [ChatSummary], filter: &str) -> Vec<&'a ChatSummary> {
-    let q = filter.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return items.iter().collect();
-    }
-    items
+/// One flattened row in the Pi-style hierarchical `/sessions` tree view.
+#[derive(Debug, Clone)]
+pub struct SessionTreeRow<'a> {
+    pub summary: &'a ChatSummary,
+    /// Unicode tree connector prefix (e.g. `""`, `"├─ "`, `"│  └─ "`).
+    pub prefix: String,
+    pub depth: usize,
+    /// True if `summary.parent_id` points to a deleted session.
+    pub orphaned_branch: bool,
+}
+
+/// Builds a Pi-style hierarchical session tree ordered by most recent branch activity,
+/// retaining parent ancestors when a search filter is active.
+pub fn build_session_tree<'a>(items: &'a [ChatSummary], filter: &str) -> Vec<SessionTreeRow<'a>> {
+    let by_id: HashMap<&str, usize> = items
         .iter()
-        .filter(|s| s.title.to_ascii_lowercase().contains(&q) || s.id.contains(&q))
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut roots: Vec<(usize, bool)> = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(pid) = item.parent_id.as_deref() {
+            if let Some(&p_idx) = by_id.get(pid)
+                && p_idx != idx
+                && !creates_cycle(items, &by_id, idx, p_idx)
+            {
+                children.entry(p_idx).or_default().push(idx);
+            } else {
+                roots.push((idx, true));
+            }
+        } else {
+            roots.push((idx, false));
+        }
+    }
+
+    // Order each subtree and root list by most recent activity in that subtree.
+    let mut max_updated: HashMap<usize, u64> = HashMap::new();
+    for idx in 0..items.len() {
+        compute_subtree_updated(idx, items, &children, &mut max_updated, &mut HashSet::new());
+    }
+    for kids in children.values_mut() {
+        kids.sort_by_key(|&k| std::cmp::Reverse(*max_updated.get(&k).unwrap_or(&items[k].updated)));
+    }
+    roots.sort_by_key(|&(r, _)| std::cmp::Reverse(*max_updated.get(&r).unwrap_or(&items[r].updated)));
+
+    // When filtering, retain any node that matches OR has a matching descendant.
+    let q = filter.trim().to_ascii_lowercase();
+    let visible: Option<HashSet<usize>> = if q.is_empty() {
+        None
+    } else {
+        let mut vis = HashSet::new();
+        for &(r, _) in &roots {
+            mark_matching_subtree(r, items, &children, &q, &mut vis, &mut HashSet::new());
+        }
+        Some(vis)
+    };
+
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    for (r_idx, orphaned) in roots {
+        if let Some(vis) = &visible
+            && !vis.contains(&r_idx)
+        {
+            continue;
+        }
+        visit_tree(
+            r_idx,
+            0,
+            String::new(),
+            String::new(),
+            orphaned,
+            items,
+            &children,
+            visible.as_ref(),
+            &mut visited,
+            &mut out,
+        );
+    }
+    out
+}
+
+fn creates_cycle(
+    items: &[ChatSummary],
+    by_id: &HashMap<&str, usize>,
+    node: usize,
+    mut parent: usize,
+) -> bool {
+    let mut hops = 0usize;
+    while hops < items.len() {
+        if parent == node {
+            return true;
+        }
+        let Some(next_pid) = items[parent].parent_id.as_deref() else {
+            return false;
+        };
+        let Some(&next_idx) = by_id.get(next_pid) else {
+            return false;
+        };
+        parent = next_idx;
+        hops += 1;
+    }
+    true
+}
+
+fn compute_subtree_updated(
+    idx: usize,
+    items: &[ChatSummary],
+    children: &HashMap<usize, Vec<usize>>,
+    memo: &mut HashMap<usize, u64>,
+    seen: &mut HashSet<usize>,
+) -> u64 {
+    if let Some(&v) = memo.get(&idx) {
+        return v;
+    }
+    if !seen.insert(idx) {
+        return items[idx].updated;
+    }
+    let mut best = items[idx].updated;
+    if let Some(kids) = children.get(&idx) {
+        for &k in kids {
+            best = best.max(compute_subtree_updated(k, items, children, memo, seen));
+        }
+    }
+    memo.insert(idx, best);
+    best
+}
+
+fn mark_matching_subtree(
+    idx: usize,
+    items: &[ChatSummary],
+    children: &HashMap<usize, Vec<usize>>,
+    q: &str,
+    visible: &mut HashSet<usize>,
+    seen: &mut HashSet<usize>,
+) -> bool {
+    if !seen.insert(idx) {
+        return visible.contains(&idx);
+    }
+    let self_matches = items[idx].title.to_ascii_lowercase().contains(q)
+        || items[idx].id.to_ascii_lowercase().contains(q);
+    let mut any_child = false;
+    if let Some(kids) = children.get(&idx) {
+        for &k in kids {
+            if mark_matching_subtree(k, items, children, q, visible, seen) {
+                any_child = true;
+            }
+        }
+    }
+    if self_matches || any_child {
+        visible.insert(idx);
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_tree<'a>(
+    idx: usize,
+    depth: usize,
+    prefix: String,
+    child_indent: String,
+    orphaned_branch: bool,
+    items: &'a [ChatSummary],
+    children: &HashMap<usize, Vec<usize>>,
+    visible: Option<&HashSet<usize>>,
+    visited: &mut HashSet<usize>,
+    out: &mut Vec<SessionTreeRow<'a>>,
+) {
+    if !visited.insert(idx) {
+        return;
+    }
+    out.push(SessionTreeRow {
+        summary: &items[idx],
+        prefix,
+        depth,
+        orphaned_branch,
+    });
+    let Some(raw_kids) = children.get(&idx) else {
+        return;
+    };
+    let kids: Vec<usize> = raw_kids
+        .iter()
+        .copied()
+        .filter(|k| visible.is_none_or(|v| v.contains(k)))
+        .collect();
+    let total = kids.len();
+    for (pos, k) in kids.into_iter().enumerate() {
+        let is_last = pos + 1 == total;
+        let branch_prefix = format!("{child_indent}{}", if is_last { "└─ " } else { "├─ " });
+        let next_indent = format!("{child_indent}{}", if is_last { "   " } else { "│  " });
+        visit_tree(
+            k,
+            depth + 1,
+            branch_prefix,
+            next_indent,
+            false,
+            items,
+            children,
+            visible,
+            visited,
+            out,
+        );
+    }
+}
+
+pub fn filtered_sessions<'a>(items: &'a [ChatSummary], filter: &str) -> Vec<&'a ChatSummary> {
+    build_session_tree(items, filter)
+        .into_iter()
+        .map(|row| row.summary)
         .collect()
 }
 
@@ -2528,6 +2799,7 @@ mod tests {
             source_label: "test".into(),
             profile: None,
             provider: Some("llama-server".into()),
+            wire: WireProtocol::OpenAiCompletions,
             api_key_env: None,
             reachable: true,
             connecting: false,
@@ -2753,5 +3025,69 @@ mod tests {
         assert_eq!(state.composer.text, "Inspect @crates/entropy/src/engine.rs ");
 
         let _ = std::fs::remove_dir_all(&state.workspace_root);
+    }
+
+    #[test]
+    fn builds_hierarchical_session_tree_with_orphans_and_filtering() {
+        let items = vec![
+            ChatSummary {
+                id: "root_a".into(),
+                title: "Refactor engine".into(),
+                updated: 100,
+                parent_id: None,
+                forked_at: None,
+                message_count: 6,
+            },
+            ChatSummary {
+                id: "child_a1".into(),
+                title: "Try async streaming".into(),
+                updated: 300,
+                parent_id: Some("root_a".into()),
+                forked_at: Some(4),
+                message_count: 10,
+            },
+            ChatSummary {
+                id: "grandchild_a1".into(),
+                title: "Add Anthropic caching".into(),
+                updated: 350,
+                parent_id: Some("child_a1".into()),
+                forked_at: Some(8),
+                message_count: 14,
+            },
+            ChatSummary {
+                id: "root_b".into(),
+                title: "Write docs".into(),
+                updated: 200,
+                parent_id: None,
+                forked_at: None,
+                message_count: 2,
+            },
+            ChatSummary {
+                id: "orphan_c".into(),
+                title: "Old experiment".into(),
+                updated: 50,
+                parent_id: Some("deleted_parent".into()),
+                forked_at: Some(2),
+                message_count: 4,
+            },
+        ];
+
+        let tree = build_session_tree(&items, "");
+        assert_eq!(tree.len(), 5);
+        // `root_a` tree has latest descendant updated=350, so it floats to the top!
+        assert_eq!(tree[0].summary.id, "root_a");
+        assert_eq!(tree[0].depth, 0);
+        assert_eq!(tree[1].summary.id, "child_a1");
+        assert_eq!(tree[1].prefix, "└─ ");
+        assert_eq!(tree[2].summary.id, "grandchild_a1");
+        assert_eq!(tree[2].prefix, "   └─ ");
+        assert_eq!(tree[3].summary.id, "root_b");
+        assert_eq!(tree[4].summary.id, "orphan_c");
+        assert!(tree[4].orphaned_branch);
+
+        // Filtering for grandchild retains its ancestor chain cleanly!
+        let filtered = build_session_tree(&items, "anthropic");
+        let ids: Vec<&str> = filtered.iter().map(|r| r.summary.id.as_str()).collect();
+        assert_eq!(ids, vec!["root_a", "child_a1", "grandchild_a1"]);
     }
 }

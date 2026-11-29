@@ -17,7 +17,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::state::{
     AgentDetailView, AppState, Overlay, PendingApproval, SlashSuggestion, approval_label,
-    filtered_models, filtered_providers, filtered_sessions, truncate_inline,
+    build_session_tree, filtered_models, filtered_providers, truncate_inline,
 };
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -291,6 +291,17 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
             Style::default()
                 .fg(Color::Black)
                 .bg(WARN)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if state.sandbox.is_enabled() {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            format!(" {} ", state.sandbox.short_label().to_ascii_uppercase()),
+            Style::default()
+                .fg(Color::Black)
+                .bg(OK)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -1871,9 +1882,9 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
             frame.render_stateful_widget(list, popup, &mut list_state);
         }
         Overlay::Sessions { items, filter, selected } => {
-            let filtered = filtered_sessions(items, filter);
+            let rows = build_session_tree(items, filter);
             let block = Block::default()
-                .title(" Sessions (type to filter · Enter resume · Ctrl+N new · Ctrl+D delete · Esc close) ")
+                .title(" Sessions Tree (type to filter · Enter resume · Ctrl+N new · Ctrl+D delete · Esc close) ")
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(ACCENT));
@@ -1883,8 +1894,8 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Length(1), Constraint::Min(1)])
                 .split(inner);
-            draw_filter_bar(frame, chunks[0], filter, items.len(), filtered.len());
-            if filtered.is_empty() {
+            draw_filter_bar(frame, chunks[0], filter, items.len(), rows.len());
+            if rows.is_empty() {
                 let msg = if items.is_empty() {
                     "No saved sessions in this workspace yet.\nPress Ctrl+N to start a new chat."
                 } else {
@@ -1893,22 +1904,62 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
                 frame.render_widget(Paragraph::new(msg).style(Style::default().fg(MUTED)), chunks[1]);
                 return;
             }
-            let list_items: Vec<ListItem> = filtered
+            let inner_w = chunks[1].width.saturating_sub(2) as usize;
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let list_items: Vec<ListItem> = rows
                 .iter()
-                .map(|c| {
-                    let active = if c.id == state.chat.id { "● " } else { "  " };
-                    let branch = if c.parent_id.is_some() { " [branch]" } else { "" };
-                    ListItem::new(format!("{active}{}{branch}", c.title))
+                .map(|row| {
+                    let c = row.summary;
+                    let is_active = c.id == state.chat.id;
+                    let active = if is_active { "● " } else { "  " };
+                    let fork_tag = if row.orphaned_branch {
+                        " [branch]".to_string()
+                    } else if let Some(at) = c.forked_at {
+                        format!(" [@#{at}]")
+                    } else {
+                        String::new()
+                    };
+                    let meta = format!(
+                        "  {}m · {}",
+                        c.message_count,
+                        fmt_relative_age(now_secs, c.updated)
+                    );
+                    let title_budget = inner_w
+                        .saturating_sub(2 + row.prefix.width() + fork_tag.width() + meta.width());
+                    let mut spans = vec![
+                        Span::styled(
+                            active,
+                            Style::default().fg(if is_active { OK } else { MUTED }),
+                        ),
+                        Span::styled(row.prefix.clone(), Style::default().fg(BORDER_SUBTLE)),
+                        Span::styled(
+                            truncate_display(&c.title, title_budget.max(10)),
+                            Style::default()
+                                .fg(if is_active { ACCENT } else { BOT_FG })
+                                .add_modifier(if is_active || row.depth == 0 {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                    ];
+                    if !fork_tag.is_empty() {
+                        spans.push(Span::styled(fork_tag, Style::default().fg(Color::Magenta)));
+                    }
+                    spans.push(Span::styled(meta, Style::default().fg(MUTED)));
+                    ListItem::new(Line::from(spans))
                 })
                 .collect();
             let list = List::new(list_items).highlight_style(
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(ACCENT)
+                    .bg(USER_BG)
                     .add_modifier(Modifier::BOLD),
             );
             let mut list_state = ListState::default();
-            list_state.select(Some((*selected).min(filtered.len().saturating_sub(1))));
+            list_state.select(Some((*selected).min(rows.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
         Overlay::Models { items, filter, selected, loading, error } => {
@@ -2147,6 +2198,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
                 Line::from("  /commit [msg]        Stage all & commit (auto-drafts message if omitted)"),
                 Line::from("  /push · /pr [title]  Push branch · open/view GitHub PR (supports --draft)"),
                 Line::from("  /git · /approvals    Git status & open PR · approvals: commands|everything|never"),
+                Line::from("  /sandbox [mode]      OS shell sandbox: workspace | workspace-net | off"),
                 Line::from("  /attach · /detach    Attach an image (/detach to clear)"),
                 Line::from("  /tools · /thinking   Toggle full tool output (Ctrl+E) / thinking (Ctrl+T)"),
                 Line::from("  /mcp · /skills       Inspect MCP/custom tools · browse SKILL.md skills"),
@@ -2614,6 +2666,19 @@ fn fmt_tokens(n: u64) -> String {
     }
 }
 
+fn fmt_relative_age(now_secs: u64, ts_secs: u64) -> String {
+    let diff = now_secs.saturating_sub(ts_secs);
+    if diff < 60 {
+        "now".into()
+    } else if diff < 3_600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3_600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
 /// Strips ANSI escape sequences, expands tabs to spaces, and removes control chars on one line
 /// so `ratatui`'s cell buffer never desynchronizes from the terminal emulator during scrolling.
 fn sanitize_terminal_text(s: &str) -> String {
@@ -2782,6 +2847,7 @@ mod tests {
             source_label: "Agent Superviser".into(),
             profile: None,
             provider: Some("superviser".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
             api_key_env: None,
             reachable: true,
             connecting: false,
