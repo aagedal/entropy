@@ -16,9 +16,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::approval::{ApprovalDecision, ApprovalRules};
 use crate::chat::{Chat, ChatStore};
 use crate::context::{self, ContextBudget};
+use crate::hooks::{HookEvent, HookRunner, PreToolHookOutcome};
 use crate::models::ReasoningEffort;
 use crate::tools::{
-    Kind, OutputCallback, ToolProvider, Workspace, inline_output_cap, kind, offload_if_large,
+    FileReadTracker, Kind, OutputCallback, ToolProvider, Workspace, inline_output_cap, kind,
+    offload_if_large,
 };
 
 /// Model replies in one turn before the agent pauses and hands back to the user.
@@ -182,6 +184,7 @@ pub struct SessionManager {
     session_allow_prefixes: Mutex<Vec<String>>,
     session_allow_tools: Mutex<Vec<String>>,
     session_auto_allow: Mutex<bool>,
+    file_tracker: Arc<FileReadTracker>,
 }
 
 impl SessionManager {
@@ -373,6 +376,11 @@ impl SessionManager {
         *self.session_auto_allow.lock().unwrap() = false;
     }
 
+    /// Returns the shared session [`FileReadTracker`] for cross-turn stale-file detection.
+    pub fn file_tracker(&self) -> Arc<FileReadTracker> {
+        self.file_tracker.clone()
+    }
+
     async fn wait_approval(
         &self,
         sink: &dyn EventSink,
@@ -414,6 +422,8 @@ pub struct TurnConfig {
     pub subagents: Option<Arc<dyn SubagentHandler>>,
     /// Additional tool providers (e.g. MCP servers and custom tools from `config.toml`).
     pub extra_tools: Vec<Arc<dyn ToolProvider>>,
+    /// Optional lifecycle hooks (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `post-turn`).
+    pub hooks: Option<HookRunner>,
     pub max_steps: usize,
 }
 
@@ -464,6 +474,11 @@ fn canonicalize_args(raw: &str) -> String {
 /// Returns true when a tool call is purely read-only and never requires interactive approval,
 /// making it safe to execute concurrently alongside other read-only calls in the same batch.
 fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
+    if cfg.hooks.as_ref().is_some_and(|h| {
+        h.has_event(HookEvent::PreTool) || h.has_event(HookEvent::PostTool)
+    }) {
+        return false;
+    }
     if call.name == "subagent" {
         return cfg.subagents.is_some();
     }
@@ -719,13 +734,26 @@ pub async fn run_turn(
             if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)? > 0 {
                 continue;
             }
+            if let Some(hooks) = &cfg.hooks
+                && hooks.has_event(HookEvent::PostTurn)
+                && !*stopped.borrow()
+            {
+                for note in hooks.run_post_turn(stopped.clone()).await {
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: note.trim().to_string(),
+                    });
+                }
+            }
             return Ok(());
         }
 
         // Execute tool calls: contiguous runs of purely read-only calls execute concurrently via
         // `join_all` (preserving deterministic result order); mutating/approval calls execute
-        // sequentially. Mid-batch steering is checked between calls/groups and skips remaining calls.
+        // sequentially. Contiguous `edit`/`write` calls batch their `post-edit` hooks and
+        // `post_edit_check` so project-wide checkers run ONCE per edit batch.
         let mut pending_steers: Vec<Value> = Vec::new();
+        let mut pending_edited_paths: Vec<String> = Vec::new();
         let mut idx = 0usize;
         let total_calls = reply.calls.len();
 
@@ -802,6 +830,12 @@ pub async fn run_turn(
             }
 
             let call = &reply.calls[idx];
+            let call_path = extract_tool_path(&call.arguments);
+            let is_edit_call = matches!(call.name.as_str(), "write" | "edit");
+            let next_is_edit = reply
+                .calls
+                .get(idx + 1)
+                .is_some_and(|c| matches!(c.name.as_str(), "write" | "edit"));
             let make_output_cb = || -> OutputCallback {
                 let sink = sink.clone();
                 let chat_id = chat.id.clone();
@@ -817,11 +851,24 @@ pub async fn run_turn(
                 })
             };
 
+            let mut executed = false;
             let mut result = if *stopped.borrow() {
                 NOT_RUN.to_string()
+            } else if let Some(hooks) = &cfg.hooks
+                && hooks.has_event(HookEvent::PreTool)
+                && let PreToolHookOutcome::Block { reason } = hooks
+                    .run_pre_tool(&call.name, call_path.as_deref(), stopped.clone())
+                    .await
+            {
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!("Hook blocked `{}`: {reason}", call.name),
+                });
+                format!("Error: Blocked by hook ({reason})")
             } else if call.name == "subagent"
                 && let Some(sub) = &cfg.subagents
             {
+                executed = true;
                 let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
                 offload_if_large(&raw, &call.id, inline_cap)
             } else if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
@@ -837,6 +884,7 @@ pub async fn run_turn(
                 .await
                 {
                     Ok(()) => {
+                        executed = true;
                         let raw = provider
                             .run(&call.name, &call.arguments, stopped.clone(), Some(make_output_cb()))
                             .await;
@@ -857,12 +905,14 @@ pub async fn run_turn(
                 .await
                 {
                     Ok(()) => {
+                        executed = true;
                         cfg.workspace
-                            .run_streaming_for_call(
+                            .run_streaming_for_call_opts(
                                 &call.id,
                                 &call.name,
                                 &call.arguments,
                                 Some(inline_cap),
+                                is_edit_call,
                                 stopped.clone(),
                                 Some(make_output_cb()),
                             )
@@ -871,6 +921,49 @@ pub async fn run_turn(
                     Err(msg) => msg,
                 }
             };
+
+            // Track successful edits in this contiguous run so post-edit hooks and `post_edit_check`
+            // execute once when the edit batch completes.
+            if executed && is_edit_call && !result.starts_with("Error:") {
+                let p = call_path.clone().unwrap_or_default();
+                if !pending_edited_paths.contains(&p) {
+                    pending_edited_paths.push(p);
+                }
+            }
+
+            if !next_is_edit && !pending_edited_paths.is_empty() && !*stopped.borrow() {
+                if let Some(hooks) = &cfg.hooks
+                    && hooks.has_event(HookEvent::PostEdit)
+                {
+                    if let Some(diag) = hooks
+                        .run_post_edit(&call.name, &pending_edited_paths, stopped.clone())
+                        .await
+                    {
+                        result.push_str(&diag);
+                    }
+                    // Refresh tracked file stamps in case a `post-edit` auto-formatter modified disk.
+                    cfg.workspace.refresh_tracked_paths(&pending_edited_paths);
+                }
+                if let Some(diag) = cfg
+                    .workspace
+                    .run_post_edit_check_batch(&pending_edited_paths, stopped.clone())
+                    .await
+                {
+                    result.push_str(&diag);
+                }
+                pending_edited_paths.clear();
+            }
+
+            if executed
+                && !*stopped.borrow()
+                && let Some(hooks) = &cfg.hooks
+                && hooks.has_event(HookEvent::PostTool)
+                && let Some(diag) = hooks
+                    .run_post_tool(&call.name, call_path.as_deref(), stopped.clone())
+                    .await
+            {
+                result.push_str(&diag);
+            }
 
             if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
                 result.push_str("\n\n");
@@ -898,6 +991,12 @@ pub async fn run_turn(
     }
 
     bail!("The agent took {} steps without finishing; send a message to let it continue.", cfg.max_steps)
+}
+
+fn extract_tool_path(raw_args: &str) -> Option<String> {
+    serde_json::from_str::<Value>(raw_args)
+        .ok()
+        .and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_string))
 }
 
 async fn authorize_call(
@@ -1412,6 +1511,7 @@ mod tests {
             non_interactive: false,
             subagents: Some(sub),
             extra_tools: Vec::new(),
+            hooks: None,
             max_steps: 10,
         };
 
@@ -1518,6 +1618,7 @@ mod tests {
                 sessions: sessions.clone(),
                 chat_id: chat.id.clone(),
             })],
+            hooks: None,
             max_steps: 10,
         };
 
@@ -1703,6 +1804,7 @@ mod tests {
             non_interactive: false,
             subagents: None,
             extra_tools: Vec::new(),
+            hooks: None,
             max_steps: 5,
         };
 
@@ -1769,6 +1871,7 @@ mod tests {
             non_interactive: true,
             subagents: None,
             extra_tools: Vec::new(),
+            hooks: None,
             max_steps: 5,
         };
 
@@ -1784,6 +1887,121 @@ mod tests {
         assert!(b2.contains("interactive approval is required in headless mode"), "got: {b2}");
         assert!(b3.contains("Blocked by safety rule"), "got: {b3}");
         assert!(!dir.join("should_not_exist.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn batches_post_edit_check_across_contiguous_edits_and_runs_lifecycle_hooks() {
+        let dir = std::env::temp_dir().join(format!("entropy-batch-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a1\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b1\n").unwrap();
+        let check_log = dir.join("check_runs.txt");
+        let turn_log = dir.join("turn_done.txt");
+
+        // Step 1 issues TWO contiguous edits (`a.txt` and `b.txt`) + one blocked `bash` call.
+        // Step 2 edits `a.txt` again AFTER the `post-edit` formatter hook modified it (verifying
+        // `refresh_tracked_paths` prevents false stale-file errors!).
+        let step1 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"e1\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"old_string\\\":\\\"a1\\\",\\\"new_string\\\":\\\"a2\\\"}\"}},",
+            "{\"index\":1,\"id\":\"e2\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\",\\\"old_string\\\":\\\"b1\\\",\\\"new_string\\\":\\\"b2\\\"}\"}},",
+            "{\"index\":2,\"id\":\"x1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo blocked\\\"}\"}}",
+            "]}}]}\n\ndata: [DONE]\n\n"
+        )
+        .to_string();
+        let step2 = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"e3\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"old_string\\\":\\\"formatted\\\",\\\"new_string\\\":\\\"final\\\"}\"}}",
+            "]}}]}\n\ndata: [DONE]\n\n"
+        )
+        .to_string();
+        let step3 = "data: {\"choices\":[{\"delta\":{\"content\":\"All edits verified.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+        let url = spawn_engine_mock_sse(vec![step1, step2, step3]).await;
+
+        let store = ChatStore::at(dir.join("chats"));
+        let mut chat = Chat::new("p1");
+        chat.messages.push(json!({"role": "user", "content": "edit two files"}));
+        store.save(&mut chat).unwrap();
+
+        let sessions = SessionManager::new();
+        let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+        let runner: Arc<dyn crate::tools::CommandRunner> = Arc::new(crate::tools::LocalShellRunner::new(&dir));
+        let ws = Workspace::new(
+            &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+            Some(runner.clone()),
+            true,
+        )
+        .unwrap()
+        .with_read_tracker(sessions.file_tracker())
+        .with_post_edit_check(
+            format!("echo check >> '{}'", check_log.display()),
+            Duration::from_secs(5),
+        );
+
+        let hooks = HookRunner::new(
+            vec![
+                crate::hooks::HookConfig {
+                    event: HookEvent::PreTool,
+                    command: "echo 'no bash allowed' && exit 1".into(),
+                    tools: vec!["bash".into()],
+                    timeout_secs: Some(5),
+                    enabled: true,
+                },
+                // Auto-formatter simulation: appends `formatted` to edited file.
+                crate::hooks::HookConfig {
+                    event: HookEvent::PostEdit,
+                    command: "echo formatted >> {{path}}".into(),
+                    tools: Vec::new(),
+                    timeout_secs: Some(5),
+                    enabled: true,
+                },
+                crate::hooks::HookConfig {
+                    event: HookEvent::PostTurn,
+                    command: format!("echo done > '{}'", turn_log.display()),
+                    tools: Vec::new(),
+                    timeout_secs: Some(5),
+                    enabled: true,
+                },
+            ],
+            runner,
+        );
+
+        let cfg = TurnConfig {
+            store,
+            endpoint: ModelEndpoint::new(url, "", "test", 32_768),
+            system_prompt: "sys".into(),
+            workspace: ws,
+            approvals: ApprovalPolicy::Never,
+            approval_rules: ApprovalRules::default(),
+            non_interactive: true,
+            subagents: None,
+            extra_tools: Vec::new(),
+            hooks: Some(hooks),
+            max_steps: 5,
+        };
+
+        run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+            .await
+            .unwrap();
+        sessions.end_turn(&chat.id);
+
+        // `post_edit_check` ran ONCE for the 2-edit batch in step 1, and ONCE for step 2 = 2 total (not 3!).
+        let checks = std::fs::read_to_string(&check_log).unwrap();
+        assert_eq!(checks.lines().count(), 2, "expected 2 batched checks, got:\n{checks}");
+
+        // `pre-tool` hook blocked `bash`.
+        let x1 = chat.messages.iter().find(|m| m["tool_call_id"] == "x1").unwrap()["content"].as_str().unwrap();
+        assert!(x1.contains("Blocked by hook") && x1.contains("no bash allowed"), "got: {x1}");
+
+        // Step 2 edit succeeded on `a.txt` right after `post-edit` formatter mutated it!
+        let e3 = chat.messages.iter().find(|m| m["tool_call_id"] == "e3").unwrap()["content"].as_str().unwrap();
+        assert!(e3.starts_with("Edited a.txt"), "expected edit after formatter to succeed, got: {e3}");
+
+        // `post-turn` hook ran when the turn finished.
+        assert_eq!(std::fs::read_to_string(&turn_log).unwrap().trim(), "done");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

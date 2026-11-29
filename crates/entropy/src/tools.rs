@@ -5,11 +5,11 @@
 //! behind [`CommandRunner`] so macOS Seatbelt, Linux VM (`container`), or test runners plug in
 //! cleanly with zero platform coupling inside the harness.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -440,6 +440,73 @@ async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+/// Lightweight content fingerprint for detecting external modifications between `read` and `edit`/`write`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: usize,
+    hash: u64,
+}
+
+impl FileStamp {
+    fn of(bytes: &[u8]) -> Self {
+        // Fast FNV-1a 64-bit hash — catches same-millisecond external edits without extra deps.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        Self { len: bytes.len(), hash: h }
+    }
+}
+
+/// Thread-safe session tracker recording content fingerprints of files read or written by the agent.
+///
+/// Prevents `edit`/`write` from silently clobbering files that were modified externally (e.g. by
+/// the user, `cargo fmt`, or `git checkout`) after the agent last read them.
+#[derive(Debug, Default)]
+pub struct FileReadTracker {
+    stamps: Mutex<HashMap<PathBuf, FileStamp>>,
+}
+
+impl FileReadTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, canonical_path: &Path, bytes: &[u8]) {
+        self.stamps
+            .lock()
+            .unwrap()
+            .insert(canonical_path.to_path_buf(), FileStamp::of(bytes));
+    }
+
+    /// Returns `false` when `canonical_path` was previously observed in this session and its
+    /// on-disk contents have changed since then.
+    pub fn is_fresh(&self, canonical_path: &Path, current_bytes: &[u8]) -> bool {
+        let guard = self.stamps.lock().unwrap();
+        if let Some(&recorded) = guard.get(canonical_path) {
+            recorded == FileStamp::of(current_bytes)
+        } else {
+            true
+        }
+    }
+
+    /// Updates the recorded stamp from disk if `canonical_path` is already tracked (used after a
+    /// `post-edit` auto-formatter like `rustfmt` reformats an edited file).
+    pub fn refresh_from_disk(&self, canonical_path: &Path) {
+        let mut guard = self.stamps.lock().unwrap();
+        if guard.contains_key(canonical_path)
+            && let Ok(bytes) = std::fs::read(canonical_path)
+        {
+            guard.insert(canonical_path.to_path_buf(), FileStamp::of(&bytes));
+        }
+    }
+
+    pub fn clear(&self) {
+        self.stamps.lock().unwrap().clear();
+    }
+}
+
 /// Optional post-edit checker command (e.g. `cargo check --message-format=short` or `tsc --noEmit`).
 #[derive(Debug, Clone)]
 pub struct PostEditChecker {
@@ -459,6 +526,8 @@ pub struct Workspace {
     checkpoint: Option<Arc<CheckpointRecorder>>,
     /// Optional post-edit checker executed after successful `write`/`edit` calls.
     post_edit_check: Option<PostEditChecker>,
+    /// Session file-read tracker guarding against clobbering externally modified files.
+    read_tracker: Arc<FileReadTracker>,
     edits: bool,
 }
 
@@ -492,8 +561,23 @@ impl Workspace {
             path_mapper: None,
             checkpoint: None,
             post_edit_check: None,
+            read_tracker: Arc::new(FileReadTracker::new()),
             edits,
         })
+    }
+
+    pub fn with_read_tracker(mut self, tracker: Arc<FileReadTracker>) -> Self {
+        self.read_tracker = tracker;
+        self
+    }
+
+    /// Refreshes tracked file stamps from disk for `raw_paths` (call after `post-edit` auto-formatters).
+    pub fn refresh_tracked_paths(&self, raw_paths: &[String]) {
+        for raw in raw_paths {
+            if let Ok(resolved) = self.resolve(raw, Access::Read) {
+                self.read_tracker.refresh_from_disk(&resolved);
+            }
+        }
     }
 
     pub fn with_path_mapper(mut self, mapper: Arc<dyn PathMapper>) -> Self {
@@ -647,6 +731,32 @@ impl Workspace {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> String {
+        self.run_streaming_for_call_opts(
+            call_id,
+            name,
+            arguments,
+            max_inline_chars,
+            false,
+            cancel,
+            on_output,
+        )
+        .await
+    }
+
+    /// Variant of [`Workspace::run_streaming_for_call`] allowing callers (such as `engine::run_turn`)
+    /// to defer `post_edit_check` across contiguous `edit`/`write` calls so project-wide checkers
+    /// run once per edit batch instead of failing noisily mid-refactor.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_streaming_for_call_opts(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        max_inline_chars: Option<usize>,
+        defer_post_edit: bool,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> String {
         let raw_args = if arguments.trim().is_empty() { "{}" } else { arguments };
         let parsed = serde_json::from_str::<Value>(raw_args).or_else(|_| {
             let repaired = crate::wire::repair_tool_arguments(raw_args);
@@ -673,7 +783,8 @@ impl Workspace {
                 if name == "read" {
                     return text;
                 }
-                if matches!(name, "write" | "edit")
+                if !defer_post_edit
+                    && matches!(name, "write" | "edit")
                     && let Some(tail) = self.run_post_edit_check(&args, cancel).await
                 {
                     text.push_str(&tail);
@@ -692,31 +803,35 @@ impl Workspace {
         }
     }
 
-    async fn run_post_edit_check(&self, args: &Value, cancel: watch::Receiver<bool>) -> Option<String> {
+    /// Runs the configured `post_edit_check` once for a batch of edited paths.
+    /// If the command references `{{path}}`, it runs once per unique path; otherwise it runs once
+    /// for the entire batch.
+    pub async fn run_post_edit_check_batch(
+        &self,
+        paths: &[String],
+        cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
         let checker = self.post_edit_check.as_ref()?;
         let runner = self.runner.as_ref()?;
-        let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
-        let cmd = checker
-            .command
-            .replace("{{path}}", &shell_single_quote(raw_path));
-        match runner.run(&cmd, checker.timeout, cancel).await {
-            Ok(out) => {
-                if out.exit_summary == "exit code 0" {
-                    None
-                } else {
-                    let tail = tail_diagnostic(&out.output, POST_EDIT_TAIL_LINES, POST_EDIT_TAIL_CHARS);
-                    if tail.is_empty() {
-                        Some(format!("\n\n[Post-edit check failed ({})]", out.exit_summary))
-                    } else {
-                        Some(format!(
-                            "\n\n[Post-edit check failed ({})]:\n{}",
-                            out.exit_summary, tail
-                        ))
-                    }
+        if checker.command.contains("{{path}}") {
+            let mut diags = Vec::new();
+            for raw_path in paths {
+                let cmd = checker
+                    .command
+                    .replace("{{path}}", &shell_single_quote(raw_path));
+                if let Some(d) = exec_post_edit_cmd(runner.as_ref(), &cmd, checker.timeout, cancel.clone()).await {
+                    diags.push(d);
                 }
             }
-            Err(err) => Some(format!("\n\n[Post-edit check error: {err}]")),
+            (!diags.is_empty()).then(|| diags.join("\n"))
+        } else {
+            exec_post_edit_cmd(runner.as_ref(), &checker.command, checker.timeout, cancel).await
         }
+    }
+
+    async fn run_post_edit_check(&self, args: &Value, cancel: watch::Receiver<bool>) -> Option<String> {
+        let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
+        self.run_post_edit_check_batch(&[raw_path.to_string()], cancel).await
     }
 
     /// `path` (relative to the main folder unless absolute) with symlinks resolved, if the
@@ -776,6 +891,7 @@ impl Workspace {
             return Err(format!("{shown} is too large to read ({} bytes)", meta.len()));
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("{shown}: {e}"))?;
+        self.read_tracker.record(&path, &bytes);
         if bytes[..bytes.len().min(8000)].contains(&0) {
             return Ok(format!("{shown} is a binary file ({} bytes).", bytes.len()));
         }
@@ -939,7 +1055,17 @@ impl Workspace {
             return Err(format!("{} is a symlink", self.show(&path)));
         }
         let existed = path.exists();
-        let before = existed.then(|| std::fs::read_to_string(&path).ok()).flatten();
+        let before_bytes = existed.then(|| std::fs::read(&path).ok()).flatten();
+        if let Some(bytes) = &before_bytes
+            && !self.read_tracker.is_fresh(&path, bytes)
+        {
+            return Err(format!(
+                "{} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {} first before overwriting.",
+                self.show(&path),
+                self.show(&path),
+            ));
+        }
+        let before = before_bytes.and_then(|b| String::from_utf8(b).ok());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", self.show(parent)))?;
         }
@@ -947,6 +1073,7 @@ impl Workspace {
             ckpt.record_before_write(&path);
         }
         std::fs::write(&path, content).map_err(|e| format!("{}: {e}", self.show(&path)))?;
+        self.read_tracker.record(&path, content.as_bytes());
         let shown = self.show(&path);
         let mut msg = format!(
             "{} {} ({} lines).",
@@ -968,6 +1095,11 @@ impl Workspace {
         let path = self.resolve(str_arg(args, "path")?, Access::Write)?;
         let shown = self.show(&path);
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?;
+        if !self.read_tracker.is_fresh(&path, text.as_bytes()) {
+            return Err(format!(
+                "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before editing."
+            ));
+        }
 
         let outcome = if let Some(raw_edits) = args.get("edits") {
             let specs: Vec<EditSpec> = serde_json::from_value(raw_edits.clone())
@@ -984,6 +1116,7 @@ impl Workspace {
             ckpt.record_before_write(&path);
         }
         std::fs::write(&path, &outcome.updated).map_err(|e| format!("{shown}: {e}"))?;
+        self.read_tracker.record(&path, outcome.updated.as_bytes());
         let note = if outcome.strategy == edit::MatchStrategy::Exact {
             String::new()
         } else {
@@ -1021,6 +1154,32 @@ impl Workspace {
             .run_streaming(command, Duration::from_secs(timeout), cancel, on_output)
             .await?;
         Ok(output.format())
+    }
+}
+
+async fn exec_post_edit_cmd(
+    runner: &dyn CommandRunner,
+    cmd: &str,
+    timeout: Duration,
+    cancel: watch::Receiver<bool>,
+) -> Option<String> {
+    match runner.run(cmd, timeout, cancel).await {
+        Ok(out) => {
+            if out.exit_summary == "exit code 0" {
+                None
+            } else {
+                let tail = tail_diagnostic(&out.output, POST_EDIT_TAIL_LINES, POST_EDIT_TAIL_CHARS);
+                if tail.is_empty() {
+                    Some(format!("\n\n[Post-edit check failed ({})]", out.exit_summary))
+                } else {
+                    Some(format!(
+                        "\n\n[Post-edit check failed ({})]:\n{}",
+                        out.exit_summary, tail
+                    ))
+                }
+            }
+        }
+        Err(err) => Some(format!("\n\n[Post-edit check error: {err}]")),
     }
 }
 
@@ -1459,6 +1618,56 @@ mod tests {
         )
         .await;
         assert!(!res_ok.contains("Post-edit check"), "{res_ok}");
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn stale_file_guard_rejects_edit_after_external_modification() {
+        let (root, ws) = workspace("stale-guard");
+        let file = root.join("app/src/lib.rs");
+
+        // 1. Agent reads the file -> tracker records stamp.
+        let read_out = run(&ws, "read", json!({"path": "src/lib.rs"})).await;
+        assert!(read_out.contains("fn one()"));
+
+        // 2. Agent's own consecutive edits succeed because tracker updates after each edit.
+        let edit1 = run(
+            &ws,
+            "edit",
+            json!({"path": "src/lib.rs", "old_string": "fn one() {}", "new_string": "fn one_v2() {}"}),
+        )
+        .await;
+        assert!(edit1.starts_with("Edited src/lib.rs"), "{edit1}");
+
+        // 3. External modification (e.g. user edit or `git checkout`) invalidates the recorded stamp.
+        std::fs::write(&file, "fn one_v2() {}\nfn two() {}\nfn external() {}\n").unwrap();
+
+        let stale_edit = run(
+            &ws,
+            "edit",
+            json!({"path": "src/lib.rs", "old_string": "fn two() {}", "new_string": "fn two_v2() {}"}),
+        )
+        .await;
+        assert!(stale_edit.contains("changed on disk since you last read it"), "{stale_edit}");
+
+        let stale_write = run(
+            &ws,
+            "write",
+            json!({"path": "src/lib.rs", "content": "clobbered\n"}),
+        )
+        .await;
+        assert!(stale_write.contains("changed on disk since you last read it"), "{stale_write}");
+
+        // 4. Re-reading refreshes the stamp so editing succeeds again.
+        let _ = run(&ws, "read", json!({"path": "src/lib.rs"})).await;
+        let fresh_edit = run(
+            &ws,
+            "edit",
+            json!({"path": "src/lib.rs", "old_string": "fn two() {}", "new_string": "fn two_v2() {}"}),
+        )
+        .await;
+        assert!(fresh_edit.starts_with("Edited src/lib.rs"), "{fresh_edit}");
 
         std::fs::remove_dir_all(root).ok();
     }
