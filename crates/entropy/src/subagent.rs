@@ -10,16 +10,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
-use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::chat::{Chat, ChatStore};
-use crate::engine::{
-    ModelEndpoint, SessionManager, StreamReply, SubagentHandler, TokenUsage, ToolCall,
-    consume_sse_event, find_sse_event_end,
-};
+use crate::engine::{ModelEndpoint, SessionManager, StreamReply, SubagentHandler, TokenUsage, ToolCall};
 use crate::tools::{Workspace, WorkspaceFolder, inline_output_cap, offload_if_large};
 
 /// Maximum steps an isolated read-only sub-agent may take before summarizing.
@@ -240,15 +235,17 @@ pub async fn run_subagent_loop_with_options(
             if *parent_cancel.borrow() || *subagent_cancel.borrow() {
                 return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
             }
-            let body = json!({
-                "model": endpoint.model,
-                "messages": messages,
-                "tools": tools,
-                "stream": true,
-                "stream_options": { "include_usage": true }
-            });
+            let system_str = messages
+                .first()
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            let active_slice = if messages.first().and_then(|m| m["role"].as_str()) == Some("system") {
+                &messages[1..]
+            } else {
+                &messages[..]
+            };
             let reply = tokio::select! {
-                r = stream_subagent_reply(&req.id, &client, endpoint, &body, observer) => r?,
+                r = stream_subagent_reply(&req.id, &client, endpoint, system_str, active_slice, &tools, observer) => r?,
                 _ = parent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                 _ = subagent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
             };
@@ -343,14 +340,17 @@ pub async fn run_subagent_loop_with_options(
             started_at,
         );
 
-        let synthesis_body = json!({
-            "model": endpoint.model,
-            "messages": messages,
-            "stream": true,
-            "stream_options": { "include_usage": true }
-        });
+        let system_str = messages
+            .first()
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        let active_slice = if messages.first().and_then(|m| m["role"].as_str()) == Some("system") {
+            &messages[1..]
+        } else {
+            &messages[..]
+        };
         let synth_reply = tokio::select! {
-            r = stream_subagent_reply(&req.id, &client, endpoint, &synthesis_body, observer) => r?,
+            r = stream_subagent_reply(&req.id, &client, endpoint, system_str, active_slice, &[], observer) => r?,
             _ = parent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
             _ = subagent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
         };
@@ -618,50 +618,31 @@ async fn stream_subagent_reply(
     sub_id: &str,
     client: &reqwest::Client,
     endpoint: &ModelEndpoint,
-    body: &Value,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
     observer: Option<&dyn SubagentObserver>,
 ) -> anyhow::Result<StreamReply> {
-    let mut req = client.post(&endpoint.completions_url).json(body);
-    if !endpoint.api_key.trim().is_empty() {
-        req = req.bearer_auth(&endpoint.api_key);
-    }
-    let response = req.send().await.context("couldn't reach the model server")?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        bail!("the model server said {status}: {text}");
-    }
-    let mut reply = StreamReply::default();
-    let mut calls: Vec<ToolCall> = Vec::new();
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut last = Instant::now();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        buffer.extend_from_slice(&chunk.context("the sub-agent reply was cut off")?);
-        while let Some((start, end)) = find_sse_event_end(&buffer) {
-            let event: Vec<u8> = buffer.drain(..end).collect();
-            consume_sse_event(&event[..start], &mut reply, &mut calls)?;
+    let mut on_delta = |content: &str, _reasoning: &str| {
+        if !content.is_empty()
+            && let Some(obs) = observer
+        {
+            obs.on_event(SubagentEvent::LiveText {
+                id: sub_id.to_string(),
+                text: content.to_string(),
+            });
         }
-        if last.elapsed() >= Duration::from_millis(120) && !reply.content.is_empty() {
-            if let Some(obs) = observer {
-                obs.on_event(SubagentEvent::LiveText {
-                    id: sub_id.to_string(),
-                    text: reply.content.clone(),
-                });
-            }
-            last = Instant::now();
-        }
-    }
-    if !buffer.is_empty() {
-        consume_sse_event(&buffer, &mut reply, &mut calls)?;
-    }
-    for (i, call) in calls.iter_mut().enumerate() {
-        if call.id.is_empty() {
-            call.id = format!("subcall_{i}");
-        }
-    }
-    reply.calls = calls.into_iter().filter(|c| !c.name.is_empty()).collect();
-    Ok(reply)
+    };
+    crate::wire::stream_chat(
+        client,
+        endpoint,
+        system_prompt,
+        messages,
+        tools,
+        Duration::from_millis(120),
+        Some(&mut on_delta),
+    )
+    .await
 }
 
 #[cfg(test)]

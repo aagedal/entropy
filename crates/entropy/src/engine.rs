@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use futures_util::StreamExt;
 use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -116,14 +115,22 @@ pub trait SubagentHandler: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>>;
 }
 
-/// Endpoint and credentials for one OpenAI-compatible chat-completions model call.
+/// Endpoint and credentials for one model call (OpenAI Chat Completions, Anthropic Messages,
+/// or OpenAI Responses — inferred automatically from `completions_url`).
 #[derive(Debug, Clone)]
 pub struct ModelEndpoint {
-    /// Full `/v1/chat/completions` URL.
+    /// Full request endpoint URL (`/v1/chat/completions`, `/v1/messages`, or `/v1/responses`).
     pub completions_url: String,
     pub api_key: String,
     pub model: String,
     pub context_window: u64,
+}
+
+impl ModelEndpoint {
+    /// Returns the wire protocol implied by `completions_url`.
+    pub fn wire_protocol(&self) -> crate::models::WireProtocol {
+        crate::models::WireProtocol::from_endpoint_url(&self.completions_url)
+    }
 }
 
 struct RunningTurn {
@@ -460,20 +467,25 @@ pub async fn run_turn(
             );
         }
 
-        let mut messages = Vec::with_capacity(1 + active.len());
-        messages.push(system.clone());
-        messages.extend(active);
-
-        let body = json!({
-            "model": cfg.endpoint.model,
-            "messages": messages,
-            "tools": tools,
-            "stream": true,
-            "stream_options": { "include_usage": true }
-        });
-
+        let chat_id_for_delta = chat.id.clone();
+        let sink_for_delta = sink.clone();
+        let mut emit_delta = |content: &str, reasoning: &str| {
+            sink_for_delta.emit(HarnessEvent::Delta {
+                chat: chat_id_for_delta.clone(),
+                content: content.to_string(),
+                reasoning: reasoning.to_string(),
+            });
+        };
         let reply = tokio::select! {
-            reply = stream_reply(sink.as_ref(), &client, &cfg.endpoint, &body, &chat.id) => reply?,
+            reply = crate::wire::stream_chat(
+                &client,
+                &cfg.endpoint,
+                &cfg.system_prompt,
+                &active,
+                &tools,
+                DELTA_EVERY,
+                Some(&mut emit_delta),
+            ) => reply?,
             _ = stopped.wait_for(|s| *s) => return Ok(()),
         };
 
@@ -743,29 +755,18 @@ async fn run_compaction_summary(
     chat: &Chat,
     split_index: usize,
 ) -> anyhow::Result<String> {
-    let body = json!({
-        "model": endpoint.model,
-        "messages": context::build_compaction_prompt(chat, split_index),
-        "stream": false,
-        "max_tokens": 1024
-    });
-    let mut req = client.post(&endpoint.completions_url).json(&body);
-    if !endpoint.api_key.trim().is_empty() {
-        req = req.bearer_auth(&endpoint.api_key);
-    }
-    let response = req
-        .send()
+    let prompt_msgs = context::build_compaction_prompt(chat, split_index);
+    let system_prompt = prompt_msgs
+        .first()
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    let user_prompt = prompt_msgs
+        .get(1)
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
+    let summary = crate::wire::complete_text(client, endpoint, system_prompt, user_prompt, 1024, None)
         .await
-        .context("couldn't reach the model server for compaction")?;
-    if !response.status().is_success() {
-        bail!("compaction request failed with {}", response.status());
-    }
-    let val: Value = response.json().await.context("invalid compaction response")?;
-    let summary = val["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string();
+        .context("compaction summary request failed")?;
     anyhow::ensure!(!summary.is_empty(), "empty compaction summary");
     Ok(summary)
 }
@@ -816,63 +817,6 @@ pub struct StreamReply {
     pub reasoning: String,
     pub calls: Vec<ToolCall>,
     pub usage: Option<TokenUsage>,
-}
-
-async fn stream_reply(
-    sink: &dyn EventSink,
-    client: &reqwest::Client,
-    endpoint: &ModelEndpoint,
-    body: &Value,
-    chat: &str,
-) -> anyhow::Result<StreamReply> {
-    let mut req = client.post(&endpoint.completions_url).json(body);
-    if !endpoint.api_key.trim().is_empty() {
-        req = req.bearer_auth(&endpoint.api_key);
-    }
-    let response = req
-        .send()
-        .await
-        .context("couldn't reach the model server")?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        let message = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-            .unwrap_or(text);
-        bail!("the model server said {status}: {message}");
-    }
-
-    let mut reply = StreamReply::default();
-    let mut calls: Vec<ToolCall> = Vec::new();
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut last = Instant::now();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        buffer.extend_from_slice(&chunk.context("the reply was cut off")?);
-        while let Some((start, end)) = find_sse_event_end(&buffer) {
-            let event: Vec<u8> = buffer.drain(..end).collect();
-            consume_sse_event(&event[..start], &mut reply, &mut calls)?;
-        }
-        if last.elapsed() >= DELTA_EVERY {
-            sink.emit(HarnessEvent::Delta {
-                chat: chat.to_string(),
-                content: reply.content.clone(),
-                reasoning: reply.reasoning.clone(),
-            });
-            last = Instant::now();
-        }
-    }
-    if !buffer.is_empty() {
-        consume_sse_event(&buffer, &mut reply, &mut calls)?;
-    }
-    for (i, call) in calls.iter_mut().enumerate() {
-        if call.id.is_empty() {
-            call.id = format!("call_{i}");
-        }
-    }
-    reply.calls = calls.into_iter().filter(|c| !c.name.is_empty()).collect();
-    Ok(reply)
 }
 
 /// Finds the first `\n\n` or `\r\n\r\n` boundary in a raw byte buffer so multi-byte UTF-8
@@ -932,7 +876,10 @@ pub fn read_delta(delta: &Value, reply: &mut StreamReply, calls: &mut Vec<ToolCa
     if let Some(text) = delta["content"].as_str() {
         reply.content.push_str(text);
     }
-    if let Some(text) = delta["reasoning_content"].as_str() {
+    if let Some(text) = delta["reasoning_content"]
+        .as_str()
+        .or_else(|| delta["reasoning"].as_str())
+    {
         reply.reasoning.push_str(text);
     }
     for part in delta["tool_calls"].as_array().into_iter().flatten() {

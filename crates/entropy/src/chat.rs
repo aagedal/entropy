@@ -74,6 +74,10 @@ pub struct ChatSummary {
     pub updated: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_at: Option<usize>,
+    #[serde(default)]
+    pub message_count: usize,
 }
 
 /// Filesystem store for chats under `<data_dir>/chats/<project>/<id>.json`.
@@ -147,6 +151,8 @@ impl ChatStore {
                 title: c.title,
                 updated: c.updated,
                 parent_id: c.parent_id,
+                forked_at: c.forked_at,
+                message_count: c.messages.len(),
             })
             .collect();
         chats.sort_by_key(|c| std::cmp::Reverse(c.updated));

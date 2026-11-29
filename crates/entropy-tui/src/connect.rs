@@ -1,21 +1,234 @@
-//! Endpoint resolution and local server auto-discovery for the standalone Entropy TUI.
+//! Endpoint resolution, cloud/local provider presets, named profiles, and fast parallel
+//! local server auto-discovery for the standalone Entropy TUI.
 //!
-//! When `--url` / `ENTROPY_BASE_URL` / `OPENAI_BASE_URL` isn't explicitly set (or when the user
-//! runs `/connect` with no arguments), probes common local servers in parallel:
-//! 1. Agent Superviser guarded API (`http://127.0.0.1:8787/v1`, automatically reading its local key)
-//! 2. `llama-server` (`http://127.0.0.1:8080/v1`)
-//! 3. LM Studio (`http://127.0.0.1:1234/v1`)
-//! 4. Ollama (`http://127.0.0.1:11434/v1`)
-//! 5. oMLX (`http://127.0.0.1:8000/v1`)
+//! Startup is non-blocking: [`Connection::pending`] constructs an optimistic initial state in
+//! <1ms so the TUI opens immediately and accepts user input before network probes finish.
+//! [`resolve_connection_spec`] then runs in the background.
 
 use std::time::Duration;
 
-use entropy::{ModelEndpoint, ModelInfo, completions_url, models};
-use futures_util::future::join_all;
+use entropy::{
+    EntropyConfig, ModelEndpoint, ModelInfo, WireProtocol, endpoint_url, find_provider_by_url,
+    find_provider_preset, infer_context_window, models,
+};
+use tokio::sync::mpsc;
 
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 65_536;
 
-/// Resolved connection configuration for the TUI.
+/// Target endpoint specification resolved from CLI flags, config/profiles, or `/connect`.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionSpec {
+    pub profile: Option<String>,
+    pub provider: Option<String>,
+    pub wire: Option<WireProtocol>,
+    pub label: Option<String>,
+    pub url: Option<String>,
+    pub api_key: Option<String>,
+    pub api_key_env: Option<String>,
+    pub model: Option<String>,
+    pub context_window: Option<u64>,
+}
+
+impl ConnectionSpec {
+    /// Builds a [`ConnectionSpec`] from CLI overrides, environment variables, and merged config.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_cli_and_config(
+        config: &EntropyConfig,
+        cli_profile: Option<String>,
+        cli_provider: Option<String>,
+        cli_url: Option<String>,
+        cli_api_key: Option<String>,
+        cli_model: Option<String>,
+        cli_context: Option<u64>,
+    ) -> Self {
+        // Explicit `--url` (or `ENTROPY_BASE_URL` via clap) overrides profile/provider URL.
+        if let Some(raw_url) = cli_url.filter(|s| !s.trim().is_empty()) {
+            let base_url = models::normalize_base_url(&raw_url);
+            let preset = find_provider_by_url(&base_url);
+            let api_key_env = preset.and_then(|p| p.api_key_env.map(str::to_string));
+            let api_key = cli_api_key
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    api_key_env
+                        .as_deref()
+                        .and_then(|env| std::env::var(env).ok())
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| std::env::var("OPENAI_API_KEY").ok().filter(|s| !s.trim().is_empty()))
+                .or_else(|| config.api_key.clone());
+            let model = cli_model.or_else(|| config.model.clone());
+            let wire = if raw_url.trim().trim_end_matches('/').ends_with("/messages") {
+                Some(WireProtocol::AnthropicMessages)
+            } else if raw_url.trim().trim_end_matches('/').ends_with("/responses") {
+                Some(WireProtocol::OpenAiResponses)
+            } else {
+                config.wire.or_else(|| preset.map(|p| p.wire))
+            };
+            return Self {
+                profile: None,
+                provider: preset.map(|p| p.id.to_string()),
+                wire,
+                label: preset.map(|p| p.label.to_string()),
+                url: Some(base_url),
+                api_key,
+                api_key_env,
+                model,
+                context_window: cli_context.or(config.context_window),
+            };
+        }
+
+        let resolved = config.resolve_endpoint(cli_profile.as_deref(), cli_provider.as_deref());
+        let env_url = if resolved.base_url.is_none() {
+            std::env::var("OPENAI_BASE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        let url = resolved.base_url.or(env_url);
+        let preset_from_url = url.as_deref().and_then(find_provider_by_url);
+
+        let api_key_env = resolved
+            .api_key_env
+            .or_else(|| preset_from_url.and_then(|p| p.api_key_env.map(str::to_string)));
+
+        let api_key = cli_api_key
+            .filter(|s| !s.trim().is_empty())
+            .or(resolved.api_key)
+            .or_else(|| {
+                api_key_env
+                    .as_deref()
+                    .and_then(|env| std::env::var(env).ok())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                // Only fall back to OPENAI_API_KEY if we're connecting to a configured URL (not local auto-discovery).
+                if url.is_some() && api_key_env.is_none() {
+                    std::env::var("OPENAI_API_KEY")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                } else {
+                    None
+                }
+            });
+
+        let model = cli_model
+            .filter(|s| !s.trim().is_empty())
+            .or(resolved.model);
+        let context_window = cli_context.or(resolved.context_window);
+
+        Self {
+            profile: resolved.profile,
+            provider: resolved
+                .provider
+                .or_else(|| preset_from_url.map(|p| p.id.to_string())),
+            wire: resolved
+                .wire
+                .or_else(|| preset_from_url.map(|p| p.wire)),
+            label: resolved
+                .label
+                .or_else(|| preset_from_url.map(|p| p.label.to_string())),
+            url,
+            api_key,
+            api_key_env,
+            model,
+            context_window,
+        }
+    }
+
+    /// Parses a `/connect <target> [key]` argument: supports `"local"`/`"auto"`, named config
+    /// profiles, built-in provider presets (`openai`, `anthropic`, `openrouter`, `gemini`, ...),
+    /// or raw URLs (`http://...`, `https://...`).
+    pub fn from_connect_target(
+        config: &EntropyConfig,
+        target: Option<&str>,
+        explicit_key: Option<&str>,
+    ) -> Self {
+        let key_override = explicit_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self {
+                api_key: key_override,
+                ..Default::default()
+            };
+        };
+
+        if matches!(raw.to_ascii_lowercase().as_str(), "local" | "auto" | "discover") {
+            return Self {
+                api_key: key_override,
+                ..Default::default()
+            };
+        }
+
+        if let Some(_prof) = config.profiles.get(raw) {
+            let mut spec = Self::from_cli_and_config(
+                config,
+                Some(raw.to_string()),
+                None,
+                None,
+                key_override,
+                None,
+                None,
+            );
+            spec.profile = Some(raw.to_string());
+            return spec;
+        }
+
+        if let Some(preset) = find_provider_preset(raw) {
+            let api_key_env = preset.api_key_env.map(str::to_string);
+            let api_key = key_override.or_else(|| {
+                api_key_env
+                    .as_deref()
+                    .and_then(|env| std::env::var(env).ok())
+                    .filter(|s| !s.trim().is_empty())
+            });
+            return Self {
+                profile: None,
+                provider: Some(preset.id.to_string()),
+                wire: Some(preset.wire),
+                label: Some(preset.label.to_string()),
+                url: Some(preset.base_url.to_string()),
+                api_key,
+                api_key_env,
+                model: preset.default_model.map(str::to_string),
+                context_window: None,
+            };
+        }
+
+        let base_url = models::normalize_base_url(raw);
+        let preset = find_provider_by_url(&base_url);
+        let api_key_env = preset.and_then(|p| p.api_key_env.map(str::to_string));
+        let api_key = key_override.or_else(|| {
+            api_key_env
+                .as_deref()
+                .and_then(|env| std::env::var(env).ok())
+                .filter(|s| !s.trim().is_empty())
+        });
+        let wire = if raw.trim().trim_end_matches('/').ends_with("/messages") {
+            Some(WireProtocol::AnthropicMessages)
+        } else if raw.trim().trim_end_matches('/').ends_with("/responses") {
+            Some(WireProtocol::OpenAiResponses)
+        } else {
+            preset.map(|p| p.wire)
+        };
+        Self {
+            profile: None,
+            provider: preset.map(|p| p.id.to_string()),
+            wire,
+            label: preset.map(|p| p.label.to_string()),
+            url: Some(base_url),
+            api_key,
+            api_key_env,
+            model: preset.and_then(|p| p.default_model.map(str::to_string)),
+            context_window: None,
+        }
+    }
+}
+
+/// Resolved (or optimistically pending) connection configuration for the TUI.
 #[derive(Debug, Clone)]
 pub struct Connection {
     pub base_url: String,
@@ -23,18 +236,62 @@ pub struct Connection {
     pub model: String,
     pub context_window: u64,
     pub available_models: Vec<ModelInfo>,
-    /// Human-readable source label, e.g. `"Agent Superviser"`, `"llama-server"`, `"configured"`.
+    /// Human-readable source label, e.g. `"Agent Superviser"`, `"OpenRouter"`, `"claude (Anthropic)"`.
     pub source_label: String,
+    /// Active named config profile, if connected via `[profiles.<name>]`.
+    pub profile: Option<String>,
+    /// Canonical built-in provider preset ID, if recognized (e.g. `"openrouter"`, `"anthropic"`).
+    pub provider: Option<String>,
+    /// Active wire protocol (`OpenAiCompletions`, `AnthropicMessages`, or `OpenAiResponses`).
+    pub wire: WireProtocol,
+    /// Environment variable name used for auth (kept so `/config save-project` never writes raw keys).
+    pub api_key_env: Option<String>,
     /// Whether the last `/v1/models` probe reached this server.
     pub reachable: bool,
-    /// Optional status note if the server was unreachable or had no loaded models.
+    /// True while initial auto-discovery or `/connect` probe is still in flight.
+    pub connecting: bool,
+    /// Optional status note if the server was unreachable, missing an API key, or had no loaded models.
     pub startup_warning: Option<String>,
 }
 
 impl Connection {
+    /// Creates an instant, zero-I/O optimistic connection state so the TUI launches immediately.
+    pub fn pending(spec: &ConnectionSpec) -> Self {
+        let base_url = spec
+            .url
+            .as_deref()
+            .map(models::normalize_base_url)
+            .unwrap_or_default();
+        let model = spec.model.clone().unwrap_or_default();
+        let context_window = spec
+            .context_window
+            .or_else(|| infer_context_window(&model))
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+        let source_label = spec
+            .label
+            .clone()
+            .or_else(|| (!base_url.is_empty()).then(|| label_for_url(&base_url)))
+            .unwrap_or_else(|| "local".into());
+        Self {
+            base_url,
+            api_key: spec.api_key.clone().unwrap_or_default(),
+            model,
+            context_window,
+            available_models: Vec::new(),
+            source_label,
+            profile: spec.profile.clone(),
+            provider: spec.provider.clone(),
+            wire: spec.wire.unwrap_or_default(),
+            api_key_env: spec.api_key_env.clone(),
+            reachable: false,
+            connecting: true,
+            startup_warning: None,
+        }
+    }
+
     pub fn endpoint(&self) -> ModelEndpoint {
         ModelEndpoint {
-            completions_url: completions_url(&self.base_url),
+            completions_url: endpoint_url(&self.base_url, self.wire),
             api_key: self.api_key.clone(),
             model: self.model.clone(),
             context_window: self.context_window,
@@ -44,18 +301,26 @@ impl Connection {
     pub fn is_ready(&self) -> bool {
         !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
     }
+
+    /// True if this connection points at a known non-local API endpoint that requires a missing API key.
+    pub fn missing_required_key(&self) -> bool {
+        self.api_key.trim().is_empty() && self.api_key_env.is_some()
+    }
 }
 
-/// Resolves the model endpoint from explicit arguments or parallel local probes.
-pub async fn resolve_connection(
-    url_arg: Option<String>,
-    api_key_arg: Option<String>,
-    model_arg: Option<String>,
-    context_arg: Option<u64>,
-) -> Connection {
-    if let Some(raw_url) = url_arg.filter(|s| !s.trim().is_empty()) {
+/// Resolves a [`ConnectionSpec`] asynchronously (explicit URL/provider/profile or fast local probe).
+pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
+    if let Some(raw_url) = spec.url.filter(|s| !s.trim().is_empty()) {
         let base_url = models::normalize_base_url(&raw_url);
-        let api_key = api_key_arg
+        let preset = spec
+            .provider
+            .as_deref()
+            .and_then(find_provider_preset)
+            .or_else(|| find_provider_by_url(&base_url));
+        let is_local = preset.map(|p| p.is_local).unwrap_or_else(|| is_local_url(&base_url));
+
+        let api_key = spec
+            .api_key
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 if base_url.contains("127.0.0.1:8787") || base_url.contains("localhost:8787") {
@@ -65,101 +330,206 @@ pub async fn resolve_connection(
                 }
             })
             .unwrap_or_default();
-        let label = label_for_url(&base_url);
-        return finalize_connection(base_url, api_key, model_arg, context_arg, label).await;
+
+        let label = spec.label.unwrap_or_else(|| label_for_url(&base_url));
+        let wire = spec
+            .wire
+            .or_else(|| preset.map(|p| p.wire))
+            .unwrap_or_default();
+
+        // If a cloud provider preset needs an API key and none is set, return fast with a clear hint.
+        if !is_local && api_key.trim().is_empty() && let Some(env_name) = &spec.api_key_env {
+            let model = spec.model.unwrap_or_default();
+            let ctx = spec
+                .context_window
+                .or_else(|| infer_context_window(&model))
+                .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+            return Connection {
+                base_url,
+                api_key,
+                model,
+                context_window: ctx,
+                available_models: Vec::new(),
+                source_label: label.clone(),
+                profile: spec.profile,
+                provider: spec.provider,
+                wire,
+                api_key_env: spec.api_key_env.clone(),
+                reachable: false,
+                connecting: false,
+                startup_warning: Some(format!(
+                    "{label} requires an API key. Export `{env_name}` in your shell, or run `/connect {} <api-key>`.",
+                    preset.map(|p| p.id).unwrap_or("openai")
+                )),
+            };
+        }
+
+        let timeout = if is_local {
+            Duration::from_millis(1_500)
+        } else {
+            Duration::from_secs(4)
+        };
+        return finalize_connection(
+            base_url,
+            api_key,
+            spec.model,
+            spec.context_window,
+            label,
+            spec.profile,
+            spec.provider.or_else(|| preset.map(|p| p.id.to_string())),
+            wire,
+            spec.api_key_env,
+            timeout,
+        )
+        .await;
     }
 
-    // Auto-probe common local endpoints in parallel (preserves priority order without adding latency).
-    let probe_timeout = Duration::from_millis(650);
-    let superviser_key = api_key_arg
+    // Fast priority-aware parallel local server discovery:
+    // returns as soon as the highest-priority reachable server with models responds instead of
+    // waiting for lower-priority ports to time out.
+    let probe_timeout = Duration::from_millis(500);
+    let superviser_key = spec
+        .api_key
         .clone()
         .filter(|s| !s.trim().is_empty())
         .or_else(read_superviser_local_key)
         .unwrap_or_default();
-    let generic_key = api_key_arg.unwrap_or_default();
+    let generic_key = spec.api_key.unwrap_or_default();
 
-    let candidates: Vec<(&str, String, &str)> = vec![
-        ("http://127.0.0.1:8787/v1", superviser_key.clone(), "Agent Superviser"),
-        ("http://127.0.0.1:8080/v1", generic_key.clone(), "llama-server"),
-        ("http://127.0.0.1:1234/v1", generic_key.clone(), "LM Studio"),
-        ("http://127.0.0.1:11434/v1", generic_key.clone(), "Ollama"),
-        ("http://127.0.0.1:8000/v1", generic_key, "oMLX"),
+    let candidates: Vec<(&'static str, &'static str, String, &'static str)> = vec![
+        ("superviser", "http://127.0.0.1:8787/v1", superviser_key.clone(), "Agent Superviser"),
+        ("llama-server", "http://127.0.0.1:8080/v1", generic_key.clone(), "llama-server"),
+        ("lmstudio", "http://127.0.0.1:1234/v1", generic_key.clone(), "LM Studio"),
+        ("ollama", "http://127.0.0.1:11434/v1", generic_key.clone(), "Ollama"),
+        ("omlx", "http://127.0.0.1:8000/v1", generic_key, "oMLX"),
     ];
 
-    let probes = candidates.iter().map(|(base, key, _)| {
-        models::fetch_models_with_timeout(base, key, probe_timeout)
-    });
-    let results = join_all(probes).await;
+    let total = candidates.len();
+    let (tx, mut rx) = mpsc::unbounded_channel::<(usize, anyhow::Result<Vec<ModelInfo>>)>();
+    for (idx, (_, base, key, _)) in candidates.iter().enumerate() {
+        let tx = tx.clone();
+        let base = (*base).to_string();
+        let key = key.clone();
+        tokio::spawn(async move {
+            let res = models::fetch_models_with_timeout(&base, &key, probe_timeout).await;
+            let _ = tx.send((idx, res));
+        });
+    }
+    drop(tx);
 
-    // Prefer the first reachable server that actually has at least one loaded model.
-    let mut reachable_empty: Option<(&str, &str, &str)> = None;
-    for ((base, key, label), res) in candidates.iter().zip(results) {
-        if let Ok(found) = res {
-            if !found.is_empty() {
-                let picked = pick_model(model_arg.as_deref(), &found);
-                let ctx = context_arg
-                    .or_else(|| {
-                        found
-                            .iter()
-                            .find(|m| m.id == picked)
-                            .and_then(|m| m.context_window)
-                    })
-                    .unwrap_or(DEFAULT_CONTEXT_WINDOW);
-                return Connection {
-                    base_url: (*base).to_string(),
-                    api_key: key.clone(),
-                    model: picked,
-                    context_window: ctx,
-                    available_models: found,
-                    source_label: (*label).to_string(),
-                    reachable: true,
-                    startup_warning: None,
-                };
-            } else if reachable_empty.is_none() {
-                reachable_empty = Some((base, key.as_str(), label));
+    let mut settled: Vec<Option<anyhow::Result<Vec<ModelInfo>>>> = (0..total).map(|_| None).collect();
+    let mut received = 0usize;
+
+    while let Some((idx, res)) = rx.recv().await {
+        settled[idx] = Some(res);
+        received += 1;
+
+        // Check if the highest-priority prefix has a winner with at least one model!
+        let mut winner: Option<usize> = None;
+        for (i, slot) in settled.iter().enumerate() {
+            match slot {
+                None => break, // Higher-priority probe still in flight.
+                Some(Ok(found)) if !found.is_empty() => {
+                    winner = Some(i);
+                    break;
+                }
+                Some(_) => continue,
             }
+        }
+        if let Some(i) = winner {
+            let (prov_id, base, key, label) = &candidates[i];
+            let found = settled[i].take().unwrap().unwrap();
+            let picked = pick_model(spec.model.as_deref(), &found);
+            let ctx = spec
+                .context_window
+                .or_else(|| {
+                    found
+                        .iter()
+                        .find(|m| m.id == picked)
+                        .and_then(|m| m.context_window)
+                })
+                .or_else(|| infer_context_window(&picked))
+                .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+            return Connection {
+                base_url: (*base).to_string(),
+                api_key: key.clone(),
+                model: picked,
+                context_window: ctx,
+                available_models: found,
+                source_label: (*label).to_string(),
+                profile: spec.profile,
+                provider: Some((*prov_id).to_string()),
+                wire: WireProtocol::OpenAiCompletions,
+                api_key_env: None,
+                reachable: true,
+                connecting: false,
+                startup_warning: None,
+            };
+        }
+        if received >= total {
+            break;
         }
     }
 
-    if let Some((base, key, label)) = reachable_empty {
-        return Connection {
-            base_url: base.to_string(),
-            api_key: key.to_string(),
-            model: model_arg.unwrap_or_default(),
-            context_window: context_arg.unwrap_or(DEFAULT_CONTEXT_WINDOW),
-            available_models: Vec::new(),
-            source_label: label.to_string(),
-            reachable: true,
-            startup_warning: Some(format!(
-                "Connected to {label} ({base}), but no model is loaded yet. Load a model and press Ctrl+O (or run `/model`)."
-            )),
-        };
+    // No server had loaded models — check if any local server was reachable at all.
+    for (i, slot) in settled.into_iter().enumerate() {
+        if let Some(Ok(_)) = slot {
+            let (prov_id, base, key, label) = &candidates[i];
+            return Connection {
+                base_url: (*base).to_string(),
+                api_key: key.clone(),
+                model: spec.model.unwrap_or_default(),
+                context_window: spec.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+                available_models: Vec::new(),
+                source_label: (*label).to_string(),
+                profile: spec.profile,
+                provider: Some((*prov_id).to_string()),
+                wire: WireProtocol::OpenAiCompletions,
+                api_key_env: None,
+                reachable: true,
+                connecting: false,
+                startup_warning: Some(format!(
+                    "Connected to {label} ({base}), but no model is loaded yet. Load a model and press Alt+M (or `/provider` to switch to an API model)."
+                )),
+            };
+        }
     }
 
     // Fallback: open cleanly even if no local server is running yet.
     Connection {
         base_url: "http://127.0.0.1:8787/v1".to_string(),
         api_key: superviser_key,
-        model: model_arg.unwrap_or_default(),
-        context_window: context_arg.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+        model: spec.model.unwrap_or_default(),
+        context_window: spec.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
         available_models: Vec::new(),
         source_label: "offline".into(),
+        profile: spec.profile,
+        provider: None,
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: None,
         reachable: false,
+        connecting: false,
         startup_warning: Some(
-            "No local model server detected (probed Agent Superviser :8787, llama-server :8080, LM Studio :1234, Ollama :11434, oMLX :8000). Start a server and run `/connect` or `/connect <url>`."
+            "No local model server detected (probed :8787, :8080, :1234, :11434, :8000). Start a local server and run `/connect`, or press Alt+P (`/provider`) to use an API provider."
                 .into(),
         ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_connection(
     base_url: String,
     api_key: String,
     model_arg: Option<String>,
     context_arg: Option<u64>,
     source_label: String,
+    profile: Option<String>,
+    provider: Option<String>,
+    wire: WireProtocol,
+    api_key_env: Option<String>,
+    timeout: Duration,
 ) -> Connection {
-    match models::fetch_models_with_timeout(&base_url, &api_key, Duration::from_secs(2)).await {
+    match models::fetch_models_with_timeout(&base_url, &api_key, timeout).await {
         Ok(found) => {
             let picked = pick_model(model_arg.as_deref(), &found);
             let ctx = context_arg
@@ -169,6 +539,7 @@ async fn finalize_connection(
                         .find(|m| m.id == picked)
                         .and_then(|m| m.context_window)
                 })
+                .or_else(|| infer_context_window(&picked))
                 .unwrap_or(DEFAULT_CONTEXT_WINDOW);
             let warning = if picked.is_empty() {
                 Some(format!(
@@ -184,30 +555,61 @@ async fn finalize_connection(
                 context_window: ctx,
                 available_models: found,
                 source_label,
+                profile,
+                provider,
+                wire,
+                api_key_env,
                 reachable: true,
+                connecting: false,
                 startup_warning: warning,
             }
         }
         Err(err) => {
             let model = model_arg.unwrap_or_default();
-            let warning = Some(format!(
-                "Server at {base_url} is unreachable ({err:#}). Start it, or run `/connect` to auto-detect a running local server (or `/connect <url>`)."
-            ));
+            let ctx = context_arg
+                .or_else(|| infer_context_window(&model))
+                .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+            let warning = if !model.is_empty() && !is_local_url(&base_url) {
+                // Some API proxies disable `/v1/models` while completions still work.
+                Some(format!(
+                    "Couldn't list models from {base_url} ({err:#}), keeping `{model}`. You can still send prompts or run `/provider`."
+                ))
+            } else {
+                Some(format!(
+                    "Server at {base_url} is unreachable ({err:#}). Start it, run `/connect` to scan local servers, or press Alt+P (`/provider`)."
+                ))
+            };
             Connection {
                 base_url,
                 api_key,
                 model,
-                context_window: context_arg.unwrap_or(DEFAULT_CONTEXT_WINDOW),
+                context_window: ctx,
                 available_models: Vec::new(),
                 source_label,
+                profile,
+                provider,
+                wire,
+                api_key_env,
                 reachable: false,
+                connecting: false,
                 startup_warning: warning,
             }
         }
     }
 }
 
+fn is_local_url(base_url: &str) -> bool {
+    let lower = base_url.to_ascii_lowercase();
+    lower.contains("://127.0.0.1")
+        || lower.contains("://localhost")
+        || lower.contains("://[::1]")
+        || lower.contains("://0.0.0.0")
+}
+
 fn label_for_url(base_url: &str) -> String {
+    if let Some(preset) = find_provider_by_url(base_url) {
+        return preset.label.to_string();
+    }
     if base_url.contains(":8787") {
         "Agent Superviser".into()
     } else if base_url.contains(":8080") {

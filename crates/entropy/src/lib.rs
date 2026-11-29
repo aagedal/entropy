@@ -22,9 +22,11 @@ pub mod git;
 pub mod mcp;
 pub mod models;
 pub mod prompt;
+pub mod sandbox;
 pub mod skills;
 pub mod subagent;
 pub mod tools;
+pub mod wire;
 
 pub use attachments::{ImageAttachment, MAX_IMAGES_PER_MESSAGE, build_user_message};
 pub use chat::{
@@ -32,7 +34,9 @@ pub use chat::{
     user_message_title_source,
 };
 pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
-pub use config::{CustomToolConfig, EntropyConfig, McpServerConfig};
+pub use config::{
+    CustomToolConfig, EntropyConfig, McpServerConfig, ProfileConfig, ResolvedEndpointConfig,
+};
 pub use context::{ContextBudget, PruneReport, PruneState};
 pub use edit::{EditOutcome, EditSpec, MatchStrategy, apply_edit, apply_multi_edit, unified_diff};
 pub use engine::{
@@ -42,8 +46,13 @@ pub use engine::{
 };
 pub use git::{CommitResult, GitSummary, PrDraft, PullRequestInfo, PushResult};
 pub use mcp::{LAZY_MCP_THRESHOLD, McpManager, McpServerStatus, McpToolInfo};
-pub use models::{ModelInfo, completions_url, fetch_models, normalize_base_url};
+pub use models::{
+    BUILTIN_PROVIDERS, ModelInfo, ProviderPreset, WireProtocol, completions_url, endpoint_url,
+    fetch_models, find_provider_by_url, find_provider_preset, infer_context_window,
+    normalize_base_url,
+};
 pub use prompt::PromptConfig;
+pub use sandbox::{SandboxMode, SandboxedShellRunner};
 pub use skills::{Skill, SkillScope};
 pub use subagent::{
     DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentEvent, SubagentObserver,

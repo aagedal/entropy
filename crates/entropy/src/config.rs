@@ -12,6 +12,49 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::engine::ApprovalPolicy;
+use crate::models::{WireProtocol, find_provider_preset, normalize_base_url};
+use crate::sandbox::SandboxMode;
+
+/// A named model/provider profile (`[profiles.<name>]` in `config.toml`).
+///
+/// Profiles make it effortless to keep local servers and cloud APIs side by side and switch
+/// per project (via `profile = "claude"` in `.entropy/config.toml`) or per task (`--profile`
+/// or `/provider`). Using `api_key_env` keeps project configs safe to commit to git.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    /// Built-in provider preset name (e.g. `"openai"`, `"anthropic"`, `"openrouter"`, `"gemini"`,
+    /// `"deepseek"`, `"groq"`, `"ollama"`, `"llama-server"`, `"superviser"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`, `"openai-responses"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<WireProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Name of the environment variable holding the API key (e.g. `"OPENROUTER_API_KEY"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+/// Effective endpoint settings resolved from config, active profile, and provider preset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedEndpointConfig {
+    pub profile: Option<String>,
+    pub provider: Option<String>,
+    pub wire: Option<WireProtocol>,
+    pub label: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub api_key_env: Option<String>,
+    pub model: Option<String>,
+    pub context_window: Option<u64>,
+}
 
 /// Configuration for one stdio Model Context Protocol (MCP) server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,10 +87,22 @@ pub struct CustomToolConfig {
 /// Persisted Entropy configuration (global + per-project merged).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EntropyConfig {
+    /// Active named profile from `[profiles.<name>]` (ideal for per-project `.entropy/config.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Active built-in provider preset (e.g. `"openai"`, `"anthropic"`, `"openrouter"`, `"gemini"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`, `"openai-responses"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire: Option<WireProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Environment variable name holding the API key (safe to commit to `.entropy/config.toml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +110,9 @@ pub struct EntropyConfig {
     /// `"commands"`, `"everything"`, or `"never"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<String>,
+    /// Built-in OS shell sandbox mode: `"off"`, `"workspace"`, or `"workspace-net"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +124,9 @@ pub struct EntropyConfig {
     /// Timeout in seconds for `post_edit_check` (defaults to 15s when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_edit_check_timeout_secs: Option<u64>,
+    /// Named local or cloud API profiles (`[profiles.<name>]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, ProfileConfig>,
     /// Named stdio MCP servers (`[mcp.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: BTreeMap<String, McpServerConfig>,
@@ -83,6 +144,11 @@ impl EntropyConfig {
     pub fn global_path() -> Option<PathBuf> {
         directories::BaseDirs::new()
             .map(|b| b.home_dir().join(".config").join("entropy").join("config.toml"))
+    }
+
+    /// Returns the per-project config path (`<workspace>/.entropy/config.toml`).
+    pub fn project_path(workspace_root: &Path) -> PathBuf {
+        workspace_root.join(".entropy").join("config.toml")
     }
 
     /// Loads and merges global `~/.config/entropy/config.toml` and optional `<workspace>/.entropy/config.toml`.
@@ -118,11 +184,35 @@ impl EntropyConfig {
 
     /// Merges `other` (higher precedence, e.g. project config) into `self`.
     pub fn merge(&mut self, other: Self) {
+        // Switching profile or provider in a project config resets inherited global endpoint
+        // fields so a global local `model = "gemma-4"` doesn't clobber a project's `profile = "claude"`.
+        if other.profile.is_some() || other.provider.is_some() {
+            self.profile = None;
+            self.provider = None;
+            self.wire = None;
+            self.base_url = None;
+            self.api_key = None;
+            self.api_key_env = None;
+            self.model = None;
+            self.context_window = None;
+        }
+        if other.profile.is_some() {
+            self.profile = other.profile;
+        }
+        if other.provider.is_some() {
+            self.provider = other.provider;
+        }
+        if other.wire.is_some() {
+            self.wire = other.wire;
+        }
         if other.base_url.is_some() {
             self.base_url = other.base_url;
         }
         if other.api_key.is_some() {
             self.api_key = other.api_key;
+        }
+        if other.api_key_env.is_some() {
+            self.api_key_env = other.api_key_env;
         }
         if other.model.is_some() {
             self.model = other.model;
@@ -132,6 +222,9 @@ impl EntropyConfig {
         }
         if other.approvals.is_some() {
             self.approvals = other.approvals;
+        }
+        if other.sandbox.is_some() {
+            self.sandbox = other.sandbox;
         }
         if other.show_thinking.is_some() {
             self.show_thinking = other.show_thinking;
@@ -145,6 +238,9 @@ impl EntropyConfig {
         if other.post_edit_check_timeout_secs.is_some() {
             self.post_edit_check_timeout_secs = other.post_edit_check_timeout_secs;
         }
+        for (k, v) in other.profiles {
+            self.profiles.insert(k, v);
+        }
         for (k, v) in other.mcp {
             self.mcp.insert(k, v);
         }
@@ -157,6 +253,88 @@ impl EntropyConfig {
         }
     }
 
+    /// Resolves effective endpoint settings from an optional CLI profile/provider override,
+    /// the config's active `profile` / `provider`, and any matching built-in provider preset.
+    pub fn resolve_endpoint(
+        &self,
+        cli_profile: Option<&str>,
+        cli_provider: Option<&str>,
+    ) -> ResolvedEndpointConfig {
+        let mut out = ResolvedEndpointConfig::default();
+
+        // 1. Explicit `--provider` beats config profile/provider.
+        if let Some(prov_name) = cli_provider.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(preset) = find_provider_preset(prov_name) {
+                apply_preset(&mut out, preset);
+            } else if let Some(prof) = self.profiles.get(prov_name) {
+                out.profile = Some(prov_name.to_string());
+                apply_profile(&mut out, prof, prov_name);
+            }
+            return out;
+        }
+
+        // 2. Named profile (`--profile` or config `profile = "..."`).
+        let selected_profile = cli_profile
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+
+        if let Some(name) = selected_profile {
+            if let Some(prof) = self.profiles.get(name) {
+                out.profile = Some(name.to_string());
+                apply_profile(&mut out, prof, name);
+                // Allow a project config's top-level `model` / `context_window` to refine a profile
+                // (e.g. `profile = "openrouter"` + `model = "google/gemini-2.5-pro"` in `.entropy/config.toml`)
+                // when the profile itself wasn't overridden via `--profile`.
+                if cli_profile.is_none() {
+                    if let Some(m) = &self.model {
+                        out.model = Some(m.clone());
+                    }
+                    if let Some(ctx) = self.context_window {
+                        out.context_window = Some(ctx);
+                    }
+                }
+                return out;
+            }
+            // Convenience: if `--profile openrouter` matches a built-in provider preset, use it.
+            if let Some(preset) = find_provider_preset(name) {
+                apply_preset(&mut out, preset);
+                return out;
+            }
+        }
+
+        // 3. Top-level `provider` preset + top-level overrides (`base_url`, `api_key`, `api_key_env`, `model`).
+        if let Some(prov_name) = self.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(preset) = find_provider_preset(prov_name)
+        {
+            apply_preset(&mut out, preset);
+        }
+        if let Some(wire) = self.wire {
+            out.wire = Some(wire);
+        }
+        if let Some(url) = self.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.base_url = Some(normalize_base_url(url));
+        }
+        if let Some(env_name) = self.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.api_key_env = Some(env_name.to_string());
+            if let Ok(val) = std::env::var(env_name)
+                && !val.trim().is_empty()
+            {
+                out.api_key = Some(val.trim().to_string());
+            }
+        }
+        if let Some(key) = self.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.api_key = Some(key.to_string());
+        }
+        if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.model = Some(m.to_string());
+        }
+        if let Some(ctx) = self.context_window {
+            out.context_window = Some(ctx);
+        }
+        out
+    }
+
     pub fn approval_policy(&self) -> Option<ApprovalPolicy> {
         match self.approvals.as_deref()?.trim().to_ascii_lowercase().as_str() {
             "commands" | "cmd" => Some(ApprovalPolicy::Commands),
@@ -165,6 +343,63 @@ impl EntropyConfig {
             _ => None,
         }
     }
+
+    pub fn sandbox_mode(&self) -> Option<SandboxMode> {
+        self.sandbox.as_deref().and_then(SandboxMode::parse)
+    }
+}
+
+fn apply_preset(out: &mut ResolvedEndpointConfig, preset: &crate::models::ProviderPreset) {
+    out.provider = Some(preset.id.to_string());
+    out.wire = Some(preset.wire);
+    out.label = Some(preset.label.to_string());
+    out.base_url = Some(preset.base_url.to_string());
+    if let Some(env_name) = preset.api_key_env {
+        out.api_key_env = Some(env_name.to_string());
+        if let Ok(val) = std::env::var(env_name)
+            && !val.trim().is_empty()
+        {
+            out.api_key = Some(val.trim().to_string());
+        }
+    }
+    if let Some(default_model) = preset.default_model {
+        out.model = Some(default_model.to_string());
+    }
+}
+
+fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &str) {
+    if let Some(prov_name) = prof.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(preset) = find_provider_preset(prov_name)
+    {
+        apply_preset(out, preset);
+    }
+    if let Some(wire) = prof.wire {
+        out.wire = Some(wire);
+    }
+    if let Some(url) = prof.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.base_url = Some(normalize_base_url(url));
+    }
+    if let Some(env_name) = prof.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.api_key_env = Some(env_name.to_string());
+        if let Ok(val) = std::env::var(env_name)
+            && !val.trim().is_empty()
+        {
+            out.api_key = Some(val.trim().to_string());
+        }
+    }
+    if let Some(key) = prof.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.api_key = Some(key.to_string());
+    }
+    if let Some(m) = prof.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.model = Some(m.to_string());
+    }
+    if let Some(ctx) = prof.context_window {
+        out.context_window = Some(ctx);
+    }
+    out.label = Some(match &out.label {
+        Some(provider_label) => format!("{name} ({provider_label})"),
+        None => name.to_string(),
+    });
 }
 
 #[cfg(test)]
@@ -182,6 +417,14 @@ base_url = "http://127.0.0.1:8787/v1"
 model = "gemma-4"
 approvals = "commands"
 
+[profiles.local]
+provider = "llama-server"
+model = "qwen3-coder"
+
+[profiles.claude]
+provider = "anthropic"
+model = "claude-sonnet-4-5"
+
 [mcp.docs]
 command = "npx"
 args = ["-y", "@example/docs-mcp"]
@@ -196,23 +439,40 @@ command = "cargo clippy"
         let mut cfg = EntropyConfig::load_file(&global_path).unwrap();
         assert_eq!(cfg.model.as_deref(), Some("gemma-4"));
         assert_eq!(cfg.approval_policy(), Some(ApprovalPolicy::Commands));
+        assert_eq!(cfg.profiles.len(), 2);
         assert_eq!(cfg.mcp.len(), 1);
         assert_eq!(cfg.tools.len(), 1);
 
         let proj = EntropyConfig {
-            model: Some("qwen3-coder".into()),
+            profile: Some("claude".into()),
             approvals: Some("never".into()),
             ..Default::default()
         };
         cfg.merge(proj);
-        assert_eq!(cfg.model.as_deref(), Some("qwen3-coder"));
+        assert_eq!(cfg.profile.as_deref(), Some("claude"));
         assert_eq!(cfg.approval_policy(), Some(ApprovalPolicy::Never));
-        assert_eq!(cfg.base_url.as_deref(), Some("http://127.0.0.1:8787/v1"));
+
+        // Project selected profile "claude" must not inherit global's `model = "gemma-4"`.
+        let proj_resolved = cfg.resolve_endpoint(None, None);
+        assert_eq!(proj_resolved.profile.as_deref(), Some("claude"));
+        assert_eq!(proj_resolved.base_url.as_deref(), Some("https://api.anthropic.com/v1"));
+        assert_eq!(proj_resolved.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(proj_resolved.model.as_deref(), Some("claude-sonnet-4-5"));
+
+        // Explicit CLI `--profile` also resolves cleanly.
+        let cli_resolved = cfg.resolve_endpoint(Some("local"), None);
+        assert_eq!(cli_resolved.base_url.as_deref(), Some("http://127.0.0.1:8080/v1"));
+        assert_eq!(cli_resolved.model.as_deref(), Some("qwen3-coder"));
+
+        // Direct `--provider openrouter` bypasses profile.
+        let prov = cfg.resolve_endpoint(None, Some("openrouter"));
+        assert_eq!(prov.base_url.as_deref(), Some("https://openrouter.ai/api/v1"));
+        assert_eq!(prov.api_key_env.as_deref(), Some("OPENROUTER_API_KEY"));
 
         let saved_path = dir.join("saved.toml");
         cfg.save_file(&saved_path).unwrap();
         let reloaded = EntropyConfig::load_file(&saved_path).unwrap();
-        assert_eq!(reloaded.model.as_deref(), Some("qwen3-coder"));
+        assert_eq!(reloaded.profile.as_deref(), Some("claude"));
         assert_eq!(reloaded.tools[0].name, "lint");
 
         let _ = std::fs::remove_dir_all(&dir);

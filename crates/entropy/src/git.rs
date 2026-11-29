@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::process::Command;
 
 use crate::engine::ModelEndpoint;
@@ -513,37 +513,10 @@ async fn complete_short(
     user: &str,
     max_tokens: u32,
 ) -> anyhow::Result<String> {
-    let body = json!({
-        "model": endpoint.model,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user }
-        ],
-        "stream": false,
-        "temperature": 0.2,
-        "max_tokens": max_tokens,
-        "reasoning_effort": "none",
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()?;
-    let mut req = client.post(&endpoint.completions_url).json(&body);
-    if !endpoint.api_key.trim().is_empty() {
-        req = req.bearer_auth(&endpoint.api_key);
-    }
-    let response = req.send().await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        bail!("Model returned {status}: {text}");
-    }
-    let payload: Value = response.json().await?;
-    Ok(payload["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string())
+    crate::wire::complete_text(&client, endpoint, system, user, max_tokens, Some(0.2)).await
 }
 
 pub fn parse_porcelain_v2(raw: &str) -> Option<GitSummary> {

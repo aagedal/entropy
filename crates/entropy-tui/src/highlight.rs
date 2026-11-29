@@ -3,7 +3,7 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
-const CODE_BG: Color = Color::Rgb(16, 19, 24);
+const CODE_BG: Color = Color::Rgb(17, 20, 26);
 const CODE_PLAIN: Color = Color::Rgb(218, 224, 234);
 const CODE_KW: Color = Color::Rgb(198, 134, 245);      // Soft violet for keywords
 const CODE_TYPE: Color = Color::Rgb(110, 206, 214);    // Cyan for types/builtins

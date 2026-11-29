@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::engine::ModelEndpoint;
 
@@ -219,43 +219,19 @@ pub async fn draft_skill(
         goal.trim()
     );
 
-    let body = json!({
-        "model": endpoint.model,
-        "messages": [
-            {
-                "role": "system",
-                "content": "You create concise, practical reusable agent skills. Reply with valid JSON only (no markdown code fences): {\"name\":\"...\",\"description\":\"...\",\"instructions\":\"...\"}."
-            },
-            {
-                "role": "user",
-                "content": user_prompt
-            }
-        ],
-        "stream": false,
-        "temperature": 0.3,
-        "max_tokens": 512,
-        "reasoning_effort": "none",
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
-
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()?;
-    let mut req = client.post(&endpoint.completions_url).json(&body);
-    if !endpoint.api_key.trim().is_empty() {
-        req = req.bearer_auth(&endpoint.api_key);
-    }
-    let response = req.send().await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        bail!("Model returned {status}: {text}");
-    }
-    let payload: Value = response.json().await?;
-    let raw = payload["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim();
+    let raw_str = crate::wire::complete_text(
+        &client,
+        endpoint,
+        "You create concise, practical reusable agent skills. Reply with valid JSON only (no markdown code fences): {\"name\":\"...\",\"description\":\"...\",\"instructions\":\"...\"}.",
+        &user_prompt,
+        512,
+        Some(0.3),
+    )
+    .await?;
+    let raw = raw_str.trim();
 
     let json_text = extract_json_object(raw).unwrap_or(raw);
     let parsed: Value = serde_json::from_str(json_text)

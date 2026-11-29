@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -25,19 +25,21 @@ use crossterm::terminal::{
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, CommandRunner, CustomToolRegistry,
     DefaultSubagentHandler, EntropyConfig, EventSink, HarnessEvent, ImageAttachment,
-    LocalShellRunner, MAX_STEPS, McpManager, PromptConfig, SessionManager, SubagentHandler,
-    SubagentPersistence, ToolProvider, TurnConfig, Workspace, WorkspaceFolder, build_user_message,
-    compact_chat, files, git, models, project_id_for_path, run_turn,
+    LocalShellRunner, MAX_STEPS, McpManager, PromptConfig, SandboxMode, SandboxedShellRunner,
+    SessionManager, SubagentHandler, SubagentPersistence, ToolProvider, TurnConfig, Workspace,
+    WorkspaceFolder, build_user_message, compact_chat, files, git, models, project_id_for_path,
+    run_turn, skills,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
 
-use crate::connect::resolve_connection;
+use crate::connect::{Connection, ConnectionSpec, resolve_connection_spec};
 use crate::state::{
-    AgentDetailView, AppState, CommandAction, Overlay, TuiEvent, TuiEventSink,
-    TuiSubagentObserver, WorkspaceCapabilities,
+    AgentDetailView, AppState, CommandAction, Overlay, QueuedPrompt, TuiEvent, TuiEventSink,
+    TuiSubagentObserver, WorkspaceCapabilities, filtered_models, filtered_providers,
+    filtered_sessions,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -57,6 +59,23 @@ impl From<ApprovalArg> for ApprovalPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SandboxArg {
+    Off,
+    Workspace,
+    WorkspaceNet,
+}
+
+impl From<SandboxArg> for SandboxMode {
+    fn from(value: SandboxArg) -> Self {
+        match value {
+            SandboxArg::Off => SandboxMode::Off,
+            SandboxArg::Workspace => SandboxMode::Workspace,
+            SandboxArg::WorkspaceNet => SandboxMode::WorkspaceNet,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "entropy",
@@ -68,11 +87,19 @@ struct Cli {
     #[arg(value_name = "DIR")]
     dir: Option<PathBuf>,
 
-    /// OpenAI-compatible API base URL (e.g. http://127.0.0.1:8787/v1 or http://127.0.0.1:8080/v1).
+    /// Named profile from `[profiles.<name>]` in config.toml (e.g. `local`, `claude`, `openrouter`).
+    #[arg(long, env = "ENTROPY_PROFILE")]
+    profile: Option<String>,
+
+    /// Built-in provider preset (`openai`, `anthropic`, `openrouter`, `gemini`, `deepseek`, `groq`, `ollama`, `llama-server`, ...).
+    #[arg(long, env = "ENTROPY_PROVIDER")]
+    provider: Option<String>,
+
+    /// OpenAI-compatible API base URL (e.g. http://127.0.0.1:8787/v1 or https://openrouter.ai/api/v1).
     #[arg(long, env = "ENTROPY_BASE_URL")]
     url: Option<String>,
 
-    /// API key for the model server (optional for local servers).
+    /// API key for the model server (optional for local servers; cloud presets read their standard env var).
     #[arg(long, env = "ENTROPY_API_KEY")]
     api_key: Option<String>,
 
@@ -87,6 +114,14 @@ struct Cli {
     /// Tool approval policy: ask before shell commands, everything, or never.
     #[arg(long, value_enum)]
     approvals: Option<ApprovalArg>,
+
+    /// OS shell sandbox (macOS Seatbelt / Linux bwrap): workspace (default when flag passed), workspace-net, or off.
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "workspace")]
+    sandbox: Option<SandboxArg>,
+
+    /// Start in read-only Plan mode (disables edits and shell commands; toggle anytime with Shift+Tab).
+    #[arg(long)]
+    plan: bool,
 
     /// Attach one or more image files (PNG, JPEG, WebP, GIF) to the initial prompt.
     #[arg(long = "image", value_name = "PATH")]
@@ -149,23 +184,28 @@ async fn main() -> anyhow::Result<()> {
         config.post_edit_check = Some(check_cmd);
     }
 
-    let url = cli
-        .url
-        .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
-        .or_else(|| config.base_url.clone());
-    let api_key = cli
-        .api_key
-        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-        .or_else(|| config.api_key.clone());
-    let model = cli.model.or_else(|| config.model.clone());
-    let context = cli.context.or(config.context_window);
+    let spec = ConnectionSpec::from_cli_and_config(
+        &config,
+        cli.profile,
+        cli.provider,
+        cli.url,
+        cli.api_key,
+        cli.model,
+        cli.context,
+    );
     let approvals: ApprovalPolicy = cli
         .approvals
         .map(Into::into)
         .or_else(|| config.approval_policy())
         .unwrap_or(ApprovalPolicy::Commands);
-
-    let connection = resolve_connection(url, api_key, model, context).await;
+    let sandbox: SandboxMode = cli
+        .sandbox
+        .map(Into::into)
+        .or_else(|| config.sandbox_mode())
+        .unwrap_or(SandboxMode::Off);
+    if sandbox.is_enabled() {
+        config.sandbox = Some(sandbox.config_value().to_string());
+    }
 
     let mut initial_images = Vec::new();
     for path in &cli.images {
@@ -178,8 +218,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let capabilities = WorkspaceCapabilities {
-        edits: !cli.no_edits,
-        bash: !cli.no_bash,
+        edits: !cli.no_edits && !cli.plan,
+        bash: !cli.no_bash && !cli.plan,
         subagents: !cli.no_subagents,
     };
 
@@ -196,6 +236,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     if let Some(prompt_text) = cli.prompt {
+        let connection = resolve_connection_spec(spec).await;
         return run_headless(
             workspace_root,
             store,
@@ -210,10 +251,13 @@ async fn main() -> anyhow::Result<()> {
         .await;
     }
 
+    // Launch TUI immediately with zero network blocking; resolve connection & probes in the background.
+    let pending_connection = Connection::pending(&spec);
     run_tui(
         workspace_root,
         store,
-        connection,
+        pending_connection,
+        spec,
         config,
         approvals,
         capabilities,
@@ -300,6 +344,7 @@ async fn run_headless(
         config.post_edit_check.as_deref(),
         mcp,
         approvals,
+        config.sandbox_mode().unwrap_or(SandboxMode::Off),
         capabilities,
         Some(sessions.clone()),
         None,
@@ -332,6 +377,7 @@ fn build_turn_config(
     post_edit_check: Option<&str>,
     mcp: Option<Arc<McpManager>>,
     approvals: ApprovalPolicy,
+    sandbox: SandboxMode,
     capabilities: WorkspaceCapabilities,
     sessions: Option<Arc<SessionManager>>,
     checkpoint: Option<Arc<CheckpointRecorder>>,
@@ -341,13 +387,27 @@ fn build_turn_config(
         path: workspace_root.clone(),
         writable: capabilities.edits,
     }];
-    let local_runner = Arc::new(LocalShellRunner::new(workspace_root));
-    let shell_label = local_runner.shell_label().to_string();
+    let (shell_runner, shell_label): (Arc<dyn CommandRunner>, String) = if sandbox.is_enabled() {
+        let sb = Arc::new(SandboxedShellRunner::new(workspace_root, sandbox));
+        let label = sb.shell_label().to_string();
+        (sb as Arc<dyn CommandRunner>, label)
+    } else {
+        let local = Arc::new(LocalShellRunner::new(workspace_root));
+        let label = local.shell_label().to_string();
+        (local as Arc<dyn CommandRunner>, label)
+    };
     let runner: Option<Arc<dyn CommandRunner>> = capabilities
         .bash
-        .then(|| local_runner.clone() as Arc<dyn CommandRunner>);
+        .then(|| shell_runner.clone());
 
     let mut prompt_cfg = PromptConfig::local(project_name, workspace_root.clone(), shell_label);
+    if sandbox.is_enabled() {
+        prompt_cfg.internet = sandbox.allows_network();
+        prompt_cfg.environment_note = Some(format!(
+            "Environment: commands run in an OS sandbox (writes confined to workspace + temp, credentials blocked; internet {}).",
+            if sandbox.allows_network() { "on" } else { "off" }
+        ));
+    }
     prompt_cfg.commands = capabilities.bash;
     prompt_cfg.edits = capabilities.edits;
     prompt_cfg.subagents = capabilities.subagents;
@@ -382,7 +442,7 @@ fn build_turn_config(
     if !config.tools.is_empty() && capabilities.bash {
         extra_tools.push(Arc::new(CustomToolRegistry::new(
             config.tools.clone(),
-            local_runner,
+            shell_runner,
         )));
     }
     if let Some(mcp_mgr) = mcp
@@ -416,6 +476,7 @@ async fn run_tui(
     workspace_root: PathBuf,
     store: ChatStore,
     connection: connect::Connection,
+    initial_spec: ConnectionSpec,
     config: EntropyConfig,
     approvals: ApprovalPolicy,
     capabilities: WorkspaceCapabilities,
@@ -454,7 +515,7 @@ async fn run_tui(
     app_state.inline_mode = inline_mode;
 
     // Ensure terminal is always restored even on error.
-    let result = tui_event_loop(&mut terminal, app_state).await;
+    let result = tui_event_loop(&mut terminal, app_state, initial_spec).await;
 
     disable_raw_mode()?;
     if !inline_mode {
@@ -471,12 +532,30 @@ async fn run_tui(
 async fn tui_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     mut state: AppState,
+    initial_spec: ConnectionSpec,
 ) -> anyhow::Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<TuiEvent>();
     let mut term_events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
 
-    // Kick off non-blocking startup probes for `@file` indexing, Git status, and configured MCP servers.
+    // Kick off ALL initialization probes asynchronously in parallel so frame 1 renders in <10ms
+    // and the user can immediately type and even queue a prompt before the backend responds.
+    {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let conn = resolve_connection_spec(initial_spec).await;
+            let _ = tx.send(TuiEvent::Connected(conn));
+        });
+    }
+    {
+        let root = state.workspace_root.clone();
+        let tx = tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let global_dirs = skills::default_global_dirs();
+            let discovered = skills::discover_in(Some(&root), &global_dirs);
+            let _ = tx.send(TuiEvent::SkillsLoaded(discovered));
+        });
+    }
     {
         let root = state.workspace_root.clone();
         let tx = tx.clone();
@@ -508,15 +587,22 @@ async fn tui_event_loop(
             }
             Some(ev) = rx.recv() => {
                 let mut refresh_git = matches!(&ev, TuiEvent::TurnFinished { .. } | TuiEvent::ShellFinished { .. });
+                let mut check_queued = matches!(&ev, TuiEvent::Connected(_));
                 state.apply_event(ev);
                 while let Ok(next) = rx.try_recv() {
                     if matches!(&next, TuiEvent::TurnFinished { .. } | TuiEvent::ShellFinished { .. }) {
                         refresh_git = true;
                     }
+                    if matches!(&next, TuiEvent::Connected(_)) {
+                        check_queued = true;
+                    }
                     state.apply_event(next);
                 }
                 if refresh_git {
                     spawn_git_probe(&state.workspace_root, &tx);
+                }
+                if check_queued {
+                    flush_queued_prompt(&mut state, &tx);
                 }
             }
             maybe_ev = term_events.next() => {
@@ -559,11 +645,11 @@ async fn tui_event_loop(
                         MouseEventKind::ScrollDown => state.scroll_down(3),
                         _ => {}
                     },
-                    Event::Paste(pasted) => {
-                        if state.overlay.is_none() && state.pending_approval.is_none() {
-                            state.composer.insert_str(&pasted);
-                            state.on_composer_edited();
-                        }
+                    Event::Paste(pasted)
+                        if state.overlay.is_none() && state.pending_approval.is_none() =>
+                    {
+                        state.composer.insert_str(&pasted);
+                        state.on_composer_edited();
                     }
                     _ => {}
                 }
@@ -854,9 +940,21 @@ fn handle_key_event(
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 return LoopEffect::RawScrollback;
             }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                state.open_providers_overlay();
+                return LoopEffect::None;
+            }
             KeyCode::Char('m') | KeyCode::Char('M') => {
                 let action = state.open_models_overlay();
                 return dispatch_action(state, action, tx);
+            }
+            KeyCode::Left => {
+                state.composer.move_word_left();
+                return LoopEffect::None;
+            }
+            KeyCode::Right => {
+                state.composer.move_word_right();
+                return LoopEffect::None;
             }
             KeyCode::Enter if state.busy => {
                 let input = state.composer.take_and_record();
@@ -879,6 +977,11 @@ fn handle_key_event(
             }
             KeyCode::Char('g') => {
                 return LoopEffect::OpenEditor;
+            }
+            KeyCode::Char('k') => {
+                state.composer.kill_to_end();
+                state.on_composer_edited();
+                return LoopEffect::None;
             }
             KeyCode::Char('o') => {
                 return LoopEffect::CopyLastResponse;
@@ -937,6 +1040,17 @@ fn handle_key_event(
             } else if has_at_suggestions {
                 state.at_dismissed = true;
                 state.last_esc_tick = None;
+            } else if let Some(queued) = state.queued_prompt.take() {
+                if state.composer.text.is_empty() {
+                    state.composer.text = queued.text;
+                    state.composer.cursor = state.composer.text.len();
+                    state.on_composer_edited();
+                }
+                if state.pending_images.is_empty() {
+                    state.pending_images = queued.images;
+                }
+                state.push_notice("Cancelled queued prompt and restored draft to composer.", false);
+                state.last_esc_tick = None;
             } else if state.busy {
                 state.sessions.stop(&state.chat.id);
                 state.push_notice("Stopping current turn…", false);
@@ -968,6 +1082,9 @@ fn handle_key_event(
         }
         KeyCode::BackTab if has_at_suggestions => {
             state.move_at_selection(-1);
+        }
+        KeyCode::BackTab => {
+            state.toggle_plan_mode();
         }
         KeyCode::PageUp => state.scroll_up(10),
         KeyCode::PageDown => state.scroll_down(10),
@@ -1014,7 +1131,7 @@ fn handle_key_event(
                 } else if !state.capabilities.bash {
                     state.push_notice("Shell execution is disabled (`--no-bash`).", true);
                 } else {
-                    spawn_quick_shell(&state.workspace_root, cmd, tx);
+                    spawn_quick_shell(&state.workspace_root, state.sandbox, cmd, tx);
                 }
                 return LoopEffect::None;
             }
@@ -1044,7 +1161,7 @@ fn handle_key_event(
                 state.move_at_selection(-1);
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.scroll_up(3);
-            } else if !state.composer.is_multiline() {
+            } else if !state.composer.move_up() {
                 state.composer.history_prev();
             }
         }
@@ -1055,9 +1172,16 @@ fn handle_key_event(
                 state.move_at_selection(1);
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.scroll_down(3);
-            } else if !state.composer.is_multiline() {
+            } else if !state.composer.move_down() {
                 state.composer.history_next();
             }
+        }
+        KeyCode::F(1) => {
+            state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+        }
+        KeyCode::Char('?') if state.composer.text.is_empty() => {
+            state.last_esc_tick = None;
+            state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
         }
         KeyCode::Char(ch) => {
             state.last_esc_tick = None;
@@ -1078,24 +1202,62 @@ fn handle_overlay_key(
         return;
     };
 
-    // Handle `Esc` carefully: inside AgentDetailView, `Esc` returns to the `/agents` list first!
+    // Handle `Esc` carefully: inside AgentDetailView return to list; inside filterable modals clear filter first.
     if key.code == KeyCode::Esc {
-        if let Overlay::Agents { selected, detail } = &mut overlay
-            && let Some(view) = detail.take()
-        {
-            *selected = view.index.min(state.subagent_order.len().saturating_sub(1));
-            state.overlay = Some(overlay);
-            return;
+        match &mut overlay {
+            Overlay::Agents { selected, detail } if detail.is_some() => {
+                if let Some(view) = detail.take() {
+                    *selected = view.index.min(state.subagent_order.len().saturating_sub(1));
+                }
+                state.overlay = Some(overlay);
+                return;
+            }
+            Overlay::Models { filter, selected, .. }
+            | Overlay::Sessions { filter, selected, .. }
+            | Overlay::Providers { filter, selected, .. }
+                if !filter.is_empty() =>
+            {
+                filter.clear();
+                *selected = 0;
+                state.overlay = Some(overlay);
+                return;
+            }
+            _ => return,
         }
-        return;
     }
 
     match &mut overlay {
-        Overlay::Help | Overlay::Mcp => {
+        Overlay::Help => match key.code {
+            KeyCode::Enter | KeyCode::Char('q') => return,
+            KeyCode::Char('?') | KeyCode::F(1) => {
+                state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+                return;
+            }
+            _ => {}
+        },
+        Overlay::Mcp => {
             if matches!(key.code, KeyCode::Enter | KeyCode::Char('q')) {
                 return;
             }
         }
+        Overlay::Shortcuts { scroll } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *scroll = scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *scroll = scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                *scroll = scroll.saturating_sub(10);
+            }
+            KeyCode::PageDown => {
+                *scroll = scroll.saturating_add(10);
+            }
+            KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1) => {
+                return;
+            }
+            _ => {}
+        },
         Overlay::Agents { selected, detail } => {
             let total = state.subagent_order.len();
             if let Some(view) = detail.as_mut() {
@@ -1270,61 +1432,180 @@ fn handle_overlay_key(
             }
             _ => {}
         },
-        Overlay::Sessions { items, selected } => match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                *selected = selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !items.is_empty() {
-                    *selected = (*selected + 1).min(items.len() - 1);
-                }
-            }
-            KeyCode::Char('n') => {
-                state.start_new_chat();
-                return;
-            }
-            KeyCode::Char('d') => {
-                if let Some(item) = items.get(*selected).cloned() {
-                    let _ = state.store.delete(&state.project_id, &item.id);
-                    if item.id == state.chat.id {
+        Overlay::Sessions { items, filter, selected } => {
+            let filtered_len = filtered_sessions(items, filter).len();
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('n') => {
                         state.start_new_chat();
+                        return;
                     }
-                    *items = state.store.list(&state.project_id);
-                    if *selected >= items.len() {
-                        *selected = items.len().saturating_sub(1);
+                    KeyCode::Char('d') => {
+                        let chosen = filtered_sessions(items, filter)
+                            .get((*selected).min(filtered_len.saturating_sub(1)))
+                            .map(|c| (*c).clone());
+                        if let Some(item) = chosen {
+                            let _ = state.store.delete(&state.project_id, &item.id);
+                            if item.id == state.chat.id {
+                                state.start_new_chat();
+                            }
+                            *items = state.store.list(&state.project_id);
+                            let new_len = filtered_sessions(items, filter).len();
+                            if *selected >= new_len {
+                                *selected = new_len.saturating_sub(1);
+                            }
+                        }
                     }
+                    KeyCode::Char('p') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if filtered_len > 0 {
+                            *selected = (*selected + 1).min(filtered_len - 1);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        let chosen = filtered_sessions(items, filter)
+                            .get((*selected).min(filtered_len.saturating_sub(1)))
+                            .map(|c| c.id.clone());
+                        if let Some(id) = chosen {
+                            state.switch_to_session(&id);
+                        }
+                        return;
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                        filter.push(ch);
+                        *selected = 0;
+                    }
+                    _ => {}
                 }
             }
-            KeyCode::Enter => {
-                if let Some(item) = items.get(*selected).cloned() {
-                    state.switch_to_session(&item.id);
+        }
+        Overlay::Models { items, filter, selected, loading, error } => {
+            let filtered_len = filtered_models(items, filter).len();
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('r') => {
+                        *loading = true;
+                        *error = None;
+                        spawn_model_refresh(state, tx);
+                    }
+                    KeyCode::Char('p') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('n') if filtered_len > 0 => {
+                        *selected = (*selected + 1).min(filtered_len - 1);
+                    }
+                    _ => {}
                 }
-                return;
-            }
-            _ => {}
-        },
-        Overlay::Models { items, selected, loading, error } => match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                *selected = selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !items.is_empty() {
-                    *selected = (*selected + 1).min(items.len() - 1);
+            } else {
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if filtered_len > 0 {
+                            *selected = (*selected + 1).min(filtered_len - 1);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        let chosen = filtered_models(items, filter)
+                            .get((*selected).min(filtered_len.saturating_sub(1)))
+                            .map(|m| (*m).clone());
+                        if let Some(model) = chosen {
+                            state.select_model(model);
+                        }
+                        return;
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                        filter.push(ch);
+                        *selected = 0;
+                    }
+                    _ => {}
                 }
             }
-            KeyCode::Char('r') => {
-                *loading = true;
-                *error = None;
-                spawn_model_refresh(state, tx);
-            }
-            KeyCode::Enter => {
-                if let Some(model) = items.get(*selected).cloned() {
-                    state.select_model(model);
+        }
+        Overlay::Providers { items, filter, selected } => {
+            let filtered_len = filtered_providers(items, filter).len();
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('p') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('n') if filtered_len > 0 => {
+                        *selected = (*selected + 1).min(filtered_len - 1);
+                    }
+                    KeyCode::Char('s') => {
+                        let chosen = filtered_providers(items, filter)
+                            .get((*selected).min(filtered_len.saturating_sub(1)))
+                            .map(|p| (*p).clone());
+                        if let Some(opt) = chosen {
+                            let spec = ConnectionSpec::from_connect_target(
+                                &state.config,
+                                Some(&opt.target),
+                                None,
+                            );
+                            state.connection = Connection::pending(&spec);
+                            state.save_project_config();
+                            let _ = dispatch_action(state, CommandAction::Connect(spec), tx);
+                        }
+                        return;
+                    }
+                    _ => {}
                 }
-                return;
+            } else {
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if filtered_len > 0 {
+                            *selected = (*selected + 1).min(filtered_len - 1);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        let chosen = filtered_providers(items, filter)
+                            .get((*selected).min(filtered_len.saturating_sub(1)))
+                            .map(|p| (*p).clone());
+                        if let Some(opt) = chosen {
+                            let spec = ConnectionSpec::from_connect_target(
+                                &state.config,
+                                Some(&opt.target),
+                                None,
+                            );
+                            state.connection.connecting = true;
+                            state.push_notice(format!("Switching to {}…", opt.label), false);
+                            let _ = dispatch_action(state, CommandAction::Connect(spec), tx);
+                        }
+                        return;
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                        filter.push(ch);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
             }
-            _ => {}
-        },
+        }
         Overlay::Skills { items, selected } => match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 *selected = selected.saturating_sub(1);
@@ -1360,10 +1641,10 @@ fn dispatch_action(
         CommandAction::RefreshGit => spawn_git_probe(&state.workspace_root, tx),
         CommandAction::SendPrompt(prompt) => submit_user_message(state, prompt, tx),
         CommandAction::RefreshModels => spawn_model_refresh(state, tx),
-        CommandAction::Connect { url, api_key } => {
+        CommandAction::Connect(spec) => {
             let tx = tx.clone();
             tokio::spawn(async move {
-                let conn = resolve_connection(url, api_key, None, None).await;
+                let conn = resolve_connection_spec(spec).await;
                 let _ = tx.send(TuiEvent::Connected(conn));
             });
         }
@@ -1547,15 +1828,24 @@ fn dispatch_action(
 
 fn spawn_quick_shell(
     workspace_root: &std::path::Path,
+    sandbox: SandboxMode,
     command: String,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
     let root = workspace_root.to_path_buf();
     let tx = tx.clone();
     tokio::spawn(async move {
-        let runner = LocalShellRunner::new(&root);
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        match runner.run(&command, Duration::from_secs(60), cancel_rx).await {
+        let result = if sandbox.is_enabled() {
+            SandboxedShellRunner::new(&root, sandbox)
+                .run(&command, Duration::from_secs(60), cancel_rx)
+                .await
+        } else {
+            LocalShellRunner::new(&root)
+                .run(&command, Duration::from_secs(60), cancel_rx)
+                .await
+        };
+        match result {
             Ok(out) => {
                 let is_error = out.exit_summary != "exit code 0";
                 let formatted = entropy::clip(&out.format(), 8_000);
@@ -1597,20 +1887,71 @@ fn spawn_model_refresh(state: &AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
     });
 }
 
+/// Automatically sends a queued startup prompt once background backend discovery finishes,
+/// or restores the draft cleanly back into the composer if no model became ready.
+fn flush_queued_prompt(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    let Some(queued) = state.queued_prompt.take() else {
+        return;
+    };
+    if state.connection.is_ready() && !state.connection.missing_required_key() {
+        if state.pending_images.is_empty() {
+            state.pending_images = queued.images;
+        }
+        submit_user_message(state, queued.text, tx);
+    } else {
+        if state.composer.text.is_empty() {
+            state.composer.text = queued.text;
+            state.composer.cursor = state.composer.text.len();
+            state.on_composer_edited();
+        }
+        if state.pending_images.is_empty() {
+            state.pending_images = queued.images;
+        }
+        state.push_notice(
+            "Backend isn't ready yet — your queued prompt was restored to the composer.",
+            false,
+        );
+    }
+}
+
 fn submit_user_message(
     state: &mut AppState,
     text: String,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
-    if state.busy {
-        if state.steer_running_turn(&text) {
-            return;
-        }
+    if state.busy && state.steer_running_turn(&text) {
+        return;
+    }
+
+    // If the user typed and submitted before background connection finished, queue the prompt
+    // unless an explicit endpoint + model + key is already optimistically ready to fire right away!
+    if state.connection.connecting
+        && (!state.connection.is_ready() || state.connection.missing_required_key())
+    {
+        let images = std::mem::take(&mut state.pending_images);
+        state.queued_prompt = Some(QueuedPrompt { text, images });
+        return;
+    }
+
+    if state.connection.missing_required_key() {
+        let env_hint = state
+            .connection
+            .api_key_env
+            .as_deref()
+            .unwrap_or("ENTROPY_API_KEY");
+        state.push_notice(
+            format!(
+                "Missing API key for {}. Export `{env_hint}` or run `/connect <provider> <key>` (Alt+P to switch).",
+                state.connection.source_label
+            ),
+            true,
+        );
+        return;
     }
 
     if !state.connection.is_ready() {
         state.push_notice(
-            "No model selected yet. Run `/model` (or Alt+M) to pick a model from your server.",
+            "No model selected yet. Press Alt+M (`/model`) to pick a model, or Alt+P (`/provider`) to switch backend.",
             true,
         );
         return;
@@ -1648,6 +1989,7 @@ fn submit_user_message(
         state.post_edit_check.as_deref(),
         state.mcp_manager.clone(),
         state.approvals,
+        state.sandbox,
         state.capabilities,
         Some(state.sessions.clone()),
         Some(checkpoint.clone()),
@@ -1662,6 +2004,7 @@ fn submit_user_message(
     };
 
     state.busy = true;
+    state.turn_started_at = Some(Instant::now());
     state.streaming_content.clear();
     state.streaming_reasoning.clear();
     state.live_tool_outputs.clear();
