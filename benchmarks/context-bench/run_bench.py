@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -156,6 +157,30 @@ def render_markdown_report(rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def read_superviser_local_key() -> str | None:
+    """Opportunistically reads Agent Superviser's local API key file on macOS/Linux."""
+    candidates = [
+        Path.home() / "Library" / "Application Support" / "me.aagedal.AgentSuperviser" / "keys" / "local-api-key",
+        Path.home() / ".local" / "share" / "agentsuperviser" / "keys" / "local-api-key",
+    ]
+    for path in candidates:
+        if path.is_file():
+            val = path.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+    return None
+
+
+def resolve_pi_bin() -> str:
+    found = shutil.which("pi")
+    if found:
+        return found
+    local_pi = Path.home() / ".local" / "bin" / "pi"
+    if local_pi.is_file():
+        return str(local_pi)
+    return "pi"
+
+
 def build_harness_command(
     harness: str,
     prompt: str,
@@ -165,6 +190,7 @@ def build_harness_command(
     repo: Path,
     entropy_bin: str,
     max_steps: int,
+    temp_dir: Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     env = os.environ.copy()
     if harness == "entropy":
@@ -206,6 +232,10 @@ def build_harness_command(
             model,
             "--permission-mode",
             "plan",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--setting-sources",
+            "",
             "--output-format",
             "stream-json",
             "--verbose",
@@ -214,25 +244,115 @@ def build_harness_command(
 
     if harness == "codex":
         env["OPENAI_BASE_URL"] = f"{proxy_url}/v1"
-        cmd = [
-            "codex",
-            "exec",
-            "--model",
-            model,
-            "--sandbox",
-            "read-only",
-            prompt,
-        ]
+        if not env.get("OPENAI_API_KEY"):
+            env["OPENAI_API_KEY"] = "bench-proxy"
+        up_lower = upstream.lower()
+        if "api.openai.com" in up_lower:
+            cmd = [
+                "codex",
+                "exec",
+                "--model",
+                model,
+                "--sandbox",
+                "read-only",
+                "--ephemeral",
+                prompt,
+            ]
+        else:
+            cmd = [
+                "codex",
+                "exec",
+                "--ignore-user-config",
+                "--ephemeral",
+                "-c",
+                'model_provider="bench"',
+                "-c",
+                f'model_providers.bench={{name="bench",base_url="{proxy_url}/v1",env_key="OPENAI_API_KEY",wire_api="responses"}}',
+                "--model",
+                model,
+                "--sandbox",
+                "read-only",
+                prompt,
+            ]
         return cmd, env
 
     if harness == "opencode":
         env["OPENAI_BASE_URL"] = f"{proxy_url}/v1"
-        cmd = ["opencode", "run", "--model", model, prompt]
+        if not env.get("OPENAI_API_KEY"):
+            env["OPENAI_API_KEY"] = "bench-proxy"
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
+            {
+                "$schema": "https://opencode.ai/config.json",
+                "provider": {
+                    "bench": {
+                        "npm": "@ai-sdk/openai-compatible",
+                        "name": "BenchProxy",
+                        "options": {
+                            "baseURL": f"{proxy_url}/v1",
+                            "apiKey": env["OPENAI_API_KEY"],
+                        },
+                        "models": {model: {"name": model}},
+                    }
+                },
+            }
+        )
+        cmd = [
+            "opencode",
+            "run",
+            "--standalone",
+            "--archived",
+            "--agent",
+            "plan",
+            "--model",
+            f"bench/{model}",
+            prompt,
+        ]
         return cmd, env
 
     if harness == "pi":
-        env["OPENAI_BASE_URL"] = f"{proxy_url}/v1"
-        cmd = ["pi", "-p", prompt, "--model", model]
+        pi_bin = resolve_pi_bin()
+        env["PI_OFFLINE"] = "1"
+        up_lower = upstream.lower()
+        is_anthropic = "anthropic.com" in up_lower
+        api_kind = "anthropic-messages" if is_anthropic else "openai-completions"
+        base_url = proxy_url if is_anthropic else f"{proxy_url}/v1"
+        api_key = "$ANTHROPIC_API_KEY" if is_anthropic and env.get("ANTHROPIC_API_KEY") else "bench-proxy"
+        agent_dir = (temp_dir or Path(tempfile.mkdtemp(prefix="entropy-bench-pi-"))) / "pi-agent"
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        (agent_dir / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "bench": {
+                            "baseUrl": base_url,
+                            "api": api_kind,
+                            "apiKey": api_key,
+                            "models": [{"id": model}],
+                        }
+                    }
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        cmd = [
+            pi_bin,
+            "--agent-dir",
+            str(agent_dir),
+            "--no-session",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--tools",
+            "read,grep,find,ls",
+            "--provider",
+            "bench",
+            "--model",
+            model,
+            "-p",
+            prompt,
+        ]
         return cmd, env
 
     raise ValueError(f"Unknown harness `{harness}` (expected: entropy, claude, codex, opencode, pi)")
@@ -248,6 +368,7 @@ def run_one(
     entropy_bin: str,
     max_steps: int,
     mock: bool,
+    upstream_api_key: str | None = None,
 ) -> dict[str, Any]:
     log_path = out_dir / "traces" / f"{harness}__{scenario}.jsonl"
     if log_path.exists():
@@ -260,28 +381,38 @@ def run_one(
         scenario=scenario,
         port=0,
         mock=mock,
+        upstream_api_key=upstream_api_key,
     )
     proxy_url = f"http://127.0.0.1:{port}"
     prompt = SCENARIOS[scenario]["prompt"]
-    cmd, env = build_harness_command(
-        harness, prompt, proxy_url, upstream, model, repo, entropy_bin, max_steps
-    )
 
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(repo),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        elapsed_s = time.monotonic() - t0
-        if proc.returncode != 0:
-            sys.stderr.write(
-                f"[warn] {harness}/{scenario} exited {proc.returncode}: {proc.stderr[:400]}\n"
+        with tempfile.TemporaryDirectory(prefix=f"entropy-bench-{harness}-") as tmp:
+            cmd, env = build_harness_command(
+                harness,
+                prompt,
+                proxy_url,
+                upstream,
+                model,
+                repo,
+                entropy_bin,
+                max_steps,
+                temp_dir=Path(tmp),
             )
+            proc = subprocess.run(
+                cmd,
+                cwd=str(repo),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            elapsed_s = time.monotonic() - t0
+            if proc.returncode != 0:
+                sys.stderr.write(
+                    f"[warn] {harness}/{scenario} exited {proc.returncode}: {proc.stderr[:400]}\n"
+                )
     finally:
         server.shutdown()
         server.server_close()
@@ -292,7 +423,7 @@ def run_one(
         scenario=scenario,
         model_fallback=model,
         elapsed_s=elapsed_s,
-        measurement_source="proxy",
+        measurement_source="mock (exact payload)" if mock else "proxy",
     )
 
 
@@ -357,6 +488,11 @@ def main() -> int:
     )
     parser.add_argument("--max-steps", type=int, default=15, help="Max steps for Entropy runs")
     parser.add_argument(
+        "--upstream-api-key",
+        default=None,
+        help="Optional Bearer token injected by proxy on upstream requests (auto-reads Agent Superviser key on :8787)",
+    )
+    parser.add_argument(
         "--import-telemetry",
         type=Path,
         default=None,
@@ -364,6 +500,10 @@ def main() -> int:
     )
     parser.add_argument("--mock", action="store_true", help="Run against offline mock SSE server")
     args = parser.parse_args()
+
+    upstream_api_key = args.upstream_api_key
+    if not upstream_api_key and ":8787" in args.upstream:
+        upstream_api_key = read_superviser_local_key()
 
     harnesses = [h.strip() for h in args.harnesses.split(",") if h.strip()]
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
@@ -387,6 +527,7 @@ def main() -> int:
                 entropy_bin=args.entropy_bin,
                 max_steps=args.max_steps,
                 mock=args.mock,
+                upstream_api_key=upstream_api_key,
             )
             rows.append(row)
 

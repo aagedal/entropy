@@ -239,6 +239,7 @@ class RecordingProxyState:
         scenario: str,
         mock: bool = False,
         force_include_usage: bool = True,
+        upstream_api_key: str | None = None,
     ) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.parsed = urlparse(self.upstream_url)
@@ -247,6 +248,7 @@ class RecordingProxyState:
         self.scenario = scenario
         self.mock = mock
         self.force_include_usage = force_include_usage
+        self.upstream_api_key = upstream_api_key or None
         self._lock = threading.Lock()
         self.step = 0
         self.records: list[dict[str, Any]] = []
@@ -337,22 +339,31 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                 return
 
             est_prompt = max(1, raw_len // 4)
+            model_id = str((parsed_body or {}).get("model") or "mock-model")
             if protocol == "anthropic-messages":
                 sse = (
-                    f'event: message_start\ndata: {{"type":"message_start","message":{{"usage":{{"input_tokens":{est_prompt},"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n\n'
-                    f'data: {{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}\n\n'
-                    f'data: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"Mock reply."}}}}\n\n'
-                    f'data: {{"type":"message_delta","usage":{{"output_tokens":12}}}}\n\n'
+                    f'event: message_start\ndata: {{"type":"message_start","message":{{"id":"msg_mock","type":"message","role":"assistant","model":"{model_id}","content":[],"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{est_prompt},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}}}}\n\n'
+                    f'event: content_block_start\ndata: {{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}\n\n'
+                    f'event: content_block_delta\ndata: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"Mock reply."}}}}\n\n'
+                    f'event: content_block_stop\ndata: {{"type":"content_block_stop","index":0}}\n\n'
+                    f'event: message_delta\ndata: {{"type":"message_delta","delta":{{"stop_reason":"end_turn","stop_sequence":null}},"usage":{{"output_tokens":12}}}}\n\n'
+                    f'event: message_stop\ndata: {{"type":"message_stop"}}\n\n'
                 ).encode("utf-8")
             elif protocol == "openai-responses":
                 sse = (
-                    f'data: {{"type":"response.output_text.delta","delta":"Mock reply."}}\n\n'
-                    f'data: {{"type":"response.completed","response":{{"usage":{{"input_tokens":{est_prompt},"output_tokens":12,"total_tokens":{est_prompt + 12},"input_tokens_details":{{"cached_tokens":0}}}}}}}}\n\n'
+                    f'event: response.created\ndata: {{"type":"response.created","response":{{"id":"resp_mock","object":"response","status":"in_progress","model":"{model_id}","output":[]}}}}\n\n'
+                    f'event: response.output_item.added\ndata: {{"type":"response.output_item.added","output_index":0,"item":{{"id":"msg_mock","type":"message","status":"in_progress","role":"assistant","content":[]}}}}\n\n'
+                    f'event: response.content_part.added\ndata: {{"type":"response.content_part.added","item_id":"msg_mock","output_index":0,"content_index":0,"part":{{"type":"output_text","text":"","annotations":[]}}}}\n\n'
+                    f'event: response.output_text.delta\ndata: {{"type":"response.output_text.delta","item_id":"msg_mock","output_index":0,"content_index":0,"delta":"Mock reply."}}\n\n'
+                    f'event: response.output_text.done\ndata: {{"type":"response.output_text.done","item_id":"msg_mock","output_index":0,"content_index":0,"text":"Mock reply."}}\n\n'
+                    f'event: response.output_item.done\ndata: {{"type":"response.output_item.done","output_index":0,"item":{{"id":"msg_mock","type":"message","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"Mock reply.","annotations":[]}}]}}}}\n\n'
+                    f'event: response.completed\ndata: {{"type":"response.completed","response":{{"id":"resp_mock","object":"response","status":"completed","model":"{model_id}","output":[{{"id":"msg_mock","type":"message","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"Mock reply.","annotations":[]}}]}}],"usage":{{"input_tokens":{est_prompt},"output_tokens":12,"total_tokens":{est_prompt + 12},"input_tokens_details":{{"cached_tokens":0}}}}}}}}\n\n'
                 ).encode("utf-8")
             else:
                 sse = (
-                    f'data: {{"choices":[{{"delta":{{"content":"Mock reply."}}}}]}}\n\n'
-                    f'data: {{"choices":[],"usage":{{"prompt_tokens":{est_prompt},"completion_tokens":12,"total_tokens":{est_prompt + 12}}}}}\n\n'
+                    f'data: {{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1700000000,"model":"{model_id}","choices":[{{"index":0,"delta":{{"role":"assistant","content":"Mock reply."}},"finish_reason":null}}]}}\n\n'
+                    f'data: {{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1700000000,"model":"{model_id}","choices":[{{"index":0,"delta":{{}},"finish_reason":"stop"}}]}}\n\n'
+                    f'data: {{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1700000000,"model":"{model_id}","choices":[],"usage":{{"prompt_tokens":{est_prompt},"completion_tokens":12,"total_tokens":{est_prompt + 12}}}}}\n\n'
                     f'data: [DONE]\n\n'
                 ).encode("utf-8")
 
@@ -394,9 +405,13 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                 conn = http.client.HTTPConnection(host, port, timeout=300)
 
             skip_headers = {"host", "content-length", "connection", "accept-encoding", "transfer-encoding"}
+            if state.upstream_api_key:
+                skip_headers.add("authorization")
             out_headers = {k: v for k, v in self.headers.items() if k.lower() not in skip_headers}
             out_headers["Host"] = state.parsed.netloc
             out_headers["Accept-Encoding"] = "identity"
+            if state.upstream_api_key:
+                out_headers["Authorization"] = f"Bearer {state.upstream_api_key}"
             if method == "POST":
                 out_headers["Content-Length"] = str(len(forward_body))
 
@@ -472,6 +487,7 @@ def start_proxy_in_thread(
     scenario: str = "default",
     port: int = 0,
     mock: bool = False,
+    upstream_api_key: str | None = None,
 ) -> tuple[ThreadingHTTPServer, RecordingProxyState, int]:
     state = RecordingProxyState(
         upstream_url=upstream_url,
@@ -479,6 +495,7 @@ def start_proxy_in_thread(
         harness=harness,
         scenario=scenario,
         mock=mock,
+        upstream_api_key=upstream_api_key,
     )
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state))
     actual_port = server.server_address[1]

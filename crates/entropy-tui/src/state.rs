@@ -585,9 +585,19 @@ pub struct SlashSuggestion {
     pub needs_more_input: bool,
 }
 
+#[cfg(target_os = "macos")]
+const PROVIDER_CMD_DESC: &str = "Switch local server, cloud API provider, or profile (Opt+P)";
+#[cfg(not(target_os = "macos"))]
+const PROVIDER_CMD_DESC: &str = "Switch local server, cloud API provider, or profile (Alt+P)";
+
+#[cfg(target_os = "macos")]
+const MODEL_CMD_DESC: &str = "Pick or switch the active model (Opt+M)";
+#[cfg(not(target_os = "macos"))]
+const MODEL_CMD_DESC: &str = "Pick or switch the active model (Alt+M)";
+
 const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
-    ("provider", "[name]", "Switch local server, cloud API provider, or profile (Alt+P)", false),
-    ("model", "[id]", "Pick or switch the active model (Alt+M)", false),
+    ("provider", "[name]", PROVIDER_CMD_DESC, false),
+    ("model", "[id]", MODEL_CMD_DESC, false),
     ("plan", "", "Toggle read-only Plan mode vs Build mode (Shift+Tab)", false),
     ("context", "", "Show live context token breakdown & thresholds", false),
     ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),

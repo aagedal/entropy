@@ -15,8 +15,8 @@ use anyhow::{Context, bail};
 use base64::Engine as _;
 use clap::{Parser, ValueEnum};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -689,6 +689,7 @@ async fn run_tui(
     let mut terminal = if inline_mode {
         let (_, rows) = crossterm::terminal::size().unwrap_or((100, 28));
         let inline_h = rows.saturating_sub(4).clamp(10, 18);
+        execute!(stdout, EnableBracketedPaste)?;
         let backend = CrosstermBackend::new(stdout);
         Terminal::with_options(
             backend,
@@ -697,7 +698,12 @@ async fn run_tui(
             },
         )?
     } else {
-        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
         let backend = CrosstermBackend::new(stdout);
         Terminal::new(backend)?
     };
@@ -718,11 +724,14 @@ async fn run_tui(
     let result = tui_event_loop(&mut terminal, app_state, initial_spec).await;
 
     disable_raw_mode()?;
-    if !inline_mode {
+    if inline_mode {
+        execute!(terminal.backend_mut(), DisableBracketedPaste)?;
+    } else {
         execute!(
             terminal.backend_mut(),
             LeaveAlternateScreen,
-            DisableMouseCapture
+            DisableMouseCapture,
+            DisableBracketedPaste
         )?;
     }
     terminal.show_cursor()?;
@@ -914,7 +923,8 @@ fn enter_raw_scrollback_view(
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     )?;
     terminal.show_cursor()?;
 
@@ -928,7 +938,8 @@ fn enter_raw_scrollback_view(
     }
     writeln!(
         out,
-        "--- Press Enter, Esc, q, or Alt+R to return to Entropy ---"
+        "--- Press Enter, Esc, q, or {} to return to Entropy ---",
+        ui::ALT_R_LABEL
     )?;
     out.flush()?;
 
@@ -938,7 +949,7 @@ fn enter_raw_scrollback_view(
             && key.kind == KeyEventKind::Press
         {
             let exit = matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
-                || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('r'))
+                || matches!(match_alt_shortcut(key), Some(AltShortcut::RawScrollback))
                 || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'));
             if exit {
                 break;
@@ -949,7 +960,8 @@ fn enter_raw_scrollback_view(
     execute!(
         terminal.backend_mut(),
         EnterAlternateScreen,
-        EnableMouseCapture
+        EnableMouseCapture,
+        EnableBracketedPaste
     )?;
     terminal.clear()?;
     Ok(())
@@ -976,11 +988,14 @@ fn open_external_editor(
     std::fs::write(&tmp_path, &state.composer.text)?;
 
     disable_raw_mode()?;
-    if !state.inline_mode {
+    if state.inline_mode {
+        execute!(terminal.backend_mut(), DisableBracketedPaste)?;
+    } else {
         execute!(
             terminal.backend_mut(),
             LeaveAlternateScreen,
-            DisableMouseCapture
+            DisableMouseCapture,
+            DisableBracketedPaste
         )?;
     }
     terminal.show_cursor()?;
@@ -995,11 +1010,14 @@ fn open_external_editor(
     let status = cmd.status();
 
     enable_raw_mode()?;
-    if !state.inline_mode {
+    if state.inline_mode {
+        execute!(terminal.backend_mut(), EnableBracketedPaste)?;
+    } else {
         execute!(
             terminal.backend_mut(),
             EnterAlternateScreen,
-            EnableMouseCapture
+            EnableMouseCapture,
+            EnableBracketedPaste
         )?;
     }
     terminal.clear()?;
@@ -1082,6 +1100,47 @@ fn copy_last_response(state: &mut AppState) {
     );
 }
 
+/// Cross-platform Alt/Option shortcuts, including macOS terminals that send composed Unicode
+/// characters (`π`, `µ`, `®`) or Emacs word-jump chords (`Alt+B` / `Alt+F`) instead of raw Alt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AltShortcut {
+    Provider,
+    Model,
+    RawScrollback,
+    WordLeft,
+    WordRight,
+    FollowUpEnter,
+}
+
+fn match_alt_shortcut(key: KeyEvent) -> Option<AltShortcut> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return None;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        match key.code {
+            KeyCode::Char('p' | 'P') => return Some(AltShortcut::Provider),
+            KeyCode::Char('m' | 'M') => return Some(AltShortcut::Model),
+            KeyCode::Char('r' | 'R') => return Some(AltShortcut::RawScrollback),
+            KeyCode::Left | KeyCode::Char('b' | 'B') => return Some(AltShortcut::WordLeft),
+            KeyCode::Right | KeyCode::Char('f' | 'F') => return Some(AltShortcut::WordRight),
+            KeyCode::Enter => return Some(AltShortcut::FollowUpEnter),
+            _ => {}
+        }
+    }
+
+    // Default macOS terminals (without "Use Option as Meta") translate Opt+P -> `π`,
+    // Opt+M -> `µ`, and Opt+R -> `®` with no ALT modifier flag.
+    #[cfg(target_os = "macos")]
+    match key.code {
+        KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
+        KeyCode::Char('µ' | 'μ') => return Some(AltShortcut::Model),
+        KeyCode::Char('®') => return Some(AltShortcut::RawScrollback),
+        _ => {}
+    }
+
+    None
+}
+
 fn handle_key_event(
     state: &mut AppState,
     key: KeyEvent,
@@ -1137,29 +1196,27 @@ fn handle_key_event(
         return LoopEffect::None;
     }
 
-    // Alt shortcuts when composer is focused.
-    if key.modifiers.contains(KeyModifiers::ALT) {
-        match key.code {
-            KeyCode::Char('r') | KeyCode::Char('R') => {
-                return LoopEffect::RawScrollback;
-            }
-            KeyCode::Char('p') | KeyCode::Char('P') => {
+    // Alt / macOS Option shortcuts when composer is focused.
+    if let Some(shortcut) = match_alt_shortcut(key) {
+        match shortcut {
+            AltShortcut::RawScrollback => return LoopEffect::RawScrollback,
+            AltShortcut::Provider => {
                 state.open_providers_overlay();
                 return LoopEffect::None;
             }
-            KeyCode::Char('m') | KeyCode::Char('M') => {
+            AltShortcut::Model => {
                 let action = state.open_models_overlay();
                 return dispatch_action(state, action, tx);
             }
-            KeyCode::Left => {
+            AltShortcut::WordLeft => {
                 state.composer.move_word_left();
                 return LoopEffect::None;
             }
-            KeyCode::Right => {
+            AltShortcut::WordRight => {
                 state.composer.move_word_right();
                 return LoopEffect::None;
             }
-            KeyCode::Enter if state.busy => {
+            AltShortcut::FollowUpEnter if state.busy => {
                 let input = state.composer.take_and_record();
                 state.on_composer_edited();
                 if !input.is_empty() {
@@ -1167,7 +1224,11 @@ fn handle_key_event(
                 }
                 return LoopEffect::None;
             }
-            _ => {}
+            AltShortcut::FollowUpEnter => {
+                state.composer.insert_char('\n');
+                state.on_composer_edited();
+                return LoopEffect::None;
+            }
         }
     }
 
@@ -1471,8 +1532,8 @@ fn handle_overlay_key(
                     .and_then(|id| state.active_subagents.get(id))
                     .map_or(0, |s| s.steps.len());
 
-                // `Alt+←` / `Alt+→` (or `[` / `]`) cycles between sibling sub-agents.
-                if (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Left)
+                // `Alt+←` / `Alt+→` (macOS `Opt+←` / `Opt+→`, or `[` / `]`) cycles between sibling sub-agents.
+                if matches!(match_alt_shortcut(key), Some(AltShortcut::WordLeft))
                     || key.code == KeyCode::Char('[')
                 {
                     if total > 1 {
@@ -1481,7 +1542,7 @@ fn handle_overlay_key(
                         view.focused_step = 0;
                         view.expanded_steps.clear();
                     }
-                } else if (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Right)
+                } else if matches!(match_alt_shortcut(key), Some(AltShortcut::WordRight))
                     || key.code == KeyCode::Char(']')
                 {
                     if total > 1 {
@@ -1696,6 +1757,10 @@ fn handle_overlay_key(
             }
         }
         Overlay::Models { items, filter, selected, loading, error } => {
+            if matches!(match_alt_shortcut(key), Some(AltShortcut::Provider)) {
+                state.open_providers_overlay();
+                return;
+            }
             let filtered_len = filtered_models(items, filter).len();
             if key.modifiers.contains(KeyModifiers::CONTROL) {
                 match key.code {
@@ -1744,6 +1809,11 @@ fn handle_overlay_key(
             }
         }
         Overlay::Providers { items, filter, selected } => {
+            if matches!(match_alt_shortcut(key), Some(AltShortcut::Model)) {
+                let action = state.open_models_overlay();
+                let _ = dispatch_action(state, action, tx);
+                return;
+            }
             let filtered_len = filtered_providers(items, filter).len();
             if key.modifiers.contains(KeyModifiers::CONTROL) {
                 match key.code {
@@ -2144,8 +2214,9 @@ fn submit_user_message(
             .unwrap_or("ENTROPY_API_KEY");
         state.push_notice(
             format!(
-                "Missing API key for {}. Export `{env_hint}` or run `/connect <provider> <key>` (Alt+P to switch).",
-                state.connection.source_label
+                "Missing API key for {}. Export `{env_hint}` or run `/connect <provider> <key>` ({} to switch).",
+                state.connection.source_label,
+                ui::ALT_P_LABEL,
             ),
             true,
         );
@@ -2154,7 +2225,11 @@ fn submit_user_message(
 
     if !state.connection.is_ready() {
         state.push_notice(
-            "No model selected yet. Press Alt+M (`/model`) to pick a model, or Alt+P (`/provider`) to switch backend.",
+            format!(
+                "No model selected yet. Press {} (`/model`) to pick a model, or {} (`/provider`) to switch backend.",
+                ui::ALT_M_LABEL,
+                ui::ALT_P_LABEL,
+            ),
             true,
         );
         return;
@@ -2338,5 +2413,57 @@ mod tests {
         assert_eq!(summary["cache_write_tokens"], 800);
         assert_eq!(summary["cache_hit_pct"], 60);
         assert_eq!(summary["ok"], true);
+    }
+
+    #[test]
+    fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
+        assert_eq!(
+            match_alt_shortcut(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)),
+            Some(AltShortcut::Provider)
+        );
+        assert_eq!(
+            match_alt_shortcut(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT)),
+            Some(AltShortcut::Model)
+        );
+        assert_eq!(
+            match_alt_shortcut(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT)),
+            Some(AltShortcut::RawScrollback)
+        );
+        assert_eq!(
+            match_alt_shortcut(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
+            Some(AltShortcut::WordLeft)
+        );
+        assert_eq!(
+            match_alt_shortcut(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT)),
+            Some(AltShortcut::WordRight)
+        );
+        assert_eq!(
+            match_alt_shortcut(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)),
+            Some(AltShortcut::WordLeft)
+        );
+        assert_eq!(
+            match_alt_shortcut(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+            Some(AltShortcut::FollowUpEnter)
+        );
+        assert_eq!(
+            match_alt_shortcut(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            None
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                match_alt_shortcut(KeyEvent::new(KeyCode::Char('π'), KeyModifiers::NONE)),
+                Some(AltShortcut::Provider)
+            );
+            assert_eq!(
+                match_alt_shortcut(KeyEvent::new(KeyCode::Char('µ'), KeyModifiers::NONE)),
+                Some(AltShortcut::Model)
+            );
+            assert_eq!(
+                match_alt_shortcut(KeyEvent::new(KeyCode::Char('®'), KeyModifiers::NONE)),
+                Some(AltShortcut::RawScrollback)
+            );
+        }
     }
 }

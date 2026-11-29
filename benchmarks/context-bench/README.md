@@ -18,11 +18,19 @@ Every LLM request passes through [`proxy.py`](proxy.py) on `127.0.0.1` and recor
 
 ## Quick Start
 
-### 1. Local model (`llama-server` / Ollama / LM Studio)
+### 1. Local model (Agent Superviser / `llama-server` / Ollama / LM Studio)
 
 ```sh
 cargo build --release -p entropy-tui
 
+# Agent Superviser (:8787) — local API key is read automatically by run_bench.py
+python3 benchmarks/context-bench/run_bench.py \
+  --harnesses entropy,pi,opencode \
+  --upstream http://127.0.0.1:8787/v1 \
+  --model gemma-4-12b-it \
+  --entropy-bin target/release/entropy
+
+# Or llama-server (:8080)
 python3 benchmarks/context-bench/run_bench.py \
   --harnesses entropy,pi,opencode,codex \
   --upstream http://127.0.0.1:8080/v1 \

@@ -22,6 +22,37 @@ use crate::state::{
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+// Platform-appropriate modifier label (`Opt` on macOS, `Alt` on Linux/Windows).
+#[cfg(target_os = "macos")]
+pub const ALT_P_LABEL: &str = "Opt+P";
+#[cfg(not(target_os = "macos"))]
+pub const ALT_P_LABEL: &str = "Alt+P";
+
+#[cfg(target_os = "macos")]
+pub const ALT_M_LABEL: &str = "Opt+M";
+#[cfg(not(target_os = "macos"))]
+pub const ALT_M_LABEL: &str = "Alt+M";
+
+#[cfg(target_os = "macos")]
+pub const ALT_R_LABEL: &str = "Opt+R";
+#[cfg(not(target_os = "macos"))]
+pub const ALT_R_LABEL: &str = "Alt+R";
+
+#[cfg(target_os = "macos")]
+pub const ALT_ENTER_LABEL: &str = "Opt+Enter";
+#[cfg(not(target_os = "macos"))]
+pub const ALT_ENTER_LABEL: &str = "Alt+Enter";
+
+#[cfg(target_os = "macos")]
+pub const ALT_ARROWS_LABEL: &str = "Opt+← / Opt+→";
+#[cfg(not(target_os = "macos"))]
+pub const ALT_ARROWS_LABEL: &str = "Alt+← / Alt+→";
+
+#[cfg(target_os = "macos")]
+const ALT_ARROWS_COMPACT: &str = "Opt+←/→";
+#[cfg(not(target_os = "macos"))]
+const ALT_ARROWS_COMPACT: &str = "Alt+←/→";
+
 // Cohesive, low-fatigue truecolor palette (cool charcoal-slate surfaces + restrained accents).
 const ACCENT: Color = Color::Rgb(86, 196, 190);       // Calm teal brand / focus
 const ACCENT_ALT: Color = Color::Rgb(126, 174, 242);  // Soft sky blue (models, paths)
@@ -483,7 +514,7 @@ fn build_transcript_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
             vec![
                 Span::styled("Backend    ", Style::default().fg(MUTED)),
                 Span::styled(
-                    "offline — press Alt+P (`/provider`) or `/connect`",
+                    format!("offline — press {ALT_P_LABEL} (`/provider`) or `/connect`"),
                     Style::default().fg(WARN),
                 ),
             ]
@@ -1530,7 +1561,14 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &AppState) {
     } else if state.composer.text.starts_with('!') && !state.busy {
         (" Shell ! ", WARN)
     } else if state.busy {
-        (" Steer · Alt+Enter follow-up ", ACCENT)
+        (
+            if cfg!(target_os = "macos") {
+                " Steer · Opt+Enter follow-up "
+            } else {
+                " Steer · Alt+Enter follow-up "
+            },
+            ACCENT,
+        )
     } else if state.connection.connecting {
         (" Connecting… (Enter queues) ", BORDER_FOCUS)
     } else if state.plan_mode {
@@ -1826,19 +1864,19 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
 
     if state.busy {
         push_hint(&mut left, "Enter", "steer");
-        push_hint(&mut left, "Alt+Enter", "follow-up");
+        push_hint(&mut left, ALT_ENTER_LABEL, "follow-up");
         push_hint(&mut left, "Esc", "stop");
     } else if state.queued_prompt.is_some() {
         push_hint(&mut left, "Esc", "cancel queued");
-        push_hint(&mut left, "Alt+P", "provider");
+        push_hint(&mut left, ALT_P_LABEL, "provider");
     } else {
         push_hint(
             &mut left,
             "Shift+Tab",
             if state.plan_mode { "build" } else { "plan" },
         );
-        push_hint(&mut left, "Alt+P", "provider");
-        push_hint(&mut left, "Alt+M", "model");
+        push_hint(&mut left, ALT_P_LABEL, "provider");
+        push_hint(&mut left, ALT_M_LABEL, "model");
         push_hint(&mut left, "Ctrl+S", "sessions");
     }
 
@@ -2036,7 +2074,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overl
             if let Some(err) = error {
                 frame.render_widget(
                     Paragraph::new(format!(
-                        "Could not fetch models:\n{err}\n\nPress Ctrl+R to retry, or Alt+P (`/provider`) to switch provider."
+                        "Could not fetch models:\n{err}\n\nPress Ctrl+R to retry, or {ALT_P_LABEL} (`/provider`) to switch provider."
                     ))
                     .style(Style::default().fg(ERR))
                     .wrap(Wrap { trim: false })
@@ -2311,13 +2349,14 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, scroll: usize) {
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
+    let subagents_desc = format!("Inspect, cycle ({ALT_ARROWS_COMPACT}), or cancel sub-agents");
     let sections: &[(&str, &[(&str, &str)])] = &[
         (
             "Frequent & Modes",
             &[
                 ("Shift+Tab", "Toggle Plan (read-only) ↔ Build mode"),
-                ("Alt+P", "Switch local server, cloud API provider, or profile"),
-                ("Alt+M", "Filter & switch active model"),
+                (ALT_P_LABEL, "Switch local server, cloud API provider, or profile"),
+                (ALT_M_LABEL, "Filter & switch active model"),
                 ("Ctrl+S", "Open hierarchical sessions tree"),
                 ("? / F1", "Open this keyboard shortcuts viewer (when input empty / anytime)"),
                 ("Ctrl+Q", "Quit Entropy (or double-tap Ctrl+C)"),
@@ -2327,10 +2366,10 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, scroll: usize) {
             "During a Turn",
             &[
                 ("Enter", "Send prompt · mid-turn steer while busy · queue while connecting"),
-                ("Alt+Enter", "Queue follow-up message (runs after current turn completes)"),
+                (ALT_ENTER_LABEL, "Queue follow-up message (runs after current turn completes)"),
                 ("Esc / Ctrl+C", "Stop running turn (or cancel queued prompt & restore draft)"),
                 ("y / n / a", "Allow · deny · auto-allow session on tool approval prompt"),
-                ("Ctrl+A", "Inspect, cycle (Alt+←/→), or cancel sub-agents"),
+                ("Ctrl+A", subagents_desc.as_str()),
             ],
         ),
         (
@@ -2340,7 +2379,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, scroll: usize) {
                 ("Ctrl+T", "Collapse / expand model reasoning blocks"),
                 ("Ctrl+E", "Toggle compact vs. full tool output (when composer empty)"),
                 ("Ctrl+O", "Copy last assistant response to clipboard (OSC 52 + OS)"),
-                ("Alt+R", "Toggle borderless raw native scrollback for text selection"),
+                (ALT_R_LABEL, "Toggle borderless raw native scrollback for text selection"),
                 ("PgUp / PgDn", "Scroll transcript (also Ctrl+U / Ctrl+D / mouse wheel / End)"),
             ],
         ),
@@ -2348,7 +2387,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, scroll: usize) {
             "Composer & Quick Prefixes",
             &[
                 ("Shift+Enter", "Insert newline (Up/Down moves across lines, then history)"),
-                ("Alt+← / Alt+→", "Jump backward / forward by word"),
+                (ALT_ARROWS_LABEL, "Jump backward / forward by word"),
                 ("Ctrl+W / Ctrl+K", "Delete previous word · kill to end of line"),
                 ("Ctrl+G", "Edit current draft in external $VISUAL / $EDITOR"),
                 ("/ · @ · !", "Slash command autocomplete · @file fuzzy attach · !local shell"),
@@ -2524,7 +2563,7 @@ fn draw_agent_detail_overlay(
     };
     let cancel_hint = if sub.is_running() { " · x cancel" } else { "" };
     let title = format!(
-        " {parent_label} › {sub_label}{sibling_tag} · Enter/e expand · a all · Alt+←/→ siblings{cancel_hint} · Esc back "
+        " {parent_label} › {sub_label}{sibling_tag} · Enter/e expand · a all · {ALT_ARROWS_COMPACT} siblings{cancel_hint} · Esc back "
     );
 
     let block = Block::default()
