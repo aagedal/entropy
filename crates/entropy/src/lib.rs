@@ -20,6 +20,7 @@ pub mod edit;
 pub mod engine;
 pub mod files;
 pub mod git;
+pub mod hooks;
 pub mod mcp;
 pub mod models;
 pub mod prompt;
@@ -50,6 +51,10 @@ pub use engine::{
     run_turn,
 };
 pub use git::{CommitResult, GitSummary, PrDraft, PullRequestInfo, PushResult};
+pub use hooks::{
+    HookConfig, HookEvent, HookRunner, PreToolHookOutcome, detect_post_edit_check,
+    resolve_post_edit_check,
+};
 pub use mcp::{LAZY_MCP_THRESHOLD, McpManager, McpServerStatus, McpToolInfo};
 pub use models::{
     BUILTIN_PROVIDERS, ModelInfo, ProviderPreset, ReasoningEffort, WireProtocol, completions_url,
@@ -68,7 +73,7 @@ pub use wire::{
     repair_tool_arguments,
 };
 pub use tools::{
-    CommandOutput, CommandRunner, CustomToolRegistry, Kind, LocalShellRunner, OutputCallback,
-    PathMapper, PostEditChecker, ToolProvider, Workspace, WorkspaceFolder, clip, clip_inline,
-    inline_output_cap, kind, offload_if_large, run_process, run_process_streaming,
+    CommandOutput, CommandRunner, CustomToolRegistry, FileReadTracker, Kind, LocalShellRunner,
+    OutputCallback, PathMapper, PostEditChecker, ToolProvider, Workspace, WorkspaceFolder, clip,
+    clip_inline, inline_output_cap, kind, offload_if_large, run_process, run_process_streaming,
 };

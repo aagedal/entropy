@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::approval::ApprovalRules;
 use crate::engine::ApprovalPolicy;
+use crate::hooks::HookConfig;
 use crate::models::{ReasoningEffort, WireProtocol, find_provider_preset, normalize_base_url};
 use crate::sandbox::SandboxMode;
 
@@ -144,6 +145,9 @@ pub struct EntropyConfig {
     /// Custom user-defined tools (`[[tools]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<CustomToolConfig>,
+    /// Lifecycle hooks (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `post-turn`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<HookConfig>,
 }
 
 fn default_true() -> bool {
@@ -265,6 +269,11 @@ impl EntropyConfig {
                 *existing = tool;
             } else {
                 self.tools.push(tool);
+            }
+        }
+        for hook in other.hooks {
+            if !self.hooks.contains(&hook) {
+                self.hooks.push(hook);
             }
         }
     }
@@ -464,6 +473,10 @@ args = ["-y", "@example/docs-mcp"]
 name = "lint"
 description = "Run clippy"
 command = "cargo clippy"
+
+[[hooks]]
+event = "post-edit"
+command = "rustfmt {{path}}"
 "#;
         let global_path = dir.join("global.toml");
         std::fs::write(&global_path, global_raw).unwrap();
@@ -473,6 +486,8 @@ command = "cargo clippy"
         assert_eq!(cfg.profiles.len(), 2);
         assert_eq!(cfg.mcp.len(), 1);
         assert_eq!(cfg.tools.len(), 1);
+        assert_eq!(cfg.hooks.len(), 1);
+        assert_eq!(cfg.hooks[0].command, "rustfmt {{path}}");
         assert_eq!(cfg.permissions.allow_commands, vec!["just test"]);
         assert_eq!(cfg.permissions.deny_commands, vec!["kubectl delete"]);
 

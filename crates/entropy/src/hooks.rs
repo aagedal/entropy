@@ -1,0 +1,449 @@
+//! Lifecycle hooks (`[[hooks]]` in `config.toml`) and auto-detected post-edit checkers.
+//!
+//! Hooks run strictly in the harness execution layer — adding **zero tokens** to the base prompt
+//! or tool schemas — and execute through the workspace's [`CommandRunner`] (so OS sandboxing
+//! applies automatically).
+//!
+//! Supported events:
+//! - `pre-tool`: runs before a tool executes; a non-zero exit **blocks** the tool call and feeds
+//!   the hook's output back to the model as the reason.
+//! - `post-edit`: runs after `edit`/`write` (batched at the end of a contiguous edit batch when
+//!   run through `engine::run_turn`); ideal for auto-formatters (`rustfmt {{path}}`) or fast
+//!   checkers. Non-zero exit appends a concise diagnostic tail to the tool result.
+//! - `post-tool`: runs after any matching tool finishes; non-zero exit appends a concise diagnostic tail.
+//! - `post-turn`: runs once when an agent turn completes (e.g. desktop notifications or final sweeps).
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::tools::CommandRunner;
+
+const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 15;
+const MAX_HOOK_TIMEOUT_SECS: u64 = 120;
+const HOOK_DIAG_LINES: usize = 30;
+const HOOK_DIAG_CHARS: usize = 2_000;
+
+/// Lifecycle event that triggers a [`HookConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HookEvent {
+    PreTool,
+    PostEdit,
+    PostTool,
+    PostTurn,
+}
+
+impl HookEvent {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PreTool => "pre-tool",
+            Self::PostEdit => "post-edit",
+            Self::PostTool => "post-tool",
+            Self::PostTurn => "post-turn",
+        }
+    }
+}
+
+/// One user- or project-configured lifecycle hook (`[[hooks]]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookConfig {
+    pub event: HookEvent,
+    /// Shell command executed via the workspace [`CommandRunner`].
+    /// Supports `{{tool}}` and `{{path}}` (safely single-quoted) interpolation.
+    pub command: String,
+    /// Optional tool-name filter (e.g. `["edit", "write"]` or `["bash"]`). Empty matches all tools
+    /// relevant to `event`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// Optional timeout in seconds (defaults to 15s, capped at 120s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl HookConfig {
+    pub fn matches(&self, event: HookEvent, tool_name: Option<&str>) -> bool {
+        if !self.enabled || self.event != event || self.command.trim().is_empty() {
+            return false;
+        }
+        if self.tools.is_empty() {
+            return true;
+        }
+        let Some(name) = tool_name else {
+            return false;
+        };
+        self.tools.iter().any(|t| t == name || t == "*")
+    }
+
+    pub fn timeout(&self) -> Duration {
+        let secs = self
+            .timeout_secs
+            .unwrap_or(DEFAULT_HOOK_TIMEOUT_SECS)
+            .clamp(1, MAX_HOOK_TIMEOUT_SECS);
+        Duration::from_secs(secs)
+    }
+}
+
+/// Result of running `pre-tool` hooks before a tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreToolHookOutcome {
+    Allow,
+    Block { reason: String },
+}
+
+/// Executes configured [`HookConfig`] entries via a [`CommandRunner`].
+#[derive(Clone)]
+pub struct HookRunner {
+    hooks: Vec<HookConfig>,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl HookRunner {
+    pub fn new(hooks: Vec<HookConfig>, runner: Arc<dyn CommandRunner>) -> Self {
+        Self { hooks, runner }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hooks.iter().all(|h| !h.enabled || h.command.trim().is_empty())
+    }
+
+    pub fn has_event(&self, event: HookEvent) -> bool {
+        self.hooks
+            .iter()
+            .any(|h| h.enabled && h.event == event && !h.command.trim().is_empty())
+    }
+
+    /// Runs all matching `pre-tool` hooks. The first failing hook blocks the tool call.
+    pub async fn run_pre_tool(
+        &self,
+        tool_name: &str,
+        path: Option<&str>,
+        cancel: watch::Receiver<bool>,
+    ) -> PreToolHookOutcome {
+        for hook in &self.hooks {
+            if !hook.matches(HookEvent::PreTool, Some(tool_name)) {
+                continue;
+            }
+            let cmd = render_hook_command(hook, Some(tool_name), path);
+            match self.runner.run(&cmd, hook.timeout(), cancel.clone()).await {
+                Ok(out) if out.exit_summary == "exit code 0" => {}
+                Ok(out) => {
+                    let tail = hook_tail(&out.output);
+                    let reason = if tail.is_empty() {
+                        format!("pre-tool hook failed ({})", out.exit_summary)
+                    } else {
+                        format!("pre-tool hook failed ({}): {tail}", out.exit_summary)
+                    };
+                    return PreToolHookOutcome::Block { reason };
+                }
+                Err(err) => {
+                    return PreToolHookOutcome::Block {
+                        reason: format!("pre-tool hook error: {err}"),
+                    };
+                }
+            }
+        }
+        PreToolHookOutcome::Allow
+    }
+
+    /// Runs all matching `post-edit` hooks for `paths`.
+    ///
+    /// Hooks referencing `{{path}}` run once per unique path; project-wide hooks (no `{{path}}`
+    /// placeholder, e.g. `cargo check`) run **once** for the entire batch.
+    /// Returns concatenated failure diagnostics (or `None` if all succeeded).
+    pub async fn run_post_edit(
+        &self,
+        tool_name: &str,
+        paths: &[String],
+        cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
+        let mut notes = Vec::new();
+        for hook in &self.hooks {
+            if !hook.matches(HookEvent::PostEdit, Some(tool_name)) {
+                continue;
+            }
+            if hook.command.contains("{{path}}") {
+                for p in paths {
+                    if let Some(diag) = self
+                        .exec_diagnostic_hook(hook, Some(tool_name), Some(p.as_str()), cancel.clone())
+                        .await
+                    {
+                        notes.push(diag);
+                    }
+                }
+            } else {
+                let first = paths.first().map(String::as_str);
+                if let Some(diag) = self
+                    .exec_diagnostic_hook(hook, Some(tool_name), first, cancel.clone())
+                    .await
+                {
+                    notes.push(diag);
+                }
+            }
+        }
+        if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("\n"))
+        }
+    }
+
+    /// Runs all matching `post-tool` hooks after a tool call finishes.
+    pub async fn run_post_tool(
+        &self,
+        tool_name: &str,
+        path: Option<&str>,
+        cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
+        let mut notes = Vec::new();
+        for hook in &self.hooks {
+            if !hook.matches(HookEvent::PostTool, Some(tool_name)) {
+                continue;
+            }
+            if let Some(diag) = self
+                .exec_diagnostic_hook(hook, Some(tool_name), path, cancel.clone())
+                .await
+            {
+                notes.push(diag);
+            }
+        }
+        if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("\n"))
+        }
+    }
+
+    /// Runs all matching `post-turn` hooks when an agent turn completes.
+    /// Returns any failure notes for surfacing as UI notices.
+    pub async fn run_post_turn(&self, cancel: watch::Receiver<bool>) -> Vec<String> {
+        let mut notes = Vec::new();
+        for hook in &self.hooks {
+            if !hook.matches(HookEvent::PostTurn, None) {
+                continue;
+            }
+            if let Some(diag) = self
+                .exec_diagnostic_hook(hook, None, None, cancel.clone())
+                .await
+            {
+                notes.push(diag);
+            }
+        }
+        notes
+    }
+
+    async fn exec_diagnostic_hook(
+        &self,
+        hook: &HookConfig,
+        tool_name: Option<&str>,
+        path: Option<&str>,
+        cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
+        let cmd = render_hook_command(hook, tool_name, path);
+        match self.runner.run(&cmd, hook.timeout(), cancel).await {
+            Ok(out) if out.exit_summary == "exit code 0" => None,
+            Ok(out) => {
+                let tail = hook_tail(&out.output);
+                if tail.is_empty() {
+                    Some(format!(
+                        "\n\n[Hook `{}` failed ({})]",
+                        hook.event.label(),
+                        out.exit_summary
+                    ))
+                } else {
+                    Some(format!(
+                        "\n\n[Hook `{}` failed ({})]:\n{tail}",
+                        hook.event.label(),
+                        out.exit_summary
+                    ))
+                }
+            }
+            Err(err) => Some(format!(
+                "\n\n[Hook `{}` error: {err}]",
+                hook.event.label()
+            )),
+        }
+    }
+}
+
+/// Auto-detects a fast, project-appropriate `post_edit_check` command from workspace marker files.
+///
+/// Used when `post_edit_check = "auto"` in `config.toml` or `/check auto` in the TUI.
+pub fn detect_post_edit_check(workspace_root: &Path) -> Option<String> {
+    if workspace_root.join("Cargo.toml").is_file() {
+        return Some("cargo check --message-format=short".to_string());
+    }
+    if workspace_root.join("tsconfig.json").is_file() {
+        return Some("npx --no-install tsc --noEmit".to_string());
+    }
+    if workspace_root.join("go.mod").is_file() {
+        return Some("go vet ./...".to_string());
+    }
+    if workspace_root.join("ruff.toml").is_file() || workspace_root.join(".ruff.toml").is_file() {
+        return Some("ruff check".to_string());
+    }
+    if workspace_root.join("pyproject.toml").is_file()
+        && std::fs::read_to_string(workspace_root.join("pyproject.toml"))
+            .is_ok_and(|s| s.contains("[tool.ruff]"))
+    {
+        return Some("ruff check".to_string());
+    }
+    if workspace_root.join("package.json").is_file()
+        && std::fs::read_to_string(workspace_root.join("package.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v["scripts"]["typecheck"].as_str().map(str::to_string))
+            .is_some()
+    {
+        return Some("npm run typecheck".to_string());
+    }
+    None
+}
+
+/// Resolves a configured `post_edit_check` string, expanding `"auto"` via [`detect_post_edit_check`].
+pub fn resolve_post_edit_check(configured: Option<&str>, workspace_root: &Path) -> Option<String> {
+    let raw = configured?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    if raw.eq_ignore_ascii_case("auto") {
+        detect_post_edit_check(workspace_root)
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+fn render_hook_command(hook: &HookConfig, tool_name: Option<&str>, path: Option<&str>) -> String {
+    let tool = tool_name.unwrap_or("");
+    let path_str = path.unwrap_or("");
+    let body = hook
+        .command
+        .replace("{{tool}}", &shell_single_quote(tool))
+        .replace("{{path}}", &shell_single_quote(path_str));
+    #[cfg(unix)]
+    {
+        format!(
+            "ENTROPY_HOOK_EVENT={} ENTROPY_TOOL_NAME={} ENTROPY_TOOL_PATH={} {}",
+            shell_single_quote(hook.event.label()),
+            shell_single_quote(tool),
+            shell_single_quote(path_str),
+            body
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        body
+    }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn hook_tail(output: &str) -> String {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let start = lines.len().saturating_sub(HOOK_DIAG_LINES);
+    let joined = lines[start..].join("\n");
+    if joined.chars().count() <= HOOK_DIAG_CHARS {
+        joined
+    } else {
+        let count = joined.chars().count();
+        let tail: String = joined.chars().skip(count.saturating_sub(HOOK_DIAG_CHARS)).collect();
+        format!("…{tail}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::LocalShellRunner;
+
+    #[test]
+    fn detects_project_post_edit_checkers() {
+        let root = std::env::temp_dir().join(format!("entropy-detect-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let rust_dir = root.join("rust");
+        std::fs::create_dir_all(&rust_dir).unwrap();
+        std::fs::write(rust_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        assert_eq!(
+            resolve_post_edit_check(Some("auto"), &rust_dir).as_deref(),
+            Some("cargo check --message-format=short")
+        );
+
+        let ts_dir = root.join("ts");
+        std::fs::create_dir_all(&ts_dir).unwrap();
+        std::fs::write(ts_dir.join("tsconfig.json"), "{}").unwrap();
+        assert_eq!(
+            detect_post_edit_check(&ts_dir).as_deref(),
+            Some("npx --no-install tsc --noEmit")
+        );
+
+        let go_dir = root.join("go");
+        std::fs::create_dir_all(&go_dir).unwrap();
+        std::fs::write(go_dir.join("go.mod"), "module example.com/demo\n").unwrap();
+        assert_eq!(detect_post_edit_check(&go_dir).as_deref(), Some("go vet ./..."));
+
+        let empty_dir = root.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        assert_eq!(detect_post_edit_check(&empty_dir), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pre_tool_blocks_and_post_edit_batches_project_hooks() {
+        let dir = std::env::temp_dir().join(format!("entropy-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let counter_file = dir.join("runs.txt");
+
+        let runner = Arc::new(LocalShellRunner::new(&dir));
+        let hooks = vec![
+            HookConfig {
+                event: HookEvent::PreTool,
+                command: "echo 'policy denied' && exit 1".into(),
+                tools: vec!["bash".into()],
+                timeout_secs: Some(5),
+                enabled: true,
+            },
+            HookConfig {
+                event: HookEvent::PostEdit,
+                command: format!("echo run >> '{}'", counter_file.display()),
+                tools: Vec::new(),
+                timeout_secs: Some(5),
+                enabled: true,
+            },
+        ];
+        let hr = HookRunner::new(hooks, runner);
+        let (_tx, rx) = watch::channel(false);
+
+        // `pre-tool` blocks `bash`, allows `edit`.
+        assert!(matches!(
+            hr.run_pre_tool("bash", None, rx.clone()).await,
+            PreToolHookOutcome::Block { ref reason } if reason.contains("policy denied")
+        ));
+        assert_eq!(hr.run_pre_tool("edit", Some("a.rs"), rx.clone()).await, PreToolHookOutcome::Allow);
+
+        // Project-wide `post-edit` hook (no `{{path}}`) runs ONCE for a 3-file batch!
+        let paths = vec!["a.rs".into(), "b.rs".into(), "c.rs".into()];
+        assert!(hr.run_post_edit("edit", &paths, rx).await.is_none());
+        let lines = std::fs::read_to_string(&counter_file).unwrap();
+        assert_eq!(lines.lines().count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

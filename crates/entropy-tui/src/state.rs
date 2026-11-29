@@ -595,7 +595,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("diff", "[args]", "Show colored working-tree git diff", false),
     ("undo", "", "Revert file edits from the last agent turn", false),
     ("rewind", "", "Rewind or fork from any prior user turn (Esc Esc)", false),
-    ("check", "[cmd|off]", "Set optional post-edit checker command (e.g. cargo check)", false),
+    ("check", "[cmd|auto|off]", "Set post-edit checker (e.g. `auto` or `cargo check`)", false),
     ("sessions", "", "Browse, resume, or delete saved sessions (Ctrl+S)", false),
     ("new", "", "Start a fresh session", false),
     ("fork", "", "Branch the current chat into a new session", false),
@@ -1187,6 +1187,7 @@ impl AppState {
         self.active_subagents.clear();
         self.subagent_order.clear();
         self.checkpoints.clear();
+        self.sessions.file_tracker().clear();
         self.emitted_message_count = 0;
         self.usage_used = 0;
         self.usage_cached = 0;
@@ -1811,17 +1812,33 @@ impl AppState {
                 if rest.is_empty() {
                     match &self.post_edit_check {
                         Some(c) => self.push_notice(
-                            format!("Post-edit checker: `{c}` (run `/check off` to disable)."),
+                            format!("Post-edit checker: `{c}` (run `/check off` to disable or `/check auto` to auto-detect)."),
                             false,
                         ),
                         None => self.push_notice(
-                            "Post-edit checker: off (use `/check cargo check --message-format=short` to enable).",
+                            "Post-edit checker: off (use `/check auto` or `/check cargo check --message-format=short`).",
                             false,
                         ),
                     }
                 } else if matches!(rest.to_ascii_lowercase().as_str(), "off" | "none" | "disable") {
                     self.post_edit_check = None;
                     self.push_notice("Post-edit checker disabled.", false);
+                } else if rest.eq_ignore_ascii_case("auto") {
+                    match entropy::detect_post_edit_check(&self.workspace_root) {
+                        Some(detected) => {
+                            self.post_edit_check = Some(detected.clone());
+                            self.push_notice(
+                                format!("Post-edit checker auto-detected: `{detected}`."),
+                                false,
+                            );
+                        }
+                        None => {
+                            self.push_notice(
+                                "No project checker auto-detected (pass a custom command like `/check pytest`).",
+                                true,
+                            );
+                        }
+                    }
                 } else {
                     self.post_edit_check = Some(rest.to_string());
                     self.push_notice(format!("Post-edit checker set to `{rest}`."), false);
@@ -2121,13 +2138,14 @@ impl AppState {
                         .unwrap_or("(none)");
                     self.push_notice(
                         format!(
-                            "Config: {loc} · profile={prof} · url={} · model={} · approvals={} · profiles={} · mcp={} · custom_tools={}",
+                            "Config: {loc} · profile={prof} · url={} · model={} · approvals={} · profiles={} · mcp={} · custom_tools={} · hooks={}",
                             self.connection.base_url,
                             if self.connection.model.is_empty() { "(none)" } else { &self.connection.model },
                             approval_label(self.approvals),
                             self.config.profiles.len(),
                             self.config.mcp.len(),
                             self.config.tools.len(),
+                            self.config.hooks.len(),
                         ),
                         false,
                     );

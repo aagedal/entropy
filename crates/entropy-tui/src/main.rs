@@ -24,7 +24,7 @@ use crossterm::terminal::{
 };
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, CommandRunner, CustomToolRegistry,
-    DefaultSubagentHandler, EntropyConfig, EventSink, HarnessEvent, ImageAttachment,
+    DefaultSubagentHandler, EntropyConfig, EventSink, HarnessEvent, HookRunner, ImageAttachment,
     LocalShellRunner, MAX_STEPS, McpManager, PromptConfig, ReasoningEffort, SandboxMode,
     SandboxedShellRunner,
     SessionManager, SubagentHandler, SubagentPersistence, ToolProvider, TurnConfig, Workspace,
@@ -442,10 +442,13 @@ fn build_turn_config(
     prompt_cfg.subagents = capabilities.subagents;
 
     let mut workspace = Workspace::new(&folders, runner, capabilities.edits)?;
+    if let Some(sess) = &sessions {
+        workspace = workspace.with_read_tracker(sess.file_tracker());
+    }
     if let Some(ckpt) = checkpoint {
         workspace = workspace.with_checkpoint(ckpt);
     }
-    if let Some(cmd) = post_edit_check.filter(|s| !s.trim().is_empty()) {
+    if let Some(cmd) = entropy::resolve_post_edit_check(post_edit_check, workspace_root) {
         let timeout = Duration::from_secs(config.post_edit_check_timeout_secs.unwrap_or(15));
         workspace = workspace.with_post_edit_check(cmd, timeout);
     }
@@ -466,6 +469,13 @@ fn build_turn_config(
             sessions,
         }) as Arc<dyn SubagentHandler>
     });
+
+    let hooks = if !config.hooks.is_empty() && capabilities.bash {
+        let hr = HookRunner::new(config.hooks.clone(), shell_runner.clone());
+        (!hr.is_empty()).then_some(hr)
+    } else {
+        None
+    };
 
     let mut extra_tools: Vec<Arc<dyn ToolProvider>> = Vec::new();
     if !config.tools.is_empty() && capabilities.bash {
@@ -490,6 +500,7 @@ fn build_turn_config(
         non_interactive,
         subagents,
         extra_tools,
+        hooks,
         max_steps: MAX_STEPS,
     })
 }
