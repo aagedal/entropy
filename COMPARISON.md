@@ -12,7 +12,7 @@ This document compares **Entropy** with three leading open-source terminal codin
 | **Stack / Runtime** | Single native Rust binary (`tokio` + `ratatui` + `crossterm`) | TypeScript / Node (`pi-mono` monorepo + custom `pi-tui`) | Bun/TypeScript server + Zig/SolidJS `OpenTUI` frontend (HTTP/SSE OpenAPI contract) | Single native Rust binary (`tokio` + `ratatui` + `crossterm`) |
 | **Time to first prompt** | **Instant (<15ms)** — non-blocking background discovery, prompt queueing before backend is ready | Fast (Node startup ~150–300ms) | Moderate (client + server bootstrap ~300–800ms) | Fast (native Rust binary) |
 | **Base prompt + tool overhead** | **~616–893 tokens** (2.4–3.5 KB total Step-0 payload; 4 tools in Plan, 7 in Build; lazy MCP >5 tools) | **~1,325–1,422 tokens** (5.2–5.6 KB Step-0 payload; 4 core tools) | High (~10.5k tok Step-0; 14 tools / 18 KB schema + background title call) | Very High (~45k tok Step-0; 19 tools / 158.6 KB schema) |
-| **Context management** | **2-stage KV-cache-friendly**: Stage 1 cross-turn persistent hysteresis pruning epochs (65% → 45%, byte-identical prefixes) + Stage 2 structured auto/manual compaction (80%) + reactive overflow recovery + dynamic output offloading + live cache-hit telemetry | Manual & auto compaction (customizable via TS extensions) + artifact handoffs | Manual (`/compact`) & auto structured compaction + LSP offloading to avoid reading full files | Automatic & manual context compaction + token/status reporting |
+| **Context management** | **2-stage KV-cache-friendly**: Stage 1→2 order with rolling `TokenCalibrator`, window-aware `ContextBudget` (`65% → 45%` hysteresis pruning on `<=64k` local windows; deferred on `>=100k`), superseded-read pruning stubs, token-budgeted split-turn compaction (`/compact [focus]`) with `<read_files>`/`<modified_files>`, typed `StopReason` truncation recovery, reactive overflow recovery & dynamic output offloading | Manual & auto compaction (token-budgeted split-turn, customizable via TS extensions) + artifact handoffs | Manual (`/compact`) & auto structured compaction + LSP offloading to avoid reading full files | Automatic & manual context compaction + token/status reporting |
 | **Local model experience** | **Zero-config parallel auto-discovery** (Agent Superviser `:8787`, `llama-server` `:8080`, LM Studio `:1234`, Ollama `:11434`, oMLX `:8000`) + forgiving multi-strategy edit matching + stale-file guard + deterministic JSON argument repair + doom-loop guard | Manual provider/endpoint config (`models.json` / OpenAI-compat) | Supported via Ollama / `llama.cpp` / custom base URLs in config | Supported via OpenAI-compatible local endpoints (`--oss` / config profiles), though optimized primarily for OpenAI cloud models |
 | **Cloud API providers** | Built-in presets (`openai`, `anthropic`, `openrouter`, `gemini`, `deepseek`, `groq`, `xai`, `mistral`, `together`, `fireworks`), **3 native wire adapters** (OpenAI Chat Completions, Anthropic Messages w/ ephemeral prompt caching & signed thinking, OpenAI Responses), `/think` reasoning budget, named `[profiles.<name>]`, per-project `.entropy/config.toml` pinning (`api_key_env`), `Opt+P` / `Alt+P` switcher | **300+ models** across 4 native wire protocols (`pi-ai`: OpenAI Completions/Responses, Anthropic Messages, Google GenAI) | **75+ providers** via Models.dev + AI SDK + OAuth/BYOK auth store | Native OpenAI + enterprise proxies (e.g. AWS Bedrock) + custom OpenAI-compatible gateways |
 | **TUI layout & UX** | Chat-window bubbles (right-aligned user, left-aligned assistant), syntax highlighting, colored diffs, live streaming bash, Plan/Build toggle (`Shift+Tab`), filterable modals (`Opt+P`/`Opt+M` on macOS, `Alt+P`/`Alt+M` elsewhere), bracketed paste, `--inline` & `Opt+R`/`Alt+R` raw scrollback, `$EDITOR` (`Ctrl+G`) | Minimalist retained-mode TUI, inline scroll, custom extension overlays/status bars, mid-turn steering & follow-up queues | Multi-pane TUI with live sidebar, Plan/Build modes, `@file` fuzzy finder, `/undo`/`/redo`, diffs, image drag-and-drop | Full-screen or inline `ratatui` TUI, scrollable previews, syntax-highlighted diffs, `/review`, `/plan`, `/status`, `/fork` |
@@ -52,20 +52,78 @@ A common developer workflow is using a **fast, private local model** for everyda
 - **Pi** and **OpenCode** shine when you want huge curated model registries (75–300+ models) with built-in cost tracking, OAuth/BYOK auth stores, or Google's native GenAI wire protocol.
 - **Codex CLI** is the strongest choice when you primarily live in the OpenAI ecosystem (ChatGPT/Codex auth, native reasoning-effort tuning, and Responses API features).
 
-### 4. Measured Cold-Start Wire Overhead (`benchmarks/context-bench/`)
-Using [`benchmarks/context-bench/proxy.py`](benchmarks/context-bench/proxy.py) on this repository (`S1-cold-question`, isolated configs with no user MCP servers), exact Step-0 HTTP request payloads emitted by each harness before reading a single file are:
+### 4. Measured Benchmarks (`benchmarks/context-bench/`)
+
+#### A. Cold-Start Exact Wire Overhead (`S1-cold-question`, isolated configs, no user MCP servers)
 
 | Harness | Mode | Tools (# / Schema KB) | Exact Step-0 Request Size | Est. Step-0 Tokens (~4 B/tok) |
 | :--- | :--- | ---: | ---: | ---: |
-| **Entropy** | Plan (read-only) | 4 / 1.5 KB | 2.4 KB | ~616 |
-| **Entropy** | Build (all tools) | 7 / 2.7 KB | 3.5 KB | ~893 |
-| **Pi** `v1.7.0` | Read-only (`--tools read,grep,find,ls`) | 4 / 3.0 KB | 5.2 KB | ~1,325 |
-| **Pi** `v1.7.0` | Build (default 4 tools) | 4 / 2.9 KB | 5.6 KB | ~1,422 |
+| **Entropy** | Plan (read-only) | 4 / 1.5 KB | 2.5 KB | ~616 |
+| **Entropy** | Build (all tools) | 7 / 2.7 KB | 4.1 KB | ~900 |
+| **Pi** `v1.7.0` | Read-only (`--tools read,grep,find,ls`) | 4 / 3.0 KB | 5.3 KB | ~1,325 |
+| **Pi** `v1.7.0` | Build (default 4 tools) | 4 / 2.9 KB | 6.2 KB | ~1,422 |
 | **OpenCode** `v2.4.1` | Plan | 14 / 18.0 KB | 40.8 KB | ~10,453 (+2.2 KB title call) |
-| **Claude Code** `v2.1.326` | Plan (isolated) | 12 / 45.2 KB | 94.7 KB | ~24,244 |
-| **Codex CLI** `v0.172.0` | Read-only | 19 / 158.6 KB | 177.0 KB | ~45,315 |
+| **Claude Code** `v2.1.326` | Plan (isolated) | 12 / 29.6–45.2 KB | 55.9–94.7 KB | ~12.8k–24.2k |
+| **Codex CLI** `v0.172.0` | Read-only | 19 / 158.6 KB | 177.0–181.2 KB | ~45.3k *(~7.4k on `llama-server`)* |
 
-*(Live multi-step token counts and real server KV/prompt cache hit rates across `S1`, `S2`, and `S3` can be reproduced via `python3 benchmarks/context-bench/run_bench.py` against any local or cloud model.)*
+#### B. Live 5-Harness Head-to-Head on Local **Gemma 4 12B** (`gemma-4-12b-it`, `Q4_K_M`, `64k` ctx)
+
+Measured live on this repository via `benchmarks/context-bench/run_bench.py` against Agent Superviser (`:8787` / `llama.cpp`, `n_ctx = 65,536`, `360s` per-run cap):
+
+| Scenario | Harness | Steps | Step-0 Tok | Peak Tok | Cumulative Tok | Cache Hit % | Elapsed | Outcome |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **S1** Cold Q | **Entropy** | 2 | **617** | **2,375** | **2,992** | 20.5% | **14.2s** | OK |
+| **S1** Cold Q | **Pi** `v1.7.0` | 3 | 1,331 | 17,493 | 20,972 | 17.8% | 47.8s | OK |
+| **S1** Cold Q | **Codex CLI** | 19 | 7,146 | 26,942 | 364,997 | 93.1% | 158.2s | OK |
+| **S1** Cold Q | **OpenCode** | 7 | 9,852 | 23,046 | 67,968 | — | 250.9s | OK |
+| **S1** Cold Q | **Claude Code** | 6 | 12,169 | 45,636 | 120,771 | 62.8% | 161.8s | OK |
+| **S2** Multi-read | **Entropy** *(w/ `subagent`)* | 11 | **623** | 26,715 *(2.4k main)* | **90,538** | 67.8% | 172.6s | OK |
+| **S2** Multi-read | **Pi** `v1.7.0` | 7 | 1,337 | 50,522 | 133,877 | 61.5% | 278.1s | OK |
+| **S2** Multi-read | **Codex CLI** | 10 | 7,152 | **20,640** | 140,621 | 86.7% | **171.1s** | OK |
+| **S2** Multi-read | **OpenCode** | 9 | 9,858 | 41,670 | 180,343 | 47.1% | 360.0s | Timeout |
+| **S2** Multi-read | **Claude Code** | 11 | 12,175 | 44,190 | 180,328 | 65.3% | 360.0s | Timeout |
+| **S3** 20-file survey | **Entropy** *(w/ `subagent`)* | 5 | **618** | **1,987** | **5,969** | 34.8% | **61.3s** | OK |
+| **S3** 20-file survey | **Codex CLI** | 7 | 7,147 | 24,038 | 101,311 | 77.4% | 179.7s | OK |
+| **S3** 20-file survey | **Pi** `v1.7.0` | 16 | 1,332 | 45,627 | 296,809 | 63.1% | 360.0s | Timeout |
+| **S3** 20-file survey | **Claude Code** | 9 | 12,171 | 44,999 | 197,581 | 56.2% | 360.0s | Timeout |
+| **S3** 20-file survey | **OpenCode** | 1 | 9,853 | 9,853 | 9,853 | — | 72.2s | Plan-only (no reads) |
+| **S4** Multi-turn fix | **Entropy** | 10 | **1,051** | 35,279 | 191,128 | 81.5% | 360.1s | Timeout |
+| **S4** Multi-turn fix | **Pi** `v1.7.0` | 12 | 1,512 | 41,889 | 380,828 | 90.9% | 360.2s | Timeout |
+| **S4** Multi-turn fix | **Codex CLI** | 6 | 7,286 | 12,439 | 62,459 | 80.2% | 360.0s | Timeout |
+| **S4** Multi-turn fix | **OpenCode** | 5 | 9,865 | 33,522 | 117,184 | 34.6% | 360.1s | Timeout |
+| **S4** Multi-turn fix | **Claude Code** | 5 | 10,784 | 40,593 | 137,653 | 75.0% | 360.2s | Timeout |
+
+#### C. Live 5-Harness Head-to-Head on Local **Qwen 3.8 27B** (`qwen3.8-27b`, `Q4_K_M`, `64k` ctx)
+
+Measured live on the identical repository & endpoint (`n_ctx = 65,536`):
+
+| Scenario | Harness | Steps | Step-0 Tok | Peak Tok | Cumulative Tok | Cache Hit % | Elapsed | Outcome |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **S1** Cold Q | **Entropy** | 5 | **908** | 7,861 | 24,021 | 67.2% | 85.3s | OK |
+| **S1** Cold Q | **Pi** `v1.7.0` | 5 | 1,579 | **6,142** | **19,857** | 71.5% | **81.9s** | OK |
+| **S1** Cold Q | **Codex CLI** | 7 | 7,421 | 16,685 | 84,305 | 82.3% | 164.3s | OK |
+| **S1** Cold Q | **OpenCode** | 5 | 10,420 | 21,896 | 83,877 | 74.8% | 223.2s | OK |
+| **S1** Cold Q | **Claude Code** | 5 | 12,846 | 20,803 | 84,313 | 77.8% | 206.3s | OK |
+| **S2** Multi-read | **Entropy** *(w/ `subagent`)* | 17 | **909** | 43,577 | 337,078 | 82.8% | 480.0s | Timeout |
+| **S2** Multi-read | **Pi** `v1.7.0` | 13 | 1,580 | 45,050 | 344,550 | 87.7% | 360.0s | Timeout |
+| **S2** Multi-read | **Codex CLI** | 18 | 7,422 | 39,578 | 418,639 | 91.5% | 360.0s | Timeout |
+| **S2** Multi-read | **OpenCode** | 8 | 10,421 | 36,402 | 172,082 | 78.8% | 360.0s | Timeout |
+| **S2** Multi-read | **Claude Code** | 9 | 12,845 | 21,896 | 165,723 | 89.6% | 360.0s | Timeout |
+| **S3** 20-file survey | **Entropy** | 8 | **904** | 40,118 | 161,651 | 75.2% | 351.0s | OK |
+| **S3** 20-file survey | **Codex CLI** | 7 | 7,417 | **23,425** | 101,699 | 80.0% | **297.3s** | OK |
+| **S3** 20-file survey | **OpenCode** | 5 | 10,416 | 23,713 | **77,675** | 70.9% | 337.4s | OK |
+| **S3** 20-file survey | **Pi** `v1.7.0` | 8 | 1,575 | 42,319 | 184,888 | 77.7% | 420.0s | Timeout |
+| **S3** 20-file survey | **Claude Code** | 5 | 12,852 | 61,930 | 106,147 | 43.8% | 420.0s | Timeout |
+| **S4** Multi-turn fix | **Entropy** *(7 tools)* | 8 | **1,372** | 27,965 | 141,980 | 80.3% | 301.2s | **PASS** |
+| **S4** Multi-turn fix | **Pi** `v1.7.0` *(4 tools)* | 5 | 1,736 | **19,779** | **74,409** | 76.1% | **168.7s** | **PASS** |
+| **S4** Multi-turn fix | **Codex CLI** | 9 | 7,548 | 20,064 | 141,992 | 88.6% | 251.7s | **PASS** |
+| **S4** Multi-turn fix | **Claude Code** | 12 | 11,498 | 26,527 | 246,366 | 90.6% | 330.7s | **PASS** |
+| **S4** Multi-turn fix | **OpenCode** | 2 | 10,427 | 29,925 | 40,352 | 26.3% | 360.1s | **FAIL** (timeout) |
+
+**Key takeaways & methodology notes:**
+- **Real 12B impact (`Gemma 4 12B`)**: On `S1`–`S3`, **Entropy** had the lowest Step-0 overhead (`617–623` tok), finished `S1` **3.4× faster with 7× fewer cumulative tokens than Pi**, and automatically delegated broad exploration (`S2`, `S3`) to its isolated `subagent` — cutting `S2` peak context by **47%** (`26.7k` vs `50.5k`, `2.4k` in main chat) and finishing `S3` in **61.3s** (`5,969` cum tok) while Pi and Claude Code timed out at `360s`.
+- **Verified multi-turn edit/debug (`S4` on `Qwen 3.8 27B`)**: **Entropy**, **Pi**, **Codex CLI**, and **Claude Code** all passed automated test verification (`cargo test -p entropy --lib context::tests` + new regression unit test); **OpenCode** timed out. Entropy maintained **99.98% step-to-step KV-cache prefix reuse** (`80.3%` cumulative cache hit across 8 steps) while exposing all 7 tools at just **1,372** Step-0 tokens.
+- **Local-server wire notes**: `llama-server`'s `/v1/responses` endpoint tokenizes Codex CLI's 19-tool (`158.6 KB`) payload at ~`7.4k` tokens because non-function built-in tool descriptors are filtered by the local shim (native OpenAI Responses tokenizes ~`45k`). For Claude Code v2.1 on local Qwen/Gemma Jinja templates, `proxy.py` folds mid-conversation `role: "system"` entries into the top-level `system` string after recording exact untouched payload sizes so local Jinja templates don't reject the request with HTTP 500.
 
 ### 5. TUI UX & Interaction Ergonomics
 All four harnesses have converged on a core set of high-leverage terminal ergonomics, with distinct twists:

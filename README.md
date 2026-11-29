@@ -11,7 +11,7 @@ Entropy keeps base prompt + tool schema overhead under **~850 tokens** so local 
 - **Instant launch & prompt queueing** — Opens the TUI in milliseconds without blocking on network probes, skill/file scans, or MCP startup; you can type and submit immediately and Entropy auto-dispatches once the backend connects.
 - **Lean prompt & 7 focused tools** — `read`, `glob`, `grep`, `write`, `edit` (forgiving multi-strategy matching, atomic multi-hunk edits, stale-file modification guard, closest-snippet hints, unified diffs, batched `post_edit_check` / `/check`), streaming `bash`, and isolated read-only `subagent` delegation.
 - **Zero-config local discovery + native cloud API wire adapters** — Probes **Agent Superviser** (`:8787`, reading its local API key automatically), **llama-server** (`:8080`), **LM Studio** (`:1234`), **Ollama** (`:11434`), and **oMLX** (`:8000`) in parallel with priority short-circuiting, OR switches in one step (`Opt+P` on macOS / `Alt+P` on Linux & Windows, `/provider`, `--profile`, `--provider`) to built-in cloud presets (**OpenAI** via native Responses API, **Anthropic** via native Messages API with automatic ephemeral prompt caching & signed thinking blocks, **OpenRouter**, **Gemini**, **DeepSeek**, **Groq**, **xAI**, **Mistral**, **Together**, **Fireworks**) or named `[profiles.<name>]` — pin local vs. API per repo in `.entropy/config.toml` (`/config project`).
-- **Context management & turn resilience** — Live visual token meter, prompt/KV-cache hit telemetry (`cache_read`, `cached_tokens`, `llama-server` `timings.cache_n`), `/context` breakdown, cross-turn persistent hysteresis pruning epochs (byte-identical prefixes for KV-cache reuse), dynamic output offloading, lazy MCP tool discovery (>5 tools), reactive context-overflow recovery, exponential-backoff retries with SSE idle timeout, deterministic JSON tool-argument repair, reasoning effort control (`--think` / `/think auto|off|low|medium|high`), and automatic or manual (`/compact`) non-destructive summary checkpoints.
+- **Context management & turn resilience** — Live visual token meter, rolling tokenizer calibration (`TokenCalibrator`), prompt/KV-cache hit telemetry (`cache_read`, `cached_tokens`, `llama-server` `timings.cache_n`), `/context` breakdown, window-aware `ContextBudget` (`65% → 45%` hysteresis pruning on `<=64k` local windows; deferred pruning on `>=100k` windows), tool-aware pruning stubs prioritizing superseded reads, dynamic output offloading, lazy MCP tool discovery (>5 tools), reactive context-overflow recovery, typed `StopReason` truncation recovery (mid-tool-call synthetic retry + single-shot mid-text continuation across all 3 wire adapters), exponential-backoff retries with SSE idle timeout, deterministic JSON tool-argument repair, reasoning effort control (`--think` / `/think auto|off|low|medium|high`), and token-budgeted split-turn auto/manual (`/compact [focus]`) compaction with cumulative `<read_files>`/`<modified_files>` tracking.
 - **Granular approvals & built-in OS sandbox** — Fine-grained `[permissions]` allow/deny/ask rules, interactive `p` allow-prefix approval, hardcoded catastrophic-command denylist, plus `--sandbox` (`/sandbox workspace|workspace-net|off`) to confine shell writes to the workspace + temp and mask sensitive credentials (`~/.ssh`, `~/.aws`, `~/.gnupg`, etc.) via macOS Seatbelt or Linux Bubblewrap.
 - **Sub-agent parity & dedicated routing** — Read-only `subagent` runs with parallel tool batches, doom-loop nudges, and overflow recovery; optionally route sub-agents to a dedicated fast/local model via `[subagent]` in `config.toml` and inspect/cycle/cancel live runs with `Ctrl+A`.
 - **Chat-window TUI** — Right-aligned user bubbles, left-aligned Entropy cards, syntax-highlighted code blocks, colored `+`/`-` unified diffs, live streaming `bash` output, read-only **Plan mode** (`Shift+Tab` / `/plan`), filterable provider/model modals (`Opt+P`/`Opt+M` on macOS, `Alt+P`/`Alt+M` elsewhere), **Pi-style tree-view `/sessions` navigator**, collapsible reasoning (`Ctrl+T`), expandable tool cards (`Ctrl+E`), Pi-style mid-turn steering & follow-ups (`Opt+Enter` / `Alt+Enter`), bracketed paste, file checkpoints (`/undo`, `Esc×2` `/rewind`), chat branching (`/fork`), and `--inline` / `Opt+R` (`Alt+R`) native scrollback.
@@ -97,28 +97,55 @@ profile = "claude"
 
 ## Context-Use Benchmark
 
-Entropy ships a reproducible recording-proxy benchmark in [`benchmarks/context-bench/`](benchmarks/context-bench/README.md) that measures exact Step-0 request sizes, tool-schema overhead, cumulative prompt tokens, and KV/prompt cache hit rates across harnesses on identical prompts and repositories.
+Entropy ships a reproducible recording-proxy benchmark in [`benchmarks/context-bench/`](benchmarks/context-bench/README.md) (`S1`–`S4`) that measures real server-reported `prompt_tokens`, tool-schema overhead, cumulative context growth, KV/prompt cache hit rates, and verified multi-turn fix correctness across all 5 harnesses (**Entropy**, **Pi**, **Codex CLI**, **OpenCode**, and **Claude Code**).
 
-Cold-start exact wire payload measured on this repository (`S1-cold-question`, clean isolated configs with no user MCP servers):
+### Live 5-Harness Head-to-Head on Local 12B & 27B Models (`64k` ctx, Agent Superviser / `llama.cpp`)
 
-| Harness | Mode | Tools (# / Schema KB) | Exact Step-0 Request Size | Est. Step-0 Tokens (~4 B/tok) |
-| :--- | :--- | ---: | ---: | ---: |
-| **Entropy** | Plan (read-only) | 4 / 1.5 KB | 2.4 KB | ~616 |
-| **Entropy** | Build (all tools) | 7 / 2.7 KB | 3.5 KB | ~893 |
-| **Pi** `v1.7.0` | Read-only (`--tools read,grep,find,ls`) | 4 / 3.0 KB | 5.2 KB | ~1,325 |
-| **Pi** `v1.7.0` | Build (default 4 tools) | 4 / 2.9 KB | 5.6 KB | ~1,422 |
-| **OpenCode** `v2.4.1` | Plan | 14 / 18.0 KB | 40.8 KB | ~10,453 (+2.2 KB title call) |
-| **Claude Code** `v2.1.326` | Plan (isolated) | 12 / 45.2 KB | 94.7 KB | ~24,244 |
-| **Codex CLI** `v0.172.0` | Read-only | 19 / 158.6 KB | 177.0 KB | ~45,315 |
+Measured live on this repository via `benchmarks/context-bench/proxy.py` on **Gemma 4 12B** (`gemma-4-12b-it`, `Q4_K_M`, `64k` ctx) and **Qwen 3.8 27B** (`qwen3.8-27b`, `Q4_K_M`, `64k` ctx):
 
-Run live multi-step token & KV-cache benchmarks against your own local server or cloud API:
+| Model & Scenario | Harness | Steps | Step-0 Tok | Peak Tok | Cumulative Tok | Cache Hit % | Elapsed | Outcome |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Gemma 4 12B** · `S1` Cold Q | **Entropy** | 2 | **617** | **2,375** | **2,992** | 20.5% | **14.2s** | OK |
+| | **Pi** `v1.7.0` | 3 | 1,331 | 17,493 | 20,972 | 17.8% | 47.8s | OK |
+| | **Codex CLI** `v0.172.0` | 19 | 7,146 | 26,942 | 364,997 | 93.1% | 158.2s | OK |
+| | **OpenCode** `v2.4.1` | 7 | 9,852 | 23,046 | 67,968 | — | 250.9s | OK |
+| | **Claude Code** `v2.1.326` | 6 | 12,169 | 45,636 | 120,771 | 62.8% | 161.8s | OK |
+| **Gemma 4 12B** · `S2` Multi-read | **Entropy** *(w/ `subagent`)* | 11 | **623** | 26,715 *(2.4k main)* | **90,538** | 67.8% | 172.6s | OK |
+| | **Pi** `v1.7.0` | 7 | 1,337 | 50,522 | 133,877 | 61.5% | 278.1s | OK |
+| | **Codex CLI** `v0.172.0` | 10 | 7,152 | 20,640 | 140,621 | 86.7% | 171.1s | OK |
+| | **OpenCode** `v2.4.1` | 9 | 9,858 | 41,670 | 180,343 | 47.1% | 360.0s | Timeout |
+| | **Claude Code** `v2.1.326` | 11 | 12,175 | 44,190 | 180,328 | 65.3% | 360.0s | Timeout |
+| **Gemma 4 12B** · `S3` 20-file survey | **Entropy** *(w/ `subagent`)* | 5 | **618** | **1,987** | **5,969** | 34.8% | **61.3s** | OK |
+| | **Codex CLI** `v0.172.0` | 7 | 7,147 | 24,038 | 101,311 | 77.4% | 179.7s | OK |
+| | **Pi** `v1.7.0` | 16 | 1,332 | 45,627 | 296,809 | 63.1% | 360.0s | Timeout |
+| | **Claude Code** `v2.1.326` | 9 | 12,171 | 44,999 | 197,581 | 56.2% | 360.0s | Timeout |
+| | **OpenCode** `v2.4.1` | 1 | 9,853 | 9,853 | 9,853 | — | 72.2s | Plan-only (no reads) |
+| **Qwen 3.8 27B** · `S1` Cold Q | **Entropy** | 5 | **908** | 7,861 | 24,021 | 67.2% | 85.3s | OK |
+| | **Pi** `v1.7.0` | 5 | 1,579 | **6,142** | **19,857** | 71.5% | **81.9s** | OK |
+| | **Codex CLI** `v0.172.0` | 7 | 7,421 | 16,685 | 84,305 | 82.3% | 164.3s | OK |
+| | **OpenCode** `v2.4.1` | 5 | 10,420 | 21,896 | 83,877 | 74.8% | 223.2s | OK |
+| | **Claude Code** `v2.1.326` | 5 | 12,846 | 20,803 | 84,313 | 77.8% | 206.3s | OK |
+| **Qwen 3.8 27B** · `S3` 20-file survey | **Entropy** | 8 | **904** | 40,118 | 161,651 | 75.2% | 351.0s | OK |
+| | **Codex CLI** `v0.172.0` | 7 | 7,417 | **23,425** | 101,699 | 80.0% | **297.3s** | OK |
+| | **OpenCode** `v2.4.1` | 5 | 10,416 | 23,713 | **77,675** | 70.9% | 337.4s | OK |
+| | **Pi** `v1.7.0` | 8 | 1,575 | 42,319 | 184,888 | 77.7% | 420.0s | Timeout |
+| | **Claude Code** `v2.1.326` | 5 | 12,852 | 61,930 | 106,147 | 43.8% | 420.0s | Timeout |
+| **Qwen 3.8 27B** · `S4` Multi-turn fix | **Entropy** *(7 tools)* | 8 | **1,372** | 27,965 | 141,980 | 80.3% | 301.2s | **PASS** |
+| | **Pi** `v1.7.0` *(4 tools)* | 5 | 1,736 | **19,779** | **74,409** | 76.1% | **168.7s** | **PASS** |
+| | **Codex CLI** `v0.172.0` | 9 | 7,548 | 20,064 | 141,992 | 88.6% | 251.7s | **PASS** |
+| | **Claude Code** `v2.1.326` | 12 | 11,498 | 26,527 | 246,366 | 90.6% | 330.7s | **PASS** |
+| | **OpenCode** `v2.4.1` | 2 | 10,427 | 29,925 | 40,352 | 26.3% | 360.1s | **FAIL** (timeout) |
+
+See [COMPARISON.md](COMPARISON.md) for the complete 40-run breakdown (including `S2` on Qwen 3.8 27B, `S4` on Gemma 4 12B, cold-start exact payload sizes, and protocol notes).
+
+Reproduce locally against Agent Superviser (`:8787`), `llama-server` (`:8080`), or any cloud API:
 
 ```sh
 cargo build --release -p entropy-tui
 python3 benchmarks/context-bench/run_bench.py \
-  --harnesses entropy,pi,opencode \
+  --harnesses entropy,pi,opencode,claude,codex \
   --upstream http://127.0.0.1:8787/v1 \
-  --model gemma-4-12b-it \
+  --model qwen3.8-27b \
   --entropy-bin target/release/entropy
 ```
 
@@ -128,7 +155,7 @@ Add `entropy` as a git dependency in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.3.0-beta.1" }
+entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.3.0-beta.2" }
 ```
 
 Implement `CommandRunner` (for custom OS sandboxes or VMs), `EventSink`, and optionally `SubagentHandler` / `ToolProvider`, then call `entropy::run_turn(...)`.

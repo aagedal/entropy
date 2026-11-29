@@ -980,18 +980,32 @@ impl Workspace {
             .hidden(false)
             .require_git(false)
             .filter_entry(|e| e.file_name() != ".git");
-        if let Some(pattern) = include {
-            let mut overrides = ignore::overrides::OverrideBuilder::new(root);
-            overrides
-                .add(pattern)
-                .map_err(|e| format!("bad pattern {pattern}: {e}"))?;
-            builder.overrides(overrides.build().map_err(|e| e.to_string())?);
-        }
+        // Build the include glob matcher separately instead of passing it to `builder.overrides(...)`:
+        // in the `ignore` crate, positive `OverrideBuilder` rules take precedence over `.gitignore`
+        // and would otherwise un-ignore `target/`, `node_modules/`, etc. on patterns like `*`.
+        let matcher = match include {
+            Some(pattern) => {
+                let mut overrides = ignore::overrides::OverrideBuilder::new(root);
+                overrides
+                    .add(pattern)
+                    .map_err(|e| format!("bad pattern {pattern}: {e}"))?;
+                Some(overrides.build().map_err(|e| e.to_string())?)
+            }
+            None => None,
+        };
+        let root_owned = root.to_path_buf();
         Ok(builder
             .build()
             .flatten()
             .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .map(|e| e.into_path()))
+            .map(|e| e.into_path())
+            .filter(move |path| match &matcher {
+                Some(m) => {
+                    let rel = path.strip_prefix(&root_owned).unwrap_or(path);
+                    m.matched(rel, false).is_whitelist()
+                }
+                None => true,
+            }))
     }
 
     fn glob(&self, args: &Value) -> Result<String, String> {
@@ -1509,7 +1523,12 @@ mod tests {
     async fn searches_skip_ignored_files() {
         let (root, ws) = workspace("search");
         assert_eq!(run(&ws, "glob", json!({"pattern": "*.rs"})).await, "src/lib.rs\n");
+        let all = run(&ws, "glob", json!({"pattern": "*"})).await;
+        assert!(all.contains("src/lib.rs"), "expected src/lib.rs in {all}");
+        assert!(!all.contains("ignored"), "glob('*') must respect .gitignore, got: {all}");
         assert_eq!(run(&ws, "grep", json!({"pattern": "fn one"})).await, "src/lib.rs:1: fn one() {}\n");
+        let inc = run(&ws, "grep", json!({"pattern": ".", "include": "*"})).await;
+        assert!(!inc.contains("ignored"), "grep(include='*') must respect .gitignore, got: {inc}");
         assert!(run(&ws, "grep", json!({"pattern": "Guide", "path": root.join("docs")})).await.contains("guide.md:1: # Guide"));
         std::fs::remove_dir_all(root).ok();
     }
