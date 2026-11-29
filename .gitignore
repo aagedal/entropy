@@ -2,3 +2,5 @@
 .DS_Store
 *.swp
 .cargo/config.toml
+__pycache__/
+benchmarks/context-bench/out/
