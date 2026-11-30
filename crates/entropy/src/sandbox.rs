@@ -5,7 +5,9 @@
 //!   to the workspace and temp space, hides sensitive credential paths (`~/.ssh`, `~/.aws`,
 //!   `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gh`), and optionally denies outbound network.
 //! - **Linux**: `bwrap` (Bubblewrap) — read-only root bind with writable workspace + tmpfs `/tmp`,
-//!   masked credential directories, and optional `--unshare-net`.
+//!   masked credential directories, and optional `--unshare-net` — with an automatic native
+//!   **Landlock LSM** fallback (Linux >= 5.13; ABI v4+ / 6.7+ also restricts TCP networking) when
+//!   `bwrap` or unprivileged user namespaces are unavailable.
 //!
 //! Zero prompt/token overhead: only replaces the shell runner behind `bash` and custom tools.
 
@@ -82,7 +84,28 @@ const SENSITIVE_HOME_RELPATHS: &[&str] = &[
     ".docker",
 ];
 
-/// OS-sandboxed shell [`CommandRunner`] (macOS Seatbelt / Linux Bubblewrap).
+/// Linux OS sandbox backend selected automatically at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxSandboxBackend {
+    /// Bubblewrap (`bwrap`) mount/PID/network namespace sandbox (preferred when usable).
+    Bubblewrap,
+    /// Native Linux kernel Landlock LSM fallback (requires kernel >= 5.13; ABI v4+ / 6.7+
+    /// also enforces TCP network blocking).
+    Landlock { abi_version: u32 },
+}
+
+/// Filesystem & network allow-list policy enforced by the Linux Landlock fallback sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandlockPolicy {
+    /// Paths allowed read + execute (never writable). Excludes sensitive credential targets.
+    pub read_only_paths: Vec<PathBuf>,
+    /// Paths allowed read + write + execute (workspace, temp dirs, approved caches, `/dev/null`).
+    pub read_write_paths: Vec<PathBuf>,
+    /// Whether TCP bind/connect should be blocked (enforced on Landlock ABI >= 4).
+    pub block_tcp_network: bool,
+}
+
+/// OS-sandboxed shell [`CommandRunner`] (macOS Seatbelt / Linux Bubblewrap + Landlock fallback).
 pub struct SandboxedShellRunner {
     cwd: PathBuf,
     mode: SandboxMode,
@@ -124,10 +147,23 @@ impl SandboxedShellRunner {
             } else {
                 "/bin/sh".to_string()
             };
-            let suffix = if mode.allows_network() {
-                "bwrap sandbox, net"
-            } else {
-                "bwrap sandbox, offline"
+            let suffix = match detect_linux_backend() {
+                Some(LinuxSandboxBackend::Bubblewrap) | None => {
+                    if mode.allows_network() {
+                        "bwrap sandbox, net".to_string()
+                    } else {
+                        "bwrap sandbox, offline".to_string()
+                    }
+                }
+                Some(LinuxSandboxBackend::Landlock { abi_version }) => {
+                    if mode.allows_network() {
+                        format!("Landlock v{abi_version} sandbox, net")
+                    } else if abi_version >= 4 {
+                        format!("Landlock v{abi_version} sandbox, offline")
+                    } else {
+                        format!("Landlock v{abi_version} sandbox, fs-only")
+                    }
+                }
             };
             (prog, format!("sh ({suffix})"))
         };
@@ -157,7 +193,7 @@ impl SandboxedShellRunner {
         self
     }
 
-    /// Checks whether the host OS has the required sandbox binary available.
+    /// Checks whether the host OS has a usable sandbox backend available.
     pub fn check_available() -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
@@ -169,15 +205,28 @@ impl SandboxedShellRunner {
         }
         #[cfg(target_os = "linux")]
         {
-            if find_in_path("bwrap").is_some() {
+            if detect_linux_backend().is_some() {
                 Ok(())
             } else {
-                Err("Linux OS sandbox requires Bubblewrap (`bwrap`). Install `bubblewrap` or run with `--sandbox off`.".into())
+                Err("Linux OS sandbox requires Bubblewrap (`bwrap` with user namespaces) or kernel Landlock LSM (Linux >= 5.13). Install `bubblewrap` or run with `--sandbox off`.".into())
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            Err("Built-in OS sandbox is currently supported on macOS (Seatbelt) and Linux (Bubblewrap).".into())
+            Err("Built-in OS sandbox is currently supported on macOS (Seatbelt) and Linux (Bubblewrap / Landlock).".into())
+        }
+    }
+
+    /// Returns the active Linux sandbox backend (`Bubblewrap` or `Landlock`), or `None` on
+    /// non-Linux platforms or unsupported kernels.
+    pub fn linux_backend() -> Option<LinuxSandboxBackend> {
+        #[cfg(target_os = "linux")]
+        {
+            detect_linux_backend()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
         }
     }
 
@@ -245,17 +294,45 @@ impl CommandRunner for SandboxedShellRunner {
         #[cfg(target_os = "linux")]
         let cmd = {
             let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-            let args = build_linux_bwrap_args_with_extras(
-                &self.cwd,
-                home.as_deref(),
-                &self.shell_program,
-                command,
-                self.mode.allows_network(),
-                &self.extra_writable_paths,
-            );
-            let mut c = std::process::Command::new("bwrap");
-            c.args(args);
-            c
+            match detect_linux_backend() {
+                Some(LinuxSandboxBackend::Bubblewrap) => {
+                    let args = build_linux_bwrap_args_with_extras(
+                        &self.cwd,
+                        home.as_deref(),
+                        &self.shell_program,
+                        command,
+                        self.mode.allows_network(),
+                        &self.extra_writable_paths,
+                    );
+                    let mut c = std::process::Command::new("bwrap");
+                    c.args(args);
+                    c
+                }
+                Some(LinuxSandboxBackend::Landlock { abi_version }) => {
+                    let tmpdir = std::env::temp_dir();
+                    let policy = build_linux_landlock_policy(
+                        &self.cwd,
+                        home.as_deref(),
+                        &tmpdir,
+                        self.mode.allows_network(),
+                        &self.extra_writable_paths,
+                    );
+                    let prepared = landlock::PreparedLandlock::from_policy(&policy, abi_version);
+                    let mut c = std::process::Command::new(&self.shell_program);
+                    c.args(["-c", command]);
+                    c.current_dir(&self.cwd);
+                    use std::os::unix::process::CommandExt as _;
+                    // SAFETY: `apply_in_child` only executes async-signal-safe raw syscalls
+                    // (`open`, `syscall(landlock_*)`, `close`, `prctl`) on pre-allocated buffers.
+                    unsafe {
+                        c.pre_exec(move || prepared.apply_in_child());
+                    }
+                    c
+                }
+                None => {
+                    return Err("Linux OS sandbox requires Bubblewrap (`bwrap`) or kernel Landlock LSM (Linux >= 5.13).".into());
+                }
+            }
         };
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -539,6 +616,132 @@ pub fn build_linux_bwrap_args_with_extras(
     args
 }
 
+/// Builds a Linux Landlock allow-list policy confining writes to `workspace_root`, temp space,
+/// and approved `extra_writable` paths while withholding read & write access from sensitive
+/// credential paths (`~/.ssh`, `~/.aws`, `~/.config/gh`, etc.).
+pub fn build_linux_landlock_policy(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    temp_dir: &Path,
+    allow_network: bool,
+    extra_writable: &[PathBuf],
+) -> LandlockPolicy {
+    let mut read_only_paths: Vec<PathBuf> = Vec::new();
+    let mut read_write_paths: Vec<PathBuf> = Vec::new();
+
+    let push_unique = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if !list.contains(&p) {
+            list.push(p);
+        }
+    };
+
+    // Standard system prefixes needed for shells, compilers, shared libraries, DNS/certs, and `/proc`.
+    for sys_dir in [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/lib32",
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/opt",
+        "/nix",
+        "/run",
+        "/var/lib",
+        "/var/cache",
+    ] {
+        push_unique(&mut read_only_paths, PathBuf::from(sys_dir));
+    }
+
+    // Enumerate non-sensitive top-level entries inside `$HOME` (descending through nested
+    // sensitive containers like `~/.config` so `~/.config/git` remains readable while
+    // `~/.config/gh` and `~/.config/gcloud` stay completely withheld).
+    if let Some(home) = home_dir {
+        collect_nonsensitive_home_entries(home, home, &mut read_only_paths);
+    }
+
+    // Workspace root gets read-write access. If the user launched directly inside `$HOME` or an
+    // ancestor of sensitive credential dirs, only grant write on its non-sensitive children so
+    // credential dirs can never be opened.
+    let ws = resolve_best_effort(workspace_root);
+    if is_sensitive_path(&ws, home_dir) {
+        if let Some(home) = home_dir {
+            collect_nonsensitive_home_entries(&ws, home, &mut read_write_paths);
+        }
+    } else {
+        push_unique(&mut read_write_paths, ws);
+    }
+
+    // Temp directories and writable pseudo-devices.
+    for rw in [
+        resolve_best_effort(temp_dir),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var/tmp"),
+        PathBuf::from("/dev/null"),
+        PathBuf::from("/dev/zero"),
+        PathBuf::from("/dev/full"),
+        PathBuf::from("/dev/tty"),
+        PathBuf::from("/dev/pts"),
+        PathBuf::from("/dev/shm"),
+    ] {
+        push_unique(&mut read_write_paths, rw);
+    }
+
+    // Approved extra writable cache directories (rejecting sensitive targets & symlinks to them).
+    for path in extra_writable {
+        if !is_sensitive_path(path, home_dir) {
+            push_unique(&mut read_write_paths, resolve_best_effort(path));
+        }
+    }
+
+    LandlockPolicy {
+        read_only_paths,
+        read_write_paths,
+        block_tcp_network: !allow_network,
+    }
+}
+
+/// Returns `true` when `path` is a strict ancestor of at least one sensitive target inside `home`
+/// (e.g. `~/.config` for `~/.config/gh`), while not itself being a sensitive target or inside one.
+fn is_sensitive_parent_dir(path: &Path, home: &Path) -> bool {
+    let canon = resolve_best_effort(path);
+    let canon_home = resolve_best_effort(home);
+    let mut is_strict_ancestor = false;
+    for rel in SENSITIVE_HOME_RELPATHS {
+        let target = home.join(rel);
+        let canon_target = resolve_best_effort(&target);
+        let via_canon = canon_home.join(rel);
+        if path.starts_with(&target) || canon.starts_with(&canon_target) || canon.starts_with(&via_canon) {
+            return false;
+        }
+        if target.starts_with(path) || canon_target.starts_with(&canon) || via_canon.starts_with(&canon) {
+            is_strict_ancestor = true;
+        }
+    }
+    is_strict_ancestor
+}
+
+fn collect_nonsensitive_home_entries(dir: &Path, home: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for child in children {
+        if is_sensitive_parent_dir(&child, home) && child.is_dir() {
+            collect_nonsensitive_home_entries(&child, home, out);
+        } else if !is_sensitive_path(&child, Some(home)) {
+            let resolved = resolve_best_effort(&child);
+            if !out.contains(&resolved) {
+                out.push(resolved);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn find_in_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -549,6 +752,307 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn probe_bwrap_usable() -> bool {
+    use std::sync::OnceLock;
+    static USABLE: OnceLock<bool> = OnceLock::new();
+    *USABLE.get_or_init(|| {
+        if find_in_path("bwrap").is_none() {
+            return false;
+        }
+        std::process::Command::new("bwrap")
+            .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_backend() -> Option<LinuxSandboxBackend> {
+    if probe_bwrap_usable() {
+        return Some(LinuxSandboxBackend::Bubblewrap);
+    }
+    landlock::probe_abi_version().map(|abi_version| LinuxSandboxBackend::Landlock { abi_version })
+}
+
+#[cfg(target_os = "linux")]
+mod landlock {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::OnceLock;
+
+    use super::LandlockPolicy;
+
+    // Landlock syscall numbers are architecture-independent across modern Linux (x86_64, aarch64, etc.).
+    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+    const FS_EXECUTE: u64 = 1 << 0;
+    const FS_WRITE_FILE: u64 = 1 << 1;
+    const FS_READ_FILE: u64 = 1 << 2;
+    const FS_READ_DIR: u64 = 1 << 3;
+    const FS_REMOVE_DIR: u64 = 1 << 4;
+    const FS_REMOVE_FILE: u64 = 1 << 5;
+    const FS_MAKE_CHAR: u64 = 1 << 6;
+    const FS_MAKE_DIR: u64 = 1 << 7;
+    const FS_MAKE_REG: u64 = 1 << 8;
+    const FS_MAKE_SOCK: u64 = 1 << 9;
+    const FS_MAKE_FIFO: u64 = 1 << 10;
+    const FS_MAKE_BLOCK: u64 = 1 << 11;
+    const FS_MAKE_SYM: u64 = 1 << 12;
+    const FS_REFER: u64 = 1 << 13; // ABI v2 (Linux 5.19)
+    const FS_TRUNCATE: u64 = 1 << 14; // ABI v3 (Linux 6.2)
+    const FS_IOCTL_DEV: u64 = 1 << 15; // ABI v5 (Linux 6.10)
+
+    const NET_BIND_TCP: u64 = 1 << 0; // ABI v4 (Linux 6.7)
+    const NET_CONNECT_TCP: u64 = 1 << 1; // ABI v4 (Linux 6.7)
+
+    #[repr(C)]
+    struct LandlockRulesetAttr {
+        handled_access_fs: u64,
+        handled_access_net: u64,
+    }
+
+    #[repr(C, packed)]
+    struct LandlockPathBeneathAttr {
+        allowed_access: u64,
+        parent_fd: libc::c_int,
+    }
+
+    pub(super) struct PreparedRule {
+        path: CString,
+        allowed_access: u64,
+    }
+
+    /// Pre-validated Landlock ruleset ready for async-signal-safe application inside `pre_exec`.
+    pub(super) struct PreparedLandlock {
+        abi_version: u32,
+        handled_access_fs: u64,
+        handled_access_net: u64,
+        rules: Vec<PreparedRule>,
+    }
+
+    pub(super) fn probe_abi_version() -> Option<u32> {
+        static ABI: OnceLock<Option<u32>> = OnceLock::new();
+        *ABI.get_or_init(|| {
+            // SAFETY: querying the supported Landlock ABI version with NULL attr and size 0.
+            let res = unsafe {
+                libc::syscall(
+                    SYS_LANDLOCK_CREATE_RULESET,
+                    std::ptr::null::<libc::c_void>(),
+                    0usize,
+                    LANDLOCK_CREATE_RULESET_VERSION as libc::c_ulong,
+                )
+            };
+            if res >= 1 { Some(res as u32) } else { None }
+        })
+    }
+
+    fn handled_fs_for_abi(abi: u32) -> u64 {
+        let mut mask = FS_EXECUTE
+            | FS_WRITE_FILE
+            | FS_READ_FILE
+            | FS_READ_DIR
+            | FS_REMOVE_DIR
+            | FS_REMOVE_FILE
+            | FS_MAKE_CHAR
+            | FS_MAKE_DIR
+            | FS_MAKE_REG
+            | FS_MAKE_SOCK
+            | FS_MAKE_FIFO
+            | FS_MAKE_BLOCK
+            | FS_MAKE_SYM;
+        if abi >= 2 {
+            mask |= FS_REFER;
+        }
+        if abi >= 3 {
+            mask |= FS_TRUNCATE;
+        }
+        if abi >= 5 {
+            mask |= FS_IOCTL_DEV;
+        }
+        mask
+    }
+
+    fn ro_access(is_dir: bool, abi: u32) -> u64 {
+        let mut mask = FS_EXECUTE | FS_READ_FILE;
+        if is_dir {
+            mask |= FS_READ_DIR;
+        }
+        if abi >= 5 {
+            mask |= FS_IOCTL_DEV;
+        }
+        mask
+    }
+
+    fn rw_access(is_dir: bool, abi: u32) -> u64 {
+        if is_dir {
+            handled_fs_for_abi(abi)
+        } else {
+            let mut mask = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE;
+            if abi >= 3 {
+                mask |= FS_TRUNCATE;
+            }
+            if abi >= 5 {
+                mask |= FS_IOCTL_DEV;
+            }
+            mask
+        }
+    }
+
+    impl PreparedLandlock {
+        pub(super) fn from_policy(policy: &LandlockPolicy, abi_version: u32) -> Self {
+            let handled_access_fs = handled_fs_for_abi(abi_version);
+            let handled_access_net = if policy.block_tcp_network && abi_version >= 4 {
+                NET_BIND_TCP | NET_CONNECT_TCP
+            } else {
+                0
+            };
+
+            let mut rules =
+                Vec::with_capacity(policy.read_only_paths.len() + policy.read_write_paths.len());
+
+            for p in &policy.read_only_paths {
+                if let Ok(meta) = std::fs::metadata(p)
+                    && let Ok(cpath) = CString::new(p.as_os_str().as_bytes())
+                {
+                    rules.push(PreparedRule {
+                        path: cpath,
+                        allowed_access: ro_access(meta.is_dir(), abi_version),
+                    });
+                }
+            }
+            for p in &policy.read_write_paths {
+                if let Ok(meta) = std::fs::metadata(p)
+                    && let Ok(cpath) = CString::new(p.as_os_str().as_bytes())
+                {
+                    rules.push(PreparedRule {
+                        path: cpath,
+                        allowed_access: rw_access(meta.is_dir(), abi_version),
+                    });
+                }
+            }
+
+            Self {
+                abi_version,
+                handled_access_fs,
+                handled_access_net,
+                rules,
+            }
+        }
+
+        /// Applies the Landlock ruleset in the forked child process right before `exec`.
+        /// Uses strictly async-signal-safe raw syscalls with zero heap allocations.
+        pub(super) fn apply_in_child(&self) -> std::io::Result<()> {
+            let attr = LandlockRulesetAttr {
+                handled_access_fs: self.handled_access_fs,
+                handled_access_net: self.handled_access_net,
+            };
+            let attr_size: usize = if self.abi_version >= 4 {
+                std::mem::size_of::<LandlockRulesetAttr>()
+            } else {
+                std::mem::size_of::<u64>()
+            };
+
+            // SAFETY: valid pointer to repr(C) `LandlockRulesetAttr` sized for the kernel ABI.
+            let ruleset_fd = unsafe {
+                libc::syscall(
+                    SYS_LANDLOCK_CREATE_RULESET,
+                    &attr as *const LandlockRulesetAttr,
+                    attr_size,
+                    0 as libc::c_ulong,
+                )
+            };
+            if ruleset_fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let ruleset_fd = ruleset_fd as libc::c_int;
+
+            for rule in &self.rules {
+                // SAFETY: `rule.path` is a NUL-terminated CString prepared prior to `fork`.
+                let fd = unsafe {
+                    libc::open(rule.path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC)
+                };
+                if fd < 0 {
+                    continue;
+                }
+                let path_beneath = LandlockPathBeneathAttr {
+                    allowed_access: rule.allowed_access,
+                    parent_fd: fd,
+                };
+                // SAFETY: valid packed `LandlockPathBeneathAttr` referencing open `O_PATH` fd.
+                let rc = unsafe {
+                    libc::syscall(
+                        SYS_LANDLOCK_ADD_RULE,
+                        ruleset_fd as libc::c_long,
+                        LANDLOCK_RULE_PATH_BENEATH as libc::c_ulong,
+                        &path_beneath as *const LandlockPathBeneathAttr,
+                        0 as libc::c_ulong,
+                    )
+                };
+                // SAFETY: closing the temporary `O_PATH` descriptor.
+                unsafe {
+                    libc::close(fd);
+                }
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    unsafe {
+                        libc::close(ruleset_fd);
+                    }
+                    return Err(err);
+                }
+            }
+
+            // Landlock requires `PR_SET_NO_NEW_PRIVS` before `landlock_restrict_self`.
+            // SAFETY: standard `prctl` call with pointer-width integer arguments.
+            if unsafe {
+                libc::prctl(
+                    libc::PR_SET_NO_NEW_PRIVS,
+                    1 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            } != 0
+            {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::close(ruleset_fd);
+                }
+                return Err(err);
+            }
+
+            // SAFETY: enforces the finalized ruleset on the current child process.
+            let restrict_rc = unsafe {
+                libc::syscall(
+                    SYS_LANDLOCK_RESTRICT_SELF,
+                    ruleset_fd as libc::c_long,
+                    0 as libc::c_ulong,
+                )
+            };
+            let restrict_err = if restrict_rc < 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            unsafe {
+                libc::close(ruleset_fd);
+            }
+            if let Some(err) = restrict_err {
+                return Err(err);
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -687,5 +1191,123 @@ mod tests {
         assert!(ssh_mask_pos > ws_bind_pos, "bwrap credential mask must follow workspace bind: {bwrap:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn landlock_policy_allows_workspace_and_caches_while_excluding_sensitive_credentials() {
+        let dir = std::env::temp_dir().join(format!("entropy-landlock-pol-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("project");
+        let cargo_cache = dir.join(".cargo");
+        let ssh_dir = dir.join(".ssh");
+        let aws_dir = dir.join(".aws");
+        let gh_dir = dir.join(".config/gh");
+        let git_cfg_dir = dir.join(".config/git");
+        let tmp = dir.join("tmp");
+        for d in [&ws, &cargo_cache, &ssh_dir, &aws_dir, &gh_dir, &git_cfg_dir, &tmp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(dir.join(".netrc"), "secret").unwrap();
+        std::fs::write(dir.join(".bashrc"), "export PATH=$PATH").unwrap();
+
+        let extras = vec![cargo_cache.clone(), ssh_dir.clone(), PathBuf::from("/"), dir.join(".config")];
+        let pol = build_linux_landlock_policy(&ws, Some(&dir), &tmp, false, &extras);
+
+        assert!(pol.block_tcp_network);
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+        let canon_cargo = std::fs::canonicalize(&cargo_cache).unwrap();
+        let canon_git_cfg = std::fs::canonicalize(&git_cfg_dir).unwrap();
+        let canon_bashrc = std::fs::canonicalize(dir.join(".bashrc")).unwrap();
+
+        assert!(pol.read_write_paths.contains(&canon_ws), "{pol:?}");
+        assert!(pol.read_write_paths.contains(&canon_cargo), "{pol:?}");
+        assert!(pol.read_only_paths.contains(&canon_git_cfg), "non-sensitive ~/.config/git should stay readable: {pol:?}");
+        assert!(pol.read_only_paths.contains(&canon_bashrc), "non-sensitive ~/.bashrc should stay readable: {pol:?}");
+
+        // Neither `/` nor `$HOME` nor any sensitive credential dir/file may appear in ANY allow-list.
+        let canon_home = std::fs::canonicalize(&dir).unwrap();
+        let canon_config = std::fs::canonicalize(dir.join(".config")).unwrap();
+        for p in pol.read_only_paths.iter().chain(pol.read_write_paths.iter()) {
+            let s = p.display().to_string();
+            assert_ne!(p, &PathBuf::from("/"), "root `/` must never be allowed in Landlock");
+            assert_ne!(p, &canon_home, "$HOME must never be allowed wholesale in Landlock");
+            assert_ne!(p, &canon_config, "~/.config must never be allowed wholesale in Landlock");
+            assert!(!s.contains(".ssh"), "sensitive .ssh leaked into Landlock policy: {s}");
+            assert!(!s.contains(".aws"), "sensitive .aws leaked into Landlock policy: {s}");
+            assert!(!s.contains(".netrc"), "sensitive .netrc leaked into Landlock policy: {s}");
+            assert!(!s.ends_with("/gh") && !s.contains("/.config/gh"), "sensitive .config/gh leaked: {s}");
+        }
+
+        // Even if the user opens `$HOME` directly as the workspace, sensitive dirs stay excluded.
+        let home_ws_pol = build_linux_landlock_policy(&dir, Some(&dir), &tmp, true, &[]);
+        assert!(!home_ws_pol.block_tcp_network);
+        assert!(!home_ws_pol.read_write_paths.contains(&canon_home));
+        assert!(home_ws_pol.read_write_paths.iter().all(|p| !p.display().to_string().contains(".ssh")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_landlock_enforces_workspace_write_and_credential_isolation() {
+        let Some(abi) = landlock::probe_abi_version() else {
+            // Skip gracefully on pre-5.13 kernels where Landlock is disabled.
+            return;
+        };
+        // Place the synthetic `$HOME` outside `/tmp` (which Landlock always allows read-write)
+        // so writes to `outside/` and reads of `.ssh/` are genuinely restricted by the ruleset.
+        let base_dir = std::env::current_dir()
+            .map(|d| d.join("target"))
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let dir = base_dir.join(format!("entropy-ll-exec-{}", std::process::id()));
+        let resolved_dir = resolve_best_effort(&dir);
+        if resolved_dir.starts_with("/tmp") || resolved_dir.starts_with("/var/tmp") {
+            return;
+        }
+        struct CleanupGuard(PathBuf);
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _cleanup = CleanupGuard(dir.clone());
+
+        let ws = dir.join("workspace");
+        let outside = dir.join("outside");
+        let ssh = dir.join(".ssh");
+        let tmp = std::env::temp_dir();
+        for d in [&ws, &outside, &ssh] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let secret_file = ssh.join("id_test");
+        std::fs::write(&secret_file, "TOP_SECRET_KEY").unwrap();
+
+        let policy = build_linux_landlock_policy(&ws, Some(&dir), &tmp, true, &[]);
+        let run_under_landlock = |shell_cmd: &str| {
+            let prepared = landlock::PreparedLandlock::from_policy(&policy, abi);
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", shell_cmd]).current_dir(&ws);
+            use std::os::unix::process::CommandExt as _;
+            unsafe {
+                cmd.pre_exec(move || prepared.apply_in_child());
+            }
+            cmd.output().expect("spawn landlock child")
+        };
+
+        // 1. Writing inside workspace succeeds.
+        let ok_ws = run_under_landlock("echo hello > ok.txt && cat ok.txt");
+        assert!(ok_ws.status.success(), "workspace write failed: {}", String::from_utf8_lossy(&ok_ws.stderr));
+        assert_eq!(String::from_utf8_lossy(&ok_ws.stdout).trim(), "hello");
+
+        // 2. Writing outside workspace (into read-only sibling dir) is blocked.
+        let denied_write = run_under_landlock(&format!("echo bad > {}/escape.txt", outside.display()));
+        assert!(!denied_write.status.success(), "write outside workspace should be denied by Landlock");
+        assert!(!outside.join("escape.txt").exists());
+
+        // 3. Reading sensitive ~/.ssh/id_test is blocked.
+        let denied_read = run_under_landlock(&format!("cat {}", secret_file.display()));
+        assert!(!denied_read.status.success(), "reading ~/.ssh should be denied by Landlock");
+        assert!(!String::from_utf8_lossy(&denied_read.stdout).contains("TOP_SECRET_KEY"));
     }
 }
