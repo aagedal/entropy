@@ -74,6 +74,7 @@ impl AppState {
         prompt_cfg.edits = self.capabilities.edits;
         prompt_cfg.commands = self.capabilities.bash;
         prompt_cfg.subagents = self.capabilities.subagents;
+        prompt_cfg.skills = self.skills.clone();
         let system_val = json!({ "role": "system", "content": entropy::prompt::build(&prompt_cfg) });
         let sys_toks = context::estimate_value_tokens(&system_val);
         let msg_toks: u64 = active.iter().map(context::estimate_value_tokens).sum();
@@ -139,15 +140,25 @@ impl AppState {
             .config
             .resolve_subagent_endpoint(&self.connection.endpoint())
             .map(|sub| {
+                let sub_budget = entropy::SubagentBudget::for_endpoint(&sub).with_overrides(
+                    self.config.subagent.max_steps,
+                    self.config.subagent.max_tokens,
+                    self.config.subagent.max_duration_secs,
+                );
+                let tok_note = sub_budget
+                    .max_tokens
+                    .map(|t| format!(" · max_tok: {}k", t.div_ceil(1_000)))
+                    .unwrap_or_default();
+                let dur_note = sub_budget
+                    .max_duration
+                    .map(|d| format!(" · max_time: {}s", d.as_secs()))
+                    .unwrap_or_default();
                 format!(
-                    "\nSubagent: {} ({} · think: {} · max_steps: {})",
+                    "\nSubagent: {} ({} · think: {} · max_steps: {}{tok_note}{dur_note})",
                     sub.model,
                     sub.wire_protocol().label(),
                     sub.reasoning_effort.config_value(),
-                    self.config
-                        .subagent
-                        .max_steps
-                        .unwrap_or(entropy::MAX_SUBAGENT_STEPS)
+                    sub_budget.max_steps,
                 )
             })
             .unwrap_or_default();
@@ -276,6 +287,16 @@ impl AppState {
             "diff" => {
                 let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
                 CommandAction::GitDiff { args }
+            }
+            "review" => {
+                if !self.connection.is_ready() {
+                    self.push_notice("No model selected. Run `/model` or `/provider` first.", true);
+                    return CommandAction::None;
+                }
+                self.push_notice("Starting isolated read-only code review…", false);
+                CommandAction::Review {
+                    args: rest.to_string(),
+                }
             }
             "undo" => {
                 if self.undo_last_checkpoint() {

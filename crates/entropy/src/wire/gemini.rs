@@ -120,19 +120,49 @@ pub fn build_gemini_request_with_effort(
                     .get(call_id)
                     .map(String::as_str)
                     .unwrap_or("tool");
-                let content = msg["content"].as_str().unwrap_or("");
+                let (output_text, extra_inline_parts) = if let Some(arr) = msg["content"].as_array() {
+                    let mut texts = Vec::new();
+                    let mut extras = Vec::new();
+                    for item in arr {
+                        match item["type"].as_str().unwrap_or("") {
+                            "text" | "input_text" => {
+                                if let Some(t) = item["text"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    texts.push(t);
+                                }
+                            }
+                            "image_url" | "input_image" => {
+                                let url = item["image_url"]["url"]
+                                    .as_str()
+                                    .or_else(|| item["image_url"].as_str())
+                                    .unwrap_or("");
+                                if let Some((mime_type, data)) = parse_data_image_url(url) {
+                                    extras.push(json!({
+                                        "inlineData": {
+                                            "mimeType": mime_type,
+                                            "data": data,
+                                        }
+                                    }));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    (texts.join("\n"), extras)
+                } else {
+                    (msg["content"].as_str().unwrap_or("").to_string(), Vec::new())
+                };
                 let mut fr = json!({
                     "name": name,
-                    "response": { "output": content },
+                    "response": { "output": output_text },
                 });
                 if !call_id.is_empty() {
                     fr["id"] = json!(call_id);
                 }
-                push_or_merge_gemini_turn(
-                    &mut contents,
-                    "user",
-                    vec![json!({ "functionResponse": fr })],
-                );
+                let mut turn_parts = vec![json!({ "functionResponse": fr })];
+                turn_parts.extend(extra_inline_parts);
+                push_or_merge_gemini_turn(&mut contents, "user", turn_parts);
             }
             _ => {}
         }

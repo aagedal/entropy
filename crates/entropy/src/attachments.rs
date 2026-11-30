@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_IMAGES_PER_MESSAGE: usize = 6;
+const TOOL_IMAGE_MARKER: &str = "\n__ENTROPY_IMAGE_DATA_URL__:";
 
 /// A validated image attachment ready to encode into an OpenAI multimodal `image_url` part.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +103,42 @@ pub fn build_user_message(text: &str, images: &[ImageAttachment], meta_note: Opt
         }));
     }
     json!({ "role": "user", "content": parts })
+}
+
+/// Encodes an image file read by `read` into a string transport envelope that [`build_tool_message`]
+/// expands into a canonical multimodal `role: "tool"` message across all wire adapters.
+pub fn encode_tool_image_result(shown: &str, mime: &str, size_bytes: usize, base64: &str) -> String {
+    format!("[Image: {shown} ({mime}, {size_bytes} bytes)]{TOOL_IMAGE_MARKER}data:{mime};base64,{base64}")
+}
+
+/// Builds a canonical `role: "tool"` message: plain string for normal text outputs, or a multimodal
+/// `[text, image_url]` content array when `raw_result` carries an image read from the workspace.
+pub fn build_tool_message(call_id: &str, raw_result: &str) -> Value {
+    if let Some((header, data_url)) = raw_result.split_once(TOOL_IMAGE_MARKER)
+        && data_url.starts_with("data:image/")
+    {
+        let name = header
+            .strip_prefix("[Image: ")
+            .and_then(|rest| rest.split(" (").next())
+            .unwrap_or("image");
+        return json!({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": [
+                { "type": "text", "text": header },
+                {
+                    "type": "image_url",
+                    "image_url": { "url": data_url },
+                    "entropy_image_name": name,
+                }
+            ]
+        });
+    }
+    json!({
+        "role": "tool",
+        "tool_call_id": call_id,
+        "content": raw_result
+    })
 }
 
 #[cfg(test)]

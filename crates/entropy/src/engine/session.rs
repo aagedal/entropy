@@ -8,7 +8,7 @@ use anyhow::bail;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::tools::FileReadTracker;
+use crate::tools::{BackgroundProcessManager, FileReadTracker};
 use super::{EventSink, HarnessEvent, ToolCall};
 
 struct RunningTurn {
@@ -37,6 +37,7 @@ pub struct SessionManager {
     session_allow_tools: Mutex<Vec<String>>,
     session_auto_allow: Mutex<bool>,
     file_tracker: Arc<FileReadTracker>,
+    background_processes: Arc<BackgroundProcessManager>,
 }
 
 impl SessionManager {
@@ -242,6 +243,11 @@ impl SessionManager {
     /// Returns the shared session [`FileReadTracker`] for cross-turn stale-file detection.
     pub fn file_tracker(&self) -> Arc<FileReadTracker> {
         self.file_tracker.clone()
+    }
+
+    /// Returns the session-scoped [`BackgroundProcessManager`] shared across turns.
+    pub fn background_processes(&self) -> Arc<BackgroundProcessManager> {
+        self.background_processes.clone()
     }
 
     pub(super) async fn wait_approval(

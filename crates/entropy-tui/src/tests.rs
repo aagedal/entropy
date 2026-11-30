@@ -1,4 +1,6 @@
 use super::*;
+use crossterm::event::KeyEvent;
+use entropy::HarnessEvent;
 use crate::headless::*;
 use crate::input::*;
 use std::sync::Mutex;

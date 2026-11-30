@@ -259,6 +259,7 @@ pub fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
             for part in parts {
                 if let Some(part_obj) = part.as_object_mut() {
                     part_obj.remove("entropy_meta");
+                    part_obj.remove("entropy_image_name");
                     part_obj.remove("superviser_meta");
                 }
             }
@@ -1258,6 +1259,10 @@ mod tests {
             persistence: None,
             sessions: None,
             max_steps: None,
+            max_tokens: None,
+            max_duration_secs: None,
+            lsp: None,
+            capabilities: Default::default(),
         };
         tools.push(crate::engine::SubagentHandler::tool_definition(&sub));
 

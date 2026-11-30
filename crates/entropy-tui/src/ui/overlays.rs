@@ -412,6 +412,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 Line::default(),
                 Line::from(Span::styled("Git, Tools & Utilities", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
                 Line::from("  /diff [args] · /git  Colored working-tree diff · status & open PR"),
+                Line::from("  /review [ref] [note] Isolated read-only code review (uncommitted/staged/ref)"),
                 Line::from("  /commit [msg]        Stage all & commit (AI-drafts message if omitted)"),
                 Line::from("  /push · /pr [--draft] Push branch · open/view GitHub PR"),
                 Line::from("  /check [cmd|off]     Run post-edit checker (e.g. cargo check)"),

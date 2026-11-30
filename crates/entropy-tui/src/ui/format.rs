@@ -10,27 +10,55 @@ pub(super) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
     match name {
         "read" => {
             let path = args["path"].as_str().unwrap_or("");
-            match (args["start_line"].as_u64(), args["end_line"].as_u64()) {
-                (Some(s), Some(e)) => format!("{path}:{s}-{e}"),
-                (Some(s), None) => format!("{path}:{s}+"),
-                _ => path.to_string(),
+            if args["outline"].as_bool().unwrap_or(false) {
+                format!("{path} (outline)")
+            } else {
+                let start = args["offset"].as_u64().or_else(|| args["start_line"].as_u64());
+                let limit = args["limit"].as_u64();
+                let end = args["end_line"].as_u64();
+                match (start, end, limit) {
+                    (Some(s), Some(e), _) => format!("{path}:{s}-{e}"),
+                    (Some(s), None, Some(l)) => format!("{path}:{s}+{}", l),
+                    (Some(s), None, None) => format!("{path}:{s}+"),
+                    _ => path.to_string(),
+                }
             }
         }
         "write" | "edit" => args["path"].as_str().unwrap_or("").to_string(),
         "glob" => args["pattern"].as_str().unwrap_or("").to_string(),
         "grep" => {
             let pat = args["pattern"].as_str().unwrap_or("");
-            if let Some(p) = args["path"].as_str().filter(|s| !s.is_empty()) {
+            let mut out = if let Some(p) = args["path"].as_str().filter(|s| !s.is_empty()) {
                 format!("/{pat}/ in {p}")
             } else {
                 format!("/{pat}/")
+            };
+            if args["files_only"].as_bool().unwrap_or(false) {
+                out.push_str(" (files)");
+            } else if let Some(c) = args["context"].as_u64().filter(|&n| n > 0) {
+                out.push_str(&format!(" (-C {c})"));
+            }
+            out
+        }
+        "bash" => {
+            if let Some(bg) = args["bg"].as_str().filter(|s| !s.trim().is_empty()) {
+                format!("bg {bg}")
+            } else {
+                let cmd = truncate_inline(args["command"].as_str().unwrap_or(""), 86);
+                if args["background"].as_bool().unwrap_or(false) {
+                    format!("& {cmd}")
+                } else {
+                    cmd
+                }
             }
         }
-        "bash" => truncate_inline(args["command"].as_str().unwrap_or(""), 90),
         "subagent" => {
             let role = args["role"].as_str().unwrap_or("Explore");
             let desc = args["description"].as_str().unwrap_or("");
-            format!("[{role}] {desc}")
+            match args["mode"].as_str() {
+                Some(m) if !m.is_empty() && m != "read_only" => format!("[{role} · {m}] {desc}"),
+                _ => format!("[{role}] {desc}"),
+            }
         }
         _ => truncate_inline(raw_args, 80),
     }

@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::skills::{Skill, format_skill_index};
 use crate::tools::{WorkspaceFolder, clip};
 
 /// Maximum characters of a project instruction file injected into the prompt.
@@ -37,6 +38,8 @@ pub struct PromptConfig {
     pub environment_note: Option<String>,
     /// Shell label for bash tool description, e.g. "zsh on macOS" or "bash in Linux VM".
     pub shell_label: String,
+    /// Optional discovered `SKILL.md` skills advertised via a compact progressive-disclosure index.
+    pub skills: Vec<Skill>,
 }
 
 impl PromptConfig {
@@ -55,6 +58,7 @@ impl PromptConfig {
             environment: "a sandbox".into(),
             environment_note: None,
             shell_label: "zsh on macOS".into(),
+            skills: Vec::new(),
         }
     }
 
@@ -154,6 +158,13 @@ pub fn build(cfg: &PromptConfig) -> String {
 
     append_project_instructions(&cfg.main_folder, &mut prompt);
 
+    if !cfg.skills.is_empty() {
+        let index = format_skill_index(&cfg.skills, &cfg.main_folder);
+        if !index.is_empty() {
+            prompt.push_str(&format!("\n{index}\n"));
+        }
+    }
+
     for rel in SYSTEM_APPEND_FILES {
         if let Ok(extra) = std::fs::read_to_string(cfg.main_folder.join(rel)) {
             let trimmed = extra.trim();
@@ -209,5 +220,48 @@ mod tests {
         let cfg = PromptConfig::new("Demo", root.clone());
         assert_eq!(build(&cfg), "Custom ultra-minimal prompt.");
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn prompt_includes_progressive_disclosure_skill_index_only_when_present() {
+        let base = std::env::temp_dir().join(format!("entropy-prompt-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("repo");
+        let proj_skill_dir = proj.join(".entropy/skills/deploy");
+        let global_skill_dir = base.join("global/release");
+        std::fs::create_dir_all(&proj_skill_dir).unwrap();
+        std::fs::create_dir_all(&global_skill_dir).unwrap();
+        let proj_skill_file = proj_skill_dir.join("SKILL.md");
+        let global_skill_file = global_skill_dir.join("SKILL.md");
+        std::fs::write(&proj_skill_file, "deploy instructions").unwrap();
+        std::fs::write(&global_skill_file, "release instructions").unwrap();
+
+        let mut cfg = PromptConfig::new("Demo", proj.clone());
+        let without_skills = build(&cfg);
+        assert!(!without_skills.contains("Skills (call `read`"));
+
+        cfg.skills = vec![
+            Skill {
+                name: "deploy".into(),
+                description: "Deploy safely to staging".into(),
+                instructions: "full body omitted from index".into(),
+                scope: crate::skills::SkillScope::Project,
+                path: proj_skill_file,
+            },
+            Skill {
+                name: "release".into(),
+                description: "Cut a tagged release".into(),
+                instructions: "full body omitted from index".into(),
+                scope: crate::skills::SkillScope::Global,
+                path: global_skill_file.clone(),
+            },
+        ];
+        let with_skills = build(&cfg);
+        assert!(with_skills.contains("Skills (call `read` on a skill's SKILL.md only when the task matches):"));
+        assert!(with_skills.contains("- deploy: Deploy safely to staging (.entropy/skills/deploy/SKILL.md)"), "{with_skills}");
+        assert!(with_skills.contains("- release: Cut a tagged release ("), "{with_skills}");
+        assert!(!with_skills.contains("full body omitted from index"), "skill body must stay lazy:\n{with_skills}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

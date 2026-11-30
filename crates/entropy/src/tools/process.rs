@@ -1,11 +1,12 @@
 //! Process execution, streaming shell runners (`CommandRunner`), and extensible `ToolProvider` / custom tools.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -18,6 +19,10 @@ pub const OUTPUT_HEAD: usize = 64 << 10;
 pub const OUTPUT_TAIL: usize = 64 << 10;
 pub const DEFAULT_TIMEOUT: u64 = 120;
 pub const MAX_TIMEOUT: u64 = 600;
+/// Rolling byte buffer retained per managed background process.
+const BG_OUTPUT_CAP: usize = 128 << 10;
+/// Brief startup settle window when spawning a background process to capture early logs / immediate crashes.
+const BG_STARTUP_SETTLE: Duration = Duration::from_millis(150);
 
 
 /// Output of a shell command run through a [`CommandRunner`].
@@ -68,6 +73,12 @@ pub trait CommandRunner: Send + Sync {
         _on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
         self.run(command, timeout, cancel)
+    }
+
+    /// Optional hook constructing a raw `std::process::Command` for managed background execution.
+    /// Implemented by [`LocalShellRunner`] and [`crate::sandbox::SandboxedShellRunner`].
+    fn build_command(&self, _command: &str) -> Result<std::process::Command, String> {
+        Err("background processes are not supported by this command runner".into())
     }
 }
 
@@ -282,14 +293,308 @@ impl CommandRunner for LocalShellRunner {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
+        match self.build_command(command) {
+            Ok(cmd) => Box::pin(run_process_streaming(cmd, timeout, cancel, on_output)),
+            Err(e) => Box::pin(async move { Err(e) }),
+        }
+    }
+
+    fn build_command(&self, command: &str) -> Result<std::process::Command, String> {
         let mut cmd = std::process::Command::new(&self.shell_program);
         #[cfg(unix)]
         cmd.args(["-c", command]);
         #[cfg(windows)]
         cmd.args(["/C", command]);
         cmd.current_dir(&self.cwd);
-        Box::pin(run_process_streaming(cmd, timeout, cancel, on_output))
+        Ok(cmd)
     }
+}
+
+struct BgProcessState {
+    command: String,
+    pid: Option<u32>,
+    started_at: Instant,
+    output: VecDeque<u8>,
+    total_bytes: usize,
+    read_offset: usize,
+    exit_summary: Option<String>,
+}
+
+struct BgEntry {
+    state: Arc<Mutex<BgProcessState>>,
+    kill_tx: watch::Sender<bool>,
+}
+
+/// Manages background shell processes started via `bash(background: true)` across turns,
+/// retaining rolling output buffers and guaranteeing process-group cleanup on drop.
+#[derive(Default)]
+pub struct BackgroundProcessManager {
+    next_id: AtomicU64,
+    entries: Mutex<HashMap<String, BgEntry>>,
+    order: Mutex<Vec<String>>,
+}
+
+impl BackgroundProcessManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Spawns `command` in the background using `runner.build_command`, waits briefly to catch
+    /// immediate output or startup errors, and returns a concise status report with handle ID.
+    pub async fn start(
+        &self,
+        runner: &dyn CommandRunner,
+        command: &str,
+    ) -> Result<String, String> {
+        let mut std_cmd = runner.build_command(command)?;
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
+
+        let mut child = tokio::process::Command::from(std_cmd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("couldn't start background command: {e}"))?;
+
+        let pid = child.id();
+        let mut stdout = child.stdout.take().expect("piped");
+        let mut stderr = child.stderr.take().expect("piped");
+        let id = format!("bg_{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
+
+        let state = Arc::new(Mutex::new(BgProcessState {
+            command: command.to_string(),
+            pid,
+            started_at: Instant::now(),
+            output: VecDeque::new(),
+            total_bytes: 0,
+            read_offset: 0,
+            exit_summary: None,
+        }));
+        let (kill_tx, mut kill_rx) = watch::channel(false);
+
+        {
+            self.entries.lock().unwrap().insert(
+                id.clone(),
+                BgEntry {
+                    state: state.clone(),
+                    kill_tx,
+                },
+            );
+            self.order.lock().unwrap().push(id.clone());
+        }
+
+        let state_task = state.clone();
+        tokio::spawn(async move {
+            let mut out_buf = [0u8; 4096];
+            let mut err_buf = [0u8; 4096];
+            let (mut out_done, mut err_done) = (false, false);
+
+            let push_bytes = |st: &Arc<Mutex<BgProcessState>>, bytes: &[u8]| {
+                if let Ok(mut g) = st.lock() {
+                    g.total_bytes += bytes.len();
+                    for &b in bytes {
+                        if g.output.len() >= BG_OUTPUT_CAP {
+                            g.output.pop_front();
+                        }
+                        g.output.push_back(b);
+                    }
+                }
+            };
+
+            loop {
+                if out_done && err_done {
+                    break;
+                }
+                tokio::select! {
+                    res = stdout.read(&mut out_buf), if !out_done => match res {
+                        Ok(0) | Err(_) => out_done = true,
+                        Ok(n) => push_bytes(&state_task, &out_buf[..n]),
+                    },
+                    res = stderr.read(&mut err_buf), if !err_done => match res {
+                        Ok(0) | Err(_) => err_done = true,
+                        Ok(n) => push_bytes(&state_task, &err_buf[..n]),
+                    },
+                    _ = wait_cancelled(&mut kill_rx) => {
+                        kill_process_group(pid);
+                        let _ = child.kill().await;
+                        break;
+                    }
+                }
+            }
+
+            let summary = match child.wait().await {
+                Ok(status) => status
+                    .code()
+                    .map_or("killed by a signal".into(), |c| format!("exit code {c}")),
+                Err(e) => format!("unknown exit ({e})"),
+            };
+            if let Ok(mut g) = state_task.lock()
+                && g.exit_summary.is_none()
+            {
+                g.exit_summary = Some(summary);
+            }
+        });
+
+        tokio::time::sleep(BG_STARTUP_SETTLE).await;
+
+        let (status_line, initial_out) = {
+            let mut g = state.lock().unwrap();
+            let status = match &g.exit_summary {
+                Some(s) => format!("exited ({s})"),
+                None => "running".to_string(),
+            };
+            let bytes: Vec<u8> = g.output.iter().copied().collect();
+            g.read_offset = g.total_bytes;
+            let text = String::from_utf8_lossy(&bytes).trim().to_string();
+            (status, text)
+        };
+
+        let pid_note = pid.map_or(String::new(), |p| format!("pid {p}, "));
+        let mut msg = format!(
+            "Background process `{id}` ({pid_note}status: {status_line}).\n\
+             Inspect logs with `bash(bg=\"output:{id}\")`, stop with `bash(bg=\"stop:{id}\")`, or list with `bash(bg=\"list\")`."
+        );
+        if !initial_out.is_empty() {
+            msg.push_str("\n\nInitial output:\n");
+            msg.push_str(&clip(&initial_out, 4_000));
+        }
+        Ok(msg)
+    }
+
+    /// Reads new output (or recent tail when nothing new arrived) and status of background job `id`.
+    pub fn output(&self, id: &str) -> Result<String, String> {
+        let state = {
+            let guard = self.entries.lock().unwrap();
+            guard
+                .get(id)
+                .map(|e| e.state.clone())
+                .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?
+        };
+        let mut g = state.lock().unwrap();
+        let status = match &g.exit_summary {
+            Some(s) => format!("exited ({s})"),
+            None => format!("running, {}s", g.started_at.elapsed().as_secs()),
+        };
+        let buf_start = g.total_bytes.saturating_sub(g.output.len());
+        let new_bytes: Vec<u8> = if g.read_offset < g.total_bytes {
+            let skip = g.read_offset.saturating_sub(buf_start).min(g.output.len());
+            g.output.iter().skip(skip).copied().collect()
+        } else {
+            Vec::new()
+        };
+        let had_new = !new_bytes.is_empty();
+        g.read_offset = g.total_bytes;
+
+        let text = if had_new {
+            String::from_utf8_lossy(&new_bytes).trim_end().to_string()
+        } else {
+            let tail: Vec<u8> = g
+                .output
+                .iter()
+                .skip(g.output.len().saturating_sub(4_000))
+                .copied()
+                .collect();
+            String::from_utf8_lossy(&tail).trim_end().to_string()
+        };
+
+        if text.is_empty() {
+            Ok(format!("[{id} — {status}]\n(no output yet)"))
+        } else if had_new {
+            Ok(format!("[{id} — {status} (new output)]\n{text}"))
+        } else {
+            Ok(format!("[{id} — {status} (no new output; recent tail)]\n{text}"))
+        }
+    }
+
+    /// Terminates background process `id` (and its process group) and returns its trailing output.
+    pub async fn stop(&self, id: &str) -> Result<String, String> {
+        let (state, kill_tx, pid) = {
+            let guard = self.entries.lock().unwrap();
+            let entry = guard
+                .get(id)
+                .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?;
+            let pid = entry.state.lock().unwrap().pid;
+            (entry.state.clone(), entry.kill_tx.clone(), pid)
+        };
+
+        let _ = kill_tx.send(true);
+        kill_process_group(pid);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut g = state.lock().unwrap();
+        if g.exit_summary.is_none() {
+            g.exit_summary = Some("stopped".into());
+        }
+        let summary = g.exit_summary.clone().unwrap_or_else(|| "stopped".into());
+        let tail: Vec<u8> = g
+            .output
+            .iter()
+            .skip(g.output.len().saturating_sub(4_000))
+            .copied()
+            .collect();
+        let text = String::from_utf8_lossy(&tail).trim_end().to_string();
+        if text.is_empty() {
+            Ok(format!("Stopped `{id}` ({summary})."))
+        } else {
+            Ok(format!("Stopped `{id}` ({summary}).\n\nTrailing output:\n{text}"))
+        }
+    }
+
+    /// Lists all tracked background processes and their current status.
+    pub fn list(&self) -> String {
+        let order = self.order.lock().unwrap().clone();
+        let guard = self.entries.lock().unwrap();
+        if order.is_empty() {
+            return "No background processes.".into();
+        }
+        let mut out = String::new();
+        for id in &order {
+            if let Some(entry) = guard.get(id) {
+                let g = entry.state.lock().unwrap();
+                let status = match &g.exit_summary {
+                    Some(s) => format!("exited: {s}"),
+                    None => format!("running, {}s", g.started_at.elapsed().as_secs()),
+                };
+                let cmd_short: String = g.command.chars().take(80).collect();
+                out.push_str(&format!("{id} [{status}] {cmd_short}\n"));
+            }
+        }
+        out
+    }
+
+    /// Stops all running background processes (called automatically on [`Drop`]).
+    pub fn stop_all(&self) {
+        if let Ok(guard) = self.entries.lock() {
+            for entry in guard.values() {
+                let _ = entry.kill_tx.send(true);
+                if let Ok(g) = entry.state.lock() {
+                    kill_process_group(g.pid);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BackgroundProcessManager {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
+}
+
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 

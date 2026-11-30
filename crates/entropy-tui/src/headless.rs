@@ -234,6 +234,8 @@ pub(crate) async fn run_headless(
     } else {
         None
     };
+    let discovered_skills =
+        entropy::skills::discover_in(Some(&workspace_root), &entropy::skills::default_global_dirs());
     let mut cfg = build_turn_config(
         &project_name,
         &project_id,
@@ -244,6 +246,7 @@ pub(crate) async fn run_headless(
         config.post_edit_check.as_deref(),
         mcp,
         lsp,
+        &discovered_skills,
         approvals,
         config.sandbox_mode().unwrap_or(SandboxMode::Off),
         capabilities,

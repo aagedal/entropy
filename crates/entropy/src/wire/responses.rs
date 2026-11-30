@@ -137,7 +137,33 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
             }
             "tool" => {
                 let call_id = msg["tool_call_id"].as_str().unwrap_or("call_0");
-                let output = msg["content"].as_str().unwrap_or("");
+                let output = if let Some(arr) = msg["content"].as_array() {
+                    let mut items = Vec::new();
+                    for part in arr {
+                        match part["type"].as_str().unwrap_or("") {
+                            "text" | "input_text" => {
+                                if let Some(t) = part["text"].as_str()
+                                    && !t.is_empty()
+                                {
+                                    items.push(json!({ "type": "input_text", "text": t }));
+                                }
+                            }
+                            "image_url" | "input_image" => {
+                                let url = part["image_url"]["url"]
+                                    .as_str()
+                                    .or_else(|| part["image_url"].as_str())
+                                    .unwrap_or("");
+                                if !url.is_empty() {
+                                    items.push(json!({ "type": "input_image", "image_url": url }));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Value::Array(items)
+                } else {
+                    Value::String(msg["content"].as_str().unwrap_or("").to_string())
+                };
                 input.push(json!({
                     "type": "function_call_output",
                     "call_id": call_id,

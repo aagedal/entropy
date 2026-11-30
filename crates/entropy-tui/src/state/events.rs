@@ -345,6 +345,39 @@ impl AppState {
                     }
                 }
             }
+            TuiEvent::ReviewFinished {
+                chat_id,
+                label,
+                result,
+            } => {
+                if chat_id == self.chat.id {
+                    self.load_persisted_subagents();
+                }
+                match result {
+                    Ok(report) => {
+                        if chat_id == self.chat.id && !self.busy {
+                            self.chat.messages.push(json!({
+                                "role": "user",
+                                "content": format!("/review ({label})")
+                            }));
+                            self.chat.messages.push(json!({
+                                "role": "assistant",
+                                "content": report
+                            }));
+                            if self.chat.title.is_empty() || self.chat.title == "New chat" {
+                                self.chat.title = format!("Review {label}");
+                            }
+                            let _ = self.store.save(&mut self.chat);
+                            self.scroll_to_bottom();
+                        } else {
+                            self.push_notice(format!("Review ({label}):\n{report}"), false);
+                        }
+                    }
+                    Err(e) => {
+                        self.push_notice(format!("Review failed: {e}"), true);
+                    }
+                }
+            }
             TuiEvent::TurnFinished {
                 chat_id,
                 error,

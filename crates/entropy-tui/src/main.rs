@@ -1,5 +1,6 @@
 //! Entropy TUI — standalone terminal frontend for the `entropy` coding agent harness.
 
+mod acp;
 mod connect;
 mod headless;
 mod highlight;
@@ -21,7 +22,7 @@ use base64::Engine as _;
 use clap::{Parser, ValueEnum};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -29,7 +30,7 @@ use crossterm::terminal::{
 };
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, CommandRunner, CustomToolRegistry,
-    DefaultSubagentHandler, EntropyConfig, EventSink, HarnessEvent, HookRunner, ImageAttachment,
+    DefaultSubagentHandler, EntropyConfig, EventSink, HookRunner, ImageAttachment,
     LocalShellRunner, LspManager, MAX_STEPS, McpManager, PromptConfig, ReasoningEffort,
     SandboxMode, SandboxedShellRunner,
     SessionManager, SubagentHandler, SubagentPersistence, ToolProvider, TurnConfig, Workspace,
@@ -181,6 +182,10 @@ struct Cli {
     #[arg(long)]
     rpc: bool,
 
+    /// Run as an Agent Client Protocol (ACP v1) JSON-RPC 2.0 stdio agent (for Zed, T3 Code, Neovim, JetBrains).
+    #[arg(long)]
+    acp: bool,
+
     /// Output format for non-interactive `-p` runs: `text` (default) or `jsonl` (structured event stream + summary).
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     output: OutputFormat,
@@ -286,6 +291,21 @@ async fn main() -> anyhow::Result<()> {
         Chat::new(&project_id)
     };
 
+    if cli.acp {
+        let connection = resolve_connection_spec(spec).await;
+        return acp::run_acp_stdio(acp::AcpConfig {
+            workspace_root,
+            store,
+            connection,
+            config,
+            approvals,
+            sandbox,
+            capabilities,
+            max_steps: cli.max_steps.unwrap_or(MAX_STEPS).max(1),
+        })
+        .await;
+    }
+
     if cli.rpc {
         let connection = resolve_connection_spec(spec).await;
         return rpc::run_rpc_stdio(rpc::RpcConfig {
@@ -351,6 +371,7 @@ pub(crate) fn build_turn_config(
     post_edit_check: Option<&str>,
     mcp: Option<Arc<McpManager>>,
     lsp: Option<Arc<LspManager>>,
+    discovered_skills: &[entropy::Skill],
     approvals: ApprovalPolicy,
     sandbox: SandboxMode,
     capabilities: WorkspaceCapabilities,
@@ -363,8 +384,16 @@ pub(crate) fn build_turn_config(
         path: workspace_root.clone(),
         writable: capabilities.edits,
     }];
+    let extra_sandbox_paths: Vec<PathBuf> = config
+        .sandbox_writable_paths
+        .iter()
+        .filter_map(|raw| entropy::expand_sandbox_path(raw, workspace_root))
+        .collect();
     let (shell_runner, shell_label): (Arc<dyn CommandRunner>, String) = if sandbox.is_enabled() {
-        let sb = Arc::new(SandboxedShellRunner::new(workspace_root, sandbox));
+        let sb = Arc::new(
+            SandboxedShellRunner::new(workspace_root, sandbox)
+                .with_extra_writable_paths(extra_sandbox_paths.clone()),
+        );
         let label = sb.shell_label().to_string();
         (sb as Arc<dyn CommandRunner>, label)
     } else {
@@ -387,10 +416,16 @@ pub(crate) fn build_turn_config(
     prompt_cfg.commands = capabilities.bash;
     prompt_cfg.edits = capabilities.edits;
     prompt_cfg.subagents = capabilities.subagents;
+    prompt_cfg.skills = discovered_skills.to_vec();
 
-    let mut workspace = Workspace::new(&folders, runner, capabilities.edits)?;
+    let mut workspace = Workspace::new(&folders, runner.clone(), capabilities.edits)?;
+    if !discovered_skills.is_empty() {
+        workspace = workspace.with_allowed_read_files(discovered_skills.iter().map(|s| s.path.clone()));
+    }
     if let Some(sess) = &sessions {
-        workspace = workspace.with_read_tracker(sess.file_tracker());
+        workspace = workspace
+            .with_read_tracker(sess.file_tracker())
+            .with_background_processes(sess.background_processes());
     }
     if let Some(ckpt) = checkpoint {
         workspace = workspace.with_checkpoint(ckpt);
@@ -399,8 +434,8 @@ pub(crate) fn build_turn_config(
         let timeout = Duration::from_secs(config.post_edit_check_timeout_secs.unwrap_or(15));
         workspace = workspace.with_post_edit_check(cmd, timeout);
     }
-    if let Some(lsp_mgr) = lsp {
-        workspace = workspace.with_lsp(lsp_mgr);
+    if let Some(lsp_mgr) = &lsp {
+        workspace = workspace.with_lsp(lsp_mgr.clone());
     }
 
     let endpoint = connection.endpoint();
@@ -421,6 +456,16 @@ pub(crate) fn build_turn_config(
             }),
             sessions,
             max_steps: config.subagent.max_steps,
+            max_tokens: config.subagent.max_tokens,
+            max_duration_secs: config.subagent.max_duration_secs,
+            lsp,
+            capabilities: entropy::SubagentCapabilities {
+                runner,
+                sandbox,
+                sandbox_writable_paths: extra_sandbox_paths,
+                allow_worktree: capabilities.edits,
+                rules: config.permissions.clone(),
+            },
         }) as Arc<dyn SubagentHandler>
     });
 
@@ -1112,6 +1157,7 @@ fn launch_turn_task(
         state.post_edit_check.as_deref(),
         state.mcp_manager.clone(),
         state.lsp_manager.clone(),
+        &state.skills,
         state.approvals,
         state.sandbox,
         state.capabilities,
