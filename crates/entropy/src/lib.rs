@@ -79,7 +79,10 @@ pub use models::{
     normalize_base_url,
 };
 pub use prompt::PromptConfig;
-pub use sandbox::{SandboxMode, SandboxedShellRunner, expand_sandbox_path};
+pub use sandbox::{
+    LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
+    build_linux_landlock_policy, expand_sandbox_path,
+};
 pub use skills::{Skill, SkillScope, format_skill_index};
 pub use subagent::{
     DEFAULT_CLOUD_SUBAGENT_DURATION_SECS, DEFAULT_LOCAL_SUBAGENT_DURATION_SECS,
