@@ -631,7 +631,10 @@ where
                         }
                         let endpoint = cfg.connection.endpoint();
                         match compact_chat_with_focus(&cfg.store, &endpoint, &mut chat, 4, focus.as_deref()).await {
-                            Ok(Some(summary)) => write_ok(&writer, req_id, json!({"compacted": true, "summary": summary})),
+                            Ok(Some(summary)) => {
+                                sessions.file_tracker().clear_read_ranges();
+                                write_ok(&writer, req_id, json!({"compacted": true, "summary": summary}));
+                            }
                             Ok(None) => write_ok(&writer, req_id, json!({"compacted": false})),
                             Err(e) => write_err(&writer, req_id, format!("compaction failed: {e:#}")),
                         }

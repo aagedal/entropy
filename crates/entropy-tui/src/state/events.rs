@@ -340,6 +340,7 @@ impl AppState {
                         if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
                             self.chat = reloaded;
                         }
+                        self.sessions.file_tracker().clear_read_ranges();
                         self.push_notice("Compacted earlier turns into a summary checkpoint.", false);
                     }
                     Ok(None) => {

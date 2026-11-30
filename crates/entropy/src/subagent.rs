@@ -589,7 +589,16 @@ pub async fn run_subagent_loop_with_capabilities(
                 .iter()
                 .map(|m| context::for_model_with_wire(m, wire))
                 .collect();
-            context::apply_pruning_epoch(&system, &mut active, &tools, &budget, &mut prune_state);
+            let prune_report = context::apply_pruning_epoch(
+                &system,
+                &mut active,
+                &tools,
+                &budget,
+                &mut prune_state,
+            );
+            if prune_report.epoch_triggered {
+                workspace.clear_read_cache();
+            }
             let step_est_prompt = context::estimate_request_tokens(&system, &active, &tools);
 
             let reply = {
@@ -608,6 +617,7 @@ pub async fn run_subagent_loop_with_capabilities(
                             overflow_retried = true;
                             if context::emergency_prune_tool_outputs(&mut active, &mut prune_state) > 0
                             {
+                                workspace.clear_read_cache();
                                 continue;
                             }
                             return Err(err);
@@ -1088,6 +1098,10 @@ pub struct DefaultSubagentHandler {
 }
 
 impl SubagentHandler for DefaultSubagentHandler {
+    fn prefers_sequential(&self) -> bool {
+        is_local_url(&self.endpoint.completions_url)
+    }
+
     fn run(
         &self,
         chat_id: String,
@@ -1312,14 +1326,18 @@ async fn stream_subagent_reply(
             });
         }
     };
-    crate::wire::stream_chat(
+    let cache_hint = crate::wire::CacheHint::subagent(sub_id);
+    crate::wire::stream_chat_with_cache(
         client,
         endpoint,
         system_prompt,
         messages,
         tools,
         Duration::from_millis(120),
+        crate::wire::StreamOptions::default(),
+        Some(&cache_hint),
         Some(&mut on_delta),
+        None,
     )
     .await
 }
@@ -1936,5 +1954,29 @@ mod tests {
         let _ = std::fs::remove_file(&patch_path);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_subagent_handler_prefers_sequential_only_for_local_endpoints() {
+        let local = DefaultSubagentHandler {
+            project_name: "demo".into(),
+            folders: vec![],
+            endpoint: ModelEndpoint::new("http://127.0.0.1:8787/v1/chat/completions", "", "qwen3", 65_536),
+            observer: None,
+            persistence: None,
+            sessions: None,
+            max_steps: None,
+            max_tokens: None,
+            max_duration_secs: None,
+            lsp: None,
+            capabilities: SubagentCapabilities::default(),
+        };
+        assert!(local.prefers_sequential());
+
+        let cloud = DefaultSubagentHandler {
+            endpoint: ModelEndpoint::new("https://api.anthropic.com/v1/messages", "sk-x", "claude", 200_000),
+            ..local
+        };
+        assert!(!cloud.prefers_sequential());
     }
 }
