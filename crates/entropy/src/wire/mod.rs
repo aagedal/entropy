@@ -33,6 +33,9 @@ pub use responses::{
     consume_responses_sse,
 };
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -42,7 +45,7 @@ use serde_json::{Value, json};
 use crate::engine::{
     ModelEndpoint, StreamReply, TokenUsage, ToolCall, consume_sse_event, find_sse_event_end,
 };
-use crate::models::{ReasoningEffort, WireProtocol};
+use crate::models::{ReasoningEffort, WireProtocol, is_local_url};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 8_192;
@@ -52,6 +55,148 @@ const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 /// Generous enough for slow local prompt prefill (32k+ tokens on CPU/GPU) while preventing infinite hangs.
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
+/// Default `llama-server` KV-cache slot reserved for main-session turns.
+pub const MAIN_CACHE_SLOT: i32 = 0;
+/// Default `llama-server` KV-cache slot reserved for isolated sub-agents so they avoid evicting
+/// the main conversation's KV cache on multi-slot local servers.
+pub const SUBAGENT_CACHE_SLOT: i32 = 1;
+const MAX_PROMPT_CACHE_KEY_LEN: usize = 64;
+
+/// Optional KV-cache / prompt-cache affinity hints attached to streaming LLM requests.
+///
+/// - On local OpenAI-compatible servers (`llama-server`, Agent Superviser, etc.), emits
+///   `cache_prompt: true` and optional `id_slot` affinity (`0` main / `1` sub-agent). If a server
+///   rejects `id_slot` (e.g. single-slot `-np 1`) or `cache_prompt` with HTTP 400/422, Entropy
+///   automatically downgrades and remembers that capability per endpoint URL.
+/// - On OpenAI endpoints (`api.openai.com` or non-local `OpenAiResponses`), emits
+///   `prompt_cache_key` for improved server-side prompt-cache routing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheHint {
+    pub prompt_cache_key: Option<String>,
+    pub local_slot: Option<i32>,
+}
+
+impl CacheHint {
+    /// Cache affinity hint for a main conversation turn (`id_slot: 0`, `entropy:main:<chat_id>`).
+    pub fn main(chat_id: &str) -> Self {
+        Self {
+            prompt_cache_key: normalize_cache_key("entropy:main:", chat_id),
+            local_slot: Some(MAIN_CACHE_SLOT),
+        }
+    }
+
+    /// Cache affinity hint for an isolated sub-agent (`id_slot: 1`, `entropy:sub:<subagent_id>`).
+    pub fn subagent(subagent_id: &str) -> Self {
+        Self {
+            prompt_cache_key: normalize_cache_key("entropy:sub:", subagent_id),
+            local_slot: Some(SUBAGENT_CACHE_SLOT),
+        }
+    }
+}
+
+fn normalize_cache_key(prefix: &str, raw_id: &str) -> Option<String> {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let full = format!("{prefix}{trimmed}");
+    if full.len() <= MAX_PROMPT_CACHE_KEY_LEN {
+        Some(full)
+    } else {
+        let mut end = MAX_PROMPT_CACHE_KEY_LEN;
+        while end > 0 && !full.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(full[..end].to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalCacheSupport {
+    Full,
+    PromptOnly,
+    None,
+}
+
+fn local_cache_table() -> &'static Mutex<HashMap<String, LocalCacheSupport>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, LocalCacheSupport>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn local_cache_support(url: &str) -> LocalCacheSupport {
+    local_cache_table()
+        .lock()
+        .unwrap()
+        .get(url)
+        .copied()
+        .unwrap_or(LocalCacheSupport::Full)
+}
+
+fn set_local_cache_support(url: &str, support: LocalCacheSupport) {
+    local_cache_table()
+        .lock()
+        .unwrap()
+        .insert(url.to_string(), support);
+}
+
+fn is_openai_api_url(url: &str) -> bool {
+    let trimmed = url.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(&trimmed);
+    let host_port = without_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host == "api.openai.com" || host.ends_with(".openai.com")
+}
+
+/// Applies provider-appropriate KV-cache / prompt-cache hints onto an outgoing streaming request body.
+pub fn apply_cache_hints(
+    body: &mut Value,
+    endpoint: &ModelEndpoint,
+    wire: WireProtocol,
+    hint: Option<&CacheHint>,
+) {
+    let local = is_local_url(&endpoint.completions_url);
+    match wire {
+        WireProtocol::OpenAiCompletions => {
+            if local {
+                match local_cache_support(&endpoint.completions_url) {
+                    LocalCacheSupport::Full => {
+                        body["cache_prompt"] = json!(true);
+                        if let Some(slot) = hint.and_then(|h| h.local_slot) {
+                            body["id_slot"] = json!(slot);
+                        }
+                    }
+                    LocalCacheSupport::PromptOnly => {
+                        body["cache_prompt"] = json!(true);
+                    }
+                    LocalCacheSupport::None => {}
+                }
+            } else if is_openai_api_url(&endpoint.completions_url)
+                && let Some(key) = hint
+                    .and_then(|h| h.prompt_cache_key.as_deref())
+                    .filter(|k| !k.is_empty())
+            {
+                body["prompt_cache_key"] = json!(key);
+            }
+        }
+        WireProtocol::OpenAiResponses => {
+            if !local
+                && let Some(key) = hint
+                    .and_then(|h| h.prompt_cache_key.as_deref())
+                    .filter(|k| !k.is_empty())
+            {
+                body["prompt_cache_key"] = json!(key);
+            }
+        }
+        WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi => {}
+    }
+}
 
 /// Streaming callback receiving `(content_so_far, reasoning_so_far)` periodically during generation.
 pub type DeltaCallback<'a> = &'a mut (dyn FnMut(&str, &str) + Send);
@@ -121,11 +266,41 @@ pub async fn stream_chat_with_options(
     tools: &[Value],
     delta_every: Duration,
     options: StreamOptions,
+    on_delta: Option<DeltaCallback<'_>>,
+    on_retry: Option<RetryCallback<'_>>,
+) -> anyhow::Result<StreamReply> {
+    stream_chat_with_cache(
+        client,
+        endpoint,
+        system_prompt,
+        messages,
+        tools,
+        delta_every,
+        options,
+        None,
+        on_delta,
+        on_retry,
+    )
+    .await
+}
+
+/// Streams a chat turn with explicit KV-cache / prompt-cache affinity hints (`CacheHint`),
+/// configurable retry/backoff, per-chunk idle timeout, and local tool-call repair.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_chat_with_cache(
+    client: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    delta_every: Duration,
+    options: StreamOptions,
+    cache_hint: Option<&CacheHint>,
     mut on_delta: Option<DeltaCallback<'_>>,
     on_retry: Option<RetryCallback<'_>>,
 ) -> anyhow::Result<StreamReply> {
     let wire = endpoint.wire_protocol();
-    let body = build_stream_request_with_effort(
+    let mut body = build_stream_request_with_effort(
         wire,
         &endpoint.model,
         system_prompt,
@@ -133,6 +308,7 @@ pub async fn stream_chat_with_options(
         tools,
         endpoint.reasoning_effort,
     );
+    apply_cache_hints(&mut body, endpoint, wire, cache_hint);
     let response =
         send_request_with_retry(client, endpoint, wire, &body, true, options, on_retry).await?;
 
@@ -263,14 +439,17 @@ pub async fn complete_text(
 ) -> anyhow::Result<String> {
     let wire = endpoint.wire_protocol();
     let mut body = build_text_request(wire, &endpoint.model, system_prompt, user_prompt, max_tokens, temperature);
-    if wire == WireProtocol::OpenAiCompletions
-        && temperature.is_some()
-        && crate::models::is_local_url(&endpoint.completions_url)
-    {
-        // Keep local thinking models snappy for short commit/PR/skill side requests without
-        // sending non-standard fields to strict cloud OpenAI-compatible gateways.
-        body["reasoning_effort"] = json!("none");
-        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    if wire == WireProtocol::OpenAiCompletions && is_local_url(&endpoint.completions_url) {
+        // Avoid evicting a cached conversation KV slot on one-shot compaction/commit/PR requests.
+        if local_cache_support(&endpoint.completions_url) != LocalCacheSupport::None {
+            body["cache_prompt"] = json!(false);
+        }
+        if temperature.is_some() {
+            // Keep local thinking models snappy for short commit/PR/skill side requests without
+            // sending non-standard fields to strict cloud OpenAI-compatible gateways.
+            body["reasoning_effort"] = json!("none");
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
     }
     let response =
         send_request_with_retry(client, endpoint, wire, &body, false, StreamOptions::default(), None)
@@ -383,9 +562,11 @@ async fn send_request_with_retry(
     mut on_retry: Option<RetryCallback<'_>>,
 ) -> anyhow::Result<reqwest::Response> {
     let url = resolve_request_url(endpoint, wire, streaming);
+    let mut outgoing: Cow<'_, Value> = Cow::Borrowed(body);
+    let mut pending_downgrade: Option<LocalCacheSupport> = None;
     let mut attempt = 0usize;
     loop {
-        let mut req = client.post(&url).json(body);
+        let mut req = client.post(&url).json(outgoing.as_ref());
         let key = endpoint.api_key.trim();
         match wire {
             WireProtocol::AnthropicMessages => {
@@ -406,7 +587,12 @@ async fn send_request_with_retry(
             }
         }
         match req.send().await {
-            Ok(response) if response.status().is_success() => return Ok(response),
+            Ok(response) if response.status().is_success() => {
+                if let Some(level) = pending_downgrade {
+                    set_local_cache_support(&endpoint.completions_url, level);
+                }
+                return Ok(response);
+            }
             Ok(response) => {
                 let status = response.status();
                 let retry_after = parse_retry_after(response.headers());
@@ -420,6 +606,36 @@ async fn send_request_with_retry(
                             .map(str::to_string)
                     })
                     .unwrap_or(text);
+                // Gracefully downgrade optional KV-cache / prompt-cache hint fields if a server
+                // rejects them (e.g. single-slot `llama-server -np 1` rejecting `id_slot: 1` or
+                // strict OpenAI-compatible proxies rejecting unknown fields).
+                if matches!(status.as_u16(), 400 | 422) && !is_context_overflow_message(&message) {
+                    if wire == WireProtocol::OpenAiCompletions
+                        && is_local_url(&endpoint.completions_url)
+                    {
+                        if outgoing.get("id_slot").is_some() {
+                            if let Some(map) = outgoing.to_mut().as_object_mut() {
+                                map.remove("id_slot");
+                            }
+                            pending_downgrade = Some(LocalCacheSupport::PromptOnly);
+                            continue;
+                        }
+                        if outgoing.get("cache_prompt").is_some() {
+                            if let Some(map) = outgoing.to_mut().as_object_mut() {
+                                map.remove("cache_prompt");
+                            }
+                            pending_downgrade = Some(LocalCacheSupport::None);
+                            continue;
+                        }
+                    } else if outgoing.get("prompt_cache_key").is_some()
+                        && message.to_ascii_lowercase().contains("prompt_cache_key")
+                    {
+                        if let Some(map) = outgoing.to_mut().as_object_mut() {
+                            map.remove("prompt_cache_key");
+                        }
+                        continue;
+                    }
+                }
                 if is_transient_status(status) && attempt < options.max_retries {
                     attempt += 1;
                     let delay = retry_after.unwrap_or_else(|| retry_backoff(options.base_backoff, attempt));

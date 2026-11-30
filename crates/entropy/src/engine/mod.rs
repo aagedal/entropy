@@ -197,6 +197,13 @@ pub trait SubagentHandler: Send + Sync {
         })
     }
 
+    /// Returns `true` when multiple read-only sub-agent calls in a single batch should execute
+    /// sequentially rather than concurrently (e.g. local single-GPU `llama-server` endpoints that
+    /// share `SUBAGENT_CACHE_SLOT` and would otherwise thrash each other's KV cache).
+    fn prefers_sequential(&self) -> bool {
+        false
+    }
+
     fn run(
         &self,
         chat_id: String,

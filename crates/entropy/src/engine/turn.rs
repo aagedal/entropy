@@ -31,7 +31,11 @@ fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
         return false;
     }
     if call.name == "subagent" {
-        return cfg.subagents.is_some() && SubagentMode::from_args(&call.arguments).is_readonly();
+        return cfg
+            .subagents
+            .as_ref()
+            .is_some_and(|sub| !sub.prefers_sequential())
+            && SubagentMode::from_args(&call.arguments).is_readonly();
     }
     if matches!(call.name.as_str(), "read" | "glob" | "grep") {
         return !cfg.approvals.asks(&call.name);
@@ -214,8 +218,10 @@ pub async fn run_turn(
             &mut chat.prune_state,
         );
         if prune_report.epoch_triggered {
-            // A fresh pruning epoch shrank the outgoing prompt; discard the stale pre-prune server total.
+            // A fresh pruning epoch shrank the outgoing prompt; discard the stale pre-prune server total
+            // and invalidate cached read-dedup ranges so pruned files can always be re-read in full.
             last_reported_prompt_tokens = None;
+            cfg.workspace.clear_read_cache();
             if !sessions.is_deleted(&chat.id) {
                 let _ = cfg.store.save(chat);
             }
@@ -243,6 +249,7 @@ pub async fn run_turn(
                 plan.read_files,
                 plan.modified_files,
             );
+            cfg.workspace.clear_read_cache();
             if !sessions.is_deleted(&chat.id) {
                 cfg.store.save(chat)?;
             }
@@ -294,8 +301,9 @@ pub async fn run_turn(
                         ),
                     });
                 };
+                let cache_hint = crate::wire::CacheHint::main(&chat.id);
                 let result = tokio::select! {
-                    r = crate::wire::stream_chat_with_options(
+                    r = crate::wire::stream_chat_with_cache(
                         &client,
                         &cfg.endpoint,
                         &cfg.system_prompt,
@@ -303,6 +311,7 @@ pub async fn run_turn(
                         &tools,
                         DELTA_EVERY,
                         crate::wire::StreamOptions::default(),
+                        Some(&cache_hint),
                         Some(&mut emit_delta),
                         Some(&mut emit_retry),
                     ) => r,
@@ -319,6 +328,7 @@ pub async fn run_turn(
                             &mut chat.prune_state,
                         );
                         if pruned > 0 {
+                            cfg.workspace.clear_read_cache();
                             if !sessions.is_deleted(&chat.id) {
                                 let _ = cfg.store.save(chat);
                             }
@@ -365,6 +375,7 @@ pub async fn run_turn(
                                 plan.read_files,
                                 plan.modified_files,
                             );
+                            cfg.workspace.clear_read_cache();
                             if !sessions.is_deleted(&chat.id) {
                                 let _ = cfg.store.save(chat);
                             }

@@ -16,6 +16,7 @@ Every LLM request passes through [`proxy.py`](proxy.py) on `127.0.0.1` and recor
 2. **`S2-multi-read-explore`**: Multi-file codebase trace (5–10 tool calls) — measures cumulative prompt growth and KV/prompt cache reuse.
 3. **`S3-long-context-pressure`**: Broad survey across `crates/entropy/src/` — stresses output offloading and Stage 1 pruning.
 4. **`S4-multi-turn-fix`**: Multi-turn edit & debug scenario running in an isolated temporary copy of the repository with two seeded bugs in `crates/entropy/src/context.rs` — harnesses run `cargo test`, inspect the failures, apply targeted fixes + a new regression unit test, re-run tests, and are verified automatically (`PASS`/`FAIL`) without dirtying the working checkout.
+5. **`S5-compaction-retention`**: Tight-window (`16k` context override) cross-file retention audit across 5 core source files in `crates/entropy/src/` — exercises Stage 1 pruning / Stage 2 compaction and automatically verifies that all 5 exact ground-truth constants survive into the final summary (`PASS`/`FAIL`).
 
 ## Quick Start
 

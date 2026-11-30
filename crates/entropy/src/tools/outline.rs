@@ -6,16 +6,59 @@
 
 use std::path::Path;
 
+/// Returns `true` when `path` has a file extension supported by [`heuristic_outline`].
+pub(super) fn supports_outline(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mts"
+            | "cts"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "pyi"
+            | "go"
+            | "md"
+            | "markdown"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hpp"
+    )
+}
+
 /// Builds a compact structural outline of `text` for `path`, capped to `byte_budget`.
 /// Returns `None` when no structural declarations are recognized (e.g. plain data/text files).
 pub(super) fn heuristic_outline(path: &Path, text: &str, byte_budget: usize) -> Option<String> {
+    heuristic_outline_after(path, text, 0, byte_budget)
+}
+
+/// Builds a compact structural outline restricted to declarations strictly after `after_line`
+/// (1-based), capped to `byte_budget`. Used to append jump hints onto budget-truncated `read`
+/// outputs without duplicating symbols already shown in the returned slice.
+pub(super) fn heuristic_outline_after(
+    path: &Path,
+    text: &str,
+    after_line: usize,
+    byte_budget: usize,
+) -> Option<String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let entries = match ext.as_str() {
+    let entries: Vec<(usize, usize, String)> = match ext.as_str() {
         "rs" => outline_rust(text),
         "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => outline_js_ts(text),
         "py" | "pyi" => outline_python(text),
@@ -23,7 +66,10 @@ pub(super) fn heuristic_outline(path: &Path, text: &str, byte_budget: usize) -> 
         "md" | "markdown" => outline_markdown(text),
         "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => outline_c_cpp(text),
         _ => return None,
-    };
+    }
+    .into_iter()
+    .filter(|(line_no, _, _)| *line_no > after_line)
+    .collect();
 
     if entries.is_empty() {
         return None;

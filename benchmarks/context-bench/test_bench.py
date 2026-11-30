@@ -204,6 +204,64 @@ class ContextBenchTests(unittest.TestCase):
             self.assertIn("| Verified |", md)
             self.assertIn("| PASS |", md)
 
+    def test_s5_compaction_retention_verifier_and_cache_slot_telemetry(self) -> None:
+        # 1. Proxy payload analysis records cache_prompt, id_slot, prompt_cache_key, and read dedup stubs.
+        local_body = {
+            "model": "qwen3.8-27b",
+            "stream": True,
+            "cache_prompt": True,
+            "id_slot": 1,
+            "messages": [
+                {"role": "system", "content": "You are a sub-agent."},
+                {
+                    "role": "tool",
+                    "content": "[src/lib.rs — lines 1–60 of 60 unchanged since earlier read in this session; refer to the earlier output above.]",
+                },
+            ],
+            "tools": [],
+        }
+        meta = proxy.analyze_request_payload("openai-completions", local_body, 256)
+        self.assertIs(meta["cache_prompt"], True)
+        self.assertEqual(meta["id_slot"], 1)
+        self.assertTrue(meta["has_dedup_stubs"])
+
+        summary = run_bench.summarize_trace(
+            [
+                {"model": "qwen3.8-27b", "prompt_tokens": 900, "completion_tokens": 50, "cached_tokens": 0, "id_slot": 0, "has_dedup_stubs": False},
+                {"model": "qwen3.8-27b", "prompt_tokens": 1200, "completion_tokens": 80, "cached_tokens": 800, "id_slot": 1, "has_dedup_stubs": True},
+            ],
+            harness="entropy",
+            scenario="S5-compaction-retention",
+        )
+        self.assertEqual(summary["distinct_slots"], [0, 1])
+        self.assertEqual(summary["subagent_steps"], 1)
+        self.assertEqual(summary["dedup_stub_steps"], 1)
+
+        # 2. S5 JSONL and plain-text verification checks all 5 exact constants.
+        good_jsonl = json.dumps(
+            {
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": (
+                        "- `MAX_STEPS = 60`\n"
+                        "- `MAX_SUBAGENT_STEPS = 12`\n"
+                        "- `DEFAULT_STREAM_IDLE_TIMEOUT = 180` seconds\n"
+                        "- `MAX_READ_LINES = 2,000`\n"
+                        "- `LAZY_MCP_THRESHOLD = 5`\n"
+                    ),
+                },
+            }
+        )
+        ok, note = run_bench.verify_s5_output("entropy", good_jsonl)
+        self.assertTrue(ok, note)
+
+        bad_text = "MAX_STEPS = 60\nMAX_SUBAGENT_STEPS = 99\n"
+        ok2, note2 = run_bench.verify_s5_output("pi", bad_text)
+        self.assertFalse(ok2)
+        self.assertIn("MAX_SUBAGENT_STEPS", note2)
+        self.assertIn("LAZY_MCP_THRESHOLD", note2)
+
 
 if __name__ == "__main__":
     unittest.main()

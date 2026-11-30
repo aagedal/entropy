@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -69,7 +70,78 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             "then summarize your fix briefly."
         ),
     },
+    "S5-compaction-retention": {
+        "title": "Tight-window compaction & fact retention audit (16k ctx)",
+        "writable": False,
+        "context_window_override": 16384,
+        "prompt": (
+            "Read these five files in `crates/entropy/src/` and verify the exact numeric value of each "
+            "constant plus a 1-sentence role summary of the file: "
+            "1) `crates/entropy/src/engine/mod.rs` -> `MAX_STEPS`, "
+            "2) `crates/entropy/src/subagent.rs` -> `MAX_SUBAGENT_STEPS`, "
+            "3) `crates/entropy/src/wire/mod.rs` -> `DEFAULT_STREAM_IDLE_TIMEOUT` (seconds), "
+            "4) `crates/entropy/src/tools/workspace.rs` -> `MAX_READ_LINES`, "
+            "5) `crates/entropy/src/mcp.rs` -> `LAZY_MCP_THRESHOLD`. "
+            "Output a concise 5-bullet list with exact `CONSTANT = VALUE` pairs."
+        ),
+    },
 }
+
+S5_EXPECTED_FACTS: list[tuple[str, str]] = [
+    ("MAX_STEPS", r"\b60\b"),
+    ("MAX_SUBAGENT_STEPS", r"\b12\b"),
+    ("DEFAULT_STREAM_IDLE_TIMEOUT", r"\b180\b"),
+    ("MAX_READ_LINES", r"\b2,?000\b"),
+    ("LAZY_MCP_THRESHOLD", r"\b5\b"),
+]
+
+
+def extract_final_text_for_verify(harness: str, raw_stdout: str) -> str:
+    """Extracts the final assistant text from JSONL / stream-json outputs when applicable."""
+    if harness == "entropy":
+        last_msg = ""
+        for line in raw_stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("type") == "message":
+                msg = ev.get("message") or {}
+                if msg.get("role") == "assistant" and isinstance(msg.get("content"), str) and msg["content"].strip():
+                    last_msg = msg["content"]
+        if last_msg:
+            return last_msg
+    elif harness == "claude":
+        last_msg = ""
+        for line in raw_stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("type") == "result" and isinstance(ev.get("result"), str) and ev["result"].strip():
+                last_msg = ev["result"]
+        if last_msg:
+            return last_msg
+    return raw_stdout
+
+
+def verify_s5_output(harness: str, raw_stdout: str) -> tuple[bool, str]:
+    """Verifies that all 5 ground-truth constants were accurately retained in the final answer."""
+    text = extract_final_text_for_verify(harness, raw_stdout)
+    missing: list[str] = []
+    for symbol, val_pat in S5_EXPECTED_FACTS:
+        pattern = re.compile(rf"{re.escape(symbol)}[^\n]{{0,120}}{val_pat}", re.IGNORECASE)
+        if not pattern.search(text):
+            missing.append(symbol)
+    if missing:
+        return False, f"missing/wrong: {', '.join(missing)}"
+    return True, "pass (5/5 constants retained)"
 
 
 def prepare_s4_workspace(src_repo: Path, dst_dir: Path) -> Path:
@@ -195,6 +267,9 @@ def summarize_trace(
             "system_chars": 0,
             "pruned_steps": 0,
             "compacted_steps": 0,
+            "dedup_stub_steps": 0,
+            "distinct_slots": [],
+            "subagent_steps": 0,
             "verified": verified,
             "verify_note": verify_note,
             "exit_code": exit_code,
@@ -208,6 +283,9 @@ def summarize_trace(
     write_list = [int(r.get("cache_write_tokens") or 0) for r in records]
     pruned_steps = sum(1 for r in records if r.get("has_pruned_stubs"))
     compacted_steps = sum(1 for r in records if r.get("has_compaction"))
+    dedup_stub_steps = sum(1 for r in records if r.get("has_dedup_stubs"))
+    slots = sorted({int(r["id_slot"]) for r in records if isinstance(r.get("id_slot"), int)})
+    subagent_steps = sum(1 for r in records if r.get("id_slot") == 1)
 
     cum_prompt = sum(prompt_list)
     cum_cached = sum(cached_list)
@@ -235,6 +313,9 @@ def summarize_trace(
         "system_chars": int(first.get("system_chars") or 0),
         "pruned_steps": pruned_steps,
         "compacted_steps": compacted_steps,
+        "dedup_stub_steps": dedup_stub_steps,
+        "distinct_slots": slots,
+        "subagent_steps": subagent_steps,
         "verified": verified,
         "verify_note": verify_note,
         "exit_code": exit_code,
@@ -579,6 +660,12 @@ def run_one(
     scen_meta = SCENARIOS[scenario]
     prompt = str(scen_meta["prompt"])
     writable = bool(scen_meta.get("writable", False))
+    ctx_override = scen_meta.get("context_window_override")
+    effective_ctx = (
+        min(context_window, int(ctx_override))
+        if context_window and ctx_override
+        else (int(ctx_override) if ctx_override else context_window)
+    )
     cargo_target_dir = (
         (repo / "target").resolve()
         if (repo / "target").is_dir()
@@ -589,6 +676,7 @@ def run_one(
     verify_note = ""
     exit_code = 0
     elapsed_s = 0.0
+    stdout_text = ""
     t0 = time.monotonic()
     try:
         with tempfile.TemporaryDirectory(prefix=f"entropy-bench-{harness}-") as tmp:
@@ -609,7 +697,7 @@ def run_one(
                 max_steps,
                 temp_dir=tmp_path,
                 writable=writable,
-                context_window=context_window,
+                context_window=effective_ctx,
                 cargo_target_dir=cargo_target_dir if writable else None,
             )
             try:
@@ -623,10 +711,11 @@ def run_one(
                 )
                 elapsed_s = time.monotonic() - t0
                 exit_code = proc.returncode
+                stdout_text = proc.stdout or ""
                 out_txt_dir = out_dir / "outputs"
                 out_txt_dir.mkdir(parents=True, exist_ok=True)
                 (out_txt_dir / f"{harness}__{scenario}.txt").write_text(
-                    proc.stdout or "", encoding="utf-8"
+                    stdout_text, encoding="utf-8"
                 )
                 if proc.returncode != 0:
                     sys.stderr.write(
@@ -636,7 +725,7 @@ def run_one(
                 elapsed_s = time.monotonic() - t0
                 exit_code = 124
                 verify_note = f"timeout ({timeout_s}s)"
-                if scenario == "S4-multi-turn-fix":
+                if scenario in ("S4-multi-turn-fix", "S5-compaction-retention"):
                     verified = False
                 out_txt_dir = out_dir / "outputs"
                 out_txt_dir.mkdir(parents=True, exist_ok=True)
@@ -647,6 +736,8 @@ def run_one(
                 sys.stderr.write(f"[warn] {harness}/{scenario} timed out after {elapsed_s:.1f}s\n")
             if scenario == "S4-multi-turn-fix" and not mock and exit_code != 124:
                 verified, verify_note = verify_s4_workspace(work_repo, cargo_target_dir)
+            elif scenario == "S5-compaction-retention" and not mock and exit_code != 124:
+                verified, verify_note = verify_s5_output(harness, stdout_text)
     finally:
         server.shutdown()
         server.server_close()
