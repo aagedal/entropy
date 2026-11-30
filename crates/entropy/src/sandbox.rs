@@ -299,11 +299,15 @@ fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
     let Some(home) = home_dir else {
         return false;
     };
+    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let canon_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    if path == home || canon_path == canon_home {
+        return true;
+    }
     for rel in SENSITIVE_HOME_RELPATHS {
         let target = home.join(rel);
-        let canon_target = std::fs::canonicalize(&target).unwrap_or(target);
-        if path.starts_with(&canon_target) || path == canon_home {
+        let canon_target = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        if path.starts_with(&target) || canon_path.starts_with(&canon_target) {
             return true;
         }
     }
@@ -564,9 +568,24 @@ mod tests {
 
         let sbpl = build_macos_seatbelt_profile_with_extras(&ws, Some(&dir), &dir, false, &extras);
         assert!(sbpl.contains(&format!("(subpath \"{}\")", cargo_cache.display())), "{sbpl}");
-        // `.ssh` must never appear in allow file-write* even if explicitly passed.
+        // `.ssh` must never appear in allow file-write* even if explicitly passed or aliased via symlink.
         let write_section = sbpl.split("(allow file-write*").nth(1).unwrap();
         assert!(!write_section.contains(".ssh"), "sensitive dir leaked into write rules:\n{write_section}");
+
+        #[cfg(unix)]
+        {
+            let link_to_ssh = dir.join("cache-link");
+            std::os::unix::fs::symlink(&ssh_dir, &link_to_ssh).unwrap();
+            let sbpl_link = build_macos_seatbelt_profile_with_extras(
+                &ws,
+                Some(&dir),
+                &dir,
+                false,
+                std::slice::from_ref(&link_to_ssh),
+            );
+            let write_sec_link = sbpl_link.split("(allow file-write*").nth(1).unwrap();
+            assert!(!write_sec_link.contains("cache-link"), "symlink to .ssh leaked into write rules:\n{write_sec_link}");
+        }
 
         let bwrap = build_linux_bwrap_args_with_extras(&ws, Some(&dir), "/bin/sh", "cargo test", false, &extras);
         let cargo_str = cargo_cache.display().to_string();
