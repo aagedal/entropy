@@ -70,7 +70,9 @@ pub enum ReplayPolicy {
 /// `SubagentMode::from_args(args).is_readonly()` to allow replaying `read_only` sub-agents.
 pub fn replay_policy(name: &str) -> ReplayPolicy {
     match name {
-        "read" | "glob" | "grep" | "mcp_discover" => ReplayPolicy::Safe,
+        "read" | "glob" | "grep" | "mcp_discover" | "mcp_resource" | "mcp_prompt" => {
+            ReplayPolicy::Safe
+        }
         _ => ReplayPolicy::Unsafe,
     }
 }

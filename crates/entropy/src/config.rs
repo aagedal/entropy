@@ -173,6 +173,51 @@ impl SubagentConfig {
     }
 }
 
+/// Optional OAuth 2.0 client-credentials authentication for remote Streamable HTTP MCP servers
+/// (`[mcp.<name>.oauth]` in `config.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthConfig {
+    /// OAuth 2.0 token endpoint URL (e.g. `"https://auth.example.com/oauth/token"`).
+    pub token_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Environment variable holding the OAuth client ID (safe to commit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// Environment variable holding the OAuth client secret (safe to commit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_env: Option<String>,
+    /// Optional OAuth scopes requested during client-credentials token exchange.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Optional target audience parameter (required by Auth0 / OIDC providers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+}
+
+impl McpOAuthConfig {
+    pub fn resolved_client_id(&self) -> Option<String> {
+        resolve_direct_or_env(self.client_id.as_deref(), self.client_id_env.as_deref())
+    }
+
+    pub fn resolved_client_secret(&self) -> Option<String> {
+        resolve_direct_or_env(self.client_secret.as_deref(), self.client_secret_env.as_deref())
+    }
+}
+
+fn resolve_direct_or_env(direct: Option<&str>, env_name: Option<&str>) -> Option<String> {
+    if let Some(raw) = direct.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(raw.to_string());
+    }
+    let name = env_name.map(str::trim).filter(|s| !s.is_empty())?;
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Configuration for one Model Context Protocol (MCP) server — either local stdio (`command`)
 /// or remote Streamable HTTP (`url`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +241,9 @@ pub struct McpServerConfig {
     /// Environment variable holding a bearer token for Streamable HTTP MCP servers (safe to commit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_token_env: Option<String>,
+    /// Optional OAuth 2.0 client-credentials flow for remote Streamable HTTP MCP servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuthConfig>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }

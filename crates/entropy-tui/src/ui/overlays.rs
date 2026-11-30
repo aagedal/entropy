@@ -351,7 +351,18 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 for st in &state.mcp_statuses {
                     let (mark, col) = if st.connected { ("●", OK) } else { ("✖", ERR) };
                     let detail = if st.connected {
-                        format!("{} tool(s): {}", st.tools.len(), st.tools.join(", "))
+                        let mut parts = vec![format!("{} tool(s)", st.tools.len())];
+                        if st.resources > 0 {
+                            parts.push(format!("{} resource(s)", st.resources));
+                        }
+                        if st.prompts > 0 {
+                            parts.push(format!("{} prompt(s)", st.prompts));
+                        }
+                        if st.tools.is_empty() {
+                            parts.join(" · ")
+                        } else {
+                            format!("{}: {}", parts.join(" · "), st.tools.join(", "))
+                        }
                     } else {
                         st.error.clone().unwrap_or_else(|| "disconnected".into())
                     };

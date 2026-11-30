@@ -996,6 +996,7 @@ fn parse_acp_mcp_server(item: &Value, idx: usize) -> Option<(String, McpServerCo
                 headers,
                 bearer_token: None,
                 bearer_token_env: None,
+                oauth: None,
                 enabled: true,
             },
         ));
@@ -1033,6 +1034,7 @@ fn parse_acp_mcp_server(item: &Value, idx: usize) -> Option<(String, McpServerCo
             headers: BTreeMap::new(),
             bearer_token: None,
             bearer_token_env: None,
+            oauth: None,
             enabled: true,
         },
     ))

@@ -228,7 +228,7 @@ impl SessionManager {
     }
 
     /// Enables or disables immediate session-wide auto-allow (e.g. when pressing `[a]` mid-turn).
-    /// Hard safety deny rules in [`ApprovalRules`] still apply.
+    /// Hard safety deny rules in [`crate::ApprovalRules`] still apply.
     pub fn set_auto_allow_session(&self, enabled: bool) {
         *self.session_auto_allow.lock().unwrap() = enabled;
     }
