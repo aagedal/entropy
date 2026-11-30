@@ -329,6 +329,8 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("rewind", "", "Rewind or fork from any prior user turn (Esc Esc)", false),
     ("check", "[cmd|lsp|auto|off]", "Set post-edit checker (e.g. `lsp`, `auto`, or `cargo check`)", false),
     ("sessions", "", "Browse, resume, or delete saved sessions (Ctrl+S)", false),
+    ("search", "[query]", "Full-text search across saved project sessions", false),
+    ("memory", "[add|edit|clear]", "View, add to, edit, or clear .entropy/MEMORY.md", false),
     ("continue", "", "Resume an interrupted turn (replays safe read-only calls)", false),
     ("new", "", "Start a fresh session", false),
     ("fork", "", "Branch the current chat into a new session", false),
@@ -385,6 +387,13 @@ const REVIEW_OPTIONS: &[(&str, &str)] = &[
     ("staged", "Review staged index changes (`git diff --cached`)"),
     ("HEAD~1", "Review the latest commit (`HEAD~1...HEAD`)"),
     ("main", "Review current branch against `main` (`main...HEAD`)"),
+];
+
+const MEMORY_OPTIONS: &[(&str, &str, bool)] = &[
+    ("show", "Display current .entropy/MEMORY.md and token usage", false),
+    ("add", "Append a compact note to .entropy/MEMORY.md", true),
+    ("edit", "Open .entropy/MEMORY.md in $EDITOR", false),
+    ("clear", "Delete .entropy/MEMORY.md (0 prompt tokens)", false),
 ];
 
 impl AppState {
@@ -535,6 +544,28 @@ impl AppState {
                             description: (*desc).to_string(),
                             badge: Some("Review".into()),
                             needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "memory" | "mem" => {
+                    // Stop suggesting once the user is already typing a note after `/memory add `.
+                    if arg_q.starts_with("add ") {
+                        return Vec::new();
+                    }
+                    return MEMORY_OPTIONS
+                        .iter()
+                        .filter(|(opt, _, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc, needs_more)| SlashSuggestion {
+                            insert: if *needs_more {
+                                format!("/memory {opt} ")
+                            } else {
+                                format!("/memory {opt}")
+                            },
+                            label: format!("/memory {opt}"),
+                            arg_hint: if *needs_more { "<note>".into() } else { String::new() },
+                            description: (*desc).to_string(),
+                            badge: Some("Memory".into()),
+                            needs_more_input: *needs_more,
                         })
                         .collect();
                 }

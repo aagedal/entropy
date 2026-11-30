@@ -42,8 +42,8 @@ pub use attachments::{
     encode_tool_image_result,
 };
 pub use chat::{
-    Chat, ChatStore, ChatSummary, Compaction, DanglingToolCall, ReconcileReport, SubagentMeta,
-    interrupted_tool_receipt, project_id_for_path, user_message_title_source,
+    Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, DanglingToolCall, ReconcileReport,
+    SubagentMeta, interrupted_tool_receipt, project_id_for_path, user_message_title_source,
 };
 pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
 pub use config::{
@@ -78,7 +78,10 @@ pub use models::{
     find_provider_by_url, find_provider_preset, format_usd, infer_context_window, is_local_url,
     normalize_base_url,
 };
-pub use prompt::PromptConfig;
+pub use prompt::{
+    MAX_MEMORY_CHARS, PROJECT_MEMORY_FILE, PromptConfig, append_project_memory,
+    clear_project_memory, load_project_memory, project_memory_path,
+};
 pub use sandbox::{
     LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
     build_linux_landlock_policy, expand_sandbox_path,

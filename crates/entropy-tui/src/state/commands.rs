@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use entropy::{
-    ApprovalPolicy, ContextBudget, EntropyConfig, LspManager, ModelInfo, ReasoningEffort,
-    SandboxMode, SandboxedShellRunner, context, format_usd, skills,
+    ApprovalPolicy, ContextBudget, EntropyConfig, LspManager, MAX_MEMORY_CHARS, ModelInfo,
+    PROJECT_MEMORY_FILE, ReasoningEffort, SandboxMode, SandboxedShellRunner, append_project_memory,
+    clear_project_memory, context, format_usd, load_project_memory, project_memory_path, skills,
 };
 use serde_json::json;
 
@@ -79,6 +80,14 @@ impl AppState {
         prompt_cfg.skills = self.skills.clone();
         let system_val = json!({ "role": "system", "content": entropy::prompt::build(&prompt_cfg) });
         let sys_toks = context::estimate_value_tokens(&system_val);
+        let mem_note = load_project_memory(&self.workspace_root)
+            .map(|m| {
+                format!(
+                    " (incl. memory ~{})",
+                    context::estimate_value_tokens(&serde_json::Value::String(m))
+                )
+            })
+            .unwrap_or_default();
         let msg_toks: u64 = active.iter().map(context::estimate_value_tokens).sum();
         let tool_toks: u64 = if self.plan_mode { 360 } else { 620 }
             + self.mcp_manager.as_ref().map_or(0, |m| {
@@ -210,7 +219,7 @@ impl AppState {
         format!(
             "Context: ~{used}/{} tok ({pct}%) · mode: {mode} · think: {} · sandbox: {}{profile_note}\n\
              Endpoint: {} ({} · {}) · model: {}{subagent_line}\n\
-             Breakdown: system ~{sys_toks} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}{cache_line}{telemetry_line}\n\
+             Breakdown: system ~{sys_toks}{mem_note} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}{cache_line}{telemetry_line}\n\
              Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%) · history: {compacted}{prune_note}",
             budget.context_window,
             self.connection.reasoning_effort.config_value(),
@@ -387,6 +396,98 @@ impl AppState {
             "sessions" | "history" | "resume" => {
                 self.open_sessions_overlay();
                 CommandAction::None
+            }
+            "search" | "find" => {
+                self.open_search_overlay(rest);
+                CommandAction::None
+            }
+            "memory" | "mem" => {
+                let (sub, arg) = match rest.split_once(char::is_whitespace) {
+                    Some((s, a)) => (s.trim().to_ascii_lowercase(), a.trim()),
+                    None => (rest.trim().to_ascii_lowercase(), ""),
+                };
+                match sub.as_str() {
+                    "" | "show" => {
+                        if let Some(mem) = load_project_memory(&self.workspace_root) {
+                            let raw_len = std::fs::read_to_string(project_memory_path(&self.workspace_root))
+                                .map(|s| s.trim().len())
+                                .unwrap_or(mem.len());
+                            let toks = context::estimate_value_tokens(&serde_json::Value::String(mem.clone()));
+                            let cap_note = if raw_len > MAX_MEMORY_CHARS {
+                                format!(" (capped at {MAX_MEMORY_CHARS} chars)")
+                            } else {
+                                format!(" / {MAX_MEMORY_CHARS} chars")
+                            };
+                            self.push_notice(
+                                format!(
+                                    "Project memory ({PROJECT_MEMORY_FILE} · {raw_len}{cap_note}, ~{toks} tok):\n{mem}"
+                                ),
+                                false,
+                            );
+                        } else {
+                            self.push_notice(
+                                format!(
+                                    "No project memory yet ({PROJECT_MEMORY_FILE} absent — 0 prompt tokens).\n\
+                                     Use `/memory add <note>` to save a compact project fact or `/memory edit` to open in $EDITOR."
+                                ),
+                                false,
+                            );
+                        }
+                        CommandAction::None
+                    }
+                    "add" => {
+                        if arg.is_empty() {
+                            self.push_notice("Usage: `/memory add <note>`.", true);
+                            return CommandAction::None;
+                        }
+                        match append_project_memory(&self.workspace_root, arg) {
+                            Ok((path, true)) => {
+                                let toks = load_project_memory(&self.workspace_root)
+                                    .map(|m| context::estimate_value_tokens(&serde_json::Value::String(m)))
+                                    .unwrap_or(0);
+                                self.push_notice(
+                                    format!(
+                                        "Saved note to {} (~{toks} tok injected into system prompt).",
+                                        path.display()
+                                    ),
+                                    false,
+                                );
+                            }
+                            Ok((_, false)) => {
+                                self.push_notice(
+                                    format!("Note already exists in {PROJECT_MEMORY_FILE}."),
+                                    false,
+                                );
+                            }
+                            Err(e) => {
+                                self.push_notice(format!("Couldn't update memory: {e:#}"), true);
+                            }
+                        }
+                        CommandAction::None
+                    }
+                    "edit" => CommandAction::EditMemory,
+                    "clear" | "reset" => {
+                        match clear_project_memory(&self.workspace_root) {
+                            Ok(true) => self.push_notice(
+                                format!("Cleared {PROJECT_MEMORY_FILE} (0 prompt tokens)."),
+                                false,
+                            ),
+                            Ok(false) => self.push_notice(
+                                format!("{PROJECT_MEMORY_FILE} is already empty."),
+                                false,
+                            ),
+                            Err(e) => self.push_notice(format!("Couldn't clear memory: {e:#}"), true),
+                        }
+                        CommandAction::None
+                    }
+                    _ => {
+                        self.push_notice(
+                            "Usage: `/memory [show | add <note> | edit | clear]`.",
+                            true,
+                        );
+                        CommandAction::None
+                    }
+                }
             }
             "continue" => {
                 if self.busy {

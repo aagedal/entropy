@@ -10,12 +10,88 @@ use crate::tools::{WorkspaceFolder, clip};
 
 /// Maximum characters of a project instruction file injected into the prompt.
 const MAX_INSTRUCTIONS: usize = 8_000;
+/// Relative path of the compact persistent project memory file.
+pub const PROJECT_MEMORY_FILE: &str = ".entropy/MEMORY.md";
+/// Hard character cap for `.entropy/MEMORY.md` injected into the system prompt (~750 tokens)
+/// so persistent project memory stays crisp on 16k–64k local context windows.
+pub const MAX_MEMORY_CHARS: usize = 3_000;
 /// Files a project can leave instructions for agents in; first found wins.
 const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 /// Optional full-prompt override locations (first found replaces default base prompt).
 const SYSTEM_OVERRIDE_FILES: &[&str] = &[".entropy/SYSTEM.md", ".pi/SYSTEM.md"];
 /// Optional prompt-append locations (first found appends to the prompt).
 const SYSTEM_APPEND_FILES: &[&str] = &[".entropy/APPEND_SYSTEM.md", ".pi/APPEND_SYSTEM.md"];
+
+/// Returns the canonical path to a project's `.entropy/MEMORY.md` file.
+pub fn project_memory_path(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(PROJECT_MEMORY_FILE)
+}
+
+/// Loads and caps `.entropy/MEMORY.md` when present and non-empty (`None` adds 0 tokens).
+pub fn load_project_memory(workspace_root: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(project_memory_path(workspace_root)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(clip(trimmed, MAX_MEMORY_CHARS))
+}
+
+/// Appends a single bullet note to `.entropy/MEMORY.md` (creating `.entropy/` if needed and
+/// skipping case-insensitive duplicates). Returns `(path, added)`.
+pub fn append_project_memory(workspace_root: &Path, note: &str) -> anyhow::Result<(PathBuf, bool)> {
+    let raw = note.trim();
+    let stripped = raw
+        .strip_prefix("- ")
+        .or_else(|| raw.strip_prefix("* "))
+        .or_else(|| raw.strip_prefix("• "))
+        .unwrap_or(raw);
+    let cleaned: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    anyhow::ensure!(!cleaned.is_empty(), "memory note cannot be empty");
+    let path = project_memory_path(workspace_root);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let bullet = format!("- {cleaned}");
+    let cleaned_lower = cleaned.to_ascii_lowercase();
+    let is_duplicate = existing.lines().any(|line| {
+        let trimmed = line.trim();
+        let body = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+            .unwrap_or(trimmed);
+        let normalized: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        normalized.to_ascii_lowercase() == cleaned_lower
+    });
+    if is_duplicate {
+        return Ok((path, false));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut updated = existing;
+    if updated.trim().is_empty() {
+        updated = format!("# Project Memory\n\n{bullet}\n");
+    } else {
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&bullet);
+        updated.push('\n');
+    }
+    std::fs::write(&path, updated)?;
+    Ok((path, true))
+}
+
+/// Removes `.entropy/MEMORY.md` if present. Returns `true` when a file was deleted.
+pub fn clear_project_memory(workspace_root: &Path) -> anyhow::Result<bool> {
+    let path = project_memory_path(workspace_root);
+    if path.exists() {
+        std::fs::remove_file(&path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
 
 /// Configuration for building the harness system prompt.
 #[derive(Debug, Clone)]
@@ -157,6 +233,7 @@ pub fn build(cfg: &PromptConfig) -> String {
     }
 
     append_project_instructions(&cfg.main_folder, &mut prompt);
+    append_project_memory_section(&cfg.main_folder, &mut prompt);
 
     if !cfg.skills.is_empty() {
         let index = format_skill_index(&cfg.skills, &cfg.main_folder);
@@ -187,6 +264,14 @@ fn append_project_instructions(main: &Path, prompt: &mut String) {
                 break;
             }
         }
+    }
+}
+
+fn append_project_memory_section(main: &Path, prompt: &mut String) {
+    if let Some(memory) = load_project_memory(main) {
+        prompt.push_str(&format!(
+            "\nProject memory ({PROJECT_MEMORY_FILE}):\n\n{memory}\n"
+        ));
     }
 }
 
@@ -263,5 +348,42 @@ mod tests {
         assert!(!with_skills.contains("full body omitted from index"), "skill body must stay lazy:\n{with_skills}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_memory_is_zero_overhead_when_absent_and_capped_when_present() {
+        let root = std::env::temp_dir().join(format!("entropy-memory-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let cfg = PromptConfig::new("Demo", root.clone());
+        let baseline = build(&cfg);
+        assert!(!baseline.contains("Project memory"));
+        assert!(load_project_memory(&root).is_none());
+
+        // Append creates `.entropy/MEMORY.md`, normalizes whitespace, and deduplicates.
+        assert!(append_project_memory(&root, "Use `cargo test --workspace`").unwrap().1);
+        assert!(!append_project_memory(&root, "use   `cargo test --workspace`").unwrap().1);
+        assert!(append_project_memory(&root, "- Keep base prompt under 1000 tokens").unwrap().1);
+
+        let with_mem = build(&cfg);
+        assert!(with_mem.contains("Project memory (.entropy/MEMORY.md):"));
+        assert!(with_mem.contains("- Use `cargo test --workspace`"));
+        assert!(with_mem.contains("- Keep base prompt under 1000 tokens"));
+
+        // Overlong memory is clipped to `MAX_MEMORY_CHARS`.
+        let huge = "x".repeat(MAX_MEMORY_CHARS + 500);
+        std::fs::write(project_memory_path(&root), &huge).unwrap();
+        let loaded = load_project_memory(&root).unwrap();
+        assert!(loaded.len() <= MAX_MEMORY_CHARS + 64, "loaded len {}", loaded.len());
+        assert!(loaded.len() < huge.len(), "memory should be capped below raw length");
+        assert!(loaded.contains("omitted") || loaded.contains("cut") || loaded.contains("truncated"), "{loaded}");
+
+        // Clear removes `.entropy/MEMORY.md` cleanly and returns to baseline.
+        assert!(clear_project_memory(&root).unwrap());
+        assert!(!clear_project_memory(&root).unwrap());
+        assert_eq!(build(&cfg), baseline);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
