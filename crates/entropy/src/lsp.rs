@@ -1,11 +1,12 @@
-//! Lightweight persistent stdio LSP diagnostics client for `post_edit_check`.
+//! Lightweight persistent stdio LSP client for diagnostics and symbol navigation.
 //!
 //! Keeps language servers (`rust-analyzer`, `typescript-language-server`, `pyright-langserver`,
 //! `gopls`, `clangd`, or custom `[lsp.<name>]` entries in `config.toml`) warm across turns and
-//! lazily spawns them only on the first edit to a matching file extension.
+//! lazily spawns them only on demand.
 //!
 //! Adds **zero** extra tool schemas to the prompt—diagnostics are appended cleanly to `edit` /
-//! `write` tool results through the existing batched `post_edit_check` pipeline.
+//! `write` tool results through the existing batched `post_edit_check` pipeline, and symbol
+//! outlines power `read(outline: true)` directly.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ use tokio::sync::{Mutex, Notify, oneshot, watch};
 const LSP_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default wait window for fresh `textDocument/publishDiagnostics` after an edit.
 pub const DEFAULT_LSP_DIAGNOSTIC_WAIT: Duration = Duration::from_millis(1_500);
+/// Default timeout for interactive LSP symbol/navigation queries (`documentSymbol`, `definition`, `references`).
+pub const DEFAULT_LSP_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum number of diagnostics reported per batch (errors prioritized over warnings).
 const MAX_REPORTED_DIAGNOSTICS: usize = 20;
 /// Maximum formatted character length appended to an edit tool result.
@@ -71,6 +74,31 @@ impl LspDiagnostic {
             _ => "hint",
         }
     }
+}
+
+/// Normalized symbol returned by `textDocument/documentSymbol` (supports both hierarchical
+/// `DocumentSymbol` and flat `SymbolInformation`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSymbol {
+    pub name: String,
+    pub kind: String,
+    /// 1-based start line.
+    pub start_line: u32,
+    /// 1-based end line.
+    pub end_line: u32,
+    pub detail: Option<String>,
+    pub children: Vec<LspSymbol>,
+}
+
+/// Normalized source location returned by `textDocument/definition` or `textDocument/references`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspLocation {
+    /// Workspace-relative (or absolute) path.
+    pub path: String,
+    /// 1-based line number.
+    pub line: u32,
+    /// 1-based column number.
+    pub col: u32,
 }
 
 struct DiagnosticEntry {
@@ -205,7 +233,14 @@ impl LspClient {
                     },
                     "publishDiagnostics": {
                         "relatedInformation": false
-                    }
+                    },
+                    "documentSymbol": {
+                        "hierarchicalDocumentSymbolSupport": true
+                    },
+                    "definition": {
+                        "linkSupport": true
+                    },
+                    "references": {}
                 }
             }
         });
@@ -513,6 +548,140 @@ impl LspManager {
 
         format_lsp_diagnostics(&mut collected)
     }
+
+    async fn client_and_synced_uri(
+        &self,
+        path: &Path,
+        cancel: &watch::Receiver<bool>,
+    ) -> Option<(Arc<LspClient>, String)> {
+        if !self.is_active() || *cancel.borrow() {
+            return None;
+        }
+        let ext = path.extension().and_then(|e| e.to_str())?;
+        let (server_name, cfg) = self.resolve_server_for_ext(ext)?;
+        let client = self.get_or_spawn(&server_name, &cfg).await?;
+        let (uri, _) = client.sync_file(path).await.ok()?;
+        Some((client, uri))
+    }
+
+    /// Queries `textDocument/documentSymbol` for `path`, returning normalized hierarchical or flat
+    /// symbols when an active language server supports it.
+    pub async fn document_symbols(
+        &self,
+        path: &Path,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Option<Vec<LspSymbol>> {
+        let (client, uri) = self.client_and_synced_uri(path, &cancel).await?;
+        let params = json!({ "textDocument": { "uri": uri } });
+        let resp = tokio::select! {
+            r = client.request("textDocument/documentSymbol", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok()?,
+            _ = cancel.wait_for(|s| *s) => return None,
+        };
+        let symbols = parse_document_symbols(&resp);
+        (!symbols.is_empty()).then_some(symbols)
+    }
+
+    /// Queries `textDocument/definition` at 1-based `(line, col)` in `path`.
+    pub async fn definition(
+        &self,
+        path: &Path,
+        line: u32,
+        col: u32,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Option<Vec<LspLocation>> {
+        let (client, uri) = self.client_and_synced_uri(path, &cancel).await?;
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": {
+                "line": line.saturating_sub(1),
+                "character": col.saturating_sub(1),
+            }
+        });
+        let resp = tokio::select! {
+            r = client.request("textDocument/definition", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok()?,
+            _ = cancel.wait_for(|s| *s) => return None,
+        };
+        let locs = parse_lsp_locations(&resp, &self.workspace_root);
+        (!locs.is_empty()).then_some(locs)
+    }
+
+    /// Queries `textDocument/references` at 1-based `(line, col)` in `path`.
+    pub async fn references(
+        &self,
+        path: &Path,
+        line: u32,
+        col: u32,
+        include_declaration: bool,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Option<Vec<LspLocation>> {
+        let (client, uri) = self.client_and_synced_uri(path, &cancel).await?;
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": {
+                "line": line.saturating_sub(1),
+                "character": col.saturating_sub(1),
+            },
+            "context": {
+                "includeDeclaration": include_declaration
+            }
+        });
+        let resp = tokio::select! {
+            r = client.request("textDocument/references", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok()?,
+            _ = cancel.wait_for(|s| *s) => return None,
+        };
+        let locs = parse_lsp_locations(&resp, &self.workspace_root);
+        (!locs.is_empty()).then_some(locs)
+    }
+}
+
+/// Formats normalized [`LspSymbol`]s into a compact, token-efficient indented outline capped by
+/// `byte_budget`.
+pub fn format_lsp_symbols(symbols: &[LspSymbol], byte_budget: usize) -> String {
+    fn write_rec(
+        items: &[LspSymbol],
+        depth: usize,
+        budget: usize,
+        out: &mut String,
+        omitted: &mut usize,
+    ) {
+        let indent = "  ".repeat(depth.min(4));
+        for sym in items {
+            let range = if sym.end_line > sym.start_line {
+                format!("L{}-{}", sym.start_line, sym.end_line)
+            } else {
+                format!("L{}", sym.start_line)
+            };
+            let detail = sym
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty() && d.len() <= 60)
+                .map(|d| format!(" — {d}"))
+                .unwrap_or_default();
+            let line = format!("{indent}{range} {} {}{detail}\n", sym.kind, sym.name);
+            if !out.is_empty() && out.len() + line.len() > budget {
+                *omitted += 1 + count_symbols(&sym.children);
+                continue;
+            }
+            out.push_str(&line);
+            if !sym.children.is_empty() {
+                write_rec(&sym.children, depth + 1, budget, out, omitted);
+            }
+        }
+    }
+
+    fn count_symbols(items: &[LspSymbol]) -> usize {
+        items.iter().map(|s| 1 + count_symbols(&s.children)).sum()
+    }
+
+    let mut out = String::new();
+    let mut omitted = 0usize;
+    let body_budget = byte_budget.saturating_sub(80).max(256);
+    write_rec(symbols, 0, body_budget, &mut out, &mut omitted);
+    if omitted > 0 {
+        out.push_str(&format!("… ({omitted} more symbol(s) omitted)\n"));
+    }
+    out
 }
 
 /// Built-in default stdio LSP server lookup by file extension (checks PATH via `which`-style scan).
@@ -586,6 +755,147 @@ pub fn path_to_file_uri(path: &Path) -> String {
         }
     }
     encoded
+}
+
+/// Converts a `file://` URI back into a local [`PathBuf`], decoding `%XX` sequences.
+pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(val);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let path_str = String::from_utf8(decoded).ok()?;
+    // On Windows, `file:///C:/...` has a leading slash before the drive letter.
+    #[cfg(windows)]
+    let path_str = if path_str.len() >= 3
+        && path_str.as_bytes()[0] == b'/'
+        && path_str.as_bytes()[2] == b':'
+    {
+        path_str[1..].to_string()
+    } else {
+        path_str
+    };
+    Some(PathBuf::from(path_str))
+}
+
+fn lsp_symbol_kind_label(kind: u64) -> &'static str {
+    match kind {
+        1 => "file",
+        2 => "mod",
+        3 => "namespace",
+        4 => "package",
+        5 => "class",
+        6 => "method",
+        7 => "prop",
+        8 => "field",
+        9 => "ctor",
+        10 => "enum",
+        11 => "interface",
+        12 => "fn",
+        13 => "var",
+        14 => "const",
+        15 => "str",
+        16 => "num",
+        17 => "bool",
+        18 => "array",
+        19 => "obj",
+        20 => "key",
+        21 => "null",
+        22 => "variant",
+        23 => "struct",
+        24 => "event",
+        25 => "op",
+        26 => "type",
+        _ => "sym",
+    }
+}
+
+fn parse_document_symbols(val: &Value) -> Vec<LspSymbol> {
+    fn parse_one(item: &Value) -> Option<LspSymbol> {
+        let name = item["name"].as_str()?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let kind = lsp_symbol_kind_label(item["kind"].as_u64().unwrap_or(0)).to_string();
+        let detail = item["detail"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // Hierarchical `DocumentSymbol` has `range` + optional `children`;
+        // flat `SymbolInformation` has `location.range`.
+        let range = item
+            .get("range")
+            .or_else(|| item.get("location").and_then(|l| l.get("range")))?;
+        let start_line = range["start"]["line"].as_u64().unwrap_or(0) as u32 + 1;
+        let end_line = range["end"]["line"]
+            .as_u64()
+            .unwrap_or(start_line.saturating_sub(1) as u64) as u32
+            + 1;
+        let children = item
+            .get("children")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(parse_one).collect())
+            .unwrap_or_default();
+
+        Some(LspSymbol {
+            name: name.to_string(),
+            kind,
+            start_line,
+            end_line: end_line.max(start_line),
+            detail,
+            children,
+        })
+    }
+
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter().filter_map(parse_one).collect()
+}
+
+fn parse_lsp_locations(val: &Value, workspace_root: &Path) -> Vec<LspLocation> {
+    fn parse_one(item: &Value, workspace_root: &Path) -> Option<LspLocation> {
+        // Supports both `Location` (`uri` + `range`) and `LocationLink` (`targetUri` + `targetSelectionRange`/`targetRange`).
+        let uri = item["uri"]
+            .as_str()
+            .or_else(|| item["targetUri"].as_str())?;
+        let range = item
+            .get("range")
+            .or_else(|| item.get("targetSelectionRange"))
+            .or_else(|| item.get("targetRange"))?;
+        let start = &range["start"];
+        let line = start["line"].as_u64().unwrap_or(0) as u32 + 1;
+        let col = start["character"].as_u64().unwrap_or(0) as u32 + 1;
+        let path = file_uri_to_path(uri)
+            .map(|p| display_rel_path(workspace_root, &p))
+            .unwrap_or_else(|| uri.to_string());
+        Some(LspLocation { path, line, col })
+    }
+
+    if let Some(arr) = val.as_array() {
+        arr.iter()
+            .filter_map(|item| parse_one(item, workspace_root))
+            .collect()
+    } else if val.is_object() {
+        parse_one(val, workspace_root).into_iter().collect()
+    } else {
+        Vec::new()
+    }
 }
 
 fn language_id_for_path(path: &Path) -> &'static str {
@@ -821,7 +1131,46 @@ while True:
         break
     method = msg.get("method")
     if method == "initialize":
-        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"textDocumentSync": 1}}})
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"textDocumentSync": 1, "documentSymbolProvider": True, "definitionProvider": True, "referencesProvider": True}}})
+    elif method == "textDocument/documentSymbol":
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": [
+                {
+                    "name": "Demo",
+                    "kind": 23,
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 1}},
+                    "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}},
+                    "children": [
+                        {
+                            "name": "run",
+                            "kind": 6,
+                            "detail": "fn(&self)",
+                            "range": {"start": {"line": 1, "character": 4}, "end": {"line": 2, "character": 5}},
+                            "selectionRange": {"start": {"line": 1, "character": 7}, "end": {"line": 1, "character": 10}},
+                        }
+                    ]
+                }
+            ]
+        })
+    elif method == "textDocument/definition":
+        uri = msg["params"]["textDocument"]["uri"]
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": [{"uri": uri, "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 7}}}]
+        })
+    elif method == "textDocument/references":
+        uri = msg["params"]["textDocument"]["uri"]
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": [
+                {"uri": uri, "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 7}}},
+                {"uri": uri, "range": {"start": {"line": 2, "character": 8}, "end": {"line": 2, "character": 12}}}
+            ]
+        })
     elif method in ("textDocument/didOpen", "textDocument/didChange"):
         params = msg["params"]
         uri = params["textDocument"]["uri"]
@@ -864,9 +1213,38 @@ while True:
         // 2. Fixing the file reuses the warm server (`didChange`) and clears diagnostics cleanly.
         std::fs::write(&file, "fn main() { let x: u32 = 42; }\n").unwrap();
         let diag2 = mgr
-            .diagnostics_for_paths(std::slice::from_ref(&file), cancel)
+            .diagnostics_for_paths(std::slice::from_ref(&file), cancel.clone())
             .await;
         assert!(diag2.is_none(), "expected clean diagnostics after fix, got: {diag2:?}");
+
+        // 3. Symbol outline, definition, and references reuse the same warm server.
+        let syms = mgr
+            .document_symbols(&file, cancel.clone())
+            .await
+            .expect("expected document symbols");
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].name, "Demo");
+        assert_eq!(syms[0].kind, "struct");
+        assert_eq!(syms[0].children.len(), 1);
+        assert_eq!(syms[0].children[0].name, "run");
+        let rendered = format_lsp_symbols(&syms, 4_000);
+        assert!(rendered.contains("L1-4 struct Demo"), "{rendered}");
+        assert!(rendered.contains("  L2-3 method run — fn(&self)"), "{rendered}");
+
+        let defs = mgr
+            .definition(&file, 1, 4, cancel.clone())
+            .await
+            .expect("expected definition");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].path, "demo.rs");
+        assert_eq!((defs[0].line, defs[0].col), (1, 4));
+
+        let refs = mgr
+            .references(&file, 1, 4, true, cancel)
+            .await
+            .expect("expected references");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[1].line, 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

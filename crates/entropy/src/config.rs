@@ -98,6 +98,12 @@ pub struct SubagentConfig {
     /// Optional step limit override (defaults to `MAX_SUBAGENT_STEPS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<usize>,
+    /// Optional cumulative token budget override before forcing synthesis (`0` disables the cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    /// Optional wall-clock research duration limit in seconds before forcing synthesis (`0` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_secs: Option<u64>,
 }
 
 impl SubagentConfig {
@@ -112,6 +118,8 @@ impl SubagentConfig {
             && self.context_window.is_none()
             && self.reasoning_effort.is_none()
             && self.max_steps.is_none()
+            && self.max_tokens.is_none()
+            && self.max_duration_secs.is_none()
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -155,6 +163,12 @@ impl SubagentConfig {
         }
         if other.max_steps.is_some() {
             self.max_steps = other.max_steps;
+        }
+        if other.max_tokens.is_some() {
+            self.max_tokens = other.max_tokens;
+        }
+        if other.max_duration_secs.is_some() {
+            self.max_duration_secs = other.max_duration_secs;
         }
     }
 }
@@ -276,6 +290,9 @@ pub struct EntropyConfig {
     /// Built-in OS shell sandbox mode: `"off"`, `"workspace"`, or `"workspace-net"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<String>,
+    /// Extra writable cache/build directories permitted inside the OS sandbox (e.g. `["~/.cargo", "~/.npm"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_writable_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -402,6 +419,11 @@ impl EntropyConfig {
         self.permissions.merge(other.permissions);
         if other.sandbox.is_some() {
             self.sandbox = other.sandbox;
+        }
+        for p in other.sandbox_writable_paths {
+            if !self.sandbox_writable_paths.contains(&p) {
+                self.sandbox_writable_paths.push(p);
+            }
         }
         if other.show_thinking.is_some() {
             self.show_thinking = other.show_thinking;
@@ -840,5 +862,21 @@ command = "rustfmt {{path}}"
         assert_eq!(sub_local.model, "qwen3-8b");
         assert_eq!(sub_local.context_window, 32_768);
         assert_eq!(sub_local.reasoning_effort, ReasoningEffort::Off);
+
+        // `[subagent]` token and duration overrides merge cleanly from project config.
+        let mut base = SubagentConfig {
+            max_steps: Some(10),
+            max_tokens: Some(120_000),
+            max_duration_secs: Some(150),
+            ..Default::default()
+        };
+        base.merge(SubagentConfig {
+            max_tokens: Some(80_000),
+            max_duration_secs: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(base.max_steps, Some(10));
+        assert_eq!(base.max_tokens, Some(80_000));
+        assert_eq!(base.max_duration_secs, Some(0));
     }
 }

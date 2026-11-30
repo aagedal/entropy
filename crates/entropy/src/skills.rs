@@ -190,6 +190,59 @@ pub fn delete_skill(skill: &Skill) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Maximum number of skills listed in the progressive-disclosure system prompt index.
+const MAX_INDEXED_SKILLS: usize = 20;
+/// Maximum total characters of the skill index injected into the system prompt.
+const MAX_SKILL_INDEX_CHARS: usize = 2_000;
+
+/// Formats a compact, deterministic progressive-disclosure index of discovered skills for the
+/// system prompt (~15–25 tokens per skill).
+///
+/// Returns an empty string when `skills` is empty so base prompt overhead stays zero when unused.
+pub fn format_skill_index(skills: &[Skill], workspace_root: &Path) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let canon_root = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut out = String::from("Skills (call `read` on a skill's SKILL.md only when the task matches):\n");
+    let mut shown = 0usize;
+    let total = skills.len();
+
+    for skill in skills.iter().take(MAX_INDEXED_SKILLS) {
+        let canon_path = std::fs::canonicalize(&skill.path).unwrap_or_else(|_| skill.path.clone());
+        let display_path = canon_path
+            .strip_prefix(&canon_root)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| skill.path.display().to_string());
+        let desc = truncate_skill_desc(&skill.description, 100);
+        let line = if desc.is_empty() {
+            format!("- {} ({display_path})\n", skill.name)
+        } else {
+            format!("- {}: {desc} ({display_path})\n", skill.name)
+        };
+        if shown > 0 && out.len() + line.len() > MAX_SKILL_INDEX_CHARS {
+            break;
+        }
+        out.push_str(&line);
+        shown += 1;
+    }
+
+    if total > shown {
+        out.push_str(&format!("({} more skills available via `/skills`)\n", total - shown));
+    }
+    out.trim_end().to_string()
+}
+
+fn truncate_skill_desc(raw: &str, max_chars: usize) -> String {
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= max_chars {
+        compact
+    } else {
+        let head: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
 /// Formats an activated skill and optional user message into the prompt sent to the agent.
 pub fn format_skill_prompt(skill: &Skill, user_args: &str) -> String {
     let args = user_args.trim();

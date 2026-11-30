@@ -1,6 +1,7 @@
 //! Git and GitHub CLI (`gh`) operations for Entropy: status, commit, push, PR drafting, and PR creation.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -68,6 +69,179 @@ pub struct PullRequestInfo {
 pub struct PrDraft {
     pub title: String,
     pub body: String,
+}
+
+/// Target diff scope for built-in `/review`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewTarget {
+    /// All uncommitted changes (`git diff HEAD` + untracked files).
+    Uncommitted,
+    /// Staged index changes (`git diff --cached`).
+    Staged,
+    /// Branch/commit comparison against a base ref (`git diff <base>...HEAD`).
+    Base(String),
+}
+
+/// Collected git diff payload fed into an isolated read-only review sub-agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewDiff {
+    pub label: String,
+    pub stat: String,
+    pub diff: String,
+    pub untracked: Vec<String>,
+}
+
+/// Collected changes produced inside an [`EphemeralWorktree`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeChanges {
+    pub stat: String,
+    pub diff: String,
+    pub untracked: Vec<String>,
+}
+
+impl WorktreeChanges {
+    pub fn is_empty(&self) -> bool {
+        self.diff.trim().is_empty() && self.untracked.is_empty()
+    }
+}
+
+static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Ephemeral detached `git worktree` isolated in the system temp directory for writable sub-agents.
+/// Automatically removes the worktree and temp directory on [`Drop`].
+pub struct EphemeralWorktree {
+    pub repo_root: PathBuf,
+    pub path: PathBuf,
+}
+
+impl EphemeralWorktree {
+    /// Creates a detached worktree at `HEAD` for `repo_dir`.
+    pub async fn create(repo_dir: &Path, id: &str) -> anyhow::Result<Self> {
+        let top = run_cmd(
+            "git",
+            &["rev-parse", "--show-toplevel"],
+            repo_dir,
+            Duration::from_secs(10),
+        )
+        .await?;
+        if !top.status.success() {
+            bail!("`worktree` sub-agent requires a Git repository with at least one commit.");
+        }
+        let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+        let safe_id: String = id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .take(32)
+            .collect();
+        let safe_id = if safe_id.is_empty() { "wt".to_string() } else { safe_id };
+        let seq = WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "entropy-wt-{safe_id}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        let path_str = path.to_string_lossy().into_owned();
+
+        let out = run_cmd(
+            "git",
+            &["worktree", "add", "--detach", &path_str, "HEAD"],
+            &repo_root,
+            Duration::from_secs(30),
+        )
+        .await?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("failed to create isolated git worktree: {stderr}");
+        }
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        Ok(Self {
+            repo_root,
+            path: canonical,
+        })
+    }
+
+    /// Collects `--stat`, unified diff (including newly created untracked files as `git apply`-able
+    /// patches), and untracked file list from the worktree.
+    pub async fn collect_changes(&self) -> anyhow::Result<WorktreeChanges> {
+        let stat = run_cmd(
+            "git",
+            &["diff", "--stat", "--no-color", "HEAD"],
+            &self.path,
+            Duration::from_secs(10),
+        )
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+        let diff_out = run_cmd(
+            "git",
+            &["diff", "--no-color", "HEAD"],
+            &self.path,
+            Duration::from_secs(15),
+        )
+        .await?;
+        let mut diff = if diff_out.status.success() {
+            String::from_utf8_lossy(&diff_out.stdout).into_owned()
+        } else {
+            String::new()
+        };
+
+        let untracked: Vec<String> = status_short(&self.path)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|l| l.strip_prefix("?? ").map(|p| p.trim().to_string()))
+            .collect();
+
+        // Append unified diffs for untracked text files so the saved `.patch` captures new files too.
+        for rel in &untracked {
+            let full = self.path.join(rel);
+            if let Ok(meta) = std::fs::metadata(&full)
+                && meta.is_file()
+                && meta.len() <= 512 * 1024
+                && let Ok(bytes) = std::fs::read(&full)
+                && !bytes[..bytes.len().min(8000)].contains(&0)
+            {
+                let text = String::from_utf8_lossy(&bytes);
+                let lines: Vec<&str> = text.lines().collect();
+                if !diff.is_empty() && !diff.ends_with('\n') {
+                    diff.push('\n');
+                }
+                diff.push_str(&format!(
+                    "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{} @@\n",
+                    lines.len()
+                ));
+                for line in lines {
+                    diff.push('+');
+                    diff.push_str(line);
+                    diff.push('\n');
+                }
+            }
+        }
+
+        Ok(WorktreeChanges {
+            stat,
+            diff,
+            untracked,
+        })
+    }
+}
+
+impl Drop for EphemeralWorktree {
+    fn drop(&mut self) {
+        let path_str = self.path.to_string_lossy().into_owned();
+        let _ = std::process::Command::new("git")
+            .args(["worktree", "remove", "--force", &path_str])
+            .current_dir(&self.repo_root)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 async fn run_cmd(
@@ -176,6 +350,162 @@ pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<S
         }
     }
     Ok(diff)
+}
+
+async fn is_valid_git_ref(dir: &Path, candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.starts_with('-') {
+        return false;
+    }
+    run_cmd(
+        "git",
+        &["rev-parse", "--verify", "--quiet", candidate],
+        dir,
+        Duration::from_secs(5),
+    )
+    .await
+    .is_ok_and(|o| o.status.success())
+}
+
+/// Parses `/review` arguments (`[staged|base] [focus]`) and collects the matching diff, `--stat`,
+/// and untracked files.
+pub async fn collect_review_diff(
+    dir: &Path,
+    raw_args: &str,
+) -> anyhow::Result<(ReviewDiff, Option<String>)> {
+    let trimmed = raw_args.trim();
+    let (target, focus) = if trimmed.is_empty() {
+        (ReviewTarget::Uncommitted, None)
+    } else if let Some(rest) = trimmed
+        .strip_prefix("--staged")
+        .or_else(|| trimmed.strip_prefix("staged"))
+        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+    {
+        let f = rest.trim();
+        (ReviewTarget::Staged, (!f.is_empty()).then(|| f.to_string()))
+    } else if let Some(rest) = trimmed
+        .strip_prefix("--base")
+        .filter(|r| r.starts_with(char::is_whitespace))
+    {
+        let mut parts = rest.trim().splitn(2, char::is_whitespace);
+        let base = parts.next().unwrap_or("").trim();
+        if base.is_empty() {
+            bail!("Pass a git ref after `--base` (e.g. `/review --base main`).");
+        }
+        let f = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        (ReviewTarget::Base(base.to_string()), f.map(str::to_string))
+    } else if let Some(rest) = trimmed
+        .strip_prefix("--focus")
+        .filter(|r| r.starts_with(char::is_whitespace))
+    {
+        let f = rest.trim();
+        (
+            ReviewTarget::Uncommitted,
+            (!f.is_empty()).then(|| f.to_string()),
+        )
+    } else {
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let first = parts.next().unwrap_or("").trim();
+        let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        if is_valid_git_ref(dir, first).await {
+            (
+                ReviewTarget::Base(first.to_string()),
+                rest.map(str::to_string),
+            )
+        } else {
+            (ReviewTarget::Uncommitted, Some(trimmed.to_string()))
+        }
+    };
+
+    let (label, stat, diff, untracked) = match target {
+        ReviewTarget::Uncommitted => {
+            let diff_out = run_cmd("git", &["diff", "--no-color", "HEAD"], dir, Duration::from_secs(15)).await?;
+            let (stat, diff) = if diff_out.status.success() {
+                let st = run_cmd("git", &["diff", "--stat", "--no-color", "HEAD"], dir, Duration::from_secs(10))
+                    .await
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                (st, String::from_utf8_lossy(&diff_out.stdout).into_owned())
+            } else {
+                // Repo with no commits yet: fall back to unstaged + staged diff.
+                let fb = run_cmd("git", &["diff", "--no-color"], dir, Duration::from_secs(15)).await?;
+                if !fb.status.success() {
+                    let stderr = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
+                    bail!("git diff failed: {stderr}");
+                }
+                let st = run_cmd("git", &["diff", "--stat", "--no-color"], dir, Duration::from_secs(10))
+                    .await
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                (st, String::from_utf8_lossy(&fb.stdout).into_owned())
+            };
+            let untracked: Vec<String> = status_short(dir)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|l| l.strip_prefix("?? ").map(|p| p.trim().to_string()))
+                .collect();
+            if diff.trim().is_empty() && untracked.is_empty() {
+                bail!("No uncommitted changes to review (working tree is clean). Try `/review HEAD~1` or `/review main`.");
+            }
+            ("uncommitted changes".to_string(), stat, diff, untracked)
+        }
+        ReviewTarget::Staged => {
+            let diff_out = run_cmd("git", &["diff", "--cached", "--no-color"], dir, Duration::from_secs(15)).await?;
+            if !diff_out.status.success() {
+                let stderr = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
+                bail!("git diff --cached failed: {stderr}");
+            }
+            let diff = String::from_utf8_lossy(&diff_out.stdout).into_owned();
+            if diff.trim().is_empty() {
+                bail!("No staged changes to review. Stage files first or run `/review` for all uncommitted changes.");
+            }
+            let stat = run_cmd("git", &["diff", "--cached", "--stat", "--no-color"], dir, Duration::from_secs(10))
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            ("staged changes".to_string(), stat, diff, Vec::new())
+        }
+        ReviewTarget::Base(base) => {
+            let range = format!("{base}...HEAD");
+            let diff_out = run_cmd("git", &["diff", "--no-color", &range], dir, Duration::from_secs(15)).await?;
+            let (used_range, diff) = if diff_out.status.success() {
+                (range, String::from_utf8_lossy(&diff_out.stdout).into_owned())
+            } else {
+                let fb = run_cmd("git", &["diff", "--no-color", &base], dir, Duration::from_secs(15)).await?;
+                if !fb.status.success() {
+                    let stderr = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
+                    bail!("git diff `{base}` failed: {stderr}");
+                }
+                (base.clone(), String::from_utf8_lossy(&fb.stdout).into_owned())
+            };
+            if diff.trim().is_empty() {
+                bail!("No changes to review for `{used_range}`.");
+            }
+            let stat = run_cmd("git", &["diff", "--stat", "--no-color", &used_range], dir, Duration::from_secs(10))
+                .await
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            (used_range, stat, diff, Vec::new())
+        }
+    };
+
+    Ok((
+        ReviewDiff {
+            label,
+            stat,
+            diff,
+            untracked,
+        },
+        focus,
+    ))
 }
 
 /// Stages all changes (when `stage_all` is true) and commits with `message`.
@@ -677,6 +1007,47 @@ mod tests {
 
         let summary = status_summary(&dir).await.unwrap();
         assert_eq!(summary.dirty, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn collect_review_diff_supports_uncommitted_staged_base_and_focus() {
+        let dir = std::env::temp_dir().join(format!("entropy-git-review-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        run_cmd("git", &["init"], &dir, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.name", "Entropy Test"], &dir, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.email", "test@example.com"], &dir, Duration::from_secs(5)).await.unwrap();
+        std::fs::write(dir.join("app.rs"), "fn a() {}\n").unwrap();
+        commit(&dir, "Commit 1", true).await.unwrap();
+
+        std::fs::write(dir.join("app.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        commit(&dir, "Commit 2", true).await.unwrap();
+
+        // Clean working tree errors clearly on default `/review`, but succeeds on `HEAD~1`.
+        assert!(collect_review_diff(&dir, "").await.is_err());
+        let (base_diff, base_focus) = collect_review_diff(&dir, "HEAD~1 check edge cases").await.unwrap();
+        assert_eq!(base_diff.label, "HEAD~1...HEAD");
+        assert!(base_diff.diff.contains("+fn b() {}"), "{}", base_diff.diff);
+        assert_eq!(base_focus.as_deref(), Some("check edge cases"));
+
+        // Uncommitted modification + untracked file + focus text (non-ref first token).
+        std::fs::write(dir.join("app.rs"), "fn a() {}\nfn b() { panic!(); }\n").unwrap();
+        std::fs::write(dir.join("extra.rs"), "fn c() {}\n").unwrap();
+        let (uncomm, uncomm_focus) = collect_review_diff(&dir, "focus on panics").await.unwrap();
+        assert_eq!(uncomm.label, "uncommitted changes");
+        assert!(uncomm.diff.contains("panic!()"), "{}", uncomm.diff);
+        assert_eq!(uncomm.untracked, vec!["extra.rs"]);
+        assert_eq!(uncomm_focus.as_deref(), Some("focus on panics"));
+
+        // Staged diff isolates staged changes only.
+        run_cmd("git", &["add", "app.rs"], &dir, Duration::from_secs(5)).await.unwrap();
+        let (staged, staged_focus) = collect_review_diff(&dir, "staged security").await.unwrap();
+        assert_eq!(staged.label, "staged changes");
+        assert!(staged.diff.contains("panic!()"), "{}", staged.diff);
+        assert_eq!(staged_focus.as_deref(), Some("security"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

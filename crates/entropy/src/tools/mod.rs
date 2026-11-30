@@ -5,15 +5,16 @@
 //! behind [`CommandRunner`] so macOS Seatbelt, Linux VM (`container`), or test runners plug in
 //! cleanly with zero platform coupling inside the harness.
 
+mod outline;
 mod process;
 mod workspace;
 #[cfg(test)]
 mod tests;
 
 pub use process::{
-    CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_TIMEOUT, LocalShellRunner,
-    MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback, ToolProvider, run_process,
-    run_process_streaming,
+    BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_TIMEOUT,
+    LocalShellRunner, MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback, ToolProvider,
+    run_process, run_process_streaming,
 };
 pub use workspace::{FileReadTracker, PostEditChecker, Workspace};
 

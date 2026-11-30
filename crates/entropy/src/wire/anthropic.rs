@@ -168,12 +168,17 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
             }
             "tool" => {
                 let tool_use_id = msg["tool_call_id"].as_str().unwrap_or("call_0");
-                let content = msg["content"].as_str().unwrap_or("");
-                let is_error = content.trim_start().starts_with("Error:");
+                let (content_val, is_error) = if msg["content"].is_array() {
+                    let blocks = content_to_anthropic_user_blocks(&msg["content"]);
+                    (Value::Array(blocks), false)
+                } else {
+                    let text = msg["content"].as_str().unwrap_or("");
+                    (Value::String(text.to_string()), text.trim_start().starts_with("Error:"))
+                };
                 let mut block = json!({
                     "type": "tool_result",
                     "tool_use_id": tool_use_id,
-                    "content": content,
+                    "content": content_val,
                 });
                 if is_error {
                     block["is_error"] = json!(true);

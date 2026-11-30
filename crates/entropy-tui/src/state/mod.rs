@@ -21,10 +21,10 @@ use std::time::Instant;
 use entropy::{
     ApprovalPolicy, BUILTIN_PROVIDERS, Chat, ChatStore, ChatSummary, EntropyConfig, EventSink,
     GitSummary, HarnessEvent, ImageAttachment, LspManager, MAX_IMAGES_PER_MESSAGE, McpManager,
-    McpServerStatus, ModelInfo, ReasoningEffort, SandboxMode, SessionManager, Skill, SubagentEvent,
+    McpServerStatus, ModelInfo, SandboxMode, SessionManager, Skill, SubagentEvent,
     SubagentObserver, TurnCheckpoint, TurnMetrics, WireProtocol, find_provider_preset, skills,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::connect::{Connection, ConnectionSpec};
@@ -56,6 +56,11 @@ pub enum TuiEvent {
     CompactFinished {
         chat_id: String,
         result: Result<Option<String>, String>,
+    },
+    ReviewFinished {
+        chat_id: String,
+        label: String,
+        result: Result<String, String>,
     },
     TurnFinished {
         chat_id: String,
@@ -309,6 +314,9 @@ pub enum CommandAction {
     GitStatus,
     GitDiff {
         args: Vec<String>,
+    },
+    Review {
+        args: String,
     },
     GitCommit {
         message: Option<String>,

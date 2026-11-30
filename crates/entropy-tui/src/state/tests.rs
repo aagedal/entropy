@@ -1,4 +1,6 @@
 use super::*;
+use entropy::ReasoningEffort;
+use serde_json::json;
 
 fn test_state() -> AppState {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -443,6 +445,39 @@ fn context_breakdown_surfaces_turn_and_session_latency_and_cost() {
     assert!(multi.contains("\nSession: 6.0s (2 turns"), "missing session line:\n{multi}");
     assert!(multi.contains("85% cached"), "missing session cache pct:\n{multi}");
     assert!(multi.contains("~$0.0080"), "missing cumulative cost:\n{multi}");
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn review_slash_command_suggestions_and_finished_event_record_transcript() {
+    let mut state = test_state();
+    // `/review ` offers staged / HEAD~1 / main sub-suggestions.
+    state.composer.text = "/review ".into();
+    state.composer.cursor = state.composer.text.len();
+    let suggs = state.slash_suggestions();
+    assert!(suggs.iter().any(|s| s.insert == "/review staged"), "{suggs:?}");
+    assert!(suggs.iter().any(|s| s.insert == "/review main"), "{suggs:?}");
+
+    assert!(matches!(
+        state.handle_slash_command("/review staged check panics"),
+        CommandAction::Review { ref args } if args == "staged check panics"
+    ));
+
+    let chat_id = state.chat.id.clone();
+    state.apply_event(TuiEvent::ReviewFinished {
+        chat_id,
+        label: "staged changes".into(),
+        result: Ok("### Warning\n- `src/lib.rs:12`: unchecked unwrap".into()),
+    });
+    assert_eq!(state.chat.messages.len(), 2);
+    assert_eq!(state.chat.messages[0]["content"], "/review (staged changes)");
+    assert!(
+        state.chat.messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("unchecked unwrap")
+    );
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

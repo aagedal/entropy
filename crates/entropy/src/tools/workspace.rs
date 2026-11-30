@@ -1,7 +1,7 @@
 //! Sandboxed workspace file tools (`read`, `glob`, `grep`, `write`, `edit`, `bash`),
 //! stale-file modification tracking, and batched post-edit checks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +12,8 @@ use tokio::sync::watch;
 use crate::checkpoint::CheckpointRecorder;
 use crate::edit::{self, EditSpec};
 use super::process::{
-    CommandRunner, DEFAULT_TIMEOUT, MAX_TIMEOUT, OutputCallback, shell_single_quote,
+    BackgroundProcessManager, CommandRunner, DEFAULT_TIMEOUT, MAX_TIMEOUT, OutputCallback,
+    shell_single_quote,
 };
 use super::{
     MAX_RESULT, PathMapper, WorkspaceFolder, clip, clip_inline, is_offloaded_output_file,
@@ -118,6 +119,11 @@ pub struct Workspace {
     lsp: Option<Arc<crate::lsp::LspManager>>,
     /// Session file-read tracker guarding against clobbering externally modified files.
     read_tracker: Arc<FileReadTracker>,
+    /// Extra canonical file paths explicitly allowed for read-only access outside workspace
+    /// folders (e.g. global `SKILL.md` files advertised via progressive disclosure).
+    allowed_read_files: HashSet<PathBuf>,
+    /// Managed background shell processes started via `bash(background: true)`.
+    background_processes: Arc<BackgroundProcessManager>,
     edits: bool,
 }
 
@@ -153,8 +159,28 @@ impl Workspace {
             post_edit_check: None,
             lsp: None,
             read_tracker: Arc::new(FileReadTracker::new()),
+            allowed_read_files: HashSet::new(),
+            background_processes: Arc::new(BackgroundProcessManager::new()),
             edits,
         })
+    }
+
+    /// Attaches a session-scoped [`BackgroundProcessManager`] so background `bash` jobs survive
+    /// across turns and clean up cleanly on session exit.
+    pub fn with_background_processes(mut self, mgr: Arc<BackgroundProcessManager>) -> Self {
+        self.background_processes = mgr;
+        self
+    }
+
+    /// Grants strictly read-only `read` access to specific files outside the workspace folders
+    /// (such as global `SKILL.md` files). Never grants write access or adds them to `glob`/`grep`.
+    pub fn with_allowed_read_files(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        for p in paths {
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                self.allowed_read_files.insert(canon);
+            }
+        }
+        self
     }
 
     pub fn with_read_tracker(mut self, tracker: Arc<FileReadTracker>) -> Self {
@@ -220,11 +246,12 @@ impl Workspace {
         let mut tools = vec![
             tool(
                 "read",
-                "Read a text file or list a directory.",
+                "Read a file (text/image), symbol outline, or directory.",
                 json!({
                     "path": { "type": "string" },
                     "offset": { "type": "integer", "description": "1-based start line" },
-                    "limit": { "type": "integer", "description": "Max lines (default 2000)" }
+                    "limit": { "type": "integer", "description": "Max lines (default 2000)" },
+                    "outline": { "type": "boolean", "description": "Compact symbol outline instead of full text" }
                 }),
                 &["path"],
             ),
@@ -243,7 +270,9 @@ impl Workspace {
                 json!({
                     "pattern": { "type": "string", "description": "Regex; `(?i)` for case-insensitive" },
                     "path": { "type": "string" },
-                    "include": { "type": "string", "description": "File glob filter, e.g. `*.rs`" }
+                    "include": { "type": "string", "description": "File glob filter, e.g. `*.rs`" },
+                    "context": { "type": "integer", "description": "Context lines around matches (0-10)" },
+                    "files_only": { "type": "boolean", "description": "List matching files with counts only" }
                 }),
                 &["pattern"],
             ),
@@ -293,9 +322,11 @@ impl Workspace {
                 &desc,
                 json!({
                     "command": { "type": "string" },
-                    "timeout": { "type": "integer", "description": "Timeout secs (default 120, max 600)" }
+                    "timeout": { "type": "integer", "description": "Timeout secs (default 120, max 600)" },
+                    "background": { "type": "boolean", "description": "Run in background and return handle" },
+                    "bg": { "type": "string", "description": "Manage background jobs: `list`, `output:<id>`, or `stop:<id>`" }
                 }),
-                &["command"],
+                &[],
             ));
         }
         tools
@@ -367,7 +398,7 @@ impl Workspace {
         };
         let read_budget = max_inline_chars.unwrap_or(MAX_RESULT);
         let result = match name {
-            "read" => self.read(&args, read_budget),
+            "read" => self.read(&args, read_budget, cancel.clone()).await,
             "glob" => self.glob(&args),
             "grep" => self.grep(&args),
             "write" if self.edits => self.write(&args),
@@ -472,7 +503,9 @@ impl Workspace {
         };
         let joined = if path.is_absolute() { path } else { self.main().join(path) };
         let real = real_path(&joined).ok_or_else(|| format!("{}: can't resolve it", joined.display()))?;
-        if access == Access::Read && is_offloaded_output_file(&real) {
+        if access == Access::Read
+            && (is_offloaded_output_file(&real) || self.allowed_read_files.contains(&real))
+        {
             return Ok(real);
         }
         let folder = self
@@ -495,7 +528,12 @@ impl Workspace {
         }
     }
 
-    fn read(&self, args: &Value, byte_budget: usize) -> Result<String, String> {
+    async fn read(
+        &self,
+        args: &Value,
+        byte_budget: usize,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<String, String> {
         let path = self.resolve(str_arg(args, "path")?, Access::Read)?;
         if path.is_dir() {
             return self.list(&path);
@@ -509,7 +547,23 @@ impl Workspace {
             return Err(format!("{shown} is too large to read ({} bytes)", meta.len()));
         }
         let bytes = std::fs::read(&path).map_err(|e| format!("{shown}: {e}"))?;
-        self.read_tracker.record(&path, &bytes);
+        if let Some(mime) = crate::attachments::detect_mime(&bytes) {
+            if bytes.len() > crate::attachments::MAX_IMAGE_BYTES {
+                return Err(format!(
+                    "{shown} is an image ({mime}) too large to inline ({} bytes; max {} MiB)",
+                    bytes.len(),
+                    crate::attachments::MAX_IMAGE_BYTES / (1024 * 1024)
+                ));
+            }
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            return Ok(crate::attachments::encode_tool_image_result(
+                &shown,
+                mime,
+                bytes.len(),
+                &b64,
+            ));
+        }
         if bytes[..bytes.len().min(8000)].contains(&0) {
             return Ok(format!("{shown} is a binary file ({} bytes).", bytes.len()));
         }
@@ -519,6 +573,25 @@ impl Workspace {
             return Ok(format!("[{shown} — 0 lines (empty file)]\n"));
         }
         let total = lines.len();
+
+        if args.get("outline").and_then(Value::as_bool).unwrap_or(false) {
+            if let Some(lsp) = &self.lsp
+                && let Some(symbols) = lsp.document_symbols(&path, cancel).await
+            {
+                let body = crate::lsp::format_lsp_symbols(&symbols, byte_budget);
+                if !body.is_empty() {
+                    return Ok(format!("[{shown} — {total} lines (outline via lsp)]\n{body}"));
+                }
+            }
+            if let Some(body) = super::outline::heuristic_outline(&path, &text, byte_budget) {
+                return Ok(format!("[{shown} — {total} lines (outline)]\n{body}"));
+            }
+            return Ok(format!(
+                "[{shown} — {total} lines (no structural outline available; call read(path={shown:?}, offset=1, limit=120) to inspect)]\n"
+            ));
+        }
+
+        self.read_tracker.record(&path, &bytes);
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
         let limit = args
             .get("limit")
@@ -647,13 +720,62 @@ impl Workspace {
         let pattern = str_arg(args, "pattern")?;
         let regex = regex::Regex::new(pattern).map_err(|e| format!("bad regular expression: {e}"))?;
         let root = self.resolve(args.get("path").and_then(Value::as_str).unwrap_or("."), Access::Read)?;
-        let files: Vec<PathBuf> = if root.is_file() {
+        let context = args
+            .get("context")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(10) as usize;
+        let files_only = args
+            .get("files_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut files: Vec<PathBuf> = if root.is_file() {
             vec![root.clone()]
         } else {
             self.walk(&root, args.get("include").and_then(Value::as_str))?.collect()
         };
+        files.sort();
+
+        if files_only {
+            let mut matched_files: Vec<(String, usize)> = Vec::new();
+            for file in files {
+                if std::fs::metadata(&file).map_or(true, |m| m.len() > MAX_SEARCHED_FILE) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&file) else { continue };
+                if bytes[..bytes.len().min(8000)].contains(&0) {
+                    continue;
+                }
+                let count = String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .filter(|line| regex.is_match(line))
+                    .count();
+                if count > 0 {
+                    matched_files.push((self.show(&file), count));
+                }
+            }
+            if matched_files.is_empty() {
+                return Ok(format!("No matches for {pattern}."));
+            }
+            let total_files = matched_files.len();
+            let mut out = String::new();
+            for (shown, count) in matched_files.into_iter().take(MAX_MATCHES) {
+                out.push_str(&format!(
+                    "{shown} ({count} match{})\n",
+                    if count == 1 { "" } else { "es" }
+                ));
+            }
+            if total_files > MAX_MATCHES {
+                out.push_str(&format!(
+                    "({} more matching files; narrow the search)\n",
+                    total_files - MAX_MATCHES
+                ));
+            }
+            return Ok(out);
+        }
+
         let mut out = String::new();
-        let mut matches = 0;
+        let mut matches = 0usize;
         for file in files {
             if std::fs::metadata(&file).map_or(true, |m| m.len() > MAX_SEARCHED_FILE) {
                 continue;
@@ -662,11 +784,62 @@ impl Workspace {
             if bytes[..bytes.len().min(8000)].contains(&0) {
                 continue;
             }
-            for (i, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
-                if regex.is_match(line) {
-                    matches += 1;
-                    if matches <= MAX_MATCHES {
-                        out.push_str(&format!("{}:{}: {}\n", self.show(&file), i + 1, clip_inline(line.trim(), 300)));
+            let text = String::from_utf8_lossy(&bytes);
+            if context == 0 {
+                for (i, line) in text.lines().enumerate() {
+                    if regex.is_match(line) {
+                        matches += 1;
+                        if matches <= MAX_MATCHES {
+                            out.push_str(&format!(
+                                "{}:{}: {}\n",
+                                self.show(&file),
+                                i + 1,
+                                clip_inline(line.trim(), 300)
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let lines: Vec<&str> = text.lines().collect();
+                let mut hit_indices: Vec<usize> = Vec::new();
+                for (i, line) in lines.iter().enumerate() {
+                    if regex.is_match(line) {
+                        matches += 1;
+                        if matches <= MAX_MATCHES {
+                            hit_indices.push(i);
+                        }
+                    }
+                }
+                if hit_indices.is_empty() {
+                    continue;
+                }
+                // Merge overlapping/adjacent `[idx - context, idx + context]` hunks cleanly.
+                let mut hunks: Vec<(usize, usize)> = Vec::new();
+                for &idx in &hit_indices {
+                    let start = idx.saturating_sub(context);
+                    let end = (idx + context).min(lines.len() - 1);
+                    if let Some(last) = hunks.last_mut()
+                        && start <= last.1 + 1
+                    {
+                        last.1 = last.1.max(end);
+                    } else {
+                        hunks.push((start, end));
+                    }
+                }
+                let shown = self.show(&file);
+                for (hunk_idx, (start, end)) in hunks.into_iter().enumerate() {
+                    if hunk_idx > 0 {
+                        out.push_str("--\n");
+                    }
+                    for (offset, line) in lines[start..=end].iter().enumerate() {
+                        let line_idx = start + offset;
+                        let is_match = hit_indices.binary_search(&line_idx).is_ok();
+                        let sep = if is_match { ':' } else { '-' };
+                        out.push_str(&format!(
+                            "{shown}:{}{sep} {}\n",
+                            line_idx + 1,
+                            clip_inline(line.trim(), 300)
+                        ));
                     }
                 }
             }
@@ -772,16 +945,39 @@ impl Workspace {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> Result<String, String> {
+        let runner = self
+            .runner
+            .as_ref()
+            .ok_or("commands are turned off for this project")?;
+
+        if let Some(bg) = args
+            .get("bg")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return if bg.eq_ignore_ascii_case("list") {
+                Ok(self.background_processes.list())
+            } else if let Some(id) = bg.strip_prefix("output:").map(str::trim).filter(|s| !s.is_empty()) {
+                self.background_processes.output(id)
+            } else if let Some(id) = bg.strip_prefix("stop:").map(str::trim).filter(|s| !s.is_empty()) {
+                self.background_processes.stop(id).await
+            } else {
+                Err(format!(
+                    "invalid `bg` action `{bg}` (expected `list`, `output:<id>`, or `stop:<id>`)"
+                ))
+            };
+        }
+
         let command = str_arg(args, "command")?;
+        if args.get("background").and_then(Value::as_bool).unwrap_or(false) {
+            return self.background_processes.start(runner.as_ref(), command).await;
+        }
         let timeout = args
             .get("timeout")
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_TIMEOUT)
             .clamp(1, MAX_TIMEOUT);
-        let runner = self
-            .runner
-            .as_ref()
-            .ok_or("commands are turned off for this project")?;
         let output = runner
             .run_streaming(command, Duration::from_secs(timeout), cancel, on_output)
             .await?;

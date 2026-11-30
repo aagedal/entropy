@@ -862,6 +862,78 @@ pub(crate) fn dispatch_action(
                 let _ = tx.send(TuiEvent::DiffLoaded { title, result: res });
             });
         }
+        CommandAction::Review { args } => {
+            let root = state.workspace_root.clone();
+            let project_name = state.project_name.clone();
+            let project_id = state.project_id.clone();
+            let chat_id = state.chat.id.clone();
+            let store = state.store.clone();
+            let endpoint = state.connection.endpoint();
+            let sessions = state.sessions.clone();
+            let lsp = state.lsp_manager.clone();
+            let sub_budget = entropy::SubagentBudget::for_endpoint(&endpoint).with_overrides(
+                state.config.subagent.max_steps,
+                state.config.subagent.max_tokens,
+                state.config.subagent.max_duration_secs,
+            );
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let (review_diff, focus) = match git::collect_review_diff(&root, &args).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = tx.send(TuiEvent::ReviewFinished {
+                            chat_id,
+                            label: "diff".into(),
+                            result: Err(format!("{e:#}")),
+                        });
+                        return;
+                    }
+                };
+                let label = review_diff.label.clone();
+                let call_id = format!(
+                    "review_{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis())
+                );
+                let max_diff_chars = (endpoint.context_window.saturating_mul(2)).clamp(12_000, 32_000) as usize;
+                let req = entropy::build_review_request(&call_id, &review_diff, focus.as_deref(), max_diff_chars);
+                let (_parent_tx, parent_cancel) = tokio::sync::watch::channel(false);
+                let sub_cancel = sessions.register_subagent_cancel(&req.id);
+                let observer = crate::state::TuiSubagentObserver { tx: tx.clone() };
+                let persistence = entropy::SubagentPersistence { store, project_id };
+                let folders = vec![entropy::WorkspaceFolder {
+                    path: root,
+                    writable: false,
+                }];
+                let output = entropy::run_subagent_loop_with_budget(
+                    &project_name,
+                    &chat_id,
+                    &folders,
+                    &endpoint,
+                    &endpoint.model,
+                    &req,
+                    parent_cancel,
+                    sub_cancel,
+                    Some(&observer),
+                    Some(&persistence),
+                    sub_budget,
+                    lsp,
+                )
+                .await;
+                sessions.unregister_subagent_cancel(&req.id);
+                let result = if let Some(err) = output.strip_prefix("Sub-agent error:") {
+                    Err(err.trim().to_string())
+                } else {
+                    Ok(output)
+                };
+                let _ = tx.send(TuiEvent::ReviewFinished {
+                    chat_id,
+                    label,
+                    result,
+                });
+            });
+        }
         CommandAction::GitStatus => {
             let root = state.workspace_root.clone();
             let tx = tx.clone();

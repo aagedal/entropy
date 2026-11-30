@@ -120,10 +120,16 @@ impl ApprovalRules {
             return ApprovalDecision::Allow;
         }
 
-        // 3. Built-in `bash` command prefix matching.
+        // 3. Built-in `bash` command prefix matching (plus read-only background job inspection/stop).
         if tool_name == "bash" {
             let cmd = extract_bash_command(raw_args);
             let trimmed = cmd.trim();
+            if trimmed.is_empty()
+                && policy != ApprovalPolicy::Everything
+                && is_bg_job_management(raw_args)
+            {
+                return ApprovalDecision::Allow;
+            }
             if !trimmed.is_empty() && !has_shell_metacharacters(trimmed) {
                 // Session-approved prefixes take effect even under `Everything` since the user
                 // explicitly clicked "Allow <prefix> this session".
@@ -166,7 +172,7 @@ impl ApprovalRules {
         }
     }
 
-    fn check_denied_command(&self, command: &str) -> Option<String> {
+    pub fn check_denied_command(&self, command: &str) -> Option<String> {
         let trimmed = command.trim();
         if trimmed.is_empty() {
             return None;
@@ -202,6 +208,16 @@ pub fn extract_bash_command(raw_args: &str) -> String {
         .ok()
         .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default()
+}
+
+fn is_bg_job_management(raw_args: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw_args) else {
+        return false;
+    };
+    let Some(bg) = val.get("bg").and_then(Value::as_str).map(str::trim) else {
+        return false;
+    };
+    bg.eq_ignore_ascii_case("list") || bg.starts_with("output:") || bg.starts_with("stop:")
 }
 
 /// Suggests a clean session-allow prefix for a `bash` command (e.g. `"git add"`, `"cargo fmt"`,

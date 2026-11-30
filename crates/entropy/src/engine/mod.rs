@@ -182,13 +182,14 @@ pub trait SubagentHandler: Send + Sync {
             "type": "function",
             "function": {
                 "name": "subagent",
-                "description": "Delegate a read-only codebase investigation to an isolated sub-agent and receive a concise summary.",
+                "description": "Delegate a self-contained task to an isolated sub-agent and receive a concise summary.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "role": { "type": "string", "description": "Explore, Research, or Review" },
+                        "role": { "type": "string", "description": "Explore, Research, Review, Verify, or Implement" },
                         "description": { "type": "string", "description": "Short task label" },
-                        "prompt": { "type": "string", "description": "Self-contained investigation prompt" }
+                        "prompt": { "type": "string", "description": "Self-contained task prompt" },
+                        "mode": { "type": "string", "enum": ["read_only", "verify", "worktree"], "description": "Default read_only; verify adds bash; worktree edits in isolated git worktree" }
                     },
                     "required": ["description", "prompt"]
                 }

@@ -322,6 +322,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),
     ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
     ("diff", "[args]", "Show colored working-tree git diff", false),
+    ("review", "[staged|base] [focus]", "Run isolated read-only code review on git diff", false),
     ("undo", "", "Revert file edits from the last agent turn", false),
     ("rewind", "", "Rewind or fork from any prior user turn (Esc Esc)", false),
     ("check", "[cmd|lsp|auto|off]", "Set post-edit checker (e.g. `lsp`, `auto`, or `cargo check`)", false),
@@ -376,6 +377,12 @@ const THINK_OPTIONS: &[(&str, &str)] = &[
     ("low", "Light reasoning budget (Anthropic 2k / OpenAI low)"),
     ("medium", "Balanced reasoning budget (Anthropic 8k / OpenAI medium)"),
     ("high", "Deep reasoning budget (Anthropic 16k / OpenAI high)"),
+];
+
+const REVIEW_OPTIONS: &[(&str, &str)] = &[
+    ("staged", "Review staged index changes (`git diff --cached`)"),
+    ("HEAD~1", "Review the latest commit (`HEAD~1...HEAD`)"),
+    ("main", "Review current branch against `main` (`main...HEAD`)"),
 ];
 
 impl AppState {
@@ -510,6 +517,20 @@ impl AppState {
                                     "Think".into()
                                 },
                             ),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "review" => {
+                    return REVIEW_OPTIONS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.to_ascii_lowercase().contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/review {opt}"),
+                            label: format!("/review {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Review".into()),
                             needs_more_input: false,
                         })
                         .collect();

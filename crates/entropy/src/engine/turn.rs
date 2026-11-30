@@ -12,6 +12,7 @@ use crate::approval::ApprovalDecision;
 use crate::chat::{Chat, ChatStore, interrupted_tool_receipt};
 use crate::context::{self, ContextBudget, TokenCalibrator};
 use crate::hooks::{HookEvent, PreToolHookOutcome};
+use crate::subagent::SubagentMode;
 use crate::tools::{OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large, replay_policy};
 use super::compact::run_compaction_summary_with_plan;
 use super::sse::is_truncated_tool_call;
@@ -30,7 +31,7 @@ fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
         return false;
     }
     if call.name == "subagent" {
-        return cfg.subagents.is_some();
+        return cfg.subagents.is_some() && SubagentMode::from_args(&call.arguments).is_readonly();
     }
     if matches!(call.name.as_str(), "read" | "glob" | "grep") {
         return !cfg.approvals.asks(&call.name);
@@ -95,10 +96,10 @@ pub async fn run_turn(
             let mut interrupted_unsafe = 0usize;
             let mut interrupted_other = 0usize;
             for item in dangling {
-                let policy = replay_policy_for_call(&item.call.name, &cfg);
+                let policy = replay_policy_for_tool_call(&item.call, &cfg);
                 let can_replay = policy == ReplayPolicy::Safe
                     && !*stopped.borrow()
-                    && !call_needs_approval(&item.call.name, &cfg);
+                    && !tool_call_needs_approval(&item.call, &cfg);
                 let content = if can_replay {
                     let call_path = extract_tool_path(&item.call.arguments);
                     if let Some(hooks) = &cfg.hooks
@@ -137,7 +138,7 @@ pub async fn run_turn(
                     sink.as_ref(),
                     &cfg.store,
                     chat,
-                    json!({ "role": "tool", "tool_call_id": item.call.id, "content": content }),
+                    crate::attachments::build_tool_message(&item.call.id, &content),
                 )?;
             }
             let mut parts = Vec::new();
@@ -690,7 +691,7 @@ pub async fn run_turn(
                             sink.as_ref(),
                             &cfg.store,
                             chat,
-                            json!({ "role": "tool", "tool_call_id": call.id, "content": result }),
+                            crate::attachments::build_tool_message(&call.id, &result),
                         )?;
                     }
                     idx = run_end;
@@ -749,9 +750,26 @@ pub async fn run_turn(
             } else if call.name == "subagent"
                 && let Some(sub) = &cfg.subagents
             {
-                executed = true;
-                let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
-                offload_if_large(&raw, &call.id, inline_cap)
+                let needs_approval = !SubagentMode::from_args(&call.arguments).is_readonly()
+                    && cfg.approvals != ApprovalPolicy::Never;
+                match authorize_call(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg,
+                    &chat.id,
+                    call,
+                    Some(needs_approval),
+                    &mut stopped,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        executed = true;
+                        let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
+                        offload_if_large(&raw, &call.id, inline_cap)
+                    }
+                    Err(msg) => msg,
+                }
             } else if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
                 match authorize_call(
                     sessions,
@@ -860,7 +878,7 @@ pub async fn run_turn(
                 sink.as_ref(),
                 &cfg.store,
                 chat,
-                json!({ "role": "tool", "tool_call_id": call.id, "content": result }),
+                crate::attachments::build_tool_message(&call.id, &result),
             )?;
             idx += 1;
         }
@@ -884,6 +902,17 @@ pub async fn run_turn(
     bail!("The agent took {} steps without finishing; send a message to let it continue.", cfg.max_steps)
 }
 
+fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolicy {
+    if call.name == "subagent" && cfg.subagents.is_some() {
+        return if SubagentMode::from_args(&call.arguments).is_readonly() {
+            ReplayPolicy::Safe
+        } else {
+            ReplayPolicy::Unsafe
+        };
+    }
+    replay_policy_for_call(&call.name, cfg)
+}
+
 fn replay_policy_for_call(name: &str, cfg: &TurnConfig) -> ReplayPolicy {
     if name == "subagent" && cfg.subagents.is_some() {
         return ReplayPolicy::Safe;
@@ -894,14 +923,15 @@ fn replay_policy_for_call(name: &str, cfg: &TurnConfig) -> ReplayPolicy {
     replay_policy(name)
 }
 
-fn call_needs_approval(name: &str, cfg: &TurnConfig) -> bool {
-    if name == "subagent" && cfg.subagents.is_some() {
-        return false;
+fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {
+    if call.name == "subagent" && cfg.subagents.is_some() {
+        return !SubagentMode::from_args(&call.arguments).is_readonly()
+            && cfg.approvals != ApprovalPolicy::Never;
     }
-    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(name)) {
-        return provider.needs_approval(name, cfg.approvals);
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+        return provider.needs_approval(&call.name, cfg.approvals);
     }
-    cfg.approvals.asks(name)
+    cfg.approvals.asks(&call.name)
 }
 
 fn extract_tool_path(raw_args: &str) -> Option<String> {

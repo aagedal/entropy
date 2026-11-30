@@ -359,3 +359,313 @@ fn replay_policy_defaults_unsafe_except_readonly_tools() {
     assert_eq!(reg.replay_policy("status"), ReplayPolicy::Safe);
     assert_eq!(reg.replay_policy("deploy"), ReplayPolicy::Unsafe);
 }
+
+#[tokio::test]
+async fn grep_supports_context_hunks_and_files_only() {
+    let (root, ws) = workspace("grep-ctx");
+    let app = root.join("app");
+    std::fs::write(
+        app.join("src/a.rs"),
+        "line1\nmatch_first\nline3\nline4\nline5\nline6\nmatch_second\nline8\n",
+    )
+    .unwrap();
+    std::fs::write(app.join("src/b.rs"), "intro\nmatch_only\noutro\n").unwrap();
+
+    // `files_only: true` returns sorted file paths with exact match counts.
+    let files = run(&ws, "grep", json!({"pattern": "match_", "files_only": true})).await;
+    assert_eq!(files, "src/a.rs (2 matches)\nsrc/b.rs (1 match)\n");
+
+    // `context: 1` emits `-` for context lines, `:` for matches, and `--` between disjoint hunks.
+    let ctx1 = run(
+        &ws,
+        "grep",
+        json!({"pattern": "match_", "path": "src/a.rs", "context": 1}),
+    )
+    .await;
+    assert_eq!(
+        ctx1,
+        "src/a.rs:1- line1\n\
+         src/a.rs:2: match_first\n\
+         src/a.rs:3- line3\n\
+         --\n\
+         src/a.rs:6- line6\n\
+         src/a.rs:7: match_second\n\
+         src/a.rs:8- line8\n"
+    );
+
+    // Larger context (`context: 3`) merges overlapping hunks with no `--` separator.
+    let ctx3 = run(
+        &ws,
+        "grep",
+        json!({"pattern": "match_", "path": "src/a.rs", "context": 3}),
+    )
+    .await;
+    assert!(!ctx3.contains("--\n"), "overlapping hunks should coalesce:\n{ctx3}");
+    assert!(ctx3.contains("src/a.rs:2: match_first\n") && ctx3.contains("src/a.rs:7: match_second\n"));
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn read_outline_extracts_structural_symbols_across_languages() {
+    let (root, ws) = workspace("outline");
+    let app = root.join("app");
+    std::fs::write(
+        app.join("src/engine.rs"),
+        "// comment\npub struct Runner {\n    x: usize,\n}\n\nimpl Runner {\n    pub async fn run(&self) {\n        let local = 1;\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/app.ts"),
+        "export interface Config {\n  url: string;\n}\nexport async function start(cfg: Config) {\n  return cfg;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/mod.py"),
+        "class Worker:\n    def execute(self):\n        pass\n\nasync def main():\n    pass\n",
+    )
+    .unwrap();
+    std::fs::write(app.join("src/notes.txt"), "plain text without symbols\n").unwrap();
+
+    let rs_out = run(&ws, "read", json!({"path": "src/engine.rs", "outline": true})).await;
+    assert!(rs_out.starts_with("[src/engine.rs — 10 lines (outline)]\n"), "{rs_out}");
+    assert!(rs_out.contains("L2 pub struct Runner"), "{rs_out}");
+    assert!(rs_out.contains("L6 impl Runner"), "{rs_out}");
+    assert!(rs_out.contains("  L7 pub async fn run(&self)"), "{rs_out}");
+    assert!(!rs_out.contains("let local"), "body statements should be omitted:\n{rs_out}");
+
+    let ts_out = run(&ws, "read", json!({"path": "src/app.ts", "outline": true})).await;
+    assert!(ts_out.contains("L1 export interface Config"), "{ts_out}");
+    assert!(ts_out.contains("L4 export async function start(cfg: Config)"), "{ts_out}");
+
+    let py_out = run(&ws, "read", json!({"path": "src/mod.py", "outline": true})).await;
+    assert!(py_out.contains("L1 class Worker"), "{py_out}");
+    assert!(py_out.contains("  L2 def execute(self)"), "{py_out}");
+    assert!(py_out.contains("L5 async def main()"), "{py_out}");
+
+    let txt_out = run(&ws, "read", json!({"path": "src/notes.txt", "outline": true})).await;
+    assert!(txt_out.contains("no structural outline available"), "{txt_out}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn read_outline_prefers_warm_lsp_when_attached() {
+    let has_python = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join("python3").is_file()))
+        .unwrap_or(false);
+    if !has_python {
+        return;
+    }
+    let (root, _) = workspace("outline-lsp");
+    let app = root.join("app");
+    let mock_script = r#"
+import json, sys
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('utf-8', 'replace').strip()
+        if not s:
+            if length is not None:
+                break
+            continue
+        if s.lower().startswith('content-length:'):
+            length = int(s.split(':', 1)[1].strip())
+    return json.loads(sys.stdin.buffer.read(length).decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode('ascii') + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"documentSymbolProvider": True}}})
+    elif m == "textDocument/documentSymbol":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": [
+            {"name": "one", "kind": 12, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 11}}},
+            {"name": "two", "kind": 12, "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 11}}}
+        ]})
+"#;
+    let script_path = root.join("mock_outline_lsp.py");
+    std::fs::write(&script_path, mock_script).unwrap();
+    let mut servers = std::collections::BTreeMap::new();
+    servers.insert(
+        "mock-rs".into(),
+        crate::lsp::LspServerConfig {
+            command: "python3".into(),
+            args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
+            extensions: vec!["rs".into()],
+            env: std::collections::BTreeMap::new(),
+            disabled: false,
+        },
+    );
+    let lsp = Arc::new(crate::lsp::LspManager::new(&app, servers, false));
+    let ws = Workspace::new(&[WorkspaceFolder { path: app.clone(), writable: true }], None, true)
+        .unwrap()
+        .with_lsp(lsp);
+
+    let out = run(&ws, "read", json!({"path": "src/lib.rs", "outline": true})).await;
+    assert!(out.starts_with("[src/lib.rs — 2 lines (outline via lsp)]\n"), "{out}");
+    assert!(out.contains("L1 fn one") && out.contains("L2 fn two"), "{out}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn allowed_read_files_permits_external_skill_read_only() {
+    let (root, _) = workspace("allowed-read");
+    let external_dir = root.join("external-skills/deploy");
+    std::fs::create_dir_all(&external_dir).unwrap();
+    let skill_path = external_dir.join("SKILL.md");
+    let sibling_secret = external_dir.join("token.txt");
+    std::fs::write(&skill_path, "# Deploy Skill\nStep 1: verify tests.\n").unwrap();
+    std::fs::write(&sibling_secret, "secret").unwrap();
+
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.join("app"),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap()
+    .with_allowed_read_files([skill_path.clone()]);
+
+    // Reading the allowlisted external SKILL.md succeeds.
+    let read_ok = run(&ws, "read", json!({"path": skill_path})).await;
+    assert!(read_ok.contains("Step 1: verify tests."), "{read_ok}");
+
+    // Writing to it is still forbidden.
+    let write_err = run(&ws, "write", json!({"path": skill_path, "content": "hijack"})).await;
+    assert!(write_err.starts_with("Error:"), "{write_err}");
+
+    // Sibling non-allowlisted files outside the workspace remain blocked.
+    let sibling_err = run(&ws, "read", json!({"path": sibling_secret})).await;
+    assert!(sibling_err.contains("outside the project's folders"), "{sibling_err}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_bash_lifecycle_start_output_list_and_stop() {
+    let (root, _) = workspace("bg-bash");
+    let app = root.join("app");
+    let runner = Arc::new(LocalShellRunner::new(&app));
+    let bg_mgr = Arc::new(BackgroundProcessManager::new());
+    let ws = Workspace::new(&[WorkspaceFolder { path: app.clone(), writable: true }], Some(runner), true)
+        .unwrap()
+        .with_background_processes(bg_mgr);
+
+    // 1. Start a long-lived background process emitting startup + delayed output.
+    let started = run(
+        &ws,
+        "bash",
+        json!({
+            "command": "echo boot_ok; sleep 0.25; echo tick_2; sleep 30",
+            "background": true
+        }),
+    )
+    .await;
+    assert!(started.contains("Background process `bg_1`"), "{started}");
+    assert!(started.contains("boot_ok"), "{started}");
+
+    // 2. List shows `bg_1` running.
+    let listed = run(&ws, "bash", json!({"bg": "list"})).await;
+    assert!(listed.contains("bg_1 [running"), "{listed}");
+
+    // 3. Wait briefly and read incremental output (`tick_2`).
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let logs = run(&ws, "bash", json!({"bg": "output:bg_1"})).await;
+    assert!(logs.contains("tick_2"), "expected delayed output tick_2:\n{logs}");
+
+    // 4. Stop terminates the background job cleanly.
+    let stopped = run(&ws, "bash", json!({"bg": "stop:bg_1"})).await;
+    assert!(stopped.starts_with("Stopped `bg_1`"), "{stopped}");
+
+    // 5. Approval rules auto-allow `bg` job management under `Commands`, while still checking dangerous commands.
+    let rules = crate::approval::ApprovalRules::default();
+    assert_eq!(
+        rules.evaluate(
+            "bash",
+            r#"{"bg":"output:bg_1"}"#,
+            crate::engine::ApprovalPolicy::Commands,
+            None,
+            &[],
+            &[],
+            false
+        ),
+        crate::approval::ApprovalDecision::Allow
+    );
+    assert!(matches!(
+        rules.evaluate(
+            "bash",
+            r#"{"command":"rm -rf /","background":true}"#,
+            crate::engine::ApprovalPolicy::Never,
+            None,
+            &[],
+            &[],
+            false
+        ),
+        crate::approval::ApprovalDecision::Deny { .. }
+    ));
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn read_image_returns_multimodal_tool_message_for_all_wire_adapters() {
+    let (root, ws) = workspace("read-image");
+    let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3];
+    std::fs::write(root.join("app/shot.png"), png_bytes).unwrap();
+
+    let raw = run(&ws, "read", json!({"path": "shot.png"})).await;
+    assert!(raw.starts_with("[Image: shot.png (image/png, 12 bytes)]"), "{raw}");
+
+    let msg = crate::attachments::build_tool_message("c_img", &raw);
+    let parts = msg["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["text"], "[Image: shot.png (image/png, 12 bytes)]");
+    assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+
+    let history = vec![
+        json!({"role": "user", "content": "Inspect shot.png"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c_img", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"shot.png\"}"}}]
+        }),
+        crate::context::for_model(&msg),
+    ];
+
+    // 1. Anthropic Messages serializes tool_result with native image block.
+    let ant = crate::wire::build_anthropic_request("claude-sonnet-4-5", "sys", &history, &[], false, 1_024);
+    let ant_str = ant.to_string();
+    assert!(ant_str.contains("\"type\":\"tool_result\""), "{ant_str}");
+    assert!(ant_str.contains("\"media_type\":\"image/png\""), "{ant_str}");
+
+    // 2. Google GenAI emits functionResponse + inlineData in the same user turn.
+    let gem = crate::wire::build_gemini_request("sys", &history, &[], None, None);
+    let gem_str = gem.to_string();
+    assert!(gem_str.contains("\"functionResponse\""), "{gem_str}");
+    assert!(gem_str.contains("\"inlineData\""), "{gem_str}");
+    assert!(gem_str.contains("\"mimeType\":\"image/png\""), "{gem_str}");
+
+    // 3. OpenAI Responses serializes function_call_output with input_text + input_image.
+    let resp = crate::wire::build_responses_request("gpt-5", "sys", &history, &[], false, None);
+    let resp_str = resp.to_string();
+    assert!(resp_str.contains("\"type\":\"function_call_output\""), "{resp_str}");
+    assert!(resp_str.contains("\"type\":\"input_image\""), "{resp_str}");
+
+    std::fs::remove_dir_all(root).ok();
+}

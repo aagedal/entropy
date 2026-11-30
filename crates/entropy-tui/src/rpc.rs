@@ -648,6 +648,10 @@ fn spawn_rpc_turn(
 ) -> anyhow::Result<()> {
     let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, project_id)?;
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, checkpoint_label));
+    let discovered_skills = entropy::skills::discover_in(
+        Some(&cfg.workspace_root),
+        &entropy::skills::default_global_dirs(),
+    );
     let mut turn_cfg = match crate::build_turn_config(
         project_name,
         project_id,
@@ -658,6 +662,7 @@ fn spawn_rpc_turn(
         post_edit_check,
         mcp,
         lsp,
+        &discovered_skills,
         cfg.approvals,
         cfg.sandbox,
         cfg.capabilities,

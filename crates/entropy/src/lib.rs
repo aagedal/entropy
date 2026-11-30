@@ -2,9 +2,10 @@
 //!
 //! Zero dependencies on UI frameworks, model servers, or OS-specific sandboxes:
 //! - [`prompt`]: ~250-token system prompt with `AGENTS.md` / `CLAUDE.md` and `.entropy/SYSTEM.md` overrides.
-//! - [`tools`] & [`edit`]: 6 focused tools (`read`, `glob`, `grep`, `write`, `edit`, `bash`) with
-//!   forgiving multi-strategy edit matching, atomic multi-hunk edits, closest-snippet hints,
-//!   concise unified diffs, and pluggable [`tools::CommandRunner`] execution.
+//! - [`tools`] & [`edit`]: 7 focused tools (`read`, `glob`, `grep`, `write`, `edit`, `bash`,
+//!   plus isolated `subagent` delegation) with forgiving multi-strategy edit matching, atomic
+//!   multi-hunk edits, closest-snippet hints, concise unified diffs, and pluggable
+//!   [`tools::CommandRunner`] execution.
 //! - [`context`]: Live token estimation, stale tool-output pruning, and structured conversation compaction.
 //! - [`chat`]: Persistent JSON transcripts with non-destructive compaction checkpoints and chat branching (`fork`).
 //! - [`engine`]: Streaming OpenAI-compatible turn loop with mid-turn steering (`steer`),
@@ -36,7 +37,10 @@ pub use approval::{
     ApprovalDecision, ApprovalRules, extract_bash_command, has_shell_metacharacters,
     matches_command_prefix, suggest_command_prefix,
 };
-pub use attachments::{ImageAttachment, MAX_IMAGES_PER_MESSAGE, build_user_message};
+pub use attachments::{
+    ImageAttachment, MAX_IMAGES_PER_MESSAGE, build_tool_message, build_user_message,
+    encode_tool_image_result,
+};
 pub use chat::{
     Chat, ChatStore, ChatSummary, Compaction, DanglingToolCall, ReconcileReport, SubagentMeta,
     interrupted_tool_receipt, project_id_for_path, user_message_title_source,
@@ -54,14 +58,18 @@ pub use engine::{
     TurnMetrics, compact_chat, compact_chat_with_focus, run_turn,
 };
 pub use events::{DEFAULT_EVENT_LOG_CAPACITY, EventLog, SequencedEvent};
-pub use git::{CommitResult, GitSummary, PrDraft, PullRequestInfo, PushResult};
+pub use git::{
+    CommitResult, EphemeralWorktree, GitSummary, PrDraft, PullRequestInfo, PushResult, ReviewDiff,
+    ReviewTarget, WorktreeChanges,
+};
 pub use hooks::{
     HookConfig, HookEvent, HookRunner, PreToolHookOutcome, detect_post_edit_check,
     is_lsp_post_edit_mode, resolve_post_edit_check,
 };
 pub use lsp::{
-    DEFAULT_LSP_DIAGNOSTIC_WAIT, LspDiagnostic, LspManager, LspServerConfig,
-    builtin_lsp_for_extension, path_to_file_uri,
+    DEFAULT_LSP_DIAGNOSTIC_WAIT, DEFAULT_LSP_QUERY_TIMEOUT, LspDiagnostic, LspLocation, LspManager,
+    LspServerConfig, LspSymbol, builtin_lsp_for_extension, file_uri_to_path, format_lsp_symbols,
+    path_to_file_uri,
 };
 pub use mcp::{LAZY_MCP_THRESHOLD, McpManager, McpServerStatus, McpToolInfo};
 pub use models::{
@@ -71,19 +79,22 @@ pub use models::{
     normalize_base_url,
 };
 pub use prompt::PromptConfig;
-pub use sandbox::{SandboxMode, SandboxedShellRunner};
-pub use skills::{Skill, SkillScope};
+pub use sandbox::{SandboxMode, SandboxedShellRunner, expand_sandbox_path};
+pub use skills::{Skill, SkillScope, format_skill_index};
 pub use subagent::{
-    DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentEvent, SubagentObserver,
-    SubagentPersistence, SubagentRequest, run_subagent_loop, run_subagent_loop_with_options,
+    DEFAULT_CLOUD_SUBAGENT_DURATION_SECS, DEFAULT_LOCAL_SUBAGENT_DURATION_SECS,
+    DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentBudget, SubagentCapabilities,
+    SubagentEvent, SubagentMode, SubagentObserver, SubagentPersistence, SubagentRequest,
+    build_review_request, run_subagent_loop, run_subagent_loop_with_budget,
+    run_subagent_loop_with_capabilities, run_subagent_loop_with_options,
 };
 pub use wire::{
     DEFAULT_STREAM_IDLE_TIMEOUT, StreamOptions, http_client, is_context_overflow_error,
     repair_tool_arguments,
 };
 pub use tools::{
-    CommandOutput, CommandRunner, CustomToolRegistry, FileReadTracker, Kind, LocalShellRunner,
-    OutputCallback, PathMapper, PostEditChecker, ReplayPolicy, ToolProvider, Workspace,
-    WorkspaceFolder, clip, clip_inline, inline_output_cap, kind, offload_if_large, replay_policy,
-    run_process, run_process_streaming,
+    BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry, FileReadTracker,
+    Kind, LocalShellRunner, OutputCallback, PathMapper, PostEditChecker, ReplayPolicy,
+    ToolProvider, Workspace, WorkspaceFolder, clip, clip_inline, inline_output_cap, kind,
+    offload_if_large, replay_policy, run_process, run_process_streaming,
 };

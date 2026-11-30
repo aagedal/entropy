@@ -86,6 +86,7 @@ const SENSITIVE_HOME_RELPATHS: &[&str] = &[
 pub struct SandboxedShellRunner {
     cwd: PathBuf,
     mode: SandboxMode,
+    extra_writable_paths: Vec<PathBuf>,
     shell_program: String,
     shell_label: String,
 }
@@ -137,9 +138,23 @@ impl SandboxedShellRunner {
         Self {
             cwd,
             mode,
+            extra_writable_paths: Vec::new(),
             shell_program,
             shell_label,
         }
+    }
+
+    /// Grants write access to additional cache/build paths (e.g. `~/.cargo`, `~/.npm`) inside
+    /// the OS sandbox. Sensitive credential directories (`~/.ssh`, `~/.aws`, etc.) are always rejected.
+    pub fn with_extra_writable_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        for raw in paths {
+            let canon = std::fs::canonicalize(&raw).unwrap_or(raw);
+            if !is_sensitive_path(&canon, home.as_deref()) && !self.extra_writable_paths.contains(&canon) {
+                self.extra_writable_paths.push(canon);
+            }
+        }
+        self
     }
 
     /// Checks whether the host OS has the required sandbox binary available.
@@ -200,53 +215,56 @@ impl CommandRunner for SandboxedShellRunner {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
-        let command = command.to_string();
-        let cwd = self.cwd.clone();
-        let mode = self.mode;
-        let shell_program = self.shell_program.clone();
-
+        let cmd_res = self.build_command(command);
         Box::pin(async move {
-            Self::check_available()?;
-
-            #[cfg(target_os = "macos")]
-            let cmd = {
-                let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-                let tmpdir = std::env::temp_dir();
-                let profile = build_macos_seatbelt_profile(
-                    &cwd,
-                    home.as_deref(),
-                    &tmpdir,
-                    mode.allows_network(),
-                );
-                let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
-                c.args(["-p", &profile, &shell_program, "-c", &command]);
-                c.current_dir(&cwd);
-                c
-            };
-
-            #[cfg(target_os = "linux")]
-            let cmd = {
-                let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-                let args = build_linux_bwrap_args(
-                    &cwd,
-                    home.as_deref(),
-                    &shell_program,
-                    &command,
-                    mode.allows_network(),
-                );
-                let mut c = std::process::Command::new("bwrap");
-                c.args(args);
-                c
-            };
-
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-            let cmd = {
-                let _ = (&cwd, mode, &shell_program, &command);
-                return Err("OS sandbox is not supported on this platform.".into());
-            };
-
+            let cmd = cmd_res?;
             run_process_streaming(cmd, timeout, cancel, on_output).await
         })
+    }
+
+    fn build_command(&self, command: &str) -> Result<std::process::Command, String> {
+        Self::check_available()?;
+
+        #[cfg(target_os = "macos")]
+        let cmd = {
+            let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+            let tmpdir = std::env::temp_dir();
+            let profile = build_macos_seatbelt_profile_with_extras(
+                &self.cwd,
+                home.as_deref(),
+                &tmpdir,
+                self.mode.allows_network(),
+                &self.extra_writable_paths,
+            );
+            let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
+            c.args(["-p", &profile, &self.shell_program, "-c", command]);
+            c.current_dir(&self.cwd);
+            c
+        };
+
+        #[cfg(target_os = "linux")]
+        let cmd = {
+            let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+            let args = build_linux_bwrap_args_with_extras(
+                &self.cwd,
+                home.as_deref(),
+                &self.shell_program,
+                command,
+                self.mode.allows_network(),
+                &self.extra_writable_paths,
+            );
+            let mut c = std::process::Command::new("bwrap");
+            c.args(args);
+            c
+        };
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let cmd = {
+            let _ = command;
+            return Err("OS sandbox is not supported on this platform.".into());
+        };
+
+        Ok(cmd)
     }
 }
 
@@ -258,6 +276,44 @@ fn sbpl_escape(path: &Path) -> String {
         .replace('"', "\\\"")
 }
 
+/// Expands a configured `sandbox_writable_paths` entry (`~/...`, absolute, or workspace-relative).
+pub fn expand_sandbox_path(raw: &str, workspace_root: &Path) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = trimmed.strip_prefix("~/") {
+        directories::BaseDirs::new()?.home_dir().join(rest)
+    } else {
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            p
+        } else {
+            workspace_root.join(p)
+        }
+    };
+    Some(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
+    let Some(home) = home_dir else {
+        return false;
+    };
+    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    if path == home || canon_path == canon_home {
+        return true;
+    }
+    for rel in SENSITIVE_HOME_RELPATHS {
+        let target = home.join(rel);
+        let canon_target = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        if path.starts_with(&target) || canon_path.starts_with(&canon_target) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Builds a macOS Seatbelt SBPL profile allowing workspace + temp writes only, denying reads of
 /// sensitive credential folders, and optionally denying outbound network connections.
 pub fn build_macos_seatbelt_profile(
@@ -265,6 +321,17 @@ pub fn build_macos_seatbelt_profile(
     home_dir: Option<&Path>,
     temp_dir: &Path,
     allow_network: bool,
+) -> String {
+    build_macos_seatbelt_profile_with_extras(workspace_root, home_dir, temp_dir, allow_network, &[])
+}
+
+/// Variant of [`build_macos_seatbelt_profile`] granting additional write subpaths (e.g. `~/.cargo`).
+pub fn build_macos_seatbelt_profile_with_extras(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    temp_dir: &Path,
+    allow_network: bool,
+    extra_writable: &[PathBuf],
 ) -> String {
     let ws = sbpl_escape(workspace_root);
     let tmp = sbpl_escape(temp_dir);
@@ -292,7 +359,14 @@ pub fn build_macos_seatbelt_profile(
         }
     }
 
-    // Restrict file writes strictly to the workspace, temp space, and null/tty devices.
+    // Restrict file writes strictly to the workspace, temp space, configured caches, and null/tty.
+    let mut extra_rules = String::new();
+    for path in extra_writable {
+        if !is_sensitive_path(path, home_dir) {
+            let esc = sbpl_escape(path);
+            extra_rules.push_str(&format!("  (subpath \"{esc}\")\n"));
+        }
+    }
     rules.push_str(&format!(
         "(allow file-write*\n\
          \x20 (subpath \"{ws}\")\n\
@@ -300,6 +374,7 @@ pub fn build_macos_seatbelt_profile(
          \x20 (subpath \"/tmp\")\n\
          \x20 (subpath \"/private/tmp\")\n\
          \x20 (subpath \"/private/var/folders\")\n\
+         {extra_rules}\
          \x20 (literal \"/dev/null\")\n\
          \x20 (literal \"/dev/tty\")\n\
          \x20 (literal \"/dev/dtracehelper\"))\n"
@@ -324,6 +399,18 @@ pub fn build_linux_bwrap_args(
     shell_program: &str,
     command: &str,
     allow_network: bool,
+) -> Vec<String> {
+    build_linux_bwrap_args_with_extras(workspace_root, home_dir, shell_program, command, allow_network, &[])
+}
+
+/// Variant of [`build_linux_bwrap_args`] bind-mounting additional writable cache directories.
+pub fn build_linux_bwrap_args_with_extras(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    shell_program: &str,
+    command: &str,
+    allow_network: bool,
+    extra_writable: &[PathBuf],
 ) -> Vec<String> {
     let ws = workspace_root.display().to_string();
     let mut args: Vec<String> = vec![
@@ -351,6 +438,16 @@ pub fn build_linux_bwrap_args(
                 args.push("/dev/null".into());
                 args.push(p.display().to_string());
             }
+        }
+    }
+
+    // Bind-mount any configured extra writable cache dirs (when existing and non-sensitive).
+    for path in extra_writable {
+        if path.exists() && !is_sensitive_path(path, home_dir) {
+            let s = path.display().to_string();
+            args.push("--bind".into());
+            args.push(s.clone());
+            args.push(s);
         }
     }
 
@@ -452,6 +549,49 @@ mod tests {
             assert_eq!(args[pos - 1], "/dev/null");
             assert_eq!(args[pos - 2], "--ro-bind");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extra_writable_paths_allow_caches_but_reject_sensitive_credential_dirs() {
+        let dir = std::env::temp_dir().join(format!("entropy-sb-extras-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cargo_cache = dir.join(".cargo");
+        let ssh_dir = dir.join(".ssh");
+        let ws = dir.join("project");
+        std::fs::create_dir_all(&cargo_cache).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let extras = vec![cargo_cache.clone(), ssh_dir.clone()];
+
+        let sbpl = build_macos_seatbelt_profile_with_extras(&ws, Some(&dir), &dir, false, &extras);
+        assert!(sbpl.contains(&format!("(subpath \"{}\")", cargo_cache.display())), "{sbpl}");
+        // `.ssh` must never appear in allow file-write* even if explicitly passed or aliased via symlink.
+        let write_section = sbpl.split("(allow file-write*").nth(1).unwrap();
+        assert!(!write_section.contains(".ssh"), "sensitive dir leaked into write rules:\n{write_section}");
+
+        #[cfg(unix)]
+        {
+            let link_to_ssh = dir.join("cache-link");
+            std::os::unix::fs::symlink(&ssh_dir, &link_to_ssh).unwrap();
+            let sbpl_link = build_macos_seatbelt_profile_with_extras(
+                &ws,
+                Some(&dir),
+                &dir,
+                false,
+                std::slice::from_ref(&link_to_ssh),
+            );
+            let write_sec_link = sbpl_link.split("(allow file-write*").nth(1).unwrap();
+            assert!(!write_sec_link.contains("cache-link"), "symlink to .ssh leaked into write rules:\n{write_sec_link}");
+        }
+
+        let bwrap = build_linux_bwrap_args_with_extras(&ws, Some(&dir), "/bin/sh", "cargo test", false, &extras);
+        let cargo_str = cargo_cache.display().to_string();
+        assert!(bwrap.windows(3).any(|w| w == ["--bind", cargo_str.as_str(), cargo_str.as_str()]), "{bwrap:?}");
+        let ssh_str = ssh_dir.display().to_string();
+        assert!(!bwrap.windows(3).any(|w| w == ["--bind", ssh_str.as_str(), ssh_str.as_str()]), "{bwrap:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
