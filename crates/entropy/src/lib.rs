@@ -47,8 +47,8 @@ pub use chat::{
 };
 pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
 pub use config::{
-    CustomToolConfig, EntropyConfig, McpServerConfig, ProfileConfig, ResolvedEndpointConfig,
-    SubagentConfig,
+    CustomToolConfig, EntropyConfig, McpOAuthConfig, McpServerConfig, ProfileConfig,
+    ResolvedEndpointConfig, SubagentConfig,
 };
 pub use context::{CompactionPlan, ContextBudget, PruneReport, PruneState, TokenCalibrator};
 pub use edit::{EditOutcome, EditSpec, MatchStrategy, apply_edit, apply_multi_edit, unified_diff};
@@ -71,7 +71,10 @@ pub use lsp::{
     LspServerConfig, LspSymbol, builtin_lsp_for_extension, file_uri_to_path, format_lsp_locations,
     format_lsp_symbols, path_to_file_uri, resolve_symbol_position,
 };
-pub use mcp::{LAZY_MCP_THRESHOLD, McpManager, McpServerStatus, McpToolInfo};
+pub use mcp::{
+    LAZY_MCP_THRESHOLD, McpManager, McpPromptArgument, McpPromptInfo, McpPromptMessage,
+    McpResourceInfo, McpServerStatus, McpToolInfo,
+};
 pub use models::{
     BUILTIN_PROVIDERS, ModelInfo, ModelPricing, ProviderPreset, ReasoningEffort, WireProtocol,
     completions_url, endpoint_url, estimate_cost_usd, estimate_model_pricing, fetch_models,

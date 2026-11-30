@@ -246,6 +246,12 @@ impl ModelEndpoint {
     pub fn wire_protocol(&self) -> crate::models::WireProtocol {
         crate::models::WireProtocol::from_endpoint_url(&self.completions_url)
     }
+
+    /// Sets an explicit reasoning/thinking effort override on this endpoint.
+    pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.reasoning_effort = effort;
+        self
+    }
 }
 
 
@@ -268,6 +274,72 @@ pub struct TurnConfig {
     /// Optional lifecycle hooks (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `post-turn`).
     pub hooks: Option<HookRunner>,
     pub max_steps: usize,
+}
+
+impl TurnConfig {
+    /// Creates a [`TurnConfig`] with sensible embedder defaults:
+    /// `ApprovalPolicy::Commands`, default [`ApprovalRules`], interactive approvals,
+    /// no extra tools/hooks/sub-agents, and [`MAX_STEPS`].
+    pub fn new(
+        store: ChatStore,
+        endpoint: ModelEndpoint,
+        system_prompt: impl Into<String>,
+        workspace: Workspace,
+    ) -> Self {
+        Self {
+            store,
+            endpoint,
+            system_prompt: system_prompt.into(),
+            workspace,
+            approvals: ApprovalPolicy::default(),
+            approval_rules: ApprovalRules::default(),
+            non_interactive: false,
+            subagents: None,
+            extra_tools: Vec::new(),
+            hooks: None,
+            max_steps: MAX_STEPS,
+        }
+    }
+
+    pub fn with_approvals(mut self, approvals: ApprovalPolicy) -> Self {
+        self.approvals = approvals;
+        self
+    }
+
+    pub fn with_approval_rules(mut self, rules: ApprovalRules) -> Self {
+        self.approval_rules = rules;
+        self
+    }
+
+    pub fn with_non_interactive(mut self, non_interactive: bool) -> Self {
+        self.non_interactive = non_interactive;
+        self
+    }
+
+    pub fn with_subagents(mut self, handler: Arc<dyn SubagentHandler>) -> Self {
+        self.subagents = Some(handler);
+        self
+    }
+
+    pub fn with_extra_tool(mut self, provider: Arc<dyn ToolProvider>) -> Self {
+        self.extra_tools.push(provider);
+        self
+    }
+
+    pub fn with_extra_tools(mut self, providers: Vec<Arc<dyn ToolProvider>>) -> Self {
+        self.extra_tools.extend(providers);
+        self
+    }
+
+    pub fn with_hooks(mut self, hooks: HookRunner) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.max_steps = max_steps.max(1);
+        self
+    }
 }
 
 /// Detects doom loops when the model repeats the exact same `(tool, args)` 3× in a row

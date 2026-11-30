@@ -5,8 +5,10 @@
 //! - Live turn events are emitted as flat [`entropy::SequencedEvent`] objects (`seq`, `timestamp_ms`, `type`, ...).
 //! - Every incoming command accepts an optional `"id"` echoed back on its `{"type":"response",...}` line.
 //! - Supports mid-turn `steer` / `follow_up` (plus `when_busy` on `prompt`), interactive `approve`,
-//!   cursor-based `replay`, crash-resume `continue`, `state`, `sessions`, `switch`, `new`, `undo`,
-//!   `compact`, `stop`, and `quit`.
+//!   cursor-based `replay`, crash-resume `continue`, `state`, `context`, `messages`, `sessions`,
+//!   `switch`, `new`, `fork`, `delete_session`, `undo`, `rewind`, `compact`, `set_mode`,
+//!   `set_model`, `set_approvals`, `set_sandbox`, `skills`, `mcp_status`, `mcp_resources`,
+//!   `mcp_read_resource`, `mcp_prompts`, `mcp_get_prompt`, `config`, `stop`, and `quit`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,10 +17,11 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use entropy::{
-    ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, DEFAULT_EVENT_LOG_CAPACITY, EntropyConfig,
-    EventLog, EventSink, HarnessEvent, ImageAttachment, LspManager, MAX_STEPS, McpManager,
-    SandboxMode, SessionManager, TurnCheckpoint, TurnMetrics, build_user_message,
-    compact_chat_with_focus, project_id_for_path, run_turn,
+    ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, ContextBudget, DEFAULT_EVENT_LOG_CAPACITY,
+    EntropyConfig, EventLog, EventSink, HarnessEvent, ImageAttachment, LspManager, MAX_STEPS,
+    McpManager, ReasoningEffort, SandboxMode, SessionManager, TurnCheckpoint, TurnMetrics,
+    build_user_message, compact_chat_with_focus, context, infer_context_window,
+    project_id_for_path, run_turn,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -87,15 +90,72 @@ enum RpcCommand {
         after_seq: u64,
     },
     State,
+    Context,
+    Messages {
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     Sessions,
     Switch {
         session: String,
     },
     New,
+    Fork {
+        #[serde(default)]
+        at: Option<usize>,
+    },
+    DeleteSession {
+        session: String,
+    },
     Undo,
+    Rewind {
+        turn_index: usize,
+        #[serde(default)]
+        restore_files: bool,
+    },
     Compact {
         #[serde(default)]
         focus: Option<String>,
+    },
+    SetMode {
+        mode: String,
+    },
+    SetModel {
+        model: String,
+        #[serde(default)]
+        context_window: Option<u64>,
+        #[serde(default)]
+        think: Option<String>,
+    },
+    SetApprovals {
+        policy: String,
+    },
+    SetSandbox {
+        mode: String,
+    },
+    Skills,
+    McpStatus,
+    McpResources {
+        #[serde(default)]
+        server: Option<String>,
+    },
+    McpReadResource {
+        #[serde(default)]
+        server: Option<String>,
+        uri: String,
+    },
+    McpPrompts {
+        #[serde(default)]
+        server: Option<String>,
+    },
+    McpGetPrompt {
+        #[serde(default)]
+        server: Option<String>,
+        name: String,
+        #[serde(default)]
+        arguments: Value,
     },
     Config {
         #[serde(default)]
@@ -135,7 +195,7 @@ pub async fn run_rpc_stdio(cfg: RpcConfig) -> anyhow::Result<()> {
 
 /// Runs bidirectional JSONL RPC over arbitrary async reader + writer (used by both CLI and tests).
 pub async fn run_rpc_io<R>(
-    cfg: RpcConfig,
+    mut cfg: RpcConfig,
     reader: R,
     writer: Box<dyn Write + Send>,
 ) -> anyhow::Result<()>
@@ -150,6 +210,12 @@ where
         .to_string();
     let project_id = project_id_for_path(&cfg.workspace_root);
     let post_edit_check = cfg.config.post_edit_check.clone();
+    let mut plan_mode = !cfg.capabilities.edits && !cfg.capabilities.bash;
+    let build_capabilities = WorkspaceCapabilities {
+        edits: if plan_mode { true } else { cfg.capabilities.edits },
+        bash: if plan_mode { true } else { cfg.capabilities.bash },
+        subagents: cfg.capabilities.subagents,
+    };
 
     let mcp_manager = if !cfg.config.mcp.is_empty() {
         Some(Arc::new(
@@ -237,6 +303,11 @@ where
             "model": cfg.connection.model,
             "wire": cfg.connection.wire.label(),
             "context_window": cfg.connection.context_window,
+            "mode": if plan_mode { "plan" } else { "build" },
+            "approvals": approval_policy_label(cfg.approvals),
+            "sandbox": cfg.sandbox.config_value(),
+            "think": cfg.connection.reasoning_effort.config_value(),
+            "mcp_servers": mcp_manager.as_ref().map_or(0, |m| m.statuses().len()),
             "busy": false,
             "message_count": chat.messages.len(),
             "dangling_tool_calls": chat.dangling_tool_calls().len(),
@@ -531,6 +602,11 @@ where
                                 "model": cfg.connection.model,
                                 "wire": cfg.connection.wire.label(),
                                 "context_window": cfg.connection.context_window,
+                                "mode": if plan_mode { "plan" } else { "build" },
+                                "approvals": approval_policy_label(cfg.approvals),
+                                "sandbox": cfg.sandbox.config_value(),
+                                "think": cfg.connection.reasoning_effort.config_value(),
+                                "mcp_servers": mcp_manager.as_ref().map_or(0, |m| m.statuses().len()),
                                 "busy": active_turn,
                                 "message_count": chat.messages.len(),
                                 "checkpoints": checkpoints.len(),
@@ -539,6 +615,79 @@ where
                                 "last_turn_metrics": last_metrics,
                                 "session_metrics": session_metrics,
                                 "latest_seq": event_log.latest_seq(),
+                            }),
+                        );
+                    }
+
+                    RpcCommand::Context => {
+                        let budget = ContextBudget::for_window_and_wire(
+                            cfg.connection.context_window,
+                            cfg.connection.wire,
+                        );
+                        let active = context::active_messages(&chat);
+                        let discovered_skills = entropy::skills::discover_in(
+                            Some(&cfg.workspace_root),
+                            &entropy::skills::default_global_dirs(),
+                        );
+                        let mut prompt_cfg = entropy::PromptConfig::local(
+                            &project_name,
+                            cfg.workspace_root.clone(),
+                            "shell",
+                        );
+                        prompt_cfg.edits = cfg.capabilities.edits;
+                        prompt_cfg.commands = cfg.capabilities.bash;
+                        prompt_cfg.subagents = cfg.capabilities.subagents;
+                        prompt_cfg.skills = discovered_skills;
+                        let system_val = json!({
+                            "role": "system",
+                            "content": entropy::prompt::build(&prompt_cfg)
+                        });
+                        let system_tokens = context::estimate_value_tokens(&system_val);
+                        let message_tokens: u64 =
+                            active.iter().map(context::estimate_value_tokens).sum();
+                        let tool_tokens: u64 = if plan_mode { 360 } else { 620 }
+                            + mcp_manager.as_ref().map_or(0, |m| {
+                                let n = m.tool_count();
+                                if n > entropy::LAZY_MCP_THRESHOLD { 120 } else { (n as u64) * 90 }
+                            });
+                        let estimated_total = system_tokens + message_tokens + tool_tokens;
+                        write_ok(
+                            &writer,
+                            req_id,
+                            json!({
+                                "context_window": budget.context_window,
+                                "estimated_total": estimated_total,
+                                "system_tokens": system_tokens,
+                                "tool_tokens": tool_tokens,
+                                "message_tokens": message_tokens,
+                                "active_messages": active.len(),
+                                "total_messages": chat.messages.len(),
+                                "prune_threshold": budget.prune_threshold(),
+                                "compact_threshold": budget.compact_threshold(),
+                                "pruned_tools": chat.prune_state.pruned_count(),
+                                "prune_epoch": chat.prune_state.epoch,
+                                "compacted_before_index": chat.compaction.as_ref().map(|c| c.before_index),
+                                "mode": if plan_mode { "plan" } else { "build" },
+                                "approvals": approval_policy_label(cfg.approvals),
+                                "sandbox": cfg.sandbox.config_value(),
+                            }),
+                        );
+                    }
+
+                    RpcCommand::Messages { offset, limit } => {
+                        let total = chat.messages.len();
+                        let start = offset.unwrap_or(0).min(total);
+                        let end = limit
+                            .map(|l| start.saturating_add(l).min(total))
+                            .unwrap_or(total);
+                        write_ok(
+                            &writer,
+                            req_id,
+                            json!({
+                                "chat": chat.id,
+                                "total": total,
+                                "offset": start,
+                                "messages": &chat.messages[start..end],
                             }),
                         );
                     }
@@ -589,6 +738,67 @@ where
                         write_ok(&writer, req_id, json!({"chat": chat.id}));
                     }
 
+                    RpcCommand::Fork { at } => {
+                        if active_turn {
+                            write_err(&writer, req_id, "stop the active turn before forking");
+                            continue;
+                        }
+                        if chat.messages.is_empty() {
+                            write_err(&writer, req_id, "nothing to fork yet");
+                            continue;
+                        }
+                        let count = at.unwrap_or(chat.messages.len()).min(chat.messages.len());
+                        let mut forked = chat.fork(count);
+                        match cfg.store.save(&mut forked) {
+                            Ok(()) => {
+                                chat = forked;
+                                checkpoints.clear();
+                                sessions.file_tracker().clear();
+                                *metrics_state.lock().unwrap() = (None, TurnMetrics::default());
+                                write_ok(
+                                    &writer,
+                                    req_id,
+                                    json!({
+                                        "chat": chat.id,
+                                        "title": chat.title,
+                                        "parent_id": chat.parent_id,
+                                        "forked_at": chat.forked_at,
+                                        "message_count": chat.messages.len(),
+                                    }),
+                                );
+                            }
+                            Err(e) => write_err(&writer, req_id, format!("fork failed: {e:#}")),
+                        }
+                    }
+
+                    RpcCommand::DeleteSession { session } => {
+                        if active_turn && session == chat.id {
+                            write_err(&writer, req_id, "stop the active turn before deleting the active session");
+                            continue;
+                        }
+                        sessions.stop_and_delete(&session);
+                        match cfg.store.delete(&project_id, &session) {
+                            Ok(()) => {
+                                if session == chat.id {
+                                    chat = Chat::new(&project_id);
+                                    checkpoints.clear();
+                                    sessions.file_tracker().clear();
+                                    *metrics_state.lock().unwrap() = (None, TurnMetrics::default());
+                                }
+                                write_ok(
+                                    &writer,
+                                    req_id,
+                                    json!({
+                                        "deleted": true,
+                                        "session": session,
+                                        "active_chat": chat.id,
+                                    }),
+                                );
+                            }
+                            Err(e) => write_err(&writer, req_id, format!("delete failed: {e:#}")),
+                        }
+                    }
+
                     RpcCommand::Undo => {
                         if active_turn {
                             write_err(&writer, req_id, "wait for the active turn before running undo");
@@ -620,6 +830,65 @@ where
                         }
                     }
 
+                    RpcCommand::Rewind { turn_index, restore_files } => {
+                        if active_turn {
+                            write_err(&writer, req_id, "wait for the active turn before rewinding");
+                            continue;
+                        }
+                        let target = turn_index.min(chat.messages.len());
+                        let mut restored_files = 0usize;
+                        let mut removed_files = 0usize;
+                        let mut restore_err: Option<String> = None;
+                        if restore_files {
+                            while checkpoints
+                                .last()
+                                .is_some_and(|c| c.turn_message_index >= target)
+                            {
+                                let ckpt = checkpoints.pop().unwrap();
+                                match ckpt.restore() {
+                                    Ok(rep) => {
+                                        restored_files += rep.restored.len();
+                                        removed_files += rep.removed.len();
+                                    }
+                                    Err(e) => {
+                                        checkpoints.push(ckpt);
+                                        restore_err = Some(format!("rewind restore failed: {e:#}"));
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            checkpoints.retain(|c| c.turn_message_index < target);
+                        }
+                        if let Some(err) = restore_err {
+                            write_err(&writer, req_id, err);
+                            continue;
+                        }
+                        chat.messages.truncate(target);
+                        if chat
+                            .compaction
+                            .as_ref()
+                            .is_some_and(|c| c.before_index > target)
+                        {
+                            chat.compaction = None;
+                        }
+                        chat.prune_state = Default::default();
+                        sessions.file_tracker().clear();
+                        let _ = cfg.store.save(&mut chat);
+                        let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
+                        write_ok(
+                            &writer,
+                            req_id,
+                            json!({
+                                "rewound": true,
+                                "message_count": chat.messages.len(),
+                                "restored_files": restored_files,
+                                "removed_files": removed_files,
+                                "remaining_checkpoints": checkpoints.len(),
+                            }),
+                        );
+                    }
+
                     RpcCommand::Compact { focus } => {
                         if active_turn {
                             write_err(&writer, req_id, "wait for the active turn before compacting");
@@ -637,6 +906,213 @@ where
                             }
                             Ok(None) => write_ok(&writer, req_id, json!({"compacted": false})),
                             Err(e) => write_err(&writer, req_id, format!("compaction failed: {e:#}")),
+                        }
+                    }
+
+                    RpcCommand::SetMode { mode } => {
+                        match mode.trim().to_ascii_lowercase().as_str() {
+                            "plan" | "read_only" | "readonly" => {
+                                plan_mode = true;
+                                cfg.capabilities.edits = false;
+                                cfg.capabilities.bash = false;
+                                write_ok(
+                                    &writer,
+                                    req_id,
+                                    json!({
+                                        "mode": "plan",
+                                        "edits": cfg.capabilities.edits,
+                                        "bash": cfg.capabilities.bash,
+                                    }),
+                                );
+                            }
+                            "build" | "default" => {
+                                plan_mode = false;
+                                cfg.capabilities = build_capabilities;
+                                write_ok(
+                                    &writer,
+                                    req_id,
+                                    json!({
+                                        "mode": "build",
+                                        "edits": cfg.capabilities.edits,
+                                        "bash": cfg.capabilities.bash,
+                                    }),
+                                );
+                            }
+                            other => {
+                                write_err(&writer, req_id, format!("unknown mode `{other}` (use `build` or `plan`)"));
+                            }
+                        }
+                    }
+
+                    RpcCommand::SetModel { model, context_window, think } => {
+                        let trimmed = model.trim();
+                        if trimmed.is_empty() {
+                            write_err(&writer, req_id, "model cannot be empty");
+                            continue;
+                        }
+                        if let Some(t) = think.as_deref() {
+                            let Some(parsed) = parse_reasoning_effort(t) else {
+                                write_err(
+                                    &writer,
+                                    req_id,
+                                    format!("unknown think level `{t}` (use auto|off|low|medium|high)"),
+                                );
+                                continue;
+                            };
+                            cfg.connection.reasoning_effort = parsed;
+                        }
+                        cfg.connection.model = trimmed.to_string();
+                        cfg.connection.context_window = context_window
+                            .or_else(|| infer_context_window(trimmed))
+                            .unwrap_or(cfg.connection.context_window);
+                        write_ok(
+                            &writer,
+                            req_id,
+                            json!({
+                                "model": cfg.connection.model,
+                                "context_window": cfg.connection.context_window,
+                                "think": cfg.connection.reasoning_effort.config_value(),
+                            }),
+                        );
+                    }
+
+                    RpcCommand::SetApprovals { policy } => {
+                        match policy.trim().to_ascii_lowercase().as_str() {
+                            "commands" => cfg.approvals = ApprovalPolicy::Commands,
+                            "everything" => cfg.approvals = ApprovalPolicy::Everything,
+                            "never" => cfg.approvals = ApprovalPolicy::Never,
+                            other => {
+                                write_err(
+                                    &writer,
+                                    req_id,
+                                    format!("unknown approval policy `{other}` (use commands|everything|never)"),
+                                );
+                                continue;
+                            }
+                        }
+                        write_ok(
+                            &writer,
+                            req_id,
+                            json!({ "approvals": approval_policy_label(cfg.approvals) }),
+                        );
+                    }
+
+                    RpcCommand::SetSandbox { mode } => {
+                        let Some(parsed) = SandboxMode::parse(&mode) else {
+                            write_err(
+                                &writer,
+                                req_id,
+                                format!("unknown sandbox mode `{mode}` (use workspace|workspace-net|off)"),
+                            );
+                            continue;
+                        };
+                        cfg.sandbox = parsed;
+                        write_ok(
+                            &writer,
+                            req_id,
+                            json!({ "sandbox": cfg.sandbox.config_value() }),
+                        );
+                    }
+
+                    RpcCommand::Skills => {
+                        let discovered = entropy::skills::discover_in(
+                            Some(&cfg.workspace_root),
+                            &entropy::skills::default_global_dirs(),
+                        );
+                        let list: Vec<Value> = discovered
+                            .into_iter()
+                            .map(|s| {
+                                json!({
+                                    "name": s.name,
+                                    "description": s.description,
+                                    "scope": s.scope.label(),
+                                    "path": s.path.display().to_string(),
+                                })
+                            })
+                            .collect();
+                        write_ok(&writer, req_id, json!({ "skills": list }));
+                    }
+
+                    RpcCommand::McpStatus => {
+                        if let Some(mcp) = &mcp_manager {
+                            write_ok(
+                                &writer,
+                                req_id,
+                                json!({
+                                    "servers": mcp.statuses(),
+                                    "tool_count": mcp.tool_count(),
+                                    "resource_count": mcp.resources().len(),
+                                    "prompt_count": mcp.prompts().len(),
+                                }),
+                            );
+                        } else {
+                            write_ok(
+                                &writer,
+                                req_id,
+                                json!({
+                                    "servers": [],
+                                    "tool_count": 0,
+                                    "resource_count": 0,
+                                    "prompt_count": 0,
+                                }),
+                            );
+                        }
+                    }
+
+                    RpcCommand::McpResources { server } => {
+                        let filter = server.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                        let resources: Vec<_> = mcp_manager
+                            .as_ref()
+                            .map(|m| {
+                                m.resources()
+                                    .iter()
+                                    .filter(|r| filter.is_none_or(|f| r.server == f))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        write_ok(&writer, req_id, json!({ "resources": resources }));
+                    }
+
+                    RpcCommand::McpReadResource { server, uri } => {
+                        let Some(mcp) = &mcp_manager else {
+                            write_err(&writer, req_id, "no MCP servers connected");
+                            continue;
+                        };
+                        match mcp.read_resource(server.as_deref(), &uri).await {
+                            Ok(content) => {
+                                write_ok(&writer, req_id, json!({ "uri": uri, "content": content }))
+                            }
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                        }
+                    }
+
+                    RpcCommand::McpPrompts { server } => {
+                        let filter = server.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                        let prompts: Vec<_> = mcp_manager
+                            .as_ref()
+                            .map(|m| {
+                                m.prompts()
+                                    .iter()
+                                    .filter(|p| filter.is_none_or(|f| p.server == f))
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        write_ok(&writer, req_id, json!({ "prompts": prompts }));
+                    }
+
+                    RpcCommand::McpGetPrompt { server, name, arguments } => {
+                        let Some(mcp) = &mcp_manager else {
+                            write_err(&writer, req_id, "no MCP servers connected");
+                            continue;
+                        };
+                        let args_obj = if arguments.is_object() { arguments } else { json!({}) };
+                        match mcp.get_prompt(server.as_deref(), &name, args_obj).await {
+                            Ok(messages) => {
+                                write_ok(&writer, req_id, json!({ "name": name, "messages": messages }))
+                            }
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
                         }
                     }
 
@@ -743,6 +1219,25 @@ fn spawn_rpc_turn(
     });
 
     Ok(())
+}
+
+fn approval_policy_label(policy: ApprovalPolicy) -> &'static str {
+    match policy {
+        ApprovalPolicy::Commands => "commands",
+        ApprovalPolicy::Everything => "everything",
+        ApprovalPolicy::Never => "never",
+    }
+}
+
+fn parse_reasoning_effort(raw: &str) -> Option<ReasoningEffort> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(ReasoningEffort::Auto),
+        "off" | "none" => Some(ReasoningEffort::Off),
+        "low" => Some(ReasoningEffort::Low),
+        "medium" | "med" => Some(ReasoningEffort::Medium),
+        "high" => Some(ReasoningEffort::High),
+        _ => None,
+    }
 }
 
 fn load_rpc_images(workspace_root: &Path, paths: &[String]) -> anyhow::Result<Vec<ImageAttachment>> {
@@ -1098,6 +1593,154 @@ mod tests {
             .write_all(b"{\"id\":\"q1\",\"cmd\":\"quit\"}\n")
             .await
             .unwrap();
+        server.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rpc_parity_commands_cover_mode_model_fork_rewind_context_and_mcp() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-rpc-parity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".entropy/skills/demo")).unwrap();
+        std::fs::write(
+            dir.join(".entropy/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\nRun demo.\n",
+        )
+        .unwrap();
+
+        let store = ChatStore::at(dir.join("chats"));
+        let project_id = project_id_for_path(&dir);
+        let mut chat = Chat::new(&project_id);
+        chat.messages = vec![
+            json!({"role": "user", "content": "first turn"}),
+            json!({"role": "assistant", "content": "first reply"}),
+            json!({"role": "user", "content": "second turn"}),
+            json!({"role": "assistant", "content": "second reply"}),
+        ];
+        store.save(&mut chat).unwrap();
+        let orig_id = chat.id.clone();
+
+        let conn = Connection {
+            base_url: "http://127.0.0.1:9999/v1".into(),
+            api_key: String::new(),
+            model: "qwen3-coder".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Auto,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            startup_warning: None,
+        };
+
+        let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let writer: Box<dyn Write + Send> = Box::new(SharedBuf(out_buf.clone()));
+
+        let rpc_cfg = RpcConfig {
+            workspace_root: dir.clone(),
+            store,
+            connection: conn,
+            config: EntropyConfig::default(),
+            approvals: ApprovalPolicy::Commands,
+            sandbox: SandboxMode::Off,
+            capabilities: WorkspaceCapabilities {
+                edits: true,
+                bash: true,
+                subagents: true,
+            },
+            initial_chat: chat,
+            max_steps: 4,
+            include_deltas: false,
+        };
+
+        let server = tokio::spawn(async move {
+            run_rpc_io(rpc_cfg, BufReader::new(server_rx), writer)
+                .await
+                .unwrap();
+        });
+
+        let ready = wait_for_event(&out_buf, |v| v["type"] == "ready").await;
+        assert_eq!(ready["mode"], "build");
+        assert_eq!(ready["approvals"], "commands");
+        assert_eq!(ready["sandbox"], "off");
+
+        async fn send(tx: &mut tokio::io::DuplexStream, line: &str) {
+            let payload = format!("{line}\n");
+            tx.write_all(payload.as_bytes()).await.unwrap();
+        }
+
+        // `set_mode` -> plan -> build
+        send(&mut client_tx, r#"{"id":"m1","cmd":"set_mode","mode":"plan"}"#).await;
+        let r = wait_for_event(&out_buf, |v| v["id"] == "m1").await;
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["mode"], "plan");
+        assert_eq!(r["edits"], false);
+
+        // `set_model`, `set_approvals`, `set_sandbox`
+        send(&mut client_tx, r#"{"id":"m2","cmd":"set_model","model":"gpt-5","context_window":128000,"think":"low"}"#).await;
+        let r = wait_for_event(&out_buf, |v| v["id"] == "m2").await;
+        assert_eq!(r["model"], "gpt-5");
+        assert_eq!(r["context_window"], 128000);
+        assert_eq!(r["think"], "low");
+
+        send(&mut client_tx, r#"{"id":"a1","cmd":"set_approvals","policy":"never"}"#).await;
+        let r = wait_for_event(&out_buf, |v| v["id"] == "a1").await;
+        assert_eq!(r["approvals"], "never");
+
+        send(&mut client_tx, r#"{"id":"s1","cmd":"set_sandbox","mode":"workspace"}"#).await;
+        let r = wait_for_event(&out_buf, |v| v["id"] == "s1").await;
+        assert_eq!(r["sandbox"], "workspace");
+
+        // `context`, `messages`, `skills`, `mcp_status`
+        send(&mut client_tx, r#"{"id":"ctx","cmd":"context"}"#).await;
+        let r = wait_for_event(&out_buf, |v| v["id"] == "ctx").await;
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["context_window"], 128000);
+        assert_eq!(r["total_messages"], 4);
+
+        send(&mut client_tx, r#"{"id":"msgs","cmd":"messages","offset":1,"limit":2}"#).await;
+        let r = wait_for_event(&out_buf, |v| v["id"] == "msgs").await;
+        assert_eq!(r["messages"].as_array().unwrap().len(), 2);
+
+        send(&mut client_tx, r#"{"id":"sk","cmd":"skills"}"#).await;
+        let r = wait_for_event(&out_buf, |v| v["id"] == "sk").await;
+        assert!(r["skills"].as_array().unwrap().iter().any(|s| s["name"] == "demo"));
+
+        send(&mut client_tx, r#"{"id":"mcp","cmd":"mcp_status"}"#).await;
+        let r = wait_for_event(&out_buf, |v| v["id"] == "mcp").await;
+        assert_eq!(r["tool_count"], 0);
+
+        // `fork` at message 2 -> switches to forked session -> `rewind` to 1 -> `delete_session` on original
+        send(&mut client_tx, r#"{"id":"fk","cmd":"fork","at":2}"#).await;
+        let r = wait_for_event(&out_buf, |v| v["id"] == "fk").await;
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["message_count"], 2);
+        assert_eq!(r["parent_id"], orig_id);
+
+        send(&mut client_tx, r#"{"id":"rw","cmd":"rewind","turn_index":1,"restore_files":false}"#).await;
+        let r = wait_for_event(&out_buf, |v| v["id"] == "rw").await;
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["message_count"], 1);
+
+        send(
+            &mut client_tx,
+            &format!(r#"{{"id":"del","cmd":"delete_session","session":"{orig_id}"}}"#),
+        )
+        .await;
+        let r = wait_for_event(&out_buf, |v| v["id"] == "del").await;
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["deleted"], true);
+
+        send(&mut client_tx, r#"{"id":"q","cmd":"quit"}"#).await;
         server.await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
