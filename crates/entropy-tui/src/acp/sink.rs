@@ -1,0 +1,506 @@
+//! ACP `session/update` streaming sink, tool metadata/locations, usage updates, and history replay.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use entropy::{
+    EventSink, HarnessEvent, SessionManager, extract_bash_command, suggest_command_prefix,
+};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+use super::{
+    PendingClientRequest, PendingClientRequests, emit_session_update, emit_text_chunk,
+    write_json_line,
+};
+
+struct DeltaCursor {
+    sent_content: usize,
+    sent_reasoning: usize,
+    last_used: u64,
+    last_size: u64,
+}
+
+/// Bridges `entropy::HarnessEvent`s into ACP `session/update` notifications and
+/// `session/request_permission` reverse requests.
+pub(super) struct AcpEventSink {
+    session_id: String,
+    cwd: PathBuf,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    sessions: Arc<SessionManager>,
+    pending_client_reqs: PendingClientRequests,
+    next_client_req_id: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+    cursor: Mutex<DeltaCursor>,
+}
+
+impl AcpEventSink {
+    pub(super) fn new(
+        session_id: String,
+        cwd: PathBuf,
+        writer: Arc<Mutex<Box<dyn Write + Send>>>,
+        sessions: Arc<SessionManager>,
+        pending_client_reqs: PendingClientRequests,
+        next_client_req_id: Arc<AtomicU64>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            session_id,
+            cwd,
+            writer,
+            sessions,
+            pending_client_reqs,
+            next_client_req_id,
+            cancelled,
+            cursor: Mutex::new(DeltaCursor {
+                sent_content: 0,
+                sent_reasoning: 0,
+                last_used: 0,
+                last_size: 0,
+            }),
+        }
+    }
+}
+
+impl EventSink for AcpEventSink {
+    fn emit(&self, event: HarnessEvent) {
+        match event {
+            HarnessEvent::Delta {
+                content, reasoning, ..
+            } => {
+                let mut cur = self.cursor.lock().unwrap();
+                if reasoning.len() < cur.sent_reasoning
+                    || !reasoning.is_char_boundary(cur.sent_reasoning)
+                {
+                    cur.sent_reasoning = 0;
+                }
+                if reasoning.len() > cur.sent_reasoning {
+                    let chunk = &reasoning[cur.sent_reasoning..];
+                    cur.sent_reasoning = reasoning.len();
+                    emit_text_chunk(&self.writer, &self.session_id, "agent_thought_chunk", chunk);
+                }
+                if content.len() < cur.sent_content || !content.is_char_boundary(cur.sent_content) {
+                    cur.sent_content = 0;
+                }
+                if content.len() > cur.sent_content {
+                    let chunk = &content[cur.sent_content..];
+                    cur.sent_content = content.len();
+                    emit_text_chunk(&self.writer, &self.session_id, "agent_message_chunk", chunk);
+                }
+            }
+            HarnessEvent::Message { message, .. } => {
+                match message.get("role").and_then(Value::as_str) {
+                    Some("assistant") => {
+                        let mut cur = self.cursor.lock().unwrap();
+                        if let Some(reasoning) = message.get("reasoning").and_then(Value::as_str) {
+                            if reasoning.len() < cur.sent_reasoning
+                                || !reasoning.is_char_boundary(cur.sent_reasoning)
+                            {
+                                cur.sent_reasoning = 0;
+                            }
+                            if reasoning.len() > cur.sent_reasoning {
+                                emit_text_chunk(
+                                    &self.writer,
+                                    &self.session_id,
+                                    "agent_thought_chunk",
+                                    &reasoning[cur.sent_reasoning..],
+                                );
+                            }
+                        }
+                        if let Some(content) = message.get("content").and_then(Value::as_str) {
+                            if content.len() < cur.sent_content
+                                || !content.is_char_boundary(cur.sent_content)
+                            {
+                                cur.sent_content = 0;
+                            }
+                            if content.len() > cur.sent_content {
+                                emit_text_chunk(
+                                    &self.writer,
+                                    &self.session_id,
+                                    "agent_message_chunk",
+                                    &content[cur.sent_content..],
+                                );
+                            }
+                        }
+                        cur.sent_content = 0;
+                        cur.sent_reasoning = 0;
+                        drop(cur);
+
+                        if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                            for call in calls {
+                                emit_tool_call_start(
+                                    &self.writer,
+                                    &self.session_id,
+                                    &self.cwd,
+                                    call,
+                                    "in_progress",
+                                );
+                            }
+                        }
+                    }
+                    Some("tool") => {
+                        emit_tool_call_result(&self.writer, &self.session_id, &message);
+                    }
+                    _ => {}
+                }
+            }
+            HarnessEvent::ToolOutput { call, chunk, .. } => {
+                if !chunk.is_empty() {
+                    emit_session_update(
+                        &self.writer,
+                        &self.session_id,
+                        json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": call,
+                            "status": "in_progress",
+                            "content": [{
+                                "type": "content",
+                                "content": {
+                                    "type": "text",
+                                    "text": chunk
+                                }
+                            }]
+                        }),
+                    );
+                }
+            }
+            HarnessEvent::Usage {
+                used,
+                size,
+                estimated,
+                ..
+            } => {
+                let mut cur = self.cursor.lock().unwrap();
+                cur.last_used = used;
+                cur.last_size = size;
+                drop(cur);
+                if !estimated && size > 0 {
+                    emit_session_update(
+                        &self.writer,
+                        &self.session_id,
+                        json!({
+                            "sessionUpdate": "usage_update",
+                            "used": used,
+                            "size": size
+                        }),
+                    );
+                }
+            }
+            HarnessEvent::Metrics { metrics, .. } => {
+                let (used, size) = {
+                    let cur = self.cursor.lock().unwrap();
+                    (cur.last_used, cur.last_size)
+                };
+                if size > 0 || metrics.estimated_cost_usd.is_some() {
+                    let mut payload = json!({
+                        "sessionUpdate": "usage_update",
+                        "used": used,
+                        "size": size
+                    });
+                    if let Some(usd) = metrics.estimated_cost_usd {
+                        payload["cost"] = json!({
+                            "amount": usd,
+                            "currency": "USD"
+                        });
+                    }
+                    emit_session_update(&self.writer, &self.session_id, payload);
+                }
+            }
+            HarnessEvent::Approval {
+                chat,
+                call,
+                name,
+                arguments,
+            } => {
+                let req_id = self.next_client_req_id.fetch_add(1, Ordering::Relaxed);
+                let (tx, rx) = oneshot::channel();
+                self.pending_client_reqs.lock().unwrap().insert(
+                    req_id,
+                    PendingClientRequest {
+                        session_id: self.session_id.clone(),
+                        tx,
+                    },
+                );
+
+                let raw_input: Value =
+                    serde_json::from_str(&arguments).unwrap_or_else(|_| json!({ "raw": arguments }));
+                let locations = extract_tool_locations(&self.cwd, &name, &raw_input);
+                let mut tool_call_obj = json!({
+                    "toolCallId": call,
+                    "title": format_tool_title(&name, &arguments),
+                    "kind": acp_tool_kind(&name),
+                    "status": "pending",
+                    "rawInput": raw_input
+                });
+                if !locations.is_empty() {
+                    tool_call_obj["locations"] = Value::Array(locations);
+                }
+                let perm_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/request_permission",
+                    "params": {
+                        "sessionId": self.session_id,
+                        "toolCall": tool_call_obj,
+                        "options": [
+                            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                            { "optionId": "allow_always", "name": "Allow for session", "kind": "allow_always" },
+                            { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                        ]
+                    }
+                });
+                write_json_line(&self.writer, &perm_req);
+
+                let sessions = self.sessions.clone();
+                let cancelled = self.cancelled.clone();
+                tokio::spawn(async move {
+                    let (allow, persist_allow) = match rx.await {
+                        Ok(Ok(result)) => {
+                            let outcome = result.get("outcome").unwrap_or(&result);
+                            let kind = outcome
+                                .get("outcome")
+                                .and_then(Value::as_str)
+                                .or_else(|| outcome.as_str())
+                                .unwrap_or("cancelled");
+                            let option_id = outcome
+                                .get("optionId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            match (kind, option_id) {
+                                ("selected", "allow_once") | ("approved", _) => (true, false),
+                                ("selected", "allow_always") => (true, true),
+                                _ => (false, false),
+                            }
+                        }
+                        _ => (false, false),
+                    };
+                    if !cancelled.load(Ordering::SeqCst) {
+                        if persist_allow {
+                            if name == "bash" {
+                                let cmd = extract_bash_command(&arguments);
+                                if let Some(prefix) = suggest_command_prefix(&cmd) {
+                                    sessions.allow_command_prefix(prefix);
+                                }
+                            } else {
+                                sessions.allow_tool(name);
+                            }
+                        }
+                        sessions.answer(&chat, &call, allow);
+                    }
+                });
+            }
+            HarnessEvent::Notice { .. } | HarnessEvent::State { .. } => {}
+        }
+    }
+}
+
+fn emit_tool_call_start(
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    session_id: &str,
+    cwd: &Path,
+    call: &Value,
+    status: &str,
+) {
+    let call_id = call["id"].as_str().unwrap_or("");
+    let name = call["function"]["name"].as_str().unwrap_or("tool");
+    let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
+    let parsed_input: Value =
+        serde_json::from_str(raw_args).unwrap_or_else(|_| json!({ "raw": raw_args }));
+    let locations = extract_tool_locations(cwd, name, &parsed_input);
+    let mut update = json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": call_id,
+        "title": format_tool_title(name, raw_args),
+        "kind": acp_tool_kind(name),
+        "status": status,
+        "rawInput": parsed_input
+    });
+    if !locations.is_empty() {
+        update["locations"] = Value::Array(locations);
+    }
+    emit_session_update(writer, session_id, update);
+}
+
+fn emit_tool_call_result(
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    session_id: &str,
+    message: &Value,
+) {
+    let call_id = message["tool_call_id"].as_str().unwrap_or("");
+    let out = extract_message_text(&message["content"]);
+    let status = if out.starts_with("Error:") {
+        "failed"
+    } else {
+        "completed"
+    };
+    emit_session_update(
+        writer,
+        session_id,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": call_id,
+            "status": status,
+            "content": [{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": out
+                }
+            }],
+            "rawOutput": out
+        }),
+    );
+}
+
+/// Replays persisted chat history (user messages, reasoning, assistant text, tool calls, and tool
+/// results) as ACP `session/update` notifications during `session/load`.
+pub(super) fn replay_chat_history(
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    session_id: &str,
+    cwd: &Path,
+    messages: &[Value],
+) {
+    for msg in messages {
+        match msg.get("role").and_then(Value::as_str) {
+            Some("user") => {
+                let text = extract_message_text(&msg["content"]);
+                if !text.is_empty() {
+                    emit_text_chunk(writer, session_id, "user_message_chunk", &text);
+                }
+            }
+            Some("assistant") => {
+                if let Some(reasoning) = msg.get("reasoning").and_then(Value::as_str)
+                    && !reasoning.is_empty()
+                {
+                    emit_text_chunk(writer, session_id, "agent_thought_chunk", reasoning);
+                }
+                let text = extract_message_text(&msg["content"]);
+                if !text.is_empty() {
+                    emit_text_chunk(writer, session_id, "agent_message_chunk", &text);
+                }
+                if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        emit_tool_call_start(writer, session_id, cwd, call, "in_progress");
+                    }
+                }
+            }
+            Some("tool") => {
+                emit_tool_call_result(writer, session_id, msg);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn extract_message_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Extracts ACP `ToolCallLocation` entries (`{ path, line? }`) so host editors can render
+/// clickable file links and follow-along highlights for tool calls.
+pub(super) fn extract_tool_locations(cwd: &Path, name: &str, args: &Value) -> Vec<Value> {
+    let raw_path = match name {
+        "read" | "edit" | "write" | "lsp" => args.get("path").and_then(Value::as_str),
+        "grep" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.trim().is_empty() && *p != "."),
+        _ => None,
+    };
+    let Some(raw_path) = raw_path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Vec::new();
+    };
+    let resolved = {
+        let p = PathBuf::from(raw_path);
+        if p.is_absolute() {
+            p
+        } else {
+            cwd.join(p)
+        }
+    };
+    let line = match name {
+        "read" => args
+            .get("offset")
+            .or_else(|| args.get("start_line"))
+            .and_then(Value::as_u64)
+            .filter(|&l| l > 0),
+        "lsp" => args.get("line").and_then(Value::as_u64).filter(|&l| l > 0),
+        _ => None,
+    };
+    let mut loc = json!({ "path": resolved.display().to_string() });
+    if let Some(l) = line {
+        loc["line"] = json!(l);
+    }
+    vec![loc]
+}
+
+pub(super) fn acp_tool_kind(name: &str) -> &'static str {
+    match name {
+        "read" => "read",
+        "edit" | "write" => "edit",
+        "glob" | "grep" | "lsp" => "search",
+        "bash" => "execute",
+        "subagent" => "think",
+        _ => "other",
+    }
+}
+
+pub(super) fn format_tool_title(name: &str, raw_args: &str) -> String {
+    let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
+    match name {
+        "read" => {
+            let p = args["path"].as_str().unwrap_or("");
+            if args["outline"].as_bool().unwrap_or(false) {
+                format!("Outline {p}")
+            } else {
+                format!("Read {p}")
+            }
+        }
+        "edit" => format!("Edit {}", args["path"].as_str().unwrap_or("")),
+        "write" => format!("Write {}", args["path"].as_str().unwrap_or("")),
+        "glob" => format!("Glob {}", args["pattern"].as_str().unwrap_or("")),
+        "grep" => format!("Search {}", args["pattern"].as_str().unwrap_or("")),
+        "lsp" => {
+            let action = args["action"].as_str().unwrap_or("query");
+            let path = args["path"].as_str().unwrap_or("");
+            if let Some(line) = args["line"].as_u64() {
+                format!("LSP {action} {path}:{line}")
+            } else if !path.is_empty() {
+                format!("LSP {action} {path}")
+            } else {
+                format!("LSP {action}")
+            }
+        }
+        "bash" => {
+            if let Some(bg) = args["bg"].as_str().filter(|s| !s.trim().is_empty()) {
+                format!("Background job `{bg}`")
+            } else {
+                let cmd = args["command"].as_str().unwrap_or("");
+                let short: String = cmd.chars().take(72).collect();
+                if args["background"].as_bool().unwrap_or(false) {
+                    format!("Run background `{short}`")
+                } else {
+                    format!("Run `{short}`")
+                }
+            }
+        }
+        "subagent" => {
+            let desc = args["description"].as_str().unwrap_or("Investigate codebase");
+            match args["mode"].as_str() {
+                Some(m) if !m.is_empty() && m != "read_only" => format!("Sub-agent ({m}): {desc}"),
+                _ => format!("Sub-agent: {desc}"),
+            }
+        }
+        other => other.to_string(),
+    }
+}

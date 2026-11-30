@@ -123,6 +123,8 @@ impl AppState {
                             steps: Vec::new(),
                             live_text: None,
                             result: None,
+                            patch_path: None,
+                            patch_status: None,
                         },
                     );
                 }
@@ -172,6 +174,7 @@ impl AppState {
                         sub.started_at = None;
                         sub.status = "done".into();
                         sub.live_text = None;
+                        sub.patch_path = entropy::extract_worktree_patch_path(&result);
                         sub.result = Some(result);
                         if let Some(u) = usage {
                             sub.tokens = u.total_tokens;
@@ -231,6 +234,22 @@ impl AppState {
             TuiEvent::GitActionFinished { message, is_error } => {
                 self.push_notice(message, is_error);
             }
+            TuiEvent::PatchApplied { subagent_id, result } => match result {
+                Ok(summary) => {
+                    if let Some(sub) = self.active_subagents.get_mut(&subagent_id) {
+                        sub.patch_status = Some("applied".into());
+                    }
+                    self.push_notice(summary, false);
+                }
+                Err(err) => {
+                    if let Some(sub) = self.active_subagents.get_mut(&subagent_id)
+                        && sub.patch_status.as_deref() == Some("applying…")
+                    {
+                        sub.patch_status = None;
+                    }
+                    self.push_notice(format!("Apply patch failed: {err}"), true);
+                }
+            },
             TuiEvent::DiffLoaded { title, result } => match result {
                 Ok(diff) => {
                     if diff.trim().is_empty() {
@@ -241,6 +260,7 @@ impl AppState {
                             title,
                             lines,
                             scroll: 0,
+                            return_to: None,
                         });
                     }
                 }

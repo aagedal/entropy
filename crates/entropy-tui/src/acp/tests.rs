@@ -1,0 +1,643 @@
+use super::*;
+use std::io;
+use base64::Engine as _;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::net::TcpListener;
+
+use crate::acp::sink::{acp_tool_kind, extract_tool_locations, format_tool_title};
+
+struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn spawn_mock_llm(responses: Vec<String>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for sse_body in responses {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            let _ = sock.write_all(http.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+fn read_emitted_json(buf: &Arc<Mutex<Vec<u8>>>) -> Vec<Value> {
+    let raw = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn mock_connection(base_url: String) -> Connection {
+    Connection {
+        base_url,
+        api_key: String::new(),
+        model: "local-test".into(),
+        context_window: 32_768,
+        available_models: vec![
+            entropy::ModelInfo {
+                id: "local-test".into(),
+                context_window: Some(32_768),
+            },
+            entropy::ModelInfo {
+                id: "qwen3-coder".into(),
+                context_window: Some(65_536),
+            },
+        ],
+        source_label: "mock".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        startup_warning: None,
+    }
+}
+
+#[tokio::test]
+async fn acp_lifecycle_streams_updates_permissions_mode_switch_and_load() {
+    let root = std::env::temp_dir().join(format!("entropy-acp-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("hello.txt"), "hello world\n").unwrap();
+
+    // Turn 1: model emits reasoning + bash call (requires approval!) -> final text answer with usage.
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Checking file.\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_bash\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf acp_ok\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":420,\"completion_tokens\":25}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let step2 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Ran command: \"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"acp_ok\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":510,\"completion_tokens\":12}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let base_url = spawn_mock_llm(vec![step1, step2]).await;
+
+    let store = ChatStore::at(root.join("chats"));
+    let cfg = AcpConfig {
+        workspace_root: root.clone(),
+        store,
+        connection: mock_connection(base_url),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 4,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    // 1. Initialize
+    client_tx
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":true}}}\n",
+        )
+        .await
+        .unwrap();
+    // 2. session/new
+    let new_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": { "cwd": root.display().to_string(), "mcpServers": [] }
+    });
+    client_tx
+        .write_all(format!("{new_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    // Wait until `session/new` response arrives so we know the `sessionId`.
+    let session_id = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if let Some(resp) = msgs.iter().find(|m| m.get("id") == Some(&json!(2))) {
+            break resp["result"]["sessionId"].as_str().unwrap().to_string();
+        }
+    };
+
+    // 3. session/prompt triggering a reverse `session/request_permission` for `bash`.
+    let prompt_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "Run printf acp_ok" }]
+        }
+    });
+    client_tx
+        .write_all(format!("{prompt_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    // Wait for the agent's reverse `session/request_permission` request and approve it!
+    let perm_req_id = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if let Some(req) = msgs
+            .iter()
+            .find(|m| m.get("method").and_then(Value::as_str) == Some("session/request_permission"))
+        {
+            break req["id"].as_u64().unwrap();
+        }
+    };
+    let perm_resp = json!({
+        "jsonrpc": "2.0",
+        "id": perm_req_id,
+        "result": {
+            "outcome": {
+                "outcome": "selected",
+                "optionId": "allow_once"
+            }
+        }
+    });
+    client_tx
+        .write_all(format!("{perm_resp}\n").as_bytes())
+        .await
+        .unwrap();
+
+    // Wait for `session/prompt` response (id=3).
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if msgs.iter().any(|m| m.get("id") == Some(&json!(3))) {
+            break;
+        }
+    }
+
+    // 4. Switch mode to `plan` and verify `session/load` replays history (including tool calls).
+    let mode_req = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "session/set_mode",
+        "params": { "sessionId": session_id, "modeId": "plan" }
+    });
+    let load_req = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "session/load",
+        "params": { "sessionId": session_id, "cwd": root.display().to_string() }
+    });
+    client_tx
+        .write_all(format!("{mode_req}\n{load_req}\n").as_bytes())
+        .await
+        .unwrap();
+    drop(client_tx);
+    server.await.unwrap();
+
+    let msgs = read_emitted_json(&out_buf);
+    let init = msgs.iter().find(|m| m.get("id") == Some(&json!(1))).unwrap();
+    assert_eq!(init["result"]["protocolVersion"], 1);
+    assert_eq!(init["result"]["agentInfo"]["name"], "entropy");
+    assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
+    assert!(init["result"]["agentCapabilities"]["sessionCapabilities"]["list"].is_object());
+    assert!(init["result"]["agentCapabilities"]["sessionCapabilities"]["fork"].is_object());
+    assert!(init["result"]["agentCapabilities"]["sessionCapabilities"]["resume"].is_object());
+
+    let new_res = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap();
+    assert!(new_res["result"]["configOptions"].is_array());
+
+    let prompt_res = msgs.iter().find(|m| m.get("id") == Some(&json!(3))).unwrap();
+    assert_eq!(prompt_res["result"]["stopReason"], "end_turn");
+
+    let updates: Vec<&Value> = msgs
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/update"))
+        .map(|m| &m["params"]["update"])
+        .collect();
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "agent_thought_chunk"));
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "session_info_update"));
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "usage_update" && u["size"] == 32_768));
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "tool_call" && u["toolCallId"] == "c_bash"));
+    assert!(updates.iter().any(|u| {
+        u["sessionUpdate"] == "tool_call_update"
+            && u["toolCallId"] == "c_bash"
+            && u["status"] == "completed"
+    }));
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "current_mode_update" && u["currentModeId"] == "plan"));
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "config_option_update"));
+    assert!(updates.iter().any(|u| u["sessionUpdate"] == "user_message_chunk"));
+
+    // Verify `session/load` replayed tool call + tool result too (at least 2 `tool_call` events for `c_bash`).
+    let bash_tool_calls = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call" && u["toolCallId"] == "c_bash")
+        .count();
+    assert!(bash_tool_calls >= 2, "expected live + replayed tool_call updates");
+
+    // Verify incremental message chunks reconstruct the exact text without duplication.
+    let streamed: String = msgs
+        .iter()
+        .take_while(|m| m.get("id") != Some(&json!(3)))
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/update"))
+        .filter_map(|m| {
+            let u = &m["params"]["update"];
+            (u["sessionUpdate"] == "agent_message_chunk")
+                .then(|| u["content"]["text"].as_str())
+                .flatten()
+        })
+        .collect();
+    assert_eq!(streamed, "Ran command: acp_ok");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn acp_session_list_fork_resume_config_options_and_slash_commands() {
+    let root = std::env::temp_dir().join(format!("entropy-acp-deep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let sample_file = root.join("note.txt");
+    std::fs::write(&sample_file, "v1\n").unwrap();
+
+    let store = ChatStore::at(root.join("chats"));
+    let project_id = project_id_for_path(&std::fs::canonicalize(&root).unwrap_or(root.clone()));
+
+    // Seed a saved chat + a persisted checkpoint so `/undo`, `session/list`, `session/resume`,
+    // and `session/fork` can be exercised without needing any TCP socket.
+    let mut seeded = Chat::new(&project_id);
+    seeded.title = "Seeded session".into();
+    seeded.messages.push(json!({ "role": "user", "content": "Hello" }));
+    seeded.messages.push(json!({ "role": "assistant", "content": "Hi there" }));
+    store.save(&mut seeded).unwrap();
+    let seeded_id = seeded.id.clone();
+
+    let recorder = CheckpointRecorder::new(0, "Edit note");
+    recorder.record_before_write(&sample_file);
+    std::fs::write(&sample_file, "v2\n").unwrap();
+    let ckpt = recorder.finish().unwrap();
+    store.save_checkpoints(&project_id, &seeded_id, &[ckpt]).unwrap();
+
+    let cfg = AcpConfig {
+        workspace_root: root.clone(),
+        store: store.clone(),
+        connection: mock_connection("http://127.0.0.1:1/v1".into()),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 4,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let reqs = vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/list",
+            "params": { "cwd": root.display().to_string() }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/resume",
+            "params": { "sessionId": seeded_id, "cwd": root.display().to_string() }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_config_option",
+            "params": { "sessionId": seeded_id, "configId": "thought_level", "value": "high" }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/set_config_option",
+            "params": { "sessionId": seeded_id, "configId": "sandbox", "value": "workspace" }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/set_config_option",
+            "params": { "sessionId": seeded_id, "configId": "approvals", "value": "never" }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "session/prompt",
+            "params": { "sessionId": seeded_id, "prompt": [{ "type": "text", "text": "/context" }] }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "session/prompt",
+            "params": { "sessionId": seeded_id, "prompt": [{ "type": "text", "text": "/undo" }] }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session/fork",
+            "params": { "sessionId": seeded_id, "atMessageIndex": 1 }
+        }),
+    ];
+    for req in reqs {
+        client_tx
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(client_tx);
+    server.await.unwrap();
+
+    let msgs = read_emitted_json(&out_buf);
+
+    // 1. session/list returns seeded session with RFC 3339 updatedAt.
+    let list_res = msgs.iter().find(|m| m.get("id") == Some(&json!(1))).unwrap();
+    let sessions = list_res["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["sessionId"], seeded_id);
+    assert_eq!(sessions[0]["title"], "Seeded session");
+    assert!(sessions[0]["updatedAt"].as_str().unwrap().ends_with('Z'));
+
+    // 2. session/resume attaches without replaying user_message_chunk.
+    let resume_res = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap();
+    assert!(resume_res["result"]["configOptions"].is_array());
+    assert!(!msgs.iter().any(|m| {
+        m.get("method").and_then(Value::as_str) == Some("session/update")
+            && m["params"]["update"]["sessionUpdate"] == "user_message_chunk"
+    }));
+
+    // 3-5. configOptions reflect updated thought_level, sandbox, approvals, and full model list.
+    let cfg_res = msgs.iter().find(|m| m.get("id") == Some(&json!(5))).unwrap();
+    let opts = cfg_res["result"]["configOptions"].as_array().unwrap();
+    let find_opt = |id: &str| opts.iter().find(|o| o["id"] == id).unwrap();
+    assert_eq!(find_opt("thought_level")["currentValue"], "high");
+    assert_eq!(find_opt("sandbox")["currentValue"], "workspace");
+    assert_eq!(find_opt("approvals")["currentValue"], "never");
+    assert_eq!(find_opt("model")["options"].as_array().unwrap().len(), 2);
+
+    // 6-7. `/context` reports updated settings and `/undo` restores `note.txt` back to `v1`.
+    let agent_texts: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/update"))
+        .filter_map(|m| {
+            let u = &m["params"]["update"];
+            (u["sessionUpdate"] == "agent_message_chunk")
+                .then(|| u["content"]["text"].as_str())
+                .flatten()
+        })
+        .collect();
+    assert!(
+        agent_texts
+            .iter()
+            .any(|t| t.contains("Thinking: `high`") && t.contains("Sandbox: `workspace`")),
+        "expected /context output: {agent_texts:?}"
+    );
+    assert!(
+        agent_texts.iter().any(|t| t.contains("Undid turn checkpoint")),
+        "expected /undo output: {agent_texts:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&sample_file).unwrap(), "v1\n");
+
+    // 8. `session/fork` creates a distinct persisted session with truncated history and inherited config.
+    let fork_res = msgs.iter().find(|m| m.get("id") == Some(&json!(8))).unwrap();
+    let forked_id = fork_res["result"]["sessionId"].as_str().unwrap();
+    assert_ne!(forked_id, seeded_id);
+    let forked_chat = store.load(&project_id, forked_id).unwrap();
+    assert_eq!(forked_chat.messages.len(), 1);
+    assert_eq!(forked_chat.parent_id.as_deref(), Some(seeded_id.as_str()));
+    let fork_opts = fork_res["result"]["configOptions"].as_array().unwrap();
+    assert_eq!(
+        fork_opts.iter().find(|o| o["id"] == "sandbox").unwrap()["currentValue"],
+        "workspace"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn parses_acp_text_resource_link_embedded_resource_and_image_blocks() {
+    let png_b64 = base64::engine::general_purpose::STANDARD
+        .encode([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let blocks = vec![
+        json!({ "type": "text", "text": "Inspect this file" }),
+        json!({ "type": "resource_link", "uri": "file:///repo/src/lib.rs", "name": "lib.rs" }),
+        json!({ "type": "resource", "resource": { "uri": "file:///repo/README.md", "text": "# Demo" } }),
+        json!({ "type": "image", "data": png_b64, "mimeType": "image/png" }),
+    ];
+    let (text, images) = parse_acp_prompt_blocks(&blocks).unwrap();
+    assert!(text.contains("Inspect this file"));
+    assert!(text.contains("[Referenced resource: lib.rs (file:///repo/src/lib.rs)]"));
+    assert!(text.contains("<resource uri=\"file:///repo/README.md\">\n# Demo\n</resource>"));
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].mime, "image/png");
+    assert_eq!(images[0].size_bytes, 8);
+}
+
+#[test]
+fn extracts_tool_locations_lsp_titles_and_rfc3339_timestamps() {
+    let cwd = PathBuf::from("/workspace/demo");
+    let read_locs = extract_tool_locations(&cwd, "read", &json!({ "path": "src/main.rs", "offset": 42 }));
+    assert_eq!(read_locs, vec![json!({ "path": "/workspace/demo/src/main.rs", "line": 42 })]);
+
+    let lsp_locs = extract_tool_locations(&cwd, "lsp", &json!({ "action": "definition", "path": "src/lib.rs", "line": 12 }));
+    assert_eq!(lsp_locs, vec![json!({ "path": "/workspace/demo/src/lib.rs", "line": 12 })]);
+    assert_eq!(acp_tool_kind("lsp"), "search");
+    assert_eq!(
+        format_tool_title("lsp", r#"{"action":"definition","path":"src/lib.rs","line":12}"#),
+        "LSP definition src/lib.rs:12"
+    );
+
+    assert_eq!(format_rfc3339_utc(0), "1970-01-01T00:00:00Z");
+    assert_eq!(format_rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+
+    let caps = AcpClientCapabilities::from_params(&json!({
+        "clientCapabilities": {
+            "fs": { "readTextFile": true, "writeTextFile": false },
+            "terminal": true
+        }
+    }));
+    assert!(caps.fs_read_text_file);
+    assert!(!caps.fs_write_text_file);
+    assert!(caps.terminal);
+}
+
+#[tokio::test]
+async fn acp_session_cancel_aborts_inflight_turn_with_cancelled_stop_reason() {
+    let root = std::env::temp_dir().join(format!("entropy-acp-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Model requests a non-safe bash command so the turn pauses waiting on `session/request_permission`.
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_wait\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf wait_cancel\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let base_url = spawn_mock_llm(vec![step1]).await;
+
+    let cfg = AcpConfig {
+        workspace_root: root.clone(),
+        store: ChatStore::at(root.join("chats")),
+        connection: mock_connection(base_url),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 4,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let new_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session/new",
+        "params": { "cwd": root.display().to_string() }
+    });
+    client_tx
+        .write_all(format!("{new_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let session_id = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if let Some(resp) = msgs.iter().find(|m| m.get("id") == Some(&json!(1))) {
+            break resp["result"]["sessionId"].as_str().unwrap().to_string();
+        }
+    };
+
+    let prompt_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "Run echo hi" }]
+        }
+    });
+    client_tx
+        .write_all(format!("{prompt_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    // Wait until permission request arrives, then cancel instead of approving!
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if msgs
+            .iter()
+            .any(|m| m.get("method").and_then(Value::as_str) == Some("session/request_permission"))
+        {
+            break;
+        }
+    }
+    let cancel_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": { "sessionId": session_id }
+    });
+    client_tx
+        .write_all(format!("{cancel_notif}\n").as_bytes())
+        .await
+        .unwrap();
+
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if msgs.iter().any(|m| m.get("id") == Some(&json!(2))) {
+            break;
+        }
+    }
+    drop(client_tx);
+    server.await.unwrap();
+
+    let msgs = read_emitted_json(&out_buf);
+    let prompt_res = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap();
+    assert_eq!(prompt_res["result"]["stopReason"], "cancelled");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

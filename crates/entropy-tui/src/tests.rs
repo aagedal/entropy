@@ -164,6 +164,10 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
             Some(AltShortcut::Model)
         );
         assert_eq!(
+            match_alt_shortcut(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::NONE)),
+            Some(AltShortcut::Model)
+        );
+        assert_eq!(
             match_alt_shortcut(KeyEvent::new(KeyCode::Char('®'), KeyModifiers::NONE)),
             Some(AltShortcut::RawScrollback)
         );

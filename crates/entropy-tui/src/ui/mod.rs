@@ -177,12 +177,18 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
     let mut running = 0usize;
     let mut done = 0usize;
     let mut failed = 0usize;
+    let mut ready_patches = 0usize;
     let mut tokens = 0u64;
     let mut latest_label = String::new();
 
     for id in &state.subagent_order {
         if let Some(sub) = state.active_subagents.get(id) {
             tokens = tokens.saturating_add(sub.tokens);
+            if sub.patch_status.is_none()
+                && sub.patch_path.as_ref().is_some_and(|p| p.is_file())
+            {
+                ready_patches += 1;
+            }
             if sub.is_running() {
                 running += 1;
                 latest_label = format!("[{}] {}", sub.role, sub.title);
@@ -233,6 +239,15 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(BOT_FG),
         ),
     ];
+    if ready_patches > 0 {
+        spans.push(Span::styled(
+            format!(
+                " · {ready_patches} patch{} ready",
+                if ready_patches == 1 { "" } else { "es" }
+            ),
+            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+        ));
+    }
     if !latest_label.is_empty() {
         spans.push(Span::styled(
             format!(" · {}", truncate_inline(&latest_label, 36)),
