@@ -33,7 +33,7 @@ fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
     if call.name == "subagent" {
         return cfg.subagents.is_some() && SubagentMode::from_args(&call.arguments).is_readonly();
     }
-    if matches!(call.name.as_str(), "read" | "glob" | "grep") {
+    if matches!(call.name.as_str(), "read" | "glob" | "grep" | "lsp") {
         return !cfg.approvals.asks(&call.name);
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
