@@ -673,6 +673,11 @@ async fn tui_event_loop(
                                 open_external_editor(terminal, &mut state)?;
                                 term_events = EventStream::new();
                             }
+                            LoopEffect::EditMemory => {
+                                drop(term_events);
+                                open_memory_editor(terminal, &mut state)?;
+                                term_events = EventStream::new();
+                            }
                             LoopEffect::RawScrollback => {
                                 if state.inline_mode {
                                     state.raw_mode = !state.raw_mode;
@@ -813,11 +818,12 @@ fn enter_raw_scrollback_view(
     Ok(())
 }
 
-/// Suspends the TUI to edit the current composer buffer in `$VISUAL` / `$EDITOR` (`Ctrl+G`).
-fn open_external_editor(
+/// Resolves `$VISUAL` / `$EDITOR`, suspends the TUI, runs the editor on `path`, and restores the TUI.
+fn run_external_editor_on_path(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    state: &mut AppState,
-) -> anyhow::Result<()> {
+    inline_mode: bool,
+    path: &std::path::Path,
+) -> anyhow::Result<(String, io::Result<std::process::ExitStatus>)> {
     let editor = std::env::var("VISUAL")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -830,6 +836,49 @@ fn open_external_editor(
             }
         });
 
+    disable_raw_mode()?;
+    if inline_mode {
+        execute!(terminal.backend_mut(), DisableBracketedPaste)?;
+    } else {
+        execute!(
+            terminal.backend_mut(),
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        )?;
+    }
+    terminal.show_cursor()?;
+
+    let mut parts = editor.split_whitespace();
+    let program = parts.next().unwrap_or("vi");
+    let mut cmd = std::process::Command::new(program);
+    for arg in parts {
+        cmd.arg(arg);
+    }
+    cmd.arg(path);
+    let status = cmd.status();
+
+    enable_raw_mode()?;
+    if inline_mode {
+        execute!(terminal.backend_mut(), EnableBracketedPaste)?;
+    } else {
+        execute!(
+            terminal.backend_mut(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
+    }
+    terminal.clear()?;
+
+    Ok((editor, status))
+}
+
+/// Suspends the TUI to edit the current composer buffer in `$VISUAL` / `$EDITOR` (`Ctrl+G`).
+fn open_external_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &mut AppState,
+) -> anyhow::Result<()> {
     let tmp_path = {
         use std::io::Write as _;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -851,40 +900,7 @@ fn open_external_editor(
         p
     };
 
-    disable_raw_mode()?;
-    if state.inline_mode {
-        execute!(terminal.backend_mut(), DisableBracketedPaste)?;
-    } else {
-        execute!(
-            terminal.backend_mut(),
-            LeaveAlternateScreen,
-            DisableMouseCapture,
-            DisableBracketedPaste
-        )?;
-    }
-    terminal.show_cursor()?;
-
-    let mut parts = editor.split_whitespace();
-    let program = parts.next().unwrap_or("vi");
-    let mut cmd = std::process::Command::new(program);
-    for arg in parts {
-        cmd.arg(arg);
-    }
-    cmd.arg(&tmp_path);
-    let status = cmd.status();
-
-    enable_raw_mode()?;
-    if state.inline_mode {
-        execute!(terminal.backend_mut(), EnableBracketedPaste)?;
-    } else {
-        execute!(
-            terminal.backend_mut(),
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste
-        )?;
-    }
-    terminal.clear()?;
+    let (editor, status) = run_external_editor_on_path(terminal, state.inline_mode, &tmp_path)?;
 
     match status {
         Ok(st) if st.success() => {
@@ -903,6 +919,54 @@ fn open_external_editor(
         }
     }
     let _ = std::fs::remove_file(&tmp_path);
+    Ok(())
+}
+
+/// Suspends the TUI to edit `.entropy/MEMORY.md` directly in `$VISUAL` / `$EDITOR` (`/memory edit`).
+fn open_memory_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &mut AppState,
+) -> anyhow::Result<()> {
+    let path = entropy::project_memory_path(&state.workspace_root);
+    let existed = path.exists();
+    if !existed {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, "# Project Memory\n\n- ")?;
+    }
+
+    let (editor, status) = run_external_editor_on_path(terminal, state.inline_mode, &path)?;
+    match status {
+        Ok(st) if st.success() => {
+            let raw = std::fs::read_to_string(&path).unwrap_or_default();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || (!existed && trimmed == "# Project Memory\n\n-") {
+                let _ = std::fs::remove_file(&path);
+                state.push_notice(
+                    format!("{} is empty — removed (0 prompt tokens).", entropy::PROJECT_MEMORY_FILE),
+                    false,
+                );
+            } else if let Some(loaded) = entropy::load_project_memory(&state.workspace_root) {
+                let toks = entropy::context::estimate_value_tokens(&serde_json::Value::String(loaded));
+                state.push_notice(
+                    format!(
+                        "Updated {} (~{toks} tok, {} / {} chars).",
+                        entropy::PROJECT_MEMORY_FILE,
+                        trimmed.len(),
+                        entropy::MAX_MEMORY_CHARS
+                    ),
+                    false,
+                );
+            }
+        }
+        Ok(st) => {
+            state.push_notice(format!("Editor `{editor}` exited with {st}."), true);
+        }
+        Err(e) => {
+            state.push_notice(format!("Couldn't launch `{editor}`: {e}"), true);
+        }
+    }
     Ok(())
 }
 

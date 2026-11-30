@@ -20,6 +20,7 @@ use crate::{
 pub(crate) enum LoopEffect {
     None,
     OpenEditor,
+    EditMemory,
     RawScrollback,
     CopyLastResponse,
 }
@@ -423,6 +424,13 @@ fn handle_overlay_key(
                 state.overlay = Some(overlay);
                 return;
             }
+            Overlay::Search { query, hits, selected } if !query.is_empty() => {
+                query.clear();
+                hits.clear();
+                *selected = 0;
+                state.overlay = Some(overlay);
+                return;
+            }
             _ => return,
         }
     }
@@ -694,6 +702,55 @@ fn handle_overlay_key(
                 }
             }
         }
+        Overlay::Search { query, hits, selected } => {
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                match key.code {
+                    KeyCode::Char('p') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('n') => {
+                        if !hits.is_empty() {
+                            *selected = (*selected + 1).min(hits.len() - 1);
+                        }
+                    }
+                    KeyCode::Char('u') => {
+                        query.clear();
+                        hits.clear();
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if !hits.is_empty() {
+                            *selected = (*selected + 1).min(hits.len() - 1);
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        *hits = state.store.search(&state.project_id, query, 30);
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(hit) = hits.get((*selected).min(hits.len().saturating_sub(1))) {
+                            let id = hit.chat_id.clone();
+                            state.switch_to_session(&id);
+                            return;
+                        }
+                    }
+                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                        query.push(ch);
+                        *hits = state.store.search(&state.project_id, query, 30);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
         Overlay::Models { items, filter, selected, loading, error } => {
             if matches!(match_alt_shortcut(key), Some(AltShortcut::Provider)) {
                 state.open_providers_overlay();
@@ -849,6 +906,7 @@ pub(crate) fn dispatch_action(
         CommandAction::None => {}
         CommandAction::Quit => state.should_quit = true,
         CommandAction::CopyLastResponse => return LoopEffect::CopyLastResponse,
+        CommandAction::EditMemory => return LoopEffect::EditMemory,
         CommandAction::RefreshGit => spawn_git_probe(&state.workspace_root, tx),
         CommandAction::SendPrompt(prompt) => submit_user_message(state, prompt, tx),
         CommandAction::ContinueTurn => resume_interrupted_turn(state, tx),
