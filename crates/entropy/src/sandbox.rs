@@ -295,23 +295,81 @@ pub fn expand_sandbox_path(raw: &str, workspace_root: &Path) -> Option<PathBuf> 
     Some(std::fs::canonicalize(&path).unwrap_or(path))
 }
 
-fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
+fn resolve_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut existing = path.to_path_buf();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut base = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for comp in suffix.into_iter().rev() {
+        if comp == ".." {
+            base.pop();
+        } else if comp != "." {
+            base.push(comp);
+        }
+    }
+    base
+}
+
+pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
+    let canon_path = resolve_best_effort(path);
+    // Reject filesystem root (e.g. `/`) unconditionally — never allow it as an extra writable path.
+    if canon_path.parent().is_none() {
+        return true;
+    }
     let Some(home) = home_dir else {
         return false;
     };
-    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let canon_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    if path == home || canon_path == canon_home {
+    let canon_home = resolve_best_effort(home);
+    // Reject `$HOME` itself or any ancestor of `$HOME` (e.g. `/Users`, `/home`).
+    if path == home || canon_path == canon_home || canon_home.starts_with(&canon_path) {
         return true;
     }
     for rel in SENSITIVE_HOME_RELPATHS {
         let target = home.join(rel);
-        let canon_target = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-        if path.starts_with(&target) || canon_path.starts_with(&canon_target) {
+        let canon_target = resolve_best_effort(&target);
+        // Reject the sensitive path, anything inside it, AND any ancestor of a nested sensitive
+        // path (such as `~/.config` which contains `~/.config/gh` and `~/.config/gcloud`).
+        if path.starts_with(&target)
+            || target.starts_with(path)
+            || canon_path.starts_with(&canon_target)
+            || canon_target.starts_with(&canon_path)
+        {
             return true;
         }
     }
     false
+}
+
+fn sensitive_targets(home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let canon_home = resolve_best_effort(home);
+    for rel in SENSITIVE_HOME_RELPATHS {
+        let raw = home.join(rel);
+        if !out.contains(&raw) {
+            out.push(raw.clone());
+        }
+        let via_canon_home = canon_home.join(rel);
+        if !out.contains(&via_canon_home) {
+            out.push(via_canon_home);
+        }
+        if let Ok(canon) = std::fs::canonicalize(&raw)
+            && !out.contains(&canon)
+        {
+            out.push(canon);
+        }
+    }
+    out
 }
 
 /// Builds a macOS Seatbelt SBPL profile allowing workspace + temp writes only, denying reads of
@@ -333,8 +391,15 @@ pub fn build_macos_seatbelt_profile_with_extras(
     allow_network: bool,
     extra_writable: &[PathBuf],
 ) -> String {
-    let ws = sbpl_escape(workspace_root);
-    let tmp = sbpl_escape(temp_dir);
+    let ws = sbpl_escape(&resolve_best_effort(workspace_root));
+    let tmp_raw = sbpl_escape(temp_dir);
+    let tmp_canon = resolve_best_effort(temp_dir);
+    let tmp_canon_esc = sbpl_escape(&tmp_canon);
+    let tmp_canon_rule = if tmp_canon_esc != tmp_raw {
+        format!("  (subpath \"{tmp_canon_esc}\")\n")
+    } else {
+        String::new()
+    };
 
     let mut rules = String::from(
         "(version 1)\n\
@@ -348,37 +413,39 @@ pub fn build_macos_seatbelt_profile_with_extras(
          (allow file-ioctl (literal \"/dev/tty\") (literal \"/dev/null\"))\n",
     );
 
-    // Explicitly deny reading sensitive credential directories/files inside $HOME.
-    if let Some(home) = home_dir {
-        for rel in SENSITIVE_HOME_RELPATHS {
-            let target = home.join(rel);
-            let esc = sbpl_escape(&target);
-            rules.push_str(&format!(
-                "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\"))\n"
-            ));
-        }
-    }
-
     // Restrict file writes strictly to the workspace, temp space, configured caches, and null/tty.
     let mut extra_rules = String::new();
     for path in extra_writable {
         if !is_sensitive_path(path, home_dir) {
-            let esc = sbpl_escape(path);
+            let resolved = resolve_best_effort(path);
+            let esc = sbpl_escape(&resolved);
             extra_rules.push_str(&format!("  (subpath \"{esc}\")\n"));
         }
     }
     rules.push_str(&format!(
         "(allow file-write*\n\
          \x20 (subpath \"{ws}\")\n\
-         \x20 (subpath \"{tmp}\")\n\
+         \x20 (subpath \"{tmp_raw}\")\n\
+         {tmp_canon_rule}\
          \x20 (subpath \"/tmp\")\n\
          \x20 (subpath \"/private/tmp\")\n\
-         \x20 (subpath \"/private/var/folders\")\n\
          {extra_rules}\
          \x20 (literal \"/dev/null\")\n\
          \x20 (literal \"/dev/tty\")\n\
          \x20 (literal \"/dev/dtracehelper\"))\n"
     ));
+
+    // Explicitly deny BOTH reading and writing sensitive credential directories/files inside $HOME.
+    // Emitted AFTER `(allow file-write* ...)` because Seatbelt uses last-match-wins precedence.
+    if let Some(home) = home_dir {
+        for target in sensitive_targets(home) {
+            let esc = sbpl_escape(&target);
+            rules.push_str(&format!(
+                "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\"))\n\
+                 (deny file-write* (subpath \"{esc}\") (literal \"{esc}\"))\n"
+            ));
+        }
+    }
 
     if allow_network {
         rules.push_str("(allow network*)\n");
@@ -415,6 +482,8 @@ pub fn build_linux_bwrap_args_with_extras(
     let ws = workspace_root.display().to_string();
     let mut args: Vec<String> = vec![
         "--die-with-parent".into(),
+        "--unshare-pid".into(),
+        "--new-session".into(),
         "--ro-bind".into(),
         "/".into(),
         "/".into(),
@@ -426,21 +495,6 @@ pub fn build_linux_bwrap_args_with_extras(
         "/tmp".into(),
     ];
 
-    // Mask sensitive credential directories with empty tmpfs mounts and files with `/dev/null`.
-    if let Some(home) = home_dir {
-        for rel in SENSITIVE_HOME_RELPATHS {
-            let p = home.join(rel);
-            if p.is_dir() {
-                args.push("--tmpfs".into());
-                args.push(p.display().to_string());
-            } else if p.is_file() {
-                args.push("--ro-bind".into());
-                args.push("/dev/null".into());
-                args.push(p.display().to_string());
-            }
-        }
-    }
-
     // Bind-mount any configured extra writable cache dirs (when existing and non-sensitive).
     for path in extra_writable {
         if path.exists() && !is_sensitive_path(path, home_dir) {
@@ -451,12 +505,28 @@ pub fn build_linux_bwrap_args_with_extras(
         }
     }
 
-    // Bind-mount the workspace read-write and chdir into it.
+    // Bind-mount the workspace read-write and chdir into it BEFORE masking sensitive paths, so
+    // even if `workspace_root` is `$HOME` or an ancestor, credential masks applied below win.
     args.push("--bind".into());
     args.push(ws.clone());
     args.push(ws.clone());
     args.push("--chdir".into());
     args.push(ws);
+
+    // Mask sensitive credential directories with empty tmpfs mounts and files with `/dev/null`.
+    // Applied LAST so no prior `--bind` can unmask them.
+    if let Some(home) = home_dir {
+        for p in sensitive_targets(home) {
+            if p.is_dir() {
+                args.push("--tmpfs".into());
+                args.push(p.display().to_string());
+            } else if p.is_file() {
+                args.push("--ro-bind".into());
+                args.push("/dev/null".into());
+                args.push(p.display().to_string());
+            }
+        }
+    }
 
     if !allow_network {
         args.push("--unshare-net".into());
@@ -564,13 +634,24 @@ mod tests {
         std::fs::create_dir_all(&ssh_dir).unwrap();
         std::fs::create_dir_all(&ws).unwrap();
 
-        let extras = vec![cargo_cache.clone(), ssh_dir.clone()];
+        let extras = vec![cargo_cache.clone(), ssh_dir.clone(), PathBuf::from("/"), dir.join(".config")];
 
         let sbpl = build_macos_seatbelt_profile_with_extras(&ws, Some(&dir), &dir, false, &extras);
-        assert!(sbpl.contains(&format!("(subpath \"{}\")", cargo_cache.display())), "{sbpl}");
-        // `.ssh` must never appear in allow file-write* even if explicitly passed or aliased via symlink.
-        let write_section = sbpl.split("(allow file-write*").nth(1).unwrap();
-        assert!(!write_section.contains(".ssh"), "sensitive dir leaked into write rules:\n{write_section}");
+        let canon_cargo = std::fs::canonicalize(&cargo_cache).unwrap();
+        assert!(sbpl.contains(&format!("(subpath \"{}\")", canon_cargo.display())), "{sbpl}");
+        // `.ssh`, `/`, and `.config` (ancestor of `.config/gh`) must never appear in `(allow file-write* ...)`.
+        let allow_write_block = sbpl
+            .split("(allow file-write*")
+            .nth(1)
+            .unwrap()
+            .split("(deny file-read*")
+            .next()
+            .unwrap();
+        assert!(!allow_write_block.contains(".ssh"), "sensitive dir leaked into write rules:\n{allow_write_block}");
+        assert!(!allow_write_block.contains(".config"), "sensitive ancestor leaked into write rules:\n{allow_write_block}");
+        assert!(!allow_write_block.contains("(subpath \"/\")"), "root leaked into write rules:\n{allow_write_block}");
+        // Seatbelt must also emit `(deny file-write* ...)` AFTER `(allow file-write* ...)`.
+        assert!(sbpl.contains("(deny file-write* (subpath \"") && sbpl.contains(".ssh"), "{sbpl}");
 
         #[cfg(unix)]
         {
@@ -583,15 +664,27 @@ mod tests {
                 false,
                 std::slice::from_ref(&link_to_ssh),
             );
-            let write_sec_link = sbpl_link.split("(allow file-write*").nth(1).unwrap();
+            let write_sec_link = sbpl_link
+                .split("(allow file-write*")
+                .nth(1)
+                .unwrap()
+                .split("(deny file-read*")
+                .next()
+                .unwrap();
             assert!(!write_sec_link.contains("cache-link"), "symlink to .ssh leaked into write rules:\n{write_sec_link}");
         }
 
         let bwrap = build_linux_bwrap_args_with_extras(&ws, Some(&dir), "/bin/sh", "cargo test", false, &extras);
+        assert!(bwrap.contains(&"--unshare-pid".to_string()));
+        assert!(bwrap.contains(&"--new-session".to_string()));
         let cargo_str = cargo_cache.display().to_string();
         assert!(bwrap.windows(3).any(|w| w == ["--bind", cargo_str.as_str(), cargo_str.as_str()]), "{bwrap:?}");
         let ssh_str = ssh_dir.display().to_string();
         assert!(!bwrap.windows(3).any(|w| w == ["--bind", ssh_str.as_str(), ssh_str.as_str()]), "{bwrap:?}");
+        // Credential masks must appear AFTER workspace `--bind` so even `ws == home` cannot unmask them.
+        let ws_bind_pos = bwrap.iter().position(|a| a == &ws.display().to_string()).unwrap();
+        let ssh_mask_pos = bwrap.iter().rposition(|a| a == &ssh_str).unwrap();
+        assert!(ssh_mask_pos > ws_bind_pos, "bwrap credential mask must follow workspace bind: {bwrap:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

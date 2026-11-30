@@ -244,13 +244,23 @@ pub fn for_model(message: &Value) -> Value {
 pub fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
     let mut message = message.clone();
     if let Some(object) = message.as_object_mut() {
-        let keep_signed_thinking = matches!(
-            wire,
-            WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi
-        ) && object
-            .get("reasoning_signature")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
+        let sig_wire = object
+            .remove("reasoning_signature_wire")
+            .and_then(|v| v.as_str().map(str::to_string));
+        let wire_matches = match sig_wire.as_deref() {
+            Some("anthropic-messages") => wire == WireProtocol::AnthropicMessages,
+            Some("google-genai") => wire == WireProtocol::GoogleGenAi,
+            Some(_) => false,
+            None => matches!(
+                wire,
+                WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi
+            ),
+        };
+        let keep_signed_thinking = wire_matches
+            && object
+                .get("reasoning_signature")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
         if !keep_signed_thinking {
             object.remove("reasoning");
             object.remove("reasoning_signature");
@@ -380,7 +390,15 @@ fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
         }
         for call in calls {
             if !answered.contains(&call.id) {
-                let policy = crate::tools::replay_policy(&call.name);
+                let policy = if call.name == "subagent" {
+                    if crate::subagent::SubagentMode::from_args(&call.arguments).is_readonly() {
+                        crate::tools::ReplayPolicy::Safe
+                    } else {
+                        crate::tools::ReplayPolicy::Unsafe
+                    }
+                } else {
+                    crate::tools::replay_policy(&call.name)
+                };
                 rebuilt.push(json!({
                     "role": "tool",
                     "tool_call_id": call.id,
@@ -545,13 +563,10 @@ fn build_tool_call_meta_map(messages: &[Value]) -> HashMap<String, ToolCallMeta>
 }
 
 fn extract_offload_path(content: &str) -> Option<&str> {
-    let idx = content.find("saved to ")?;
-    let rest = &content[idx + "saved to ".len()..];
-    let end = rest
-        .find(" — ")
-        .or_else(|| rest.find('\n'))
-        .or_else(|| rest.find(']'))
-        .unwrap_or(rest.len());
+    const MARKER: &str = "lines) saved to ";
+    let idx = content.rfind(MARKER)?;
+    let rest = &content[idx + MARKER.len()..];
+    let end = rest.find(" — use `read(")?;
     let path = rest[..end].trim();
     (!path.is_empty()).then_some(path)
 }
@@ -630,6 +645,40 @@ fn find_superseded_tool_indices(
 ///    (e.g. 65% on local windows, 82% on >=100k windows), batch-pruning eligible older tool
 ///    outputs (superseded file reads first, then oldest-first) down to `budget.prune_target()`
 ///    in one shot so subsequent steps enjoy uninterrupted KV-cache prefix hits.
+fn tool_content_for_pruning(content: &Value) -> Option<(String, bool)> {
+    match content {
+        Value::String(s) if !is_pruned_stub(s) => Some((s.clone(), false)),
+        Value::Array(parts) => {
+            let mut summary = String::new();
+            let mut has_image = false;
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    if !summary.is_empty() {
+                        summary.push(' ');
+                    }
+                    summary.push_str(t);
+                } else if matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("image_url" | "input_image")
+                ) {
+                    has_image = true;
+                }
+            }
+            if has_image {
+                if summary.is_empty() {
+                    summary = "[Image tool output]".into();
+                }
+                Some((summary, true))
+            } else if !summary.is_empty() && !is_pruned_stub(&summary) {
+                Some((summary, false))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 pub fn apply_pruning_epoch(
     system: &Value,
     messages: &mut [Value],
@@ -652,10 +701,8 @@ pub fn apply_pruning_epoch(
             if !state.pruned_call_ids.contains(call_id) {
                 continue;
             }
-            if let Some(content) = msg["content"].as_str()
-                && !is_pruned_stub(content)
-            {
-                let stub = format_pruned_stub(call_meta.get(call_id), content);
+            if let Some((content, _)) = tool_content_for_pruning(&msg["content"]) {
+                let stub = format_pruned_stub(call_meta.get(call_id), &content);
                 msg["content"] = Value::String(stub);
                 total_stubbed += 1;
             }
@@ -696,15 +743,15 @@ pub fn apply_pruning_epoch(
 
     let mut newly_pruned = 0usize;
     for idx in ordered_candidates {
-        let Some(content) = messages[idx]["content"].as_str() else {
+        let Some((content, has_image)) = tool_content_for_pruning(&messages[idx]["content"]) else {
             continue;
         };
-        if content.len() < MIN_PRUNABLE_CHARS || is_pruned_stub(content) {
+        if !has_image && content.len() < MIN_PRUNABLE_CHARS {
             continue;
         }
         let call_id = messages[idx]["tool_call_id"].as_str().map(str::to_string);
         let meta = call_id.as_deref().and_then(|id| call_meta.get(id));
-        let stub = format_pruned_stub(meta, content);
+        let stub = format_pruned_stub(meta, &content);
         if let Some(id) = call_id {
             state.pruned_call_ids.insert(id);
         }
@@ -755,15 +802,15 @@ pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneSta
     let mut newly_pruned = 0usize;
 
     for &idx in &tool_indices[..cutoff] {
-        let Some(content) = messages[idx]["content"].as_str() else {
+        let Some((content, has_image)) = tool_content_for_pruning(&messages[idx]["content"]) else {
             continue;
         };
-        if content.len() < 240 || is_pruned_stub(content) {
+        if !has_image && content.len() < 240 {
             continue;
         }
         let call_id = messages[idx]["tool_call_id"].as_str().map(str::to_string);
         let meta = call_id.as_deref().and_then(|id| call_meta.get(id));
-        let stub = format_pruned_stub(meta, content);
+        let stub = format_pruned_stub(meta, &content);
         if let Some(id) = call_id {
             state.pruned_call_ids.insert(id);
         }
@@ -780,8 +827,8 @@ pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneSta
 /// Deterministic zero-LLM-call fallback summary used if an emergency compaction summary request
 /// itself fails or overflows the model's context window.
 pub fn fallback_extractive_summary(chat: &Chat, split_index: usize) -> String {
-    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index);
     let end = split_index.min(chat.messages.len());
+    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index).min(end);
     let mut out = String::new();
     if let Some(prev) = &chat.compaction {
         out.push_str(crate::tools::clip(prev.summary.trim(), 1_500).as_str());
@@ -848,8 +895,8 @@ pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>,
         read_set.extend(prev.read_files.iter().cloned());
         modified_set.extend(prev.modified_files.iter().cloned());
     }
-    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index);
     let end = split_index.min(chat.messages.len());
+    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index).min(end);
     for msg in &chat.messages[start..end] {
         if msg["role"].as_str() != Some("assistant") {
             continue;
@@ -976,17 +1023,25 @@ pub fn plan_compaction(
 /// `keep_recent_messages` trailing messages and never splits an assistant `tool_calls`
 /// message from its corresponding `role: "tool"` replies.
 pub fn compaction_split_index(chat: &Chat, keep_recent_messages: usize) -> Option<usize> {
-    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index);
+    let keep = keep_recent_messages.max(1);
+    let start = chat
+        .compaction
+        .as_ref()
+        .map_or(0, |c| c.before_index)
+        .min(chat.messages.len());
     let active_len = chat.messages.len().saturating_sub(start);
-    if active_len <= keep_recent_messages + 2 {
+    if active_len <= keep.saturating_add(2) {
         return None;
     }
-    let mut split = chat.messages.len().saturating_sub(keep_recent_messages);
+    let mut split = chat.messages.len().saturating_sub(keep);
     // Never start the retained tail on a `tool` message (which would orphan its `tool_call_id`).
-    while split > start && chat.messages[split]["role"].as_str() == Some("tool") {
+    while split > start
+        && split < chat.messages.len()
+        && chat.messages[split]["role"].as_str() == Some("tool")
+    {
         split -= 1;
     }
-    if split <= start + 1 {
+    if split <= start + 1 || split >= chat.messages.len() {
         return None;
     }
     Some(split)
@@ -1032,8 +1087,12 @@ pub fn build_compaction_prompt_with_options(
     context_window: u64,
     focus_instructions: Option<&str>,
 ) -> Vec<Value> {
-    let start = chat.compaction.as_ref().map_or(0, |c| c.before_index);
     let split_end = plan.split_index.min(chat.messages.len());
+    let start = chat
+        .compaction
+        .as_ref()
+        .map_or(0, |c| c.before_index)
+        .min(split_end);
     let mut transcript = String::new();
 
     if let Some(prev) = &chat.compaction {

@@ -439,17 +439,17 @@ pub async fn fetch_models_with_timeout(
     let mut req = client.get(&url);
     let key = api_key.trim();
     if !key.is_empty() {
+        let lower_url = url.to_ascii_lowercase();
         // Google Gemini native `/v1beta/models` expects `x-goog-api-key` rather than Bearer auth.
-        if url.contains("generativelanguage.googleapis.com") && !url.contains("/openai/") {
+        if lower_url.contains("generativelanguage.googleapis.com") && !lower_url.contains("/openai/") {
             req = req.header("x-goog-api-key", key);
+        } else if lower_url.contains("api.anthropic.com") {
+            // Anthropic's `/v1/models` endpoint uses `x-api-key` + `anthropic-version`.
+            req = req
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01");
         } else {
             req = req.bearer_auth(key);
-            // Anthropic's `/v1/models` endpoint uses `x-api-key` + `anthropic-version`.
-            if url.contains("api.anthropic.com") {
-                req = req
-                    .header("x-api-key", key)
-                    .header("anthropic-version", "2023-06-01");
-            }
         }
     }
     let resp = req

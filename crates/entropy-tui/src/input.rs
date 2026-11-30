@@ -295,15 +295,18 @@ pub(crate) fn handle_key_event(
             }
             if has_slash_suggestions {
                 let current_trimmed = state.composer.text.trim().to_string();
+                let is_exact_cmd = state.is_exact_slash_command(&current_trimmed);
                 let items = state.slash_suggestions();
                 let chosen = items[state.slash_selected.min(items.len() - 1)].clone();
-                if chosen.needs_more_input && current_trimmed != chosen.insert.trim() {
-                    state.apply_slash_suggestion();
-                    return LoopEffect::None;
-                }
-                if current_trimmed != chosen.insert.trim() {
-                    state.composer.text = chosen.insert.trim().to_string();
-                    state.composer.cursor = state.composer.text.len();
+                if !is_exact_cmd {
+                    if chosen.needs_more_input && current_trimmed != chosen.insert.trim() {
+                        state.apply_slash_suggestion();
+                        return LoopEffect::None;
+                    }
+                    if current_trimmed != chosen.insert.trim() {
+                        state.composer.text = chosen.insert.trim().to_string();
+                        state.composer.cursor = state.composer.text.len();
+                    }
                 }
             }
             let input = state.composer.take_and_record();
@@ -368,11 +371,20 @@ pub(crate) fn handle_key_event(
         KeyCode::F(1) => {
             state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
         }
-        KeyCode::Char('?') if state.composer.text.is_empty() => {
+        KeyCode::Char('?')
+            if state.composer.text.is_empty()
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
             state.last_esc_tick = None;
             state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
         }
-        KeyCode::Char(ch) => {
+        KeyCode::Char(ch)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
             state.last_esc_tick = None;
             state.composer.insert_char(ch);
             state.on_composer_edited();
@@ -634,6 +646,7 @@ fn handle_overlay_key(
                             .get((*selected).min(filtered_len.saturating_sub(1)))
                             .map(|c| (*c).clone());
                         if let Some(item) = chosen {
+                            state.sessions.stop_and_delete(&item.id);
                             let _ = state.store.delete(&state.project_id, &item.id);
                             if item.id == state.chat.id {
                                 state.start_new_chat();
@@ -1078,6 +1091,7 @@ pub(crate) fn dispatch_action(
             });
         }
         CommandAction::Compact { focus } => {
+            state.busy = true;
             let store = state.store.clone();
             let endpoint = state.connection.endpoint();
             let mut chat = state.chat.clone();

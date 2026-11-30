@@ -32,12 +32,13 @@ pub(super) fn heuristic_outline(path: &Path, text: &str, byte_budget: usize) -> 
     let body_budget = byte_budget.saturating_sub(80).max(256);
     let mut out = String::new();
     let mut omitted = 0usize;
-    for (line_no, indent_level, summary) in entries {
+    let total_entries = entries.len();
+    for (idx, (line_no, indent_level, summary)) in entries.into_iter().enumerate() {
         let indent = "  ".repeat(indent_level.min(3));
         let line = format!("{indent}L{line_no} {summary}\n");
         if !out.is_empty() && out.len() + line.len() > body_budget {
-            omitted += 1;
-            continue;
+            omitted = total_entries - idx;
+            break;
         }
         out.push_str(&line);
     }
@@ -53,7 +54,7 @@ fn trim_signature(line: &str) -> String {
     let head = trimmed
         .split_once('{')
         .map_or(trimmed, |(before, _)| before.trim_end());
-    if head.len() <= 100 {
+    if head.chars().count() <= 100 {
         head.to_string()
     } else {
         let truncated: String = head.chars().take(99).collect();

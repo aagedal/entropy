@@ -64,6 +64,7 @@ pub enum TuiEvent {
     },
     TurnFinished {
         chat_id: String,
+        turn_id: u64,
         error: Option<String>,
         checkpoint: Option<TurnCheckpoint>,
     },
@@ -357,6 +358,8 @@ pub struct AppState {
     pub chat: Chat,
     pub notices: Vec<NoticeEntry>,
     pub busy: bool,
+    pub active_turn_id: u64,
+    pub max_steps: usize,
     pub turn_started_at: Option<Instant>,
     pub queued_prompt: Option<QueuedPrompt>,
     pub streaming_content: String,
@@ -464,6 +467,8 @@ impl AppState {
             chat: initial_chat,
             notices,
             busy: false,
+            active_turn_id: 0,
+            max_steps: entropy::MAX_STEPS,
             turn_started_at: None,
             queued_prompt: None,
             streaming_content: String::new(),
@@ -506,6 +511,95 @@ impl AppState {
             state.hydrate_loaded_session();
         }
         state
+    }
+
+    /// Applies CLI flags (`--plan` and `--max-steps`) while preserving `build_capabilities` so
+    /// toggling out of Plan mode restores the real build permissions.
+    pub fn with_cli_options(mut self, start_in_plan_mode: bool, max_steps: usize) -> Self {
+        self.max_steps = max_steps.max(1);
+        if start_in_plan_mode {
+            self.plan_mode = true;
+            self.capabilities.edits = false;
+            self.capabilities.bash = false;
+        }
+        self
+    }
+
+    /// Returns `true` when `trimmed` is already an exact built-in slash command, alias, or skill
+    /// (so pressing `Enter` runs it instead of letting a description-substring suggestion hijack it).
+    pub fn is_exact_slash_command(&self, trimmed: &str) -> bool {
+        let Some(without) = trimmed.strip_prefix('/') else {
+            return false;
+        };
+        if without.contains(char::is_whitespace) {
+            return false;
+        }
+        let lower = without.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "help"
+                | "h"
+                | "?"
+                | "shortcuts"
+                | "keys"
+                | "plan"
+                | "build"
+                | "context"
+                | "ctx"
+                | "tokens"
+                | "model"
+                | "models"
+                | "m"
+                | "provider"
+                | "providers"
+                | "profile"
+                | "connect"
+                | "approvals"
+                | "approve"
+                | "sandbox"
+                | "think"
+                | "effort"
+                | "check"
+                | "quit"
+                | "exit"
+                | "q"
+                | "new"
+                | "clear"
+                | "sessions"
+                | "history"
+                | "resume"
+                | "continue"
+                | "fork"
+                | "branch"
+                | "compact"
+                | "git"
+                | "status"
+                | "diff"
+                | "review"
+                | "commit"
+                | "git-commit"
+                | "push"
+                | "git-push"
+                | "pr"
+                | "git-pr"
+                | "mcp"
+                | "config"
+                | "thinking"
+                | "reasoning"
+                | "tools"
+                | "expand"
+                | "agents"
+                | "subagents"
+                | "undo"
+                | "rewind"
+                | "copy"
+                | "yank"
+                | "skills"
+                | "new-skill"
+                | "create-skill"
+                | "attach"
+                | "detach"
+        ) || self.skills.iter().any(|s| s.name.eq_ignore_ascii_case(&lower))
     }
 
     /// Reconciles orphaned sub-agents, restores persisted per-turn file checkpoints, and flags
@@ -643,6 +737,8 @@ impl AppState {
         self.notices.clear();
         self.streaming_content.clear();
         self.streaming_reasoning.clear();
+        self.live_tool_outputs.clear();
+        self.turn_started_at = None;
         self.pending_approval = None;
         self.active_subagents.clear();
         self.subagent_order.clear();
@@ -770,6 +866,7 @@ impl AppState {
                 }
             }
             self.chat.messages.truncate(msg_idx);
+            self.emitted_message_count = self.emitted_message_count.min(msg_idx);
             if let Some(comp) = &self.chat.compaction
                 && comp.before_index > msg_idx
             {
@@ -1048,6 +1145,7 @@ impl AppState {
                 self.active_subagents.clear();
                 self.subagent_order.clear();
                 self.checkpoints.clear();
+                self.sessions.file_tracker().clear();
                 self.emitted_message_count = 0;
                 self.busy = false;
                 self.usage_used = 0;
@@ -1068,7 +1166,10 @@ impl AppState {
 
     pub fn select_model(&mut self, model: ModelInfo) {
         self.connection.model = model.id.clone();
-        if let Some(ctx) = model.context_window {
+        if let Some(ctx) = model
+            .context_window
+            .or_else(|| entropy::infer_context_window(&model.id))
+        {
             self.connection.context_window = ctx;
             self.usage_size = ctx;
         }

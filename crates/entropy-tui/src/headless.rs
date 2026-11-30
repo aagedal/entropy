@@ -201,13 +201,16 @@ pub(crate) async fn run_headless(
     max_steps: usize,
 ) -> anyhow::Result<()> {
     let started_at = Instant::now();
+    let jsonl_sink = (output == OutputFormat::Jsonl).then(|| Arc::new(JsonlSink::stdout()));
     if !connection.is_ready() {
-        bail!(
-            "{}",
-            connection
-                .startup_warning
-                .unwrap_or_else(|| "No model configured. Pass --url and --model.".into())
-        );
+        let msg = connection
+            .startup_warning
+            .clone()
+            .unwrap_or_else(|| "No model configured. Pass --url and --model.".into());
+        if let Some(js) = &jsonl_sink {
+            js.emit_summary(&chat.id, &connection, started_at.elapsed(), Some(&msg));
+        }
+        bail!("{msg}");
     }
     let mcp = if !config.mcp.is_empty() {
         Some(Arc::new(McpManager::connect_all(&config.mcp, &workspace_root).await))
@@ -257,7 +260,6 @@ pub(crate) async fn run_headless(
     )?;
     cfg.max_steps = max_steps;
 
-    let jsonl_sink = (output == OutputFormat::Jsonl).then(|| Arc::new(JsonlSink::stdout()));
     let sink: Arc<dyn EventSink> = match &jsonl_sink {
         Some(js) => js.clone(),
         None => Arc::new(StdoutSink),

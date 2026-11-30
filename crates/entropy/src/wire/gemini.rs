@@ -34,23 +34,10 @@ pub fn build_gemini_request_with_effort(
     temperature: Option<f32>,
     reasoning_effort: ReasoningEffort,
 ) -> Value {
-    // Map `tool_call_id -> tool_name` so `role: "tool"` messages always emit the required
-    // `functionResponse.name` field.
+    // Track `tool_call_id -> tool_name` incrementally as we walk turns so even legacy transcripts
+    // with reused call IDs (e.g. `gemini_call_0` in multiple turns) match their own preceding
+    // assistant turn's tool name.
     let mut call_names: HashMap<String, String> = HashMap::new();
-    for msg in messages {
-        if msg["role"].as_str() == Some("assistant")
-            && let Some(calls) = msg["tool_calls"].as_array()
-        {
-            for call in calls {
-                if let (Some(id), Some(name)) =
-                    (call["id"].as_str(), call["function"]["name"].as_str())
-                {
-                    call_names.insert(id.to_string(), name.to_string());
-                }
-            }
-        }
-    }
-
     let mut contents: Vec<Value> = Vec::new();
     for msg in messages {
         let role = msg["role"].as_str().unwrap_or("");
@@ -82,7 +69,8 @@ pub fn build_gemini_request_with_effort(
                     parts.push(json!({ "text": text }));
                 }
                 if let Some(calls) = msg["tool_calls"].as_array() {
-                    for (idx, call) in calls.iter().enumerate() {
+                    let mut sig_attached = false;
+                    for call in calls {
                         let name = call["function"]["name"].as_str().unwrap_or("");
                         if name.is_empty() {
                             continue;
@@ -97,15 +85,17 @@ pub fn build_gemini_request_with_effort(
                             "args": args,
                         });
                         if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
+                            call_names.insert(id.to_string(), name.to_string());
                             fc["id"] = json!(id);
                         }
                         let mut part = json!({ "functionCall": fc });
                         // Gemini 2.5/3 requires the turn's `thoughtSignature` echoed on the
                         // first functionCall part when continuing multi-turn thinking + tools.
-                        if idx == 0
+                        if !sig_attached
                             && let Some(sig) = sig
                         {
                             part["thoughtSignature"] = json!(sig);
+                            sig_attached = true;
                         }
                         parts.push(part);
                     }
@@ -301,6 +291,18 @@ fn sanitize_gemini_schema(schema: &Value) -> Value {
         Value::Object(map) => {
             let mut clean = serde_json::Map::new();
             for (k, v) in map {
+                if k == "properties"
+                    && let Value::Object(props) = v
+                {
+                    // Inside `properties`, keys are user-defined tool parameter names (e.g.
+                    // `title`, `default`, `const`) and must never be stripped as schema keywords.
+                    let mut clean_props = serde_json::Map::new();
+                    for (prop_name, prop_schema) in props {
+                        clean_props.insert(prop_name.clone(), sanitize_gemini_schema(prop_schema));
+                    }
+                    clean.insert(k.clone(), Value::Object(clean_props));
+                    continue;
+                }
                 if matches!(
                     k.as_str(),
                     "$schema"
@@ -342,7 +344,7 @@ pub fn consume_gemini_sse(
             Ok(v) => v,
             Err(_) => continue,
         };
-        if let Some(err) = chunk.get("error") {
+        if let Some(err) = chunk.get("error").filter(|v| !v.is_null()) {
             let msg = err["message"]
                 .as_str()
                 .map(str::to_string)
@@ -373,7 +375,7 @@ pub fn consume_gemini_sse(
                                 .as_str()
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
-                                .unwrap_or_else(|| format!("gemini_call_{}", calls.len()));
+                                .unwrap_or_else(|| super::next_synthetic_call_id("gemini_call"));
                             let arguments = fc
                                 .get("args")
                                 .filter(|v| !v.is_null())

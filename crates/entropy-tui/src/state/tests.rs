@@ -481,3 +481,22 @@ fn review_slash_command_suggestions_and_finished_event_record_transcript() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn active_at_mention_handles_multibyte_whitespace_and_exact_slash_commands() {
+    let mut state = test_state();
+    state.workspace_files = vec!["src/main.rs".into()];
+    // macOS Option+Space inserts U+00A0 (2-byte UTF-8 whitespace); must never panic!
+    state.composer.text = "check\u{00A0}@main".into();
+    state.composer.cursor = state.composer.text.len();
+    let mention = state.active_at_mention();
+    assert_eq!(mention, Some(("check\u{00A0}".len(), "main")));
+
+    // Exact slash aliases must be recognized so description-substring matches don't hijack Enter.
+    assert!(state.is_exact_slash_command("/build"));
+    assert!(state.is_exact_slash_command("/clear"));
+    assert!(state.is_exact_slash_command("/reasoning"));
+    assert!(!state.is_exact_slash_command("/bui"));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

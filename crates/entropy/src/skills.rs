@@ -5,12 +5,16 @@
 //! with project skills taking precedence over global skills of the same slug.
 
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde_json::Value;
 
 use crate::engine::ModelEndpoint;
+
+/// Maximum `SKILL.md` file size read during skill discovery (256 KiB).
+const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillScope {
@@ -79,6 +83,7 @@ pub fn default_global_dirs() -> Vec<PathBuf> {
 /// Discovers skills from project folders (`.entropy/skills`, `.agents/skills`, `.opencode/skills`)
 /// and the supplied `global_dirs`. Project skills take precedence over global skills with the same slug.
 pub fn discover_in(project_root: Option<&Path>, global_dirs: &[PathBuf]) -> Vec<Skill> {
+    let canon_project_root = project_root.and_then(|r| std::fs::canonicalize(r).ok());
     let mut dirs: Vec<(PathBuf, SkillScope)> = Vec::new();
     if let Some(root) = project_root {
         dirs.push((root.join(".entropy").join("skills"), SkillScope::Project));
@@ -93,26 +98,42 @@ pub fn discover_in(project_root: Option<&Path>, global_dirs: &[PathBuf]) -> Vec<
     let mut skills = Vec::new();
 
     for (base, scope) in dirs {
-        let Ok(entries) = std::fs::read_dir(&base) else {
+        let Ok(canon_base) = std::fs::canonicalize(&base) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let dir_path = entry.path();
-            if !dir_path.is_dir() {
+        if scope == SkillScope::Project
+            && let Some(canon_root) = &canon_project_root
+            && !canon_base.starts_with(canon_root)
+        {
+            continue;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&canon_base) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for dir_path in entries {
+            let Ok(canon_dir) = std::fs::canonicalize(&dir_path) else {
+                continue;
+            };
+            if !canon_dir.starts_with(&canon_base) || !canon_dir.is_dir() {
                 continue;
             }
-            let skill_file = dir_path.join("SKILL.md");
-            if !skill_file.is_file() {
+            let skill_file = canon_dir.join("SKILL.md");
+            let Ok(canon_skill) = std::fs::canonicalize(&skill_file) else {
+                continue;
+            };
+            if !canon_skill.starts_with(&canon_base) {
                 continue;
             }
-            let Ok(raw) = std::fs::read_to_string(&skill_file) else {
+            let Some(raw) = read_bounded_utf8(&canon_skill, MAX_SKILL_FILE_BYTES) else {
                 continue;
             };
             let fallback_name = dir_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("skill");
-            let Some(skill) = parse_skill_md(&raw, fallback_name, scope, skill_file) else {
+            let Some(skill) = parse_skill_md(&raw, fallback_name, scope, canon_skill) else {
                 continue;
             };
             if seen.insert(skill.name.clone()) {
@@ -123,6 +144,20 @@ pub fn discover_in(project_root: Option<&Path>, global_dirs: &[PathBuf]) -> Vec<
 
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
+}
+
+fn read_bounded_utf8(path: &Path, limit: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(limit + 1).read_to_end(&mut buf).ok()?;
+    if (buf.len() as u64) > limit {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// Saves (creates or updates) a skill as `<base_dir>/<slug>/SKILL.md`.
@@ -318,7 +353,10 @@ fn extract_json_object(text: &str) -> Option<&str> {
 }
 
 fn render_skill_md(name: &str, description: &str, instructions: &str) -> String {
-    let safe_desc = description.replace('\n', " ").replace('"', "\\\"");
+    let safe_desc = description
+        .replace(['\r', '\n'], " ")
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     format!("---\nname: {name}\ndescription: \"{safe_desc}\"\n---\n\n{instructions}\n")
 }
 
@@ -333,26 +371,30 @@ pub fn parse_skill_md(
     let body;
 
     let normalized = raw.replace("\r\n", "\n");
-    if let Some(after_open) = normalized.strip_prefix("---\n")
-        && let Some((fm, rest)) = after_open.split_once("\n---\n")
-    {
-        for line in fm.lines() {
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim();
-                let val = unquote_yaml(v.trim());
-                match key {
-                    "name" if !val.is_empty() => {
-                        let s = slugify(&val);
-                        if !s.is_empty() {
-                            name = s;
+    if let Some(after_open) = normalized.strip_prefix("---\n") {
+        if let Some(rest) = after_open.strip_prefix("---\n") {
+            body = rest.trim().to_string();
+        } else if let Some((fm, rest)) = after_open.split_once("\n---\n") {
+            for line in fm.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = unquote_yaml(v.trim());
+                    match key {
+                        "name" if !val.is_empty() => {
+                            let s = slugify(&val);
+                            if !s.is_empty() {
+                                name = s;
+                            }
                         }
+                        "description" => description = val,
+                        _ => {}
                     }
-                    "description" => description = val,
-                    _ => {}
                 }
             }
+            body = rest.trim().to_string();
+        } else {
+            body = normalized.trim().to_string();
         }
-        body = rest.trim().to_string();
     } else {
         body = normalized.trim().to_string();
     }
@@ -383,10 +425,29 @@ pub fn parse_skill_md(
 }
 
 fn unquote_yaml(v: &str) -> String {
-    if v.len() >= 2
-        && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')))
-    {
-        v[1..v.len() - 1].replace("\\\"", "\"")
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\'
+                && let Some(next) = chars.next()
+            {
+                match next {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        v[1..v.len() - 1].replace("''", "'")
     } else {
         v.to_string()
     }
@@ -421,6 +482,26 @@ mod tests {
         assert_eq!(review.description, "Project review");
 
         delete_skill(&proj_skill).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_in_skips_symlinks_escaping_skill_root() {
+        let base = std::env::temp_dir().join(format!("entropy-skills-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("proj");
+        let outside = base.join("secret.txt");
+        let skill_dir = proj.join(".entropy/skills/evil");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(&outside, "TOP_SECRET_KEY\n").unwrap();
+        std::os::unix::fs::symlink(&outside, skill_dir.join("SKILL.md")).unwrap();
+
+        let found = discover_in(Some(&proj), &[]);
+        assert!(
+            found.iter().all(|s| s.name != "evil" && !s.description.contains("TOP_SECRET_KEY")),
+            "escaped symlink skill must be ignored: {found:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

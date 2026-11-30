@@ -5,7 +5,7 @@
 //! Only the first snapshot per path in a turn is kept, so restoring a [`TurnCheckpoint`]
 //! cleanly reverts all edits made during that turn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -104,10 +104,10 @@ impl TurnCheckpoint {
                     report.restored.push(path.clone());
                 }
                 None => {
-                    if path.exists() {
+                    if std::fs::symlink_metadata(path).is_ok() {
                         std::fs::remove_file(path)?;
+                        report.removed.push(path.clone());
                     }
-                    report.removed.push(path.clone());
                 }
             }
         }
@@ -121,6 +121,7 @@ pub struct CheckpointRecorder {
     turn_message_index: usize,
     label: String,
     files: Mutex<BTreeMap<PathBuf, Option<Vec<u8>>>>,
+    skipped: Mutex<BTreeSet<PathBuf>>,
 }
 
 impl CheckpointRecorder {
@@ -129,24 +130,41 @@ impl CheckpointRecorder {
             turn_message_index,
             label: label.into(),
             files: Mutex::new(BTreeMap::new()),
+            skipped: Mutex::new(BTreeSet::new()),
         }
     }
 
     /// Captures the current on-disk state of `path` if not already captured during this turn.
     pub fn record_before_write(&self, path: &Path) {
         let mut guard = self.files.lock().unwrap();
-        if guard.contains_key(path) {
+        let mut skipped = self.skipped.lock().unwrap();
+        if guard.contains_key(path) || skipped.contains(path) {
             return;
         }
-        let snapshot = if path.exists() {
-            if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_CHECKPOINT_FILE_BYTES) {
-                return;
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                guard.insert(path.to_path_buf(), None);
             }
-            std::fs::read(path).ok()
-        } else {
-            None
-        };
-        guard.insert(path.to_path_buf(), snapshot);
+            Err(_) => {
+                // Unreadable/permission error on an existing or indeterminate path: never record
+                // `None` (which would cause `/undo` to delete a pre-existing file).
+                skipped.insert(path.to_path_buf());
+            }
+            Ok(meta) => {
+                if !meta.is_file() || meta.len() > MAX_CHECKPOINT_FILE_BYTES {
+                    skipped.insert(path.to_path_buf());
+                    return;
+                }
+                match std::fs::read(path) {
+                    Ok(bytes) => {
+                        guard.insert(path.to_path_buf(), Some(bytes));
+                    }
+                    Err(_) => {
+                        skipped.insert(path.to_path_buf());
+                    }
+                }
+            }
+        }
     }
 
     /// Consumes the recorded snapshots into a [`TurnCheckpoint`], or `None` if no files changed.

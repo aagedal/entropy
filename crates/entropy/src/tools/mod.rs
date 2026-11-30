@@ -64,9 +64,13 @@ pub enum ReplayPolicy {
 }
 
 /// Default replay policy for built-in Entropy tools.
+///
+/// Name-only checks treat `subagent` as `Unsafe` because `verify` and `worktree` sub-agents can
+/// execute commands or edit files; callers that have the tool arguments should inspect
+/// `SubagentMode::from_args(args).is_readonly()` to allow replaying `read_only` sub-agents.
 pub fn replay_policy(name: &str) -> ReplayPolicy {
     match name {
-        "read" | "glob" | "grep" | "subagent" | "mcp_discover" => ReplayPolicy::Safe,
+        "read" | "glob" | "grep" | "mcp_discover" => ReplayPolicy::Safe,
         _ => ReplayPolicy::Unsafe,
     }
 }
@@ -97,6 +101,11 @@ pub fn inline_output_cap(context_window: u64) -> usize {
 /// If `text` exceeds `max_inline_chars`, writes the full output to `<tmp>/entropy-out-<call_id>.txt`
 /// and returns a bounded head/tail snippet pointing to the file for on-demand `read(offset, limit)` / `grep`.
 pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> String {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static OFFLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let count = text.chars().count();
     if count <= max_inline_chars {
         return text.to_string();
@@ -104,10 +113,12 @@ pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> S
     let safe_id: String = call_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .take(64)
+        .take(48)
         .collect();
     let safe_id = if safe_id.is_empty() { "call".to_string() } else { safe_id };
-    let path = std::env::temp_dir().join(format!("entropy-out-{safe_id}.txt"));
+    let seq = OFFLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let path = std::env::temp_dir().join(format!("entropy-out-{pid}-{seq}-{safe_id}.txt"));
 
     let head_len = (max_inline_chars * 3) / 5;
     let tail_len = max_inline_chars.saturating_sub(head_len);
@@ -116,7 +127,17 @@ pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> S
     let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
     let total_lines = text.lines().count();
 
-    if std::fs::write(&path, text).is_ok() {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let written = opts
+        .open(&path)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if written.is_ok() {
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
         format!(
             "{head}\n… [{omitted} chars omitted; full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",

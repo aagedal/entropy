@@ -206,12 +206,26 @@ pub async fn stream_chat_with_options(
                 consume_gemini_sse(&buffer, &mut reply, &mut calls)?;
             }
         }
+        // Surface HTTP 200 non-SSE JSON error bodies (e.g. gateways returning `{"error": ...}`
+        // without `data:` prefixes) instead of silently succeeding with an empty reply.
+        if reply.content.is_empty()
+            && reply.reasoning.is_empty()
+            && calls.is_empty()
+            && let Ok(val) = serde_json::from_slice::<Value>(&buffer)
+            && let Some(err) = val.get("error").filter(|v| !v.is_null())
+        {
+            let msg = err["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| err.to_string());
+            bail!("the model server said: {msg}");
+        }
     }
     let truncated = reply.is_truncated();
     let last_call_idx = calls.len().saturating_sub(1);
     for (i, call) in calls.iter_mut().enumerate() {
         if call.id.is_empty() {
-            call.id = format!("call_{i}");
+            call.id = next_synthetic_call_id("call");
         }
         if call.arguments.trim().is_empty() {
             // If the stream hit the output/context limit right after starting the final tool call
@@ -248,7 +262,16 @@ pub async fn complete_text(
     temperature: Option<f32>,
 ) -> anyhow::Result<String> {
     let wire = endpoint.wire_protocol();
-    let body = build_text_request(wire, &endpoint.model, system_prompt, user_prompt, max_tokens, temperature);
+    let mut body = build_text_request(wire, &endpoint.model, system_prompt, user_prompt, max_tokens, temperature);
+    if wire == WireProtocol::OpenAiCompletions
+        && temperature.is_some()
+        && crate::models::is_local_url(&endpoint.completions_url)
+    {
+        // Keep local thinking models snappy for short commit/PR/skill side requests without
+        // sending non-standard fields to strict cloud OpenAI-compatible gateways.
+        body["reasoning_effort"] = json!("none");
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
     let response =
         send_request_with_retry(client, endpoint, wire, &body, false, StreamOptions::default(), None)
             .await?;
@@ -464,7 +487,53 @@ pub fn build_stream_request_with_effort(
             if !system_prompt.is_empty() {
                 full.push(json!({ "role": "system", "content": system_prompt }));
             }
-            full.extend(messages.iter().cloned());
+            // OpenAI Chat Completions (and most OpenAI-compatible gateways / local templates)
+            // reject `image_url` parts inside `role: "tool"` messages. Keep plain text in `tool`
+            // messages and hoist any tool-read images into a follow-up `role: "user"` message
+            // right after each contiguous tool-result block.
+            let mut pending_tool_images: Vec<Value> = Vec::new();
+            for msg in messages {
+                let role = msg["role"].as_str().unwrap_or("");
+                if role != "tool" && !pending_tool_images.is_empty() {
+                    let mut parts = vec![json!({
+                        "type": "text",
+                        "text": "[Image(s) loaded by the preceding tool call(s)]"
+                    })];
+                    parts.append(&mut pending_tool_images);
+                    full.push(json!({ "role": "user", "content": parts }));
+                }
+                if role == "tool"
+                    && let Some(arr) = msg["content"].as_array()
+                {
+                    let mut text_parts = Vec::new();
+                    for item in arr {
+                        match item["type"].as_str().unwrap_or("") {
+                            "text" | "input_text" => {
+                                if let Some(t) = item["text"].as_str() {
+                                    text_parts.push(t);
+                                }
+                            }
+                            "image_url" => {
+                                pending_tool_images.push(item.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut flat = msg.clone();
+                    flat["content"] = Value::String(text_parts.join("\n"));
+                    full.push(flat);
+                } else {
+                    full.push(msg.clone());
+                }
+            }
+            if !pending_tool_images.is_empty() {
+                let mut parts = vec![json!({
+                    "type": "text",
+                    "text": "[Image(s) loaded by the preceding tool call(s)]"
+                })];
+                parts.append(&mut pending_tool_images);
+                full.push(json!({ "role": "user", "content": parts }));
+            }
             let mut body = json!({
                 "model": model,
                 "messages": full,
@@ -538,9 +607,6 @@ pub fn build_text_request(
             });
             if let Some(t) = temperature {
                 body["temperature"] = json!(t);
-                // Keep local thinking models snappy for short commit/PR/skill side requests.
-                body["reasoning_effort"] = json!("none");
-                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
             }
             body
         }
@@ -555,20 +621,30 @@ pub fn build_text_request(
         WireProtocol::OpenAiResponses => {
             let msgs = vec![json!({ "role": "user", "content": user_prompt })];
             let mut body = build_responses_request(model, system_prompt, &msgs, &[], false, Some(max_tokens));
-            if let Some(t) = temperature {
+            // OpenAI reasoning models (gpt-5, o1, o3, o4) reject explicit `temperature`.
+            let lower_model = model.to_ascii_lowercase();
+            let is_reasoning_model = lower_model.starts_with("gpt-5")
+                || lower_model.starts_with("o1")
+                || lower_model.starts_with("o3")
+                || lower_model.starts_with("o4");
+            if let Some(t) = temperature
+                && !is_reasoning_model
+            {
                 body["temperature"] = json!(t);
             }
             body
         }
         WireProtocol::GoogleGenAi => {
             let msgs = vec![json!({ "role": "user", "content": user_prompt })];
+            // Use `ReasoningEffort::Auto` rather than `Off` (`thinkingBudget: 0`), because
+            // `gemini-2.5-pro` rejects `thinkingBudget: 0` and `gemini-2.0-*` rejects `thinkingConfig`.
             build_gemini_request_with_effort(
                 system_prompt,
                 &msgs,
                 &[],
                 Some(max_tokens),
                 temperature,
-                ReasoningEffort::Off,
+                ReasoningEffort::Auto,
             )
         }
     }
@@ -636,6 +712,25 @@ pub fn extract_text_response(wire: WireProtocol, payload: &Value) -> String {
     }
 }
 
+
+/// Generates a globally unique synthetic tool-call ID when a model omits `id` (e.g. Gemini
+/// `functionCall` or local text-extracted tool calls), preventing cross-turn ID collisions in
+/// `PruneState`, Gemini `functionResponse.name` lookups, and offload files.
+pub(crate) fn next_synthetic_call_id(prefix: &str) -> String {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static RUN_SALT: OnceLock<String> = OnceLock::new();
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let salt = RUN_SALT.get_or_init(|| {
+        let mut bytes = [0u8; 4];
+        let _ = getrandom::fill(&mut bytes);
+        hex::encode(bytes)
+    });
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}_{salt}_{seq}")
+}
 
 pub(super) fn parse_data_image_url(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("data:")?;

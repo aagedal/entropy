@@ -178,31 +178,48 @@ where
     // Forward every sequenced event emitted into `event_log` to stdout (filtering high-frequency
     // deltas only when `include_deltas` is false) while tracking per-turn & session metrics.
     let mut event_rx = event_log.subscribe();
+    let event_log_weak = Arc::downgrade(&event_log);
     let writer_for_events = writer.clone();
     let deltas_flag = include_deltas.clone();
     let metrics_state: Arc<Mutex<(Option<TurnMetrics>, TurnMetrics)>> =
         Arc::new(Mutex::new((None, TurnMetrics::default())));
     let metrics_for_pump = metrics_state.clone();
     let event_pump = tokio::spawn(async move {
+        let mut last_sent_seq = 0u64;
+        let emit_one = |ev: &entropy::SequencedEvent, last_seq: &mut u64| {
+            if ev.seq <= *last_seq {
+                return;
+            }
+            *last_seq = ev.seq;
+            if let HarnessEvent::Metrics { metrics, .. } = &ev.event
+                && let Ok(mut guard) = metrics_for_pump.lock()
+            {
+                guard.1.accumulate(metrics);
+                guard.0 = Some(metrics.clone());
+            }
+            if matches!(ev.event, HarnessEvent::Delta { .. })
+                && !deltas_flag.load(Ordering::Relaxed)
+            {
+                return;
+            }
+            if let Ok(val) = serde_json::to_value(ev) {
+                write_json_line(&writer_for_events, &val);
+            }
+        };
         loop {
             match event_rx.recv().await {
-                Ok(ev) => {
-                    if let HarnessEvent::Metrics { metrics, .. } = &ev.event
-                        && let Ok(mut guard) = metrics_for_pump.lock()
-                    {
-                        guard.1.accumulate(metrics);
-                        guard.0 = Some(metrics.clone());
-                    }
-                    if matches!(ev.event, HarnessEvent::Delta { .. })
-                        && !deltas_flag.load(Ordering::Relaxed)
-                    {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::to_value(&ev) {
-                        write_json_line(&writer_for_events, &val);
+                Ok(ev) => emit_one(&ev, &mut last_sent_seq),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Recover any missed durable events (Approval, State, Message, Metrics)
+                    // from the ring buffer so RPC clients never deadlock on a dropped event.
+                    if let Some(log) = event_log_weak.upgrade() {
+                        for missed in log.since(last_sent_seq) {
+                            emit_one(&missed, &mut last_sent_seq);
+                        }
+                    } else {
+                        break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -268,6 +285,9 @@ where
                     Ok(Some(l)) => l,
                     Ok(None) => {
                         stdin_closed = true;
+                        // Abort any in-flight turn (especially one blocked on wait_approval)
+                        // so `--rpc` never deadlocks on stdin EOF.
+                        sessions.stop_all();
                         continue;
                     }
                     Err(e) => {
@@ -277,6 +297,7 @@ where
                             "error": format!("stdin read error: {e}")
                         }));
                         stdin_closed = true;
+                        sessions.stop_all();
                         continue;
                     }
                 };
@@ -284,14 +305,22 @@ where
                 if trimmed.is_empty() {
                     continue;
                 }
-                let envelope: RpcEnvelope = match serde_json::from_str(trimmed) {
-                    Ok(env) => env,
+                let raw_val: Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
                     Err(e) => {
                         write_json_line(&writer, &json!({
                             "type": "response",
                             "ok": false,
                             "error": format!("invalid command JSON: {e}")
                         }));
+                        continue;
+                    }
+                };
+                let fallback_id = raw_val.get("id").cloned();
+                let envelope: RpcEnvelope = match serde_json::from_value(raw_val) {
+                    Ok(env) => env,
+                    Err(e) => {
+                        write_err(&writer, fallback_id, format!("invalid command JSON: {e}"));
                         continue;
                     }
                 };
@@ -452,17 +481,19 @@ where
                         allow_tool,
                         auto_allow_session,
                     } => {
-                        if let Some(prefix) = allow_prefix {
-                            sessions.allow_command_prefix(prefix);
+                        if allow {
+                            if let Some(prefix) = allow_prefix {
+                                sessions.allow_command_prefix(prefix);
+                            }
+                            if let Some(tool) = allow_tool {
+                                sessions.allow_tool(tool);
+                            }
+                            if auto_allow_session {
+                                sessions.set_auto_allow_session(true);
+                            }
                         }
-                        if let Some(tool) = allow_tool {
-                            sessions.allow_tool(tool);
-                        }
-                        if auto_allow_session {
-                            sessions.set_auto_allow_session(true);
-                        }
-                        sessions.answer(&chat.id, &call, allow);
-                        write_ok(&writer, req_id, json!({"answered": true, "call": call, "allow": allow}));
+                        let answered = sessions.answer_checked(&chat.id, &call, allow);
+                        write_ok(&writer, req_id, json!({"answered": answered, "call": call, "allow": allow}));
                     }
 
                     RpcCommand::Stop { subagent } => {
@@ -527,6 +558,7 @@ where
                                 chat = loaded;
                                 let orphaned = cfg.store.reconcile_orphaned_subagents(&project_id, &chat.id);
                                 checkpoints = cfg.store.load_checkpoints(&project_id, &chat.id);
+                                sessions.file_tracker().clear();
                                 *metrics_state.lock().unwrap() = (None, TurnMetrics::default());
                                 write_ok(
                                     &writer,
@@ -711,6 +743,13 @@ fn spawn_rpc_turn(
 }
 
 fn load_rpc_images(workspace_root: &Path, paths: &[String]) -> anyhow::Result<Vec<ImageAttachment>> {
+    if paths.len() > entropy::attachments::MAX_IMAGES_PER_MESSAGE {
+        anyhow::bail!(
+            "too many images ({}; max {} per message)",
+            paths.len(),
+            entropy::attachments::MAX_IMAGES_PER_MESSAGE
+        );
+    }
     let mut out = Vec::with_capacity(paths.len());
     for raw in paths {
         let p = PathBuf::from(raw);

@@ -220,10 +220,10 @@ async fn offloads_large_output_and_allows_readonly_read_and_grep() {
     assert!(offloaded.contains("entropy-out-"), "{offloaded}");
     assert!(offloaded.contains("saved to "), "{offloaded}");
 
-    let path = std::fs::canonicalize(
-        std::env::temp_dir().join(format!("entropy-out-{call_id}.txt")),
-    )
-    .unwrap();
+    let saved_marker = "lines) saved to ";
+    let saved_start = offloaded.find(saved_marker).unwrap() + saved_marker.len();
+    let saved_end = offloaded[saved_start..].find(" — ").unwrap() + saved_start;
+    let path = std::fs::canonicalize(PathBuf::from(&offloaded[saved_start..saved_end])).unwrap();
     // Workspace read and grep can inspect the offloaded file.
     let read_res = run(&ws, "read", json!({"path": path, "offset": 250, "limit": 5})).await;
     assert!(read_res.contains("line-0250: payload needle-250"), "{read_res}");
@@ -328,7 +328,7 @@ fn replay_policy_defaults_unsafe_except_readonly_tools() {
     assert_eq!(replay_policy("read"), ReplayPolicy::Safe);
     assert_eq!(replay_policy("glob"), ReplayPolicy::Safe);
     assert_eq!(replay_policy("grep"), ReplayPolicy::Safe);
-    assert_eq!(replay_policy("subagent"), ReplayPolicy::Safe);
+    assert_eq!(replay_policy("subagent"), ReplayPolicy::Unsafe);
     assert_eq!(replay_policy("mcp_discover"), ReplayPolicy::Safe);
 
     assert_eq!(replay_policy("edit"), ReplayPolicy::Unsafe);

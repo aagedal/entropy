@@ -259,7 +259,7 @@ async fn main() -> anyhow::Result<()> {
         .map(Into::into)
         .or_else(|| config.sandbox_mode())
         .unwrap_or(SandboxMode::Off);
-    if sandbox.is_enabled() {
+    if cli.sandbox.is_some() || sandbox.is_enabled() {
         config.sandbox = Some(sandbox.config_value().to_string());
     }
 
@@ -273,11 +273,17 @@ async fn main() -> anyhow::Result<()> {
         initial_images.push(ImageAttachment::from_path(&resolved)?);
     }
 
-    let capabilities = WorkspaceCapabilities {
-        edits: !cli.no_edits && !cli.plan,
-        bash: !cli.no_bash && !cli.plan,
+    let base_capabilities = WorkspaceCapabilities {
+        edits: !cli.no_edits,
+        bash: !cli.no_bash,
         subagents: !cli.no_subagents,
     };
+    let effective_capabilities = WorkspaceCapabilities {
+        edits: base_capabilities.edits && !cli.plan,
+        bash: base_capabilities.bash && !cli.plan,
+        subagents: base_capabilities.subagents,
+    };
+    let max_steps = cli.max_steps.unwrap_or(MAX_STEPS).max(1);
 
     let initial_chat = if let Some(id) = cli.session {
         store.load(&project_id, &id)?
@@ -300,8 +306,9 @@ async fn main() -> anyhow::Result<()> {
             config,
             approvals,
             sandbox,
-            capabilities,
-            max_steps: cli.max_steps.unwrap_or(MAX_STEPS).max(1),
+            capabilities: base_capabilities,
+            start_in_plan_mode: cli.plan,
+            max_steps,
         })
         .await;
     }
@@ -315,9 +322,9 @@ async fn main() -> anyhow::Result<()> {
             config,
             approvals,
             sandbox,
-            capabilities,
+            capabilities: effective_capabilities,
             initial_chat,
-            max_steps: cli.max_steps.unwrap_or(MAX_STEPS).max(1),
+            max_steps,
             include_deltas: true,
         })
         .await;
@@ -331,12 +338,12 @@ async fn main() -> anyhow::Result<()> {
             connection,
             config,
             approvals,
-            capabilities,
+            effective_capabilities,
             initial_chat,
             prompt_text,
             initial_images,
             cli.output,
-            cli.max_steps.unwrap_or(MAX_STEPS).max(1),
+            max_steps,
         )
         .await;
     }
@@ -350,7 +357,9 @@ async fn main() -> anyhow::Result<()> {
         spec,
         config,
         approvals,
-        capabilities,
+        base_capabilities,
+        cli.plan,
+        max_steps,
         initial_chat,
         initial_images,
         cli.inline,
@@ -514,6 +523,8 @@ async fn run_tui(
     config: EntropyConfig,
     approvals: ApprovalPolicy,
     capabilities: WorkspaceCapabilities,
+    start_in_plan_mode: bool,
+    max_steps: usize,
     initial_chat: Chat,
     initial_images: Vec<ImageAttachment>,
     inline_mode: bool,
@@ -550,7 +561,8 @@ async fn run_tui(
         approvals,
         capabilities,
         initial_chat,
-    );
+    )
+    .with_cli_options(start_in_plan_mode, max_steps);
     app_state.pending_images = initial_images;
     app_state.inline_mode = inline_mode;
 
@@ -818,8 +830,26 @@ fn open_external_editor(
             }
         });
 
-    let tmp_path = std::env::temp_dir().join(format!("entropy-prompt-{}.md", std::process::id()));
-    std::fs::write(&tmp_path, &state.composer.text)?;
+    let tmp_path = {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static EDITOR_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = EDITOR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!(
+            "entropy-prompt-{}-{seq}.md",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&p)?;
+        f.write_all(state.composer.text.as_bytes())?;
+        p
+    };
 
     disable_raw_mode()?;
     if state.inline_mode {
@@ -1087,6 +1117,7 @@ pub(crate) fn submit_user_message(
     let user_msg = build_user_message(&text, &images, None);
     state.chat.messages.push(user_msg);
     if let Err(e) = state.store.save(&mut state.chat) {
+        state.chat.messages.pop();
         state.sessions.end_turn(&state.chat.id);
         state.pending_images = images;
         state.push_notice(format!("Couldn't save chat: {e:#}"), true);
@@ -1147,7 +1178,7 @@ fn launch_turn_task(
     checkpoint: Arc<CheckpointRecorder>,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
-    let cfg = match build_turn_config(
+    let mut cfg = match build_turn_config(
         &state.project_name,
         &state.project_id,
         &state.workspace_root,
@@ -1173,7 +1204,10 @@ fn launch_turn_task(
             return;
         }
     };
+    cfg.max_steps = state.max_steps;
 
+    state.active_turn_id = state.active_turn_id.wrapping_add(1).max(1);
+    let turn_id = state.active_turn_id;
     state.busy = true;
     state.turn_started_at = Some(Instant::now());
     state.streaming_content.clear();
@@ -1201,6 +1235,7 @@ fn launch_turn_task(
         sessions.end_turn(&chat_id);
         let _ = tx.send(TuiEvent::TurnFinished {
             chat_id,
+            turn_id,
             error: res.err().map(|e| format!("{e:#}")),
             checkpoint: checkpoint.finish(),
         });

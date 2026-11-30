@@ -1,6 +1,8 @@
 //! Image attachment loading, magic-byte validation, and OpenAI multimodal user-message builder.
 
+use std::io::Read as _;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -8,7 +10,15 @@ use serde_json::{Value, json};
 
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_IMAGES_PER_MESSAGE: usize = 6;
-const TOOL_IMAGE_MARKER: &str = "\n__ENTROPY_IMAGE_DATA_URL__:";
+
+fn tool_image_marker() -> &'static str {
+    static MARKER: OnceLock<String> = OnceLock::new();
+    MARKER.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        let _ = getrandom::fill(&mut bytes);
+        format!("\n__ENTROPY_IMAGE_{}__:", hex::encode(bytes))
+    })
+}
 
 /// A validated image attachment ready to encode into an OpenAI multimodal `image_url` part.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,12 +33,15 @@ pub struct ImageAttachment {
 impl ImageAttachment {
     /// Loads and validates an image file from disk (PNG, JPEG, WebP, or GIF, up to 10 MiB).
     pub fn from_path(path: &Path) -> anyhow::Result<Self> {
-        let meta = std::fs::metadata(path)
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("couldn't read image {}", path.display()))?;
+        let meta = file
+            .metadata()
             .with_context(|| format!("couldn't read image {}", path.display()))?;
         if !meta.is_file() {
             bail!("{} is not a regular file", path.display());
         }
-        if meta.len() as usize > MAX_IMAGE_BYTES {
+        if meta.len() > MAX_IMAGE_BYTES as u64 {
             bail!(
                 "{} is too large ({:.1} MiB; max {} MiB)",
                 path.display(),
@@ -36,8 +49,17 @@ impl ImageAttachment {
                 MAX_IMAGE_BYTES / (1024 * 1024)
             );
         }
-        let bytes = std::fs::read(path)
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_IMAGE_BYTES as u64) as usize);
+        file.take(MAX_IMAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
             .with_context(|| format!("couldn't read image {}", path.display()))?;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            bail!(
+                "{} is too large (max {} MiB)",
+                path.display(),
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            );
+        }
         let mime = detect_mime(&bytes)
             .ok_or_else(|| anyhow::anyhow!("unsupported image format (expected PNG, JPEG, WebP, or GIF): {}", path.display()))?;
         let name = path
@@ -108,13 +130,29 @@ pub fn build_user_message(text: &str, images: &[ImageAttachment], meta_note: Opt
 /// Encodes an image file read by `read` into a string transport envelope that [`build_tool_message`]
 /// expands into a canonical multimodal `role: "tool"` message across all wire adapters.
 pub fn encode_tool_image_result(shown: &str, mime: &str, size_bytes: usize, base64: &str) -> String {
-    format!("[Image: {shown} ({mime}, {size_bytes} bytes)]{TOOL_IMAGE_MARKER}data:{mime};base64,{base64}")
+    let marker = tool_image_marker();
+    format!("[Image: {shown} ({mime}, {size_bytes} bytes)]{marker}data:{mime};base64,{base64}")
+}
+
+/// Appends diagnostic or steering notes (e.g. `PostTool` hook output or doom-loop nudges) to a
+/// raw tool result without corrupting any encoded multimodal image payload.
+pub fn append_tool_result_note(raw_result: &mut String, note: &str) {
+    if note.is_empty() {
+        return;
+    }
+    let marker = tool_image_marker();
+    if let Some(idx) = raw_result.find(marker) {
+        raw_result.insert_str(idx, note);
+    } else {
+        raw_result.push_str(note);
+    }
 }
 
 /// Builds a canonical `role: "tool"` message: plain string for normal text outputs, or a multimodal
 /// `[text, image_url]` content array when `raw_result` carries an image read from the workspace.
 pub fn build_tool_message(call_id: &str, raw_result: &str) -> Value {
-    if let Some((header, data_url)) = raw_result.split_once(TOOL_IMAGE_MARKER)
+    let marker = tool_image_marker();
+    if let Some((header, data_url)) = raw_result.split_once(marker)
         && data_url.starts_with("data:image/")
     {
         let name = header

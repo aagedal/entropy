@@ -225,7 +225,8 @@ pub fn consume_responses_sse(
                     let call_idx = calls.len();
                     let id = item["call_id"]
                         .as_str()
-                        .or_else(|| item["id"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| item["id"].as_str().filter(|s| !s.is_empty()))
                         .unwrap_or("")
                         .to_string();
                     let name = item["name"].as_str().unwrap_or("").to_string();

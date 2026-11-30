@@ -89,6 +89,10 @@ impl SessionManager {
     pub fn end_turn(&self, chat_id: &str) {
         self.running.lock().unwrap().remove(chat_id);
         self.deleted.lock().unwrap().remove(chat_id);
+        self.approvals
+            .lock()
+            .unwrap()
+            .retain(|_, entry| entry.chat != chat_id);
     }
 
     /// Queues a steering user message into an already-running turn (Pi-style steering).
@@ -174,8 +178,16 @@ impl SessionManager {
     }
 
     pub fn answer(&self, chat: &str, call: &str, allow: bool) {
+        let _ = self.answer_checked(chat, call, allow);
+    }
+
+    /// Resolves a pending approval for `(chat, call)` and returns `true` if one was waiting.
+    pub fn answer_checked(&self, chat: &str, call: &str, allow: bool) -> bool {
         if let Some(entry) = self.approvals.lock().unwrap().remove(&format!("{chat}:{call}")) {
             let _ = entry.tx.send(allow);
+            true
+        } else {
+            false
         }
     }
 
@@ -257,6 +269,16 @@ impl SessionManager {
         call: &ToolCall,
         stopped: &mut watch::Receiver<bool>,
     ) -> bool {
+        struct ApprovalGuard<'a> {
+            approvals: &'a Mutex<HashMap<String, PendingApprovalEntry>>,
+            key: String,
+        }
+        impl Drop for ApprovalGuard<'_> {
+            fn drop(&mut self) {
+                self.approvals.lock().unwrap().remove(&self.key);
+            }
+        }
+
         let (answer, answered) = oneshot::channel();
         let key = format!("{chat}:{}", call.id);
         self.approvals.lock().unwrap().insert(
@@ -267,18 +289,20 @@ impl SessionManager {
                 tx: answer,
             },
         );
+        let _guard = ApprovalGuard {
+            approvals: &self.approvals,
+            key,
+        };
         sink.emit(HarnessEvent::Approval {
             chat: chat.to_string(),
             call: call.id.clone(),
             name: call.name.clone(),
             arguments: call.arguments.clone(),
         });
-        let allowed = tokio::select! {
+        tokio::select! {
             answer = answered => answer.unwrap_or(false),
             _ = stopped.wait_for(|s| *s) => false,
-        };
-        self.approvals.lock().unwrap().remove(&key);
-        allowed
+        }
     }
 }
 

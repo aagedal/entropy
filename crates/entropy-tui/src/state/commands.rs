@@ -39,6 +39,8 @@ impl AppState {
         }
         if !self.connection.model.is_empty() {
             proj.model = Some(self.connection.model.clone());
+        } else {
+            proj.model = None;
         }
         proj.context_window = Some(self.connection.context_window);
         if self.connection.reasoning_effort != ReasoningEffort::Auto {
@@ -347,6 +349,12 @@ impl AppState {
                     match entropy::detect_post_edit_check(&self.workspace_root) {
                         Some(detected) => {
                             self.post_edit_check = Some(detected.clone());
+                            self.lsp_manager = if !self.config.lsp.is_empty() {
+                                let mgr = LspManager::new(&self.workspace_root, self.config.lsp.clone(), false);
+                                mgr.is_active().then(|| Arc::new(mgr))
+                            } else {
+                                None
+                            };
                             self.push_notice(
                                 format!("Post-edit checker auto-detected: `{detected}`."),
                                 false,
@@ -361,6 +369,12 @@ impl AppState {
                     }
                 } else {
                     self.post_edit_check = Some(rest.to_string());
+                    self.lsp_manager = if !self.config.lsp.is_empty() {
+                        let mgr = LspManager::new(&self.workspace_root, self.config.lsp.clone(), false);
+                        mgr.is_active().then(|| Arc::new(mgr))
+                    } else {
+                        None
+                    };
                     self.push_notice(format!("Post-edit checker set to `{rest}`."), false);
                 }
                 CommandAction::None
@@ -400,6 +414,10 @@ impl AppState {
                     Ok(()) => {
                         self.chat = forked;
                         self.notices.clear();
+                        self.checkpoints.clear();
+                        self.active_subagents.clear();
+                        self.subagent_order.clear();
+                        self.emitted_message_count = 0;
                         self.push_notice(
                             format!("Forked into new branch \"{}\" ({count} messages).", self.chat.title),
                             false,
@@ -444,9 +462,15 @@ impl AppState {
                 CommandAction::GitPush
             }
             "pr" | "git-pr" => {
-                let (draft, title_raw) = if let Some(after) = rest.strip_prefix("--draft") {
+                let (draft, title_raw) = if let Some(after) = rest
+                    .strip_prefix("--draft")
+                    .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                {
                     (true, after.trim())
-                } else if let Some(after) = rest.strip_prefix("-d ") {
+                } else if let Some(after) = rest
+                    .strip_prefix("-d")
+                    .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                {
                     (true, after.trim())
                 } else {
                     (false, rest.trim())
@@ -687,13 +711,20 @@ impl AppState {
                     );
                 } else if matches!(rest.to_ascii_lowercase().as_str(), "project" | "save-project") {
                     self.save_project_config();
+                } else if !rest.is_empty() && !rest.eq_ignore_ascii_case("save") {
+                    self.push_notice(
+                        "Usage: `/config [show | save | project]`.",
+                        true,
+                    );
                 } else if let Some(path) = path {
                     let mut to_save = EntropyConfig::load_file(&path).unwrap_or_default();
+                    to_save.profile = None;
+                    to_save.provider = None;
+                    to_save.base_url = None;
                     if let Some(profile) = &self.connection.profile {
                         to_save.profile = Some(profile.clone());
                     } else if let Some(provider) = &self.connection.provider {
                         to_save.provider = Some(provider.clone());
-                        to_save.base_url = None;
                     } else if !self.connection.base_url.is_empty() {
                         to_save.base_url = Some(self.connection.base_url.clone());
                     }

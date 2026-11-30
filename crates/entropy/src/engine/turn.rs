@@ -442,6 +442,13 @@ pub async fn run_turn(
             && !sig.is_empty()
         {
             message["reasoning_signature"] = json!(sig);
+            let wire_tag = match wire {
+                crate::WireProtocol::AnthropicMessages => "anthropic-messages",
+                crate::WireProtocol::GoogleGenAi => "google-genai",
+                crate::WireProtocol::OpenAiResponses => "openai-responses",
+                crate::WireProtocol::OpenAiCompletions => "openai-completions",
+            };
+            message["reasoning_signature_wire"] = json!(wire_tag);
         }
         if !reply.calls.is_empty() {
             message["tool_calls"] = json!(
@@ -627,6 +634,22 @@ pub async fn run_turn(
                 pending_steers.push(steer_msg);
             }
             if !pending_steers.is_empty() {
+                // Flush post-edit hooks / checks for any edits already applied before steering.
+                if !pending_edited_paths.is_empty() && !*stopped.borrow() {
+                    if let Some(hooks) = &cfg.hooks
+                        && hooks.has_event(HookEvent::PostEdit)
+                    {
+                        let _ = hooks
+                            .run_post_edit("edit", &pending_edited_paths, stopped.clone())
+                            .await;
+                        cfg.workspace.refresh_tracked_paths(&pending_edited_paths);
+                    }
+                    let _ = cfg
+                        .workspace
+                        .run_post_edit_check_batch(&pending_edited_paths, stopped.clone())
+                        .await;
+                    pending_edited_paths.clear();
+                }
                 let skipped_count = total_calls - idx;
                 for skipped_call in &reply.calls[idx..] {
                     append_and_save(
@@ -679,8 +702,10 @@ pub async fn run_turn(
                     let results = join_all(futs).await;
                     for (call, mut result) in slice.iter().zip(results) {
                         if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
-                            result.push_str("\n\n");
-                            result.push_str(&nudge);
+                            crate::attachments::append_tool_result_note(
+                                &mut result,
+                                &format!("\n\n{nudge}"),
+                            );
                             sink.emit(HarnessEvent::Notice {
                                 chat: chat.id.clone(),
                                 text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
@@ -861,12 +886,14 @@ pub async fn run_turn(
                     .run_post_tool(&call.name, call_path.as_deref(), stopped.clone())
                     .await
             {
-                result.push_str(&diag);
+                crate::attachments::append_tool_result_note(&mut result, &diag);
             }
 
             if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
-                result.push_str("\n\n");
-                result.push_str(&nudge);
+                crate::attachments::append_tool_result_note(
+                    &mut result,
+                    &format!("\n\n{nudge}"),
+                );
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
                     text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
@@ -899,6 +926,33 @@ pub async fn run_turn(
         );
     }
 
+    if turn_steps > 0 {
+        let elapsed_ms = turn_started.elapsed().as_millis() as u64;
+        let estimated_cost_usd = crate::models::estimate_cost_usd(
+            &cfg.endpoint.model,
+            &cfg.endpoint.completions_url,
+            turn_prompt_tokens,
+            turn_completion_tokens,
+            turn_cached_tokens,
+            turn_cache_write_tokens,
+        );
+        sink.emit(HarnessEvent::Metrics {
+            chat: chat.id.clone(),
+            metrics: TurnMetrics {
+                steps: turn_steps,
+                tool_calls: turn_tool_calls,
+                elapsed_ms,
+                llm_ms: total_llm_ms,
+                tool_ms: total_tool_ms,
+                prompt_tokens: turn_prompt_tokens,
+                completion_tokens: turn_completion_tokens,
+                cached_tokens: turn_cached_tokens,
+                cache_write_tokens: turn_cache_write_tokens,
+                estimated_cost_usd,
+            },
+        });
+    }
+
     bail!("The agent took {} steps without finishing; send a message to let it continue.", cfg.max_steps)
 }
 
@@ -914,9 +968,6 @@ fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolic
 }
 
 fn replay_policy_for_call(name: &str, cfg: &TurnConfig) -> ReplayPolicy {
-    if name == "subagent" && cfg.subagents.is_some() {
-        return ReplayPolicy::Safe;
-    }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(name)) {
         return provider.replay_policy(name);
     }
