@@ -26,6 +26,18 @@ pub(super) fn summarize_tool_args(name: &str, raw_args: &str) -> String {
         }
         "write" | "edit" => args["path"].as_str().unwrap_or("").to_string(),
         "glob" => args["pattern"].as_str().unwrap_or("").to_string(),
+        "lsp" => {
+            let op = args["op"].as_str().unwrap_or("query");
+            let path = args["path"].as_str().unwrap_or("");
+            let line = args["line"].as_u64();
+            let sym = args["symbol"].as_str().filter(|s| !s.is_empty());
+            match (line, sym) {
+                (Some(l), Some(s)) => format!("{op} {path}:{l} ({s})"),
+                (Some(l), None) => format!("{op} {path}:{l}"),
+                (None, Some(s)) => format!("{op} {path} ({s})"),
+                (None, None) => format!("{op} {path}"),
+            }
+        }
         "grep" => {
             let pat = args["pattern"].as_str().unwrap_or("");
             let mut out = if let Some(p) = args["path"].as_str().filter(|s| !s.is_empty()) {

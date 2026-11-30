@@ -68,8 +68,8 @@ pub use hooks::{
 };
 pub use lsp::{
     DEFAULT_LSP_DIAGNOSTIC_WAIT, DEFAULT_LSP_QUERY_TIMEOUT, LspDiagnostic, LspLocation, LspManager,
-    LspServerConfig, LspSymbol, builtin_lsp_for_extension, file_uri_to_path, format_lsp_symbols,
-    path_to_file_uri,
+    LspServerConfig, LspSymbol, builtin_lsp_for_extension, file_uri_to_path, format_lsp_locations,
+    format_lsp_symbols, path_to_file_uri, resolve_symbol_position,
 };
 pub use mcp::{LAZY_MCP_THRESHOLD, McpManager, McpServerStatus, McpToolInfo};
 pub use models::{

@@ -411,6 +411,20 @@ impl Workspace {
                 &["pattern"],
             ),
         ];
+        if self.lsp.is_some() {
+            tools.push(tool(
+                "lsp",
+                "Semantic LSP lookup: definition, references, hover, or symbols.",
+                json!({
+                    "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols"] },
+                    "path": { "type": "string" },
+                    "line": { "type": "integer", "description": "1-based line (for definition/references/hover)" },
+                    "col": { "type": "integer", "description": "1-based column (optional if `symbol` given)" },
+                    "symbol": { "type": "string", "description": "Symbol name to auto-locate `line`/`col`" }
+                }),
+                &["op", "path"],
+            ));
+        }
         if self.edits {
             tools.push(tool(
                 "write",
@@ -535,6 +549,7 @@ impl Workspace {
             "read" => self.read(&args, read_budget, cancel.clone()).await,
             "glob" => self.glob(&args),
             "grep" => self.grep(&args),
+            "lsp" if self.lsp.is_some() => self.lsp_query(&args, read_budget, cancel.clone()).await,
             "write" if self.edits => self.write(&args),
             "edit" if self.edits => self.edit(&args),
             "bash" if self.runner.is_some() => self.bash(&args, cancel.clone(), on_output).await,
@@ -542,9 +557,9 @@ impl Workspace {
         };
         match result {
             Ok(mut text) => {
-                // `read` already enforces the exact line-boundary byte budget with an explicit
-                // continuation header — never middle-chop it with `clip()` or `offload_if_large()`.
-                if name == "read" {
+                // `read` and `lsp` enforce their own structured byte budget — never middle-chop
+                // them with `clip()` or offload them to temp files.
+                if matches!(name, "read" | "lsp") {
                     return text;
                 }
                 if !defer_post_edit
@@ -1051,6 +1066,91 @@ impl Workspace {
             out.push_str(&format!("({} more matches; narrow the search)\n", matches - MAX_MATCHES));
         }
         Ok(out)
+    }
+
+    async fn lsp_query(
+        &self,
+        args: &Value,
+        byte_budget: usize,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<String, String> {
+        let lsp = self
+            .lsp
+            .as_ref()
+            .ok_or_else(|| "no LSP server is configured for this workspace".to_string())?;
+        let op = str_arg(args, "op")?.trim().to_ascii_lowercase();
+        let path = self.resolve(str_arg(args, "path")?, Access::Read)?;
+        if path.is_dir() {
+            return Err(format!("{} is a directory; pass a source file path", self.show(&path)));
+        }
+        let shown = self.show(&path);
+
+        if matches!(op.as_str(), "symbols" | "outline") {
+            return match lsp.document_symbols(&path, cancel).await {
+                Some(symbols) => {
+                    let body = crate::lsp::format_lsp_symbols(&symbols, byte_budget);
+                    if body.is_empty() {
+                        Ok(format!("No LSP symbols returned for {shown}."))
+                    } else {
+                        Ok(format!("[{shown} — LSP symbols]\n{body}"))
+                    }
+                }
+                None => Ok(format!("No LSP symbols available for {shown}.")),
+            };
+        }
+
+        if !matches!(op.as_str(), "definition" | "def" | "references" | "refs" | "hover") {
+            return Err(format!(
+                "invalid `op` `{op}` (expected `definition`, `references`, `hover`, or `symbols`)"
+            ));
+        }
+
+        let meta = std::fs::metadata(&path).map_err(|e| format!("{shown}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{shown} is not a regular file"));
+        }
+        if meta.len() > MAX_READ_FILE {
+            return Err(format!("{shown} is too large to inspect ({} bytes)", meta.len()));
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?;
+        let line = args.get("line").and_then(Value::as_u64).map(|n| n as u32);
+        let col = args.get("col").and_then(Value::as_u64).map(|n| n as u32);
+        let symbol = args.get("symbol").and_then(Value::as_str);
+        let (resolved_line, resolved_col) =
+            crate::lsp::resolve_symbol_position(&text, line, col, symbol)?;
+
+        match op.as_str() {
+            "definition" | "def" => match lsp.definition(&path, resolved_line, resolved_col, cancel).await {
+                Some(locs) => {
+                    let body = crate::lsp::format_lsp_locations(self.main(), &locs, byte_budget);
+                    Ok(format!(
+                        "[{shown}:{resolved_line}:{resolved_col} — definition ({} location{})]\n{body}",
+                        locs.len(),
+                        if locs.len() == 1 { "" } else { "s" }
+                    ))
+                }
+                None => Ok(format!("No definition found at {shown}:{resolved_line}:{resolved_col}.")),
+            },
+            "references" | "refs" => match lsp.references(&path, resolved_line, resolved_col, true, cancel).await {
+                Some(locs) => {
+                    let body = crate::lsp::format_lsp_locations(self.main(), &locs, byte_budget);
+                    Ok(format!(
+                        "[{shown}:{resolved_line}:{resolved_col} — references ({} location{})]\n{body}",
+                        locs.len(),
+                        if locs.len() == 1 { "" } else { "s" }
+                    ))
+                }
+                None => Ok(format!("No references found at {shown}:{resolved_line}:{resolved_col}.")),
+            },
+            "hover" => match lsp.hover(&path, resolved_line, resolved_col, cancel).await {
+                Some(info) => {
+                    let clipped = clip(&info, byte_budget.saturating_sub(shown.len() + 64).max(256));
+                    Ok(format!("[{shown}:{resolved_line}:{resolved_col} — hover]\n{clipped}\n"))
+                }
+                None => Ok(format!("No hover info at {shown}:{resolved_line}:{resolved_col}.")),
+            },
+            _ => unreachable!(),
+        }
     }
 
     fn write(&self, args: &Value) -> Result<String, String> {

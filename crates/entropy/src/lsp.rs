@@ -270,7 +270,10 @@ impl LspClient {
                     "definition": {
                         "linkSupport": true
                     },
-                    "references": {}
+                    "references": {},
+                    "hover": {
+                        "contentFormat": ["markdown", "plaintext"]
+                    }
                 }
             }
         });
@@ -708,6 +711,30 @@ impl LspManager {
         let locs = parse_lsp_locations(&resp, &self.workspace_root);
         (!locs.is_empty()).then_some(locs)
     }
+
+    /// Queries `textDocument/hover` at 1-based `(line, col)` in `path`, returning normalized
+    /// markdown/plain hover text (type signatures & doc comments) when available.
+    pub async fn hover(
+        &self,
+        path: &Path,
+        line: u32,
+        col: u32,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
+        let (client, uri) = self.client_and_synced_uri(path, &cancel).await?;
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": {
+                "line": line.saturating_sub(1),
+                "character": col.saturating_sub(1),
+            }
+        });
+        let resp = tokio::select! {
+            r = client.request("textDocument/hover", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok()?,
+            _ = wait_cancelled(&mut cancel) => return None,
+        };
+        parse_lsp_hover(&resp)
+    }
 }
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
@@ -780,6 +807,205 @@ pub fn format_lsp_symbols(symbols: &[LspSymbol], byte_budget: usize) -> String {
         out.push_str(&format!("… ({omitted} more symbol(s) omitted)\n"));
     }
     out
+}
+
+const MAX_LSP_LOCATIONS: usize = 80;
+
+/// Formats [`LspLocation`] results with 1-line source previews (for workspace files), bounded to
+/// `byte_budget` and `MAX_LSP_LOCATIONS`.
+pub fn format_lsp_locations(
+    workspace_root: &Path,
+    locations: &[LspLocation],
+    byte_budget: usize,
+) -> String {
+    let mut file_cache: HashMap<String, Vec<String>> = HashMap::new();
+    let canon_root = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let body_budget = byte_budget.saturating_sub(96).max(256);
+    let mut out = String::new();
+    let mut omitted = 0usize;
+
+    for (idx, loc) in locations.iter().enumerate() {
+        if idx >= MAX_LSP_LOCATIONS {
+            omitted = locations.len() - idx;
+            break;
+        }
+        let preview = file_cache
+            .entry(loc.path.clone())
+            .or_insert_with(|| {
+                let candidate = {
+                    let p = Path::new(&loc.path);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        workspace_root.join(p)
+                    }
+                };
+                if let Ok(canon) = std::fs::canonicalize(&candidate)
+                    && canon.starts_with(&canon_root)
+                    && let Ok(text) = std::fs::read_to_string(&canon)
+                {
+                    text.lines().map(str::to_string).collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .get(loc.line.saturating_sub(1) as usize)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.chars().count() > 140 {
+                    let clipped: String = s.chars().take(139).collect();
+                    format!(": {clipped}…")
+                } else {
+                    format!(": {s}")
+                }
+            })
+            .unwrap_or_default();
+
+        let entry = format!("{}:{}:{}{preview}\n", loc.path, loc.line, loc.col);
+        if !out.is_empty() && out.len() + entry.len() > body_budget {
+            omitted = locations.len() - idx;
+            break;
+        }
+        out.push_str(&entry);
+    }
+    if omitted > 0 {
+        out.push_str(&format!("… ({omitted} more location(s) omitted)\n"));
+    }
+    out
+}
+
+/// Resolves 1-based `(line, utf16_col)` inside `text` from optional `line`, `col`, and `symbol`.
+///
+/// Allows models to pass `symbol` (with optional approximate `line`) instead of manually counting
+/// UTF-16 column offsets. Checks exact `line` first, then nearby lines (`±5`), then full file.
+pub fn resolve_symbol_position(
+    text: &str,
+    line: Option<u32>,
+    col: Option<u32>,
+    symbol: Option<&str>,
+) -> Result<(u32, u32), String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return Err("file is empty".into());
+    }
+    let total = lines.len() as u32;
+    let sym = symbol.map(str::trim).filter(|s| !s.is_empty());
+
+    if let (Some(l), Some(c)) = (line, col) {
+        if l == 0 || l > total {
+            return Err(format!("line {l} is out of range (file has {total} lines)"));
+        }
+        return Ok((l, c.max(1)));
+    }
+
+    if let Some(needle) = sym {
+        if let Some(l) = line {
+            if l == 0 || l > total {
+                return Err(format!("line {l} is out of range (file has {total} lines)"));
+            }
+            // 1. Exact line first.
+            if let Some(c) = find_symbol_utf16_col(lines[(l - 1) as usize], needle) {
+                return Ok((l, c));
+            }
+            // 2. Nearby lines (±1..=±5) to tolerate minor line-number drift.
+            for delta in 1..=5u32 {
+                if let Some(prev) = l.checked_sub(delta).filter(|&p| p >= 1)
+                    && let Some(c) = find_symbol_utf16_col(lines[(prev - 1) as usize], needle)
+                {
+                    return Ok((prev, c));
+                }
+                let next = l.saturating_add(delta);
+                if next <= total
+                    && let Some(c) = find_symbol_utf16_col(lines[(next - 1) as usize], needle)
+                {
+                    return Ok((next, c));
+                }
+            }
+        }
+        // 3. Full-file scan fallback (whole-word preferred, then substring).
+        for (idx, line_text) in lines.iter().enumerate() {
+            if let Some(c) = find_symbol_utf16_col(line_text, needle) {
+                return Ok(((idx + 1) as u32, c));
+            }
+        }
+        return Err(format!("symbol `{needle}` not found in file"));
+    }
+
+    if let Some(l) = line {
+        if l == 0 || l > total {
+            return Err(format!("line {l} is out of range (file has {total} lines)"));
+        }
+        let line_text = lines[(l - 1) as usize];
+        let first_non_ws = line_text
+            .char_indices()
+            .find(|(_, ch)| !ch.is_whitespace())
+            .map(|(byte_idx, _)| line_text[..byte_idx].encode_utf16().count() as u32 + 1)
+            .unwrap_or(1);
+        return Ok((l, first_non_ws));
+    }
+
+    Err("provide `line` (and optional `col`/`symbol`) or `symbol`".into())
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_symbol_utf16_col(line_text: &str, symbol: &str) -> Option<u32> {
+    let bytes = line_text.as_bytes();
+    let mut start = 0usize;
+    let mut first_substring: Option<usize> = None;
+    while let Some(rel) = line_text[start..].find(symbol) {
+        let abs = start + rel;
+        let end = abs + symbol.len();
+        if first_substring.is_none() {
+            first_substring = Some(abs);
+        }
+        let left_ok = abs == 0 || !is_ident_byte(bytes[abs - 1]);
+        let right_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return Some(line_text[..abs].encode_utf16().count() as u32 + 1);
+        }
+        start = abs + symbol.len().max(1);
+    }
+    first_substring.map(|abs| line_text[..abs].encode_utf16().count() as u32 + 1)
+}
+
+fn parse_lsp_hover(val: &Value) -> Option<String> {
+    let contents = val.get("contents")?;
+    let mut parts: Vec<String> = Vec::new();
+
+    fn collect(item: &Value, out: &mut Vec<String>) {
+        if let Some(s) = item.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        } else if let Some(arr) = item.as_array() {
+            for elem in arr {
+                collect(elem, out);
+            }
+        } else if let Some(obj) = item.as_object()
+            && let Some(val_str) = obj.get("value").and_then(Value::as_str)
+        {
+            let trimmed = val_str.trim();
+            if !trimmed.is_empty() {
+                if let Some(lang) = obj.get("language").and_then(Value::as_str)
+                    && !lang.is_empty()
+                {
+                    out.push(format!("```{lang}\n{trimmed}\n```"));
+                } else {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    collect(contents, &mut parts);
+    let joined = parts.join("\n\n");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Built-in default stdio LSP server lookup by file extension (checks PATH via `which`-style scan).
@@ -1272,6 +1498,12 @@ while True:
                 {"uri": uri, "range": {"start": {"line": 2, "character": 8}, "end": {"line": 2, "character": 12}}}
             ]
         })
+    elif method == "textDocument/hover":
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {"contents": {"kind": "markdown", "value": "```rust\nfn main()\n```\nEntry point."}}
+        })
     elif method in ("textDocument/didOpen", "textDocument/didChange"):
         params = msg["params"]
         uri = params["textDocument"]["uri"]
@@ -1341,12 +1573,35 @@ while True:
         assert_eq!((defs[0].line, defs[0].col), (1, 4));
 
         let refs = mgr
-            .references(&file, 1, 4, true, cancel)
+            .references(&file, 1, 4, true, cancel.clone())
             .await
             .expect("expected references");
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[1].line, 3);
 
+        let hover = mgr
+            .hover(&file, 1, 4, cancel)
+            .await
+            .expect("expected hover info");
+        assert!(hover.contains("fn main()"), "{hover}");
+        assert!(hover.contains("Entry point."), "{hover}");
+
+        let formatted_locs = format_lsp_locations(&dir, &refs, 4_000);
+        assert!(
+            formatted_locs.contains("demo.rs:1:4: fn main() { let x: u32 = 42; }"),
+            "{formatted_locs}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_symbol_positions_with_utf16_columns_and_line_tolerance() {
+        let src = "fn alpha() {}\n// 🚀 rocket\nlet val = compute_total(alpha());\n";
+        assert_eq!(resolve_symbol_position(src, Some(3), None, Some("compute_total")), Ok((3, 11)));
+        assert_eq!(resolve_symbol_position(src, Some(2), None, Some("compute_total")), Ok((3, 11)));
+        assert_eq!(resolve_symbol_position(src, Some(2), None, Some("rocket")), Ok((2, 7)));
+        assert_eq!(resolve_symbol_position(src, None, None, Some("alpha")), Ok((1, 4)));
+        assert!(resolve_symbol_position(src, Some(1), None, Some("missing_sym")).is_err());
     }
 }

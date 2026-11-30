@@ -687,7 +687,7 @@ pub async fn run_subagent_loop_with_capabilities(
             let all_readonly = reply
                 .calls
                 .iter()
-                .all(|c| matches!(c.name.as_str(), "read" | "glob" | "grep"));
+                .all(|c| matches!(c.name.as_str(), "read" | "glob" | "grep" | "lsp"));
             let outputs: Vec<String> = if all_readonly {
                 let futs = reply.calls.iter().map(|sub_call| {
                     let ws_ref = &workspace;
@@ -1282,20 +1282,28 @@ fn summarize_subagent_call(call: &ToolCall) -> (String, String) {
     let verb = match call.name.as_str() {
         "read" => "Read",
         "glob" | "grep" => "Search",
+        "lsp" => "LSP",
         "edit" => "Edit",
         "write" => "Write",
         "bash" => "Run",
         other => other,
     }
     .to_string();
-    let subject = args["path"]
-        .as_str()
-        .or_else(|| args["pattern"].as_str())
-        .or_else(|| args["command"].as_str())
-        .unwrap_or("")
-        .chars()
-        .take(80)
-        .collect();
+    let subject = if call.name == "lsp" {
+        let op = args["op"].as_str().unwrap_or("query");
+        let path = args["path"].as_str().unwrap_or("");
+        format!("{op} {path}")
+    } else {
+        args["path"]
+            .as_str()
+            .or_else(|| args["pattern"].as_str())
+            .or_else(|| args["command"].as_str())
+            .unwrap_or("")
+            .to_string()
+    }
+    .chars()
+    .take(80)
+    .collect();
     (verb, subject)
 }
 

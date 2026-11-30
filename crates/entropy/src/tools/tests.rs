@@ -671,6 +671,136 @@ async fn read_image_returns_multimodal_tool_message_for_all_wire_adapters() {
 }
 
 #[tokio::test]
+async fn lsp_tool_is_conditional_and_supports_definition_references_hover_and_symbols() {
+    let (root, ws_without_lsp) = workspace("lsp-tool");
+    // Without an active LspManager, `lsp` must NOT appear in tool definitions (zero Step-0 overhead).
+    assert!(
+        !ws_without_lsp
+            .definitions()
+            .iter()
+            .any(|t| t["function"]["name"] == "lsp")
+    );
+    assert_eq!(kind("lsp"), Kind::Reads);
+    assert_eq!(replay_policy("lsp"), ReplayPolicy::Safe);
+
+    let main_dir = root.join("app");
+    std::fs::write(
+        main_dir.join("src/lib.rs"),
+        "pub fn compute() -> i32 { 42 }\npub fn caller() -> i32 { compute() }\n",
+    )
+    .unwrap();
+
+    let mock_script = r#"
+import json, sys
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, _, v = line.decode("utf-8").partition(":")
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "textDocument/definition":
+        uri = msg["params"]["textDocument"]["uri"]
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": [{"uri": uri, "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 14}}}]})
+    elif m == "textDocument/references":
+        uri = msg["params"]["textDocument"]["uri"]
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": [
+            {"uri": uri, "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 14}}},
+            {"uri": uri, "range": {"start": {"line": 1, "character": 25}, "end": {"line": 1, "character": 32}}},
+        ]})
+    elif m == "textDocument/hover":
+        pos = msg["params"]["position"]
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": {"kind": "markdown", "value": f"```rust\npub fn compute() -> i32\n``` (at {pos['line']+1}:{pos['character']+1})"}}})
+    elif m == "textDocument/documentSymbol":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": [
+            {"name": "compute", "kind": 12, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 30}}, "selectionRange": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 14}}}
+        ]})
+"#;
+    let script = root.join("mock_lsp_nav.py");
+    std::fs::write(&script, mock_script).unwrap();
+
+    let mut servers = std::collections::BTreeMap::new();
+    servers.insert(
+        "mock-rs".into(),
+        crate::lsp::LspServerConfig {
+            command: "python3".into(),
+            args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+            extensions: vec!["rs".into()],
+            env: std::collections::BTreeMap::new(),
+            disabled: false,
+        },
+    );
+    let mgr = Arc::new(crate::lsp::LspManager::new(&main_dir, servers, false));
+    let ws = ws_without_lsp.with_lsp(mgr);
+
+    assert!(ws.definitions().iter().any(|t| t["function"]["name"] == "lsp"));
+
+    // 1. `definition` with automatic `symbol` column resolution.
+    let def = run(
+        &ws,
+        "lsp",
+        json!({"op": "definition", "path": "src/lib.rs", "line": 2, "symbol": "compute"}),
+    )
+    .await;
+    assert!(def.contains("src/lib.rs:2:26 — definition (1 location)"), "{def}");
+    assert!(def.contains("src/lib.rs:1:8: pub fn compute() -> i32 { 42 }"), "{def}");
+
+    // 2. `references` returns all locations with 1-line previews.
+    let refs = run(
+        &ws,
+        "lsp",
+        json!({"op": "references", "path": "src/lib.rs", "symbol": "compute"}),
+    )
+    .await;
+    assert!(refs.contains("references (2 locations)"), "{refs}");
+    assert!(refs.contains("src/lib.rs:2:26: pub fn caller() -> i32 { compute() }"), "{refs}");
+
+    // 3. `hover` receives the exact auto-resolved column.
+    let hover = run(
+        &ws,
+        "lsp",
+        json!({"op": "hover", "path": "src/lib.rs", "line": 2, "symbol": "compute"}),
+    )
+    .await;
+    assert!(hover.contains("pub fn compute() -> i32"), "{hover}");
+    assert!(hover.contains("(at 2:26)"), "{hover}");
+
+    // 4. `symbols` returns LSP outline.
+    let syms = run(&ws, "lsp", json!({"op": "symbols", "path": "src/lib.rs"})).await;
+    assert!(syms.contains("L1 fn compute"), "{syms}");
+
+    // 5. Rejects paths outside the workspace.
+    let escaped = run(
+        &ws,
+        "lsp",
+        json!({"op": "definition", "path": "../secret.txt", "line": 1}),
+    )
+    .await;
+    assert!(escaped.contains("outside the project's folders"), "{escaped}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
 async fn read_deduplicates_unchanged_rereads_with_escape_hatch_and_invalidation() {
     let (root, ws) = workspace("read-dedup");
     let content: String = (1..=60)
