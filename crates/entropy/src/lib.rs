@@ -68,8 +68,8 @@ pub use hooks::{
 };
 pub use lsp::{
     DEFAULT_LSP_DIAGNOSTIC_WAIT, DEFAULT_LSP_QUERY_TIMEOUT, LspDiagnostic, LspLocation, LspManager,
-    LspServerConfig, LspSymbol, builtin_lsp_for_extension, file_uri_to_path, format_lsp_symbols,
-    path_to_file_uri,
+    LspServerConfig, LspSymbol, builtin_lsp_for_extension, file_uri_to_path, format_lsp_locations,
+    format_lsp_symbols, path_to_file_uri, resolve_symbol_position,
 };
 pub use mcp::{LAZY_MCP_THRESHOLD, McpManager, McpServerStatus, McpToolInfo};
 pub use models::{
@@ -82,7 +82,10 @@ pub use prompt::{
     MAX_MEMORY_CHARS, PROJECT_MEMORY_FILE, PromptConfig, append_project_memory,
     clear_project_memory, load_project_memory, project_memory_path,
 };
-pub use sandbox::{SandboxMode, SandboxedShellRunner, expand_sandbox_path};
+pub use sandbox::{
+    LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
+    build_linux_landlock_policy, expand_sandbox_path,
+};
 pub use skills::{Skill, SkillScope, format_skill_index};
 pub use subagent::{
     DEFAULT_CLOUD_SUBAGENT_DURATION_SECS, DEFAULT_LOCAL_SUBAGENT_DURATION_SECS,
@@ -92,8 +95,9 @@ pub use subagent::{
     run_subagent_loop_with_capabilities, run_subagent_loop_with_options,
 };
 pub use wire::{
-    DEFAULT_STREAM_IDLE_TIMEOUT, StreamOptions, http_client, is_context_overflow_error,
-    repair_tool_arguments,
+    CacheHint, DEFAULT_STREAM_IDLE_TIMEOUT, MAIN_CACHE_SLOT, SUBAGENT_CACHE_SLOT, StreamOptions,
+    apply_cache_hints, http_client, is_context_overflow_error, repair_tool_arguments,
+    stream_chat_with_cache,
 };
 pub use tools::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry, FileReadTracker,
