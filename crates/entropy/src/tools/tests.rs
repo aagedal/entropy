@@ -669,3 +669,246 @@ async fn read_image_returns_multimodal_tool_message_for_all_wire_adapters() {
 
     std::fs::remove_dir_all(root).ok();
 }
+
+#[tokio::test]
+async fn lsp_tool_is_conditional_and_supports_definition_references_hover_and_symbols() {
+    let (root, ws_without_lsp) = workspace("lsp-tool");
+    // Without an active LspManager, `lsp` must NOT appear in tool definitions (zero Step-0 overhead).
+    assert!(
+        !ws_without_lsp
+            .definitions()
+            .iter()
+            .any(|t| t["function"]["name"] == "lsp")
+    );
+    assert_eq!(kind("lsp"), Kind::Reads);
+    assert_eq!(replay_policy("lsp"), ReplayPolicy::Safe);
+
+    let main_dir = root.join("app");
+    std::fs::write(
+        main_dir.join("src/lib.rs"),
+        "pub fn compute() -> i32 { 42 }\npub fn caller() -> i32 { compute() }\n",
+    )
+    .unwrap();
+
+    let mock_script = r#"
+import json, sys
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, _, v = line.decode("utf-8").partition(":")
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif m == "textDocument/definition":
+        uri = msg["params"]["textDocument"]["uri"]
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": [{"uri": uri, "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 14}}}]})
+    elif m == "textDocument/references":
+        uri = msg["params"]["textDocument"]["uri"]
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": [
+            {"uri": uri, "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 14}}},
+            {"uri": uri, "range": {"start": {"line": 1, "character": 25}, "end": {"line": 1, "character": 32}}},
+        ]})
+    elif m == "textDocument/hover":
+        pos = msg["params"]["position"]
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": {"kind": "markdown", "value": f"```rust\npub fn compute() -> i32\n``` (at {pos['line']+1}:{pos['character']+1})"}}})
+    elif m == "textDocument/documentSymbol":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": [
+            {"name": "compute", "kind": 12, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 30}}, "selectionRange": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 14}}}
+        ]})
+"#;
+    let script = root.join("mock_lsp_nav.py");
+    std::fs::write(&script, mock_script).unwrap();
+
+    let mut servers = std::collections::BTreeMap::new();
+    servers.insert(
+        "mock-rs".into(),
+        crate::lsp::LspServerConfig {
+            command: "python3".into(),
+            args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+            extensions: vec!["rs".into()],
+            env: std::collections::BTreeMap::new(),
+            disabled: false,
+        },
+    );
+    let mgr = Arc::new(crate::lsp::LspManager::new(&main_dir, servers, false));
+    let ws = ws_without_lsp.with_lsp(mgr);
+
+    assert!(ws.definitions().iter().any(|t| t["function"]["name"] == "lsp"));
+
+    // 1. `definition` with automatic `symbol` column resolution.
+    let def = run(
+        &ws,
+        "lsp",
+        json!({"op": "definition", "path": "src/lib.rs", "line": 2, "symbol": "compute"}),
+    )
+    .await;
+    assert!(def.contains("src/lib.rs:2:26 — definition (1 location)"), "{def}");
+    assert!(def.contains("src/lib.rs:1:8: pub fn compute() -> i32 { 42 }"), "{def}");
+
+    // 2. `references` returns all locations with 1-line previews.
+    let refs = run(
+        &ws,
+        "lsp",
+        json!({"op": "references", "path": "src/lib.rs", "symbol": "compute"}),
+    )
+    .await;
+    assert!(refs.contains("references (2 locations)"), "{refs}");
+    assert!(refs.contains("src/lib.rs:2:26: pub fn caller() -> i32 { compute() }"), "{refs}");
+
+    // 3. `hover` receives the exact auto-resolved column.
+    let hover = run(
+        &ws,
+        "lsp",
+        json!({"op": "hover", "path": "src/lib.rs", "line": 2, "symbol": "compute"}),
+    )
+    .await;
+    assert!(hover.contains("pub fn compute() -> i32"), "{hover}");
+    assert!(hover.contains("(at 2:26)"), "{hover}");
+
+    // 4. `symbols` returns LSP outline.
+    let syms = run(&ws, "lsp", json!({"op": "symbols", "path": "src/lib.rs"})).await;
+    assert!(syms.contains("L1 fn compute"), "{syms}");
+
+    // 5. Rejects paths outside the workspace.
+    let escaped = run(
+        &ws,
+        "lsp",
+        json!({"op": "definition", "path": "../secret.txt", "line": 1}),
+    )
+    .await;
+    assert!(escaped.contains("outside the project's folders"), "{escaped}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn read_deduplicates_unchanged_rereads_with_escape_hatch_and_invalidation() {
+    let (root, ws) = workspace("read-dedup");
+    let content: String = (1..=60)
+        .map(|i| format!("pub fn item_{i:02}() -> usize {{ {i} }}\n"))
+        .collect();
+    std::fs::write(root.join("app/src/big.rs"), &content).unwrap();
+
+    // 1. First read delivers the full 60 lines.
+    let first = run(&ws, "read", json!({"path": "src/big.rs"})).await;
+    assert!(first.starts_with("[src/big.rs — lines 1–60 of 60 (complete file)]\n"), "{first}");
+    assert!(first.contains(" 60 | pub fn item_60()"), "{first}");
+
+    // 2. Redundant unchanged re-read of the same range (or a sub-range) returns a compact stub.
+    let dup = run(&ws, "read", json!({"path": "src/big.rs", "offset": 10, "limit": 20})).await;
+    assert!(dup.contains("unchanged since earlier read in this session"), "{dup}");
+    assert!(dup.len() < 300, "stub should be compact, got {} bytes", dup.len());
+
+    // 3. Escape hatch: immediately calling the same range again re-reads in full.
+    let reread = run(&ws, "read", json!({"path": "src/big.rs", "offset": 10, "limit": 20})).await;
+    assert!(reread.starts_with("[src/big.rs — lines 10–29 of 60"), "{reread}");
+    assert!(reread.contains(" 10 | pub fn item_10()"), "{reread}");
+
+    // 4. `clear_read_cache()` (pruning/compaction) invalidates read dedup while preserving stale-edit guard!
+    let full_again = run(&ws, "read", json!({"path": "src/big.rs"})).await;
+    assert!(full_again.contains(" 60 | pub fn item_60()"), "{full_again}");
+    ws.clear_read_cache();
+    let post_prune = run(&ws, "read", json!({"path": "src/big.rs"})).await;
+    assert!(post_prune.starts_with("[src/big.rs — lines 1–60 of 60 (complete file)]\n"), "{post_prune}");
+
+    // External disk modification must still be caught by `edit` AND return fresh content on `read`.
+    std::fs::write(root.join("app/src/big.rs"), format!("{content}pub fn item_61() {{}}\n")).unwrap();
+    let stale_err = run(
+        &ws,
+        "edit",
+        json!({"path": "src/big.rs", "old_string": "item_01", "new_string": "item_one"}),
+    )
+    .await;
+    assert!(stale_err.contains("changed on disk since you last read it"), "{stale_err}");
+    let fresh = run(&ws, "read", json!({"path": "src/big.rs"})).await;
+    assert!(fresh.contains(" 61 | pub fn item_61()"), "{fresh}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn truncated_read_appends_remaining_symbol_outline_and_dedups_same_page() {
+    let (root, ws) = workspace("read-trunc-outline");
+    let mut src = String::new();
+    for i in 1..=80 {
+        src.push_str(&format!(
+            "pub fn handler_{i:02}(input: &str) -> usize {{\n    let msg = \"{pad}\";\n    input.len() + msg.len() + {i}\n}}\n",
+            pad = "x".repeat(50),
+        ));
+    }
+    std::fs::write(root.join("app/src/handlers.rs"), &src).unwrap();
+
+    let page1 = ws
+        .run_streaming_for_call(
+            "c_trunc_1",
+            "read",
+            &json!({"path": "src/handlers.rs"}).to_string(),
+            Some(3_000),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    assert!(page1.contains("truncated at byte budget"), "{page1}");
+    assert!(
+        page1.contains("[Remaining outline (lines "),
+        "expected remaining symbol outline on truncated Rust read:\n{page1}"
+    );
+    // Remaining outline must strictly exclude symbols already rendered in page 1 (line 1)
+    // and list subsequent unread symbols with jump line numbers.
+    let outline_part = page1.split("[Remaining outline").nth(1).unwrap();
+    assert!(!outline_part.contains("L1 pub fn handler_01"), "{outline_part}");
+    assert!(
+        outline_part.contains("pub fn handler_15(") || outline_part.contains("pub fn handler_20("),
+        "expected unread symbols in remaining outline:\n{outline_part}"
+    );
+    assert!(page1.len() <= 3_300, "output should stay close to byte budget, got {}", page1.len());
+
+    // Redundantly requesting the exact same truncated page returns a short continuation stub.
+    let dup_page = ws
+        .run_streaming_for_call(
+            "c_trunc_dup",
+            "read",
+            &json!({"path": "src/handlers.rs"}).to_string(),
+            Some(3_000),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    assert!(dup_page.contains("unchanged since earlier read"), "{dup_page}");
+    assert!(dup_page.contains("offset="), "{dup_page}");
+
+    // Explicit small limit (not hitting byte budget) must NOT append the truncated outline footer.
+    ws.clear_read_cache();
+    let small_slice = ws
+        .run_streaming_for_call(
+            "c_small",
+            "read",
+            &json!({"path": "src/handlers.rs", "offset": 1, "limit": 8}).to_string(),
+            Some(3_000),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    assert!(!small_slice.contains("[Remaining outline"), "{small_slice}");
+
+    std::fs::remove_dir_all(root).ok();
+}

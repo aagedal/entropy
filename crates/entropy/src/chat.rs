@@ -139,6 +139,20 @@ pub struct ChatSummary {
     pub message_count: usize,
 }
 
+/// One ranked full-text search hit across a project's persisted sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSearchHit {
+    pub chat_id: String,
+    pub title: String,
+    pub updated: u64,
+    pub message_count: usize,
+    pub match_count: usize,
+    /// Origin of the highest-ranked excerpt (`"title"`, `"summary"`, `"user"`, `"assistant"`, `"tool"`).
+    pub role: String,
+    /// Compact centered excerpt around the matched query text.
+    pub snippet: String,
+}
+
 /// Filesystem store for chats under `<data_dir>/chats/<project>/<id>.json`.
 #[derive(Debug, Clone)]
 pub struct ChatStore {
@@ -223,6 +237,135 @@ impl ChatStore {
             .collect();
         chats.sort_by_key(|c| std::cmp::Reverse(c.updated));
         chats
+    }
+
+    /// Full-text case-insensitive search across all top-level saved sessions for `project`.
+    ///
+    /// Multi-word queries require all terms to appear in a session (prioritizing exact phrase and
+    /// single-message matches over cross-message matches, then higher match count and recency).
+    pub fn search(&self, project: &str, query: &str, limit: usize) -> Vec<ChatSearchHit> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let Ok(dir) = self.folder(project) else {
+            return Vec::new();
+        };
+        let phrase = trimmed.to_ascii_lowercase();
+        let terms: Vec<String> = trimmed
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+
+        let mut ranked: Vec<(u8, usize, u64, ChatSearchHit)> = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !is_chat_json_path(&path) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            // Fast pre-filter on raw JSON bytes before paying full `Chat` deserialization cost.
+            let raw_lower = raw.to_ascii_lowercase();
+            if !terms.iter().all(|t| raw_lower.contains(t.as_str())) {
+                continue;
+            }
+            let Ok(chat) = serde_json::from_str::<Chat>(&raw) else {
+                continue;
+            };
+            if chat.subagent.is_some() {
+                continue;
+            }
+
+            let mut seen_terms = vec![false; terms.len()];
+            let mut match_count = 0usize;
+            let mut best_tier: u8 = 0; // 3=title/exact-phrase, 2=single-field all terms, 1=partial field
+            let mut best_role = String::new();
+            let mut best_snippet = String::new();
+
+            let mut inspect = |role: &str, text: &str, is_title: bool| {
+                if text.trim().is_empty() {
+                    return;
+                }
+                let lower = text.to_ascii_lowercase();
+                let mut hit_any = false;
+                let mut all_here = true;
+                for (i, term) in terms.iter().enumerate() {
+                    if lower.contains(term.as_str()) {
+                        seen_terms[i] = true;
+                        hit_any = true;
+                    } else {
+                        all_here = false;
+                    }
+                }
+                if !hit_any {
+                    return;
+                }
+                match_count += 1;
+                let exact = lower.contains(&phrase);
+                let tier = if exact && is_title {
+                    4
+                } else if exact {
+                    3
+                } else if all_here {
+                    2
+                } else {
+                    1
+                };
+                if tier > best_tier {
+                    best_tier = tier;
+                    best_role = role.to_string();
+                    let anchor = if exact {
+                        phrase.as_str()
+                    } else {
+                        terms
+                            .iter()
+                            .find(|t| lower.contains(t.as_str()))
+                            .map(String::as_str)
+                            .unwrap_or(terms[0].as_str())
+                    };
+                    best_snippet = build_search_snippet(text, anchor, 140);
+                }
+            };
+
+            inspect("title", &chat.title, true);
+            if let Some(comp) = &chat.compaction {
+                inspect("summary", &comp.summary, false);
+            }
+            for msg in &chat.messages {
+                let role = msg["role"].as_str().unwrap_or("message");
+                let text = extract_searchable_message_text(&msg["content"]);
+                inspect(role, &text, false);
+            }
+
+            if seen_terms.iter().all(|&b| b) && match_count > 0 {
+                let hit = ChatSearchHit {
+                    chat_id: chat.id,
+                    title: chat.title,
+                    updated: chat.updated,
+                    message_count: chat.messages.len(),
+                    match_count,
+                    role: best_role,
+                    snippet: best_snippet,
+                };
+                ranked.push((best_tier, match_count, hit.updated, hit));
+            }
+        }
+
+        ranked.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        ranked
+            .into_iter()
+            .take(limit.min(50))
+            .map(|(_, _, _, hit)| hit)
+            .collect()
     }
 
     /// Lists all persisted sub-agent child transcripts belonging to `parent_chat`, oldest first.
@@ -756,6 +899,57 @@ fn title(message: &str) -> String {
     format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(start, _)| start))
 }
 
+/// Extracts plain searchable text from a chat message `content` field, skipping
+/// base64 image URLs and binary payloads.
+fn extract_searchable_message_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| {
+                let kind = part.get("type").and_then(Value::as_str);
+                if matches!(kind, Some("image_url" | "input_image" | "image")) {
+                    return None;
+                }
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.get("content").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+/// Builds a single-line UTF-8-safe snippet of up to `max_chars` characters centered
+/// around the first case-insensitive occurrence of `anchor` in `text`.
+fn build_search_snippet(text: &str, anchor: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() <= max_chars {
+        return normalized;
+    }
+    let anchor_lower = anchor.to_ascii_lowercase();
+    let norm_lower = normalized.to_ascii_lowercase();
+    let match_char_idx = norm_lower
+        .find(&anchor_lower)
+        .map(|byte_idx| normalized[..byte_idx].chars().count())
+        .unwrap_or(0);
+    let anchor_chars = anchor.chars().count();
+    let half = max_chars.saturating_sub(anchor_chars) / 2;
+    let mut start = match_char_idx.saturating_sub(half);
+    if start + max_chars > chars.len() {
+        start = chars.len().saturating_sub(max_chars);
+    }
+    let end = (start + max_chars).min(chars.len());
+    let slice: String = chars[start..end].iter().collect();
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < chars.len() { "…" } else { "" };
+    format!("{prefix}{}{suffix}", slice.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,6 +1168,73 @@ mod tests {
         // Deleting the chat cleans up its checkpoint sidecar.
         store.delete("p1", &parent.id).unwrap();
         assert!(store.load_checkpoints("p1", &parent.id).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_ranks_title_phrase_and_cross_message_hits_and_skips_subagents_and_images() {
+        let root = std::env::temp_dir().join(format!("entropy-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::in_data_dir(&root);
+
+        // Chat 1: exact phrase in title (should rank #1).
+        let mut c1 = Chat::new("proj");
+        c1.messages.push(json!({"role": "user", "content": "Fix Landlock sandbox fallback on Linux"}));
+        c1.messages.push(json!({"role": "assistant", "content": "Checking crates/entropy/src/sandbox.rs."}));
+        store.save(&mut c1).unwrap();
+
+        // Chat 2: multi-word terms split across messages (cross-message AND match).
+        let mut c2 = Chat::new("proj");
+        c2.messages.push(json!({"role": "user", "content": "Investigate sandbox rules on Ubuntu"}));
+        c2.messages.push(json!({"role": "assistant", "content": "The fallback path uses landlock ABI v3."}));
+        store.save(&mut c2).unwrap();
+
+        // Chat 3: hit inside compaction summary + base64 image containing fake substring.
+        let mut c3 = Chat::new("proj");
+        c3.messages.push(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Look at this screenshot"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,landlockfallbackBASE64"}}
+            ]
+        }));
+        c3.compaction = Some(Compaction {
+            before_index: 4,
+            summary: "Decided on Landlock fallback for Linux kernels >= 5.13.".into(),
+            created: 1,
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+        });
+        store.save(&mut c3).unwrap();
+
+        // Sub-agent child chat should never show up in top-level search hits.
+        let mut child = Chat::new_subagent("proj", &c1.id, "call_1", "Explore", "Landlock fallback", "local");
+        child.messages.push(json!({"role": "assistant", "content": "Landlock sandbox fallback"}));
+        store.save(&mut child).unwrap();
+
+        let hits = store.search("proj", "landlock fallback", 10);
+        assert_eq!(hits.len(), 3, "expected 3 top-level chats, got: {hits:?}");
+        assert_eq!(
+            hits[0].chat_id, c3.id,
+            "exact phrase match in compaction summary should rank ahead of non-adjacent matches"
+        );
+        assert_eq!(hits[0].role, "summary");
+        // Verify all three top-level chats matched and subagent was excluded.
+        let ids: Vec<&str> = hits.iter().map(|h| h.chat_id.as_str()).collect();
+        assert!(!ids.contains(&child.id.as_str()));
+
+        // Base64-only payload should not produce a match.
+        assert!(store.search("proj", "landlockfallbackBASE64", 10).is_empty());
+
+        // Exact title phrase ranks above body-only hit.
+        let title_hits = store.search("proj", "Landlock sandbox", 10);
+        assert_eq!(title_hits.len(), 2);
+        assert_eq!(title_hits[0].chat_id, c1.id);
+        assert_eq!(title_hits[0].role, "title");
+
+        // Blank query returns empty.
+        assert!(store.search("proj", "   ", 10).is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

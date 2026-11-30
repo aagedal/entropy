@@ -19,9 +19,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use entropy::{
-    ApprovalPolicy, BUILTIN_PROVIDERS, Chat, ChatStore, ChatSummary, EntropyConfig, EventSink,
-    GitSummary, HarnessEvent, ImageAttachment, LspManager, MAX_IMAGES_PER_MESSAGE, McpManager,
-    McpServerStatus, ModelInfo, SandboxMode, SessionManager, Skill, SubagentEvent,
+    ApprovalPolicy, BUILTIN_PROVIDERS, Chat, ChatSearchHit, ChatStore, ChatSummary, EntropyConfig,
+    EventSink, GitSummary, HarnessEvent, ImageAttachment, LspManager, MAX_IMAGES_PER_MESSAGE,
+    McpManager, McpServerStatus, ModelInfo, SandboxMode, SessionManager, Skill, SubagentEvent,
     SubagentObserver, TurnCheckpoint, TurnMetrics, WireProtocol, find_provider_preset, skills,
 };
 use serde_json::Value;
@@ -240,6 +240,11 @@ pub enum Overlay {
         filter: String,
         selected: usize,
     },
+    Search {
+        query: String,
+        hits: Vec<ChatSearchHit>,
+        selected: usize,
+    },
     Models {
         items: Vec<ModelInfo>,
         filter: String,
@@ -331,6 +336,7 @@ pub enum CommandAction {
         focus: Option<String>,
     },
     CopyLastResponse,
+    EditMemory,
     RefreshGit,
     Quit,
 }
@@ -568,6 +574,10 @@ impl AppState {
                 | "sessions"
                 | "history"
                 | "resume"
+                | "search"
+                | "find"
+                | "memory"
+                | "mem"
                 | "continue"
                 | "fork"
                 | "branch"
@@ -980,6 +990,16 @@ impl AppState {
             items,
             filter: String::new(),
             selected,
+        });
+    }
+
+    pub fn open_search_overlay(&mut self, initial_query: &str) {
+        let query = initial_query.trim().to_string();
+        let hits = self.store.search(&self.project_id, &query, 30);
+        self.overlay = Some(Overlay::Search {
+            query,
+            hits,
+            selected: 0,
         });
     }
 

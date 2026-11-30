@@ -27,7 +27,9 @@ use super::transcript::render_markdown_rows;
 pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overlay) {
     let popup = match overlay {
         Overlay::Agents { .. } | Overlay::Diff { .. } => centered_rect(88, 82, area),
-        Overlay::Providers { .. } | Overlay::Shortcuts { .. } => centered_rect(82, 76, area),
+        Overlay::Providers { .. } | Overlay::Shortcuts { .. } | Overlay::Search { .. } => {
+            centered_rect(82, 76, area)
+        }
         _ => centered_rect(74, 68, area),
     };
     frame.render_widget(Clear, popup);
@@ -154,6 +156,128 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             );
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(rows.len().saturating_sub(1))));
+            frame.render_stateful_widget(list, chunks[1], &mut list_state);
+        }
+        Overlay::Search { query, hits, selected } => {
+            let block = Block::default()
+                .title(Span::styled(
+                    " Search Sessions ",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(Span::styled(
+                    " Enter resume · ↑↓ navigate · Ctrl+U clear · Esc close ",
+                    Style::default().fg(MUTED),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(BORDER_FOCUS))
+                .style(Style::default().bg(BOT_BG));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(inner);
+
+            let bar_spans = if query.is_empty() {
+                vec![
+                    Span::styled(" ⌕ ", Style::default().fg(ACCENT)),
+                    Span::styled(
+                        "Type keywords to search saved sessions…",
+                        Style::default().fg(MUTED),
+                    ),
+                ]
+            } else {
+                vec![
+                    Span::styled(" ⌕ ", Style::default().fg(ACCENT)),
+                    Span::styled(
+                        query.clone(),
+                        Style::default().fg(USER_FG).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "  ({} {})",
+                            hits.len(),
+                            if hits.len() == 1 { "session" } else { "sessions" }
+                        ),
+                        Style::default().fg(MUTED),
+                    ),
+                ]
+            };
+            frame.render_widget(Paragraph::new(Line::from(bar_spans)), chunks[0]);
+
+            if query.trim().is_empty() {
+                frame.render_widget(
+                    Paragraph::new(
+                        "Full-text search across all saved sessions in this workspace.\n\
+                         Matches titles, user/assistant turns, tool outputs, and compaction summaries.",
+                    )
+                    .style(Style::default().fg(MUTED))
+                    .wrap(Wrap { trim: false }),
+                    chunks[1],
+                );
+                return;
+            }
+            if hits.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(format!("No saved sessions match \"{query}\"."))
+                        .style(Style::default().fg(MUTED)),
+                    chunks[1],
+                );
+                return;
+            }
+
+            let inner_w = chunks[1].width.saturating_sub(2) as usize;
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let list_items: Vec<ListItem> = hits
+                .iter()
+                .map(|hit| {
+                    let is_active = hit.chat_id == state.chat.id;
+                    let active = if is_active { "● " } else { "  " };
+                    let role_badge = format!(" [{}]", hit.role);
+                    let meta = format!(
+                        "  {} hit{} · {}m · {}",
+                        hit.match_count,
+                        if hit.match_count == 1 { "" } else { "s" },
+                        hit.message_count,
+                        fmt_relative_age(now_secs, hit.updated)
+                    );
+                    let title_budget = inner_w
+                        .saturating_sub(2 + role_badge.width() + meta.width());
+                    let header = Line::from(vec![
+                        Span::styled(
+                            active,
+                            Style::default().fg(if is_active { OK } else { MUTED }),
+                        ),
+                        Span::styled(
+                            truncate_display(&hit.title, title_budget.max(10)),
+                            Style::default()
+                                .fg(if is_active { ACCENT } else { BOT_FG })
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(role_badge, Style::default().fg(ACCENT_ALT)),
+                        Span::styled(meta, Style::default().fg(MUTED)),
+                    ]);
+                    let snippet = Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(
+                            truncate_display(&hit.snippet, inner_w.saturating_sub(4).max(16)),
+                            Style::default().fg(MUTED),
+                        ),
+                    ]);
+                    ListItem::new(vec![header, snippet])
+                })
+                .collect();
+            let list = List::new(list_items).highlight_style(
+                Style::default()
+                    .bg(SEL_BG)
+                    .add_modifier(Modifier::BOLD),
+            );
+            let mut list_state = ListState::default();
+            list_state.select(Some((*selected).min(hits.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
         Overlay::Models { items, filter, selected, loading, error } => {
@@ -416,6 +540,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 Line::default(),
                 Line::from(Span::styled("Sessions, History & Context", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
                 Line::from("  /sessions            Browse & filter hierarchical session tree"),
+                Line::from("  /search [query]      Full-text search across saved project sessions"),
+                Line::from("  /memory [add|edit|clear]  Manage compact project memory (.entropy/MEMORY.md)"),
                 Line::from("  /new · /fork         Start a fresh session or branch current chat"),
                 Line::from("  /undo · /rewind      Revert last turn's file edits · rewind/fork any turn"),
                 Line::from("  /context · /compact  Inspect token budget · compact earlier turns"),

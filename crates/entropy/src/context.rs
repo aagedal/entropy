@@ -520,6 +520,23 @@ fn build_tool_call_meta_map(messages: &[Value]) -> HashMap<String, ToolCallMeta>
                         is_write: false,
                     }
                 }
+                "lsp" => {
+                    let op = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("op").and_then(Value::as_str))
+                        .unwrap_or("query");
+                    let summary = match path.as_deref() {
+                        Some(p) => format!("lsp {op} {p}"),
+                        None => format!("lsp {op}"),
+                    };
+                    ToolCallMeta {
+                        summary,
+                        file_path: None,
+                        is_read: false,
+                        read_range: None,
+                        is_write: false,
+                    }
+                }
                 "bash" => {
                     let cmd = parsed
                         .as_ref()

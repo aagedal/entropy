@@ -496,7 +496,77 @@ fn active_at_mention_handles_multibyte_whitespace_and_exact_slash_commands() {
     assert!(state.is_exact_slash_command("/build"));
     assert!(state.is_exact_slash_command("/clear"));
     assert!(state.is_exact_slash_command("/reasoning"));
+    assert!(state.is_exact_slash_command("/search"));
+    assert!(state.is_exact_slash_command("/memory"));
     assert!(!state.is_exact_slash_command("/bui"));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn search_and_memory_slash_commands_work_end_to_end() {
+    let mut state = test_state();
+
+    // Seed two saved chats in the project's store.
+    let mut c1 = Chat::new(&state.project_id);
+    c1.messages.push(serde_json::json!({
+        "role": "user",
+        "content": "Migrate SQLite cache to WAL mode"
+    }));
+    c1.messages.push(serde_json::json!({
+        "role": "assistant",
+        "content": "Enabled PRAGMA journal_mode=WAL in db.rs."
+    }));
+    state.store.save(&mut c1).unwrap();
+
+    let mut c2 = Chat::new(&state.project_id);
+    c2.messages.push(serde_json::json!({
+        "role": "user",
+        "content": "Update README quick start"
+    }));
+    state.store.save(&mut c2).unwrap();
+
+    // `/search WAL` opens Overlay::Search with the matching session ranked first.
+    assert!(matches!(state.handle_slash_command("/search WAL"), CommandAction::None));
+    match &state.overlay {
+        Some(Overlay::Search { query, hits, selected }) => {
+            assert_eq!(query, "WAL");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].chat_id, c1.id);
+            assert_eq!(*selected, 0);
+        }
+        other => panic!("expected Overlay::Search, got {other:?}"),
+    }
+    state.overlay = None;
+
+    // `/memory ` sub-suggestions list show/add/edit/clear.
+    state.composer.text = "/memory ".into();
+    state.composer.cursor = state.composer.text.len();
+    let mem_suggs = state.slash_suggestions();
+    assert!(mem_suggs.iter().any(|s| s.label == "/memory add"), "{mem_suggs:?}");
+    assert!(mem_suggs.iter().any(|s| s.label == "/memory edit"), "{mem_suggs:?}");
+    assert!(mem_suggs.iter().any(|s| s.label == "/memory clear"), "{mem_suggs:?}");
+
+    // `/memory add` writes `.entropy/MEMORY.md`, `/context` reports it, `/memory edit` returns EditMemory, `/memory clear` removes it.
+    assert!(!state.context_breakdown().contains("incl. memory"));
+    assert!(matches!(
+        state.handle_slash_command("/memory add Always run cargo clippy before pushing"),
+        CommandAction::None
+    ));
+    assert!(state.context_breakdown().contains("incl. memory ~"));
+
+    assert!(matches!(state.handle_slash_command("/memory show"), CommandAction::None));
+    assert!(
+        state
+            .notices
+            .last()
+            .is_some_and(|n| n.text.contains("Always run cargo clippy before pushing"))
+    );
+
+    assert!(matches!(state.handle_slash_command("/memory edit"), CommandAction::EditMemory));
+
+    assert!(matches!(state.handle_slash_command("/memory clear"), CommandAction::None));
+    assert!(!state.context_breakdown().contains("incl. memory"));
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

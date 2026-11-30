@@ -688,3 +688,175 @@ fn gemini_schema_sanitizer_preserves_parameter_names_and_openai_hoists_tool_imag
     assert_eq!(last["role"], "user");
     assert!(last["content"].as_array().unwrap().iter().any(|p| p["type"] == "image_url"));
 }
+
+#[test]
+fn apply_cache_hints_sets_local_slots_and_openai_prompt_cache_key() {
+    let msgs = vec![json!({"role": "user", "content": "hi"})];
+
+    // 1. Local OpenAI Completions gets `cache_prompt: true` and distinct `id_slot` for main vs subagent.
+    let local_ep = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "qwen3", 65_536);
+    let mut main_body = build_stream_request(WireProtocol::OpenAiCompletions, "qwen3", "sys", &msgs, &[]);
+    apply_cache_hints(&mut main_body, &local_ep, WireProtocol::OpenAiCompletions, Some(&CacheHint::main("chat_123")));
+    assert_eq!(main_body["cache_prompt"], json!(true));
+    assert_eq!(main_body["id_slot"], json!(MAIN_CACHE_SLOT));
+    assert!(main_body.get("prompt_cache_key").is_none());
+
+    let mut sub_body = build_stream_request(WireProtocol::OpenAiCompletions, "qwen3", "sys", &msgs, &[]);
+    apply_cache_hints(&mut sub_body, &local_ep, WireProtocol::OpenAiCompletions, Some(&CacheHint::subagent("sub_456")));
+    assert_eq!(sub_body["cache_prompt"], json!(true));
+    assert_eq!(sub_body["id_slot"], json!(SUBAGENT_CACHE_SLOT));
+
+    // 2. OpenAI Responses and OpenAI Completions get `prompt_cache_key` (bounded to <= 64 chars) and no local fields.
+    let long_id = "x".repeat(90);
+    let hint = CacheHint::main(&long_id);
+    assert!(hint.prompt_cache_key.as_ref().unwrap().len() <= 64);
+
+    let oai_resp_ep = ModelEndpoint::new("https://api.openai.com/v1/responses", "sk-x", "gpt-5", 200_000);
+    let mut resp_body = build_stream_request(WireProtocol::OpenAiResponses, "gpt-5", "sys", &msgs, &[]);
+    apply_cache_hints(&mut resp_body, &oai_resp_ep, WireProtocol::OpenAiResponses, Some(&hint));
+    assert_eq!(resp_body["prompt_cache_key"], json!(hint.prompt_cache_key.as_deref().unwrap()));
+    assert!(resp_body.get("cache_prompt").is_none());
+    assert!(resp_body.get("id_slot").is_none());
+
+    let oai_chat_ep = ModelEndpoint::new("https://api.openai.com/v1/chat/completions", "sk-x", "gpt-4o", 128_000);
+    let mut oai_chat_body = build_stream_request(WireProtocol::OpenAiCompletions, "gpt-4o", "sys", &msgs, &[]);
+    apply_cache_hints(&mut oai_chat_body, &oai_chat_ep, WireProtocol::OpenAiCompletions, Some(&CacheHint::main("c1")));
+    assert_eq!(oai_chat_body["prompt_cache_key"], json!("entropy:main:c1"));
+    assert!(oai_chat_body.get("cache_prompt").is_none());
+
+    // 3. Third-party cloud gateways (OpenRouter, Anthropic, Gemini) stay completely untouched.
+    let or_ep = ModelEndpoint::new("https://openrouter.ai/api/v1/chat/completions", "sk-or", "claude", 200_000);
+    let mut or_body = build_stream_request(WireProtocol::OpenAiCompletions, "claude", "sys", &msgs, &[]);
+    apply_cache_hints(&mut or_body, &or_ep, WireProtocol::OpenAiCompletions, Some(&CacheHint::main("c1")));
+    assert!(or_body.get("cache_prompt").is_none());
+    assert!(or_body.get("id_slot").is_none());
+    assert!(or_body.get("prompt_cache_key").is_none());
+}
+
+#[tokio::test]
+async fn local_slot_rejection_downgrades_and_remembers_per_endpoint() {
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_bodies: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+    let seen_clone = seen_bodies.clone();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut expected_total = None;
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    let cl: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + cl);
+                }
+                if let Some(tot) = expected_total
+                    && raw.len() >= tot
+                {
+                    break;
+                }
+            }
+            let body_start = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(0, |p| p + 4);
+            let parsed: Value = serde_json::from_slice(&raw[body_start..]).unwrap_or_else(|_| json!({}));
+            let has_slot_1 = parsed.get("id_slot").and_then(Value::as_i64) == Some(1);
+            seen_clone.lock().unwrap().push(parsed);
+
+            if has_slot_1 {
+                let err = r#"{"error":{"message":"Invalid slot ID"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err.len(),
+                    err
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else {
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "local-model",
+        32_768,
+    );
+    let client = http_client();
+    let msgs = vec![json!({"role": "user", "content": "hi"})];
+
+    // First sub-agent call sends `id_slot: 1`, receives 400, transparently strips `id_slot`, and succeeds.
+    let reply1 = stream_chat_with_cache(
+        &client,
+        &ep,
+        "sys",
+        &msgs,
+        &[],
+        Duration::from_millis(50),
+        StreamOptions::default(),
+        Some(&CacheHint::subagent("sub_1")),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply1.content, "ok");
+
+    // Second call to the same endpoint remembers `PromptOnly` and omits `id_slot` on the first try.
+    let reply2 = stream_chat_with_cache(
+        &client,
+        &ep,
+        "sys",
+        &msgs,
+        &[],
+        Duration::from_millis(50),
+        StreamOptions::default(),
+        Some(&CacheHint::subagent("sub_2")),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply2.content, "ok");
+
+    server.await.unwrap();
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3, "expected 1 rejected + 1 retried + 1 remembered call");
+    assert_eq!(bodies[0]["cache_prompt"], json!(true));
+    assert_eq!(bodies[0]["id_slot"], json!(1));
+    assert_eq!(bodies[1]["cache_prompt"], json!(true));
+    assert!(bodies[1].get("id_slot").is_none());
+    assert_eq!(bodies[2]["cache_prompt"], json!(true));
+    assert!(bodies[2].get("id_slot").is_none());
+}
