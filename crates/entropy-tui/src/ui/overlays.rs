@@ -42,7 +42,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 draw_agents_list_overlay(frame, popup, state, *selected);
             }
         }
-        Overlay::Diff { title, lines, scroll } => {
+        Overlay::Diff { title, lines, scroll, .. } => {
             draw_diff_overlay(frame, popup, title, lines, *scroll);
         }
         Overlay::Rewind { turns, selected } => {
@@ -588,7 +588,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, scroll: usize) {
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let subagents_desc = format!("Inspect, cycle ({ALT_ARROWS_COMPACT}), or cancel sub-agents");
+    let subagents_desc = format!("Inspect, cycle ({ALT_ARROWS_COMPACT}), cancel, or review/apply worktree patches");
     let sections: &[(&str, &[(&str, &str)])] = &[
         (
             "Frequent & Modes",
@@ -755,17 +755,31 @@ fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, se
                 elapsed,
                 tok_str
             );
-            let title_budget = inner_w.saturating_sub(meta_right.width() + sub.role.width() + 8);
-            let line = Line::from(vec![
+            let (patch_badge, patch_col) = match (&sub.patch_path, sub.patch_status.as_deref()) {
+                (Some(_), Some("applied")) => (" [applied]", OK),
+                (Some(_), Some("discarded")) => (" [discarded]", MUTED),
+                (Some(_), Some("applying…")) => (" [applying…]", ACCENT),
+                (Some(p), _) if p.is_file() => (" [patch]", WARN),
+                _ => ("", MUTED),
+            };
+            let title_budget = inner_w
+                .saturating_sub(meta_right.width() + sub.role.width() + patch_badge.width() + 8);
+            let mut spans = vec![
                 Span::styled(format!("{icon} "), Style::default().fg(col).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("[{}] ", sub.role), Style::default().fg(ACCENT_ALT)),
                 Span::styled(
                     truncate_inline(&sub.title, title_budget.max(12)),
                     Style::default().fg(BOT_FG).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(meta_right, Style::default().fg(MUTED)),
-            ]);
-            ListItem::new(line)
+            ];
+            if !patch_badge.is_empty() {
+                spans.push(Span::styled(
+                    patch_badge,
+                    Style::default().fg(patch_col).add_modifier(Modifier::BOLD),
+                ));
+            }
+            spans.push(Span::styled(meta_right, Style::default().fg(MUTED)));
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
@@ -801,8 +815,19 @@ fn draw_agent_detail_overlay(
         String::new()
     };
     let cancel_hint = if sub.is_running() { " · x cancel" } else { "" };
+    let has_live_patch = sub
+        .patch_path
+        .as_ref()
+        .is_some_and(|p| p.is_file() && sub.patch_status.is_none());
+    let patch_hint = if has_live_patch {
+        " · d diff · y apply · D discard"
+    } else if sub.patch_path.as_ref().is_some_and(|p| p.is_file()) {
+        " · d diff"
+    } else {
+        ""
+    };
     let title = format!(
-        " {parent_label} › {sub_label}{sibling_tag} · Enter/e expand · a all · {ALT_ARROWS_COMPACT} siblings{cancel_hint} · Esc back "
+        " {parent_label} › {sub_label}{sibling_tag} · Enter/e expand · a all{patch_hint} · {ALT_ARROWS_COMPACT} siblings{cancel_hint} · Esc back "
     );
 
     let block = Block::default()
@@ -850,6 +875,29 @@ fn draw_agent_detail_overlay(
             Style::default().fg(BOT_FG),
         ),
     ]));
+    if let Some(patch_path) = &sub.patch_path {
+        let fname = patch_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("patch");
+        let (label, color) = match sub.patch_status.as_deref() {
+            Some("applied") => (
+                format!("Worktree patch applied ({fname}) · press d to inspect diff"),
+                OK,
+            ),
+            Some("discarded") => ("Worktree patch discarded".to_string(), MUTED),
+            Some("applying…") => (format!("Applying worktree patch ({fname})…"), ACCENT),
+            _ if patch_path.is_file() => (
+                format!("Worktree patch ready ({fname}) · d view diff · y apply to workspace · D discard"),
+                WARN,
+            ),
+            _ => (format!("Worktree patch no longer on disk ({fname})"), MUTED),
+        };
+        lines.push(Line::from(vec![
+            Span::styled("Patch: ", Style::default().fg(MUTED)),
+            Span::styled(label, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+        ]));
+    }
     lines.push(Line::from(Span::styled(
         "─".repeat(width),
         Style::default().fg(BORDER_SUBTLE),

@@ -1,0 +1,521 @@
+//! ACP slash command handlers, available command announcements, and prompt block parsing.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::Context;
+use base64::Engine as _;
+use entropy::{
+    ContextBudget, ImageAttachment, Skill, SubagentBudget, SubagentPersistence, WorkspaceFolder,
+    build_review_request, compact_chat_with_focus, context, git, run_subagent_loop_with_budget,
+};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, watch};
+
+use super::{
+    AcpConfig, AcpSession, ActivePrompt, InternalEvent, JSONRPC_INTERNAL_ERROR,
+    JSONRPC_INVALID_PARAMS, PendingClientRequests, apply_session_mode, emit_config_options_update,
+    emit_session_update, emit_text_chunk, spawn_acp_turn, write_rpc_error, write_rpc_result,
+};
+
+pub(super) fn emit_available_commands(
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    session_id: &str,
+    skills: &[Skill],
+) {
+    let mut commands = vec![
+        json!({ "name": "review", "description": "Run isolated read-only code review on git diff ([staged|base] [focus])" }),
+        json!({ "name": "compact", "description": "Compact earlier turns into a summary checkpoint ([focus])" }),
+        json!({ "name": "context", "description": "Inspect estimated context window usage and budget breakdown" }),
+        json!({ "name": "undo", "description": "Restore file edits from the latest turn checkpoint" }),
+        json!({ "name": "continue", "description": "Resume an interrupted turn with crash-safe tool reconciliation" }),
+        json!({ "name": "plan", "description": "Switch to read-only Plan mode" }),
+        json!({ "name": "build", "description": "Switch to full Build mode" }),
+    ];
+    for skill in skills {
+        let already_exists = commands
+            .iter()
+            .any(|c| c["name"].as_str() == Some(skill.name.as_str()));
+        if !already_exists {
+            let desc = if skill.description.trim().is_empty() {
+                format!("Run skill `{}`", skill.name)
+            } else {
+                skill.description.clone()
+            };
+            commands.push(json!({
+                "name": skill.name,
+                "description": desc
+            }));
+        }
+    }
+    emit_session_update(
+        writer,
+        session_id,
+        json!({
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": commands
+        }),
+    );
+}
+
+/// Expands a `/skill_name [args]` invocation into its full prompt if `trimmed` matches a
+/// discovered `SKILL.md` skill.
+pub(super) fn expand_acp_skill_prompt(trimmed: &str, skills: &[Skill]) -> Option<String> {
+    let without = trimmed.strip_prefix('/')?;
+    let (cmd, rest) = match without.split_once(char::is_whitespace) {
+        Some((c, r)) => (c.trim(), r.trim()),
+        None => (without.trim(), ""),
+    };
+    let skill = skills.iter().find(|s| s.name == cmd)?;
+    let mut expanded = format!(
+        "<skill name=\"{}\" path=\"{}\">\n{}\n</skill>",
+        skill.name,
+        skill.path.display(),
+        skill.instructions.trim()
+    );
+    if !rest.is_empty() {
+        expanded.push_str("\n\n");
+        expanded.push_str(rest);
+    }
+    Some(expanded)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_handle_acp_slash_command(
+    sess: &mut AcpSession,
+    session_id: &str,
+    req_id: Value,
+    trimmed: &str,
+    cfg: &AcpConfig,
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    pending_client_reqs: &PendingClientRequests,
+    next_client_req_id: &Arc<AtomicU64>,
+    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
+) -> bool {
+    let Some(without) = trimmed.strip_prefix('/') else {
+        return false;
+    };
+    let (cmd, rest) = match without.split_once(char::is_whitespace) {
+        Some((c, r)) => (c.trim(), r.trim()),
+        None => (without.trim(), ""),
+    };
+    match cmd {
+        "plan" | "build" => {
+            if !apply_session_mode(sess, cmd) {
+                write_rpc_error(
+                    writer,
+                    Some(req_id),
+                    JSONRPC_INVALID_PARAMS,
+                    &format!("mode `{cmd}` is disabled by CLI restrictions"),
+                );
+                return true;
+            }
+            emit_session_update(
+                writer,
+                session_id,
+                json!({
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": sess.mode
+                }),
+            );
+            emit_config_options_update(writer, session_id, sess);
+            emit_text_chunk(
+                writer,
+                session_id,
+                "agent_message_chunk",
+                &format!("Switched mode to `{}`.", sess.mode),
+            );
+            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+            true
+        }
+        "context" | "ctx" => {
+            let report = format_acp_context_breakdown(sess);
+            emit_text_chunk(writer, session_id, "agent_message_chunk", &report);
+            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+            true
+        }
+        "undo" => {
+            let mut checkpoints = cfg.store.load_checkpoints(&sess.project_id, &sess.chat.id);
+            let Some(ckpt) = checkpoints.pop() else {
+                emit_text_chunk(
+                    writer,
+                    session_id,
+                    "agent_message_chunk",
+                    "No turn checkpoints available to undo in this session.",
+                );
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                return true;
+            };
+            match ckpt.restore() {
+                Ok(report) => {
+                    let _ = cfg
+                        .store
+                        .save_checkpoints(&sess.project_id, &sess.chat.id, &checkpoints);
+                    let msg = format!(
+                        "Undid turn checkpoint `{}`: restored {} file(s), removed {} new file(s) ({} checkpoint(s) remaining).",
+                        ckpt.label,
+                        report.restored.len(),
+                        report.removed.len(),
+                        checkpoints.len()
+                    );
+                    emit_text_chunk(writer, session_id, "agent_message_chunk", &msg);
+                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                }
+                Err(e) => {
+                    write_rpc_error(
+                        writer,
+                        Some(req_id),
+                        JSONRPC_INTERNAL_ERROR,
+                        &format!("undo failed: {e:#}"),
+                    );
+                }
+            }
+            true
+        }
+        "continue" => {
+            if sess.chat.messages.is_empty() {
+                emit_text_chunk(
+                    writer,
+                    session_id,
+                    "agent_message_chunk",
+                    "Nothing to continue yet in this session.",
+                );
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                return true;
+            }
+            if !sess.connection.is_ready() {
+                write_rpc_error(
+                    writer,
+                    Some(req_id),
+                    JSONRPC_INTERNAL_ERROR,
+                    "No model configured.",
+                );
+                return true;
+            }
+            spawn_acp_turn(
+                sess,
+                session_id,
+                req_id,
+                "Resumed turn",
+                cfg,
+                writer,
+                pending_client_reqs,
+                next_client_req_id,
+                internal_tx,
+            );
+            true
+        }
+        "compact" => {
+            if !sess.connection.is_ready() {
+                write_rpc_error(
+                    writer,
+                    Some(req_id),
+                    JSONRPC_INTERNAL_ERROR,
+                    "No model configured.",
+                );
+                return true;
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+            sess.active_prompt = Some(ActivePrompt {
+                cancelled: cancelled.clone(),
+                cancel_tx,
+            });
+            let mut chat_clone = sess.chat.clone();
+            let endpoint = sess.connection.endpoint();
+            let store = cfg.store.clone();
+            let focus = (!rest.is_empty()).then(|| rest.to_string());
+            let sid = session_id.to_string();
+            let writer = writer.clone();
+            let internal_tx = internal_tx.clone();
+            tokio::spawn(async move {
+                let res = tokio::select! {
+                    r = compact_chat_with_focus(&store, &endpoint, &mut chat_clone, 6, focus.as_deref()) => Some(r),
+                    _ = async {
+                        while !*cancel_rx.borrow() {
+                            if cancel_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => None,
+                };
+                let (stop_reason, error, updated) = match res {
+                    None => ("cancelled", None, None),
+                    Some(_) if cancelled.load(Ordering::SeqCst) => ("cancelled", None, None),
+                    Some(Ok(Some(_))) => {
+                        let _ = store.save(&mut chat_clone);
+                        emit_text_chunk(
+                            &writer,
+                            &sid,
+                            "agent_message_chunk",
+                            "Compacted earlier turns into a summary checkpoint.",
+                        );
+                        ("end_turn", None, Some(chat_clone))
+                    }
+                    Some(Ok(None)) => {
+                        emit_text_chunk(
+                            &writer,
+                            &sid,
+                            "agent_message_chunk",
+                            "Conversation is already compact enough.",
+                        );
+                        ("end_turn", None, Some(chat_clone))
+                    }
+                    Some(Err(e)) => ("end_turn", Some(format!("Compaction failed: {e:#}")), None),
+                };
+                let _ = internal_tx.send(InternalEvent::PromptFinished {
+                    session_id: sid,
+                    request_id: req_id,
+                    stop_reason,
+                    error,
+                    updated_chat: updated,
+                });
+            });
+            true
+        }
+        "review" => {
+            if !sess.connection.is_ready() {
+                write_rpc_error(
+                    writer,
+                    Some(req_id),
+                    JSONRPC_INTERNAL_ERROR,
+                    "No model configured.",
+                );
+                return true;
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let (cancel_tx, parent_cancel) = watch::channel(false);
+            sess.active_prompt = Some(ActivePrompt {
+                cancelled: cancelled.clone(),
+                cancel_tx,
+            });
+            let root = sess.cwd.clone();
+            let project_name = sess.project_name.clone();
+            let project_id = sess.project_id.clone();
+            let mut chat_clone = sess.chat.clone();
+            let endpoint = sess.connection.endpoint();
+            let store = cfg.store.clone();
+            let lsp = sess.lsp_manager.clone();
+            let sub_budget = SubagentBudget::for_endpoint(&endpoint).with_overrides(
+                cfg.config.subagent.max_steps,
+                cfg.config.subagent.max_tokens,
+                cfg.config.subagent.max_duration_secs,
+            );
+            let args = rest.to_string();
+            let sid = session_id.to_string();
+            let writer = writer.clone();
+            let sessions_mgr = sess.sessions.clone();
+            let internal_tx = internal_tx.clone();
+            tokio::spawn(async move {
+                static REVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
+                let (review_diff, focus) = match git::collect_review_diff(&root, &args).await {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let _ = internal_tx.send(InternalEvent::PromptFinished {
+                            session_id: sid,
+                            request_id: req_id,
+                            stop_reason: "end_turn",
+                            error: Some(format!("{e:#}")),
+                            updated_chat: None,
+                        });
+                        return;
+                    }
+                };
+                let label = review_diff.label.clone();
+                let seq = REVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+                let call_id = format!("acp_review_{}_{seq}", std::process::id());
+                let max_diff = (endpoint.context_window.saturating_mul(2)).clamp(12_000, 32_000) as usize;
+                let req = build_review_request(&call_id, &review_diff, focus.as_deref(), max_diff);
+                let sub_cancel = sessions_mgr.register_subagent_cancel(&req.id);
+                let persistence = SubagentPersistence {
+                    store: store.clone(),
+                    project_id,
+                };
+                let folders = vec![WorkspaceFolder {
+                    path: root,
+                    writable: false,
+                }];
+                let out = run_subagent_loop_with_budget(
+                    &project_name,
+                    &sid,
+                    &folders,
+                    &endpoint,
+                    &endpoint.model,
+                    &req,
+                    parent_cancel,
+                    sub_cancel,
+                    None,
+                    Some(&persistence),
+                    sub_budget,
+                    lsp,
+                )
+                .await;
+                sessions_mgr.unregister_subagent_cancel(&req.id);
+
+                let (stop_reason, error, updated) = if cancelled.load(Ordering::SeqCst) {
+                    ("cancelled", None, None)
+                } else if let Some(err) = out.strip_prefix("Sub-agent error:") {
+                    ("end_turn", Some(err.trim().to_string()), None)
+                } else {
+                    chat_clone
+                        .messages
+                        .push(json!({ "role": "user", "content": format!("/review ({label})") }));
+                    chat_clone
+                        .messages
+                        .push(json!({ "role": "assistant", "content": out }));
+                    let _ = store.save(&mut chat_clone);
+                    emit_text_chunk(&writer, &sid, "agent_message_chunk", &out);
+                    ("end_turn", None, Some(chat_clone))
+                };
+                let _ = internal_tx.send(InternalEvent::PromptFinished {
+                    session_id: sid,
+                    request_id: req_id,
+                    stop_reason,
+                    error,
+                    updated_chat: updated,
+                });
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+fn format_acp_context_breakdown(sess: &AcpSession) -> String {
+    let budget = ContextBudget::for_window_and_wire(
+        sess.connection.context_window,
+        sess.connection.wire,
+    );
+    let active = context::active_messages(&sess.chat);
+    let mut prompt_cfg = entropy::PromptConfig::local(
+        &sess.project_name,
+        sess.cwd.clone(),
+        "shell",
+    );
+    prompt_cfg.edits = sess.capabilities.edits;
+    prompt_cfg.commands = sess.capabilities.bash;
+    prompt_cfg.subagents = sess.capabilities.subagents;
+    prompt_cfg.skills = sess.skills.clone();
+    let system_val = json!({
+        "role": "system",
+        "content": entropy::prompt::build(&prompt_cfg)
+    });
+    let system_tokens = context::estimate_value_tokens(&system_val);
+    let message_tokens: u64 = active.iter().map(context::estimate_value_tokens).sum();
+    let tool_tokens: u64 = if sess.mode == "plan" { 360 } else { 620 }
+        + sess.mcp_manager.as_ref().map_or(0, |m| {
+            let n = m.tool_count();
+            if n > entropy::LAZY_MCP_THRESHOLD {
+                120
+            } else {
+                (n as u64) * 90
+            }
+        });
+    let total = system_tokens + message_tokens + tool_tokens;
+    let pct = total
+        .saturating_mul(100)
+        .checked_div(budget.context_window)
+        .unwrap_or(0);
+    format!(
+        "Context breakdown (`{}` · {} · mode `{}`):\n\
+         - Window: {} tokens (~{}% used, ~{} est. total)\n\
+         - System prompt: ~{} tok · Tools: ~{} tok · Active history ({} msgs): ~{} tok\n\
+         - Thinking: `{}` · Approvals: `{}` · Sandbox: `{}`",
+        sess.connection.model,
+        sess.connection.wire.label(),
+        sess.mode,
+        budget.context_window,
+        pct,
+        total,
+        system_tokens,
+        tool_tokens,
+        active.len(),
+        message_tokens,
+        sess.connection.reasoning_effort.config_value(),
+        super::approval_policy_value(sess.approvals),
+        sess.sandbox.config_value(),
+    )
+}
+
+/// Parses ACP `prompt` content blocks (`text`, `resource`, `resource_link`, `image`) into
+/// Entropy's `(text, images)` turn input.
+pub(super) fn parse_acp_prompt_blocks(blocks: &[Value]) -> anyhow::Result<(String, Vec<ImageAttachment>)> {
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut images: Vec<ImageAttachment> = Vec::new();
+
+    for (idx, block) in blocks.iter().enumerate() {
+        match block.get("type").and_then(Value::as_str).unwrap_or("text") {
+            "text" => {
+                if let Some(t) = block.get("text").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    text_parts.push(t.to_string());
+                }
+            }
+            "resource_link" => {
+                let uri = block.get("uri").and_then(Value::as_str).unwrap_or("");
+                let name = block
+                    .get("name")
+                    .or_else(|| block.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(uri);
+                if !uri.is_empty() {
+                    text_parts.push(format!("[Referenced resource: {name} ({uri})]"));
+                }
+            }
+            "resource" => {
+                if let Some(res) = block.get("resource") {
+                    let uri = res.get("uri").and_then(Value::as_str).unwrap_or("resource");
+                    if let Some(body) = res.get("text").and_then(Value::as_str) {
+                        text_parts.push(format!("<resource uri=\"{uri}\">\n{body}\n</resource>"));
+                    }
+                }
+            }
+            "image" => {
+                if let Some(data) = block.get("data").and_then(Value::as_str) {
+                    if images.len() >= entropy::attachments::MAX_IMAGES_PER_MESSAGE {
+                        anyhow::bail!(
+                            "too many images in ACP prompt (max {} per message)",
+                            entropy::attachments::MAX_IMAGES_PER_MESSAGE
+                        );
+                    }
+                    let trimmed_b64 = data.trim();
+                    // Base64 expands 3 bytes -> 4 chars; fast-reject grossly oversized strings before decoding.
+                    let max_b64_len = (entropy::attachments::MAX_IMAGE_BYTES / 3 + 2) * 4;
+                    if trimmed_b64.len() > max_b64_len {
+                        anyhow::bail!(
+                            "ACP prompt image exceeds max size ({} MiB)",
+                            entropy::attachments::MAX_IMAGE_BYTES / (1024 * 1024)
+                        );
+                    }
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(trimmed_b64)
+                        .context("invalid base64 image in ACP prompt")?;
+                    if decoded.len() > entropy::attachments::MAX_IMAGE_BYTES {
+                        anyhow::bail!(
+                            "ACP prompt image exceeds max size ({} MiB)",
+                            entropy::attachments::MAX_IMAGE_BYTES / (1024 * 1024)
+                        );
+                    }
+                    let mime = entropy::attachments::detect_mime(&decoded)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "unsupported image format in ACP prompt (expected PNG, JPEG, WebP, or GIF)"
+                            )
+                        })?;
+                    images.push(ImageAttachment {
+                        name: format!("acp-image-{}", idx + 1),
+                        mime: mime.to_string(),
+                        base64: trimmed_b64.to_string(),
+                        size_bytes: decoded.len(),
+                        path: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok((text_parts.join("\n\n"), images))
+}

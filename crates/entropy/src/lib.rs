@@ -94,8 +94,9 @@ pub use subagent::{
     DEFAULT_CLOUD_SUBAGENT_DURATION_SECS, DEFAULT_LOCAL_SUBAGENT_DURATION_SECS,
     DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentBudget, SubagentCapabilities,
     SubagentEvent, SubagentMode, SubagentObserver, SubagentPersistence, SubagentRequest,
-    build_review_request, run_subagent_loop, run_subagent_loop_with_budget,
-    run_subagent_loop_with_capabilities, run_subagent_loop_with_options,
+    build_review_request, extract_worktree_patch_path, run_subagent_loop,
+    run_subagent_loop_with_budget, run_subagent_loop_with_capabilities,
+    run_subagent_loop_with_options,
 };
 pub use wire::{
     CacheHint, DEFAULT_STREAM_IDLE_TIMEOUT, MAIN_CACHE_SLOT, SUBAGENT_CACHE_SLOT, StreamOptions,

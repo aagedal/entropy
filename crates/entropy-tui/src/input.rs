@@ -27,7 +27,7 @@ pub(crate) enum LoopEffect {
 
 
 /// Cross-platform Alt/Option shortcuts, including macOS terminals that send composed Unicode
-/// characters (`π`, `µ`, `®`) or Emacs word-jump chords (`Alt+B` / `Alt+F`) instead of raw Alt.
+/// characters (`π`, `µ`/`’`, `®`) or Emacs word-jump chords (`Alt+B` / `Alt+F`) instead of raw Alt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AltShortcut {
     Provider,
@@ -55,11 +55,12 @@ pub(crate) fn match_alt_shortcut(key: KeyEvent) -> Option<AltShortcut> {
     }
 
     // Default macOS terminals (without "Use Option as Meta") translate Opt+P -> `π`,
-    // Opt+M -> `µ`, and Opt+R -> `®` with no ALT modifier flag.
+    // Opt+M -> `µ` (US/most layouts) or `’` (Norwegian/Swedish/Finnish layouts), and Opt+R -> `®`
+    // with no ALT modifier flag.
     #[cfg(target_os = "macos")]
     match key.code {
         KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
-        KeyCode::Char('µ' | 'μ') => return Some(AltShortcut::Model),
+        KeyCode::Char('µ' | 'μ' | '’') => return Some(AltShortcut::Model),
         KeyCode::Char('®') => return Some(AltShortcut::RawScrollback),
         _ => {}
     }
@@ -404,9 +405,16 @@ fn handle_overlay_key(
         return;
     };
 
-    // Handle `Esc` carefully: inside AgentDetailView return to list; inside filterable modals clear filter first.
+    // Handle `Esc` carefully: inside Diff opened from Agents return to Agents; inside AgentDetailView
+    // return to list; inside filterable modals clear filter first.
     if key.code == KeyCode::Esc {
         match &mut overlay {
+            Overlay::Diff { return_to, .. } if return_to.is_some() => {
+                if let Some(prev) = return_to.take() {
+                    state.overlay = Some(*prev);
+                }
+                return;
+            }
             Overlay::Agents { selected, detail } if detail.is_some() => {
                 if let Some(view) = detail.take() {
                     *selected = view.index.min(state.subagent_order.len().saturating_sub(1));
@@ -532,8 +540,89 @@ fn handle_overlay_key(
                                 }
                             }
                         }
+                        KeyCode::Char('g') => {
+                            view.scroll = 0;
+                        }
+                        KeyCode::Char('G') => {
+                            view.scroll = usize::MAX / 2;
+                        }
                         KeyCode::Char('a') => {
                             view.expand_all = !view.expand_all;
+                        }
+                        KeyCode::Char('d') => {
+                            if let Some(sub_id) = state.subagent_order.get(idx).cloned()
+                                && let Some(sub) = state.active_subagents.get(&sub_id)
+                                && let Some(patch_path) = sub.patch_path.clone()
+                            {
+                                match std::fs::read_to_string(&patch_path) {
+                                    Ok(diff) if !diff.trim().is_empty() => {
+                                        let title = format!("Worktree patch: {}", sub.title);
+                                        let lines: Vec<String> =
+                                            diff.lines().map(str::to_string).collect();
+                                        state.overlay = Some(Overlay::Diff {
+                                            title,
+                                            lines,
+                                            scroll: 0,
+                                            return_to: Some(Box::new(overlay)),
+                                        });
+                                        return;
+                                    }
+                                    Ok(_) => {
+                                        state.push_notice("Worktree patch file is empty.", true);
+                                    }
+                                    Err(e) => {
+                                        state.push_notice(
+                                            format!("Couldn't read patch file: {e}"),
+                                            true,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char('y') => {
+                            if let Some(sub_id) = state.subagent_order.get(idx).cloned()
+                                && let Some(sub) = state.active_subagents.get_mut(&sub_id)
+                                && let Some(patch_path) = sub.patch_path.clone()
+                                && sub.patch_status.is_none()
+                            {
+                                if !patch_path.is_file() {
+                                    state.push_notice(
+                                        format!(
+                                            "Patch file no longer exists on disk: {}",
+                                            patch_path.display()
+                                        ),
+                                        true,
+                                    );
+                                } else {
+                                    sub.patch_status = Some("applying…".into());
+                                    let root = state.workspace_root.clone();
+                                    let tx = tx.clone();
+                                    tokio::spawn(async move {
+                                        let res = git::apply_patch_file(&root, &patch_path)
+                                            .await
+                                            .map_err(|e| format!("{e:#}"));
+                                        let _ = tx.send(TuiEvent::PatchApplied {
+                                            subagent_id: sub_id,
+                                            result: res,
+                                        });
+                                    });
+                                }
+                            }
+                        }
+                        KeyCode::Char('D') => {
+                            if let Some(sub_id) = state.subagent_order.get(idx).cloned()
+                                && let Some(sub) = state.active_subagents.get_mut(&sub_id)
+                                && let Some(patch_path) = sub.patch_path.clone()
+                                && sub.patch_status.as_deref() != Some("discarded")
+                            {
+                                let title = sub.title.clone();
+                                let _ = std::fs::remove_file(&patch_path);
+                                sub.patch_status = Some("discarded".into());
+                                state.push_notice(
+                                    format!("Discarded worktree patch for `{title}`."),
+                                    false,
+                                );
+                            }
                         }
                         KeyCode::Char('x') => {
                             if let Some(sub_id) = state.subagent_order.get(idx).cloned()
@@ -584,7 +673,7 @@ fn handle_overlay_key(
                 }
             }
         }
-        Overlay::Diff { lines, scroll, .. } => match key.code {
+        Overlay::Diff { lines, scroll, return_to, .. } => match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 *scroll = scroll.saturating_sub(1);
             }
@@ -604,6 +693,9 @@ fn handle_overlay_key(
                 *scroll = lines.len();
             }
             KeyCode::Char('q') => {
+                if let Some(prev) = return_to.take() {
+                    state.overlay = Some(*prev);
+                }
                 return;
             }
             _ => {}
@@ -752,9 +844,16 @@ fn handle_overlay_key(
             }
         }
         Overlay::Models { items, filter, selected, loading, error } => {
-            if matches!(match_alt_shortcut(key), Some(AltShortcut::Provider)) {
-                state.open_providers_overlay();
-                return;
+            match match_alt_shortcut(key) {
+                Some(AltShortcut::Provider) => {
+                    state.open_providers_overlay();
+                    return;
+                }
+                Some(AltShortcut::Model) => {
+                    state.overlay = None;
+                    return;
+                }
+                _ => {}
             }
             let filtered_len = filtered_models(items, filter).len();
             if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -804,10 +903,17 @@ fn handle_overlay_key(
             }
         }
         Overlay::Providers { items, filter, selected } => {
-            if matches!(match_alt_shortcut(key), Some(AltShortcut::Model)) {
-                let action = state.open_models_overlay();
-                let _ = dispatch_action(state, action, tx);
-                return;
+            match match_alt_shortcut(key) {
+                Some(AltShortcut::Model) => {
+                    let action = state.open_models_overlay();
+                    let _ = dispatch_action(state, action, tx);
+                    return;
+                }
+                Some(AltShortcut::Provider) => {
+                    state.overlay = None;
+                    return;
+                }
+                _ => {}
             }
             let filtered_len = filtered_providers(items, filter).len();
             if key.modifiers.contains(KeyModifiers::CONTROL) {

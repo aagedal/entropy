@@ -436,13 +436,6 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                     f'data: [DONE]\n\n'
                 ).encode("utf-8")
 
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(sse)))
-            self.end_headers()
-            self.wfile.write(sse)
-            self.wfile.flush()
-
             if parsed_body is not None and protocol != "other":
                 meta = analyze_request_payload(protocol, parsed_body, raw_len)
                 meta.update(extract_usage_from_sse(protocol, sse))
@@ -451,6 +444,13 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                 meta["latency_ms"] = meta["ttft_ms"]
                 meta["timestamp_ms"] = int(time.time() * 1000)
                 state.record(meta)
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+            self.wfile.flush()
 
         def _forward(
             self,

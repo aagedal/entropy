@@ -1057,6 +1057,67 @@ fn clean_single_line(raw: &str) -> String {
     line.chars().take(72).collect()
 }
 
+/// Validates and applies a unified diff patch file to the repository at `root` via `git apply`.
+///
+/// Runs `git apply --check` first so conflicting patches fail cleanly without modifying files.
+pub async fn apply_patch_file(root: &Path, patch_path: &Path) -> anyhow::Result<String> {
+    if !patch_path.is_file() {
+        bail!("Patch file not found: {}", patch_path.display());
+    }
+    let patch_arg = patch_path.to_string_lossy().to_string();
+    let check = run_cmd(
+        "git",
+        &["apply", "--check", "--", &patch_arg],
+        root,
+        Duration::from_secs(15),
+    )
+    .await?;
+    if !check.status.success() {
+        let stderr = String::from_utf8_lossy(&check.stderr);
+        let msg = stderr.trim();
+        bail!(
+            "Patch does not apply cleanly: {}",
+            if msg.is_empty() {
+                "git apply --check failed"
+            } else {
+                msg
+            }
+        );
+    }
+
+    let stat = run_cmd(
+        "git",
+        &["apply", "--stat", "--", &patch_arg],
+        root,
+        Duration::from_secs(15),
+    )
+    .await?;
+
+    let apply = run_cmd(
+        "git",
+        &["apply", "--", &patch_arg],
+        root,
+        Duration::from_secs(15),
+    )
+    .await?;
+    if !apply.status.success() {
+        let stderr = String::from_utf8_lossy(&apply.stderr);
+        let msg = stderr.trim();
+        bail!(
+            "git apply failed: {}",
+            if msg.is_empty() { "unknown error" } else { msg }
+        );
+    }
+
+    let stat_stdout = String::from_utf8_lossy(&stat.stdout);
+    let stat_text = stat_stdout.trim();
+    if stat_text.is_empty() {
+        Ok(format!("Applied patch {}", patch_path.display()))
+    } else {
+        Ok(format!("Applied patch:\n{stat_text}"))
+    }
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -1163,7 +1224,23 @@ mod tests {
         assert!(changes.diff.contains("pub fn sub()"), "{}", changes.diff);
         assert!(changes.diff.contains("pub fn extra()"), "{}", changes.diff);
         assert!(changes.untracked.contains(&"untracked_dir/extra.rs".to_string()), "{:?}", changes.untracked);
+
+        // Save the worktree diff to a patch file and apply it cleanly to a fresh branch/checkout!
+        let patch_file = dir.join(".test-worktree.patch");
+        std::fs::write(&patch_file, &changes.diff).unwrap();
         drop(wt);
+        // Reset working tree to HEAD so patch applies cleanly.
+        run_cmd("git", &["reset", "--hard", "HEAD"], &dir, Duration::from_secs(5)).await.unwrap();
+        let _ = std::fs::remove_file(dir.join("extra.rs"));
+        let applied_msg = apply_patch_file(&dir, &patch_file).await.unwrap();
+        assert!(applied_msg.contains("Applied patch"), "{applied_msg}");
+        assert_eq!(std::fs::read_to_string(dir.join("app.rs")).unwrap(), "fn committed() {}\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("newdir/sub.rs")).unwrap(),
+            "pub fn sub() {}\n"
+        );
+        // Applying the same patch a second time must fail cleanly via `--check`.
+        assert!(apply_patch_file(&dir, &patch_file).await.is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

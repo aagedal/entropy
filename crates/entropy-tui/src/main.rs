@@ -641,11 +641,21 @@ async fn tui_event_loop(
                 state.tick = state.tick.wrapping_add(1);
             }
             Some(ev) = rx.recv() => {
-                let mut refresh_git = matches!(&ev, TuiEvent::TurnFinished { .. } | TuiEvent::ShellFinished { .. });
+                let mut refresh_git = matches!(
+                    &ev,
+                    TuiEvent::TurnFinished { .. }
+                        | TuiEvent::ShellFinished { .. }
+                        | TuiEvent::PatchApplied { .. }
+                );
                 let mut check_queued = matches!(&ev, TuiEvent::Connected(_));
                 state.apply_event(ev);
                 while let Ok(next) = rx.try_recv() {
-                    if matches!(&next, TuiEvent::TurnFinished { .. } | TuiEvent::ShellFinished { .. }) {
+                    if matches!(
+                        &next,
+                        TuiEvent::TurnFinished { .. }
+                            | TuiEvent::ShellFinished { .. }
+                            | TuiEvent::PatchApplied { .. }
+                    ) {
                         refresh_git = true;
                     }
                     if matches!(&next, TuiEvent::Connected(_)) {

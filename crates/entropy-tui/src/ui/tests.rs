@@ -102,6 +102,8 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
             }],
             live_text: None,
             result: None,
+            patch_path: None,
+            patch_status: None,
         },
     );
 
@@ -307,4 +309,118 @@ fn sanitizes_tabs_and_ansi_escapes_before_rendering() {
         sanitize_terminal_text("\x1b]0;title\x07hello\t\x00world"),
         "hello  world"
     );
+}
+
+#[test]
+fn agents_overlay_displays_worktree_patch_and_roundtrips_diff_and_discard() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let root = std::env::temp_dir().join(format!("entropy-tui-wt-patch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let patch_file = root.join("entropy-out-wt-demo.txt");
+    std::fs::write(
+        &patch_file,
+        "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+    )
+    .unwrap();
+
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("proj");
+    let conn = Connection::pending(&crate::connect::ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(32_768),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    let summary = format!(
+        "Implemented change.\nPatch saved to `{}` (apply with `git apply`).",
+        patch_file.display()
+    );
+    assert_eq!(
+        entropy::extract_worktree_patch_path(&summary).as_deref(),
+        Some(patch_file.as_path())
+    );
+    state.subagent_order.push("wt_1".into());
+    state.active_subagents.insert(
+        "wt_1".into(),
+        ActiveSubagent {
+            id: "wt_1".into(),
+            child_chat_id: None,
+            role: "Worktree".into(),
+            title: "Refactor parser".into(),
+            prompt: "Refactor parser".into(),
+            model: "qwen3-coder".into(),
+            status: "done".into(),
+            started_at: None,
+            elapsed_ms: 850,
+            tokens: 1_200,
+            steps: Vec::new(),
+            live_text: None,
+            result: Some(summary),
+            patch_path: Some(patch_file.clone()),
+            patch_status: None,
+        },
+    );
+
+    // 1. List view shows `[patch]` badge.
+    state.overlay = Some(Overlay::Agents {
+        selected: 0,
+        detail: None,
+    });
+    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let list_screen = render_buf_text(term.backend().buffer());
+    assert!(list_screen.contains("[patch]"), "expected [patch] badge:\n{list_screen}");
+
+    // 2. Enter opens detail view showing the Worktree Patch action strip.
+    let (tx, _rx) = mpsc::unbounded_channel();
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Agents { detail: Some(_), .. })));
+    term.draw(|f| draw(f, &state)).unwrap();
+    let detail_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        detail_screen.contains("Worktree patch ready") && detail_screen.contains("d view diff"),
+        "expected patch strip:\n{detail_screen}"
+    );
+
+    // 3. `d` opens colored diff overlay, and `Esc` returns back to AgentDetailView.
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Diff { return_to: Some(_), .. })));
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Agents { detail: Some(_), .. })));
+
+    // 4. `D` discards and deletes the saved patch file cleanly.
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT), &tx);
+    assert!(!patch_file.exists());
+    assert_eq!(
+        state.active_subagents["wt_1"].patch_status.as_deref(),
+        Some("discarded")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn render_buf_text(buf: &ratatui::buffer::Buffer) -> String {
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }

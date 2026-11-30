@@ -1,0 +1,443 @@
+use super::*;
+use std::io;
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+impl Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn spawn_mock_sse(responses: Vec<String>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(responses)));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let queue = queue.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let body = queue.lock().unwrap().pop_front().unwrap_or_default();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+fn parsed_lines(buf: &Arc<Mutex<Vec<u8>>>) -> Vec<Value> {
+    let raw = String::from_utf8_lossy(&buf.lock().unwrap()).to_string();
+    raw.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect()
+}
+
+async fn wait_for_event(
+    buf: &Arc<Mutex<Vec<u8>>>,
+    pred: impl Fn(&Value) -> bool,
+) -> Value {
+    for _ in 0..200 {
+        if let Some(found) = parsed_lines(buf).into_iter().find(&pred) {
+            return found;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    panic!(
+        "timed out waiting for RPC event; captured lines:\n{}",
+        String::from_utf8_lossy(&buf.lock().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn rpc_handles_prompt_interactive_approval_replay_and_state() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-rpc-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Step 1: model requests a mutating `bash` call requiring interactive approval.
+    // Step 2: after approval + execution, model replies with final answer.
+    let step1 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_bash\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"mkdir -p rpc_approved_dir\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let step2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Command ran cleanly.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let base_url = spawn_mock_sse(vec![step1, step2]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let chat = Chat::new(&project_id);
+    let conn = Connection {
+        base_url,
+        api_key: String::new(),
+        model: "mock-model".into(),
+        context_window: 32_768,
+        available_models: Vec::new(),
+        source_label: "mock".into(),
+        profile: None,
+        provider: Some("mock".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        startup_warning: None,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuf(out_buf.clone()));
+
+    let rpc_cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store,
+        connection: conn,
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Everything,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        initial_chat: chat,
+        max_steps: 4,
+        include_deltas: false,
+    };
+
+    let server = tokio::spawn(async move {
+        run_rpc_io(rpc_cfg, BufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    // 1. Handshake arrives immediately.
+    let ready = wait_for_event(&out_buf, |v| v["type"] == "ready").await;
+    assert_eq!(ready["protocol"], 1);
+    assert_eq!(ready["busy"], false);
+
+    // 2. Submit prompt.
+    client_tx
+        .write_all(b"{\"id\":\"p1\",\"cmd\":\"prompt\",\"text\":\"run echo\"}\n")
+        .await
+        .unwrap();
+    let started = wait_for_event(&out_buf, |v| v["type"] == "response" && v["id"] == "p1").await;
+    assert_eq!(started["ok"], true);
+
+    // 3. Engine pauses and emits sequenced `approval` event.
+    let approval_ev = wait_for_event(&out_buf, |v| v["type"] == "approval").await;
+    assert_eq!(approval_ev["call"], "c_bash");
+    let approval_seq = approval_ev["seq"].as_u64().unwrap();
+    assert!(approval_seq >= 2);
+
+    // 4. `state` shows the pending approval while paused.
+    client_tx
+        .write_all(b"{\"id\":\"s1\",\"cmd\":\"state\"}\n")
+        .await
+        .unwrap();
+    let st = wait_for_event(&out_buf, |v| v["type"] == "response" && v["id"] == "s1").await;
+    assert_eq!(st["busy"], true);
+    assert_eq!(st["pending_approvals"][0]["id"], "c_bash");
+
+    // 5. Approve the tool call over RPC; turn completes.
+    client_tx
+        .write_all(b"{\"id\":\"a1\",\"cmd\":\"approve\",\"call\":\"c_bash\",\"allow\":true}\n")
+        .await
+        .unwrap();
+    let done_state = wait_for_event(&out_buf, |v| {
+        v["type"] == "state" && v["busy"] == false
+    })
+    .await;
+    assert!(done_state["error"].is_null());
+
+    // 6. Cursor-based `replay` returns events strictly after `approval_seq`.
+    client_tx
+        .write_all(format!("{{\"id\":\"r1\",\"cmd\":\"replay\",\"after_seq\":{approval_seq}}}\n").as_bytes())
+        .await
+        .unwrap();
+    let replay = wait_for_event(&out_buf, |v| v["type"] == "response" && v["id"] == "r1").await;
+    let replayed = replay["events"].as_array().unwrap();
+    assert!(!replayed.is_empty());
+    assert!(replayed.iter().all(|e| e["seq"].as_u64().unwrap() > approval_seq));
+    assert!(replayed.iter().any(|e| {
+        e["type"] == "message"
+            && e["message"]["content"].as_str() == Some("Command ran cleanly.")
+    }));
+
+    // 7. Quit cleanly.
+    client_tx
+        .write_all(b"{\"id\":\"q1\",\"cmd\":\"quit\"}\n")
+        .await
+        .unwrap();
+    server.await.unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rpc_continue_resumes_interrupted_turn_and_undo_restores_checkpoint() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-rpc-continue-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("note.txt");
+    std::fs::write(&target, "original\n").unwrap();
+
+    let step1 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_write\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"updated\\\\n\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let step2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Updated note.txt.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let base_url = spawn_mock_sse(vec![step1, step2]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let mut chat = Chat::new(&project_id);
+    chat.messages = vec![
+        json!({"role": "user", "content": "read and update note.txt"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c_read", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"note.txt"}"#}}
+            ]
+        }),
+    ];
+    store.save(&mut chat).unwrap();
+
+    let conn = Connection {
+        base_url,
+        api_key: String::new(),
+        model: "mock-model".into(),
+        context_window: 32_768,
+        available_models: Vec::new(),
+        source_label: "mock".into(),
+        profile: None,
+        provider: Some("mock".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        startup_warning: None,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuf(out_buf.clone()));
+
+    let rpc_cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store,
+        connection: conn,
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: false,
+            subagents: false,
+        },
+        initial_chat: chat,
+        max_steps: 4,
+        include_deltas: false,
+    };
+
+    let server = tokio::spawn(async move {
+        run_rpc_io(rpc_cfg, BufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let ready = wait_for_event(&out_buf, |v| v["type"] == "ready").await;
+    assert_eq!(ready["dangling_tool_calls"], 1);
+
+    // Resume interrupted turn via `continue`: replays safe `read`, then writes `note.txt`.
+    client_tx
+        .write_all(b"{\"id\":\"c1\",\"cmd\":\"continue\"}\n")
+        .await
+        .unwrap();
+    let done = wait_for_event(&out_buf, |v| v["type"] == "state" && v["busy"] == false).await;
+    assert!(done["error"].is_null());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated\n");
+
+    // `undo` reverts `note.txt` using the persisted TurnCheckpoint!
+    client_tx
+        .write_all(b"{\"id\":\"u1\",\"cmd\":\"undo\"}\n")
+        .await
+        .unwrap();
+    let undone = wait_for_event(&out_buf, |v| v["type"] == "response" && v["id"] == "u1").await;
+    assert_eq!(undone["ok"], true);
+    assert_eq!(undone["restored"], 1);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original\n");
+
+    client_tx
+        .write_all(b"{\"id\":\"q1\",\"cmd\":\"quit\"}\n")
+        .await
+        .unwrap();
+    server.await.unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn rpc_parity_commands_cover_mode_model_fork_rewind_context_and_mcp() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-rpc-parity-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".entropy/skills/demo")).unwrap();
+    std::fs::write(
+        dir.join(".entropy/skills/demo/SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\nRun demo.\n",
+    )
+    .unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let mut chat = Chat::new(&project_id);
+    chat.messages = vec![
+        json!({"role": "user", "content": "first turn"}),
+        json!({"role": "assistant", "content": "first reply"}),
+        json!({"role": "user", "content": "second turn"}),
+        json!({"role": "assistant", "content": "second reply"}),
+    ];
+    store.save(&mut chat).unwrap();
+    let orig_id = chat.id.clone();
+
+    let conn = Connection {
+        base_url: "http://127.0.0.1:9999/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 32_768,
+        available_models: Vec::new(),
+        source_label: "mock".into(),
+        profile: None,
+        provider: Some("mock".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        startup_warning: None,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuf(out_buf.clone()));
+
+    let rpc_cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store,
+        connection: conn,
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        initial_chat: chat,
+        max_steps: 4,
+        include_deltas: false,
+    };
+
+    let server = tokio::spawn(async move {
+        run_rpc_io(rpc_cfg, BufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let ready = wait_for_event(&out_buf, |v| v["type"] == "ready").await;
+    assert_eq!(ready["mode"], "build");
+    assert_eq!(ready["approvals"], "commands");
+    assert_eq!(ready["sandbox"], "off");
+
+    async fn send(tx: &mut tokio::io::DuplexStream, line: &str) {
+        let payload = format!("{line}\n");
+        tx.write_all(payload.as_bytes()).await.unwrap();
+    }
+
+    // `set_mode` -> plan -> build
+    send(&mut client_tx, r#"{"id":"m1","cmd":"set_mode","mode":"plan"}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "m1").await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["mode"], "plan");
+    assert_eq!(r["edits"], false);
+
+    // `set_model`, `set_approvals`, `set_sandbox`
+    send(&mut client_tx, r#"{"id":"m2","cmd":"set_model","model":"gpt-5","context_window":128000,"think":"low"}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "m2").await;
+    assert_eq!(r["model"], "gpt-5");
+    assert_eq!(r["context_window"], 128000);
+    assert_eq!(r["think"], "low");
+
+    send(&mut client_tx, r#"{"id":"a1","cmd":"set_approvals","policy":"never"}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "a1").await;
+    assert_eq!(r["approvals"], "never");
+
+    send(&mut client_tx, r#"{"id":"s1","cmd":"set_sandbox","mode":"workspace"}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "s1").await;
+    assert_eq!(r["sandbox"], "workspace");
+
+    // `context`, `messages`, `skills`, `mcp_status`
+    send(&mut client_tx, r#"{"id":"ctx","cmd":"context"}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "ctx").await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["context_window"], 128000);
+    assert_eq!(r["total_messages"], 4);
+
+    send(&mut client_tx, r#"{"id":"msgs","cmd":"messages","offset":1,"limit":2}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "msgs").await;
+    assert_eq!(r["messages"].as_array().unwrap().len(), 2);
+
+    send(&mut client_tx, r#"{"id":"sk","cmd":"skills"}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "sk").await;
+    assert!(r["skills"].as_array().unwrap().iter().any(|s| s["name"] == "demo"));
+
+    send(&mut client_tx, r#"{"id":"mcp","cmd":"mcp_status"}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "mcp").await;
+    assert_eq!(r["tool_count"], 0);
+
+    // `fork` at message 2 -> switches to forked session -> `rewind` to 1 -> `delete_session` on original
+    send(&mut client_tx, r#"{"id":"fk","cmd":"fork","at":2}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "fk").await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["message_count"], 2);
+    assert_eq!(r["parent_id"], orig_id);
+
+    send(&mut client_tx, r#"{"id":"rw","cmd":"rewind","turn_index":1,"restore_files":false}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "rw").await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["message_count"], 1);
+
+    send(
+        &mut client_tx,
+        &format!(r#"{{"id":"del","cmd":"delete_session","session":"{orig_id}"}}"#),
+    )
+    .await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "del").await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["deleted"], true);
+
+    send(&mut client_tx, r#"{"id":"q","cmd":"quit"}"#).await;
+    server.await.unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

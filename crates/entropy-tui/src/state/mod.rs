@@ -42,6 +42,10 @@ pub enum TuiEvent {
         message: String,
         is_error: bool,
     },
+    PatchApplied {
+        subagent_id: String,
+        result: Result<String, String>,
+    },
     DiffLoaded {
         title: String,
         result: Result<String, String>,
@@ -151,6 +155,8 @@ pub struct ActiveSubagent {
     pub steps: Vec<SubagentStep>,
     pub live_text: Option<String>,
     pub result: Option<String>,
+    pub patch_path: Option<PathBuf>,
+    pub patch_status: Option<String>,
 }
 
 impl ActiveSubagent {
@@ -265,6 +271,7 @@ pub enum Overlay {
         title: String,
         lines: Vec<String>,
         scroll: usize,
+        return_to: Option<Box<Overlay>>,
     },
     Rewind {
         turns: Vec<RewindTurn>,
@@ -784,7 +791,14 @@ impl AppState {
             if !self.subagent_order.contains(&call_id) {
                 self.subagent_order.push(call_id.clone());
             }
+            let prev_patch_status = self
+                .active_subagents
+                .get(&call_id)
+                .and_then(|s| s.patch_status.clone());
             let (prompt, steps, result) = extract_subagent_steps_from_chat(&child);
+            let patch_path = result
+                .as_deref()
+                .and_then(entropy::extract_worktree_patch_path);
             self.active_subagents.insert(
                 call_id.clone(),
                 ActiveSubagent {
@@ -801,6 +815,8 @@ impl AppState {
                     steps,
                     live_text: None,
                     result,
+                    patch_path,
+                    patch_status: prev_patch_status,
                 },
             );
         }
