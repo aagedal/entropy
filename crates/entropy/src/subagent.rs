@@ -536,18 +536,22 @@ pub async fn run_subagent_loop_with_capabilities(
                     .map(|f| f.path.as_path())
                     .ok_or_else(|| anyhow::anyhow!("workspace has no root folder"))?;
                 let wt = EphemeralWorktree::create(main_folder, &req.id).await?;
-                let wt_runner: Option<Arc<dyn CommandRunner>> = caps.runner.as_ref().map(|_| {
-                    if caps.sandbox.is_enabled() {
-                        Arc::new(
-                            SandboxedShellRunner::new(&wt.path, caps.sandbox)
-                                .with_extra_writable_paths(caps.sandbox_writable_paths.clone()),
-                        ) as Arc<dyn CommandRunner>
-                    } else {
-                        Arc::new(LocalShellRunner::new(&wt.path)) as Arc<dyn CommandRunner>
+                let wt_runner: Option<Arc<dyn CommandRunner>> = match caps.runner.as_ref() {
+                    Some(_) if caps.sandbox.is_enabled() => Some(Arc::new(
+                        SandboxedShellRunner::new(&wt.workspace_path, caps.sandbox)
+                            .with_extra_writable_paths(caps.sandbox_writable_paths.clone()),
+                    ) as Arc<dyn CommandRunner>),
+                    // Never downgrade an external/custom sandboxed runner (e.g. Linux VM) to an
+                    // unsandboxed host shell when `caps.sandbox` is Off — fail closed by disabling bash.
+                    Some(runner) if runner.is_sandboxed() => None,
+                    Some(_) => {
+                        Some(Arc::new(LocalShellRunner::new(&wt.workspace_path))
+                            as Arc<dyn CommandRunner>)
                     }
-                });
+                    None => None,
+                };
                 let wt_folders = vec![WorkspaceFolder {
-                    path: wt.path.clone(),
+                    path: wt.workspace_path.clone(),
                     writable: true,
                 }];
                 let ws = Workspace::new(&wt_folders, wt_runner, true)?;
@@ -593,8 +597,8 @@ pub async fn run_subagent_loop_with_capabilities(
                 loop {
                     let step_res = tokio::select! {
                         r = stream_subagent_reply(&req.id, &client, endpoint, &system_text, &active, &tools, observer) => r,
-                        _ = parent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
-                        _ = subagent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                        _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
+                        _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                     };
                     match step_res {
                         Ok(r) => break r,
@@ -693,8 +697,8 @@ pub async fn run_subagent_loop_with_capabilities(
                 });
                 tokio::select! {
                     res = join_all(futs) => res,
-                    _ = parent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
-                    _ = subagent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                    _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
+                    _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                 }
             } else {
                 // Mutating or shell calls run sequentially with destructive-command denylist enforcement.
@@ -719,8 +723,8 @@ pub async fn run_subagent_loop_with_capabilities(
                             subagent_cancel.clone(),
                             None,
                         ) => r,
-                        _ = parent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
-                        _ = subagent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                        _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
+                        _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                     };
                     seq_out.push(res);
                 }
@@ -842,8 +846,8 @@ pub async fn run_subagent_loop_with_capabilities(
             loop {
                 let synth_res = tokio::select! {
                     r = stream_subagent_reply(&req.id, &client, endpoint, &system_text, &active, &[], observer) => r,
-                    _ = parent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
-                    _ = subagent_cancel.wait_for(|s| *s) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                    _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
+                    _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                 };
                 match synth_res {
                     Ok(r) => break r,
@@ -854,9 +858,29 @@ pub async fn run_subagent_loop_with_capabilities(
                         if context::emergency_prune_tool_outputs(&mut active, &mut prune_state) > 0 {
                             continue;
                         }
+                        if worktree.is_some() {
+                            let salvaged = finalize_worktree_summary(
+                                format!("Sub-agent synthesis failed ({err}), but worktree edits were saved:"),
+                                worktree.as_ref(),
+                                &req.id,
+                            )
+                            .await;
+                            return Ok(SubagentOutcome::Completed(salvaged));
+                        }
                         return Err(err);
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        if worktree.is_some() {
+                            let salvaged = finalize_worktree_summary(
+                                format!("Sub-agent synthesis failed ({err}), but worktree edits were saved:"),
+                                worktree.as_ref(),
+                                &req.id,
+                            )
+                            .await;
+                            return Ok(SubagentOutcome::Completed(salvaged));
+                        }
+                        return Err(err);
+                    }
                 }
             }
         };
@@ -1075,18 +1099,34 @@ impl SubagentHandler for DefaultSubagentHandler {
                 Ok(req) => req,
                 Err(msg) => return msg,
             };
+            struct CancelCleanupGuard {
+                sessions: Option<Arc<SessionManager>>,
+                id: String,
+            }
+            impl Drop for CancelCleanupGuard {
+                fn drop(&mut self) {
+                    if let Some(sessions) = &self.sessions {
+                        sessions.unregister_subagent_cancel(&self.id);
+                    }
+                }
+            }
+
             let (_fallback_tx, sub_cancel) = if let Some(sessions) = &self.sessions {
                 (None, sessions.register_subagent_cancel(&req.id))
             } else {
                 let (tx, rx) = watch::channel(false);
                 (Some(tx), rx)
             };
+            let _cancel_guard = CancelCleanupGuard {
+                sessions: self.sessions.clone(),
+                id: req.id.clone(),
+            };
             let sub_budget = SubagentBudget::for_endpoint(&self.endpoint).with_overrides(
                 self.max_steps,
                 self.max_tokens,
                 self.max_duration_secs,
             );
-            let result = run_subagent_loop_with_capabilities(
+            run_subagent_loop_with_capabilities(
                 &self.project_name,
                 &chat_id,
                 &self.folders,
@@ -1101,12 +1141,22 @@ impl SubagentHandler for DefaultSubagentHandler {
                 self.lsp.clone(),
                 self.capabilities.clone(),
             )
-            .await;
-            if let Some(sessions) = &self.sessions {
-                sessions.unregister_subagent_cancel(&req.id);
-            }
-            result
+            .await
         })
+    }
+}
+
+/// Resolves only once `*rx` becomes `true`. Never treats a dropped sender (`RecvError`) as cancel.
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    loop {
+        match rx.changed().await {
+            Ok(()) if *rx.borrow() => return,
+            Ok(()) => {}
+            Err(_) => std::future::pending::<()>().await,
+        }
     }
 }
 
@@ -1115,6 +1165,11 @@ async fn finalize_worktree_summary(
     worktree: Option<&EphemeralWorktree>,
     call_id: &str,
 ) -> String {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let Some(wt) = worktree else {
         return summary;
     };
@@ -1123,15 +1178,31 @@ async fn finalize_worktree_summary(
             let safe_id: String = call_id
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .take(48)
+                .take(40)
                 .collect();
             let safe_id = if safe_id.is_empty() { "wt".to_string() } else { safe_id };
+            let seq = PATCH_SEQ.fetch_add(1, Ordering::Relaxed);
             // Named `entropy-out-*.txt` so the parent workspace's `read` tool can inspect it directly,
             // and also directly applicable via `git apply <path>`.
-            let patch_path = std::env::temp_dir().join(format!("entropy-out-wt-{safe_id}.txt"));
-            let saved_note = if !changes.diff.trim().is_empty()
-                && std::fs::write(&patch_path, &changes.diff).is_ok()
-            {
+            let patch_path = std::env::temp_dir().join(format!(
+                "entropy-out-wt-{}-{seq}-{safe_id}.txt",
+                std::process::id()
+            ));
+            let written = if !changes.diff.trim().is_empty() {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    opts.mode(0o600);
+                }
+                opts.open(&patch_path)
+                    .and_then(|mut f| f.write_all(changes.diff.as_bytes()))
+                    .is_ok()
+            } else {
+                false
+            };
+            let saved_note = if written {
                 let canon = std::fs::canonicalize(&patch_path).unwrap_or(patch_path);
                 format!(
                     "\nPatch saved to `{}` (apply with `git apply {}` or inspect with `read`).",
@@ -1847,7 +1918,10 @@ mod tests {
         assert!(!dir.join("new.rs").exists());
 
         // Saved patch file must exist and contain both modified and new file diffs.
-        let patch_path = std::env::temp_dir().join(format!("entropy-out-wt-{call_id}.txt"));
+        let marker = "Patch saved to `";
+        let start = out.find(marker).unwrap() + marker.len();
+        let end = out[start..].find('`').unwrap() + start;
+        let patch_path = std::path::PathBuf::from(&out[start..end]);
         let patch_text = std::fs::read_to_string(&patch_path).unwrap();
         assert!(patch_text.contains("+pub fn val() -> i32 { 42 }"), "{patch_text}");
         assert!(patch_text.contains("new file mode 100644"), "{patch_text}");

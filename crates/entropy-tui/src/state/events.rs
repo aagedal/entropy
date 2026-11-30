@@ -59,12 +59,12 @@ impl AppState {
                         arguments,
                     });
                 }
-                HarnessEvent::Usage { chat, used, size, cached, cache_write, .. }
+                HarnessEvent::Usage { chat, used, size, cached, cache_write, estimated, .. }
                     if chat == self.chat.id =>
                 {
                     self.usage_used = used;
                     self.usage_size = size;
-                    if cached > 0 || cache_write > 0 {
+                    if !estimated || cached > 0 || cache_write > 0 {
                         self.usage_cached = cached;
                         self.usage_cache_write = cache_write;
                     }
@@ -93,6 +93,7 @@ impl AppState {
             TuiEvent::Subagent(se) => match se {
                 SubagentEvent::Started {
                     id,
+                    parent_chat,
                     child_chat,
                     role,
                     title,
@@ -100,6 +101,9 @@ impl AppState {
                     model_label,
                     ..
                 } => {
+                    if parent_chat != self.chat.id {
+                        return;
+                    }
                     if !self.subagent_order.contains(&id) {
                         self.subagent_order.push(id.clone());
                     }
@@ -330,6 +334,7 @@ impl AppState {
                 if chat_id != self.chat.id {
                     return;
                 }
+                self.busy = false;
                 match result {
                     Ok(Some(_)) => {
                         if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
@@ -380,10 +385,11 @@ impl AppState {
             }
             TuiEvent::TurnFinished {
                 chat_id,
+                turn_id,
                 error,
                 checkpoint,
             } => {
-                if chat_id == self.chat.id {
+                if chat_id == self.chat.id && (turn_id == 0 || turn_id == self.active_turn_id) {
                     self.busy = false;
                     self.turn_started_at = None;
                     self.streaming_content.clear();

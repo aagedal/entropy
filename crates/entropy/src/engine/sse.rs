@@ -143,7 +143,7 @@ pub fn consume_sse_event(
             continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
-        if let Some(error) = value.get("error") {
+        if let Some(error) = value.get("error").filter(|v| !v.is_null()) {
             bail!(
                 "the model server said: {}",
                 error["message"].as_str().unwrap_or("an error")
@@ -234,12 +234,23 @@ pub fn read_delta(delta: &Value, reply: &mut StreamReply, calls: &mut Vec<ToolCa
         reply.reasoning.push_str(text);
     }
     for part in delta["tool_calls"].as_array().into_iter().flatten() {
-        let index = part["index"].as_u64().unwrap_or(calls.len() as u64) as usize;
+        let has_new_id = part["id"].as_str().is_some_and(|s| !s.is_empty());
+        let index = match part["index"].as_u64() {
+            Some(i) if i <= 256 => i as usize,
+            Some(_) => continue,
+            None => {
+                if !has_new_id && !calls.is_empty() {
+                    calls.len() - 1
+                } else {
+                    calls.len()
+                }
+            }
+        };
         if calls.len() <= index {
             calls.resize(index + 1, ToolCall::default());
         }
         let call = &mut calls[index];
-        if let Some(id) = part["id"].as_str() {
+        if let Some(id) = part["id"].as_str().filter(|s| !s.is_empty()) {
             call.id = id.to_string();
         }
         if let Some(name) = part["function"]["name"].as_str() {

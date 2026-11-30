@@ -373,9 +373,10 @@ impl EntropyConfig {
 
     /// Merges `other` (higher precedence, e.g. project config) into `self`.
     pub fn merge(&mut self, other: Self) {
-        // Switching profile or provider in a project config resets inherited global endpoint
-        // fields so a global local `model = "gemma-4"` doesn't clobber a project's `profile = "claude"`.
-        if other.profile.is_some() || other.provider.is_some() {
+        // Switching profile, provider, or base_url in a project config resets inherited global
+        // endpoint fields so a global `model`, `profile`, or `api_key` cannot leak into or
+        // shadow the project's endpoint.
+        if other.profile.is_some() || other.provider.is_some() || other.base_url.is_some() {
             self.profile = None;
             self.provider = None;
             self.wire = None;
@@ -528,11 +529,12 @@ impl EntropyConfig {
         }
         if let Some(env_name) = self.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.api_key_env = Some(env_name.to_string());
-            if let Ok(val) = std::env::var(env_name)
-                && !val.trim().is_empty()
-            {
-                out.api_key = Some(val.trim().to_string());
-            }
+            // Explicit `api_key_env` overrides any preset's default env var key; clear first so
+            // an unset custom env var never falls back to a different default key.
+            out.api_key = std::env::var(env_name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
         }
         if let Some(key) = self.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.api_key = Some(key.to_string());
@@ -581,7 +583,6 @@ impl EntropyConfig {
         }
 
         let mut resolved = ResolvedEndpointConfig::default();
-        let has_target_switch = sub.profile.is_some() || sub.provider.is_some() || sub.base_url.is_some();
 
         if let Some(name) = sub.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(prof) = self.profiles.get(name) {
@@ -599,16 +600,17 @@ impl EntropyConfig {
         if let Some(wire) = sub.wire {
             resolved.wire = Some(wire);
         }
+        let mut raw_sub_url: Option<&str> = None;
         if let Some(url) = sub.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            raw_sub_url = Some(url);
             resolved.base_url = Some(normalize_base_url(url));
         }
         if let Some(env_name) = sub.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             resolved.api_key_env = Some(env_name.to_string());
-            if let Ok(val) = std::env::var(env_name)
-                && !val.trim().is_empty()
-            {
-                resolved.api_key = Some(val.trim().to_string());
-            }
+            resolved.api_key = std::env::var(env_name)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
         }
         if let Some(key) = sub.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             resolved.api_key = Some(key.to_string());
@@ -623,8 +625,13 @@ impl EntropyConfig {
             resolved.reasoning_effort = Some(effort);
         }
 
+        let switched_base = resolved.base_url.is_some();
         let completions_url = if let Some(base) = resolved.base_url {
-            let wire = resolved.wire.unwrap_or_else(|| parent.wire_protocol());
+            let wire = resolved.wire.unwrap_or_else(|| {
+                raw_sub_url
+                    .map(WireProtocol::from_endpoint_url)
+                    .unwrap_or(WireProtocol::OpenAiCompletions)
+            });
             endpoint_url(&base, wire)
         } else if let Some(wire) = resolved.wire {
             endpoint_url(&normalize_base_url(&parent.completions_url), wire)
@@ -632,7 +639,9 @@ impl EntropyConfig {
             parent.completions_url.clone()
         };
 
-        let api_key = if has_target_switch {
+        let api_key = if (switched_base && completions_url != parent.completions_url)
+            || resolved.api_key_env.is_some()
+        {
             resolved.api_key.unwrap_or_default()
         } else {
             resolved.api_key.unwrap_or_else(|| parent.api_key.clone())
@@ -689,11 +698,10 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
     }
     if let Some(env_name) = prof.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         out.api_key_env = Some(env_name.to_string());
-        if let Ok(val) = std::env::var(env_name)
-            && !val.trim().is_empty()
-        {
-            out.api_key = Some(val.trim().to_string());
-        }
+        out.api_key = std::env::var(env_name)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
     }
     if let Some(key) = prof.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         out.api_key = Some(key.to_string());

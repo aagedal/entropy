@@ -326,7 +326,9 @@ impl Connection {
     }
 
     pub fn is_ready(&self) -> bool {
-        !self.base_url.trim().is_empty() && !self.model.trim().is_empty()
+        !self.base_url.trim().is_empty()
+            && !self.model.trim().is_empty()
+            && !self.missing_required_key()
     }
 
     /// True if this connection points at a known non-local API endpoint that requires a missing API key.

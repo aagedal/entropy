@@ -37,7 +37,7 @@ use entropy::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::connect::Connection;
 use crate::state::WorkspaceCapabilities;
@@ -59,6 +59,7 @@ pub struct AcpConfig {
     pub approvals: ApprovalPolicy,
     pub sandbox: SandboxMode,
     pub capabilities: WorkspaceCapabilities,
+    pub start_in_plan_mode: bool,
     pub max_steps: usize,
 }
 
@@ -71,6 +72,8 @@ struct AcpSession {
     connection: Connection,
     base_capabilities: WorkspaceCapabilities,
     capabilities: WorkspaceCapabilities,
+    /// Per-session `SessionManager` isolating approvals, file tracker, and background processes.
+    sessions: Arc<SessionManager>,
     mcp_manager: Option<Arc<McpManager>>,
     lsp_manager: Option<Arc<LspManager>>,
     active_prompt: Option<ActivePrompt>,
@@ -78,6 +81,7 @@ struct AcpSession {
 
 struct ActivePrompt {
     cancelled: Arc<AtomicBool>,
+    cancel_tx: watch::Sender<bool>,
 }
 
 enum InternalEvent {
@@ -90,7 +94,18 @@ enum InternalEvent {
     },
 }
 
-type PendingClientRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>>;
+struct PendingClientRequest {
+    session_id: String,
+    tx: oneshot::Sender<Result<Value, Value>>,
+}
+
+type PendingClientRequests = Arc<Mutex<HashMap<u64, PendingClientRequest>>>;
+
+fn cancel_pending_client_requests(pending: &PendingClientRequests, session_id: &str) {
+    if let Ok(mut guard) = pending.lock() {
+        guard.retain(|_, req| req.session_id != session_id);
+    }
+}
 
 /// Runs the ACP v1 JSON-RPC 2.0 server over process stdin/stdout.
 pub async fn run_acp_stdio(cfg: AcpConfig) -> anyhow::Result<()> {
@@ -109,7 +124,6 @@ where
     R: AsyncBufRead + Unpin,
 {
     let writer = Arc::new(Mutex::new(writer));
-    let sessions_mgr = Arc::new(SessionManager::new());
     let pending_client_reqs: PendingClientRequests = Arc::new(Mutex::new(HashMap::new()));
     let next_client_req_id = Arc::new(AtomicU64::new(1));
 
@@ -137,6 +151,7 @@ where
                         error,
                         updated_chat,
                     } => {
+                        cancel_pending_client_requests(&pending_client_reqs, &session_id);
                         if let Some(sess) = acp_sessions.get_mut(&session_id) {
                             sess.active_prompt = None;
                             if let Some(chat) = updated_chat {
@@ -162,10 +177,12 @@ where
                 match line_res.context("reading ACP stdin")? {
                     None => {
                         stdin_closed = true;
+                        pending_client_reqs.lock().unwrap().clear();
                         for (sid, sess) in &acp_sessions {
                             if let Some(active) = &sess.active_prompt {
                                 active.cancelled.store(true, Ordering::SeqCst);
-                                sessions_mgr.stop(sid);
+                                let _ = active.cancel_tx.send(true);
+                                sess.sessions.stop(sid);
                             }
                         }
                     }
@@ -192,12 +209,12 @@ where
                             && (msg.get("result").is_some() || msg.get("error").is_some())
                         {
                             if let Some(req_id) = msg.get("id").and_then(Value::as_u64)
-                                && let Some(tx) = pending_client_reqs.lock().unwrap().remove(&req_id)
+                                && let Some(pending) = pending_client_reqs.lock().unwrap().remove(&req_id)
                             {
                                 if let Some(err) = msg.get("error") {
-                                    let _ = tx.send(Err(err.clone()));
+                                    let _ = pending.tx.send(Err(err.clone()));
                                 } else {
-                                    let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                                    let _ = pending.tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                                 }
                             }
                             continue;
@@ -221,7 +238,6 @@ where
                             id,
                             params,
                             &cfg,
-                            &sessions_mgr,
                             &mut acp_sessions,
                             &writer,
                             &pending_client_reqs,
@@ -244,7 +260,6 @@ async fn handle_client_message(
     id: Option<Value>,
     params: Value,
     cfg: &AcpConfig,
-    sessions_mgr: &Arc<SessionManager>,
     acp_sessions: &mut HashMap<String, AcpSession>,
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
     pending_client_reqs: &PendingClientRequests,
@@ -322,6 +337,18 @@ async fn handle_client_message(
                 write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, "missing `sessionId`");
                 return;
             };
+            if acp_sessions
+                .get(session_id)
+                .is_some_and(|s| s.active_prompt.is_some())
+            {
+                write_rpc_error(
+                    writer,
+                    Some(req_id),
+                    JSONRPC_INVALID_REQUEST,
+                    "cannot reload a session while a prompt turn is active",
+                );
+                return;
+            }
             let cwd = resolve_session_cwd(&params, &cfg.workspace_root);
             let project_id = project_id_for_path(&cwd);
             let project_name = project_name_for(&cwd);
@@ -396,6 +423,37 @@ async fn handle_client_message(
                 write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, "missing `sessionId`");
                 return;
             };
+            let Some(sess) = acp_sessions.get_mut(session_id) else {
+                write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, "unknown `sessionId`");
+                return;
+            };
+            if method == "session/set_config_option"
+                && params.get("configId").and_then(Value::as_str) == Some("mode")
+            {
+                let Some(mode_id) = params.get("value").and_then(Value::as_str) else {
+                    write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, "missing `value`");
+                    return;
+                };
+                if !apply_session_mode(sess, mode_id) {
+                    write_rpc_error(
+                        writer,
+                        Some(req_id),
+                        JSONRPC_INVALID_PARAMS,
+                        &format!("unsupported mode `{mode_id}`"),
+                    );
+                    return;
+                }
+                emit_session_update(
+                    writer,
+                    session_id,
+                    json!({
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": sess.mode
+                    }),
+                );
+                write_rpc_result(writer, req_id, json!({ "configOptions": session_config_options(sess) }));
+                return;
+            }
             let model_id = params
                 .get("modelId")
                 .and_then(Value::as_str)
@@ -406,10 +464,6 @@ async fn handle_client_message(
                 });
             let Some(model_id) = model_id.filter(|s| !s.trim().is_empty()) else {
                 write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, "missing `modelId`");
-                return;
-            };
-            let Some(sess) = acp_sessions.get_mut(session_id) else {
-                write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, "unknown `sessionId`");
                 return;
             };
             sess.connection.model = model_id.trim().to_string();
@@ -424,7 +478,11 @@ async fn handle_client_message(
             } else if let Some(inferred) = infer_context_window(&sess.connection.model) {
                 sess.connection.context_window = inferred;
             }
-            write_rpc_result(writer, req_id, json!({}));
+            if method == "session/set_config_option" {
+                write_rpc_result(writer, req_id, json!({ "configOptions": session_config_options(sess) }));
+            } else {
+                write_rpc_result(writer, req_id, json!({}));
+            }
         }
 
         "session/cancel" => {
@@ -433,7 +491,12 @@ async fn handle_client_message(
                 && let Some(active) = &sess.active_prompt
             {
                 active.cancelled.store(true, Ordering::SeqCst);
-                sessions_mgr.stop(session_id);
+                let _ = active.cancel_tx.send(true);
+                sess.sessions.stop(session_id);
+                cancel_pending_client_requests(pending_client_reqs, session_id);
+            }
+            if let Some(req_id) = id {
+                write_rpc_result(writer, req_id, json!({}));
             }
         }
 
@@ -480,7 +543,6 @@ async fn handle_client_message(
                     req_id.clone(),
                     prompt_text.trim(),
                     cfg,
-                    sessions_mgr,
                     writer,
                     internal_tx,
                 )
@@ -498,36 +560,16 @@ async fn handle_client_message(
                 return;
             }
 
-            let cancelled = Arc::new(AtomicBool::new(false));
-            sess.active_prompt = Some(ActivePrompt {
-                cancelled: cancelled.clone(),
-            });
-
-            let turn_index = sess.chat.messages.len();
-            sess.chat
-                .messages
-                .push(build_user_message(&prompt_text, &images, None));
-            if sess.chat.title.is_empty() || sess.chat.title == "New chat" {
-                let title: String = prompt_text.lines().next().unwrap_or("Chat").chars().take(60).collect();
-                if !title.is_empty() {
-                    sess.chat.title = title;
-                }
-            }
-            if let Err(e) = cfg.store.save(&mut sess.chat) {
-                sess.active_prompt = None;
-                write_rpc_error(writer, Some(req_id), JSONRPC_INTERNAL_ERROR, &format!("{e:#}"));
-                return;
-            }
-
+            let sessions_mgr = sess.sessions.clone();
             let (stopped, steer_rx, follow_up_rx) = match sessions_mgr.begin_turn(&sess.chat.id, &sess.project_id) {
                 Ok(t) => t,
                 Err(e) => {
-                    sess.active_prompt = None;
                     write_rpc_error(writer, Some(req_id), JSONRPC_INTERNAL_ERROR, &format!("{e:#}"));
                     return;
                 }
             };
 
+            let turn_index = sess.chat.messages.len();
             let discovered_skills =
                 entropy::skills::discover_in(Some(&sess.cwd), &entropy::skills::default_global_dirs());
             let checkpoint = Arc::new(CheckpointRecorder::new(turn_index, &prompt_text));
@@ -553,12 +595,36 @@ async fn handle_client_message(
                 Ok(c) => c,
                 Err(e) => {
                     sessions_mgr.end_turn(&sess.chat.id);
-                    sess.active_prompt = None;
                     write_rpc_error(writer, Some(req_id), JSONRPC_INTERNAL_ERROR, &format!("{e:#}"));
                     return;
                 }
             };
             turn_cfg.max_steps = cfg.max_steps.clamp(1, MAX_STEPS * 4);
+
+            let prev_title = sess.chat.title.clone();
+            sess.chat
+                .messages
+                .push(build_user_message(&prompt_text, &images, None));
+            if sess.chat.title.is_empty() || sess.chat.title == "New chat" {
+                let title: String = prompt_text.lines().next().unwrap_or("Chat").chars().take(60).collect();
+                if !title.is_empty() {
+                    sess.chat.title = title;
+                }
+            }
+            if let Err(e) = cfg.store.save(&mut sess.chat) {
+                sess.chat.messages.pop();
+                sess.chat.title = prev_title;
+                sessions_mgr.end_turn(&sess.chat.id);
+                write_rpc_error(writer, Some(req_id), JSONRPC_INTERNAL_ERROR, &format!("{e:#}"));
+                return;
+            }
+
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let (cancel_tx, _cancel_rx) = watch::channel(false);
+            sess.active_prompt = Some(ActivePrompt {
+                cancelled: cancelled.clone(),
+                cancel_tx,
+            });
 
             let sink = Arc::new(AcpEventSink::new(
                 session_id.to_string(),
@@ -598,7 +664,14 @@ async fn handle_client_message(
                     Ok(()) if was_cancelled => ("cancelled", None),
                     Ok(()) => ("end_turn", None),
                     Err(_) if was_cancelled => ("cancelled", None),
-                    Err(e) => ("end_turn", Some(format!("{e:#}"))),
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        if msg.contains("steps without finishing") {
+                            ("max_turn_requests", None)
+                        } else {
+                            ("end_turn", Some(msg))
+                        }
+                    }
                 };
                 let _ = internal_tx.send(InternalEvent::PromptFinished {
                     session_id: sid,
@@ -630,7 +703,6 @@ fn try_handle_acp_slash_command(
     req_id: Value,
     trimmed: &str,
     cfg: &AcpConfig,
-    sessions_mgr: &Arc<SessionManager>,
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) -> bool {
@@ -643,7 +715,15 @@ fn try_handle_acp_slash_command(
     };
     match cmd {
         "plan" | "build" => {
-            apply_session_mode(sess, cmd);
+            if !apply_session_mode(sess, cmd) {
+                write_rpc_error(
+                    writer,
+                    Some(req_id),
+                    JSONRPC_INVALID_PARAMS,
+                    &format!("mode `{cmd}` is disabled by CLI restrictions"),
+                );
+                return true;
+            }
             emit_session_update(
                 writer,
                 session_id,
@@ -667,7 +747,11 @@ fn try_handle_acp_slash_command(
                 return true;
             }
             let cancelled = Arc::new(AtomicBool::new(false));
-            sess.active_prompt = Some(ActivePrompt { cancelled });
+            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+            sess.active_prompt = Some(ActivePrompt {
+                cancelled: cancelled.clone(),
+                cancel_tx,
+            });
             let mut chat_clone = sess.chat.clone();
             let endpoint = sess.connection.endpoint();
             let store = cfg.store.clone();
@@ -676,9 +760,20 @@ fn try_handle_acp_slash_command(
             let writer = writer.clone();
             let internal_tx = internal_tx.clone();
             tokio::spawn(async move {
-                let res = compact_chat_with_focus(&store, &endpoint, &mut chat_clone, 6, focus.as_deref()).await;
-                let error = match res {
-                    Ok(Some(_)) => {
+                let res = tokio::select! {
+                    r = compact_chat_with_focus(&store, &endpoint, &mut chat_clone, 6, focus.as_deref()) => Some(r),
+                    _ = async {
+                        while !*cancel_rx.borrow() {
+                            if cancel_rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => None,
+                };
+                let (stop_reason, error, updated) = match res {
+                    None => ("cancelled", None, None),
+                    Some(_) if cancelled.load(Ordering::SeqCst) => ("cancelled", None, None),
+                    Some(Ok(Some(_))) => {
                         let _ = store.save(&mut chat_clone);
                         emit_text_chunk(
                             &writer,
@@ -686,25 +781,25 @@ fn try_handle_acp_slash_command(
                             "agent_message_chunk",
                             "Compacted earlier turns into a summary checkpoint.",
                         );
-                        None
+                        ("end_turn", None, Some(chat_clone))
                     }
-                    Ok(None) => {
+                    Some(Ok(None)) => {
                         emit_text_chunk(
                             &writer,
                             &sid,
                             "agent_message_chunk",
                             "Conversation is already compact enough.",
                         );
-                        None
+                        ("end_turn", None, Some(chat_clone))
                     }
-                    Err(e) => Some(format!("Compaction failed: {e:#}")),
+                    Some(Err(e)) => ("end_turn", Some(format!("Compaction failed: {e:#}")), None),
                 };
                 let _ = internal_tx.send(InternalEvent::PromptFinished {
                     session_id: sid,
                     request_id: req_id,
-                    stop_reason: "end_turn",
+                    stop_reason,
                     error,
-                    updated_chat: Some(chat_clone),
+                    updated_chat: updated,
                 });
             });
             true
@@ -715,8 +810,10 @@ fn try_handle_acp_slash_command(
                 return true;
             }
             let cancelled = Arc::new(AtomicBool::new(false));
+            let (cancel_tx, parent_cancel) = watch::channel(false);
             sess.active_prompt = Some(ActivePrompt {
                 cancelled: cancelled.clone(),
+                cancel_tx,
             });
             let root = sess.cwd.clone();
             let project_name = sess.project_name.clone();
@@ -733,9 +830,10 @@ fn try_handle_acp_slash_command(
             let args = rest.to_string();
             let sid = session_id.to_string();
             let writer = writer.clone();
-            let sessions_mgr = sessions_mgr.clone();
+            let sessions_mgr = sess.sessions.clone();
             let internal_tx = internal_tx.clone();
             tokio::spawn(async move {
+                static REVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
                 let (review_diff, focus) = match git::collect_review_diff(&root, &args).await {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -750,10 +848,10 @@ fn try_handle_acp_slash_command(
                     }
                 };
                 let label = review_diff.label.clone();
-                let call_id = format!("acp_review_{}", chat_clone.messages.len());
+                let seq = REVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+                let call_id = format!("acp_review_{}_{seq}", std::process::id());
                 let max_diff = (endpoint.context_window.saturating_mul(2)).clamp(12_000, 32_000) as usize;
                 let req = build_review_request(&call_id, &review_diff, focus.as_deref(), max_diff);
-                let (_ptx, parent_cancel) = tokio::sync::watch::channel(false);
                 let sub_cancel = sessions_mgr.register_subagent_cancel(&req.id);
                 let persistence = SubagentPersistence {
                     store: store.clone(),
@@ -839,10 +937,20 @@ async fn build_acp_session(
         None
     };
 
-    let initial_mode = if cfg.capabilities.edits || cfg.capabilities.bash {
-        "build".to_string()
-    } else {
+    let in_plan = cfg.start_in_plan_mode || (!cfg.capabilities.edits && !cfg.capabilities.bash);
+    let initial_mode = if in_plan {
         "plan".to_string()
+    } else {
+        "build".to_string()
+    };
+    let active_caps = if in_plan {
+        WorkspaceCapabilities {
+            edits: false,
+            bash: false,
+            subagents: cfg.capabilities.subagents,
+        }
+    } else {
+        cfg.capabilities
     };
 
     AcpSession {
@@ -853,7 +961,8 @@ async fn build_acp_session(
         mode: initial_mode,
         connection: cfg.connection.clone(),
         base_capabilities: cfg.capabilities,
-        capabilities: cfg.capabilities,
+        capabilities: active_caps,
+        sessions: Arc::new(SessionManager::new()),
         mcp_manager,
         lsp_manager,
         active_prompt: None,
@@ -932,12 +1041,11 @@ fn parse_acp_mcp_server(item: &Value, idx: usize) -> Option<(String, McpServerCo
 fn apply_session_mode(sess: &mut AcpSession, mode_id: &str) -> bool {
     match mode_id {
         "build" | "default" | "code" => {
+            if !sess.base_capabilities.edits && !sess.base_capabilities.bash {
+                return false;
+            }
             sess.mode = "build".into();
-            sess.capabilities = WorkspaceCapabilities {
-                edits: true,
-                bash: true,
-                subagents: sess.base_capabilities.subagents,
-            };
+            sess.capabilities = sess.base_capabilities;
             true
         }
         "plan" | "ask" | "read_only" => {
@@ -951,6 +1059,30 @@ fn apply_session_mode(sess: &mut AcpSession, mode_id: &str) -> bool {
         }
         _ => false,
     }
+}
+
+fn session_config_options(sess: &AcpSession) -> Value {
+    json!([
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": sess.mode,
+            "options": [
+                { "value": "build", "name": "Build" },
+                { "value": "plan", "name": "Plan" }
+            ]
+        },
+        {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": sess.connection.model,
+            "options": [{ "value": sess.connection.model, "name": sess.connection.model }]
+        }
+    ])
 }
 
 fn session_modes_payload(sess: &AcpSession) -> Value {
@@ -1092,17 +1224,40 @@ fn parse_acp_prompt_blocks(blocks: &[Value]) -> anyhow::Result<(String, Vec<Imag
             }
             "image" => {
                 if let Some(data) = block.get("data").and_then(Value::as_str) {
-                    let mime = block
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("image/png");
+                    if images.len() >= entropy::attachments::MAX_IMAGES_PER_MESSAGE {
+                        anyhow::bail!(
+                            "too many images in ACP prompt (max {} per message)",
+                            entropy::attachments::MAX_IMAGES_PER_MESSAGE
+                        );
+                    }
+                    let trimmed_b64 = data.trim();
+                    // Base64 expands 3 bytes -> 4 chars; fast-reject grossly oversized strings before decoding.
+                    let max_b64_len = (entropy::attachments::MAX_IMAGE_BYTES / 3 + 2) * 4;
+                    if trimmed_b64.len() > max_b64_len {
+                        anyhow::bail!(
+                            "ACP prompt image exceeds max size ({} MiB)",
+                            entropy::attachments::MAX_IMAGE_BYTES / (1024 * 1024)
+                        );
+                    }
                     let decoded = base64::engine::general_purpose::STANDARD
-                        .decode(data.trim())
+                        .decode(trimmed_b64)
                         .context("invalid base64 image in ACP prompt")?;
+                    if decoded.len() > entropy::attachments::MAX_IMAGE_BYTES {
+                        anyhow::bail!(
+                            "ACP prompt image exceeds max size ({} MiB)",
+                            entropy::attachments::MAX_IMAGE_BYTES / (1024 * 1024)
+                        );
+                    }
+                    let mime = entropy::attachments::detect_mime(&decoded)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "unsupported image format in ACP prompt (expected PNG, JPEG, WebP, or GIF)"
+                            )
+                        })?;
                     images.push(ImageAttachment {
                         name: format!("acp-image-{}", idx + 1),
                         mime: mime.to_string(),
-                        base64: data.trim().to_string(),
+                        base64: trimmed_b64.to_string(),
                         size_bytes: decoded.len(),
                         path: None,
                     });
@@ -1163,14 +1318,20 @@ impl EventSink for AcpEventSink {
                 content, reasoning, ..
             } => {
                 let mut cur = self.cursor.lock().unwrap();
-                if reasoning.len() > cur.sent_reasoning
-                    && reasoning.is_char_boundary(cur.sent_reasoning)
+                if reasoning.len() < cur.sent_reasoning
+                    || !reasoning.is_char_boundary(cur.sent_reasoning)
                 {
+                    cur.sent_reasoning = 0;
+                }
+                if reasoning.len() > cur.sent_reasoning {
                     let chunk = &reasoning[cur.sent_reasoning..];
                     cur.sent_reasoning = reasoning.len();
                     emit_text_chunk(&self.writer, &self.session_id, "agent_thought_chunk", chunk);
                 }
-                if content.len() > cur.sent_content && content.is_char_boundary(cur.sent_content) {
+                if content.len() < cur.sent_content || !content.is_char_boundary(cur.sent_content) {
+                    cur.sent_content = 0;
+                }
+                if content.len() > cur.sent_content {
                     let chunk = &content[cur.sent_content..];
                     cur.sent_content = content.len();
                     emit_text_chunk(&self.writer, &self.session_id, "agent_message_chunk", chunk);
@@ -1180,27 +1341,35 @@ impl EventSink for AcpEventSink {
                 match message.get("role").and_then(Value::as_str) {
                     Some("assistant") => {
                         let mut cur = self.cursor.lock().unwrap();
-                        if let Some(reasoning) = message.get("reasoning").and_then(Value::as_str)
-                            && reasoning.len() > cur.sent_reasoning
-                            && reasoning.is_char_boundary(cur.sent_reasoning)
-                        {
-                            emit_text_chunk(
-                                &self.writer,
-                                &self.session_id,
-                                "agent_thought_chunk",
-                                &reasoning[cur.sent_reasoning..],
-                            );
+                        if let Some(reasoning) = message.get("reasoning").and_then(Value::as_str) {
+                            if reasoning.len() < cur.sent_reasoning
+                                || !reasoning.is_char_boundary(cur.sent_reasoning)
+                            {
+                                cur.sent_reasoning = 0;
+                            }
+                            if reasoning.len() > cur.sent_reasoning {
+                                emit_text_chunk(
+                                    &self.writer,
+                                    &self.session_id,
+                                    "agent_thought_chunk",
+                                    &reasoning[cur.sent_reasoning..],
+                                );
+                            }
                         }
-                        if let Some(content) = message.get("content").and_then(Value::as_str)
-                            && content.len() > cur.sent_content
-                            && content.is_char_boundary(cur.sent_content)
-                        {
-                            emit_text_chunk(
-                                &self.writer,
-                                &self.session_id,
-                                "agent_message_chunk",
-                                &content[cur.sent_content..],
-                            );
+                        if let Some(content) = message.get("content").and_then(Value::as_str) {
+                            if content.len() < cur.sent_content
+                                || !content.is_char_boundary(cur.sent_content)
+                            {
+                                cur.sent_content = 0;
+                            }
+                            if content.len() > cur.sent_content {
+                                emit_text_chunk(
+                                    &self.writer,
+                                    &self.session_id,
+                                    "agent_message_chunk",
+                                    &content[cur.sent_content..],
+                                );
+                            }
                         }
                         cur.sent_content = 0;
                         cur.sent_reasoning = 0;
@@ -1285,7 +1454,13 @@ impl EventSink for AcpEventSink {
             } => {
                 let req_id = self.next_client_req_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = oneshot::channel();
-                self.pending_client_reqs.lock().unwrap().insert(req_id, tx);
+                self.pending_client_reqs.lock().unwrap().insert(
+                    req_id,
+                    PendingClientRequest {
+                        session_id: self.session_id.clone(),
+                        tx,
+                    },
+                );
 
                 let raw_input: Value =
                     serde_json::from_str(&arguments).unwrap_or_else(|_| json!({ "raw": arguments }));
@@ -1314,7 +1489,7 @@ impl EventSink for AcpEventSink {
                 let sessions = self.sessions.clone();
                 let cancelled = self.cancelled.clone();
                 tokio::spawn(async move {
-                    let allow = match rx.await {
+                    let (allow, persist_allow) = match rx.await {
                         Ok(Ok(result)) => {
                             let outcome = result.get("outcome").unwrap_or(&result);
                             let kind = outcome
@@ -1327,24 +1502,24 @@ impl EventSink for AcpEventSink {
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
                             match (kind, option_id) {
-                                ("selected", "allow_once") | ("approved", _) => true,
-                                ("selected", "allow_always") => {
-                                    if name == "bash" {
-                                        let cmd = extract_bash_command(&arguments);
-                                        if let Some(prefix) = suggest_command_prefix(&cmd) {
-                                            sessions.allow_command_prefix(prefix);
-                                        }
-                                    } else {
-                                        sessions.allow_tool(name);
-                                    }
-                                    true
-                                }
-                                _ => false,
+                                ("selected", "allow_once") | ("approved", _) => (true, false),
+                                ("selected", "allow_always") => (true, true),
+                                _ => (false, false),
                             }
                         }
-                        _ => false,
+                        _ => (false, false),
                     };
                     if !cancelled.load(Ordering::SeqCst) {
+                        if persist_allow {
+                            if name == "bash" {
+                                let cmd = extract_bash_command(&arguments);
+                                if let Some(prefix) = suggest_command_prefix(&cmd) {
+                                    sessions.allow_command_prefix(prefix);
+                                }
+                            } else {
+                                sessions.allow_tool(name);
+                            }
+                        }
                         sessions.answer(&chat, &call, allow);
                     }
                 });
@@ -1634,6 +1809,7 @@ mod tests {
                 bash: true,
                 subagents: false,
             },
+            start_in_plan_mode: false,
             max_steps: 4,
         };
 
@@ -1847,6 +2023,7 @@ mod tests {
                 bash: true,
                 subagents: false,
             },
+            start_in_plan_mode: false,
             max_steps: 4,
         };
 

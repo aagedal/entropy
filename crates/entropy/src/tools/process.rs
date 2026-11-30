@@ -187,12 +187,18 @@ impl ToolProvider for CustomToolRegistry {
             let Some(tool) = tool else {
                 return format!("Error: unknown custom tool `{name}`");
             };
-            let args_val: Value = serde_json::from_str(if args_str.trim().is_empty() {
-                "{}"
+            let trimmed = args_str.trim();
+            let args_val: Value = if trimmed.is_empty() {
+                json!({})
             } else {
-                &args_str
-            })
-            .unwrap_or_else(|_| json!({}));
+                match serde_json::from_str::<Value>(trimmed).or_else(|_| {
+                    let repaired = crate::wire::repair_tool_arguments(trimmed);
+                    serde_json::from_str::<Value>(&repaired)
+                }) {
+                    Ok(v) if v.is_object() => v,
+                    _ => return format!("Error: invalid JSON object arguments for custom tool `{name}`"),
+                }
+            };
             let cmd = interpolate_custom_command(&tool.command, &args_val);
             match self
                 .runner
@@ -206,19 +212,38 @@ impl ToolProvider for CustomToolRegistry {
     }
 }
 
+/// Single-pass `{{key}}` template substitution so substituted argument values are never re-scanned
+/// for further placeholders (preventing second-order shell injection).
 fn interpolate_custom_command(template: &str, args: &Value) -> String {
-    let mut cmd = template.to_string();
-    if let Some(map) = args.as_object() {
-        for (k, v) in map {
-            let raw = match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            let quoted = shell_single_quote(&raw);
-            cmd = cmd.replace(&format!("{{{{{k}}}}}"), &quoted);
+    let Some(map) = args.as_object() else {
+        return template.to_string();
+    };
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let key = &after_open[..close];
+            if let Some(val) = map.get(key) {
+                let raw = match val {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                out.push_str(&shell_single_quote(&raw));
+            } else {
+                out.push_str("{{");
+                out.push_str(key);
+                out.push_str("}}");
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str(&rest[open..]);
+            return out;
         }
     }
-    cmd
+    out.push_str(rest);
+    out
 }
 
 pub(super) fn shell_single_quote(s: &str) -> String {
@@ -346,6 +371,36 @@ impl BackgroundProcessManager {
         runner: &dyn CommandRunner,
         command: &str,
     ) -> Result<String, String> {
+        const MAX_RUNNING_BG: usize = 16;
+        const MAX_RETAINED_BG: usize = 32;
+
+        // Enforce concurrent running cap and evict oldest exited entries when over retention cap.
+        {
+            let mut entries = self.entries.lock().unwrap();
+            let mut order = self.order.lock().unwrap();
+            let running = entries
+                .values()
+                .filter(|e| e.state.lock().map(|g| g.exit_summary.is_none()).unwrap_or(false))
+                .count();
+            if running >= MAX_RUNNING_BG {
+                return Err(format!(
+                    "too many running background processes (max {MAX_RUNNING_BG}); stop one with `bash(bg=\"stop:<id>\")` first"
+                ));
+            }
+            while order.len() >= MAX_RETAINED_BG {
+                let Some(pos) = order.iter().position(|id| {
+                    entries
+                        .get(id)
+                        .and_then(|e| e.state.lock().ok())
+                        .is_some_and(|g| g.exit_summary.is_some())
+                }) else {
+                    break;
+                };
+                let evicted = order.remove(pos);
+                entries.remove(&evicted);
+            }
+        }
+
         let mut std_cmd = runner.build_command(command)?;
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
@@ -424,16 +479,29 @@ impl BackgroundProcessManager {
                 }
             }
 
-            let summary = match child.wait().await {
-                Ok(status) => status
-                    .code()
-                    .map_or("killed by a signal".into(), |c| format!("exit code {c}")),
-                Err(e) => format!("unknown exit ({e})"),
+            let summary = tokio::select! {
+                status = child.wait() => {
+                    match status {
+                        Ok(status) => status
+                            .code()
+                            .map_or("killed by a signal".into(), |c| format!("exit code {c}")),
+                        Err(e) => format!("unknown exit ({e})"),
+                    }
+                }
+                _ = wait_cancelled(&mut kill_rx) => {
+                    kill_process_group(pid);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    "stopped".to_string()
+                }
             };
-            if let Ok(mut g) = state_task.lock()
-                && g.exit_summary.is_none()
-            {
-                g.exit_summary = Some(summary);
+            if let Ok(mut g) = state_task.lock() {
+                // Clear PID immediately once reaped so later `stop`/`stop_all` calls never signal
+                // an OS-recycled PID belonging to an unrelated process group.
+                g.pid = None;
+                if g.exit_summary.is_none() {
+                    g.exit_summary = Some(summary);
+                }
             }
         });
 
@@ -515,7 +583,13 @@ impl BackgroundProcessManager {
             let entry = guard
                 .get(id)
                 .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?;
-            let pid = entry.state.lock().unwrap().pid;
+            let mut st = entry.state.lock().unwrap();
+            let pid = if st.exit_summary.is_none() {
+                st.pid.take()
+            } else {
+                None
+            };
+            drop(st);
             (entry.state.clone(), entry.kill_tx.clone(), pid)
         };
 
@@ -566,13 +640,20 @@ impl BackgroundProcessManager {
 
     /// Stops all running background processes (called automatically on [`Drop`]).
     pub fn stop_all(&self) {
+        let mut pids = Vec::new();
         if let Ok(guard) = self.entries.lock() {
             for entry in guard.values() {
                 let _ = entry.kill_tx.send(true);
-                if let Ok(g) = entry.state.lock() {
-                    kill_process_group(g.pid);
+                if let Ok(mut g) = entry.state.lock()
+                    && g.exit_summary.is_none()
+                    && let Some(pid) = g.pid.take()
+                {
+                    pids.push(pid);
                 }
             }
+        }
+        for pid in pids {
+            kill_process_group(Some(pid));
         }
     }
 }
@@ -633,12 +714,7 @@ pub async fn run_process_streaming(
     struct GroupGuard(Option<u32>);
     impl Drop for GroupGuard {
         fn drop(&mut self) {
-            #[cfg(unix)]
-            if let Some(pid) = self.0 {
-                let _ = std::process::Command::new("/bin/kill")
-                    .args(["-KILL", &format!("-{pid}")])
-                    .status();
-            }
+            kill_process_group(self.0);
         }
     }
     let mut group_guard = GroupGuard(pid);

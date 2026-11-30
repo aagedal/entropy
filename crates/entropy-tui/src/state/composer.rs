@@ -23,8 +23,9 @@ impl Composer {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        self.text.insert_str(self.cursor, s);
-        self.cursor += s.len();
+        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        self.text.insert_str(self.cursor, &normalized);
+        self.cursor += normalized.len();
         self.history_idx = None;
     }
 
@@ -178,6 +179,7 @@ impl Composer {
         }
         self.text.drain(idx..self.cursor);
         self.cursor = idx;
+        self.history_idx = None;
     }
 
     pub fn clear(&mut self) {
@@ -397,8 +399,9 @@ impl AppState {
         }
         let before = &self.composer.text[..self.composer.cursor];
         let token_start = before
-            .rfind(|c: char| c.is_whitespace())
-            .map_or(0, |i| i + 1);
+            .rmatch_indices(char::is_whitespace)
+            .next()
+            .map_or(0, |(i, s)| i + s.len());
         let token = &before[token_start..];
         let query = token.strip_prefix('@')?;
         Some((token_start, query))

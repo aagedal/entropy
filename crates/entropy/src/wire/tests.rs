@@ -631,3 +631,60 @@ fn resolves_google_gemini_stream_and_non_stream_urls() {
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
     );
 }
+
+#[test]
+fn gemini_schema_sanitizer_preserves_parameter_names_and_openai_hoists_tool_images() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "create_issue",
+            "description": "Create an issue",
+            "parameters": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "title": { "type": "string", "title": "Issue title", "default": "Untitled" },
+                    "default": { "type": "boolean" },
+                    "const": { "type": "string" }
+                },
+                "required": ["title"]
+            }
+        }
+    })];
+    let gemini_req = build_gemini_request_with_effort(
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &tools,
+        None,
+        None,
+        ReasoningEffort::Auto,
+    );
+    let props = &gemini_req["tools"][0]["functionDeclarations"][0]["parameters"]["properties"];
+    assert!(props.get("title").is_some(), "parameter `title` was stripped: {props}");
+    assert!(props.get("default").is_some(), "parameter `default` was stripped: {props}");
+    assert!(props.get("const").is_some(), "parameter `const` was stripped: {props}");
+    assert!(props["title"].get("default").is_none());
+
+    // OpenAI Chat Completions must hoist `image_url` out of `role: "tool"` into a follow-up `user` message.
+    let img_tool = crate::attachments::encode_tool_image_result("shot.png", "image/png", 10, "AAAA");
+    let tool_msg = crate::attachments::build_tool_message("c1", &img_tool);
+    let req = build_stream_request_with_effort(
+        WireProtocol::OpenAiCompletions,
+        "gpt-4o",
+        "sys",
+        &[
+            json!({"role": "user", "content": "inspect"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            tool_msg,
+        ],
+        &[],
+        ReasoningEffort::Auto,
+    );
+    let msgs = req["messages"].as_array().unwrap();
+    let tool_out = msgs.iter().find(|m| m["role"] == "tool").unwrap();
+    assert!(tool_out["content"].is_string(), "tool content must be string for OpenAI Chat Completions: {tool_out}");
+    let last = msgs.last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert!(last["content"].as_array().unwrap().iter().any(|p| p["type"] == "image_url"));
+}

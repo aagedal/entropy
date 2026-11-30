@@ -199,7 +199,7 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
 
         if let Some((name, arguments)) = parsed_call {
             cleaned.push_str(&content[cursor..start]);
-            let id = format!("call_text_{}", calls.len());
+            let id = super::next_synthetic_call_id("call_text");
             calls.push(ToolCall {
                 id,
                 name,

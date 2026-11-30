@@ -175,8 +175,12 @@ impl Workspace {
     /// Grants strictly read-only `read` access to specific files outside the workspace folders
     /// (such as global `SKILL.md` files). Never grants write access or adds them to `glob`/`grep`.
     pub fn with_allowed_read_files(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        let home_dir = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
         for p in paths {
-            if let Ok(canon) = std::fs::canonicalize(&p) {
+            if let Ok(canon) = std::fs::canonicalize(&p)
+                && canon.is_file()
+                && !crate::sandbox::is_sensitive_path(&canon, home_dir.as_deref())
+            {
                 self.allowed_read_files.insert(canon);
             }
         }
@@ -539,14 +543,22 @@ impl Workspace {
             return self.list(&path);
         }
         let shown = self.show(&path);
-        let meta = std::fs::metadata(&path).map_err(|e| format!("{shown}: {e}"))?;
+        let file = std::fs::File::open(&path).map_err(|e| format!("{shown}: {e}"))?;
+        let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
         if !meta.is_file() {
             return Err(format!("{shown} is not a regular file"));
         }
         if meta.len() > MAX_READ_FILE {
             return Err(format!("{shown} is too large to read ({} bytes)", meta.len()));
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("{shown}: {e}"))?;
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_READ_FILE) as usize);
+        use std::io::Read as _;
+        file.take(MAX_READ_FILE + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("{shown}: {e}"))?;
+        if (bytes.len() as u64) > MAX_READ_FILE {
+            return Err(format!("{shown} is too large to read (>{MAX_READ_FILE} bytes)"));
+        }
         if let Some(mime) = crate::attachments::detect_mime(&bytes) {
             if bytes.len() > crate::attachments::MAX_IMAGE_BYTES {
                 return Err(format!(
@@ -570,6 +582,9 @@ impl Workspace {
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         if lines.is_empty() {
+            if !args.get("outline").and_then(Value::as_bool).unwrap_or(false) {
+                self.read_tracker.record(&path, &bytes);
+            }
             return Ok(format!("[{shown} — 0 lines (empty file)]\n"));
         }
         let total = lines.len();
