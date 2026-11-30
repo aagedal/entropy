@@ -89,8 +89,9 @@ pub use subagent::{
     run_subagent_loop_with_capabilities, run_subagent_loop_with_options,
 };
 pub use wire::{
-    DEFAULT_STREAM_IDLE_TIMEOUT, StreamOptions, http_client, is_context_overflow_error,
-    repair_tool_arguments,
+    CacheHint, DEFAULT_STREAM_IDLE_TIMEOUT, MAIN_CACHE_SLOT, SUBAGENT_CACHE_SLOT, StreamOptions,
+    apply_cache_hints, http_client, is_context_overflow_error, repair_tool_arguments,
+    stream_chat_with_cache,
 };
 pub use tools::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry, FileReadTracker,

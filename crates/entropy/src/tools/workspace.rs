@@ -29,6 +29,13 @@ const MAX_LISTED: usize = 500;
 const MAX_READ_FILE: u64 = 16 << 20;
 const MAX_SEARCHED_FILE: u64 = 2 << 20;
 
+/// Minimum delivered slice size before redundant unchanged re-reads collapse into a short stub.
+const DEDUP_MIN_LINES: usize = 25;
+const DEDUP_MIN_BYTES: usize = 1_000;
+const MAX_TRACKED_RANGES_PER_FILE: usize = 16;
+const MIN_BUDGET_FOR_TRUNCATED_OUTLINE: usize = 2_400;
+const MAX_TRUNCATED_OUTLINE_BYTES: usize = 1_600;
+
 /// Lightweight content fingerprint for detecting external modifications between `read` and `edit`/`write`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -48,13 +55,33 @@ impl FileStamp {
     }
 }
 
-/// Thread-safe session tracker recording content fingerprints of files read or written by the agent.
+/// A line range previously delivered to the model while the file matched a specific [`FileStamp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadRange {
+    start_line: usize,
+    end_line: usize,
+    delivered_bytes: usize,
+    budget_truncated: bool,
+    byte_budget: usize,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedFile {
+    stamp: FileStamp,
+    ranges: Vec<ReadRange>,
+}
+
+/// Thread-safe session tracker recording content fingerprints and active read ranges of files
+/// observed or written by the agent.
 ///
-/// Prevents `edit`/`write` from silently clobbering files that were modified externally (e.g. by
-/// the user, `cargo fmt`, or `git checkout`) after the agent last read them.
+/// Serves two purposes:
+/// 1. Prevents `edit`/`write` from silently clobbering files modified externally after the last read.
+/// 2. Detects redundant unchanged `read` calls covering a range already visible in context, returning
+///    a compact stub instead of re-injecting thousands of duplicate tokens (with a one-shot escape
+///    hatch so an immediate retry always reads in full).
 #[derive(Debug, Default)]
 pub struct FileReadTracker {
-    stamps: Mutex<HashMap<PathBuf, FileStamp>>,
+    files: Mutex<HashMap<PathBuf, TrackedFile>>,
 }
 
 impl FileReadTracker {
@@ -62,37 +89,134 @@ impl FileReadTracker {
         Self::default()
     }
 
+    /// Records the latest observed content fingerprint and invalidates cached read ranges for
+    /// `canonical_path` (used after `edit`/`write` or empty-file reads).
     pub fn record(&self, canonical_path: &Path, bytes: &[u8]) {
-        self.stamps
-            .lock()
-            .unwrap()
-            .insert(canonical_path.to_path_buf(), FileStamp::of(bytes));
+        self.files.lock().unwrap().insert(
+            canonical_path.to_path_buf(),
+            TrackedFile {
+                stamp: FileStamp::of(bytes),
+                ranges: Vec::new(),
+            },
+        );
+    }
+
+    /// Records a delivered `read` slice `(start_line..=end_line)` for `canonical_path` at its
+    /// current content stamp so duplicate unchanged reads can be deduplicated.
+    #[allow(clippy::too_many_arguments)]
+    fn record_read_range(
+        &self,
+        canonical_path: &Path,
+        bytes: &[u8],
+        start_line: usize,
+        end_line: usize,
+        delivered_bytes: usize,
+        budget_truncated: bool,
+        byte_budget: usize,
+    ) {
+        let stamp = FileStamp::of(bytes);
+        let range = ReadRange {
+            start_line,
+            end_line,
+            delivered_bytes,
+            budget_truncated,
+            byte_budget,
+        };
+        let mut guard = self.files.lock().unwrap();
+        let entry = guard
+            .entry(canonical_path.to_path_buf())
+            .or_insert_with(|| TrackedFile {
+                stamp,
+                ranges: Vec::new(),
+            });
+        if entry.stamp != stamp {
+            entry.stamp = stamp;
+            entry.ranges.clear();
+        }
+        // Drop any previously cached range strictly covered by the new wider range.
+        entry.ranges.retain(|r| {
+            !(range.start_line <= r.start_line
+                && r.end_line <= range.end_line
+                && (!range.budget_truncated || r.budget_truncated))
+        });
+        entry.ranges.push(range);
+        if entry.ranges.len() > MAX_TRACKED_RANGES_PER_FILE {
+            let drain = entry.ranges.len() - MAX_TRACKED_RANGES_PER_FILE;
+            entry.ranges.drain(..drain);
+        }
+    }
+
+    /// Checks whether reading `req_start..=req_end` (with `req_budget`) on `canonical_path` is a
+    /// redundant re-read of an unchanged slice already delivered in the active context.
+    ///
+    /// Returns `Some((covered_start, covered_end))` on a duplicate hit and removes the matched
+    /// cache entry so an immediate retry by the model will always re-read the file in full.
+    fn check_duplicate_read(
+        &self,
+        canonical_path: &Path,
+        bytes: &[u8],
+        req_start: usize,
+        req_end: usize,
+        req_budget: usize,
+    ) -> Option<(usize, usize)> {
+        let stamp = FileStamp::of(bytes);
+        let mut guard = self.files.lock().unwrap();
+        let entry = guard.get_mut(canonical_path)?;
+        if entry.stamp != stamp {
+            entry.ranges.clear();
+            return None;
+        }
+        let idx = entry.ranges.iter().position(|r| {
+            let nontrivial = r.end_line.saturating_sub(r.start_line) + 1 >= DEDUP_MIN_LINES
+                || r.delivered_bytes >= DEDUP_MIN_BYTES;
+            if !nontrivial {
+                return false;
+            }
+            let fully_covered = r.start_line <= req_start && req_end <= r.end_line;
+            let same_truncated_page = r.budget_truncated
+                && r.start_line == req_start
+                && req_end >= r.end_line
+                && req_budget <= r.byte_budget;
+            fully_covered || same_truncated_page
+        })?;
+        let matched = entry.ranges.remove(idx);
+        let covered_end = req_end.min(matched.end_line);
+        Some((req_start, covered_end))
     }
 
     /// Returns `false` when `canonical_path` was previously observed in this session and its
     /// on-disk contents have changed since then.
     pub fn is_fresh(&self, canonical_path: &Path, current_bytes: &[u8]) -> bool {
-        let guard = self.stamps.lock().unwrap();
-        if let Some(&recorded) = guard.get(canonical_path) {
-            recorded == FileStamp::of(current_bytes)
+        let guard = self.files.lock().unwrap();
+        if let Some(tracked) = guard.get(canonical_path) {
+            tracked.stamp == FileStamp::of(current_bytes)
         } else {
             true
         }
     }
 
     /// Updates the recorded stamp from disk if `canonical_path` is already tracked (used after a
-    /// `post-edit` auto-formatter like `rustfmt` reformats an edited file).
+    /// `post-edit` auto-formatter like `rustfmt` reformats an edited file), clearing cached ranges.
     pub fn refresh_from_disk(&self, canonical_path: &Path) {
-        let mut guard = self.stamps.lock().unwrap();
-        if guard.contains_key(canonical_path)
+        let mut guard = self.files.lock().unwrap();
+        if let Some(tracked) = guard.get_mut(canonical_path)
             && let Ok(bytes) = std::fs::read(canonical_path)
         {
-            guard.insert(canonical_path.to_path_buf(), FileStamp::of(&bytes));
+            tracked.stamp = FileStamp::of(&bytes);
+            tracked.ranges.clear();
+        }
+    }
+
+    /// Clears cached read ranges across all tracked files while keeping content fingerprints
+    /// intact (call after Stage 1 pruning or Stage 2 compaction evicts earlier tool outputs).
+    pub fn clear_read_ranges(&self) {
+        for tracked in self.files.lock().unwrap().values_mut() {
+            tracked.ranges.clear();
         }
     }
 
     pub fn clear(&self) {
-        self.stamps.lock().unwrap().clear();
+        self.files.lock().unwrap().clear();
     }
 }
 
@@ -190,6 +314,12 @@ impl Workspace {
     pub fn with_read_tracker(mut self, tracker: Arc<FileReadTracker>) -> Self {
         self.read_tracker = tracker;
         self
+    }
+
+    /// Clears cached read ranges across tracked files while keeping content fingerprints intact
+    /// (call after pruning or compaction evicts earlier tool outputs from active context).
+    pub fn clear_read_cache(&self) {
+        self.read_tracker.clear_read_ranges();
     }
 
     /// Refreshes tracked file stamps from disk for `raw_paths` (call after `post-edit` auto-formatters).
@@ -606,7 +736,6 @@ impl Workspace {
             ));
         }
 
-        self.read_tracker.record(&path, &bytes);
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
         let limit = args
             .get("limit")
@@ -616,10 +745,40 @@ impl Workspace {
             return Err(format!("{shown} has only {total} lines"));
         }
         let max_end = (offset - 1 + limit).min(total);
+
+        if let Some((covered_start, covered_end)) =
+            self.read_tracker
+                .check_duplicate_read(&path, &bytes, offset, max_end, byte_budget)
+        {
+            if covered_end < total {
+                let next = covered_end + 1;
+                return Ok(format!(
+                    "[{shown} — lines {covered_start}–{covered_end} of {total} unchanged since earlier read in this session; refer to the earlier output above, or call read(path={shown:?}, offset={next}) to continue (calling the same range again will re-read it in full).]\n"
+                ));
+            }
+            return Ok(format!(
+                "[{shown} — lines {covered_start}–{covered_end} of {total} unchanged since earlier read in this session; refer to the earlier output above (calling the same range again will re-read it in full).]\n"
+            ));
+        }
+
         let num_width = total.to_string().len().max(3);
-        // Reserve headroom for the header line so the full response stays within `byte_budget`.
+        // Reserve headroom for the header line (and an optional remaining-file symbol outline when
+        // a large code/markdown file will hit the byte budget) so the response stays within budget.
         let header_reserve = shown.len() + 128;
-        let body_budget = byte_budget.saturating_sub(header_reserve).max(512);
+        let est_formatted_bytes = bytes
+            .len()
+            .saturating_add(total.saturating_mul(num_width + 4));
+        let outline_reserve = if byte_budget >= MIN_BUDGET_FOR_TRUNCATED_OUTLINE
+            && est_formatted_bytes > byte_budget
+            && super::outline::supports_outline(&path)
+        {
+            (byte_budget / 6).min(MAX_TRUNCATED_OUTLINE_BYTES)
+        } else {
+            0
+        };
+        let body_budget = byte_budget
+            .saturating_sub(header_reserve.saturating_add(outline_reserve))
+            .max(512);
 
         let mut body = String::new();
         let mut end = offset - 1;
@@ -639,6 +798,16 @@ impl Workspace {
             end = line_no;
         }
 
+        self.read_tracker.record_read_range(
+            &path,
+            &bytes,
+            offset,
+            end,
+            body.len(),
+            truncated_by_budget,
+            byte_budget,
+        );
+
         let header = if truncated_by_budget {
             let next = end + 1;
             format!(
@@ -655,9 +824,25 @@ impl Workspace {
             format!("[{shown} — lines {offset}–{end} of {total} (end of file)]\n")
         };
 
-        let mut out = String::with_capacity(header.len() + body.len());
+        let outline_footer = if truncated_by_budget && end < total && outline_reserve > 0 {
+            let map_budget = outline_reserve.saturating_sub(shown.len() + 96).max(256);
+            super::outline::heuristic_outline_after(&path, &text, end, map_budget).map(|map| {
+                let next = end + 1;
+                format!(
+                    "\n[Remaining outline (lines {next}–{total}) — jump via read(path={shown:?}, offset=<line>)]:\n{map}"
+                )
+            })
+        } else {
+            None
+        };
+
+        let footer_len = outline_footer.as_ref().map_or(0, String::len);
+        let mut out = String::with_capacity(header.len() + body.len() + footer_len);
         out.push_str(&header);
         out.push_str(&body);
+        if let Some(footer) = outline_footer {
+            out.push_str(&footer);
+        }
         Ok(out)
     }
 

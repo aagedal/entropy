@@ -90,6 +90,7 @@ def analyze_request_payload(protocol: str, body: dict[str, Any], raw_bytes_len: 
 
     has_pruned_stubs = False
     has_compaction = False
+    has_dedup_stubs = False
     for m in (body.get("messages") or body.get("input") or []):
         if not isinstance(m, dict):
             continue
@@ -101,6 +102,8 @@ def analyze_request_payload(protocol: str, body: dict[str, Any], raw_bytes_len: 
             has_pruned_stubs = True
         if text.startswith("[Conversation summary of earlier turns"):
             has_compaction = True
+        if "unchanged since earlier read in this session" in text:
+            has_dedup_stubs = True
 
     return {
         "protocol": protocol,
@@ -114,6 +117,10 @@ def analyze_request_payload(protocol: str, body: dict[str, Any], raw_bytes_len: 
         "total_request_bytes": raw_bytes_len,
         "has_pruned_stubs": has_pruned_stubs,
         "has_compaction": has_compaction,
+        "has_dedup_stubs": has_dedup_stubs,
+        "cache_prompt": body.get("cache_prompt") if isinstance(body.get("cache_prompt"), bool) else None,
+        "id_slot": body.get("id_slot") if isinstance(body.get("id_slot"), int) else None,
+        "prompt_cache_key": body.get("prompt_cache_key") if isinstance(body.get("prompt_cache_key"), str) else None,
     }
 
 

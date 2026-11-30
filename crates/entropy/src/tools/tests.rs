@@ -669,3 +669,116 @@ async fn read_image_returns_multimodal_tool_message_for_all_wire_adapters() {
 
     std::fs::remove_dir_all(root).ok();
 }
+
+#[tokio::test]
+async fn read_deduplicates_unchanged_rereads_with_escape_hatch_and_invalidation() {
+    let (root, ws) = workspace("read-dedup");
+    let content: String = (1..=60)
+        .map(|i| format!("pub fn item_{i:02}() -> usize {{ {i} }}\n"))
+        .collect();
+    std::fs::write(root.join("app/src/big.rs"), &content).unwrap();
+
+    // 1. First read delivers the full 60 lines.
+    let first = run(&ws, "read", json!({"path": "src/big.rs"})).await;
+    assert!(first.starts_with("[src/big.rs — lines 1–60 of 60 (complete file)]\n"), "{first}");
+    assert!(first.contains(" 60 | pub fn item_60()"), "{first}");
+
+    // 2. Redundant unchanged re-read of the same range (or a sub-range) returns a compact stub.
+    let dup = run(&ws, "read", json!({"path": "src/big.rs", "offset": 10, "limit": 20})).await;
+    assert!(dup.contains("unchanged since earlier read in this session"), "{dup}");
+    assert!(dup.len() < 300, "stub should be compact, got {} bytes", dup.len());
+
+    // 3. Escape hatch: immediately calling the same range again re-reads in full.
+    let reread = run(&ws, "read", json!({"path": "src/big.rs", "offset": 10, "limit": 20})).await;
+    assert!(reread.starts_with("[src/big.rs — lines 10–29 of 60"), "{reread}");
+    assert!(reread.contains(" 10 | pub fn item_10()"), "{reread}");
+
+    // 4. `clear_read_cache()` (pruning/compaction) invalidates read dedup while preserving stale-edit guard!
+    let full_again = run(&ws, "read", json!({"path": "src/big.rs"})).await;
+    assert!(full_again.contains(" 60 | pub fn item_60()"), "{full_again}");
+    ws.clear_read_cache();
+    let post_prune = run(&ws, "read", json!({"path": "src/big.rs"})).await;
+    assert!(post_prune.starts_with("[src/big.rs — lines 1–60 of 60 (complete file)]\n"), "{post_prune}");
+
+    // External disk modification must still be caught by `edit` AND return fresh content on `read`.
+    std::fs::write(root.join("app/src/big.rs"), format!("{content}pub fn item_61() {{}}\n")).unwrap();
+    let stale_err = run(
+        &ws,
+        "edit",
+        json!({"path": "src/big.rs", "old_string": "item_01", "new_string": "item_one"}),
+    )
+    .await;
+    assert!(stale_err.contains("changed on disk since you last read it"), "{stale_err}");
+    let fresh = run(&ws, "read", json!({"path": "src/big.rs"})).await;
+    assert!(fresh.contains(" 61 | pub fn item_61()"), "{fresh}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn truncated_read_appends_remaining_symbol_outline_and_dedups_same_page() {
+    let (root, ws) = workspace("read-trunc-outline");
+    let mut src = String::new();
+    for i in 1..=80 {
+        src.push_str(&format!(
+            "pub fn handler_{i:02}(input: &str) -> usize {{\n    let msg = \"{pad}\";\n    input.len() + msg.len() + {i}\n}}\n",
+            pad = "x".repeat(50),
+        ));
+    }
+    std::fs::write(root.join("app/src/handlers.rs"), &src).unwrap();
+
+    let page1 = ws
+        .run_streaming_for_call(
+            "c_trunc_1",
+            "read",
+            &json!({"path": "src/handlers.rs"}).to_string(),
+            Some(3_000),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    assert!(page1.contains("truncated at byte budget"), "{page1}");
+    assert!(
+        page1.contains("[Remaining outline (lines "),
+        "expected remaining symbol outline on truncated Rust read:\n{page1}"
+    );
+    // Remaining outline must strictly exclude symbols already rendered in page 1 (line 1)
+    // and list subsequent unread symbols with jump line numbers.
+    let outline_part = page1.split("[Remaining outline").nth(1).unwrap();
+    assert!(!outline_part.contains("L1 pub fn handler_01"), "{outline_part}");
+    assert!(
+        outline_part.contains("pub fn handler_15(") || outline_part.contains("pub fn handler_20("),
+        "expected unread symbols in remaining outline:\n{outline_part}"
+    );
+    assert!(page1.len() <= 3_300, "output should stay close to byte budget, got {}", page1.len());
+
+    // Redundantly requesting the exact same truncated page returns a short continuation stub.
+    let dup_page = ws
+        .run_streaming_for_call(
+            "c_trunc_dup",
+            "read",
+            &json!({"path": "src/handlers.rs"}).to_string(),
+            Some(3_000),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    assert!(dup_page.contains("unchanged since earlier read"), "{dup_page}");
+    assert!(dup_page.contains("offset="), "{dup_page}");
+
+    // Explicit small limit (not hitting byte budget) must NOT append the truncated outline footer.
+    ws.clear_read_cache();
+    let small_slice = ws
+        .run_streaming_for_call(
+            "c_small",
+            "read",
+            &json!({"path": "src/handlers.rs", "offset": 1, "limit": 8}).to_string(),
+            Some(3_000),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    assert!(!small_slice.contains("[Remaining outline"), "{small_slice}");
+
+    std::fs::remove_dir_all(root).ok();
+}
