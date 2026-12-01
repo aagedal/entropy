@@ -509,10 +509,16 @@ fn parses_acp_text_resource_link_embedded_resource_and_image_blocks() {
 fn extracts_tool_locations_lsp_titles_and_rfc3339_timestamps() {
     let cwd = PathBuf::from("/workspace/demo");
     let read_locs = extract_tool_locations(&cwd, "read", &json!({ "path": "src/main.rs", "offset": 42 }));
-    assert_eq!(read_locs, vec![json!({ "path": "/workspace/demo/src/main.rs", "line": 42 })]);
+    assert_eq!(
+        read_locs,
+        vec![json!({ "path": cwd.join("src/main.rs").display().to_string(), "line": 42 })]
+    );
 
     let lsp_locs = extract_tool_locations(&cwd, "lsp", &json!({ "action": "definition", "path": "src/lib.rs", "line": 12 }));
-    assert_eq!(lsp_locs, vec![json!({ "path": "/workspace/demo/src/lib.rs", "line": 12 })]);
+    assert_eq!(
+        lsp_locs,
+        vec![json!({ "path": cwd.join("src/lib.rs").display().to_string(), "line": 12 })]
+    );
     assert_eq!(acp_tool_kind("lsp"), "search");
     assert_eq!(
         format_tool_title("lsp", r#"{"action":"definition","path":"src/lib.rs","line":12}"#),
