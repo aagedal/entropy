@@ -1274,9 +1274,16 @@ mod tests {
         let _ = std::fs::remove_file(dir.join("extra.rs"));
         let applied_msg = apply_patch_file(&dir, &patch_file).await.unwrap();
         assert!(applied_msg.contains("Applied patch"), "{applied_msg}");
-        assert_eq!(std::fs::read_to_string(dir.join("app.rs")).unwrap(), "fn committed() {}\n");
         assert_eq!(
-            std::fs::read_to_string(dir.join("newdir/sub.rs")).unwrap(),
+            std::fs::read_to_string(dir.join("app.rs"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "fn committed() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("newdir/sub.rs"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "pub fn sub() {}\n"
         );
         // Applying the same patch a second time must fail cleanly via `--check`.

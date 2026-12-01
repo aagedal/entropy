@@ -247,7 +247,7 @@ pub fn format_skill_index(skills: &[Skill], workspace_root: &Path) -> String {
         let canon_path = std::fs::canonicalize(&skill.path).unwrap_or_else(|_| skill.path.clone());
         let display_path = canon_path
             .strip_prefix(&canon_root)
-            .map(|p| p.display().to_string())
+            .map(|p| p.display().to_string().replace('\\', "/"))
             .unwrap_or_else(|_| skill.path.display().to_string());
         let desc = truncate_skill_desc(&skill.description, 100);
         let line = if desc.is_empty() {

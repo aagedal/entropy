@@ -682,7 +682,7 @@ impl Workspace {
     fn show(&self, path: &Path) -> String {
         match path.strip_prefix(self.main()) {
             Ok(rest) if rest.as_os_str().is_empty() => ".".into(),
-            Ok(rest) => rest.display().to_string(),
+            Ok(rest) => rest.display().to_string().replace('\\', "/"),
             Err(_) => path.display().to_string(),
         }
     }

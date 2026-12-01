@@ -941,7 +941,12 @@ async fn acp_worktree_patches_list_apply_and_discard() {
     assert!(texts.iter().any(|t| t.contains("call_wt_1")), "{texts:?}");
     assert!(texts.iter().any(|t| t.contains("Applied patch")), "{texts:?}");
     assert!(texts.iter().any(|t| t.contains("Discarded worktree patch")), "{texts:?}");
-    assert_eq!(std::fs::read_to_string(root.join("demo.txt")).unwrap(), "after\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("demo.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "after\n"
+    );
     assert!(!patch_path.exists());
 
     let _ = std::fs::remove_dir_all(&root);

@@ -536,7 +536,12 @@ async fn rpc_worktree_patches_list_apply_and_discard() {
     let r = wait_for_event(&out_buf, |v| v["id"] == "p2").await;
     assert_eq!(r["ok"], true);
     assert_eq!(r["applied"], true);
-    assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap(), "v2\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("note.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "v2\n"
+    );
 
     send_line(&mut client_tx, r#"{"id":"p3","cmd":"discard_patch","target":"wt_rpc_1"}"#).await;
     let r = wait_for_event(&out_buf, |v| v["id"] == "p3").await;

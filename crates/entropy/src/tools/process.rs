@@ -338,7 +338,12 @@ impl CommandRunner for LocalShellRunner {
         #[cfg(unix)]
         cmd.args(["-c", command]);
         #[cfg(windows)]
-        cmd.args(["/C", command]);
+        {
+            use std::os::windows::process::CommandExt as _;
+            // `/S /C "<cmd>"` strips only the outer quotes and passes `<cmd>` verbatim to `cmd.exe`
+            // without CRT `\"` escaping mangling embedded double-quoted paths or redirections.
+            cmd.args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
+        }
         cmd.current_dir(&self.cwd);
         Ok(cmd)
     }

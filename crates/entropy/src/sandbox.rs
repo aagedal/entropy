@@ -1070,6 +1070,7 @@ mod tests {
         assert!(SandboxMode::WorkspaceNet.allows_network());
     }
 
+    #[cfg(unix)]
     #[test]
     fn builds_seatbelt_profile_confining_writes_and_hiding_credentials() {
         let ws = Path::new("/Users/dev/project");
@@ -1128,6 +1129,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn extra_writable_paths_allow_caches_but_reject_sensitive_credential_dirs() {
         let dir = std::env::temp_dir().join(format!("entropy-sb-extras-{}", std::process::id()));
