@@ -101,11 +101,22 @@ impl TurnCheckpoint {
     /// re-applied with `/redo`.
     pub fn restore_with_redo(&self) -> anyhow::Result<(RestoreReport, TurnCheckpoint)> {
         let mut redo_files = BTreeMap::new();
+        let mut oversized_paths = BTreeSet::new();
         for path in self.files.keys() {
             let current = match std::fs::symlink_metadata(path) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    anyhow::bail!(
+                        "refusing to restore checkpoint over symlink `{}`",
+                        path.display()
+                    );
+                }
                 Ok(meta) if meta.is_file() && meta.len() <= MAX_CHECKPOINT_FILE_BYTES => {
                     Some(std::fs::read(path)?)
+                }
+                Ok(meta) if meta.is_file() => {
+                    oversized_paths.insert(path.clone());
+                    continue;
                 }
                 _ => continue,
             };
@@ -114,16 +125,30 @@ impl TurnCheckpoint {
 
         let mut report = RestoreReport::default();
         for (path, original) in &self.files {
+            if oversized_paths.contains(path) {
+                // Skip overwriting files too large to capture in `redo_files` to avoid silent data loss.
+                continue;
+            }
             match original {
                 Some(bytes) => {
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
+                    if let Ok(meta) = std::fs::symlink_metadata(path)
+                        && meta.file_type().is_symlink()
+                    {
+                        anyhow::bail!(
+                            "refusing to overwrite symlink `{}` during checkpoint restore",
+                            path.display()
+                        );
+                    }
                     std::fs::write(path, bytes)?;
                     report.restored.push(path.clone());
                 }
                 None => {
-                    if std::fs::symlink_metadata(path).is_ok() {
+                    if let Ok(meta) = std::fs::symlink_metadata(path)
+                        && !meta.file_type().is_symlink()
+                    {
                         std::fs::remove_file(path)?;
                         report.removed.push(path.clone());
                     }

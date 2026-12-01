@@ -14,6 +14,7 @@ mod workspace;
 mod tests;
 
 pub use compact_output::{clean_ansi_and_cr, compact_command_output};
+pub(crate) use process::shell_single_quote;
 pub use process::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_TIMEOUT,
     LocalShellRunner, MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback, ToolProvider,
@@ -144,6 +145,11 @@ pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> S
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static OFFLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    // Never truncate/splice encoded multimodal tool image payloads (would corrupt base64 data URLs).
+    if crate::attachments::is_encoded_tool_image(text) {
+        return text.to_string();
+    }
 
     let count = text.chars().count();
     if count <= max_inline_chars {

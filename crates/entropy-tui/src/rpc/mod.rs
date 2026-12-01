@@ -194,6 +194,7 @@ pub struct RpcConfig {
     pub approvals: ApprovalPolicy,
     pub sandbox: SandboxMode,
     pub capabilities: WorkspaceCapabilities,
+    pub start_in_plan_mode: bool,
     pub initial_chat: Chat,
     pub max_steps: usize,
     pub include_deltas: bool,
@@ -223,12 +224,18 @@ where
         .to_string();
     let project_id = project_id_for_path(&cfg.workspace_root);
     let post_edit_check = cfg.config.post_edit_check.clone();
-    let mut plan_mode = !cfg.capabilities.edits && !cfg.capabilities.bash;
-    let build_capabilities = WorkspaceCapabilities {
-        edits: if plan_mode { true } else { cfg.capabilities.edits },
-        bash: if plan_mode { true } else { cfg.capabilities.bash },
-        subagents: cfg.capabilities.subagents,
-    };
+    // Preserve CLI capability restrictions (`--no-edits`, `--no-bash`) in `build_capabilities`
+    // so `set_mode: "build"` can never re-enable capabilities forbidden at launch.
+    let build_capabilities = cfg.capabilities;
+    let mut plan_mode =
+        cfg.start_in_plan_mode || (!build_capabilities.edits && !build_capabilities.bash);
+    if plan_mode {
+        cfg.capabilities = WorkspaceCapabilities {
+            edits: false,
+            bash: false,
+            subagents: build_capabilities.subagents,
+        };
+    }
 
     let mcp_manager = if !cfg.config.mcp.is_empty() {
         Some(Arc::new(
@@ -724,7 +731,9 @@ where
                                 checkpoints = cfg.store.load_checkpoints(&project_id, &chat.id);
                                 redo_checkpoints.clear();
                                 sessions.file_tracker().clear();
-                                *metrics_state.lock().unwrap() = (None, TurnMetrics::default());
+                                sessions.clear_session_approvals();
+                                *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    (None, TurnMetrics::default());
                                 write_ok(
                                     &writer,
                                     req_id,
@@ -751,7 +760,9 @@ where
                         checkpoints.clear();
                         redo_checkpoints.clear();
                         sessions.file_tracker().clear();
-                        *metrics_state.lock().unwrap() = (None, TurnMetrics::default());
+                        sessions.clear_session_approvals();
+                        *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            (None, TurnMetrics::default());
                         write_ok(&writer, req_id, json!({"chat": chat.id}));
                     }
 
@@ -772,7 +783,9 @@ where
                                 checkpoints.clear();
                                 redo_checkpoints.clear();
                                 sessions.file_tracker().clear();
-                                *metrics_state.lock().unwrap() = (None, TurnMetrics::default());
+                                sessions.clear_session_approvals();
+                                *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    (None, TurnMetrics::default());
                                 write_ok(
                                     &writer,
                                     req_id,
@@ -800,8 +813,11 @@ where
                                 if session == chat.id {
                                     chat = Chat::new(&project_id);
                                     checkpoints.clear();
+                                    redo_checkpoints.clear();
                                     sessions.file_tracker().clear();
-                                    *metrics_state.lock().unwrap() = (None, TurnMetrics::default());
+                                    sessions.clear_session_approvals();
+                                    *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        (None, TurnMetrics::default());
                                 }
                                 write_ok(
                                     &writer,
@@ -914,9 +930,12 @@ where
                             checkpoints.retain(|c| c.turn_message_index < target);
                         }
                         if let Some(err) = restore_err {
+                            // Persist remaining checkpoints so disk stays consistent with partial restore.
+                            let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
                             write_err(&writer, req_id, err);
                             continue;
                         }
+                        redo_checkpoints.clear();
                         chat.messages.truncate(target);
                         if chat
                             .compaction
@@ -1031,8 +1050,14 @@ where
 
                     RpcCommand::SetApprovals { policy } => {
                         match policy.trim().to_ascii_lowercase().as_str() {
-                            "commands" => cfg.approvals = ApprovalPolicy::Commands,
-                            "everything" => cfg.approvals = ApprovalPolicy::Everything,
+                            "commands" => {
+                                cfg.approvals = ApprovalPolicy::Commands;
+                                sessions.set_auto_allow_session(false);
+                            }
+                            "everything" => {
+                                cfg.approvals = ApprovalPolicy::Everything;
+                                sessions.set_auto_allow_session(false);
+                            }
                             "never" => cfg.approvals = ApprovalPolicy::Never,
                             other => {
                                 write_err(
@@ -1242,6 +1267,7 @@ where
                     RpcCommand::Quit => {
                         sessions.stop_all();
                         write_ok(&writer, req_id, json!({"quitting": true}));
+                        event_pump.abort();
                         break;
                     }
                 }
@@ -1250,7 +1276,7 @@ where
     }
 
     drop(event_log);
-    let _ = event_pump.await;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), event_pump).await;
     Ok(())
 }
 
@@ -1333,6 +1359,28 @@ fn spawn_rpc_turn(
     });
 
     tokio::spawn(async move {
+        struct RpcTurnGuard {
+            sessions: Arc<SessionManager>,
+            chat_id: String,
+            internal_tx: Option<mpsc::UnboundedSender<InternalEvent>>,
+        }
+        impl Drop for RpcTurnGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.internal_tx.take() {
+                    self.sessions.end_turn(&self.chat_id);
+                    let _ = tx.send(InternalEvent::TurnFinished {
+                        chat_id: self.chat_id.clone(),
+                        error: Some("internal error: turn task panicked".into()),
+                        checkpoint: None,
+                    });
+                }
+            }
+        }
+        let mut guard = RpcTurnGuard {
+            sessions: sessions.clone(),
+            chat_id: chat_id.clone(),
+            internal_tx: Some(internal_tx.clone()),
+        };
         let sink: Arc<dyn EventSink> = event_log;
         let res = run_turn(
             &sessions,
@@ -1345,6 +1393,7 @@ fn spawn_rpc_turn(
         )
         .await;
         sessions.end_turn(&chat_id);
+        guard.internal_tx = None;
         let _ = internal_tx.send(InternalEvent::TurnFinished {
             chat_id,
             error: res.err().map(|e| format!("{e:#}")),

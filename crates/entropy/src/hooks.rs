@@ -335,17 +335,14 @@ pub fn resolve_post_edit_check(configured: Option<&str>, workspace_root: &Path) 
 fn render_hook_command(hook: &HookConfig, tool_name: Option<&str>, path: Option<&str>) -> String {
     let tool = tool_name.unwrap_or("");
     let path_str = path.unwrap_or("");
-    let body = hook
-        .command
-        .replace("{{tool}}", &shell_single_quote(tool))
-        .replace("{{path}}", &shell_single_quote(path_str));
+    let body = interpolate_hook_template(&hook.command, tool, path_str);
     #[cfg(unix)]
     {
         format!(
-            "ENTROPY_HOOK_EVENT={} ENTROPY_TOOL_NAME={} ENTROPY_TOOL_PATH={} {}",
-            shell_single_quote(hook.event.label()),
-            shell_single_quote(tool),
-            shell_single_quote(path_str),
+            "export ENTROPY_HOOK_EVENT={} ENTROPY_TOOL_NAME={} ENTROPY_TOOL_PATH={}; {}",
+            crate::tools::shell_single_quote(hook.event.label()),
+            crate::tools::shell_single_quote(tool),
+            crate::tools::shell_single_quote(path_str),
             body
         )
     }
@@ -355,15 +352,33 @@ fn render_hook_command(hook: &HookConfig, tool_name: Option<&str>, path: Option<
     }
 }
 
-fn shell_single_quote(s: &str) -> String {
-    #[cfg(windows)]
-    {
-        format!("\"{}\"", s.replace('"', "\"\""))
+/// Single-pass `{{tool}}` / `{{path}}` substitution so a value containing `{{path}}` or `{{tool}}`
+/// is never re-scanned and cannot break out of shell quoting.
+fn interpolate_hook_template(template: &str, tool: &str, path: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let key = &after_open[..close];
+            match key {
+                "tool" => out.push_str(&crate::tools::shell_single_quote(tool)),
+                "path" => out.push_str(&crate::tools::shell_single_quote(path)),
+                other => {
+                    out.push_str("{{");
+                    out.push_str(other);
+                    out.push_str("}}");
+                }
+            }
+            rest = &after_open[close + 2..];
+        } else {
+            out.push_str(&rest[open..]);
+            return out;
+        }
     }
-    #[cfg(not(windows))]
-    {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
+    out.push_str(rest);
+    out
 }
 
 fn hook_tail(output: &str) -> String {

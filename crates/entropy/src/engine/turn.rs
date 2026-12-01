@@ -260,30 +260,34 @@ pub async fn run_turn(
 
         if effective_used >= budget.compact_threshold()
             && let Some(plan) = context::plan_compaction(chat, budget.keep_recent_tokens, 2)
-            && let Ok(summary) =
-                run_compaction_summary_with_plan(&client, &cfg.endpoint, chat, &plan, None).await
         {
-            chat.set_compaction_with_files(
-                plan.split_index,
-                summary,
-                plan.read_files,
-                plan.modified_files,
-            );
-            cfg.workspace.clear_read_cache();
-            if !sessions.is_deleted(&chat.id) {
-                cfg.store.save(chat)?;
+            let compact_res = tokio::select! {
+                r = run_compaction_summary_with_plan(&client, &cfg.endpoint, chat, &plan, None) => r,
+                _ = stopped.wait_for(|s| *s) => return Ok(()),
+            };
+            if let Ok(summary) = compact_res {
+                chat.set_compaction_with_files(
+                    plan.split_index,
+                    summary,
+                    plan.read_files,
+                    plan.modified_files,
+                );
+                cfg.workspace.clear_read_cache();
+                if !sessions.is_deleted(&chat.id) {
+                    cfg.store.save(chat)?;
+                }
+                active = context::active_messages_for_wire(chat, wire);
+                raw_sent_est = context::estimate_request_tokens(&system, &active, &tools);
+                est_now = calibrator.adjust(raw_sent_est);
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!(
+                        "Compacted earlier turns to keep context lean (~{}k → ~{}k tokens).",
+                        effective_used.div_ceil(1_000),
+                        est_now.div_ceil(1_000)
+                    ),
+                });
             }
-            active = context::active_messages_for_wire(chat, wire);
-            raw_sent_est = context::estimate_request_tokens(&system, &active, &tools);
-            est_now = calibrator.adjust(raw_sent_est);
-            sink.emit(HarnessEvent::Notice {
-                chat: chat.id.clone(),
-                text: format!(
-                    "Compacted earlier turns to keep context lean (~{}k → ~{}k tokens).",
-                    effective_used.div_ceil(1_000),
-                    est_now.div_ceil(1_000)
-                ),
-            });
         }
 
         sink.emit(HarnessEvent::Usage {
@@ -299,7 +303,8 @@ pub async fn run_turn(
 
         let llm_started = Instant::now();
         let reply = {
-            let mut overflow_recovered = false;
+            let mut overflow_pruned = false;
+            let mut overflow_compacted = false;
             loop {
                 let chat_id_for_delta = chat.id.clone();
                 let sink_for_delta = sink.clone();
@@ -340,87 +345,96 @@ pub async fn run_turn(
 
                 match result {
                     Ok(reply) => break reply,
-                    Err(err) if !overflow_recovered && crate::wire::is_context_overflow_error(&err) => {
-                        overflow_recovered = true;
+                    Err(err)
+                        if (!overflow_pruned || !overflow_compacted)
+                            && crate::wire::is_context_overflow_error(&err) =>
+                    {
                         // 1. Try aggressive Stage 1 pruning first (zero LLM calls).
-                        let pruned = context::emergency_prune_tool_outputs(
-                            &mut active,
-                            &mut chat.prune_state,
-                        );
-                        if pruned > 0 {
-                            cfg.workspace.clear_read_cache();
-                            if !sessions.is_deleted(&chat.id) {
-                                let _ = cfg.store.save(chat);
-                            }
-                            raw_sent_est =
-                                context::estimate_request_tokens(&system, &active, &tools);
-                            let est_recovered = calibrator.adjust(raw_sent_est);
-                            sink.emit(HarnessEvent::Usage {
-                                chat: chat.id.clone(),
-                                used: est_recovered,
-                                size: budget.context_window,
-                                prompt: est_recovered,
-                                completion: 0,
-                                cached: 0,
-                                cache_write: 0,
-                                estimated: true,
-                            });
-                            sink.emit(HarnessEvent::Notice {
-                                chat: chat.id.clone(),
-                                text: format!(
-                                    "Server context limit hit; pruned {pruned} older tool output{} and retrying…",
-                                    if pruned == 1 { "" } else { "s" }
-                                ),
-                            });
-                            continue;
-                        }
-                        // 2. Otherwise force an emergency Stage 2 compaction (with deterministic fallback).
-                        let emergency_keep = (budget.keep_recent_tokens / 2).max(1_500);
-                        if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
-                            let summary = match run_compaction_summary_with_plan(
-                                &client,
-                                &cfg.endpoint,
-                                chat,
-                                &plan,
-                                None,
-                            )
-                            .await
-                            {
-                                Ok(s) => s,
-                                Err(_) => context::fallback_extractive_summary(chat, plan.split_index),
-                            };
-                            chat.set_compaction_with_files(
-                                plan.split_index,
-                                summary,
-                                plan.read_files,
-                                plan.modified_files,
+                        if !overflow_pruned {
+                            overflow_pruned = true;
+                            let pruned = context::emergency_prune_tool_outputs(
+                                &mut active,
+                                &mut chat.prune_state,
                             );
-                            cfg.workspace.clear_read_cache();
-                            if !sessions.is_deleted(&chat.id) {
-                                let _ = cfg.store.save(chat);
+                            if pruned > 0 {
+                                cfg.workspace.clear_read_cache();
+                                if !sessions.is_deleted(&chat.id) {
+                                    let _ = cfg.store.save(chat);
+                                }
+                                raw_sent_est =
+                                    context::estimate_request_tokens(&system, &active, &tools);
+                                let est_recovered = calibrator.adjust(raw_sent_est);
+                                sink.emit(HarnessEvent::Usage {
+                                    chat: chat.id.clone(),
+                                    used: est_recovered,
+                                    size: budget.context_window,
+                                    prompt: est_recovered,
+                                    completion: 0,
+                                    cached: 0,
+                                    cache_write: 0,
+                                    estimated: true,
+                                });
+                                sink.emit(HarnessEvent::Notice {
+                                    chat: chat.id.clone(),
+                                    text: format!(
+                                        "Server context limit hit; pruned {pruned} older tool output{} and retrying…",
+                                        if pruned == 1 { "" } else { "s" }
+                                    ),
+                                });
+                                continue;
                             }
-                            active = context::active_messages_for_wire(chat, wire);
-                            raw_sent_est =
-                                context::estimate_request_tokens(&system, &active, &tools);
-                            let est_recovered = calibrator.adjust(raw_sent_est);
-                            sink.emit(HarnessEvent::Usage {
-                                chat: chat.id.clone(),
-                                used: est_recovered,
-                                size: budget.context_window,
-                                prompt: est_recovered,
-                                completion: 0,
-                                cached: 0,
-                                cache_write: 0,
-                                estimated: true,
-                            });
-                            sink.emit(HarnessEvent::Notice {
-                                chat: chat.id.clone(),
-                                text: format!(
-                                    "Server context limit hit; compacted earlier turns (~{}k tok) and retrying…",
-                                    est_recovered.div_ceil(1_000)
-                                ),
-                            });
-                            continue;
+                        }
+                        // 2. Otherwise escalate to emergency Stage 2 compaction (with deterministic fallback).
+                        if !overflow_compacted {
+                            overflow_compacted = true;
+                            let emergency_keep = (budget.keep_recent_tokens / 2).max(1_500);
+                            if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
+                                let summary = tokio::select! {
+                                    r = run_compaction_summary_with_plan(
+                                        &client,
+                                        &cfg.endpoint,
+                                        chat,
+                                        &plan,
+                                        None,
+                                    ) => match r {
+                                        Ok(s) => s,
+                                        Err(_) => context::fallback_extractive_summary(chat, plan.split_index),
+                                    },
+                                    _ = stopped.wait_for(|s| *s) => return Ok(()),
+                                };
+                                chat.set_compaction_with_files(
+                                    plan.split_index,
+                                    summary,
+                                    plan.read_files,
+                                    plan.modified_files,
+                                );
+                                cfg.workspace.clear_read_cache();
+                                if !sessions.is_deleted(&chat.id) {
+                                    let _ = cfg.store.save(chat);
+                                }
+                                active = context::active_messages_for_wire(chat, wire);
+                                raw_sent_est =
+                                    context::estimate_request_tokens(&system, &active, &tools);
+                                let est_recovered = calibrator.adjust(raw_sent_est);
+                                sink.emit(HarnessEvent::Usage {
+                                    chat: chat.id.clone(),
+                                    used: est_recovered,
+                                    size: budget.context_window,
+                                    prompt: est_recovered,
+                                    completion: 0,
+                                    cached: 0,
+                                    cache_write: 0,
+                                    estimated: true,
+                                });
+                                sink.emit(HarnessEvent::Notice {
+                                    chat: chat.id.clone(),
+                                    text: format!(
+                                        "Server context limit hit; compacted earlier turns (~{}k tok) and retrying…",
+                                        est_recovered.div_ceil(1_000)
+                                    ),
+                                });
+                                continue;
+                            }
                         }
                         return Err(err);
                     }
@@ -521,6 +535,7 @@ pub async fn run_turn(
                         );
                         if pruned > 0 {
                             last_reported_prompt_tokens = None;
+                            cfg.workspace.clear_read_cache();
                             if !sessions.is_deleted(&chat.id) {
                                 let _ = cfg.store.save(chat);
                             }
@@ -537,19 +552,20 @@ pub async fn run_turn(
                         if post_est >= budget.compact_threshold() {
                             let emergency_keep = (budget.keep_recent_tokens / 2).max(1_500);
                             if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
-                                let summary = match run_compaction_summary_with_plan(
-                                    &client,
-                                    &cfg.endpoint,
-                                    chat,
-                                    &plan,
-                                    None,
-                                )
-                                .await
-                                {
-                                    Ok(s) => s,
-                                    Err(_) => {
-                                        context::fallback_extractive_summary(chat, plan.split_index)
-                                    }
+                                let summary = tokio::select! {
+                                    r = run_compaction_summary_with_plan(
+                                        &client,
+                                        &cfg.endpoint,
+                                        chat,
+                                        &plan,
+                                        None,
+                                    ) => match r {
+                                        Ok(s) => s,
+                                        Err(_) => {
+                                            context::fallback_extractive_summary(chat, plan.split_index)
+                                        }
+                                    },
+                                    _ = stopped.wait_for(|s| *s) => return Ok(()),
                                 };
                                 chat.set_compaction_with_files(
                                     plan.split_index,
@@ -557,6 +573,7 @@ pub async fn run_turn(
                                     plan.read_files,
                                     plan.modified_files,
                                 );
+                                cfg.workspace.clear_read_cache();
                                 last_reported_prompt_tokens = None;
                                 if !sessions.is_deleted(&chat.id) {
                                     let _ = cfg.store.save(chat);

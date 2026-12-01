@@ -657,21 +657,20 @@ impl AppState {
         matches!(
             lower.as_str(),
             "help"
-                | "h"
                 | "?"
                 | "shortcuts"
                 | "keys"
+                | "keybindings"
                 | "plan"
                 | "build"
                 | "context"
                 | "ctx"
-                | "tokens"
                 | "model"
                 | "models"
-                | "m"
                 | "provider"
                 | "providers"
                 | "profile"
+                | "profiles"
                 | "connect"
                 | "approvals"
                 | "approve"
@@ -691,6 +690,7 @@ impl AppState {
                 | "find"
                 | "memory"
                 | "mem"
+                | "learn"
                 | "continue"
                 | "fork"
                 | "branch"
@@ -710,16 +710,13 @@ impl AppState {
                 | "thinking"
                 | "reasoning"
                 | "tools"
-                | "expand"
                 | "agents"
                 | "subagents"
                 | "undo"
+                | "redo"
                 | "rewind"
                 | "copy"
-                | "yank"
                 | "skills"
-                | "new-skill"
-                | "create-skill"
                 | "attach"
                 | "detach"
         ) || self.skills.iter().any(|s| s.name.eq_ignore_ascii_case(&lower))
@@ -1007,6 +1004,9 @@ impl AppState {
                 }
             }
             self.chat.messages.truncate(msg_idx);
+            self.chat.prune_state = Default::default();
+            self.redo_checkpoints.clear();
+            self.sessions.file_tracker().clear();
             self.emitted_message_count = self.emitted_message_count.min(msg_idx);
             if let Some(comp) = &self.chat.compaction
                 && comp.before_index > msg_idx
@@ -1031,6 +1031,8 @@ impl AppState {
                     self.chat = forked;
                     self.notices.clear();
                     self.checkpoints.clear();
+                    self.redo_checkpoints.clear();
+                    self.sessions.file_tracker().clear();
                     self.active_subagents.clear();
                     self.subagent_order.clear();
                     self.emitted_message_count = 0;
@@ -1341,6 +1343,8 @@ impl AppState {
                 self.notices.clear();
                 self.streaming_content.clear();
                 self.streaming_reasoning.clear();
+                self.live_tool_outputs.clear();
+                self.turn_started_at = None;
                 self.pending_approval = None;
                 self.active_subagents.clear();
                 self.subagent_order.clear();

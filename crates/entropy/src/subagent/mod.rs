@@ -508,6 +508,24 @@ pub async fn run_subagent_loop_with_capabilities(
     let mut has_usage = false;
     let mut est_cumulative_tokens: u64 = 0;
     let inline_cap = subagent_inline_output_cap(endpoint.context_window);
+    let mut saved_patch_path: Option<std::path::PathBuf> = None;
+    let deadline = sub_budget
+        .max_duration
+        .map(|d| tokio::time::Instant::now() + d);
+
+    // Combine parent and subagent cancel signals into a single receiver passed to child tools
+    // so parent cancellation cleanly notifies `CommandRunner` and `LspManager` instead of abruptly
+    // dropping futures mid-flight.
+    let (tool_cancel_tx, tool_cancel_rx) =
+        watch::channel(*parent_cancel.borrow() || *subagent_cancel.borrow());
+    let mut p_fwd = parent_cancel.clone();
+    let mut s_fwd = subagent_cancel.clone();
+    let cancel_fwd_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = wait_cancelled(&mut p_fwd) => { let _ = tool_cancel_tx.send(true); }
+            _ = wait_cancelled(&mut s_fwd) => { let _ = tool_cancel_tx.send(true); }
+        }
+    });
 
     let outcome: anyhow::Result<SubagentOutcome> = async {
         let mut worktree: Option<EphemeralWorktree> = None;
@@ -621,9 +639,13 @@ pub async fn run_subagent_loop_with_capabilities(
                         r = stream_subagent_reply(&req.id, &client, endpoint, &system_text, &active, &tools, observer) => r,
                         _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                         _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                        _ = wait_deadline(deadline) => {
+                            stop_reason = BudgetStopReason::TimeBudget;
+                            break None;
+                        }
                     };
                     match step_res {
-                        Ok(r) => break r,
+                        Ok(r) => break Some(r),
                         Err(err)
                             if !overflow_retried && crate::wire::is_context_overflow_error(&err) =>
                         {
@@ -638,6 +660,9 @@ pub async fn run_subagent_loop_with_capabilities(
                         Err(err) => return Err(err),
                     }
                 }
+            };
+            let Some(reply) = reply else {
+                break;
             };
             record_usage(
                 &req.id,
@@ -675,13 +700,20 @@ pub async fn run_subagent_loop_with_capabilities(
             );
 
             if reply.calls.is_empty() {
-                let final_text =
-                    finalize_worktree_summary(reply.content.trim().to_string(), worktree.as_ref(), &req.id)
-                        .await;
+                let (final_text, patch) = finalize_worktree_summary(
+                    reply.content.trim().to_string(),
+                    worktree.as_ref(),
+                    &req.id,
+                )
+                .await;
+                saved_patch_path = patch;
                 return Ok(SubagentOutcome::Completed(final_text));
             }
 
-            if *parent_cancel.borrow() || *subagent_cancel.borrow() {
+            if *parent_cancel.borrow() {
+                return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
+            }
+            if *subagent_cancel.borrow() {
                 return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
             }
 
@@ -704,7 +736,7 @@ pub async fn run_subagent_loop_with_capabilities(
             let outputs: Vec<String> = if all_readonly {
                 let futs = reply.calls.iter().map(|sub_call| {
                     let ws_ref = &workspace;
-                    let cancel_rx = subagent_cancel.clone();
+                    let cancel_rx = tool_cancel_rx.clone();
                     async move {
                         ws_ref
                             .run_streaming_for_call(
@@ -722,12 +754,19 @@ pub async fn run_subagent_loop_with_capabilities(
                     res = join_all(futs) => res,
                     _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                     _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                    _ = wait_deadline(deadline) => {
+                        stop_reason = BudgetStopReason::TimeBudget;
+                        reply.calls.iter().map(|_| "Error: Sub-agent wall-clock budget reached.".to_string()).collect()
+                    }
                 }
             } else {
                 // Mutating or shell calls run sequentially with destructive-command denylist enforcement.
                 let mut seq_out = Vec::with_capacity(reply.calls.len());
                 for sub_call in &reply.calls {
-                    if *parent_cancel.borrow() || *subagent_cancel.borrow() {
+                    if *parent_cancel.borrow() {
+                        return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
+                    }
+                    if *subagent_cancel.borrow() {
                         return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
                     }
                     if sub_call.name == "bash" {
@@ -743,11 +782,15 @@ pub async fn run_subagent_loop_with_capabilities(
                             &sub_call.name,
                             &sub_call.arguments,
                             Some(inline_cap),
-                            subagent_cancel.clone(),
+                            tool_cancel_rx.clone(),
                             None,
                         ) => r,
                         _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                         _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                        _ = wait_deadline(deadline) => {
+                            stop_reason = BudgetStopReason::TimeBudget;
+                            "Error: Sub-agent wall-clock budget reached.".to_string()
+                        }
                     };
                     seq_out.push(res);
                 }
@@ -755,11 +798,7 @@ pub async fn run_subagent_loop_with_capabilities(
             };
 
             let total_calls = reply.calls.len();
-            let used_tokens = if has_usage && cumulative_usage.total_tokens > 0 {
-                cumulative_usage.total_tokens
-            } else {
-                est_cumulative_tokens
-            };
+            let used_tokens = est_cumulative_tokens.max(cumulative_usage.total_tokens);
             let elapsed = started_at.elapsed();
             let hit_token_budget = sub_budget
                 .max_tokens
@@ -837,7 +876,10 @@ pub async fn run_subagent_loop_with_capabilities(
         }
 
         // Graceful budget-limit synthesis: make 1 final no-tools request summarizing gathered findings.
-        if *parent_cancel.borrow() || *subagent_cancel.borrow() {
+        if *parent_cancel.borrow() {
+            return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
+        }
+        if *subagent_cancel.borrow() {
             return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
         }
         let limit_label = match stop_reason {
@@ -882,24 +924,26 @@ pub async fn run_subagent_loop_with_capabilities(
                             continue;
                         }
                         if worktree.is_some() {
-                            let salvaged = finalize_worktree_summary(
+                            let (salvaged, patch) = finalize_worktree_summary(
                                 format!("Sub-agent synthesis failed ({err}), but worktree edits were saved:"),
                                 worktree.as_ref(),
                                 &req.id,
                             )
                             .await;
+                            saved_patch_path = patch;
                             return Ok(SubagentOutcome::Completed(salvaged));
                         }
                         return Err(err);
                     }
                     Err(err) => {
                         if worktree.is_some() {
-                            let salvaged = finalize_worktree_summary(
+                            let (salvaged, patch) = finalize_worktree_summary(
                                 format!("Sub-agent synthesis failed ({err}), but worktree edits were saved:"),
                                 worktree.as_ref(),
                                 &req.id,
                             )
                             .await;
+                            saved_patch_path = patch;
                             return Ok(SubagentOutcome::Completed(salvaged));
                         }
                         return Err(err);
@@ -930,16 +974,19 @@ pub async fn run_subagent_loop_with_capabilities(
         } else {
             summary
         };
-        let final_text = finalize_worktree_summary(base_summary, worktree.as_ref(), &req.id).await;
+        let (final_text, patch) =
+            finalize_worktree_summary(base_summary, worktree.as_ref(), &req.id).await;
+        saved_patch_path = patch;
         Ok(SubagentOutcome::Completed(final_text))
     }
     .await;
 
+    cancel_fwd_task.abort();
     let final_usage = has_usage.then_some(cumulative_usage);
 
     match outcome {
         Ok(SubagentOutcome::Completed(text)) => {
-            if let Some(patch) = extract_worktree_patch_path(&text)
+            if let Some(patch) = saved_patch_path
                 && let Some(chat) = child_chat.as_mut()
                 && let Some(meta) = chat.subagent.as_mut()
             {
@@ -1193,19 +1240,27 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+async fn wait_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn finalize_worktree_summary(
     mut summary: String,
     worktree: Option<&EphemeralWorktree>,
     call_id: &str,
-) -> String {
+) -> (String, Option<std::path::PathBuf>) {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static PATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
     let Some(wt) = worktree else {
-        return summary;
+        return (summary, None);
     };
+    let mut saved_patch: Option<std::path::PathBuf> = None;
     match wt.collect_changes().await {
         Ok(changes) if !changes.is_empty() => {
             let safe_id: String = call_id
@@ -1237,11 +1292,13 @@ async fn finalize_worktree_summary(
             };
             let saved_note = if written {
                 let canon = std::fs::canonicalize(&patch_path).unwrap_or(patch_path);
-                format!(
+                let note = format!(
                     "\nPatch saved to `{}` (apply with `git apply {}` or inspect with `read`).",
                     canon.display(),
                     canon.display()
-                )
+                );
+                saved_patch = Some(canon);
+                note
             } else {
                 String::new()
             };
@@ -1273,13 +1330,14 @@ async fn finalize_worktree_summary(
             summary.push_str(&format!("\n\n[Worktree diff error: {e:#}]"));
         }
     }
-    summary
+    (summary, saved_patch)
 }
 
 /// Extracts the saved unified-diff patch path from a completed `worktree` sub-agent summary.
+/// Uses `rfind` so the harness-appended footer wins over any marker in model prose.
 pub fn extract_worktree_patch_path(summary: &str) -> Option<std::path::PathBuf> {
     const MARKER: &str = "Patch saved to `";
-    let start = summary.find(MARKER)? + MARKER.len();
+    let start = summary.rfind(MARKER)? + MARKER.len();
     let rest = &summary[start..];
     let end = rest.find('`')?;
     let raw = rest[..end].trim();
@@ -1301,17 +1359,24 @@ pub struct WorktreePatchInfo {
 }
 
 /// Returns `true` if `path` points to an Entropy-managed temp worktree patch file
-/// (`<temp_dir>/entropy-out-wt-*.txt`).
+/// (`<temp_dir>/entropy-out-wt-*.txt`) and is not a symlink.
 pub fn is_worktree_patch_file(path: &std::path::Path) -> bool {
     let Ok(tmp_dir) = std::fs::canonicalize(std::env::temp_dir()) else {
         return false;
     };
-    let candidate = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if candidate.parent() != Some(tmp_dir.as_path()) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
         return false;
     }
-    candidate
-        .file_name()
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let parent_canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    if parent_canon != tmp_dir {
+        return false;
+    }
+    path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name.starts_with("entropy-out-wt-") && name.ends_with(".txt"))
 }

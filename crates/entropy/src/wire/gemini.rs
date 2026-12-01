@@ -331,19 +331,7 @@ pub fn consume_gemini_sse(
     reply: &mut StreamReply,
     calls: &mut Vec<ToolCall>,
 ) -> anyhow::Result<()> {
-    let event = String::from_utf8_lossy(raw);
-    for data in event
-        .lines()
-        .filter_map(|l| l.strip_prefix("data:"))
-        .map(str::trim)
-    {
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        let chunk: Value = match serde_json::from_str(data) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
+    for chunk in super::extract_sse_json_values(raw) {
         if let Some(err) = chunk.get("error").filter(|v| !v.is_null()) {
             let msg = err["message"]
                 .as_str()

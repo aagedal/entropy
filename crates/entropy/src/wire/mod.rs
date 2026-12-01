@@ -308,6 +308,14 @@ pub async fn stream_chat_with_cache(
         tools,
         endpoint.reasoning_effort,
     );
+    // `chat_template_kwargs` is a local-server extension (llama.cpp / vLLM / SGLang); strict cloud
+    // OpenAI-compatible APIs reject unknown top-level parameters with HTTP 400.
+    if wire == WireProtocol::OpenAiCompletions
+        && !crate::models::is_local_url(&endpoint.completions_url)
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.remove("chat_template_kwargs");
+    }
     apply_cache_hints(&mut body, endpoint, wire, cache_hint);
     let response =
         send_request_with_retry(client, endpoint, wire, &body, true, options, on_retry).await?;
@@ -410,7 +418,9 @@ pub async fn stream_chat_with_cache(
             if !(truncated && i == last_call_idx) {
                 call.arguments = "{}".to_string();
             }
-        } else {
+        } else if !(truncated && i == last_call_idx) {
+            // Do not synthesize closing braces onto a truncated final tool call; leave invalid
+            // truncated JSON intact so `is_truncated_tool_call` asks the model to retry cleanly.
             call.arguments = repair_tool_arguments(&call.arguments);
         }
     }
@@ -928,6 +938,37 @@ pub fn extract_text_response(wire: WireProtocol, payload: &Value) -> String {
     }
 }
 
+
+/// Decodes JSON payload(s) from one `\n\n`-delimited SSE event block.
+/// Joins multiple `data:` lines with `\n` per the SSE specification first; if that isn't a single
+/// JSON value (e.g. a server packed multiple JSON objects on consecutive `data:` lines), falls
+/// back to parsing each `data:` line individually.
+pub(crate) fn extract_sse_json_values(raw: &[u8]) -> Vec<Value> {
+    let event = String::from_utf8_lossy(raw);
+    let data_lines: Vec<&str> = event
+        .lines()
+        .filter_map(|l| l.trim_end_matches('\r').strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && *d != "[DONE]")
+        .collect();
+    if data_lines.is_empty() {
+        return Vec::new();
+    }
+    if data_lines.len() == 1 {
+        return serde_json::from_str::<Value>(data_lines[0])
+            .ok()
+            .into_iter()
+            .collect();
+    }
+    let joined = data_lines.join("\n");
+    if let Ok(val) = serde_json::from_str::<Value>(&joined) {
+        return vec![val];
+    }
+    data_lines
+        .into_iter()
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .collect()
+}
 
 /// Generates a globally unique synthetic tool-call ID when a model omits `id` (e.g. Gemini
 /// `functionCall` or local text-extracted tool calls), preventing cross-turn ID collisions in

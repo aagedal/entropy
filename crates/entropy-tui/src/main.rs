@@ -363,7 +363,8 @@ async fn main() -> anyhow::Result<()> {
             config,
             approvals,
             sandbox,
-            capabilities: effective_capabilities,
+            capabilities: base_capabilities,
+            start_in_plan_mode: cli.plan,
             initial_chat,
             max_steps,
             include_deltas: true,
@@ -631,12 +632,61 @@ async fn run_tui(
     initial_images: Vec<ImageAttachment>,
     inline_mode: bool,
 ) -> anyhow::Result<()> {
+    struct TerminalGuard {
+        inline_mode: bool,
+        entered_alt: bool,
+        enabled_paste: bool,
+        active: bool,
+    }
+    impl TerminalGuard {
+        fn restore_raw(inline_mode: bool, entered_alt: bool, enabled_paste: bool) {
+            let _ = disable_raw_mode();
+            let mut out = io::stdout();
+            if inline_mode {
+                if enabled_paste {
+                    let _ = execute!(out, DisableBracketedPaste);
+                }
+            } else if entered_alt {
+                let _ = execute!(
+                    out,
+                    LeaveAlternateScreen,
+                    DisableMouseCapture,
+                    DisableBracketedPaste
+                );
+            }
+            let _ = execute!(out, crossterm::cursor::Show);
+        }
+    }
+    impl Drop for TerminalGuard {
+        fn drop(&mut self) {
+            if self.active {
+                Self::restore_raw(self.inline_mode, self.entered_alt, self.enabled_paste);
+                self.active = false;
+            }
+        }
+    }
+
+    // Install a panic hook so terminal raw mode / alternate screen is restored even on panic.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        TerminalGuard::restore_raw(inline_mode, !inline_mode, true);
+        prev_hook(info);
+    }));
+
     enable_raw_mode()?;
+    let mut term_guard = TerminalGuard {
+        inline_mode,
+        entered_alt: false,
+        enabled_paste: false,
+        active: true,
+    };
+
     let mut stdout = io::stdout();
     let mut terminal = if inline_mode {
         let (_, rows) = crossterm::terminal::size().unwrap_or((100, 28));
         let inline_h = rows.saturating_sub(4).clamp(10, 18);
         execute!(stdout, EnableBracketedPaste)?;
+        term_guard.enabled_paste = true;
         let backend = CrosstermBackend::new(stdout);
         Terminal::with_options(
             backend,
@@ -651,6 +701,8 @@ async fn run_tui(
             EnableMouseCapture,
             EnableBracketedPaste
         )?;
+        term_guard.entered_alt = true;
+        term_guard.enabled_paste = true;
         let backend = CrosstermBackend::new(stdout);
         Terminal::new(backend)?
     };
@@ -668,9 +720,10 @@ async fn run_tui(
     app_state.pending_images = initial_images;
     app_state.inline_mode = inline_mode;
 
-    // Ensure terminal is always restored even on error.
+    // Ensure terminal is always restored even on error or panic.
     let result = tui_event_loop(&mut terminal, app_state, initial_spec).await;
 
+    term_guard.active = false;
     disable_raw_mode()?;
     if inline_mode {
         execute!(terminal.backend_mut(), DisableBracketedPaste)?;
@@ -908,15 +961,18 @@ fn enter_raw_scrollback_view(
 
     enable_raw_mode()?;
     loop {
-        if let Ok(Event::Key(key)) = crossterm::event::read()
-            && key.kind == KeyEventKind::Press
-        {
-            let exit = matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
-                || matches!(match_alt_shortcut(key), Some(AltShortcut::RawScrollback))
-                || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'));
-            if exit {
-                break;
+        match crossterm::event::read() {
+            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                let exit = matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
+                    || matches!(match_alt_shortcut(key), Some(AltShortcut::RawScrollback))
+                    || (key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('c'));
+                if exit {
+                    break;
+                }
             }
+            Ok(_) => {}
+            Err(_) => break,
         }
     }
 
@@ -1234,7 +1290,14 @@ pub(crate) fn submit_user_message(
     text: String,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
-    if state.busy && state.steer_running_turn(&text) {
+    if state.busy {
+        if state.steer_running_turn(&text) {
+            return;
+        }
+        state.push_notice(
+            "An operation is already running on this chat — press Esc to cancel or wait a moment.",
+            false,
+        );
         return;
     }
 

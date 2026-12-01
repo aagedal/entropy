@@ -76,17 +76,25 @@ pub fn apply_multi_edit(display_path: &str, text: &str, specs: &[EditSpec]) -> R
     }
     let mut current = text.to_string();
     let mut total = 0usize;
-    let mut last_strategy = MatchStrategy::Exact;
+    let mut worst_strategy = MatchStrategy::Exact;
+    let rank = |s: MatchStrategy| match s {
+        MatchStrategy::Exact => 0,
+        MatchStrategy::IndentationNormalized => 1,
+        MatchStrategy::LineTrimmed => 2,
+        MatchStrategy::BlockAnchor => 3,
+    };
     for (idx, spec) in specs.iter().enumerate() {
         let (next, count, strat) =
             replace_one(display_path, &current, &spec.old_string, &spec.new_string, spec.replace_all)
                 .map_err(|e| format!("edit #{}: {e}", idx + 1))?;
         current = next;
         total += count;
-        last_strategy = strat;
+        if rank(strat) > rank(worst_strategy) {
+            worst_strategy = strat;
+        }
     }
     let diff = unified_diff(display_path, text, &current, 3, 160);
-    Ok(EditOutcome { updated: current, replacements: total, strategy: last_strategy, diff })
+    Ok(EditOutcome { updated: current, replacements: total, strategy: worst_strategy, diff })
 }
 
 fn replace_one(
@@ -135,7 +143,7 @@ fn replace_one(
     }
 
     // 2. Indentation-normalized match (preserves target file indentation on replacement!).
-    let indent_matches = find_indentation_matches(text, &line_spans, &old_lines);
+    let indent_matches = find_indentation_matches(text, &line_spans, &old_lines, !replace_all);
     if !indent_matches.is_empty() {
         if indent_matches.len() > 1 && !replace_all {
             return Err(format!(
@@ -149,7 +157,7 @@ fn replace_one(
     }
 
     // 3. Line-trimmed match (handles trailing spaces or inconsistent leading spaces).
-    let trimmed_matches = find_trimmed_matches(text, &line_spans, &old_lines);
+    let trimmed_matches = find_trimmed_matches(text, &line_spans, &old_lines, !replace_all);
     if !trimmed_matches.is_empty() {
         if trimmed_matches.len() > 1 && !replace_all {
             return Err(format!(
@@ -215,13 +223,12 @@ fn split_line_spans(text: &str) -> Vec<LineSpan> {
     spans
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct MatchedSpan {
     byte_start: usize,
     byte_end: usize,
-    first_line_indent_len: usize,
-    /// Common leading indent prefix from the matched block in the file.
-    first_line_start: usize,
+    /// Common leading indent prefix from the matched non-blank lines in the file.
+    file_indent: String,
 }
 
 fn common_indent<'a>(lines: impl Iterator<Item = &'a str>) -> &'a str {
@@ -249,7 +256,12 @@ fn strip_indent<'a>(line: &'a str, indent: &str) -> &'a str {
     line.strip_prefix(indent).unwrap_or(line)
 }
 
-fn find_indentation_matches(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> Vec<MatchedSpan> {
+fn find_indentation_matches(
+    text: &str,
+    spans: &[LineSpan],
+    old_lines: &[&str],
+    detect_overlaps: bool,
+) -> Vec<MatchedSpan> {
     let n = old_lines.len();
     if n == 0 || spans.len() < n {
         return Vec::new();
@@ -272,10 +284,9 @@ fn find_indentation_matches(text: &str, spans: &[LineSpan], old_lines: &[&str]) 
             out.push(MatchedSpan {
                 byte_start: spans[i].start,
                 byte_end: spans[i + n - 1].content_end,
-                first_line_indent_len: file_indent.len(),
-                first_line_start: spans[i].start,
+                file_indent: file_indent.to_string(),
             });
-            i += n;
+            i += if detect_overlaps { 1 } else { n };
         } else {
             i += 1;
         }
@@ -283,7 +294,12 @@ fn find_indentation_matches(text: &str, spans: &[LineSpan], old_lines: &[&str]) 
     out
 }
 
-fn find_trimmed_matches(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> Vec<MatchedSpan> {
+fn find_trimmed_matches(
+    text: &str,
+    spans: &[LineSpan],
+    old_lines: &[&str],
+    detect_overlaps: bool,
+) -> Vec<MatchedSpan> {
     let n = old_lines.len();
     if n == 0 || spans.len() < n {
         return Vec::new();
@@ -299,10 +315,9 @@ fn find_trimmed_matches(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> V
             out.push(MatchedSpan {
                 byte_start: spans[i].start,
                 byte_end: spans[i + n - 1].content_end,
-                first_line_indent_len: file_indent.len(),
-                first_line_start: spans[i].start,
+                file_indent: file_indent.to_string(),
             });
-            i += n;
+            i += if detect_overlaps { 1 } else { n };
         } else {
             i += 1;
         }
@@ -346,15 +361,14 @@ fn find_unique_block_anchor(text: &str, spans: &[LineSpan], old_lines: &[&str]) 
                 MatchedSpan {
                     byte_start: spans[i].start,
                     byte_end: spans[i + n - 1].content_end,
-                    first_line_indent_len: file_indent.len(),
-                    first_line_start: spans[i].start,
+                    file_indent: file_indent.to_string(),
                 },
             ));
         }
     }
 
     if candidates.len() == 1 {
-        Some(candidates[0].2)
+        Some(candidates.into_iter().next().unwrap().2)
     } else {
         None
     }
@@ -378,7 +392,7 @@ fn apply_indented_spans(
     for m in matches {
         out.push_str(&text[cursor..m.byte_start]);
         // Re-indent `new_norm` from `old_indent` to the file's matched common indent.
-        let file_indent = &text[m.first_line_start..m.first_line_start + m.first_line_indent_len];
+        let file_indent = m.file_indent.as_str();
         let mut rendered = Vec::with_capacity(new_lines.len());
         for line in &new_lines {
             if line.trim().is_empty() {
@@ -392,7 +406,11 @@ fn apply_indented_spans(
         if new_has_trailing_nl && !old_has_trailing_nl {
             out.push_str(eol);
         }
-        cursor = m.byte_end;
+        let mut end = m.byte_end;
+        if new_norm.is_empty() && old_has_trailing_nl && text[end..].starts_with(eol) {
+            end += eol.len();
+        }
+        cursor = end;
     }
     out.push_str(&text[cursor..]);
     out
@@ -403,12 +421,19 @@ fn token_similarity(a: &str, b: &str) -> f32 {
         return 1.0;
     }
     let a_toks: Vec<&str> = a.split_whitespace().collect();
-    let b_toks: Vec<&str> = b.split_whitespace().collect();
+    let mut b_toks: Vec<&str> = b.split_whitespace().collect();
     if a_toks.is_empty() || b_toks.is_empty() {
         return 0.0;
     }
-    let common = a_toks.iter().filter(|t| b_toks.contains(t)).count();
-    (2.0 * common as f32) / (a_toks.len() + b_toks.len()) as f32
+    let total = a_toks.len() + b_toks.len();
+    let mut common = 0usize;
+    for tok in &a_toks {
+        if let Some(pos) = b_toks.iter().position(|t| t == tok) {
+            b_toks.swap_remove(pos);
+            common += 1;
+        }
+    }
+    (2.0 * common as f32) / total as f32
 }
 
 /// Finds the closest line window in `text` to `old_lines` to give the model a concise hint.
@@ -648,5 +673,22 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("Closest lines"), "{err}");
         assert!(err.contains("let count = 42;"), "{err}");
+    }
+
+    #[test]
+    fn indentation_normalized_handles_blank_and_unicode_ws_first_line() {
+        // Leading empty line followed by 4-space indented line must not corrupt file or panic.
+        let src = "\n    let x = 1;\n    let y = 2;\n";
+        let old = "\nlet x = 1;\nlet y = 2;";
+        let new = "\nlet x = 10;\nlet y = 20;";
+        let out = apply_edit("src/lib.rs", src, old, new, false).unwrap();
+        assert_eq!(out.updated, "\n    let x = 10;\n    let y = 20;\n");
+
+        // Leading Unicode whitespace (`\u{3000}` is 3 UTF-8 bytes) with 2-space subsequent indent must not panic.
+        let src_u = "\u{3000}\n  let a = 1;\n";
+        let old_u = "\nlet a = 1;";
+        let new_u = "\nlet a = 2;";
+        let out_u = apply_edit("src/lib.rs", src_u, old_u, new_u, false).unwrap();
+        assert_eq!(out_u.updated, "\n  let a = 2;\n");
     }
 }

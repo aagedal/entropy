@@ -315,7 +315,10 @@ impl EventSink for AcpEventSink {
                                     sessions.allow_command_prefix(prefix);
                                 }
                             } else {
-                                sessions.allow_tool(name);
+                                let key = entropy::session_tool_approval_key(&name, &arguments);
+                                if !key.is_empty() {
+                                    sessions.allow_tool(key);
+                                }
                             }
                         }
                         sessions.answer(&chat, &call, allow);
@@ -498,6 +501,29 @@ pub(super) fn build_acp_diff_content(cwd: &Path, name: &str, args: &Value) -> Op
         let p = PathBuf::from(raw_path);
         if p.is_absolute() { p } else { cwd.join(p) }
     };
+    // Enforce workspace containment before reading disk so a prompt-injected tool call targeting
+    // `/etc/passwd` or `~/.ssh/id_rsa` can never exfiltrate file contents in a permission preview.
+    let ws_canon = std::fs::canonicalize(cwd).ok()?;
+    let target_inside_ws = if let Ok(canon) = std::fs::canonicalize(&resolved) {
+        canon.starts_with(&ws_canon)
+    } else {
+        // Non-existent file (e.g. `write` creating a new file): verify nearest existing ancestor
+        // stays inside `ws_canon` and there is no `..` escape.
+        let mut ancestor = resolved.clone();
+        while !ancestor.exists() {
+            if !ancestor.pop() {
+                break;
+            }
+        }
+        let has_parent_dir = Path::new(raw_path)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        !has_parent_dir
+            && std::fs::canonicalize(&ancestor).is_ok_and(|c| c.starts_with(&ws_canon))
+    };
+    if !target_inside_ws {
+        return None;
+    }
     let existing = std::fs::metadata(&resolved)
         .ok()
         .filter(|m| m.is_file() && m.len() <= MAX_DIFF_PREVIEW_BYTES)

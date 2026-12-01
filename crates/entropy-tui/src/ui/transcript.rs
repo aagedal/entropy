@@ -52,9 +52,14 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
         state.scroll_from_bottom.min(max_scroll)
     };
     let scroll_top = max_scroll.saturating_sub(clamped_from_bottom);
+    let end = (scroll_top + visible).min(total_lines);
+    let visible_lines: Vec<Line<'static>> = lines
+        .into_iter()
+        .skip(scroll_top)
+        .take(end.saturating_sub(scroll_top))
+        .collect();
 
-    let paragraph = Paragraph::new(lines)
-        .scroll((scroll_top.min(u16::MAX as usize) as u16, 0));
+    let paragraph = Paragraph::new(visible_lines);
     frame.render_widget(paragraph, inner);
 
     if max_scroll > 0 && inner.width > 2 && inner.height > 2 {
@@ -196,6 +201,10 @@ fn build_transcript_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
     };
     if start_idx == 0 {
         push_notices_at(&mut out, state, 0, width, bot_max_box);
+    } else if start_idx == state.chat.messages.len() {
+        // In `--inline` mode, flushed messages are already in scrollback, so render any notices
+        // attached after the latest flushed message instead of dropping them.
+        push_notices_at(&mut out, state, start_idx, width, bot_max_box);
     }
 
     for (idx, msg) in state.chat.messages.iter().enumerate().skip(start_idx) {

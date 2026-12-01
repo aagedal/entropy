@@ -436,14 +436,26 @@ impl EntropyConfig {
 
     /// Loads and merges global `~/.config/entropy/config.toml` and optional `<workspace>/.entropy/config.toml`.
     pub fn load(workspace_root: Option<&Path>) -> Self {
-        let mut merged = Self::global_path()
-            .and_then(|p| Self::load_file(&p).ok())
-            .unwrap_or_default();
+        let mut merged = match Self::global_path() {
+            Some(p) if p.exists() => match Self::load_file(&p) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    tracing::warn!(path = %p.display(), error = %err, "failed to parse global config.toml; using defaults");
+                    Self::default()
+                }
+            },
+            _ => Self::default(),
+        };
 
         if let Some(root) = workspace_root {
             let proj_path = root.join(".entropy").join("config.toml");
-            if let Ok(proj) = Self::load_file(&proj_path) {
-                merged.merge(proj);
+            if proj_path.exists() {
+                match Self::load_file(&proj_path) {
+                    Ok(proj) => merged.merge(proj),
+                    Err(err) => {
+                        tracing::warn!(path = %proj_path.display(), error = %err, "failed to parse project .entropy/config.toml; ignoring");
+                    }
+                }
             }
         }
         merged
@@ -456,12 +468,41 @@ impl EntropyConfig {
     }
 
     pub fn save_file(&self, path: &Path) -> anyhow::Result<()> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
         let content = toml::to_string_pretty(self).context("serializing config.toml")?;
-        std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.tmp.{}.{seq}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .with_context(|| format!("creating temp config {}", tmp.display()))?;
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("saving {}", path.display()));
+        }
         Ok(())
     }
 
@@ -759,6 +800,7 @@ impl EntropyConfig {
             model,
             context_window,
             reasoning_effort,
+            wire: resolved.wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
         })
     }
 }
@@ -768,6 +810,10 @@ fn apply_preset(out: &mut ResolvedEndpointConfig, preset: &crate::models::Provid
     out.wire = Some(preset.wire);
     out.label = Some(preset.label.to_string());
     out.base_url = Some(preset.base_url.to_string());
+    // Always clear any prior provider's credentials before applying the new preset so keys
+    // never leak across providers.
+    out.api_key = None;
+    out.api_key_env = None;
     if let Some(env_name) = preset.api_key_env {
         out.api_key_env = Some(env_name.to_string());
         if let Ok(val) = std::env::var(env_name)
@@ -938,6 +984,7 @@ command = "rustfmt {{path}}"
             model: "claude-sonnet-4-5".into(),
             context_window: 200_000,
             reasoning_effort: ReasoningEffort::High,
+            wire: None,
         };
 
         // Default empty `[subagent]` returns None (inherit parent).

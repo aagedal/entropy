@@ -957,3 +957,43 @@ async fn acp_worktree_patches_list_apply_and_discard() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn acp_diff_preview_refuses_paths_outside_workspace() {
+    let base = std::env::temp_dir().join(format!("entropy-acp-diff-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let secret = base.join("secret.txt");
+    std::fs::write(&secret, "TOP_SECRET_OUTSIDE").unwrap();
+    std::fs::write(ws.join("inside.txt"), "hello\n").unwrap();
+
+    // Outside absolute path and relative `..` escape must return None.
+    assert!(
+        super::sink::build_acp_diff_content(
+            &ws,
+            "write",
+            &json!({ "path": secret.display().to_string(), "content": "x" }),
+        )
+        .is_none()
+    );
+    assert!(
+        super::sink::build_acp_diff_content(
+            &ws,
+            "write",
+            &json!({ "path": "../secret.txt", "content": "x" }),
+        )
+        .is_none()
+    );
+    // Inside workspace path still produces the diff preview.
+    let inside = super::sink::build_acp_diff_content(
+        &ws,
+        "write",
+        &json!({ "path": "inside.txt", "content": "world\n" }),
+    )
+    .expect("inside diff preview");
+    assert_eq!(inside["oldText"], "hello\n");
+    assert_eq!(inside["newText"], "world\n");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
