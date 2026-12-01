@@ -26,14 +26,16 @@ use crate::lsp::LspManager;
 use crate::models::is_local_url;
 use crate::sandbox::{SandboxMode, SandboxedShellRunner};
 use crate::tools::{
-    CommandRunner, LocalShellRunner, Workspace, WorkspaceFolder, clip, inline_output_cap,
-    offload_if_large,
+    CommandRunner, LocalShellRunner, Workspace, WorkspaceFolder, clip, offload_if_large,
+    subagent_inline_output_cap,
 };
 
-/// Maximum steps an isolated read-only sub-agent may take before summarizing.
+/// Maximum steps an isolated cloud sub-agent may take before summarizing.
 pub const MAX_SUBAGENT_STEPS: usize = 12;
-/// Default wall-clock research budget for local sub-agents (leaves headroom for synthesis).
-pub const DEFAULT_LOCAL_SUBAGENT_DURATION_SECS: u64 = 180;
+/// Default step limit for local sub-agents (prevents meandering multi-read loops on 12B–32B GPUs).
+pub const DEFAULT_LOCAL_SUBAGENT_STEPS: usize = 8;
+/// Default wall-clock research budget for local sub-agents (leaves headroom for synthesis & follow-ups).
+pub const DEFAULT_LOCAL_SUBAGENT_DURATION_SECS: u64 = 120;
 /// Default wall-clock research budget for cloud sub-agents.
 pub const DEFAULT_CLOUD_SUBAGENT_DURATION_SECS: u64 = 240;
 
@@ -55,17 +57,27 @@ impl SubagentBudget {
     /// prevents local sub-agents from burning 300k+ tokens or timing out before synthesis.
     pub fn for_endpoint(endpoint: &ModelEndpoint) -> Self {
         let local = is_local_url(&endpoint.completions_url);
-        let max_tokens = endpoint
-            .context_window
-            .saturating_mul(3)
-            .clamp(48_000, 196_608);
-        let max_secs = if local {
-            DEFAULT_LOCAL_SUBAGENT_DURATION_SECS
+        let (max_steps, max_tokens, max_secs) = if local {
+            (
+                DEFAULT_LOCAL_SUBAGENT_STEPS,
+                endpoint
+                    .context_window
+                    .saturating_mul(2)
+                    .clamp(32_000, 131_072),
+                DEFAULT_LOCAL_SUBAGENT_DURATION_SECS,
+            )
         } else {
-            DEFAULT_CLOUD_SUBAGENT_DURATION_SECS
+            (
+                MAX_SUBAGENT_STEPS,
+                endpoint
+                    .context_window
+                    .saturating_mul(3)
+                    .clamp(48_000, 196_608),
+                DEFAULT_CLOUD_SUBAGENT_DURATION_SECS,
+            )
         };
         Self {
-            max_steps: MAX_SUBAGENT_STEPS,
+            max_steps,
             max_tokens: Some(max_tokens),
             max_duration: Some(Duration::from_secs(max_secs)),
         }
@@ -495,7 +507,7 @@ pub async fn run_subagent_loop_with_capabilities(
     let mut cumulative_usage = TokenUsage::default();
     let mut has_usage = false;
     let mut est_cumulative_tokens: u64 = 0;
-    let inline_cap = inline_output_cap(endpoint.context_window);
+    let inline_cap = subagent_inline_output_cap(endpoint.context_window);
 
     let outcome: anyhow::Result<SubagentOutcome> = async {
         let mut worktree: Option<EphemeralWorktree> = None;
@@ -504,7 +516,8 @@ pub async fn run_subagent_loop_with_capabilities(
                 let ws = Workspace::new(folders, None, false)?;
                 let prompt = format!(
                     "You are a focused read-only sub-agent ({}) helping a parent coding agent on project \"{}\". \
-                     Use `glob`, `grep` (with `files_only` or `context`), and `read` (with `outline: true` or targeted `offset`/`limit`) in parallel batches to gather exact file paths, symbols, and line numbers, then return a concise, structured summary directly answering the task.",
+                     Use `glob`, `grep` (with `files_only` or `context`), and `read` (with `outline: true` or targeted `offset`/`limit`) in parallel batches to gather exact file paths, symbols, and line numbers. \
+                     Avoid re-reading files already inspected; once you have the required facts, stop calling tools and return a concise, structured summary directly answering the task.",
                     req.role,
                     project_name
                 );
@@ -573,7 +586,7 @@ pub async fn run_subagent_loop_with_capabilities(
         let tools = workspace.definitions();
         let client = crate::wire::http_client();
         let wire = endpoint.wire_protocol();
-        let budget = ContextBudget::for_window(endpoint.context_window);
+        let budget = ContextBudget::for_subagent(endpoint.context_window);
         let mut prune_state = PruneState::default();
         let mut doom_guard = DoomLoopGuard::default();
         let system = json!({ "role": "system", "content": system_text });
@@ -926,6 +939,12 @@ pub async fn run_subagent_loop_with_capabilities(
 
     match outcome {
         Ok(SubagentOutcome::Completed(text)) => {
+            if let Some(patch) = extract_worktree_patch_path(&text)
+                && let Some(chat) = child_chat.as_mut()
+                && let Some(meta) = chat.subagent.as_mut()
+            {
+                meta.patch_path = Some(patch.display().to_string());
+            }
             finalize_child_meta(persistence, &mut child_chat, "done", final_usage, started_at);
             if let Some(obs) = observer {
                 obs.on_event(SubagentEvent::Completed {
@@ -1268,6 +1287,125 @@ pub fn extract_worktree_patch_path(summary: &str) -> Option<std::path::PathBuf> 
         return None;
     }
     Some(std::path::PathBuf::from(raw))
+}
+
+/// Metadata describing one saved `worktree` sub-agent patch associated with a session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorktreePatchInfo {
+    pub subagent_id: String,
+    pub child_chat_id: String,
+    pub title: String,
+    pub status: String,
+    pub patch_path: std::path::PathBuf,
+    pub exists: bool,
+}
+
+/// Returns `true` if `path` points to an Entropy-managed temp worktree patch file
+/// (`<temp_dir>/entropy-out-wt-*.txt`).
+pub fn is_worktree_patch_file(path: &std::path::Path) -> bool {
+    let Ok(tmp_dir) = std::fs::canonicalize(std::env::temp_dir()) else {
+        return false;
+    };
+    let candidate = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if candidate.parent() != Some(tmp_dir.as_path()) {
+        return false;
+    }
+    candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("entropy-out-wt-") && name.ends_with(".txt"))
+}
+
+/// Lists all saved `worktree` sub-agent patches persisted under `parent_chat_id` (both via
+/// `SubagentMeta.patch_path` and legacy summary markers in child/parent transcripts).
+pub fn list_worktree_patches(
+    store: &ChatStore,
+    project_id: &str,
+    parent_chat_id: &str,
+) -> Vec<WorktreePatchInfo> {
+    let mut patches = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+
+    for child in store.list_children(project_id, parent_chat_id) {
+        let Some(meta) = child.subagent.as_ref() else {
+            continue;
+        };
+        let patch_path = meta
+            .patch_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                child
+                    .messages
+                    .iter()
+                    .rev()
+                    .filter(|m| m["role"] == "assistant")
+                    .find_map(|m| m["content"].as_str().and_then(extract_worktree_patch_path))
+            });
+        let Some(patch_path) = patch_path else {
+            continue;
+        };
+        if seen_paths.insert(patch_path.clone()) {
+            patches.push(WorktreePatchInfo {
+                subagent_id: meta.call_id.clone(),
+                child_chat_id: child.id.clone(),
+                title: child.title.clone(),
+                status: meta.status.clone().unwrap_or_else(|| "done".into()),
+                exists: patch_path.is_file(),
+                patch_path,
+            });
+        }
+    }
+
+    // Also scan parent chat `role: "tool"` messages for worktree patch markers (covers runs
+    // where child persistence wasn't enabled or predated `SubagentMeta.patch_path`).
+    if let Ok(parent) = store.load(project_id, parent_chat_id) {
+        for msg in &parent.messages {
+            if msg["role"] != "tool" {
+                continue;
+            }
+            let Some(content) = msg["content"].as_str() else {
+                continue;
+            };
+            let Some(patch_path) = extract_worktree_patch_path(content) else {
+                continue;
+            };
+            if seen_paths.insert(patch_path.clone()) {
+                let call_id = msg["tool_call_id"].as_str().unwrap_or("").to_string();
+                patches.push(WorktreePatchInfo {
+                    subagent_id: call_id.clone(),
+                    child_chat_id: String::new(),
+                    title: if call_id.is_empty() {
+                        "Worktree patch".into()
+                    } else {
+                        format!("Worktree patch ({call_id})")
+                    },
+                    status: "done".into(),
+                    exists: patch_path.is_file(),
+                    patch_path,
+                });
+            }
+        }
+    }
+
+    patches
+}
+
+/// Safely removes an Entropy-managed worktree patch file from the system temp directory.
+pub fn discard_worktree_patch(path: &std::path::Path) -> anyhow::Result<bool> {
+    if !is_worktree_patch_file(path) {
+        anyhow::bail!(
+            "Refusing to delete non-worktree-patch path: {}",
+            path.display()
+        );
+    }
+    if path.is_file() {
+        std::fs::remove_file(path)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 /// Formats a role string in clean title-case (`"explore"` → `"Explore"`).

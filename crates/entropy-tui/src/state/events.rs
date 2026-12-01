@@ -6,8 +6,8 @@ use entropy::{ApprovalPolicy, HarnessEvent, SubagentEvent};
 use serde_json::json;
 
 use super::{
-    ActiveSubagent, AppState, Overlay, PendingApproval, SubagentStep, TuiEvent, filtered_models,
-    truncate_inline,
+    ActiveSubagent, AppState, Overlay, PendingApproval, SubagentStep, TuiEvent,
+    compute_approval_diff_preview, filtered_models, truncate_inline,
 };
 
 impl AppState {
@@ -52,11 +52,14 @@ impl AppState {
                     }
                 }
                 HarnessEvent::Approval { chat, call, name, arguments } if chat == self.chat.id => {
+                    let diff_preview =
+                        compute_approval_diff_preview(&self.workspace_root, &name, &arguments);
                     self.pending_approval = Some(PendingApproval {
                         chat,
                         call,
                         name,
                         arguments,
+                        diff_preview,
                     });
                 }
                 HarnessEvent::Usage { chat, used, size, cached, cache_write, estimated, .. }
@@ -277,6 +280,53 @@ impl AppState {
             TuiEvent::FilesIndexed(files) => {
                 self.workspace_files = files;
             }
+            TuiEvent::Notice { message, is_error } => {
+                self.push_notice(message, is_error);
+            }
+            TuiEvent::LearnMemoryFinished { result } => match result {
+                Ok(res) => {
+                    if res.added.is_empty() {
+                        let note = if res.skipped_over_cap > 0 {
+                            format!(
+                                "No new notes added — {} is at its {}-char cap (run `/memory edit` to trim).",
+                                entropy::PROJECT_MEMORY_FILE,
+                                entropy::MAX_MEMORY_CHARS
+                            )
+                        } else if res.skipped_duplicates > 0 {
+                            format!(
+                                "Everything learned is already captured in {}.",
+                                entropy::PROJECT_MEMORY_FILE
+                            )
+                        } else {
+                            "No new durable project lessons found in this session.".to_string()
+                        };
+                        self.push_notice(note, false);
+                    } else {
+                        let bullets = res
+                            .added
+                            .iter()
+                            .map(|b| format!("  - {b}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let cap_note = if res.skipped_over_cap > 0 {
+                            format!(" ({} skipped due to {}-char cap)", res.skipped_over_cap, entropy::MAX_MEMORY_CHARS)
+                        } else {
+                            String::new()
+                        };
+                        self.push_notice(
+                            format!(
+                                "Learned {} note(s) into {}{cap_note}:\n{bullets}",
+                                res.added.len(),
+                                res.path.display()
+                            ),
+                            false,
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.push_notice(format!("`/learn` failed: {e}"), true);
+                }
+            },
             TuiEvent::McpReady(mgr) => {
                 self.mcp_statuses = mgr.statuses().to_vec();
                 let connected = self.mcp_statuses.iter().filter(|s| s.connected).count();
@@ -419,6 +469,7 @@ impl AppState {
                     self.pending_approval = None;
                     if let Some(ckpt) = checkpoint {
                         self.checkpoints.push(ckpt);
+                        self.redo_checkpoints.clear();
                         let _ = self.store.save_checkpoints(
                             &self.project_id,
                             &self.chat.id,

@@ -620,7 +620,7 @@ async fn batches_post_edit_check_across_contiguous_edits_and_runs_lifecycle_hook
     .unwrap()
     .with_read_tracker(sessions.file_tracker())
     .with_post_edit_check(
-        format!("echo check >> '{}'", check_log.display()),
+        format!("echo check >> \"{}\"", check_log.display()),
         Duration::from_secs(5),
     );
 
@@ -628,7 +628,7 @@ async fn batches_post_edit_check_across_contiguous_edits_and_runs_lifecycle_hook
         vec![
             crate::hooks::HookConfig {
                 event: HookEvent::PreTool,
-                command: "echo 'no bash allowed' && exit 1".into(),
+                command: "echo no bash allowed && exit 1".into(),
                 tools: vec!["bash".into()],
                 timeout_secs: Some(5),
                 enabled: true,
@@ -643,7 +643,7 @@ async fn batches_post_edit_check_across_contiguous_edits_and_runs_lifecycle_hook
             },
             crate::hooks::HookConfig {
                 event: HookEvent::PostTurn,
-                command: format!("echo done > '{}'", turn_log.display()),
+                command: format!("echo done > \"{}\"", turn_log.display()),
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,
@@ -1452,4 +1452,113 @@ fn turn_metrics_accumulates_throughput_cache_and_cost() {
     assert_eq!(session.cache_hit_percent(), Some(80));
     assert!((session.tokens_per_sec().unwrap() - 100.0).abs() < 1e-6);
     assert!((session.estimated_cost_usd.unwrap() - 0.020).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn parallel_worktree_subagents_execute_concurrently_and_preserve_order() {
+    struct BarrierWorktreeSubagent {
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    impl SubagentHandler for BarrierWorktreeSubagent {
+        fn prefers_sequential(&self) -> bool {
+            false
+        }
+
+        fn run(
+            &self,
+            _chat_id: String,
+            call: ToolCall,
+            _cancel: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+            let barrier = self.barrier.clone();
+            Box::pin(async move {
+                // Both worktree subagents MUST reach this barrier concurrently; sequential
+                // execution would time out and fail the test.
+                tokio::time::timeout(Duration::from_secs(3), barrier.wait())
+                    .await
+                    .expect("worktree subagents did not execute concurrently");
+                format!("done:{}", call.id)
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("entropy-par-wt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let step1 = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"wt_a\",\"function\":{\"name\":\"subagent\",\"arguments\":\"{\\\"mode\\\":\\\"worktree\\\",\\\"description\\\":\\\"Task A\\\",\\\"prompt\\\":\\\"Edit A\\\"}\"}},",
+        "{\"index\":1,\"id\":\"wt_b\",\"function\":{\"name\":\"subagent\",\"arguments\":\"{\\\"mode\\\":\\\"worktree\\\",\\\"description\\\":\\\"Task B\\\",\\\"prompt\\\":\\\"Edit B\\\"}\"}}",
+        "]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let step2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Both worktrees completed.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+
+    let (url, _captured) = spawn_engine_mock_sse_at("/v1/chat/completions", vec![step1, step2]).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages
+        .push(json!({"role": "user", "content": "Run two parallel worktrees"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap();
+    let cfg = TurnConfig {
+        store,
+        endpoint: ModelEndpoint::new(url, "", "test-model", 32_768),
+        system_prompt: "sys".into(),
+        workspace: ws,
+        approvals: ApprovalPolicy::Never,
+        approval_rules: ApprovalRules::default(),
+        non_interactive: true,
+        subagents: Some(Arc::new(BarrierWorktreeSubagent {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        })),
+        extra_tools: Vec::new(),
+        hooks: None,
+        max_steps: 4,
+    };
+
+    run_turn(
+        &sessions,
+        Arc::new(NoopSink),
+        cfg,
+        &mut chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    )
+    .await
+    .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let tool_results: Vec<(&str, &str)> = chat
+        .messages
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| {
+            (
+                m["tool_call_id"].as_str().unwrap_or(""),
+                m["content"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(tool_results, vec![("wt_a", "done:wt_a"), ("wt_b", "done:wt_b")]);
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Both worktrees completed.")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

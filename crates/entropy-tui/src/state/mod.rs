@@ -57,6 +57,13 @@ pub enum TuiEvent {
     },
     FilesIndexed(Vec<String>),
     McpReady(Arc<McpManager>),
+    Notice {
+        message: String,
+        is_error: bool,
+    },
+    LearnMemoryFinished {
+        result: Result<entropy::LearnMemoryResult, String>,
+    },
     CompactFinished {
         chat_id: String,
         result: Result<Option<String>, String>,
@@ -103,6 +110,8 @@ pub struct PendingApproval {
     pub call: String,
     pub name: String,
     pub arguments: String,
+    /// Optional compact unified diff preview lines shown before approving `edit` / `write` calls.
+    pub diff_preview: Vec<String>,
 }
 
 impl PendingApproval {
@@ -116,6 +125,94 @@ impl PendingApproval {
             Some(self.name.clone())
         }
     }
+}
+
+/// Computes a bounded unified-diff preview for pending `edit` or `write` tool approvals.
+pub fn compute_approval_diff_preview(
+    workspace_root: &std::path::Path,
+    name: &str,
+    arguments: &str,
+) -> Vec<String> {
+    const MAX_PREVIEW_LINES: usize = 12;
+    if name != "edit" && name != "write" {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(arguments) else {
+        return Vec::new();
+    };
+    let Some(rel_path) = val["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let candidate = std::path::Path::new(rel_path);
+    let full = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        workspace_root.join(candidate)
+    };
+    // Only inspect files inside the workspace root so we never leak external paths.
+    if let (Ok(ws_canon), Ok(target_canon)) = (
+        std::fs::canonicalize(workspace_root),
+        std::fs::canonicalize(&full),
+    ) && !target_canon.starts_with(&ws_canon)
+    {
+        return Vec::new();
+    }
+
+    let existing = std::fs::read_to_string(&full).unwrap_or_default();
+    let diff = if name == "write" {
+        let Some(new_content) = val["content"].as_str() else {
+            return Vec::new();
+        };
+        entropy::unified_diff(rel_path, &existing, new_content, 2, 40)
+    } else if let Some(edits_arr) = val.get("edits").and_then(Value::as_array) {
+        let specs: Vec<entropy::EditSpec> = edits_arr
+            .iter()
+            .filter_map(|item| {
+                let old_string = item["old_string"].as_str()?.to_string();
+                let new_string = item["new_string"].as_str()?.to_string();
+                let replace_all = item["replace_all"].as_bool().unwrap_or(false);
+                Some(entropy::EditSpec {
+                    old_string,
+                    new_string,
+                    replace_all,
+                })
+            })
+            .collect();
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        match entropy::apply_multi_edit(rel_path, &existing, &specs) {
+            Ok(outcome) => outcome.diff,
+            Err(_) => {
+                // Fallback preview using raw old/new snippet from first hunk.
+                entropy::unified_diff(rel_path, &specs[0].old_string, &specs[0].new_string, 1, 40)
+            }
+        }
+    } else {
+        let Some(old) = val["old_string"].as_str() else {
+            return Vec::new();
+        };
+        let Some(new) = val["new_string"].as_str() else {
+            return Vec::new();
+        };
+        let replace_all = val["replace_all"].as_bool().unwrap_or(false);
+        match entropy::apply_edit(rel_path, &existing, old, new, replace_all) {
+            Ok(outcome) => outcome.diff,
+            Err(_) => entropy::unified_diff(rel_path, old, new, 1, 40),
+        }
+    };
+
+    let mut lines: Vec<String> = diff
+        .lines()
+        .filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ "))
+        .map(str::to_string)
+        .collect();
+    if lines.len() > MAX_PREVIEW_LINES {
+        let omitted = lines.len() - (MAX_PREVIEW_LINES - 1);
+        lines.truncate(MAX_PREVIEW_LINES - 1);
+        lines.push(format!("… +{omitted} more diff line(s)"));
+    }
+    lines
 }
 
 /// One tool step executed inside a read-only sub-agent.
@@ -342,6 +439,13 @@ pub enum CommandAction {
     Compact {
         focus: Option<String>,
     },
+    LearnMemory {
+        focus: Option<String>,
+    },
+    McpAuth {
+        server: String,
+    },
+    McpReconnect,
     CopyLastResponse,
     EditMemory,
     RefreshGit,
@@ -390,6 +494,7 @@ pub struct AppState {
     pub active_subagents: HashMap<String, ActiveSubagent>,
     pub subagent_order: Vec<String>,
     pub checkpoints: Vec<TurnCheckpoint>,
+    pub redo_checkpoints: Vec<TurnCheckpoint>,
     pub post_edit_check: Option<String>,
     pub lsp_manager: Option<Arc<LspManager>>,
 
@@ -499,6 +604,7 @@ impl AppState {
             active_subagents: HashMap::new(),
             subagent_order: Vec::new(),
             checkpoints: Vec::new(),
+            redo_checkpoints: Vec::new(),
             post_edit_check,
             lsp_manager,
             composer: Composer::default(),
@@ -626,6 +732,7 @@ impl AppState {
             .store
             .reconcile_orphaned_subagents(&self.project_id, &self.chat.id);
         self.checkpoints = self.store.load_checkpoints(&self.project_id, &self.chat.id);
+        self.redo_checkpoints.clear();
         self.load_persisted_subagents();
 
         let dangling = self.chat.dangling_tool_calls();
@@ -760,6 +867,7 @@ impl AppState {
         self.active_subagents.clear();
         self.subagent_order.clear();
         self.checkpoints.clear();
+        self.redo_checkpoints.clear();
         self.sessions.file_tracker().clear();
         self.emitted_message_count = 0;
         self.usage_used = 0;
@@ -796,9 +904,16 @@ impl AppState {
                 .get(&call_id)
                 .and_then(|s| s.patch_status.clone());
             let (prompt, steps, result) = extract_subagent_steps_from_chat(&child);
-            let patch_path = result
+            let patch_path = meta
+                .patch_path
                 .as_deref()
-                .and_then(entropy::extract_worktree_patch_path);
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    result
+                        .as_deref()
+                        .and_then(entropy::extract_worktree_patch_path)
+                });
             self.active_subagents.insert(
                 call_id.clone(),
                 ActiveSubagent {
@@ -939,7 +1054,7 @@ impl AppState {
         true
     }
 
-    /// Reverts the most recent turn's file checkpoint (`/undo`).
+    /// Reverts the most recent turn's file checkpoint (`/undo`), pushing its inverse onto the redo stack.
     pub fn undo_last_checkpoint(&mut self) -> bool {
         if self.busy {
             self.push_notice("Wait for the current turn to finish before running `/undo`.", true);
@@ -949,8 +1064,9 @@ impl AppState {
             self.push_notice("No turn file checkpoints to undo in this session.", false);
             return false;
         };
-        match ckpt.restore() {
-            Ok(report) => {
+        match ckpt.restore_with_redo() {
+            Ok((report, redo_ckpt)) => {
+                self.redo_checkpoints.push(redo_ckpt);
                 let _ = self
                     .store
                     .save_checkpoints(&self.project_id, &self.chat.id, &self.checkpoints);
@@ -967,7 +1083,10 @@ impl AppState {
                     parts.join(", ")
                 };
                 self.push_notice(
-                    format!("Undid turn \"{}\": {detail}.", truncate_inline(&ckpt.label, 48)),
+                    format!(
+                        "Undid turn \"{}\": {detail}. (Run `/redo` to re-apply.)",
+                        truncate_inline(&ckpt.label, 48)
+                    ),
                     false,
                 );
                 true
@@ -975,6 +1094,51 @@ impl AppState {
             Err(e) => {
                 self.checkpoints.push(ckpt);
                 self.push_notice(format!("Undo failed: {e:#}"), true);
+                false
+            }
+        }
+    }
+
+    /// Re-applies the most recently undone turn checkpoint (`/redo`).
+    pub fn redo_last_checkpoint(&mut self) -> bool {
+        if self.busy {
+            self.push_notice("Wait for the current turn to finish before running `/redo`.", true);
+            return false;
+        }
+        let Some(redo) = self.redo_checkpoints.pop() else {
+            self.push_notice("No undone turn checkpoints to redo in this session.", false);
+            return false;
+        };
+        match redo.restore_with_redo() {
+            Ok((report, undo_ckpt)) => {
+                self.checkpoints.push(undo_ckpt);
+                let _ = self
+                    .store
+                    .save_checkpoints(&self.project_id, &self.chat.id, &self.checkpoints);
+                let mut parts = Vec::new();
+                if !report.restored.is_empty() {
+                    parts.push(format!("restored {} file(s)", report.restored.len()));
+                }
+                if !report.removed.is_empty() {
+                    parts.push(format!("removed {} file(s)", report.removed.len()));
+                }
+                let detail = if parts.is_empty() {
+                    "no changes".to_string()
+                } else {
+                    parts.join(", ")
+                };
+                self.push_notice(
+                    format!(
+                        "Redid turn \"{}\": {detail}.",
+                        truncate_inline(&redo.label, 48)
+                    ),
+                    false,
+                );
+                true
+            }
+            Err(e) => {
+                self.redo_checkpoints.push(redo);
+                self.push_notice(format!("Redo failed: {e:#}"), true);
                 false
             }
         }
@@ -1181,6 +1345,7 @@ impl AppState {
                 self.active_subagents.clear();
                 self.subagent_order.clear();
                 self.checkpoints.clear();
+                self.redo_checkpoints.clear();
                 self.sessions.file_tracker().clear();
                 self.emitted_message_count = 0;
                 self.busy = false;

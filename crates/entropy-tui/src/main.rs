@@ -30,12 +30,11 @@ use crossterm::terminal::{
 };
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, CommandRunner, CustomToolRegistry,
-    DefaultSubagentHandler, EntropyConfig, EventSink, HookRunner, ImageAttachment,
-    LocalShellRunner, LspManager, MAX_STEPS, McpManager, PromptConfig, ReasoningEffort,
-    SandboxMode, SandboxedShellRunner,
-    SessionManager, SubagentHandler, SubagentPersistence, ToolProvider, TurnConfig, Workspace,
-    WorkspaceFolder, build_user_message, files, git, models,
-    project_id_for_path, run_turn, skills,
+    DEFAULT_WEB_FETCH_MAX_CHARS, DefaultSubagentHandler, EntropyConfig, EventSink, HookRunner,
+    HostFileSystem, ImageAttachment, LocalShellRunner, LspManager, MAX_STEPS, McpManager,
+    PromptConfig, ReasoningEffort, SandboxMode, SandboxedShellRunner, SessionManager,
+    SubagentHandler, SubagentPersistence, ToolProvider, TurnConfig, WebFetchProvider, Workspace,
+    WorkspaceFolder, build_user_message, files, git, models, project_id_for_path, run_turn, skills,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -206,6 +205,10 @@ struct Cli {
     #[arg(long)]
     no_subagents: bool,
 
+    /// Enable the opt-in `web_fetch` tool for bounded HTTP/HTTPS retrieval (disabled automatically under offline `--sandbox workspace`).
+    #[arg(long)]
+    web_fetch: bool,
+
     /// Run in inline terminal viewport mode (preserves native terminal scrollback and text selection).
     #[arg(long)]
     inline: bool,
@@ -213,6 +216,10 @@ struct Cli {
     /// Optional post-edit checker command (e.g. `cargo check --message-format=short`).
     #[arg(long)]
     check: Option<String>,
+
+    /// Authenticate a remote Streamable HTTP MCP server via interactive OAuth 2.0 PKCE + DCR and exit.
+    #[arg(long = "mcp-auth", value_name = "SERVER")]
+    mcp_auth: Option<String>,
 
     /// Custom directory for storing Entropy chat transcripts.
     #[arg(long)]
@@ -235,8 +242,42 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let mut config = EntropyConfig::load(Some(&workspace_root));
+    if let Some(server_name) = cli.mcp_auth {
+        let Some(srv) = config.mcp.get(&server_name) else {
+            let known: Vec<&str> = config.mcp.keys().map(String::as_str).collect();
+            let hint = if known.is_empty() {
+                "No MCP servers configured in config.toml.".to_string()
+            } else {
+                format!("Configured MCP servers: {}", known.join(", "))
+            };
+            anyhow::bail!("Unknown MCP server `{server_name}`. {hint}");
+        };
+        let on_url = |url: &str| {
+            eprintln!("Opening browser to authorize MCP server `{server_name}`:\n  {url}\nWaiting for OAuth callback on 127.0.0.1…");
+        };
+        let outcome = entropy::authorize_mcp_oauth(&server_name, srv, None, true, Some(&on_url)).await?;
+        let expiry_note = outcome
+            .token_expires_in
+            .map(|s| format!("expires in ~{s}s"))
+            .unwrap_or_else(|| "no expiry reported".into());
+        let refresh_note = if outcome.has_refresh_token {
+            "with refresh token"
+        } else {
+            "without refresh token"
+        };
+        println!(
+            "Authorized MCP server `{}` ({}) — {expiry_note}, {refresh_note}.\nSaved credentials (0600) to {}.",
+            outcome.server_name,
+            outcome.server_url,
+            outcome.store_path.display()
+        );
+        return Ok(());
+    }
     if let Some(check_cmd) = cli.check {
         config.post_edit_check = Some(check_cmd);
+    }
+    if cli.web_fetch {
+        config.web_fetch = Some(true);
     }
 
     let spec = ConnectionSpec::from_cli_and_config(
@@ -369,6 +410,13 @@ async fn main() -> anyhow::Result<()> {
 
 
 
+/// Optional host-delegated I/O overrides (used by ACP v1 `fs/*` and `terminal/*`).
+#[derive(Default)]
+pub(crate) struct TurnHostOverrides {
+    pub host_fs: Option<Arc<dyn HostFileSystem>>,
+    pub runner: Option<Arc<dyn CommandRunner>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_turn_config(
     project_name: &str,
@@ -389,6 +437,49 @@ pub(crate) fn build_turn_config(
     subagent_tx: Option<mpsc::UnboundedSender<TuiEvent>>,
     non_interactive: bool,
 ) -> anyhow::Result<TurnConfig> {
+    build_turn_config_with_host(
+        project_name,
+        project_id,
+        workspace_root,
+        store,
+        connection,
+        config,
+        post_edit_check,
+        mcp,
+        lsp,
+        discovered_skills,
+        approvals,
+        sandbox,
+        capabilities,
+        sessions,
+        checkpoint,
+        subagent_tx,
+        non_interactive,
+        TurnHostOverrides::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_turn_config_with_host(
+    project_name: &str,
+    project_id: &str,
+    workspace_root: &PathBuf,
+    store: ChatStore,
+    connection: &connect::Connection,
+    config: &EntropyConfig,
+    post_edit_check: Option<&str>,
+    mcp: Option<Arc<McpManager>>,
+    lsp: Option<Arc<LspManager>>,
+    discovered_skills: &[entropy::Skill],
+    approvals: ApprovalPolicy,
+    sandbox: SandboxMode,
+    capabilities: WorkspaceCapabilities,
+    sessions: Option<Arc<SessionManager>>,
+    checkpoint: Option<Arc<CheckpointRecorder>>,
+    subagent_tx: Option<mpsc::UnboundedSender<TuiEvent>>,
+    non_interactive: bool,
+    host: TurnHostOverrides,
+) -> anyhow::Result<TurnConfig> {
     let folders = vec![WorkspaceFolder {
         path: workspace_root.clone(),
         writable: capabilities.edits,
@@ -405,6 +496,9 @@ pub(crate) fn build_turn_config(
         );
         let label = sb.shell_label().to_string();
         (sb as Arc<dyn CommandRunner>, label)
+    } else if let Some(host_runner) = host.runner {
+        let label = host_runner.shell_description().to_string();
+        (host_runner, label)
     } else {
         let local = Arc::new(LocalShellRunner::new(workspace_root));
         let label = local.shell_label().to_string();
@@ -428,6 +522,9 @@ pub(crate) fn build_turn_config(
     prompt_cfg.skills = discovered_skills.to_vec();
 
     let mut workspace = Workspace::new(&folders, runner.clone(), capabilities.edits)?;
+    if let Some(host_fs) = host.host_fs {
+        workspace = workspace.with_host_fs(host_fs);
+    }
     if !discovered_skills.is_empty() {
         workspace = workspace.with_allowed_read_files(discovered_skills.iter().map(|s| s.path.clone()));
     }
@@ -486,6 +583,11 @@ pub(crate) fn build_turn_config(
     };
 
     let mut extra_tools: Vec<Arc<dyn ToolProvider>> = Vec::new();
+    if config.web_fetch == Some(true) && sandbox.allows_network() {
+        let cap = entropy::inline_output_cap(endpoint.context_window)
+            .min(DEFAULT_WEB_FETCH_MAX_CHARS);
+        extra_tools.push(Arc::new(WebFetchProvider::new(cap)));
+    }
     if !config.tools.is_empty() && capabilities.bash {
         extra_tools.push(Arc::new(CustomToolRegistry::new(
             config.tools.clone(),

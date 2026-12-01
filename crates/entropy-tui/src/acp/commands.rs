@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context;
 use base64::Engine as _;
 use entropy::{
-    ContextBudget, ImageAttachment, Skill, SubagentBudget, SubagentPersistence, WorkspaceFolder,
-    build_review_request, compact_chat_with_focus, context, git, run_subagent_loop_with_budget,
+    ContextBudget, ImageAttachment, Skill, SubagentBudget, SubagentPersistence, WorktreePatchInfo,
+    WorkspaceFolder, build_review_request, compact_chat_with_focus, context,
+    discard_worktree_patch, git, list_worktree_patches, run_subagent_loop_with_budget,
 };
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -29,7 +30,11 @@ pub(super) fn emit_available_commands(
         json!({ "name": "compact", "description": "Compact earlier turns into a summary checkpoint ([focus])" }),
         json!({ "name": "context", "description": "Inspect estimated context window usage and budget breakdown" }),
         json!({ "name": "undo", "description": "Restore file edits from the latest turn checkpoint" }),
+        json!({ "name": "redo", "description": "Re-apply the most recently undone turn checkpoint" }),
         json!({ "name": "continue", "description": "Resume an interrupted turn with crash-safe tool reconciliation" }),
+        json!({ "name": "patches", "description": "List saved worktree sub-agent patches for this session" }),
+        json!({ "name": "apply-patch", "description": "Apply a saved worktree patch ([id|path] [--3way])" }),
+        json!({ "name": "discard-patch", "description": "Delete a saved worktree patch ([id|path])" }),
         json!({ "name": "plan", "description": "Switch to read-only Plan mode" }),
         json!({ "name": "build", "description": "Switch to full Build mode" }),
     ];
@@ -82,7 +87,7 @@ pub(super) fn expand_acp_skill_prompt(trimmed: &str, skills: &[Skill]) -> Option
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn try_handle_acp_slash_command(
+pub(super) async fn try_handle_acp_slash_command(
     sess: &mut AcpSession,
     session_id: &str,
     req_id: Value,
@@ -147,13 +152,14 @@ pub(super) fn try_handle_acp_slash_command(
                 write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
                 return true;
             };
-            match ckpt.restore() {
-                Ok(report) => {
+            match ckpt.restore_with_redo() {
+                Ok((report, redo)) => {
+                    sess.redo_checkpoints.push(redo);
                     let _ = cfg
                         .store
                         .save_checkpoints(&sess.project_id, &sess.chat.id, &checkpoints);
                     let msg = format!(
-                        "Undid turn checkpoint `{}`: restored {} file(s), removed {} new file(s) ({} checkpoint(s) remaining).",
+                        "Undid turn checkpoint `{}`: restored {} file(s), removed {} new file(s) ({} checkpoint(s) remaining; run `/redo` to re-apply).",
                         ckpt.label,
                         report.restored.len(),
                         report.removed.len(),
@@ -168,6 +174,46 @@ pub(super) fn try_handle_acp_slash_command(
                         Some(req_id),
                         JSONRPC_INTERNAL_ERROR,
                         &format!("undo failed: {e:#}"),
+                    );
+                }
+            }
+            true
+        }
+        "redo" => {
+            let Some(redo) = sess.redo_checkpoints.pop() else {
+                emit_text_chunk(
+                    writer,
+                    session_id,
+                    "agent_message_chunk",
+                    "No undone turn checkpoints available to redo in this session.",
+                );
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                return true;
+            };
+            match redo.restore_with_redo() {
+                Ok((report, undo)) => {
+                    let mut checkpoints = cfg.store.load_checkpoints(&sess.project_id, &sess.chat.id);
+                    checkpoints.push(undo);
+                    let _ = cfg
+                        .store
+                        .save_checkpoints(&sess.project_id, &sess.chat.id, &checkpoints);
+                    let msg = format!(
+                        "Redid turn checkpoint `{}`: restored {} file(s), removed {} file(s) ({} checkpoint(s) saved).",
+                        redo.label,
+                        report.restored.len(),
+                        report.removed.len(),
+                        checkpoints.len()
+                    );
+                    emit_text_chunk(writer, session_id, "agent_message_chunk", &msg);
+                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                }
+                Err(e) => {
+                    sess.redo_checkpoints.push(redo);
+                    write_rpc_error(
+                        writer,
+                        Some(req_id),
+                        JSONRPC_INTERNAL_ERROR,
+                        &format!("redo failed: {e:#}"),
                     );
                 }
             }
@@ -378,8 +424,128 @@ pub(super) fn try_handle_acp_slash_command(
             });
             true
         }
+        "patches" => {
+            let patches = list_worktree_patches(&cfg.store, &sess.project_id, &sess.chat.id);
+            let msg = if patches.is_empty() {
+                "No saved worktree patches in this session.".to_string()
+            } else {
+                let mut lines = vec![format!("Worktree patches ({}):", patches.len())];
+                for p in &patches {
+                    let state = if p.exists { "available" } else { "missing/discarded" };
+                    lines.push(format!(
+                        "- `{}` ({}) [{}] → `{}`",
+                        p.subagent_id,
+                        p.title,
+                        state,
+                        p.patch_path.display()
+                    ));
+                }
+                lines.push("Use `/apply-patch [id] [--3way]` or `/discard-patch [id]`.".into());
+                lines.join("\n")
+            };
+            emit_text_chunk(writer, session_id, "agent_message_chunk", &msg);
+            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+            true
+        }
+        "apply-patch" => {
+            let mut three_way = false;
+            let mut target_parts = Vec::new();
+            for tok in rest.split_whitespace() {
+                if tok == "--3way" || tok == "-3" {
+                    three_way = true;
+                } else {
+                    target_parts.push(tok);
+                }
+            }
+            let target_str = target_parts.join(" ");
+            let patches = list_worktree_patches(&cfg.store, &sess.project_id, &sess.chat.id);
+            let Some(chosen) = resolve_patch_target(&patches, target_str.trim()) else {
+                emit_text_chunk(
+                    writer,
+                    session_id,
+                    "agent_message_chunk",
+                    "No matching worktree patch found in this session. Run `/patches` to list available patches.",
+                );
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                return true;
+            };
+            match git::apply_patch_file_with_options(&sess.cwd, &chosen.patch_path, three_way).await
+            {
+                Ok(summary) => {
+                    emit_text_chunk(writer, session_id, "agent_message_chunk", &summary);
+                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                }
+                Err(e) => {
+                    write_rpc_error(
+                        writer,
+                        Some(req_id),
+                        JSONRPC_INTERNAL_ERROR,
+                        &format!("{e:#}"),
+                    );
+                }
+            }
+            true
+        }
+        "discard-patch" => {
+            let patches = list_worktree_patches(&cfg.store, &sess.project_id, &sess.chat.id);
+            let Some(chosen) = resolve_patch_target(&patches, rest.trim()) else {
+                emit_text_chunk(
+                    writer,
+                    session_id,
+                    "agent_message_chunk",
+                    "No matching worktree patch found in this session.",
+                );
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                return true;
+            };
+            match discard_worktree_patch(&chosen.patch_path) {
+                Ok(removed) => {
+                    let msg = if removed {
+                        format!("Discarded worktree patch `{}`.", chosen.subagent_id)
+                    } else {
+                        format!(
+                            "Worktree patch `{}` was already removed.",
+                            chosen.subagent_id
+                        )
+                    };
+                    emit_text_chunk(writer, session_id, "agent_message_chunk", &msg);
+                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                }
+                Err(e) => {
+                    write_rpc_error(
+                        writer,
+                        Some(req_id),
+                        JSONRPC_INTERNAL_ERROR,
+                        &format!("{e:#}"),
+                    );
+                }
+            }
+            true
+        }
         _ => false,
     }
+}
+
+fn resolve_patch_target<'a>(
+    patches: &'a [WorktreePatchInfo],
+    target: &str,
+) -> Option<&'a WorktreePatchInfo> {
+    if target.is_empty() {
+        return patches
+            .iter()
+            .rev()
+            .find(|p| p.exists)
+            .or_else(|| patches.last());
+    }
+    patches.iter().rev().find(|p| {
+        p.subagent_id == target
+            || p.child_chat_id == target
+            || p.patch_path.to_string_lossy() == target
+            || p.patch_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == target)
+    })
 }
 
 fn format_acp_context_breakdown(sess: &AcpSession) -> String {

@@ -262,6 +262,19 @@ class ContextBenchTests(unittest.TestCase):
         self.assertIn("MAX_SUBAGENT_STEPS", note2)
         self.assertIn("LAZY_MCP_THRESHOLD", note2)
 
+        # 3. Ensure every file path referenced in the S5 prompt actually exists in the repo.
+        repo_root = Path(__file__).resolve().parents[2]
+        s5_prompt = run_bench.SCENARIOS["S5-compaction-retention"]["prompt"]
+        for rel in (
+            "crates/entropy/src/engine/mod.rs",
+            "crates/entropy/src/subagent/mod.rs",
+            "crates/entropy/src/wire/mod.rs",
+            "crates/entropy/src/tools/workspace.rs",
+            "crates/entropy/src/mcp/mod.rs",
+        ):
+            self.assertIn(rel, s5_prompt)
+            self.assertTrue((repo_root / rel).is_file(), f"missing S5 target file: {rel}")
+
 
 if __name__ == "__main__":
     unittest.main()

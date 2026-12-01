@@ -1061,6 +1061,19 @@ fn clean_single_line(raw: &str) -> String {
 ///
 /// Runs `git apply --check` first so conflicting patches fail cleanly without modifying files.
 pub async fn apply_patch_file(root: &Path, patch_path: &Path) -> anyhow::Result<String> {
+    apply_patch_file_with_options(root, patch_path, false).await
+}
+
+/// Validates and applies a unified diff patch file to the repository at `root`.
+///
+/// Always tries strict `git apply --check` + `git apply` first. When `allow_three_way` is `true`
+/// and strict application fails (for example when combining multiple parallel `worktree` sub-agent
+/// patches touching nearby lines), falls back to `git apply --3way`.
+pub async fn apply_patch_file_with_options(
+    root: &Path,
+    patch_path: &Path,
+    allow_three_way: bool,
+) -> anyhow::Result<String> {
     if !patch_path.is_file() {
         bail!("Patch file not found: {}", patch_path.display());
     }
@@ -1072,18 +1085,6 @@ pub async fn apply_patch_file(root: &Path, patch_path: &Path) -> anyhow::Result<
         Duration::from_secs(15),
     )
     .await?;
-    if !check.status.success() {
-        let stderr = String::from_utf8_lossy(&check.stderr);
-        let msg = stderr.trim();
-        bail!(
-            "Patch does not apply cleanly: {}",
-            if msg.is_empty() {
-                "git apply --check failed"
-            } else {
-                msg
-            }
-        );
-    }
 
     let stat = run_cmd(
         "git",
@@ -1092,30 +1093,69 @@ pub async fn apply_patch_file(root: &Path, patch_path: &Path) -> anyhow::Result<
         Duration::from_secs(15),
     )
     .await?;
+    let stat_stdout = String::from_utf8_lossy(&stat.stdout);
+    let stat_text = stat_stdout.trim();
 
-    let apply = run_cmd(
-        "git",
-        &["apply", "--", &patch_arg],
-        root,
-        Duration::from_secs(15),
-    )
-    .await?;
-    if !apply.status.success() {
-        let stderr = String::from_utf8_lossy(&apply.stderr);
+    if check.status.success() {
+        let apply = run_cmd(
+            "git",
+            &["apply", "--", &patch_arg],
+            root,
+            Duration::from_secs(15),
+        )
+        .await?;
+        if !apply.status.success() {
+            let stderr = String::from_utf8_lossy(&apply.stderr);
+            let msg = stderr.trim();
+            bail!(
+                "git apply failed: {}",
+                if msg.is_empty() { "unknown error" } else { msg }
+            );
+        }
+        return if stat_text.is_empty() {
+            Ok(format!("Applied patch {}", patch_path.display()))
+        } else {
+            Ok(format!("Applied patch:\n{stat_text}"))
+        };
+    }
+
+    if allow_three_way {
+        let three_way = run_cmd(
+            "git",
+            &["apply", "--3way", "--", &patch_arg],
+            root,
+            Duration::from_secs(15),
+        )
+        .await?;
+        if three_way.status.success() {
+            return if stat_text.is_empty() {
+                Ok(format!("Applied patch (3-way merge) {}", patch_path.display()))
+            } else {
+                Ok(format!("Applied patch (3-way merge):\n{stat_text}"))
+            };
+        }
+        let stderr = String::from_utf8_lossy(&three_way.stderr);
         let msg = stderr.trim();
         bail!(
-            "git apply failed: {}",
-            if msg.is_empty() { "unknown error" } else { msg }
+            "3-way patch apply failed: {}",
+            if msg.is_empty() {
+                "git apply --3way failed (check working tree for conflict markers)"
+            } else {
+                msg
+            }
         );
     }
 
-    let stat_stdout = String::from_utf8_lossy(&stat.stdout);
-    let stat_text = stat_stdout.trim();
-    if stat_text.is_empty() {
-        Ok(format!("Applied patch {}", patch_path.display()))
-    } else {
-        Ok(format!("Applied patch:\n{stat_text}"))
-    }
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    let msg = stderr.trim();
+    bail!(
+        "Patch does not apply cleanly: {}",
+        if msg.is_empty() {
+            "git apply --check failed"
+        } else {
+            msg
+        }
+    );
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -1234,13 +1274,67 @@ mod tests {
         let _ = std::fs::remove_file(dir.join("extra.rs"));
         let applied_msg = apply_patch_file(&dir, &patch_file).await.unwrap();
         assert!(applied_msg.contains("Applied patch"), "{applied_msg}");
-        assert_eq!(std::fs::read_to_string(dir.join("app.rs")).unwrap(), "fn committed() {}\n");
         assert_eq!(
-            std::fs::read_to_string(dir.join("newdir/sub.rs")).unwrap(),
+            std::fs::read_to_string(dir.join("app.rs"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "fn committed() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("newdir/sub.rs"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "pub fn sub() {}\n"
         );
         // Applying the same patch a second time must fail cleanly via `--check`.
         assert!(apply_patch_file(&dir, &patch_file).await.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_file_three_way_merges_parallel_worktree_patches() {
+        let dir = std::env::temp_dir().join(format!("entropy-git-3way-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        run_cmd("git", &["init"], &dir, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.name", "Entropy Test"], &dir, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.email", "test@example.com"], &dir, Duration::from_secs(5)).await.unwrap();
+
+        let base = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n";
+        std::fs::write(dir.join("shared.txt"), base).unwrap();
+        commit(&dir, "Base commit", true).await.unwrap();
+
+        // Two parallel worktrees from the same HEAD editing different hunks of the same file.
+        let wt1 = EphemeralWorktree::create(&dir, "p1").await.unwrap();
+        let wt2 = EphemeralWorktree::create(&dir, "p2").await.unwrap();
+        std::fs::write(
+            wt1.path.join("shared.txt"),
+            "LINE 1 EDITED\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt2.path.join("shared.txt"),
+            "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nLINE 8 EDITED\n",
+        )
+        .unwrap();
+
+        let c1 = wt1.collect_changes().await.unwrap();
+        let c2 = wt2.collect_changes().await.unwrap();
+        let p1 = dir.join(".wt1.patch");
+        let p2 = dir.join(".wt2.patch");
+        std::fs::write(&p1, &c1.diff).unwrap();
+        std::fs::write(&p2, &c2.diff).unwrap();
+        drop(wt1);
+        drop(wt2);
+
+        apply_patch_file(&dir, &p1).await.unwrap();
+        let msg = apply_patch_file_with_options(&dir, &p2, true).await.unwrap();
+        assert!(msg.contains("Applied patch"), "{msg}");
+        let merged = std::fs::read_to_string(dir.join("shared.txt")).unwrap();
+        assert!(merged.contains("LINE 1 EDITED"), "{merged}");
+        assert!(merged.contains("LINE 8 EDITED"), "{merged}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5,20 +5,29 @@
 //! behind [`CommandRunner`] so macOS Seatbelt, Linux VM (`container`), or test runners plug in
 //! cleanly with zero platform coupling inside the harness.
 
+mod compact_output;
 mod outline;
 mod process;
+mod web;
 mod workspace;
 #[cfg(test)]
 mod tests;
 
+pub use compact_output::{clean_ansi_and_cr, compact_command_output};
 pub use process::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_TIMEOUT,
     LocalShellRunner, MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback, ToolProvider,
     run_process, run_process_streaming,
 };
+pub use web::{
+    DEFAULT_WEB_FETCH_MAX_CHARS, HARD_WEB_FETCH_MAX_CHARS, WebFetchProvider, html_to_markdown,
+    is_blocked_ip,
+};
 pub use workspace::{FileReadTracker, PostEditChecker, Workspace};
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 
@@ -83,21 +92,49 @@ pub trait PathMapper: Send + Sync {
     fn to_host(&self, path: &Path) -> Option<PathBuf>;
 }
 
+/// Optional host-delegated text file I/O (e.g. ACP `fs/read_text_file` & `fs/write_text_file`
+/// so an editor serves unsaved dirty buffers and reflects agent edits in its own undo stack).
+pub trait HostFileSystem: Send + Sync {
+    /// Attempts to read UTF-8 text for `path` from the host.
+    /// Returns `Ok(Some(text))` if served by the host, `Ok(None)` to fall back to local disk,
+    /// or `Err(message)` on a hard error.
+    fn read_text_file(
+        &self,
+        path: &Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>>;
+
+    /// Attempts to write UTF-8 `content` to `path` via the host.
+    /// Returns `Ok(true)` if written by the host, `Ok(false)` to fall back to local disk,
+    /// or `Err(message)` on a hard error.
+    fn write_text_file(
+        &self,
+        path: &Path,
+        content: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>>;
+}
+
 /// Dynamic inline tool-output character cap scaled to the model's context window:
-/// ~10 KB at 32k, ~20 KB at 64k, up to 30 KB at 128k+.
+/// ~5 KB at 16k, ~10 KB at 32k, ~16 KB at 64k, up to 28 KB at 128k+.
 pub fn inline_output_cap(context_window: u64) -> usize {
     if context_window <= 16_384 {
-        6_000
+        5_000
     } else if context_window <= 32_768 {
         let t = (context_window - 16_384) as f64 / 16_384.0;
-        (8_000.0 + t * 2_000.0).round() as usize
+        (5_000.0 + t * 5_000.0).round() as usize
     } else if context_window <= 65_536 {
         let t = (context_window - 32_768) as f64 / 32_768.0;
-        (10_000.0 + t * 10_000.0).round() as usize
+        (10_000.0 + t * 6_000.0).round() as usize
     } else {
         let t = ((context_window - 65_536) as f64 / 65_536.0).min(1.0);
-        (20_000.0 + t * 10_000.0).round() as usize
+        (16_000.0 + t * 12_000.0).round() as usize
     }
+}
+
+/// Tighter inline output cap for isolated sub-agents (`read_only` / `verify`) so parallel file
+/// reads stay crisp (~10.6 KB on 64k local windows, paired with automatic remaining-file outlines)
+/// instead of inflating sub-agent peak context to 40k+ tokens.
+pub fn subagent_inline_output_cap(context_window: u64) -> usize {
+    (inline_output_cap(context_window).saturating_mul(2) / 3).clamp(4_000, 12_000)
 }
 
 /// If `text` exceeds `max_inline_chars`, writes the full output to `<tmp>/entropy-out-<call_id>.txt`

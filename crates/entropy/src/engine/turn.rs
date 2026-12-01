@@ -41,9 +41,29 @@ fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
         return !cfg.approvals.asks(&call.name);
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
-        return !provider.needs_approval(&call.name, ApprovalPolicy::Everything);
+        return !provider.needs_approval(&call.name, cfg.approvals)
+            && provider.replay_policy(&call.name) == ReplayPolicy::Safe;
     }
     false
+}
+
+/// Returns true when a `subagent` call runs in an isolated context (`read_only` or ephemeral
+/// `worktree`) and the sub-agent handler allows concurrent execution.
+fn is_parallel_isolated_subagent_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
+    if cfg.hooks.as_ref().is_some_and(|h| {
+        h.has_event(HookEvent::PreTool) || h.has_event(HookEvent::PostTool)
+    }) {
+        return false;
+    }
+    call.name == "subagent"
+        && cfg
+            .subagents
+            .as_ref()
+            .is_some_and(|sub| !sub.prefers_sequential())
+        && matches!(
+            SubagentMode::from_args(&call.arguments),
+            SubagentMode::ReadOnly | SubagentMode::Worktree
+        )
 }
 
 /// Runs one full agent turn (streaming replies, concurrent read-only tool batches, mid-batch
@@ -708,6 +728,90 @@ pub async fn run_turn(
                         async move {
                             execute_readonly_call(cfg_ref, sink, &chat_id, call, inline_cap, stopped)
                                 .await
+                        }
+                    });
+                    let results = join_all(futs).await;
+                    for (call, mut result) in slice.iter().zip(results) {
+                        if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
+                            crate::attachments::append_tool_result_note(
+                                &mut result,
+                                &format!("\n\n{nudge}"),
+                            );
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
+                            });
+                        }
+                        append_and_save(
+                            sessions,
+                            sink.as_ref(),
+                            &cfg.store,
+                            chat,
+                            crate::attachments::build_tool_message(&call.id, &result),
+                        )?;
+                    }
+                    idx = run_end;
+                    continue;
+                }
+            }
+
+            // Detect a contiguous run of >=2 isolated sub-agent calls (including parallel `worktree`
+            // implementations). Authorize each mutating call sequentially first so interactive
+            // approval prompts never race, then execute all approved sub-agents concurrently.
+            if !*stopped.borrow()
+                && !is_truncated_tool_call(&reply, &reply.calls[idx])
+                && is_parallel_isolated_subagent_call(&reply.calls[idx], &cfg)
+                && let Some(sub) = &cfg.subagents
+            {
+                let mut run_end = idx + 1;
+                while run_end < total_calls
+                    && !is_truncated_tool_call(&reply, &reply.calls[run_end])
+                    && is_parallel_isolated_subagent_call(&reply.calls[run_end], &cfg)
+                {
+                    run_end += 1;
+                }
+                if run_end - idx >= 2 {
+                    let slice = &reply.calls[idx..run_end];
+                    let mut auth_results: Vec<Result<(), String>> = Vec::with_capacity(slice.len());
+                    for call in slice {
+                        if *stopped.borrow() {
+                            auth_results.push(Err(NOT_RUN.to_string()));
+                            continue;
+                        }
+                        if SubagentMode::from_args(&call.arguments).is_readonly() {
+                            auth_results.push(Ok(()));
+                        } else {
+                            let needs_approval = cfg.approvals != ApprovalPolicy::Never;
+                            let res = authorize_call(
+                                sessions,
+                                sink.as_ref(),
+                                &cfg,
+                                &chat.id,
+                                call,
+                                Some(needs_approval),
+                                &mut stopped,
+                            )
+                            .await;
+                            auth_results.push(res);
+                        }
+                    }
+                    let chat_id = chat.id.clone();
+                    let futs = slice.iter().zip(auth_results).map(|(call, auth)| {
+                        let chat_id = chat_id.clone();
+                        let stopped = stopped.clone();
+                        let sub = sub.clone();
+                        async move {
+                            match auth {
+                                Ok(()) => {
+                                    if *stopped.borrow() {
+                                        NOT_RUN.to_string()
+                                    } else {
+                                        let raw = sub.run(chat_id, call.clone(), stopped).await;
+                                        offload_if_large(&raw, &call.id, inline_cap)
+                                    }
+                                }
+                                Err(msg) => msg,
+                            }
                         }
                     });
                     let results = join_all(futs).await;

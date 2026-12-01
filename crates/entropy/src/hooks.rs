@@ -356,7 +356,14 @@ fn render_hook_command(hook: &HookConfig, tool_name: Option<&str>, path: Option<
 }
 
 fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 fn hook_tail(output: &str) -> String {
@@ -429,14 +436,14 @@ mod tests {
         let hooks = vec![
             HookConfig {
                 event: HookEvent::PreTool,
-                command: "echo 'policy denied' && exit 1".into(),
+                command: "echo policy denied && exit 1".into(),
                 tools: vec!["bash".into()],
                 timeout_secs: Some(5),
                 enabled: true,
             },
             HookConfig {
                 event: HookEvent::PostEdit,
-                command: format!("echo run >> '{}'", counter_file.display()),
+                command: format!("echo run >> \"{}\"", counter_file.display()),
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,

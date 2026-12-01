@@ -541,9 +541,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 Line::from(Span::styled("Sessions, History & Context", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
                 Line::from("  /sessions            Browse & filter hierarchical session tree"),
                 Line::from("  /search [query]      Full-text search across saved project sessions"),
-                Line::from("  /memory [add|edit|clear]  Manage compact project memory (.entropy/MEMORY.md)"),
+                Line::from("  /memory [add|edit|clear] · /learn [focus]  Manage or distill .entropy/MEMORY.md"),
                 Line::from("  /new · /fork         Start a fresh session or branch current chat"),
-                Line::from("  /undo · /rewind      Revert last turn's file edits · rewind/fork any turn"),
+                Line::from("  /undo · /redo · /rewind  Revert/re-apply turn edits · rewind/fork any turn"),
                 Line::from("  /context · /compact  Inspect token budget · compact earlier turns"),
                 Line::from("  /agents              Inspect, navigate, or cancel sub-agents"),
                 Line::default(),
@@ -556,7 +556,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 Line::from("  /copy · /attach      Copy last response · attach image (/detach)"),
                 Line::from("  /think [level]       Set reasoning budget: auto | off | low | medium | high"),
                 Line::from("  /tools · /thinking   Toggle expanded tool output · reasoning blocks"),
-                Line::from("  /mcp · /skills       Inspect MCP/custom tools · browse SKILL.md skills"),
+                Line::from("  /mcp [auth <srv>] · /skills  Inspect/OAuth-login MCP servers · browse SKILL.md"),
                 Line::from("  /keys · /quit        Open keyboard shortcuts viewer · exit Entropy"),
             ];
             let block = Block::default()

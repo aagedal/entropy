@@ -311,6 +311,7 @@ async fn connects_multiple_servers_in_parallel_with_deterministic_order() {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
 #[tokio::test]
 async fn stdio_mcp_client_auto_restarts_after_child_exit() {
     let dir = std::env::temp_dir().join(format!("entropy-mcp-restart-{}", std::process::id()));

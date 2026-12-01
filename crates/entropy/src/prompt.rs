@@ -93,6 +93,166 @@ pub fn clear_project_memory(workspace_root: &Path) -> anyhow::Result<bool> {
     }
 }
 
+/// Summary of a `/learn` memory curation pass into `.entropy/MEMORY.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LearnMemoryResult {
+    pub path: PathBuf,
+    pub added: Vec<String>,
+    pub skipped_duplicates: usize,
+    pub skipped_over_cap: usize,
+}
+
+/// Parses raw model output from `/learn` into up to 5 concise, single-line memory bullets.
+pub fn parse_learned_memory_bullets(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("```")
+            || trimmed.starts_with('#')
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("(none)")
+            || trimmed.eq_ignore_ascii_case("- none")
+        {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+            .or_else(|| {
+                // Strip numbered list prefix like "1. " or "2) ".
+                let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+                if digits > 0 {
+                    let rest = &trimmed[digits..];
+                    rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(trimmed);
+        let cleaned: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.len() < 8
+            || cleaned.eq_ignore_ascii_case("none")
+            || cleaned.to_ascii_lowercase().starts_with("no durable")
+            || cleaned.to_ascii_lowercase().starts_with("nothing new")
+        {
+            continue;
+        }
+        let clipped = if cleaned.len() > 220 {
+            let mut end = 220;
+            while end > 0 && !cleaned.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}…", cleaned[..end].trim_end())
+        } else {
+            cleaned
+        };
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&clipped))
+        {
+            out.push(clipped);
+            if out.len() >= 5 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Appends non-duplicate bullets to `.entropy/MEMORY.md` while strictly respecting [`MAX_MEMORY_CHARS`].
+pub fn append_project_memory_bullets_capped(
+    workspace_root: &Path,
+    bullets: &[String],
+) -> anyhow::Result<LearnMemoryResult> {
+    let path = project_memory_path(workspace_root);
+    let mut added = Vec::new();
+    let mut skipped_duplicates = 0usize;
+    let mut skipped_over_cap = 0usize;
+
+    for raw in bullets {
+        let existing_len = std::fs::read_to_string(&path)
+            .map(|s| s.trim().len())
+            .unwrap_or(0);
+        // Estimate the length after appending `- <note>\n` (plus `# Project Memory\n\n` if new).
+        let overhead = if existing_len == 0 { 22 } else { 4 };
+        if existing_len + overhead + raw.trim().len() > MAX_MEMORY_CHARS {
+            skipped_over_cap += 1;
+            continue;
+        }
+        match append_project_memory(workspace_root, raw) {
+            Ok((_, true)) => added.push(raw.trim().to_string()),
+            Ok((_, false)) => skipped_duplicates += 1,
+            Err(_) => {}
+        }
+    }
+
+    Ok(LearnMemoryResult {
+        path,
+        added,
+        skipped_duplicates,
+        skipped_over_cap,
+    })
+}
+
+/// Distills durable, project-specific lessons from the current conversation into `.entropy/MEMORY.md`
+/// within [`MAX_MEMORY_CHARS`].
+pub async fn distill_project_memory(
+    endpoint: &crate::engine::ModelEndpoint,
+    chat: &crate::chat::Chat,
+    workspace_root: &Path,
+    focus: Option<&str>,
+) -> anyhow::Result<LearnMemoryResult> {
+    anyhow::ensure!(
+        !chat.messages.is_empty(),
+        "conversation is empty — nothing to learn yet"
+    );
+
+    let existing = load_project_memory(workspace_root).unwrap_or_default();
+    let remaining_budget = MAX_MEMORY_CHARS.saturating_sub(existing.len());
+    anyhow::ensure!(
+        remaining_budget >= 40,
+        "{PROJECT_MEMORY_FILE} is already near its {MAX_MEMORY_CHARS}-char cap; trim it with `/memory edit` first"
+    );
+
+    let mut transcript = String::new();
+    let start = chat.messages.len().saturating_sub(24);
+    for msg in &chat.messages[start..] {
+        let role = msg["role"].as_str().unwrap_or("");
+        let text = match msg["content"].as_str() {
+            Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => continue,
+        };
+        let snippet = clip(&text, if role == "tool" { 350 } else { 700 });
+        transcript.push_str(&format!("[{role}]\n{snippet}\n\n"));
+    }
+    let transcript = clip(&transcript, 6_500);
+
+    let system = "You curate `.entropy/MEMORY.md` for a coding agent.\n\
+                  Extract 1 to 5 durable, high-signal project lessons from the conversation:\n\
+                  - Build/test commands, environment quirks, non-obvious invariants, architecture rules, user conventions.\n\
+                  - Skip one-off task status, transient file edits, or anything already in existing memory.\n\
+                  - Output ONLY plain markdown `- ` bullets (max 140 chars each), or `NONE` if nothing durable was learned.";
+
+    let mut user = String::new();
+    if !existing.is_empty() {
+        user.push_str("Existing `.entropy/MEMORY.md` (do NOT repeat these):\n");
+        user.push_str(&existing);
+        user.push_str("\n\n");
+    }
+    if let Some(f) = focus.map(str::trim).filter(|s| !s.is_empty()) {
+        user.push_str(&format!("User focus for `/learn`: {f}\n\n"));
+    }
+    user.push_str("Recent session transcript:\n");
+    user.push_str(&transcript);
+
+    let client = crate::wire::http_client();
+    let raw = crate::wire::complete_text(&client, endpoint, system, &user, 350, Some(0.1)).await?;
+    let bullets = parse_learned_memory_bullets(&raw);
+    append_project_memory_bullets_capped(workspace_root, &bullets)
+}
+
 /// Configuration for building the harness system prompt.
 #[derive(Debug, Clone)]
 pub struct PromptConfig {
@@ -202,7 +362,13 @@ pub fn build(cfg: &PromptConfig) -> String {
         prompt.push_str(&format!("; `bash` ({}) for commands", cfg.shell_label));
     }
     if cfg.subagents {
-        prompt.push_str("; `subagent` for isolated read-only research");
+        if cfg.edits && cfg.commands {
+            prompt.push_str("; `subagent` (research/`verify`/`worktree`)");
+        } else if cfg.commands {
+            prompt.push_str("; `subagent` (research/`verify`)");
+        } else {
+            prompt.push_str("; `subagent` for isolated read-only research");
+        }
     }
     prompt.push_str(".\n");
 
@@ -383,6 +549,46 @@ mod tests {
         assert!(clear_project_memory(&root).unwrap());
         assert!(!clear_project_memory(&root).unwrap());
         assert_eq!(build(&cfg), baseline);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_and_append_learned_memory_bullets_enforces_dedup_and_cap() {
+        let raw = "```markdown\n\
+                   # Learned\n\
+                   - Always run `cargo test --workspace --locked` before merging.\n\
+                   2. Keep base prompt + 7 tools under 1,000 tokens.\n\
+                   * always run `cargo test --workspace --locked` before merging.\n\
+                   - NONE\n\
+                   ```";
+        let bullets = parse_learned_memory_bullets(raw);
+        assert_eq!(bullets.len(), 2);
+        assert_eq!(bullets[0], "Always run `cargo test --workspace --locked` before merging.");
+        assert_eq!(bullets[1], "Keep base prompt + 7 tools under 1,000 tokens.");
+
+        let root = std::env::temp_dir().join(format!("entropy-learn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let res1 = append_project_memory_bullets_capped(&root, &bullets).unwrap();
+        assert_eq!(res1.added.len(), 2);
+        assert_eq!(res1.skipped_duplicates, 0);
+        assert_eq!(res1.skipped_over_cap, 0);
+
+        let res2 = append_project_memory_bullets_capped(&root, &bullets).unwrap();
+        assert!(res2.added.is_empty());
+        assert_eq!(res2.skipped_duplicates, 2);
+
+        // Fill near cap and verify overflow bullets are skipped rather than exceeding MAX_MEMORY_CHARS.
+        std::fs::write(project_memory_path(&root), "x".repeat(MAX_MEMORY_CHARS - 20)).unwrap();
+        let res3 = append_project_memory_bullets_capped(
+            &root,
+            &["This bullet is definitely longer than twenty characters".into()],
+        )
+        .unwrap();
+        assert!(res3.added.is_empty());
+        assert_eq!(res3.skipped_over_cap, 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

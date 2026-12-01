@@ -20,12 +20,17 @@
 //!
 //! Supported agent → client messages:
 //! - `session/update` notifications (`agent_thought_chunk`, `agent_message_chunk`,
-//!   `user_message_chunk`, `tool_call` with `locations`, `tool_call_update`, `usage_update`,
-//!   `current_mode_update`, `config_option_update`, `session_info_update`,
+//!   `user_message_chunk`, `tool_call` with `locations`, `tool_call_update` with `diff` blocks,
+//!   `usage_update`, `current_mode_update`, `config_option_update`, `session_info_update`,
 //!   `available_commands_update`)
-//! - `session/request_permission` reverse requests (`allow_once`, `allow_always`, `reject_once`)
+//! - `session/request_permission` reverse requests (`allow_once`, `allow_always`, `reject_once`,
+//!   with structured `diff` previews for `edit`/`write`)
+//! - `fs/read_text_file` & `fs/write_text_file` reverse requests when advertised by `clientCapabilities.fs`
+//! - `terminal/create`, `terminal/wait_for_exit`, `terminal/output`, `terminal/kill`, `terminal/release`
+//!   reverse requests when advertised by `clientCapabilities.terminal` (and `sandbox == off`)
 
 mod commands;
+mod host;
 mod sink;
 #[cfg(test)]
 mod tests;
@@ -53,6 +58,7 @@ use commands::{
     emit_available_commands, expand_acp_skill_prompt, parse_acp_prompt_blocks,
     try_handle_acp_slash_command,
 };
+use host::{AcpHostFileSystem, AcpTerminalRunner};
 use sink::{AcpEventSink, replay_chat_history};
 
 const ACP_PROTOCOL_VERSION: u32 = 1;
@@ -121,6 +127,8 @@ pub(super) struct AcpSession {
     pub(super) mcp_manager: Option<Arc<McpManager>>,
     pub(super) lsp_manager: Option<Arc<LspManager>>,
     pub(super) skills: Vec<Skill>,
+    pub(super) client_caps: AcpClientCapabilities,
+    pub(super) redo_checkpoints: Vec<entropy::TurnCheckpoint>,
     pub(super) active_prompt: Option<ActivePrompt>,
 }
 
@@ -373,7 +381,9 @@ async fn handle_client_message(
                 return;
             }
             let session_id = chat.id.clone();
-            let session = build_acp_session(chat, cwd, project_id, project_name, &params, cfg).await;
+            let session =
+                build_acp_session(chat, cwd, project_id, project_name, &params, cfg, *client_caps)
+                    .await;
             let modes = session_modes_payload(&session);
             let models = session_models_payload(&session);
             let config_options = session_config_options(&session);
@@ -461,7 +471,16 @@ async fn handle_client_message(
                 }
             };
             let replay_messages = chat.messages.clone();
-            let session = build_acp_session(chat, cwd.clone(), project_id, project_name, &params, cfg).await;
+            let session = build_acp_session(
+                chat,
+                cwd.clone(),
+                project_id,
+                project_name,
+                &params,
+                cfg,
+                *client_caps,
+            )
+            .await;
             let modes = session_modes_payload(&session);
             let models = session_models_payload(&session);
             let config_options = session_config_options(&session);
@@ -545,8 +564,16 @@ async fn handle_client_message(
                 return;
             }
             let forked_id = forked_chat.id.clone();
-            let mut session =
-                build_acp_session(forked_chat, cwd, project_id, project_name, &params, cfg).await;
+            let mut session = build_acp_session(
+                forked_chat,
+                cwd,
+                project_id,
+                project_name,
+                &params,
+                cfg,
+                *client_caps,
+            )
+            .await;
             if let Some((mode, conn, approvals, sandbox)) = inherited_state {
                 let _ = apply_session_mode(&mut session, &mode);
                 session.connection = conn;
@@ -806,6 +833,29 @@ async fn handle_client_message(
                 return;
             };
             if sess.active_prompt.is_some() {
+                let is_steer = params
+                    .get("_meta")
+                    .and_then(|m| m.get("steer"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if is_steer
+                    && let Some(blocks) = params.get("prompt").and_then(Value::as_array)
+                    && let Ok((steer_text, steer_images)) = parse_acp_prompt_blocks(blocks)
+                    && (!steer_text.trim().is_empty() || !steer_images.is_empty())
+                {
+                    let msg = build_user_message(&steer_text, &steer_images, None);
+                    if sess.sessions.steer(session_id, msg) {
+                        write_rpc_result(
+                            writer,
+                            req_id,
+                            json!({
+                                "stopReason": "end_turn",
+                                "_meta": { "steered": true }
+                            }),
+                        );
+                        return;
+                    }
+                }
                 write_rpc_error(
                     writer,
                     Some(req_id),
@@ -853,6 +903,7 @@ async fn handle_client_message(
                     next_client_req_id,
                     internal_tx,
                 )
+                .await
             {
                 return;
             }
@@ -970,7 +1021,32 @@ pub(super) fn spawn_acp_turn(
 
     let turn_index = sess.chat.messages.len().saturating_sub(1);
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_index, checkpoint_label));
-    let mut turn_cfg = match crate::build_turn_config(
+    let host_overrides = crate::TurnHostOverrides {
+        host_fs: (sess.client_caps.fs_read_text_file || sess.client_caps.fs_write_text_file)
+            .then(|| {
+                Arc::new(AcpHostFileSystem::new(
+                    session_id.to_string(),
+                    writer.clone(),
+                    pending_client_reqs.clone(),
+                    next_client_req_id.clone(),
+                    sess.client_caps.fs_read_text_file,
+                    sess.client_caps.fs_write_text_file,
+                )) as Arc<dyn entropy::HostFileSystem>
+            }),
+        runner: (sess.client_caps.terminal
+            && sess.sandbox == SandboxMode::Off
+            && sess.capabilities.bash)
+            .then(|| {
+                Arc::new(AcpTerminalRunner::new(
+                    session_id.to_string(),
+                    sess.cwd.clone(),
+                    writer.clone(),
+                    pending_client_reqs.clone(),
+                    next_client_req_id.clone(),
+                )) as Arc<dyn entropy::CommandRunner>
+            }),
+    };
+    let mut turn_cfg = match crate::build_turn_config_with_host(
         &sess.project_name,
         &sess.project_id,
         &sess.cwd,
@@ -988,6 +1064,7 @@ pub(super) fn spawn_acp_turn(
         Some(checkpoint.clone()),
         None,
         false,
+        host_overrides,
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -1075,6 +1152,7 @@ async fn build_acp_session(
     project_name: String,
     params: &Value,
     cfg: &AcpConfig,
+    client_caps: AcpClientCapabilities,
 ) -> AcpSession {
     let mut mcp_configs = cfg.config.mcp.clone();
     if let Some(arr) = params.get("mcpServers").and_then(Value::as_array) {
@@ -1131,6 +1209,8 @@ async fn build_acp_session(
         mcp_manager,
         lsp_manager,
         skills,
+        client_caps,
+        redo_checkpoints: Vec::new(),
         active_prompt: None,
     }
 }

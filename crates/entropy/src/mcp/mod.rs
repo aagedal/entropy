@@ -31,6 +31,13 @@ use crate::config::{McpOAuthConfig, McpServerConfig};
 use crate::engine::ApprovalPolicy;
 use crate::tools::{OutputCallback, ToolProvider, clip};
 
+pub mod oauth;
+pub use oauth::{
+    McpAuthOutcome, McpOAuthTokenRecord, McpTokenStore, OAuthMetadata, PkcePair, RegisteredClient,
+    authorize_mcp_oauth, discover_oauth_metadata, generate_pkce_pair, load_or_refresh_stored_token,
+    pkce_challenge_s256, refresh_oauth_token, register_oauth_client, sha256,
+};
+
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_LIST_PAGES: usize = 20;
@@ -347,13 +354,42 @@ impl HttpMcpClient {
         *self.capabilities.lock().await
     }
 
+    fn can_refresh_auth(&self) -> bool {
+        if let Some(oauth) = &self.cfg.oauth
+            && !oauth.is_pkce()
+        {
+            return true;
+        }
+        McpTokenStore::default_path()
+            .map(|p| McpTokenStore::load(&p))
+            .and_then(|store| store.get(&self.url).cloned())
+            .is_some_and(|rec| rec.refresh_token.is_some())
+    }
+
     async fn resolve_auth_token(&self, force_refresh: bool) -> anyhow::Result<Option<String>> {
         if let Some(static_token) = self.cfg.resolved_bearer_token() {
             return Ok(Some(static_token));
         }
-        let Some(oauth) = &self.cfg.oauth else {
-            return Ok(None);
-        };
+
+        // 1. Machine-to-machine OAuth 2.0 client_credentials flow.
+        if let Some(oauth) = &self.cfg.oauth
+            && !oauth.is_pkce()
+        {
+            let mut guard = self.oauth_token.lock().await;
+            if !force_refresh
+                && let Some(cached) = guard.as_ref()
+                && Instant::now() < cached.expires_at
+            {
+                return Ok(Some(cached.access_token.clone()));
+            }
+            let fetched = fetch_oauth_client_credentials(&self.http, &self.name, oauth).await?;
+            let token = fetched.access_token.clone();
+            *guard = Some(fetched);
+            return Ok(Some(token));
+        }
+
+        // 2. Interactive PKCE OAuth tokens persisted in `~/.config/entropy/mcp-tokens.json`
+        //    (works both with explicit `[mcp.<name>.oauth]` and zero-config RFC 9728/8414/7591).
         let mut guard = self.oauth_token.lock().await;
         if !force_refresh
             && let Some(cached) = guard.as_ref()
@@ -361,16 +397,49 @@ impl HttpMcpClient {
         {
             return Ok(Some(cached.access_token.clone()));
         }
-        let fetched = fetch_oauth_client_credentials(&self.http, &self.name, oauth).await?;
-        let token = fetched.access_token.clone();
-        *guard = Some(fetched);
+
+        let Some(store_path) = McpTokenStore::default_path() else {
+            return Ok(None);
+        };
+        let record_opt = if force_refresh {
+            let mut store = McpTokenStore::load(&store_path);
+            if let Some(existing) = store.get(&self.url).cloned()
+                && existing.refresh_token.is_some()
+            {
+                let refreshed = oauth::refresh_oauth_token(&self.http, &existing).await?;
+                store.insert(&self.url, refreshed.clone());
+                let _ = store.save(&store_path);
+                Some(refreshed)
+            } else {
+                None
+            }
+        } else {
+            oauth::load_or_refresh_stored_token(&self.http, &self.url, &store_path).await?
+        };
+
+        let Some(record) = record_opt else {
+            return Ok(None);
+        };
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let ttl_secs = record
+            .expires_at_unix
+            .map(|exp| exp.saturating_sub(now_unix).saturating_sub(OAUTH_EXPIRY_SKEW.as_secs()))
+            .unwrap_or(3_600)
+            .max(1);
+        let token = record.access_token;
+        *guard = Some(CachedOAuthToken {
+            access_token: token.clone(),
+            expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+        });
         Ok(Some(token))
     }
 
     async fn initialize(&self) -> anyhow::Result<()> {
         let init_res = match self.post_jsonrpc("initialize", initialize_params(), true, false).await {
             Ok(v) => v,
-            Err(HttpMcpError::Unauthorized) if self.cfg.oauth.is_some() => self
+            Err(HttpMcpError::Unauthorized) if self.can_refresh_auth() => self
                 .post_jsonrpc("initialize", initialize_params(), true, true)
                 .await
                 .map_err(HttpMcpError::into_anyhow)
@@ -391,7 +460,7 @@ impl HttpMcpClient {
     async fn request_with_reinit(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         match self.post_jsonrpc(method, params.clone(), false, false).await {
             Ok(v) => Ok(v),
-            Err(HttpMcpError::Unauthorized) if self.cfg.oauth.is_some() => {
+            Err(HttpMcpError::Unauthorized) if self.can_refresh_auth() => {
                 tracing::debug!(server = %self.name, "MCP HTTP 401; refreshing OAuth token");
                 self.post_jsonrpc(method, params, false, true)
                     .await
@@ -473,7 +542,7 @@ impl HttpMcpClient {
 
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            if !force_refresh_auth && self.cfg.oauth.is_some() {
+            if !force_refresh_auth && self.can_refresh_auth() {
                 return Err(HttpMcpError::Unauthorized);
             }
             let www_auth = resp
@@ -485,7 +554,9 @@ impl HttpMcpClient {
                 .map(|s| format!(" ({s})"))
                 .unwrap_or_default();
             return Err(HttpMcpError::Other(anyhow::anyhow!(
-                "MCP server `{}` requires authentication (401 Unauthorized{www_auth}); configure `bearer_token_env` or `[mcp.{}.oauth]`",
+                "MCP server `{}` requires authentication (401 Unauthorized{www_auth}); run `entropy --mcp-auth {}` or `/mcp auth {}` (or set `bearer_token_env` / `[mcp.{}.oauth]`)",
+                self.name,
+                self.name,
                 self.name,
                 self.name
             )));

@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -247,7 +249,14 @@ fn interpolate_custom_command(template: &str, args: &Value) -> String {
 }
 
 pub(super) fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 /// Direct local shell [`CommandRunner`] for standalone CLI/TUI sessions (no OS sandbox wrapper).
@@ -329,7 +338,12 @@ impl CommandRunner for LocalShellRunner {
         #[cfg(unix)]
         cmd.args(["-c", command]);
         #[cfg(windows)]
-        cmd.args(["/C", command]);
+        {
+            use std::os::windows::process::CommandExt as _;
+            // `/S /C "<cmd>"` strips only the outer quotes and passes `<cmd>` verbatim to `cmd.exe`
+            // without CRT `\"` escaping mangling embedded double-quoted paths or redirections.
+            cmd.args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
+        }
         cmd.current_dir(&self.cwd);
         Ok(cmd)
     }
@@ -401,6 +415,7 @@ impl BackgroundProcessManager {
             }
         }
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut std_cmd = runner.build_command(command)?;
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
@@ -691,7 +706,7 @@ pub async fn run_process(
 
 /// Like [`run_process`], additionally streaming decoded stdout/stderr chunks to `on_output` live.
 pub async fn run_process_streaming(
-    mut std_command: std::process::Command,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut std_command: std::process::Command,
     timeout: Duration,
     mut cancel: watch::Receiver<bool>,
     on_output: Option<OutputCallback>,

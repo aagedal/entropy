@@ -2,6 +2,32 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [Unreleased]
+
+### ACP v1 Host Integration
+- **Host-delegated filesystem (`fs/read_text_file`, `fs/write_text_file`)**: Added pluggable `entropy::HostFileSystem` on `Workspace` and wired `AcpHostFileSystem` when advertised by `clientCapabilities.fs`, allowing editors to serve unsaved dirty buffers to `read`/`edit` and track agent writes in their native undo stack.
+- **Host-delegated terminal (`terminal/*`)**: Added `AcpTerminalRunner` implementing `CommandRunner` over `terminal/create`, `terminal/wait_for_exit`, `terminal/output`, `terminal/kill`, and `terminal/release` when advertised by `clientCapabilities.terminal` (while preserving OS sandboxing whenever `sandbox != off`).
+- **Inline diff previews & mid-turn steering**: Attached structured ACP `diff` content blocks (`{ type: "diff", path, oldText, newText }`) to `edit`/`write` `session/request_permission` and `tool_call_update` messages, and added mid-turn steering support via `session/prompt` `_meta.steer: true`.
+- **Worktree patch management over ACP & RPC**: Added `/patches`, `/apply-patch [id|path] [--3way]`, and `/discard-patch [id|path]` in `--acp`, plus `patches`, `apply_patch`, and `discard_patch` commands in `--rpc`.
+
+### Sub-Agent & Core Tooling Level-Up
+- **Parallel `worktree` sub-agents**: Upgraded `engine::run_turn` to execute contiguous `worktree` (and mixed `read_only`/`worktree`) sub-agent batches concurrently via `join_all` (with sequential interactive approval gating and deterministic result ordering).
+- **3-way merge fallback & persisted patch metadata**: Added `git::apply_patch_file_with_options(..., allow_three_way)` for combining parallel worktree patches, persisted `patch_path` in `SubagentMeta` across reloads, and added shared `list_worktree_patches` / `discard_worktree_patch` helpers.
+- **Prompt alignment**: Updated base system prompt to inform models of `verify` and parallel `worktree` sub-agent modes when enabled (0 extra tokens in Plan mode).
+- **Opt-in zero-idle-cost `web_fetch` tool**: Added `WebFetchProvider` (`--web-fetch` or `web_fetch = true` in `config.toml`; 0 schema tokens when off or under offline `--sandbox workspace`) with per-hop DNS/IP SSRF protection, 2 MiB download caps, cancellation, and zero-dependency HTML-to-Markdown conversion.
+
+### Local-Model Context & Benchmark Efficiency
+- **Lossless-signal build & test output compaction**: Automatically strips ANSI/carriage-return spinner noise and collapses repetitive `cargo` compile/passing-test, `pytest`, `go test`, and `jest`/`vitest` lines inside `bash` while preserving every failure, panic, warning, error, and summary line verbatim (0 prompt/schema overhead).
+- **Tighter local `read` & sub-agent budgets**: Tuned `inline_output_cap` (5 KB at 16k, 16 KB at 64k), added `subagent_inline_output_cap` (~10.6 KB on 64k paired with remaining-file jump outlines), introduced `ContextBudget::for_subagent` (`55% → 35%` pruning on `<=64k` windows), and tightened local `SubagentBudget` defaults (`8` steps, `2×` window / `131k` tok cap, `120s` duration) to prevent multi-read timeouts.
+- **Fact-preserving pruning & compaction (`S5` retention)**: Deterministically retains key constant/definition declarations in Stage 1 `read` pruning stubs (`Key defs: ...`), Stage 2 clipped compaction transcripts (`[tool key defs]`), and fallback extractive summaries; updated `S5-compaction-retention` benchmark paths for modularized `subagent/mod.rs` and `mcp/mod.rs`.
+
+### Ecosystem, Security & Daily-Driver Polish
+- **MCP 2025-03-26 OAuth 2.0 Interactive PKCE + Dynamic Client Registration**: Added `entropy::mcp::oauth` with zero-dependency FIPS 180-4 SHA-256 PKCE `S256`, RFC 9728/8414 metadata discovery, RFC 7591 Dynamic Client Registration, `0o600` persistent token store (`~/.config/entropy/mcp-tokens.json`), automatic `refresh_token` renewal on expiry/401, CLI `--mcp-auth <server>`, and TUI `/mcp auth <server>` + `/mcp reconnect`.
+- **`/redo` checkpoints across TUI, RPC & ACP**: Added `TurnCheckpoint::restore_with_redo()` producing exact inverse checkpoints so `/undo` can be cleanly re-applied via `/redo` (TUI & ACP) and `redo` (RPC).
+- **Pre-approval colored unified diff previews**: When approving `edit` or `write` calls in the TUI (e.g. under `approvals = "everything"`), the inline approval bar dynamically expands to preview colored `+`/`-`/`@@` unified diff lines before pressing `[y]`/`[n]`.
+- **`/learn [focus]` project memory curation**: Added `distill_project_memory` and `/learn [focus]` to distill durable project lessons from the active session into `.entropy/MEMORY.md` while strictly deduplicating and enforcing the 3,000-char cap.
+- **Windows CI/Release & `crates.io` readiness**: Added `windows-latest` to CI and `x86_64-pc-windows-msvc` `.zip` + `.sha256` artifacts to Release workflows, made shell quoting and tests cross-platform for `cmd.exe`, and added full `crates.io` metadata (`readme`, `homepage`, `documentation`, `keywords`, `categories`) to both crate manifests.
+
 ## [0.5.0] - 2026-11-30
 
 First non-beta `0.5.0` release of the Entropy coding harness (`entropy`) and terminal UI (`entropy-tui`).

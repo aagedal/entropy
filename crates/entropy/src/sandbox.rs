@@ -107,9 +107,11 @@ pub struct LandlockPolicy {
 
 /// OS-sandboxed shell [`CommandRunner`] (macOS Seatbelt / Linux Bubblewrap + Landlock fallback).
 pub struct SandboxedShellRunner {
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     cwd: PathBuf,
     mode: SandboxMode,
     extra_writable_paths: Vec<PathBuf>,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     shell_program: String,
     shell_label: String,
 }
@@ -275,7 +277,7 @@ impl CommandRunner for SandboxedShellRunner {
         Self::check_available()?;
 
         #[cfg(target_os = "macos")]
-        let cmd = {
+        {
             let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
             let tmpdir = std::env::temp_dir();
             let profile = build_macos_seatbelt_profile_with_extras(
@@ -288,11 +290,11 @@ impl CommandRunner for SandboxedShellRunner {
             let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
             c.args(["-p", &profile, &self.shell_program, "-c", command]);
             c.current_dir(&self.cwd);
-            c
-        };
+            Ok(c)
+        }
 
         #[cfg(target_os = "linux")]
-        let cmd = {
+        {
             let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
             match detect_linux_backend() {
                 Some(LinuxSandboxBackend::Bubblewrap) => {
@@ -306,7 +308,7 @@ impl CommandRunner for SandboxedShellRunner {
                     );
                     let mut c = std::process::Command::new("bwrap");
                     c.args(args);
-                    c
+                    Ok(c)
                 }
                 Some(LinuxSandboxBackend::Landlock { abi_version }) => {
                     let tmpdir = std::env::temp_dir();
@@ -327,21 +329,20 @@ impl CommandRunner for SandboxedShellRunner {
                     unsafe {
                         c.pre_exec(move || prepared.apply_in_child());
                     }
-                    c
+                    Ok(c)
                 }
-                None => {
-                    return Err("Linux OS sandbox requires Bubblewrap (`bwrap`) or kernel Landlock LSM (Linux >= 5.13).".into());
-                }
+                None => Err(
+                    "Linux OS sandbox requires Bubblewrap (`bwrap`) or kernel Landlock LSM (Linux >= 5.13)."
+                        .into(),
+                ),
             }
-        };
+        }
 
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let cmd = {
+        {
             let _ = command;
-            return Err("OS sandbox is not supported on this platform.".into());
-        };
-
-        Ok(cmd)
+            Err("OS sandbox is not supported on this platform.".into())
+        }
     }
 }
 
@@ -1069,6 +1070,7 @@ mod tests {
         assert!(SandboxMode::WorkspaceNet.allows_network());
     }
 
+    #[cfg(unix)]
     #[test]
     fn builds_seatbelt_profile_confining_writes_and_hiding_credentials() {
         let ws = Path::new("/Users/dev/project");
@@ -1127,6 +1129,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn extra_writable_paths_allow_caches_but_reject_sensitive_credential_dirs() {
         let dir = std::env::temp_dir().join(format!("entropy-sb-extras-{}", std::process::id()));

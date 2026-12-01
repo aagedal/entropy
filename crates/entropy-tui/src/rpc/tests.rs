@@ -441,3 +441,116 @@ async fn rpc_parity_commands_cover_mode_model_fork_rewind_context_and_mcp() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn rpc_worktree_patches_list_apply_and_discard() {
+    let dir = std::env::temp_dir().join(format!("entropy-rpc-patch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {:?} failed", args);
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "Entropy Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(dir.join("note.txt"), "v1\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let patch_path = std::env::temp_dir().join(format!(
+        "entropy-out-wt-rpc-test-{}.txt",
+        std::process::id()
+    ));
+    let patch_body = "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-v1\n+v2\n";
+    std::fs::write(&patch_path, patch_body).unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let mut chat = Chat::new(&project_id);
+    store.save(&mut chat).unwrap();
+    let mut child = Chat::new_subagent(&project_id, &chat.id, "wt_rpc_1", "Implement", "Edit note", "local");
+    child.subagent.as_mut().unwrap().patch_path = Some(patch_path.display().to_string());
+    store.save(&mut child).unwrap();
+
+    let cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store,
+        connection: Connection {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            model: "mock-model".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Auto,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            startup_warning: None,
+        },
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        initial_chat: chat,
+        max_steps: 4,
+        include_deltas: false,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuf(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_rpc_io(cfg, BufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let _ = wait_for_event(&out_buf, |v| v["type"] == "ready").await;
+
+    async fn send_line(tx: &mut tokio::io::DuplexStream, line: &str) {
+        tx.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        tx.flush().await.unwrap();
+    }
+
+    send_line(&mut client_tx, r#"{"id":"p1","cmd":"patches"}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "p1").await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["patches"].as_array().unwrap().len(), 1);
+    assert_eq!(r["patches"][0]["subagent_id"], "wt_rpc_1");
+
+    send_line(&mut client_tx, r#"{"id":"p2","cmd":"apply_patch","target":"wt_rpc_1","three_way":true}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "p2").await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["applied"], true);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("note.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "v2\n"
+    );
+
+    send_line(&mut client_tx, r#"{"id":"p3","cmd":"discard_patch","target":"wt_rpc_1"}"#).await;
+    let r = wait_for_event(&out_buf, |v| v["id"] == "p3").await;
+    assert_eq!(r["ok"], true);
+    assert_eq!(r["discarded"], true);
+    assert!(!patch_path.exists());
+
+    send_line(&mut client_tx, r#"{"id":"q","cmd":"quit"}"#).await;
+    server.await.unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

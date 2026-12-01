@@ -173,12 +173,33 @@ impl SubagentConfig {
     }
 }
 
-/// Optional OAuth 2.0 client-credentials authentication for remote Streamable HTTP MCP servers
+/// Optional OAuth 2.0 authentication for remote Streamable HTTP MCP servers
 /// (`[mcp.<name>.oauth]` in `config.toml`).
+///
+/// Supports both:
+/// - **Interactive PKCE + Dynamic Client Registration** (`MCP 2025-03-26`, RFC 7636/8414/9728/7591):
+///   set `flow = "pkce"` (or omit `client_secret`/`token_url` to auto-discover endpoints) and run
+///   `entropy --mcp-auth <name>` or `/mcp auth <name>`.
+/// - **Machine-to-machine Client Credentials**: set `token_url`, `client_id`/`client_id_env`, and
+///   `client_secret`/`client_secret_env` (or `flow = "client_credentials"`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpOAuthConfig {
-    /// OAuth 2.0 token endpoint URL (e.g. `"https://auth.example.com/oauth/token"`).
+    /// OAuth flow: `"pkce"` (interactive browser login with refresh tokens) or `"client_credentials"`.
+    /// When omitted, inferred automatically from whether a client secret is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
+    /// OAuth 2.0 authorization endpoint URL (optional for PKCE — auto-discovered via RFC 9728/8414).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_url: Option<String>,
+    /// OAuth 2.0 token endpoint URL (optional for PKCE — auto-discovered via RFC 9728/8414).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token_url: String,
+    /// Optional RFC 7591 Dynamic Client Registration endpoint override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_url: Option<String>,
+    /// Optional fixed localhost port for the PKCE loopback redirect URI (`0` / omitted picks an ephemeral port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
     /// Environment variable holding the OAuth client ID (safe to commit).
@@ -189,7 +210,7 @@ pub struct McpOAuthConfig {
     /// Environment variable holding the OAuth client secret (safe to commit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_secret_env: Option<String>,
-    /// Optional OAuth scopes requested during client-credentials token exchange.
+    /// Optional OAuth scopes requested during authorization or token exchange.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
     /// Optional target audience parameter (required by Auth0 / OIDC providers).
@@ -204,6 +225,28 @@ impl McpOAuthConfig {
 
     pub fn resolved_client_secret(&self) -> Option<String> {
         resolve_direct_or_env(self.client_secret.as_deref(), self.client_secret_env.as_deref())
+    }
+
+    /// Returns `true` when this OAuth configuration should use interactive PKCE rather than
+    /// `client_credentials`.
+    pub fn is_pkce(&self) -> bool {
+        if let Some(flow) = self.flow.as_deref().map(str::trim) {
+            if flow.eq_ignore_ascii_case("pkce")
+                || flow.eq_ignore_ascii_case("authorization_code")
+                || flow.eq_ignore_ascii_case("interactive")
+            {
+                return true;
+            }
+            if flow.eq_ignore_ascii_case("client_credentials") {
+                return false;
+            }
+        }
+        // Auto-infer: if no client secret is configured and either authorization_url is set or
+        // token_url/client_id are omitted (discovery/DCR), treat as interactive PKCE.
+        self.resolved_client_secret().is_none()
+            && (self.authorization_url.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || self.token_url.trim().is_empty()
+                || self.resolved_client_id().is_none())
     }
 }
 
@@ -352,6 +395,9 @@ pub struct EntropyConfig {
     /// Timeout in seconds for `post_edit_check` (defaults to 15s when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_edit_check_timeout_secs: Option<u64>,
+    /// Opt-in built-in `web_fetch` tool (`false`/unset by default = 0 schema tokens; disabled when offline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_fetch: Option<bool>,
     /// Named local or cloud API profiles (`[profiles.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, ProfileConfig>,
@@ -485,6 +531,9 @@ impl EntropyConfig {
         }
         if other.post_edit_check_timeout_secs.is_some() {
             self.post_edit_check_timeout_secs = other.post_edit_check_timeout_secs;
+        }
+        if other.web_fetch.is_some() {
+            self.web_fetch = other.web_fetch;
         }
         for (k, v) in other.profiles {
             self.profiles.insert(k, v);
