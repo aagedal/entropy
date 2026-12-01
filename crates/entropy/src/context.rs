@@ -84,6 +84,18 @@ impl ContextBudget {
         Self::for_window(context_window)
     }
 
+    /// Tighter budget tuned for isolated sub-agents so multi-file exploration prunes stale
+    /// reads earlier on local `<= 64k` windows instead of ballooning to 40k+ peak tokens.
+    pub fn for_subagent(context_window: u64) -> Self {
+        let mut b = Self::for_window(context_window);
+        if b.context_window < LARGE_WINDOW_THRESHOLD {
+            b.prune_ratio = 0.55;
+            b.prune_target_ratio = 0.35;
+            b.keep_recent_tools = 3;
+        }
+        b
+    }
+
     pub fn prune_threshold(&self) -> u64 {
         ((self.context_window as f64) * (self.prune_ratio as f64)) as u64
     }
@@ -588,6 +600,118 @@ fn extract_offload_path(content: &str) -> Option<&str> {
     (!path.is_empty()).then_some(path)
 }
 
+/// Strips an optional `read` line-number gutter (`"  34 | code"` → `"code"`).
+fn strip_read_gutter(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    if let Some((num, rest)) = trimmed.split_once(" | ")
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rest.trim();
+    }
+    trimmed
+}
+
+fn is_upper_const_assignment(code: &str) -> bool {
+    let Some((lhs, _rhs)) = code.split_once('=').or_else(|| code.split_once(':')) else {
+        return false;
+    };
+    let ident = lhs.trim();
+    if ident.len() < 3 || ident.len() > 64 {
+        return false;
+    }
+    let has_upper = ident.bytes().any(|b| b.is_ascii_uppercase());
+    let valid_chars = ident
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    has_upper && valid_chars && (ident.contains('_') || ident.len() >= 4)
+}
+
+/// Deterministically extracts high-signal constant/value declarations (priority 1) and top-level
+/// type/function signatures (priority 2) from a `read` tool output so critical facts survive
+/// Stage 1 pruning and Stage 2 compaction even on tight 16k local windows.
+pub fn extract_key_fact_lines(content: &str, max_chars: usize) -> Vec<String> {
+    const CONST_PREFIXES: &[&str] = &[
+        "pub const ",
+        "pub(crate) const ",
+        "pub(super) const ",
+        "const ",
+        "pub static ",
+        "pub(crate) static ",
+        "pub(super) static ",
+        "static ",
+        "export const ",
+        "#define ",
+    ];
+    const DEF_PREFIXES: &[&str] = &[
+        "pub struct ",
+        "pub enum ",
+        "pub trait ",
+        "pub fn ",
+        "pub async fn ",
+        "pub type ",
+        "struct ",
+        "enum ",
+        "trait ",
+        "fn ",
+        "async fn ",
+        "class ",
+        "def ",
+        "export function ",
+        "export class ",
+        "export interface ",
+        "interface ",
+        "func ",
+    ];
+
+    let mut priority1: Vec<String> = Vec::new();
+    let mut priority2: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    for raw_line in content.lines() {
+        let code = strip_read_gutter(raw_line);
+        if code.is_empty()
+            || code.starts_with("//")
+            || code.starts_with('#') && !code.starts_with("#define ")
+            || code.starts_with('*')
+            || code.starts_with('[')
+        {
+            continue;
+        }
+        let is_p1 = CONST_PREFIXES.iter().any(|p| code.starts_with(p))
+            || is_upper_const_assignment(code);
+        let is_p2 = !is_p1 && DEF_PREFIXES.iter().any(|p| code.starts_with(p));
+        if !is_p1 && !is_p2 {
+            continue;
+        }
+        let clipped: String = code.chars().take(110).collect();
+        let entry = clipped.trim_end().to_string();
+        if !seen.insert(entry.clone()) {
+            continue;
+        }
+        if is_p1 {
+            priority1.push(entry);
+        } else if priority2.len() < 12 {
+            priority2.push(entry);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for item in priority1.into_iter().chain(priority2) {
+        let cost = item.len() + if out.is_empty() { 0 } else { 3 };
+        if !out.is_empty() && used + cost > max_chars {
+            break;
+        }
+        used += cost;
+        out.push(item);
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    out
+}
+
 fn format_pruned_stub(meta: Option<&ToolCallMeta>, content: &str) -> String {
     let preview: String = content
         .lines()
@@ -603,6 +727,17 @@ fn format_pruned_stub(meta: Option<&ToolCallMeta>, content: &str) -> String {
                 m.summary,
                 content.len()
             );
+        }
+        if m.is_read {
+            let facts = extract_key_fact_lines(content, 380);
+            if !facts.is_empty() {
+                return format!(
+                    "[Earlier tool output pruned: {} ({} chars). Key defs: {}. Re-run if needed.]",
+                    m.summary,
+                    content.len(),
+                    facts.join(" ; ")
+                );
+            }
         }
         return format!(
             "[Earlier tool output pruned: {} ({} chars). First line: {:?}. Re-run if needed.]",
@@ -876,6 +1011,16 @@ pub fn fallback_extractive_summary(chat: &Chat, split_index: usize) -> String {
                     }
                 }
             }
+            "tool" => {
+                if let Some(text) = msg["content"].as_str() {
+                    let facts = extract_key_fact_lines(text, 320);
+                    if !facts.is_empty() {
+                        let first = text.lines().next().unwrap_or("").trim();
+                        let label: String = first.chars().take(80).collect();
+                        out.push_str(&format!("- Tool ({label}): {}\n", facts.join(" ; ")));
+                    }
+                }
+            }
             _ => {}
         }
         if out.len() >= 4_000 {
@@ -1077,9 +1222,23 @@ fn format_messages_for_compaction(messages: &[Value], per_msg_clip: usize) -> St
                 .join("\n"),
             _ => String::new(),
         };
-        let snippet = crate::tools::clip(content.trim(), per_msg_clip);
+        let trimmed = content.trim();
+        let effective_clip = if role == "tool" {
+            per_msg_clip.max(2_400)
+        } else {
+            per_msg_clip
+        };
+        let snippet = crate::tools::clip(trimmed, effective_clip);
         if !snippet.is_empty() {
             out.push_str(&format!("[{role}]: {snippet}\n"));
+            // If a tool output was clipped, preserve any key constant/definition lines that may
+            // have fallen into the omitted middle so compaction never loses exact values.
+            if role == "tool" && trimmed.chars().count() > effective_clip {
+                let facts = extract_key_fact_lines(trimmed, 420);
+                if !facts.is_empty() {
+                    out.push_str(&format!("[tool key defs]: {}\n", facts.join(" ; ")));
+                }
+            }
         }
         if let Some(calls) = msg["tool_calls"].as_array() {
             for call in calls {
@@ -1170,7 +1329,7 @@ pub fn build_compaction_prompt_with_options(
         "Summarize this coding session tightly so the coding agent can continue seamlessly. \
          Keep ONLY high-signal facts in short bullet points:\n\
          - Goal & user constraints\n\
-         - Key findings (exact file paths, symbols, errors)\n\
+         - Key findings (exact file paths, symbols, exact numeric constants/values, errors)\n\
          - Changes already made\n\
          - Remaining work / next steps{split_turn_clause}\n\
          Be concise (under 400 words). Do not invent facts. Note: read/modified file paths are tracked separately."
@@ -1548,5 +1707,80 @@ mod tests {
         assert_eq!(wire[2]["tool_call_id"], "t1");
         assert!(wire[2]["content"].as_str().unwrap().contains("may have partially executed"));
         assert_eq!(wire[3]["role"], "user");
+    }
+
+    #[test]
+    fn pruning_and_compaction_preserve_key_constants_on_tight_windows() {
+        let mut big_read = String::from("[crates/entropy/src/engine/mod.rs — lines 1–120 of 120]\n");
+        for i in 1..=25 {
+            big_read.push_str(&format!("{i:>3} | // comment padding line {i} {}\n", "x".repeat(60)));
+        }
+        big_read.push_str(" 26 | pub const MAX_STEPS: usize = 60;\n");
+        big_read.push_str(" 27 | pub const LAZY_MCP_THRESHOLD: usize = 5;\n");
+        for i in 28..=90 {
+            big_read.push_str(&format!("{i:>3} | // trailing code line {i} {}\n", "y".repeat(60)));
+        }
+
+        // 1. Stage 1 pruning stub for a `read` tool retains key constant declarations.
+        let system = json!({"role": "system", "content": "sys"});
+        let mut msgs = vec![
+            json!({"role": "user", "content": "audit constants"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "r1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"crates/entropy/src/engine/mod.rs"}"#}},
+                    {"id": "r2", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"other.rs"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "r1", "content": big_read.clone()}),
+            json!({"role": "tool", "tool_call_id": "r2", "content": "recent small read"}),
+        ];
+        let mut state = PruneState::default();
+        let budget = ContextBudget {
+            context_window: 2_000,
+            prune_ratio: 0.40,
+            prune_target_ratio: 0.20,
+            compact_ratio: 0.85,
+            keep_recent_tools: 1,
+            keep_recent_messages: 2,
+            keep_recent_tokens: 500,
+        };
+        let report = apply_pruning_epoch(&system, &mut msgs, &[], &budget, &mut state);
+        assert!(report.epoch_triggered);
+        let stub = msgs[2]["content"].as_str().unwrap();
+        assert!(stub.starts_with("[Earlier tool output pruned: read crates/entropy/src/engine/mod.rs"), "{stub}");
+        assert!(stub.contains("MAX_STEPS: usize = 60"), "{stub}");
+        assert!(stub.contains("LAZY_MCP_THRESHOLD: usize = 5"), "{stub}");
+        assert!(stub.len() < 700, "stub should stay compact, got {} chars", stub.len());
+
+        // 2. Stage 2 compaction prompt and fallback summary both retain middle-of-file constants.
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "audit constants"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "r1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"crates/entropy/src/engine/mod.rs"}"#}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "r1", "content": big_read}),
+            json!({"role": "assistant", "content": "next"}),
+            json!({"role": "user", "content": "summarize"}),
+        ];
+        let prompt_msgs = build_compaction_prompt(&chat, 4);
+        assert!(prompt_msgs[0]["content"].as_str().unwrap().contains("exact numeric constants"));
+        let transcript = prompt_msgs[1]["content"].as_str().unwrap();
+        assert!(transcript.contains("MAX_STEPS: usize = 60"), "{transcript}");
+        assert!(transcript.contains("LAZY_MCP_THRESHOLD: usize = 5"), "{transcript}");
+
+        let fallback = fallback_extractive_summary(&chat, 4);
+        assert!(fallback.contains("MAX_STEPS: usize = 60"), "{fallback}");
+
+        // 3. Sub-agent budget prunes earlier than main chat on local 64k windows.
+        let main_64k = ContextBudget::for_window(65_536);
+        let sub_64k = ContextBudget::for_subagent(65_536);
+        assert!(sub_64k.prune_ratio < main_64k.prune_ratio);
+        assert!(sub_64k.prune_target_ratio < main_64k.prune_target_ratio);
+        assert!(sub_64k.keep_recent_tools < main_64k.keep_recent_tools);
     }
 }

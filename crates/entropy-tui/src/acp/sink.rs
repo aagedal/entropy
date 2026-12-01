@@ -1,15 +1,19 @@
 //! ACP `session/update` streaming sink, tool metadata/locations, usage updates, and history replay.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use entropy::{
-    EventSink, HarnessEvent, SessionManager, extract_bash_command, suggest_command_prefix,
+    EditSpec, EventSink, HarnessEvent, SessionManager, apply_edit, apply_multi_edit,
+    extract_bash_command, suggest_command_prefix,
 };
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
+
+const MAX_DIFF_PREVIEW_BYTES: u64 = 256 * 1024;
 
 use super::{
     PendingClientRequest, PendingClientRequests, emit_session_update, emit_text_chunk,
@@ -34,6 +38,7 @@ pub(super) struct AcpEventSink {
     next_client_req_id: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     cursor: Mutex<DeltaCursor>,
+    pending_diffs: Mutex<HashMap<String, Value>>,
 }
 
 impl AcpEventSink {
@@ -60,6 +65,7 @@ impl AcpEventSink {
                 last_used: 0,
                 last_size: 0,
             }),
+            pending_diffs: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -130,6 +136,20 @@ impl EventSink for AcpEventSink {
 
                         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
                             for call in calls {
+                                let call_id = call["id"].as_str().unwrap_or("");
+                                let name = call["function"]["name"].as_str().unwrap_or("tool");
+                                let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
+                                if matches!(name, "edit" | "write")
+                                    && !call_id.is_empty()
+                                    && let Ok(parsed) = serde_json::from_str::<Value>(raw_args)
+                                    && let Some(diff_block) =
+                                        build_acp_diff_content(&self.cwd, name, &parsed)
+                                {
+                                    self.pending_diffs
+                                        .lock()
+                                        .unwrap()
+                                        .insert(call_id.to_string(), diff_block);
+                                }
                                 emit_tool_call_start(
                                     &self.writer,
                                     &self.session_id,
@@ -141,7 +161,14 @@ impl EventSink for AcpEventSink {
                         }
                     }
                     Some("tool") => {
-                        emit_tool_call_result(&self.writer, &self.session_id, &message);
+                        let call_id = message["tool_call_id"].as_str().unwrap_or("");
+                        let diff_block = self.pending_diffs.lock().unwrap().remove(call_id);
+                        emit_tool_call_result(
+                            &self.writer,
+                            &self.session_id,
+                            &message,
+                            diff_block,
+                        );
                     }
                     _ => {}
                 }
@@ -227,6 +254,7 @@ impl EventSink for AcpEventSink {
                 let raw_input: Value =
                     serde_json::from_str(&arguments).unwrap_or_else(|_| json!({ "raw": arguments }));
                 let locations = extract_tool_locations(&self.cwd, &name, &raw_input);
+                let diff_block = build_acp_diff_content(&self.cwd, &name, &raw_input);
                 let mut tool_call_obj = json!({
                     "toolCallId": call,
                     "title": format_tool_title(&name, &arguments),
@@ -236,6 +264,9 @@ impl EventSink for AcpEventSink {
                 });
                 if !locations.is_empty() {
                     tool_call_obj["locations"] = Value::Array(locations);
+                }
+                if let Some(diff) = diff_block {
+                    tool_call_obj["content"] = json!([diff]);
                 }
                 let perm_req = json!({
                     "jsonrpc": "2.0",
@@ -327,6 +358,7 @@ fn emit_tool_call_result(
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
     session_id: &str,
     message: &Value,
+    diff_block: Option<Value>,
 ) {
     let call_id = message["tool_call_id"].as_str().unwrap_or("");
     let out = extract_message_text(&message["content"]);
@@ -335,6 +367,19 @@ fn emit_tool_call_result(
     } else {
         "completed"
     };
+    let mut content = Vec::new();
+    if status == "completed"
+        && let Some(diff) = diff_block
+    {
+        content.push(diff);
+    }
+    content.push(json!({
+        "type": "content",
+        "content": {
+            "type": "text",
+            "text": out
+        }
+    }));
     emit_session_update(
         writer,
         session_id,
@@ -342,13 +387,7 @@ fn emit_tool_call_result(
             "sessionUpdate": "tool_call_update",
             "toolCallId": call_id,
             "status": status,
-            "content": [{
-                "type": "content",
-                "content": {
-                    "type": "text",
-                    "text": out
-                }
-            }],
+            "content": content,
             "rawOutput": out
         }),
     );
@@ -387,7 +426,7 @@ pub(super) fn replay_chat_history(
                 }
             }
             Some("tool") => {
-                emit_tool_call_result(writer, session_id, msg);
+                emit_tool_call_result(writer, session_id, msg, None);
             }
             _ => {}
         }
@@ -444,6 +483,79 @@ pub(super) fn extract_tool_locations(cwd: &Path, name: &str, args: &Value) -> Ve
     vec![loc]
 }
 
+/// Builds an ACP v1 `diff` content block (`{ type: "diff", path, oldText, newText }`) for
+/// `edit` and `write` tool calls so host editors can render rich inline diff previews during
+/// `session/request_permission` and `tool_call_update`.
+pub(super) fn build_acp_diff_content(cwd: &Path, name: &str, args: &Value) -> Option<Value> {
+    if !matches!(name, "edit" | "write") {
+        return None;
+    }
+    let raw_path = args.get("path").and_then(Value::as_str)?.trim();
+    if raw_path.is_empty() {
+        return None;
+    }
+    let resolved = {
+        let p = PathBuf::from(raw_path);
+        if p.is_absolute() { p } else { cwd.join(p) }
+    };
+    let existing = std::fs::metadata(&resolved)
+        .ok()
+        .filter(|m| m.is_file() && m.len() <= MAX_DIFF_PREVIEW_BYTES)
+        .and_then(|_| std::fs::read_to_string(&resolved).ok());
+
+    match name {
+        "write" => {
+            let new_text = args.get("content").and_then(Value::as_str)?;
+            Some(json!({
+                "type": "diff",
+                "path": resolved.display().to_string(),
+                "oldText": existing,
+                "newText": new_text
+            }))
+        }
+        "edit" => {
+            if let Some(old_file) = existing {
+                let updated = if let Some(raw_edits) = args.get("edits") {
+                    serde_json::from_value::<Vec<EditSpec>>(raw_edits.clone())
+                        .ok()
+                        .and_then(|specs| apply_multi_edit(raw_path, &old_file, &specs).ok())
+                        .map(|o| o.updated)
+                } else if let (Some(old_s), Some(new_s)) = (
+                    args.get("old_string").and_then(Value::as_str),
+                    args.get("new_string").and_then(Value::as_str),
+                ) {
+                    let all = args
+                        .get("replace_all")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    apply_edit(raw_path, &old_file, old_s, new_s, all)
+                        .ok()
+                        .map(|o| o.updated)
+                } else {
+                    None
+                };
+                if let Some(new_file) = updated {
+                    return Some(json!({
+                        "type": "diff",
+                        "path": resolved.display().to_string(),
+                        "oldText": old_file,
+                        "newText": new_file
+                    }));
+                }
+            }
+            let old_s = args.get("old_string").and_then(Value::as_str)?;
+            let new_s = args.get("new_string").and_then(Value::as_str)?;
+            Some(json!({
+                "type": "diff",
+                "path": resolved.display().to_string(),
+                "oldText": old_s,
+                "newText": new_s
+            }))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn acp_tool_kind(name: &str) -> &'static str {
     match name {
         "read" => "read",
@@ -451,6 +563,7 @@ pub(super) fn acp_tool_kind(name: &str) -> &'static str {
         "glob" | "grep" | "lsp" => "search",
         "bash" => "execute",
         "subagent" => "think",
+        "web_fetch" => "fetch",
         _ => "other",
     }
 }
@@ -501,6 +614,7 @@ pub(super) fn format_tool_title(name: &str, raw_args: &str) -> String {
                 _ => format!("Sub-agent: {desc}"),
             }
         }
+        "web_fetch" => format!("Fetch {}", args["url"].as_str().unwrap_or("")),
         other => other.to_string(),
     }
 }

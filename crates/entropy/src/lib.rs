@@ -72,8 +72,10 @@ pub use lsp::{
     format_lsp_symbols, path_to_file_uri, resolve_symbol_position,
 };
 pub use mcp::{
-    LAZY_MCP_THRESHOLD, McpManager, McpPromptArgument, McpPromptInfo, McpPromptMessage,
-    McpResourceInfo, McpServerStatus, McpToolInfo,
+    LAZY_MCP_THRESHOLD, McpAuthOutcome, McpManager, McpOAuthTokenRecord, McpPromptArgument,
+    McpPromptInfo, McpPromptMessage, McpResourceInfo, McpServerStatus, McpTokenStore, McpToolInfo,
+    OAuthMetadata, PkcePair, RegisteredClient, authorize_mcp_oauth, discover_oauth_metadata,
+    generate_pkce_pair, load_or_refresh_stored_token, refresh_oauth_token, register_oauth_client,
 };
 pub use models::{
     BUILTIN_PROVIDERS, ModelInfo, ModelPricing, ProviderPreset, ReasoningEffort, WireProtocol,
@@ -82,8 +84,9 @@ pub use models::{
     normalize_base_url,
 };
 pub use prompt::{
-    MAX_MEMORY_CHARS, PROJECT_MEMORY_FILE, PromptConfig, append_project_memory,
-    clear_project_memory, load_project_memory, project_memory_path,
+    LearnMemoryResult, MAX_MEMORY_CHARS, PROJECT_MEMORY_FILE, PromptConfig, append_project_memory,
+    append_project_memory_bullets_capped, clear_project_memory, distill_project_memory,
+    load_project_memory, parse_learned_memory_bullets, project_memory_path,
 };
 pub use sandbox::{
     LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
@@ -92,9 +95,10 @@ pub use sandbox::{
 pub use skills::{Skill, SkillScope, format_skill_index};
 pub use subagent::{
     DEFAULT_CLOUD_SUBAGENT_DURATION_SECS, DEFAULT_LOCAL_SUBAGENT_DURATION_SECS,
-    DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentBudget, SubagentCapabilities,
+    DEFAULT_LOCAL_SUBAGENT_STEPS, DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentBudget, SubagentCapabilities,
     SubagentEvent, SubagentMode, SubagentObserver, SubagentPersistence, SubagentRequest,
-    build_review_request, extract_worktree_patch_path, run_subagent_loop,
+    WorktreePatchInfo, build_review_request, discard_worktree_patch, extract_worktree_patch_path,
+    is_worktree_patch_file, list_worktree_patches, run_subagent_loop,
     run_subagent_loop_with_budget, run_subagent_loop_with_capabilities,
     run_subagent_loop_with_options,
 };
@@ -104,8 +108,11 @@ pub use wire::{
     stream_chat_with_cache,
 };
 pub use tools::{
-    BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry, FileReadTracker,
-    Kind, LocalShellRunner, OutputCallback, PathMapper, PostEditChecker, ReplayPolicy,
-    ToolProvider, Workspace, WorkspaceFolder, clip, clip_inline, inline_output_cap, kind,
+    BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry,
+    DEFAULT_WEB_FETCH_MAX_CHARS, FileReadTracker, HARD_WEB_FETCH_MAX_CHARS, HostFileSystem, Kind,
+    LocalShellRunner, OutputCallback, PathMapper, PostEditChecker, ReplayPolicy, ToolProvider,
+    WebFetchProvider, Workspace, WorkspaceFolder, clean_ansi_and_cr, clip, clip_inline,
+    compact_command_output, html_to_markdown, inline_output_cap, is_blocked_ip, kind,
     offload_if_large, replay_policy, run_process, run_process_streaming,
+    subagent_inline_output_cap,
 };

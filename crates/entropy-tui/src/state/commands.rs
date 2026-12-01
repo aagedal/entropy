@@ -316,6 +316,30 @@ impl AppState {
                     CommandAction::None
                 }
             }
+            "redo" => {
+                if self.redo_last_checkpoint() {
+                    CommandAction::RefreshGit
+                } else {
+                    CommandAction::None
+                }
+            }
+            "learn" => {
+                if self.busy {
+                    self.push_notice("Wait for the current turn to finish before running `/learn`.", true);
+                    return CommandAction::None;
+                }
+                if !self.connection.is_ready() {
+                    self.push_notice("No model selected. Run `/model` or `/provider` first.", true);
+                    return CommandAction::None;
+                }
+                if self.chat.messages.is_empty() {
+                    self.push_notice("Nothing in this session to learn from yet.", false);
+                    return CommandAction::None;
+                }
+                let focus = (!rest.trim().is_empty()).then(|| rest.trim().to_string());
+                self.push_notice("Distilling durable project lessons into `.entropy/MEMORY.md`…", false);
+                CommandAction::LearnMemory { focus }
+            }
             "rewind" => {
                 self.open_rewind_overlay();
                 CommandAction::None
@@ -516,6 +540,7 @@ impl AppState {
                         self.chat = forked;
                         self.notices.clear();
                         self.checkpoints.clear();
+                        self.redo_checkpoints.clear();
                         self.active_subagents.clear();
                         self.subagent_order.clear();
                         self.emitted_message_count = 0;
@@ -782,8 +807,60 @@ impl AppState {
                 CommandAction::None
             }
             "mcp" => {
-                self.overlay = Some(Overlay::Mcp);
-                CommandAction::None
+                if rest.is_empty() {
+                    self.overlay = Some(Overlay::Mcp);
+                    CommandAction::None
+                } else {
+                    let (sub, arg) = match rest.split_once(char::is_whitespace) {
+                        Some((s, a)) => (s.trim().to_ascii_lowercase(), a.trim()),
+                        None => (rest.trim().to_ascii_lowercase(), ""),
+                    };
+                    match sub.as_str() {
+                        "auth" | "login" => {
+                            if arg.is_empty() {
+                                let http_servers: Vec<&str> = self
+                                    .config
+                                    .mcp
+                                    .iter()
+                                    .filter(|(_, s)| s.is_http())
+                                    .map(|(k, _)| k.as_str())
+                                    .collect();
+                                let hint = if http_servers.is_empty() {
+                                    "No Streamable HTTP MCP servers configured.".to_string()
+                                } else {
+                                    format!("HTTP MCP servers: {}", http_servers.join(", "))
+                                };
+                                self.push_notice(format!("Usage: `/mcp auth <server>`. {hint}"), true);
+                                CommandAction::None
+                            } else if !self.config.mcp.contains_key(arg) {
+                                self.push_notice(
+                                    format!("Unknown MCP server `{arg}`. Run `/mcp` to inspect configured servers."),
+                                    true,
+                                );
+                                CommandAction::None
+                            } else {
+                                self.push_notice(
+                                    format!("Starting OAuth 2.0 PKCE login for MCP server `{arg}`…"),
+                                    false,
+                                );
+                                CommandAction::McpAuth {
+                                    server: arg.to_string(),
+                                }
+                            }
+                        }
+                        "reconnect" | "reload" => {
+                            self.push_notice("Reconnecting configured MCP servers…", false);
+                            CommandAction::McpReconnect
+                        }
+                        _ => {
+                            self.push_notice(
+                                "Usage: `/mcp [auth <server> | reconnect]`.",
+                                true,
+                            );
+                            CommandAction::None
+                        }
+                    }
+                }
             }
             "config" => {
                 let path = EntropyConfig::global_path();

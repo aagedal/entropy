@@ -16,8 +16,8 @@ use super::process::{
     shell_single_quote,
 };
 use super::{
-    MAX_RESULT, PathMapper, WorkspaceFolder, clip, clip_inline, is_offloaded_output_file,
-    offload_if_large, tail_diagnostic,
+    HostFileSystem, MAX_RESULT, PathMapper, WorkspaceFolder, clip, clip_inline,
+    is_offloaded_output_file, offload_if_large, tail_diagnostic,
 };
 
 const POST_EDIT_TAIL_LINES: usize = 30;
@@ -235,6 +235,8 @@ pub struct Workspace {
     runner: Option<Arc<dyn CommandRunner>>,
     /// Optional virtual-path mapper (e.g. Linux VM `/workspace` → host path).
     path_mapper: Option<Arc<dyn PathMapper>>,
+    /// Optional host-delegated text filesystem (e.g. ACP `fs/read_text_file` & `fs/write_text_file`).
+    host_fs: Option<Arc<dyn HostFileSystem>>,
     /// Optional per-turn file checkpoint recorder for `/undo` and turn rewind.
     checkpoint: Option<Arc<CheckpointRecorder>>,
     /// Optional post-edit checker executed after successful `write`/`edit` calls.
@@ -279,6 +281,7 @@ impl Workspace {
             folders,
             runner,
             path_mapper: None,
+            host_fs: None,
             checkpoint: None,
             post_edit_check: None,
             lsp: None,
@@ -333,6 +336,13 @@ impl Workspace {
 
     pub fn with_path_mapper(mut self, mapper: Arc<dyn PathMapper>) -> Self {
         self.path_mapper = Some(mapper);
+        self
+    }
+
+    /// Attaches an optional host-delegated [`HostFileSystem`] (e.g. ACP `fs/read_text_file` and
+    /// `fs/write_text_file`) so editors serve unsaved buffers and track edits natively.
+    pub fn with_host_fs(mut self, fs: Arc<dyn HostFileSystem>) -> Self {
+        self.host_fs = Some(fs);
         self
     }
 
@@ -550,8 +560,8 @@ impl Workspace {
             "glob" => self.glob(&args),
             "grep" => self.grep(&args),
             "lsp" if self.lsp.is_some() => self.lsp_query(&args, read_budget, cancel.clone()).await,
-            "write" if self.edits => self.write(&args),
-            "edit" if self.edits => self.edit(&args),
+            "write" if self.edits => self.write(&args).await,
+            "edit" if self.edits => self.edit(&args).await,
             "bash" if self.runner.is_some() => self.bash(&args, cancel.clone(), on_output).await,
             _ => Err(format!("there is no tool called `{name}` here")),
         };
@@ -688,22 +698,40 @@ impl Workspace {
             return self.list(&path);
         }
         let shown = self.show(&path);
-        let file = std::fs::File::open(&path).map_err(|e| format!("{shown}: {e}"))?;
-        let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
-        if !meta.is_file() {
-            return Err(format!("{shown} is not a regular file"));
-        }
-        if meta.len() > MAX_READ_FILE {
-            return Err(format!("{shown} is too large to read ({} bytes)", meta.len()));
-        }
-        let mut bytes = Vec::with_capacity(meta.len().min(MAX_READ_FILE) as usize);
-        use std::io::Read as _;
-        file.take(MAX_READ_FILE + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("{shown}: {e}"))?;
-        if (bytes.len() as u64) > MAX_READ_FILE {
-            return Err(format!("{shown} is too large to read (>{MAX_READ_FILE} bytes)"));
-        }
+        let bytes = if let Some(host_fs) = &self.host_fs
+            && !is_likely_image_path(&path)
+            && !is_offloaded_output_file(&path)
+            && let Some(text) = host_fs
+                .read_text_file(&path)
+                .await
+                .map_err(|e| format!("{shown}: {e}"))?
+        {
+            if (text.len() as u64) > MAX_READ_FILE {
+                return Err(format!(
+                    "{shown} is too large to read ({} bytes)",
+                    text.len()
+                ));
+            }
+            text.into_bytes()
+        } else {
+            let file = std::fs::File::open(&path).map_err(|e| format!("{shown}: {e}"))?;
+            let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
+            if !meta.is_file() {
+                return Err(format!("{shown} is not a regular file"));
+            }
+            if meta.len() > MAX_READ_FILE {
+                return Err(format!("{shown} is too large to read ({} bytes)", meta.len()));
+            }
+            let mut bytes = Vec::with_capacity(meta.len().min(MAX_READ_FILE) as usize);
+            use std::io::Read as _;
+            file.take(MAX_READ_FILE + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("{shown}: {e}"))?;
+            if (bytes.len() as u64) > MAX_READ_FILE {
+                return Err(format!("{shown} is too large to read (>{MAX_READ_FILE} bytes)"));
+            }
+            bytes
+        };
         if let Some(mime) = crate::attachments::detect_mime(&bytes) {
             if bytes.len() > crate::attachments::MAX_IMAGE_BYTES {
                 return Err(format!(
@@ -1153,21 +1181,29 @@ impl Workspace {
         }
     }
 
-    fn write(&self, args: &Value) -> Result<String, String> {
+    async fn write(&self, args: &Value) -> Result<String, String> {
         let path = self.resolve(str_arg(args, "path")?, Access::Write)?;
         let content = str_arg(args, "content")?;
+        let shown = self.show(&path);
         if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(format!("{} is a symlink", self.show(&path)));
+            return Err(format!("{shown} is a symlink"));
         }
-        let existed = path.exists();
-        let before_bytes = existed.then(|| std::fs::read(&path).ok()).flatten();
+        let existed_on_disk = path.exists();
+        let before_bytes = if let Some(host_fs) = &self.host_fs {
+            match host_fs.read_text_file(&path).await {
+                Ok(Some(text)) => Some(text.into_bytes()),
+                Ok(None) => existed_on_disk.then(|| std::fs::read(&path).ok()).flatten(),
+                Err(_) => existed_on_disk.then(|| std::fs::read(&path).ok()).flatten(),
+            }
+        } else {
+            existed_on_disk.then(|| std::fs::read(&path).ok()).flatten()
+        };
+        let existed = existed_on_disk || before_bytes.is_some();
         if let Some(bytes) = &before_bytes
             && !self.read_tracker.is_fresh(&path, bytes)
         {
             return Err(format!(
-                "{} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {} first before overwriting.",
-                self.show(&path),
-                self.show(&path),
+                "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before overwriting.",
             ));
         }
         let before = before_bytes.and_then(|b| String::from_utf8(b).ok());
@@ -1177,9 +1213,18 @@ impl Workspace {
         if let Some(ckpt) = &self.checkpoint {
             ckpt.record_before_write(&path);
         }
-        std::fs::write(&path, content).map_err(|e| format!("{}: {e}", self.show(&path)))?;
+        let written_via_host = if let Some(host_fs) = &self.host_fs {
+            host_fs
+                .write_text_file(&path, content)
+                .await
+                .map_err(|e| format!("{shown}: {e}"))?
+        } else {
+            false
+        };
+        if !written_via_host {
+            std::fs::write(&path, content).map_err(|e| format!("{shown}: {e}"))?;
+        }
         self.read_tracker.record(&path, content.as_bytes());
-        let shown = self.show(&path);
         let mut msg = format!(
             "{} {} ({} lines).",
             if existed { "Replaced" } else { "Created" },
@@ -1196,10 +1241,19 @@ impl Workspace {
         Ok(msg)
     }
 
-    fn edit(&self, args: &Value) -> Result<String, String> {
+    async fn edit(&self, args: &Value) -> Result<String, String> {
         let path = self.resolve(str_arg(args, "path")?, Access::Write)?;
         let shown = self.show(&path);
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?;
+        let text = if let Some(host_fs) = &self.host_fs
+            && let Some(host_text) = host_fs
+                .read_text_file(&path)
+                .await
+                .map_err(|e| format!("{shown}: {e}"))?
+        {
+            host_text
+        } else {
+            std::fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?
+        };
         if !self.read_tracker.is_fresh(&path, text.as_bytes()) {
             return Err(format!(
                 "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before editing."
@@ -1220,7 +1274,17 @@ impl Workspace {
         if let Some(ckpt) = &self.checkpoint {
             ckpt.record_before_write(&path);
         }
-        std::fs::write(&path, &outcome.updated).map_err(|e| format!("{shown}: {e}"))?;
+        let written_via_host = if let Some(host_fs) = &self.host_fs {
+            host_fs
+                .write_text_file(&path, &outcome.updated)
+                .await
+                .map_err(|e| format!("{shown}: {e}"))?
+        } else {
+            false
+        };
+        if !written_via_host {
+            std::fs::write(&path, &outcome.updated).map_err(|e| format!("{shown}: {e}"))?;
+        }
         self.read_tracker.record(&path, outcome.updated.as_bytes());
         let note = if outcome.strategy == edit::MatchStrategy::Exact {
             String::new()
@@ -1278,9 +1342,10 @@ impl Workspace {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_TIMEOUT)
             .clamp(1, MAX_TIMEOUT);
-        let output = runner
+        let mut output = runner
             .run_streaming(command, Duration::from_secs(timeout), cancel, on_output)
             .await?;
+        output.output = super::compact_command_output(&output.output);
         Ok(output.format())
     }
 }
@@ -1309,6 +1374,17 @@ async fn exec_post_edit_cmd(
         }
         Err(err) => Some(format!("\n\n[Post-edit check error: {err}]")),
     }
+}
+
+fn is_likely_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif"
+            )
+        })
 }
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {

@@ -247,7 +247,14 @@ fn interpolate_custom_command(template: &str, args: &Value) -> String {
 }
 
 pub(super) fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
 }
 
 /// Direct local shell [`CommandRunner`] for standalone CLI/TUI sessions (no OS sandbox wrapper).

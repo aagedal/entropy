@@ -196,7 +196,11 @@ fn undo_and_rewind_restore_checkpoints_and_branch_cleanly() {
 
     assert_eq!(state.last_assistant_response().as_deref(), Some("First reply"));
 
-    // `/undo` reverts file to v1.
+    // `/undo` reverts file to v1; `/redo` re-applies v2; second `/undo` reverts again.
+    assert!(state.undo_last_checkpoint());
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "v1\n");
+    assert!(state.redo_last_checkpoint());
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "v2\n");
     assert!(state.undo_last_checkpoint());
     assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "v1\n");
 
@@ -248,6 +252,7 @@ fn slash_autosuggest_filters_commands_and_subargs() {
         call: "c1".into(),
         name: "bash".into(),
         arguments: r#"{"command":"cargo fmt --all"}"#.into(),
+        diff_preview: Vec::new(),
     });
     assert_eq!(
         state.pending_approval.as_ref().and_then(PendingApproval::suggested_prefix).as_deref(),

@@ -1,0 +1,389 @@
+//! Deterministic, lossless-signal output compaction for noisy build & test runners (`bash` tool).
+//!
+//! Strips ANSI escape codes and carriage-return progress bars, and collapses repetitive
+//! `Compiling ...` / passing-test boilerplate from `cargo`, `pytest`, `go test`, and `jest`/`vitest`
+//! while preserving every error, warning, panic, failure block, assertion, and summary line verbatim.
+//!
+//! Zero prompt/schema overhead: runs transparently inside `Workspace::bash`.
+
+/// Compacts noisy shell output (ANSI escapes, `\r` progress spinners, and repetitive build/test
+/// boilerplate) while keeping all failures, errors, warnings, panics, and summary lines intact.
+pub fn compact_command_output(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let cleaned = clean_ansi_and_cr(raw);
+    if cleaned.len() < 300 && cleaned.lines().count() < 8 {
+        return cleaned;
+    }
+
+    if let Some(compacted) = compact_cargo_output(&cleaned) {
+        return compacted;
+    }
+    if let Some(compacted) = compact_pytest_output(&cleaned) {
+        return compacted;
+    }
+    if let Some(compacted) = compact_go_test_output(&cleaned) {
+        return compacted;
+    }
+    if let Some(compacted) = compact_js_test_output(&cleaned) {
+        return compacted;
+    }
+    cleaned
+}
+
+/// Strips ANSI CSI/OSC escape sequences and resolves `\r` progress-bar overwrites per line.
+pub fn clean_ansi_and_cr(raw: &str) -> String {
+    let has_esc = raw.contains('\x1b');
+    let has_cr = raw.contains('\r');
+    if !has_esc && !has_cr {
+        return raw.to_string();
+    }
+
+    let stripped = if has_esc {
+        strip_ansi(raw)
+    } else {
+        raw.to_string()
+    };
+
+    if !stripped.contains('\r') {
+        return stripped;
+    }
+
+    // Normalize `\r\n` -> `\n` first, then for bare `\r` progress overwrites keep only the last
+    // non-empty frame on each line.
+    let normalized = stripped.replace("\r\n", "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for (i, line) in normalized.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if line.contains('\r') {
+            let final_frame = line
+                .split('\r')
+                .rev()
+                .find(|seg| !seg.trim().is_empty())
+                .unwrap_or("");
+            out.push_str(final_frame);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: `ESC [ ... <final byte 0x40..=0x7E>`
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: `ESC ] ... (BEL | ESC \)`
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_cargo_progress_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    const PREFIXES: &[&str] = &[
+        "Compiling ",
+        "Checking ",
+        "Downloading ",
+        "Downloaded ",
+        "Updating ",
+        "Locking ",
+        "Adding ",
+        "Fresh ",
+        "Blocking waiting for file lock ",
+    ];
+    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn is_cargo_passing_test_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("test ") && trimmed.ends_with(" ... ok")
+}
+
+/// Compacts verbose Cargo build/test output while preserving every error, warning, panic,
+/// failure output block, `Finished`, `Running`, and `test result:` summary line.
+fn compact_cargo_output(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let progress_count = lines.iter().filter(|l| is_cargo_progress_line(l)).count();
+    let passing_count = lines.iter().filter(|l| is_cargo_passing_test_line(l)).count();
+
+    if progress_count < 4 && passing_count < 6 {
+        return None;
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    let mut in_failure_stdout = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        // Track Rust `---- test::name stdout ----` failure detail blocks so nothing inside them is touched.
+        if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
+            in_failure_stdout = true;
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if in_failure_stdout && (trimmed == "failures:" || trimmed.starts_with("test result:")) {
+            in_failure_stdout = false;
+        }
+
+        if !in_failure_stdout && is_cargo_progress_line(line) {
+            let start = i;
+            while i < lines.len() && is_cargo_progress_line(lines[i]) {
+                i += 1;
+            }
+            let count = i - start;
+            if count >= 4 {
+                out.push(format!("[cargo: {count} build/check progress lines omitted]"));
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+
+        if !in_failure_stdout && is_cargo_passing_test_line(line) {
+            let start = i;
+            while i < lines.len() && is_cargo_passing_test_line(lines[i]) {
+                i += 1;
+            }
+            let count = i - start;
+            if count >= 6 {
+                out.push(format!("[cargo test: {count} passing tests omitted]"));
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+
+        out.push(line.to_string());
+        i += 1;
+    }
+
+    Some(out.join("\n"))
+}
+
+fn is_pytest_passing_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.contains("::") && (trimmed.ends_with(" PASSED") || trimmed.contains(" PASSED ["))
+}
+
+fn compact_pytest_output(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let passing = lines.iter().filter(|l| is_pytest_passing_line(l)).count();
+    if passing < 6 {
+        return None;
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        if is_pytest_passing_line(lines[i]) {
+            let start = i;
+            while i < lines.len() && is_pytest_passing_line(lines[i]) {
+                i += 1;
+            }
+            let count = i - start;
+            if count >= 6 {
+                out.push(format!("[pytest: {count} passing tests omitted]"));
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    Some(out.join("\n"))
+}
+
+fn is_go_passing_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("=== RUN ") || trimmed.starts_with("--- PASS: ")
+}
+
+fn compact_go_test_output(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let pass_lines = lines
+        .iter()
+        .filter(|l| l.trim().starts_with("--- PASS: "))
+        .count();
+    if pass_lines < 6 {
+        return None;
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        if is_go_passing_line(lines[i]) {
+            let start = i;
+            let mut passes = 0usize;
+            while i < lines.len() && is_go_passing_line(lines[i]) {
+                if lines[i].trim().starts_with("--- PASS: ") {
+                    passes += 1;
+                }
+                i += 1;
+            }
+            if passes >= 6 {
+                out.push(format!("[go test: {passes} passing tests omitted]"));
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    Some(out.join("\n"))
+}
+
+fn is_js_passing_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("✓ ") || trimmed.starts_with("✔ ") || trimmed.starts_with("PASS ")
+}
+
+fn compact_js_test_output(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let passing = lines.iter().filter(|l| is_js_passing_line(l)).count();
+    if passing < 8 {
+        return None;
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        if is_js_passing_line(lines[i]) {
+            let start = i;
+            while i < lines.len() && is_js_passing_line(lines[i]) {
+                i += 1;
+            }
+            let count = i - start;
+            if count >= 8 {
+                out.push(format!("[test runner: {count} passing tests omitted]"));
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    Some(out.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_ansi_escapes_and_cr_progress_spinners() {
+        let raw = "\x1b[32mCompiling\x1b[0m foo\r\x1b[32mCompiling\x1b[0m bar\nplain line\n";
+        let cleaned = clean_ansi_and_cr(raw);
+        assert_eq!(cleaned, "Compiling bar\nplain line\n");
+    }
+
+    #[test]
+    fn compacts_cargo_compile_and_passing_tests_while_preserving_failures_and_summaries() {
+        let mut raw = String::new();
+        for i in 1..=25 {
+            raw.push_str(&format!("   Compiling dep_{i:02} v0.1.0\n"));
+        }
+        raw.push_str("    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.20s\n");
+        raw.push_str("     Running unittests src/lib.rs\n\nrunning 12 tests\n");
+        for i in 1..=10 {
+            raw.push_str(&format!("test context::tests::passing_{i:02} ... ok\n"));
+        }
+        raw.push_str("test context::tests::failing_calibrator ... FAILED\n");
+        raw.push_str("test context::tests::failing_dedup ... FAILED\n\n");
+        raw.push_str("failures:\n\n");
+        raw.push_str("---- context::tests::failing_calibrator stdout ----\n");
+        raw.push_str("thread panicked at crates/entropy/src/context.rs:128:9:\nassertion failed: ratio <= 1.6\n\n");
+        raw.push_str("failures:\n    context::tests::failing_calibrator\n    context::tests::failing_dedup\n\n");
+        raw.push_str("test result: FAILED. 10 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out\n");
+
+        let compacted = compact_command_output(&raw);
+        assert!(compacted.len() < raw.len() / 2, "expected significant reduction: {} vs {}", compacted.len(), raw.len());
+        assert!(compacted.contains("[cargo: 25 build/check progress lines omitted]"), "{compacted}");
+        assert!(compacted.contains("[cargo test: 10 passing tests omitted]"), "{compacted}");
+        // Every failure, panic location, and test summary must remain intact.
+        assert!(compacted.contains("test context::tests::failing_calibrator ... FAILED"), "{compacted}");
+        assert!(compacted.contains("test context::tests::failing_dedup ... FAILED"), "{compacted}");
+        assert!(compacted.contains("crates/entropy/src/context.rs:128:9"), "{compacted}");
+        assert!(compacted.contains("test result: FAILED. 10 passed; 2 failed"), "{compacted}");
+    }
+
+    #[test]
+    fn compacts_pytest_and_go_test_passing_runs_and_preserves_failures() {
+        let mut pytest = String::new();
+        for i in 1..=10 {
+            pytest.push_str(&format!("tests/test_app.py::test_case_{i:02} PASSED [ {i}0%]\n"));
+        }
+        pytest.push_str("tests/test_app.py::test_broken FAILED [100%]\n");
+        pytest.push_str("AssertionError: expected 2 == 3\n");
+        let py_out = compact_command_output(&pytest);
+        assert!(py_out.contains("[pytest: 10 passing tests omitted]"), "{py_out}");
+        assert!(py_out.contains("test_broken FAILED"), "{py_out}");
+        assert!(py_out.contains("AssertionError: expected 2 == 3"), "{py_out}");
+
+        let mut gotest = String::new();
+        for i in 1..=8 {
+            gotest.push_str(&format!("=== RUN   TestOk{i}\n--- PASS: TestOk{i} (0.00s)\n"));
+        }
+        gotest.push_str("=== RUN   TestBad\n--- FAIL: TestBad (0.01s)\n    app_test.go:42: boom\nFAIL\n");
+        let go_out = compact_command_output(&gotest);
+        assert!(go_out.contains("[go test: 8 passing tests omitted]"), "{go_out}");
+        assert!(go_out.contains("--- FAIL: TestBad"), "{go_out}");
+        assert!(go_out.contains("app_test.go:42: boom"), "{go_out}");
+    }
+
+    #[test]
+    fn leaves_short_or_regular_command_outputs_untouched() {
+        let plain = "src/main.rs\nsrc/lib.rs\n(exit code 0)";
+        assert_eq!(compact_command_output(plain), plain);
+    }
+}

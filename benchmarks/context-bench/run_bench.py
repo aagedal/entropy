@@ -78,10 +78,10 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             "Read these five files in `crates/entropy/src/` and verify the exact numeric value of each "
             "constant plus a 1-sentence role summary of the file: "
             "1) `crates/entropy/src/engine/mod.rs` -> `MAX_STEPS`, "
-            "2) `crates/entropy/src/subagent.rs` -> `MAX_SUBAGENT_STEPS`, "
+            "2) `crates/entropy/src/subagent/mod.rs` -> `MAX_SUBAGENT_STEPS`, "
             "3) `crates/entropy/src/wire/mod.rs` -> `DEFAULT_STREAM_IDLE_TIMEOUT` (seconds), "
             "4) `crates/entropy/src/tools/workspace.rs` -> `MAX_READ_LINES`, "
-            "5) `crates/entropy/src/mcp.rs` -> `LAZY_MCP_THRESHOLD`. "
+            "5) `crates/entropy/src/mcp/mod.rs` -> `LAZY_MCP_THRESHOLD`. "
             "Output a concise 5-bullet list with exact `CONSTANT = VALUE` pairs."
         ),
     },

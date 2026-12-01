@@ -78,6 +78,7 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
         call: "call_2".into(),
         name: "bash".into(),
         arguments: r#"{"command":"cargo test"}"#.into(),
+        diff_preview: Vec::new(),
     });
     state.subagent_order.push("sub_1".into());
     state.active_subagents.insert(
@@ -410,6 +411,56 @@ fn agents_overlay_displays_worktree_patch_and_roundtrips_diff_and_discard() {
         state.active_subagents["wt_1"].patch_status.as_deref(),
         Some("discarded")
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn approval_bar_renders_pre_approval_diff_preview_for_edit() {
+    let root = std::env::temp_dir().join(format!("entropy-ui-diff-preview-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("lib.rs"), "fn greet() {\n    println!(\"old\");\n}\n").unwrap();
+
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("demo");
+    let conn = Connection::pending(&crate::connect::ConnectionSpec::from_connect_target(
+        &entropy::EntropyConfig::default(),
+        Some("http://localhost:8080/v1"),
+        None,
+    ));
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Everything,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    let args = r#"{"path":"lib.rs","old_string":"println!(\"old\");","new_string":"println!(\"new\");"}"#;
+    let preview = crate::state::compute_approval_diff_preview(&root, "edit", args);
+    assert!(preview.iter().any(|l| l.contains("-    println!(\"old\");")), "{preview:?}");
+    assert!(preview.iter().any(|l| l.contains("+    println!(\"new\");")), "{preview:?}");
+
+    state.pending_approval = Some(PendingApproval {
+        chat: state.chat.id.clone(),
+        call: "call_edit".into(),
+        name: "edit".into(),
+        arguments: args.into(),
+        diff_preview: preview,
+    });
+
+    let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    assert!(screen.contains("Tool Approval Required"), "{screen}");
+    assert!(screen.contains("-    println!(\"old\");"), "{screen}");
+    assert!(screen.contains("+    println!(\"new\");"), "{screen}");
 
     let _ = std::fs::remove_dir_all(&root);
 }

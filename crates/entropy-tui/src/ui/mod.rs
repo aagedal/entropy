@@ -93,7 +93,14 @@ const NOTICE_BG: Color = Color::Rgb(24, 31, 42);      // Subtle blue-slate info 
 pub fn draw(frame: &mut Frame, state: &AppState) {
     let area = frame.area();
     let subagent_pill_height = if state.subagent_order.is_empty() { 0 } else { 1 };
-    let approval_height = if state.pending_approval.is_some() { 5 } else { 0 };
+    let approval_height = match &state.pending_approval {
+        Some(p) if !p.diff_preview.is_empty() => {
+            let max_diff = area.height.saturating_sub(12).min(10) as usize;
+            (5 + p.diff_preview.len().min(max_diff)) as u16
+        }
+        Some(_) => 5,
+        None => 0,
+    };
     let queued_height = if state.queued_prompt.is_some() { 1 } else { 0 };
     let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
     let composer_inner_w = area.width.saturating_sub(2).max(1) as usize;
@@ -465,20 +472,45 @@ fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
         Span::raw(" Deny"),
     ]);
 
-    let lines = vec![
-        Line::from(vec![
-            Span::styled(
-                format!(" {} ", pending.name),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(WARN)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::raw(truncate_inline(&summary, area.width.saturating_sub(16) as usize)),
-        ]),
-        Line::from(action_spans),
-    ];
+    let inner_w = area.width.saturating_sub(4) as usize;
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            format!(" {} ", pending.name),
+            Style::default()
+                .fg(Color::Black)
+                .bg(WARN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::raw(truncate_inline(&summary, area.width.saturating_sub(16) as usize)),
+    ])];
+
+    // Show colored unified-diff preview lines before approving `edit` / `write` calls.
+    let diff_budget = area.height.saturating_sub(5) as usize;
+    if diff_budget > 0 && !pending.diff_preview.is_empty() {
+        let max_cols = inner_w.max(12);
+        for raw_line in pending.diff_preview.iter().take(diff_budget) {
+            let expanded = raw_line.replace('\t', "  ");
+            let clipped = if expanded.chars().count() > max_cols {
+                let take = max_cols.saturating_sub(1);
+                format!("{}…", expanded.chars().take(take).collect::<String>())
+            } else {
+                expanded
+            };
+            let style = if raw_line.starts_with('+') {
+                Style::default().fg(OK).bg(DIFF_ADD_BG)
+            } else if raw_line.starts_with('-') {
+                Style::default().fg(ERR).bg(DIFF_DEL_BG)
+            } else if raw_line.starts_with("@@") {
+                Style::default().fg(ACCENT)
+            } else {
+                Style::default().fg(MUTED)
+            };
+            lines.push(Line::from(Span::styled(format!("  {clipped}"), style)));
+        }
+    }
+
+    lines.push(Line::from(action_spans));
     let block = Block::default()
         .title(" Tool Approval Required ")
         .borders(Borders::ALL)

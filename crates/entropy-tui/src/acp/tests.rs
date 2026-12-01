@@ -154,10 +154,10 @@ async fn acp_lifecycle_streams_updates_permissions_mode_switch_and_load() {
             .unwrap();
     });
 
-    // 1. Initialize
+    // 1. Initialize (local fs/terminal execution path; host-delegated fs/terminal tested separately).
     client_tx
         .write_all(
-            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":true}}}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false}}}\n",
         )
         .await
         .unwrap();
@@ -638,6 +638,311 @@ async fn acp_session_cancel_aborts_inflight_turn_with_cancelled_stop_reason() {
     let msgs = read_emitted_json(&out_buf);
     let prompt_res = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap();
     assert_eq!(prompt_res["result"]["stopReason"], "cancelled");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn acp_host_fs_terminal_and_diff_permission_preview() {
+    let root = std::env::temp_dir().join(format!("entropy-acp-host-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let target_file = root.join("app.rs");
+    std::fs::write(&target_file, "fn on_disk() {}\n").unwrap();
+
+    // Step 1: read `app.rs` (served from host dirty buffer via `fs/read_text_file`).
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_read\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"app.rs\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    // Step 2: edit `app.rs` (triggers permission request with diff block, then `fs/write_text_file`).
+    let step2 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_edit\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"app.rs\\\",\\\"old_string\\\":\\\"dirty_buf\\\",\\\"new_string\\\":\\\"clean_buf\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    // Step 3: bash command (delegated to host `terminal/create` -> `wait_for_exit` -> `output` -> `release`).
+    let step3 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_bash\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo host_term\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let step4 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Updated via host FS & terminal.\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+
+    let base_url = spawn_mock_llm(vec![step1, step2, step3, step4]).await;
+    let cfg = AcpConfig {
+        workspace_root: root.clone(),
+        store: ChatStore::at(root.join("chats")),
+        connection: mock_connection(base_url),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Everything,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 6,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    // Initialize advertising full host fs + terminal capabilities.
+    client_tx
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":true}}}\n",
+        )
+        .await
+        .unwrap();
+    let new_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/new",
+        "params": { "cwd": root.display().to_string(), "mcpServers": [] }
+    });
+    client_tx
+        .write_all(format!("{new_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let session_id = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if let Some(resp) = msgs.iter().find(|m| m.get("id") == Some(&json!(2))) {
+            break resp["result"]["sessionId"].as_str().unwrap().to_string();
+        }
+    };
+
+    let prompt_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "Read, edit, and run via host" }]
+        }
+    });
+    client_tx
+        .write_all(format!("{prompt_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    // Act as the ACP host handling every reverse RPC (`fs/*`, `terminal/*`, `session/request_permission`).
+    let mut handled_req_ids = std::collections::HashSet::<u64>::new();
+    let mut host_buffer = "fn dirty_buf() {}\n".to_string();
+    let mut saw_fs_read = false;
+    let mut saw_fs_write = false;
+    let mut saw_term_create = false;
+    let mut saw_term_release = false;
+    let mut saw_edit_diff_perm = false;
+
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if msgs
+            .iter()
+            .any(|m| m.get("id") == Some(&json!(3)) && m.get("method").is_none())
+        {
+            break;
+        }
+        for m in &msgs {
+            let Some(req_id) = m.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(method) = m.get("method").and_then(Value::as_str) else {
+                continue;
+            };
+            if !handled_req_ids.insert(req_id) {
+                continue;
+            }
+            let result = match method {
+                "fs/read_text_file" => {
+                    saw_fs_read = true;
+                    json!({ "content": host_buffer })
+                }
+                "fs/write_text_file" => {
+                    saw_fs_write = true;
+                    host_buffer = m["params"]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    json!({})
+                }
+                "session/request_permission" => {
+                    if m["params"]["toolCall"]["kind"] == "edit"
+                        && m["params"]["toolCall"]["content"]
+                            .as_array()
+                            .is_some_and(|arr| arr.iter().any(|c| c["type"] == "diff"))
+                    {
+                        saw_edit_diff_perm = true;
+                    }
+                    json!({
+                        "outcome": { "outcome": "selected", "optionId": "allow_once" }
+                    })
+                }
+                "terminal/create" => {
+                    saw_term_create = true;
+                    json!({ "terminalId": "term_1" })
+                }
+                "terminal/wait_for_exit" => json!({ "exitCode": 0 }),
+                "terminal/output" => json!({ "output": "host_term\n", "truncated": false }),
+                "terminal/release" => {
+                    saw_term_release = true;
+                    json!({})
+                }
+                other => panic!("unexpected reverse RPC method: {other}"),
+            };
+            let resp = json!({ "jsonrpc": "2.0", "id": req_id, "result": result });
+            client_tx
+                .write_all(format!("{resp}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    }
+
+    drop(client_tx);
+    server.await.unwrap();
+
+    assert!(saw_fs_read, "expected fs/read_text_file reverse RPC");
+    assert!(saw_fs_write, "expected fs/write_text_file reverse RPC");
+    assert!(saw_edit_diff_perm, "expected diff preview block in edit permission request");
+    assert!(saw_term_create, "expected terminal/create reverse RPC");
+    assert!(saw_term_release, "expected terminal/release reverse RPC");
+    assert_eq!(host_buffer, "fn clean_buf() {}\n");
+    // Disk file remained untouched because host handled writes.
+    assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "fn on_disk() {}\n");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn acp_worktree_patches_list_apply_and_discard() {
+    let root = std::env::temp_dir().join(format!("entropy-acp-patch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Initialize a real temp git repo with 1 commit.
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {:?} failed", args);
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "Entropy Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(root.join("demo.txt"), "before\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "init"]);
+
+    // Create a valid unified diff patch in temp dir matching Entropy's worktree patch naming.
+    let patch_path = std::env::temp_dir().join(format!(
+        "entropy-out-wt-acp-test-{}.txt",
+        std::process::id()
+    ));
+    let patch_body = "diff --git a/demo.txt b/demo.txt\n--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-before\n+after\n";
+    std::fs::write(&patch_path, patch_body).unwrap();
+
+    let store = ChatStore::at(root.join("chats"));
+    let canon_root = std::fs::canonicalize(&root).unwrap_or(root.clone());
+    let project_id = project_id_for_path(&canon_root);
+    let mut parent = Chat::new(&project_id);
+    store.save(&mut parent).unwrap();
+    let mut child = Chat::new_subagent(&project_id, &parent.id, "call_wt_1", "Implement", "Update demo", "local");
+    child.subagent.as_mut().unwrap().patch_path = Some(patch_path.display().to_string());
+    child.subagent.as_mut().unwrap().status = Some("done".into());
+    store.save(&mut child).unwrap();
+
+    let cfg = AcpConfig {
+        workspace_root: canon_root.clone(),
+        store,
+        connection: mock_connection("http://127.0.0.1:1/v1".into()),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        start_in_plan_mode: false,
+        max_steps: 4,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    for req in [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/resume",
+            "params": { "sessionId": parent.id, "cwd": canon_root.display().to_string() }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": { "sessionId": parent.id, "prompt": [{ "type": "text", "text": "/patches" }] }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": { "sessionId": parent.id, "prompt": [{ "type": "text", "text": "/apply-patch call_wt_1" }] }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": { "sessionId": parent.id, "prompt": [{ "type": "text", "text": "/discard-patch call_wt_1" }] }
+        }),
+    ] {
+        client_tx
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(client_tx);
+    server.await.unwrap();
+
+    let msgs = read_emitted_json(&out_buf);
+    let texts: Vec<&str> = msgs
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/update"))
+        .filter_map(|m| {
+            let u = &m["params"]["update"];
+            (u["sessionUpdate"] == "agent_message_chunk")
+                .then(|| u["content"]["text"].as_str())
+                .flatten()
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t.contains("call_wt_1")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("Applied patch")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.contains("Discarded worktree patch")), "{texts:?}");
+    assert_eq!(std::fs::read_to_string(root.join("demo.txt")).unwrap(), "after\n");
+    assert!(!patch_path.exists());
 
     let _ = std::fs::remove_dir_all(&root);
 }

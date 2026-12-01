@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/entropy"
+readme = "../../README.md"
+keywords = ["llm", "agent", "coding", "mcp", "local-llm"]
+categories = ["development-tools", "command-line-utilities"]
 
 [dependencies]
 anyhow.workspace = true

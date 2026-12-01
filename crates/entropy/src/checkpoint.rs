@@ -93,6 +93,25 @@ impl TurnCheckpoint {
 
     /// Restores every file recorded in this checkpoint to its pre-turn state.
     pub fn restore(&self) -> anyhow::Result<RestoreReport> {
+        self.restore_with_redo().map(|(report, _)| report)
+    }
+
+    /// Restores every file recorded in this checkpoint to its pre-turn state AND returns an
+    /// inverse [`TurnCheckpoint`] capturing the pre-restore on-disk state so the operation can be
+    /// re-applied with `/redo`.
+    pub fn restore_with_redo(&self) -> anyhow::Result<(RestoreReport, TurnCheckpoint)> {
+        let mut redo_files = BTreeMap::new();
+        for path in self.files.keys() {
+            let current = match std::fs::symlink_metadata(path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Ok(meta) if meta.is_file() && meta.len() <= MAX_CHECKPOINT_FILE_BYTES => {
+                    Some(std::fs::read(path)?)
+                }
+                _ => continue,
+            };
+            redo_files.insert(path.clone(), current);
+        }
+
         let mut report = RestoreReport::default();
         for (path, original) in &self.files {
             match original {
@@ -111,7 +130,12 @@ impl TurnCheckpoint {
                 }
             }
         }
-        Ok(report)
+        let redo = TurnCheckpoint {
+            turn_message_index: self.turn_message_index,
+            label: self.label.clone(),
+            files: redo_files,
+        };
+        Ok((report, redo))
     }
 }
 
@@ -231,5 +255,43 @@ mod tests {
         let encoded = serde_json::to_string(&ckpt).unwrap();
         let decoded: TurnCheckpoint = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, ckpt);
+    }
+
+    #[test]
+    fn restore_with_redo_roundtrips_modified_and_created_files() {
+        let dir = std::env::temp_dir().join(format!("entropy-ckpt-redo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let existing = dir.join("a.txt");
+        let created = dir.join("b.txt");
+        std::fs::write(&existing, "before\n").unwrap();
+
+        let rec = CheckpointRecorder::new(1, "redo turn");
+        rec.record_before_write(&existing);
+        std::fs::write(&existing, "after\n").unwrap();
+        rec.record_before_write(&created);
+        std::fs::write(&created, "brand new\n").unwrap();
+
+        let undo_ckpt = rec.finish().unwrap();
+        let (undo_rep, redo_ckpt) = undo_ckpt.restore_with_redo().unwrap();
+        assert_eq!(undo_rep.restored, vec![existing.clone()]);
+        assert_eq!(undo_rep.removed, vec![created.clone()]);
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "before\n");
+        assert!(!created.exists());
+
+        // Redo brings back both the modified and newly created file.
+        let (redo_rep, undo_again) = redo_ckpt.restore_with_redo().unwrap();
+        assert_eq!(redo_rep.restored, vec![existing.clone(), created.clone()]);
+        assert!(redo_rep.removed.is_empty());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "after\n");
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "brand new\n");
+
+        // Second undo restores original state cleanly again.
+        let _ = undo_again.restore().unwrap();
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "before\n");
+        assert!(!created.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,8 @@ use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, ContextBudget, DEFAULT_EVENT_LOG_CAPACITY,
     EntropyConfig, EventLog, EventSink, HarnessEvent, ImageAttachment, LspManager, MAX_STEPS,
     McpManager, ReasoningEffort, SandboxMode, SessionManager, TurnCheckpoint, TurnMetrics,
-    build_user_message, compact_chat_with_focus, context, infer_context_window,
+    WorktreePatchInfo, build_user_message, compact_chat_with_focus, context,
+    discard_worktree_patch, git, infer_context_window, list_worktree_patches,
     project_id_for_path, run_turn,
 };
 use serde::Deserialize;
@@ -110,6 +111,7 @@ enum RpcCommand {
         session: String,
     },
     Undo,
+    Redo,
     Rewind {
         turn_index: usize,
         #[serde(default)]
@@ -156,6 +158,17 @@ enum RpcCommand {
         name: String,
         #[serde(default)]
         arguments: Value,
+    },
+    Patches,
+    ApplyPatch {
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        three_way: bool,
+    },
+    DiscardPatch {
+        #[serde(default)]
+        target: Option<String>,
     },
     Config {
         #[serde(default)]
@@ -240,6 +253,7 @@ where
     let mut chat = cfg.initial_chat.clone();
     let _ = cfg.store.reconcile_orphaned_subagents(&project_id, &chat.id);
     let mut checkpoints = cfg.store.load_checkpoints(&project_id, &chat.id);
+    let mut redo_checkpoints: Vec<TurnCheckpoint> = Vec::new();
 
     // Forward every sequenced event emitted into `event_log` to stdout (filtering high-frequency
     // deltas only when `include_deltas` is false) while tracking per-turn & session metrics.
@@ -336,6 +350,7 @@ where
                         if chat_id == chat.id {
                             if let Some(ckpt) = checkpoint {
                                 checkpoints.push(ckpt);
+                                redo_checkpoints.clear();
                                 let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
                             }
                             if let Ok(reloaded) = cfg.store.load(&project_id, &chat_id) {
@@ -707,6 +722,7 @@ where
                                 chat = loaded;
                                 let orphaned = cfg.store.reconcile_orphaned_subagents(&project_id, &chat.id);
                                 checkpoints = cfg.store.load_checkpoints(&project_id, &chat.id);
+                                redo_checkpoints.clear();
                                 sessions.file_tracker().clear();
                                 *metrics_state.lock().unwrap() = (None, TurnMetrics::default());
                                 write_ok(
@@ -733,6 +749,7 @@ where
                         }
                         chat = Chat::new(&project_id);
                         checkpoints.clear();
+                        redo_checkpoints.clear();
                         sessions.file_tracker().clear();
                         *metrics_state.lock().unwrap() = (None, TurnMetrics::default());
                         write_ok(&writer, req_id, json!({"chat": chat.id}));
@@ -753,6 +770,7 @@ where
                             Ok(()) => {
                                 chat = forked;
                                 checkpoints.clear();
+                                redo_checkpoints.clear();
                                 sessions.file_tracker().clear();
                                 *metrics_state.lock().unwrap() = (None, TurnMetrics::default());
                                 write_ok(
@@ -808,8 +826,9 @@ where
                             write_err(&writer, req_id, "no turn checkpoints to undo");
                             continue;
                         };
-                        match ckpt.restore() {
-                            Ok(report) => {
+                        match ckpt.restore_with_redo() {
+                            Ok((report, redo)) => {
+                                redo_checkpoints.push(redo);
                                 let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
                                 write_ok(
                                     &writer,
@@ -820,12 +839,46 @@ where
                                         "restored": report.restored.len(),
                                         "removed": report.removed.len(),
                                         "remaining_checkpoints": checkpoints.len(),
+                                        "redo_available": redo_checkpoints.len(),
                                     }),
                                 );
                             }
                             Err(e) => {
                                 checkpoints.push(ckpt);
                                 write_err(&writer, req_id, format!("undo failed: {e:#}"));
+                            }
+                        }
+                    }
+
+                    RpcCommand::Redo => {
+                        if active_turn {
+                            write_err(&writer, req_id, "wait for the active turn before running redo");
+                            continue;
+                        }
+                        let Some(redo) = redo_checkpoints.pop() else {
+                            write_err(&writer, req_id, "no undone turn checkpoints to redo");
+                            continue;
+                        };
+                        match redo.restore_with_redo() {
+                            Ok((report, undo)) => {
+                                checkpoints.push(undo);
+                                let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
+                                write_ok(
+                                    &writer,
+                                    req_id,
+                                    json!({
+                                        "redone": true,
+                                        "label": redo.label,
+                                        "restored": report.restored.len(),
+                                        "removed": report.removed.len(),
+                                        "remaining_checkpoints": checkpoints.len(),
+                                        "redo_available": redo_checkpoints.len(),
+                                    }),
+                                );
+                            }
+                            Err(e) => {
+                                redo_checkpoints.push(redo);
+                                write_err(&writer, req_id, format!("redo failed: {e:#}"));
                             }
                         }
                     }
@@ -1116,6 +1169,65 @@ where
                         }
                     }
 
+                    RpcCommand::Patches => {
+                        let patches = list_worktree_patches(&cfg.store, &project_id, &chat.id);
+                        write_ok(&writer, req_id, json!({ "patches": patches }));
+                    }
+
+                    RpcCommand::ApplyPatch { target, three_way } => {
+                        if active_turn {
+                            write_err(&writer, req_id, "wait for the active turn before applying a patch");
+                            continue;
+                        }
+                        let patches = list_worktree_patches(&cfg.store, &project_id, &chat.id);
+                        let target_str = target.as_deref().map(str::trim).unwrap_or("");
+                        let Some(chosen) = resolve_rpc_patch(&patches, target_str) else {
+                            write_err(&writer, req_id, "no matching worktree patch found");
+                            continue;
+                        };
+                        match git::apply_patch_file_with_options(
+                            &cfg.workspace_root,
+                            &chosen.patch_path,
+                            three_way,
+                        )
+                        .await
+                        {
+                            Ok(summary) => write_ok(
+                                &writer,
+                                req_id,
+                                json!({
+                                    "applied": true,
+                                    "subagent_id": chosen.subagent_id,
+                                    "patch_path": chosen.patch_path.display().to_string(),
+                                    "three_way": three_way,
+                                    "summary": summary,
+                                }),
+                            ),
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                        }
+                    }
+
+                    RpcCommand::DiscardPatch { target } => {
+                        let patches = list_worktree_patches(&cfg.store, &project_id, &chat.id);
+                        let target_str = target.as_deref().map(str::trim).unwrap_or("");
+                        let Some(chosen) = resolve_rpc_patch(&patches, target_str) else {
+                            write_err(&writer, req_id, "no matching worktree patch found");
+                            continue;
+                        };
+                        match discard_worktree_patch(&chosen.patch_path) {
+                            Ok(removed) => write_ok(
+                                &writer,
+                                req_id,
+                                json!({
+                                    "discarded": removed,
+                                    "subagent_id": chosen.subagent_id,
+                                    "patch_path": chosen.patch_path.display().to_string(),
+                                }),
+                            ),
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                        }
+                    }
+
                     RpcCommand::Config { include_deltas: flag } => {
                         if let Some(v) = flag {
                             include_deltas.store(v, Ordering::Relaxed);
@@ -1140,6 +1252,28 @@ where
     drop(event_log);
     let _ = event_pump.await;
     Ok(())
+}
+
+fn resolve_rpc_patch<'a>(
+    patches: &'a [WorktreePatchInfo],
+    target: &str,
+) -> Option<&'a WorktreePatchInfo> {
+    if target.is_empty() {
+        return patches
+            .iter()
+            .rev()
+            .find(|p| p.exists)
+            .or_else(|| patches.last());
+    }
+    patches.iter().rev().find(|p| {
+        p.subagent_id == target
+            || p.child_chat_id == target
+            || p.patch_path.to_string_lossy() == target
+            || p.patch_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == target)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

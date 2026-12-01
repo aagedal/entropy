@@ -201,11 +201,14 @@ fn clips_long_text_at_both_ends() {
 
 #[test]
 fn inline_output_cap_scales_with_context_window() {
+    let cap_16k = inline_output_cap(16_384);
     let cap_32k = inline_output_cap(32_768);
     let cap_64k = inline_output_cap(65_536);
+    assert!((4_000..=6_000).contains(&cap_16k), "16k cap was {cap_16k}");
     assert!((8_000..=12_000).contains(&cap_32k), "32k cap was {cap_32k}");
     assert!((16_000..=24_000).contains(&cap_64k), "64k cap was {cap_64k}");
-    assert!(cap_64k > cap_32k);
+    assert!(cap_64k > cap_32k && cap_32k > cap_16k);
+    assert!(subagent_inline_output_cap(65_536) < cap_64k);
 }
 
 #[tokio::test]
@@ -247,7 +250,7 @@ async fn post_edit_check_appends_error_tail_only_on_failure() {
     // Failing check appends concise tail.
     let ws_fail = Workspace::new(&folders, Some(runner.clone()), true)
         .unwrap()
-        .with_post_edit_check("echo 'err line 1' && exit 1", Duration::from_secs(5));
+        .with_post_edit_check("echo err line 1 && exit 1", Duration::from_secs(5));
     let res = run(
         &ws_fail,
         "edit",
@@ -261,7 +264,7 @@ async fn post_edit_check_appends_error_tail_only_on_failure() {
     // Passing check appends nothing.
     let ws_ok = Workspace::new(&folders, Some(runner), true)
         .unwrap()
-        .with_post_edit_check("echo 'all good'", Duration::from_secs(5));
+        .with_post_edit_check("echo all good", Duration::from_secs(5));
     let res_ok = run(
         &ws_ok,
         "edit",
@@ -909,6 +912,98 @@ async fn truncated_read_appends_remaining_symbol_outline_and_dedups_same_page() 
         )
         .await;
     assert!(!small_slice.contains("[Remaining outline"), "{small_slice}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn host_filesystem_serves_dirty_buffers_and_captures_edits_and_writes() {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    struct MemoryHostFs {
+        buffers: Mutex<HashMap<PathBuf, String>>,
+        writes: Mutex<Vec<(PathBuf, String)>>,
+    }
+
+    impl HostFileSystem for MemoryHostFs {
+        fn read_text_file(
+            &self,
+            path: &Path,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+            let p = path.to_path_buf();
+            Box::pin(async move { Ok(self.buffers.lock().unwrap().get(&p).cloned()) })
+        }
+
+        fn write_text_file(
+            &self,
+            path: &Path,
+            content: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+            let p = path.to_path_buf();
+            let c = content.to_string();
+            Box::pin(async move {
+                self.buffers.lock().unwrap().insert(p.clone(), c.clone());
+                self.writes.lock().unwrap().push((p, c));
+                Ok(true)
+            })
+        }
+    }
+
+    let (root, ws) = workspace("host-fs");
+    let lib_path = std::fs::canonicalize(root.join("app/src/lib.rs")).unwrap();
+    let host_fs = Arc::new(MemoryHostFs {
+        buffers: Mutex::new(HashMap::from([(
+            lib_path.clone(),
+            "fn dirty_in_editor() {}\n".to_string(),
+        )])),
+        writes: Mutex::new(Vec::new()),
+    });
+    let ws = ws.with_host_fs(host_fs.clone());
+
+    // 1. Reading `src/lib.rs` must see the host's unsaved dirty buffer rather than disk.
+    let read_out = run(&ws, "read", json!({"path": "src/lib.rs"})).await;
+    assert!(read_out.contains("dirty_in_editor"), "{read_out}");
+    assert!(!read_out.contains("fn one()"), "{read_out}");
+
+    // 2. Editing `src/lib.rs` must edit the dirty buffer and write back through `HostFileSystem`.
+    let edit_out = run(
+        &ws,
+        "edit",
+        json!({
+            "path": "src/lib.rs",
+            "old_string": "dirty_in_editor",
+            "new_string": "edited_in_editor"
+        }),
+    )
+    .await;
+    assert!(edit_out.starts_with("Edited src/lib.rs"), "{edit_out}");
+    assert_eq!(
+        host_fs.buffers.lock().unwrap().get(&lib_path).map(String::as_str),
+        Some("fn edited_in_editor() {}\n")
+    );
+    // Underlying disk file remained untouched because host handled the write.
+    assert_eq!(
+        std::fs::read_to_string(&lib_path).unwrap(),
+        "fn one() {}\nfn two() {}\n"
+    );
+
+    // 3. Reading a file not in host buffers falls back to disk seamlessly.
+    let docs_out = run(&ws, "read", json!({"path": root.join("docs/guide.md")})).await;
+    assert!(docs_out.contains("# Guide"), "{docs_out}");
+
+    // 4. Writing a new file delegates through `HostFileSystem`.
+    let write_out = run(
+        &ws,
+        "write",
+        json!({"path": "src/fresh.rs", "content": "pub fn fresh() {}\n"}),
+    )
+    .await;
+    assert!(write_out.starts_with("Created src/fresh.rs"), "{write_out}");
+    assert_eq!(host_fs.writes.lock().unwrap().len(), 2);
 
     std::fs::remove_dir_all(root).ok();
 }

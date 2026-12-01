@@ -33,6 +33,8 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,6 +43,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Resolve release tag
         id: meta
         shell: bash
@@ -50,13 +55,14 @@ jobs:
           elif [[ -n "${{ inputs.tag }}" ]]; then
             TAG="${{ inputs.tag }}"
           else
-            VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+            VER="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
             TAG="v${VER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
       - name: Build release binary
         run: cargo build --release --locked -p entropy-tui --target ${{ matrix.target }}
-      - name: Package tarball and SHA256
+      - name: Package archive and SHA256 (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -68,11 +74,33 @@ jobs:
           cp README.md LICENSE "dist/${PKG}/"
           chmod +x "dist/${PKG}/entropy"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-          python3 -c "
+          python -c "
           import hashlib, pathlib
           p = pathlib.Path('dist/${PKG}.tar.gz')
           digest = hashlib.sha256(p.read_bytes()).hexdigest()
           pathlib.Path('dist/${PKG}.tar.gz.sha256').write_text(f'{digest}  {p.name}\n')
+          "
+      - name: Package zip and SHA256 (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARGET="${{ matrix.target }}"
+          PKG="entropy-${TAG}-${TARGET}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${TARGET}/release/entropy.exe" "dist/${PKG}/entropy.exe"
+          cp README.md LICENSE "dist/${PKG}/"
+          python -c "
+          import hashlib, pathlib, zipfile
+          pkg = pathlib.Path('dist/${PKG}')
+          archive = pathlib.Path('dist/${PKG}.zip')
+          with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+              for f in sorted(pkg.rglob('*')):
+                  if f.is_file():
+                      zf.write(f, f.relative_to('dist'))
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          pathlib.Path('dist/${PKG}.zip.sha256').write_text(f'{digest}  {archive.name}\n')
           "
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -81,6 +109,8 @@ jobs:
           path: |
             dist/entropy-*.tar.gz
             dist/entropy-*.tar.gz.sha256
+            dist/entropy-*.zip
+            dist/entropy-*.zip.sha256
 
   release:
     name: Publish GitHub Release & Homebrew Formula
@@ -99,7 +129,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          cat dist/*.tar.gz.sha256 | sort -k2 > dist/SHA256SUMS.txt
+          cat dist/*.sha256 | sort -k2 > dist/SHA256SUMS.txt
           python3 packaging/homebrew/render_formula.py \
             --tag "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
@@ -120,10 +150,10 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS.txt dist/entropy.rb --clobber
+            gh release upload "${TAG}" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt dist/entropy.rb --clobber
           else
             gh release create "${TAG}" \
-              dist/*.tar.gz dist/SHA256SUMS.txt dist/entropy.rb \
+              dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt dist/entropy.rb \
               --title "Entropy ${TAG}" \
               --generate-notes \
               ${PRERELEASE_FLAG}

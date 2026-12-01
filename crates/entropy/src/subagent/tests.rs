@@ -339,12 +339,14 @@ async fn subagent_batches_reads_nudges_doom_loop_and_recovers_from_overflow() {
 fn subagent_budget_adapts_to_local_vs_cloud_and_honors_zero_disable() {
     let local = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "qwen", 65_536);
     let local_budget = SubagentBudget::for_endpoint(&local);
-    assert_eq!(local_budget.max_steps, MAX_SUBAGENT_STEPS);
-    assert_eq!(local_budget.max_tokens, Some(196_608));
+    assert_eq!(local_budget.max_steps, DEFAULT_LOCAL_SUBAGENT_STEPS);
+    assert_eq!(local_budget.max_tokens, Some(131_072));
     assert_eq!(local_budget.max_duration, Some(Duration::from_secs(DEFAULT_LOCAL_SUBAGENT_DURATION_SECS)));
 
     let cloud = ModelEndpoint::new("https://api.anthropic.com/v1/messages", "k", "claude", 200_000);
     let cloud_budget = SubagentBudget::for_endpoint(&cloud);
+    assert_eq!(cloud_budget.max_steps, MAX_SUBAGENT_STEPS);
+    assert_eq!(cloud_budget.max_tokens, Some(196_608));
     assert_eq!(cloud_budget.max_duration, Some(Duration::from_secs(DEFAULT_CLOUD_SUBAGENT_DURATION_SECS)));
 
     let custom = local_budget.with_overrides(Some(6), Some(0), Some(0));

@@ -1271,6 +1271,68 @@ pub(crate) fn dispatch_action(
                 });
             });
         }
+        CommandAction::LearnMemory { focus } => {
+            let endpoint = state.connection.endpoint();
+            let chat = state.chat.clone();
+            let root = state.workspace_root.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let res = entropy::distill_project_memory(&endpoint, &chat, &root, focus.as_deref())
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiEvent::LearnMemoryFinished { result: res });
+            });
+        }
+        CommandAction::McpAuth { server } => {
+            let Some(srv_cfg) = state.config.mcp.get(&server).cloned() else {
+                state.push_notice(format!("Unknown MCP server `{server}`."), true);
+                return LoopEffect::None;
+            };
+            let all_mcp = state.config.mcp.clone();
+            let root = state.workspace_root.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let tx_url = tx.clone();
+                let srv_for_url = server.clone();
+                let on_url = move |url: &str| {
+                    let _ = tx_url.send(TuiEvent::Notice {
+                        message: format!(
+                            "Open this URL in your browser to authorize MCP `{srv_for_url}`:\n  {url}"
+                        ),
+                        is_error: false,
+                    });
+                };
+                match entropy::authorize_mcp_oauth(&server, &srv_cfg, None, true, Some(&on_url)).await {
+                    Ok(outcome) => {
+                        let _ = tx.send(TuiEvent::Notice {
+                            message: format!(
+                                "Authorized MCP `{}` (saved to {}). Reconnecting MCP servers…",
+                                outcome.server_name,
+                                outcome.store_path.display()
+                            ),
+                            is_error: false,
+                        });
+                        let mgr = entropy::McpManager::connect_all(&all_mcp, &root).await;
+                        let _ = tx.send(TuiEvent::McpReady(std::sync::Arc::new(mgr)));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(TuiEvent::Notice {
+                            message: format!("MCP OAuth failed for `{server}`: {e:#}"),
+                            is_error: true,
+                        });
+                    }
+                }
+            });
+        }
+        CommandAction::McpReconnect => {
+            let all_mcp = state.config.mcp.clone();
+            let root = state.workspace_root.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mgr = entropy::McpManager::connect_all(&all_mcp, &root).await;
+                let _ = tx.send(TuiEvent::McpReady(std::sync::Arc::new(mgr)));
+            });
+        }
     }
     LoopEffect::None
 }

@@ -96,6 +96,8 @@ pub struct SubagentMeta {
     pub total_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_path: Option<String>,
 }
 
 /// One conversation with the agent about a project, as the model sees it (OpenAI messages,
@@ -535,6 +537,7 @@ impl Chat {
             completion_tokens: None,
             total_tokens: None,
             elapsed_ms: None,
+            patch_path: None,
         });
         chat
     }

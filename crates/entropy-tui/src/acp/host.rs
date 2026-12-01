@@ -1,0 +1,436 @@
+//! ACP v1 agent → client reverse RPC adapters for host-delegated filesystem (`fs/*`)
+//! and integrated terminal (`terminal/*`) execution.
+
+use std::future::Future;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use entropy::{CommandOutput, CommandRunner, HostFileSystem, OutputCallback};
+use serde_json::{Value, json};
+use tokio::sync::{oneshot, watch};
+
+use super::{
+    JSONRPC_METHOD_NOT_FOUND, PendingClientRequest, PendingClientRequests, write_json_line,
+};
+
+const HOST_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+enum ClientRpcError {
+    MethodNotFound,
+    Cancelled,
+    Message(String),
+}
+
+impl ClientRpcError {
+    fn into_message(self) -> String {
+        match self {
+            Self::MethodNotFound => "client method not found".into(),
+            Self::Cancelled => "cancelled".into(),
+            Self::Message(m) => m,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AcpClientBridge {
+    session_id: String,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    pending: PendingClientRequests,
+    next_req_id: Arc<AtomicU64>,
+}
+
+impl AcpClientBridge {
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        mut cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<Value, ClientRpcError> {
+        if cancel.as_ref().is_some_and(|c| *c.borrow()) {
+            return Err(ClientRpcError::Cancelled);
+        }
+
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(
+            req_id,
+            PendingClientRequest {
+                session_id: self.session_id.clone(),
+                tx,
+            },
+        );
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        });
+        write_json_line(&self.writer, &req);
+
+        let wait_cancel = async {
+            match cancel.as_mut() {
+                Some(c) => {
+                    if *c.borrow() {
+                        return;
+                    }
+                    loop {
+                        match c.changed().await {
+                            Ok(()) if *c.borrow() => return,
+                            Ok(()) => {}
+                            Err(_) => std::future::pending::<()>().await,
+                        }
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        let outcome = tokio::select! {
+            res = tokio::time::timeout(timeout, rx) => {
+                match res {
+                    Ok(Ok(Ok(val))) => Ok(val),
+                    Ok(Ok(Err(rpc_err))) => {
+                        let code = rpc_err.get("code").and_then(Value::as_i64);
+                        if code == Some(JSONRPC_METHOD_NOT_FOUND) {
+                            Err(ClientRpcError::MethodNotFound)
+                        } else {
+                            let msg = rpc_err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| rpc_err.to_string());
+                            Err(ClientRpcError::Message(msg))
+                        }
+                    }
+                    Ok(Err(_)) => Err(ClientRpcError::Cancelled),
+                    Err(_) => Err(ClientRpcError::Message(format!(
+                        "ACP client request `{method}` timed out after {}s",
+                        timeout.as_secs()
+                    ))),
+                }
+            }
+            _ = wait_cancel => Err(ClientRpcError::Cancelled),
+        };
+
+        if outcome.is_err() {
+            self.pending.lock().unwrap().remove(&req_id);
+        }
+        outcome
+    }
+}
+
+/// [`HostFileSystem`] implementation delegating text file reads/writes to the ACP host editor
+/// (`fs/read_text_file` and `fs/write_text_file`) so unsaved dirty buffers and editor undo stacks
+/// stay in sync with Entropy's `read`, `edit`, and `write` tools.
+pub(super) struct AcpHostFileSystem {
+    bridge: AcpClientBridge,
+    read_enabled: bool,
+    write_enabled: bool,
+}
+
+impl AcpHostFileSystem {
+    pub(super) fn new(
+        session_id: String,
+        writer: Arc<Mutex<Box<dyn Write + Send>>>,
+        pending: PendingClientRequests,
+        next_req_id: Arc<AtomicU64>,
+        read_enabled: bool,
+        write_enabled: bool,
+    ) -> Self {
+        Self {
+            bridge: AcpClientBridge {
+                session_id,
+                writer,
+                pending,
+                next_req_id,
+            },
+            read_enabled,
+            write_enabled,
+        }
+    }
+}
+
+impl HostFileSystem for AcpHostFileSystem {
+    fn read_text_file(
+        &self,
+        path: &Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+        let path_str = path.display().to_string();
+        Box::pin(async move {
+            if !self.read_enabled {
+                return Ok(None);
+            }
+            let res = self
+                .bridge
+                .request(
+                    "fs/read_text_file",
+                    json!({
+                        "sessionId": self.bridge.session_id,
+                        "path": path_str,
+                    }),
+                    HOST_RPC_TIMEOUT,
+                    None,
+                )
+                .await;
+            match res {
+                Ok(val) => {
+                    let content = val
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "ACP `fs/read_text_file` response missing `content`".to_string())?;
+                    Ok(Some(content.to_string()))
+                }
+                Err(ClientRpcError::MethodNotFound) => Ok(None),
+                Err(e) => Err(e.into_message()),
+            }
+        })
+    }
+
+    fn write_text_file(
+        &self,
+        path: &Path,
+        content: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+        let path_str = path.display().to_string();
+        let body = content.to_string();
+        Box::pin(async move {
+            if !self.write_enabled {
+                return Ok(false);
+            }
+            let res = self
+                .bridge
+                .request(
+                    "fs/write_text_file",
+                    json!({
+                        "sessionId": self.bridge.session_id,
+                        "path": path_str,
+                        "content": body,
+                    }),
+                    HOST_RPC_TIMEOUT,
+                    None,
+                )
+                .await;
+            match res {
+                Ok(_) => Ok(true),
+                Err(ClientRpcError::MethodNotFound) => Ok(false),
+                Err(e) => Err(e.into_message()),
+            }
+        })
+    }
+}
+
+/// [`CommandRunner`] implementation delegating shell commands to the ACP host's integrated
+/// terminal (`terminal/create`, `terminal/wait_for_exit`, `terminal/output`, `terminal/kill`,
+/// and `terminal/release`).
+pub(super) struct AcpTerminalRunner {
+    bridge: AcpClientBridge,
+    cwd: PathBuf,
+}
+
+impl AcpTerminalRunner {
+    pub(super) fn new(
+        session_id: String,
+        cwd: PathBuf,
+        writer: Arc<Mutex<Box<dyn Write + Send>>>,
+        pending: PendingClientRequests,
+        next_req_id: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            bridge: AcpClientBridge {
+                session_id,
+                writer,
+                pending,
+                next_req_id,
+            },
+            cwd,
+        }
+    }
+
+    async fn fetch_output(&self, terminal_id: &str) -> String {
+        match self
+            .bridge
+            .request(
+                "terminal/output",
+                json!({
+                    "sessionId": self.bridge.session_id,
+                    "terminalId": terminal_id,
+                }),
+                HOST_RPC_TIMEOUT,
+                None,
+            )
+            .await
+        {
+            Ok(val) => val
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            Err(_) => String::new(),
+        }
+    }
+
+    async fn kill_terminal(&self, terminal_id: &str) {
+        let _ = self
+            .bridge
+            .request(
+                "terminal/kill",
+                json!({
+                    "sessionId": self.bridge.session_id,
+                    "terminalId": terminal_id,
+                }),
+                Duration::from_secs(5),
+                None,
+            )
+            .await;
+    }
+
+    async fn release_terminal(&self, terminal_id: &str) {
+        let _ = self
+            .bridge
+            .request(
+                "terminal/release",
+                json!({
+                    "sessionId": self.bridge.session_id,
+                    "terminalId": terminal_id,
+                }),
+                Duration::from_secs(5),
+                None,
+            )
+            .await;
+    }
+}
+
+impl CommandRunner for AcpTerminalRunner {
+    fn shell_description(&self) -> &str {
+        "host terminal"
+    }
+
+    fn is_sandboxed(&self) -> bool {
+        false
+    }
+
+    fn run(
+        &self,
+        command: &str,
+        timeout: Duration,
+        cancel: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
+        self.run_streaming(command, timeout, cancel, None)
+    }
+
+    fn run_streaming(
+        &self,
+        command: &str,
+        timeout: Duration,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
+        let cmd = command.to_string();
+        Box::pin(async move {
+            #[cfg(windows)]
+            let (shell, flag) = ("cmd", "/C");
+            #[cfg(not(windows))]
+            let (shell, flag) = ("sh", "-c");
+
+            let created = self
+                .bridge
+                .request(
+                    "terminal/create",
+                    json!({
+                        "sessionId": self.bridge.session_id,
+                        "command": shell,
+                        "args": [flag, cmd],
+                        "cwd": self.cwd.display().to_string(),
+                        "outputByteLimit": 131_072,
+                    }),
+                    HOST_RPC_TIMEOUT,
+                    Some(cancel.clone()),
+                )
+                .await
+                .map_err(ClientRpcError::into_message)?;
+
+            let terminal_id = created
+                .get("terminalId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "ACP `terminal/create` response missing `terminalId`".to_string())?
+                .to_string();
+
+            let wait_res = self
+                .bridge
+                .request(
+                    "terminal/wait_for_exit",
+                    json!({
+                        "sessionId": self.bridge.session_id,
+                        "terminalId": terminal_id,
+                    }),
+                    timeout,
+                    Some(cancel.clone()),
+                )
+                .await;
+
+            let (output, exit_summary) = match wait_res {
+                Ok(val) => {
+                    let out = self.fetch_output(&terminal_id).await;
+                    let summary = if let Some(code) = val.get("exitCode").and_then(Value::as_i64) {
+                        format!("exit code {code}")
+                    } else if let Some(sig) = val.get("signal").and_then(Value::as_str) {
+                        format!("killed by signal {sig}")
+                    } else {
+                        "exit code 0".into()
+                    };
+                    (out, summary)
+                }
+                Err(ClientRpcError::Cancelled) => {
+                    self.kill_terminal(&terminal_id).await;
+                    let out = self.fetch_output(&terminal_id).await;
+                    self.release_terminal(&terminal_id).await;
+                    if let Some(cb) = &on_output
+                        && !out.is_empty()
+                    {
+                        cb(&out);
+                    }
+                    return Ok(CommandOutput {
+                        output: out,
+                        exit_summary: "cancelled".into(),
+                    });
+                }
+                Err(ClientRpcError::Message(msg)) if msg.contains("timed out") => {
+                    self.kill_terminal(&terminal_id).await;
+                    let out = self.fetch_output(&terminal_id).await;
+                    self.release_terminal(&terminal_id).await;
+                    if let Some(cb) = &on_output
+                        && !out.is_empty()
+                    {
+                        cb(&out);
+                    }
+                    return Ok(CommandOutput {
+                        output: out,
+                        exit_summary: format!("timed out after {}s", timeout.as_secs()),
+                    });
+                }
+                Err(e) => {
+                    self.release_terminal(&terminal_id).await;
+                    return Err(e.into_message());
+                }
+            };
+
+            self.release_terminal(&terminal_id).await;
+            if let Some(cb) = &on_output
+                && !output.is_empty()
+            {
+                cb(&output);
+            }
+            Ok(CommandOutput {
+                output,
+                exit_summary,
+            })
+        })
+    }
+}
