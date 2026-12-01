@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -408,6 +410,7 @@ impl BackgroundProcessManager {
             }
         }
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut std_cmd = runner.build_command(command)?;
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
@@ -698,7 +701,7 @@ pub async fn run_process(
 
 /// Like [`run_process`], additionally streaming decoded stdout/stderr chunks to `on_output` live.
 pub async fn run_process_streaming(
-    mut std_command: std::process::Command,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut std_command: std::process::Command,
     timeout: Duration,
     mut cancel: watch::Receiver<bool>,
     on_output: Option<OutputCallback>,
