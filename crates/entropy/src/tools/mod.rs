@@ -14,7 +14,9 @@ mod workspace;
 mod tests;
 
 pub use compact_output::{clean_ansi_and_cr, compact_command_output};
-pub(crate) use process::{interpolate_shell_template, shell_single_quote};
+pub(crate) use process::interpolate_shell_template;
+#[cfg(unix)]
+pub(crate) use process::shell_single_quote;
 pub use process::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_TIMEOUT,
     LocalShellRunner, MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback, ToolProvider,

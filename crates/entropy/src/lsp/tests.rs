@@ -428,7 +428,7 @@ fn lexical_normalize_and_cached_uri_keys_avoid_redundant_canonicalize() {
     // Raw workspace prefix maps to canonical workspace prefix without hitting disk.
     let k1 = normalize_uri_key_cached(&shared, "file:///tmp/proj/src/./lib.rs");
     let k2 = normalize_uri_key_cached(&shared, "file:///private/tmp/proj/src/lib.rs");
-    assert_eq!(k1, "/private/tmp/proj/src/lib.rs");
+    assert_eq!(PathBuf::from(&k1), PathBuf::from("/private/tmp/proj/src/lib.rs"));
     assert_eq!(k1, k2);
     assert_eq!(shared.uri_key_cache.lock().unwrap().len(), 2);
 }
