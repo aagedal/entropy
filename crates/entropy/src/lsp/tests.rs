@@ -420,8 +420,8 @@ fn lexical_normalize_and_cached_uri_keys_avoid_redundant_canonicalize() {
         child: std::sync::Mutex::new(None),
         #[cfg(unix)]
         child_pid: None,
-        canon_workspace_root: PathBuf::from("/private/tmp/proj"),
-        raw_workspace_root: Some(PathBuf::from("/tmp/proj")),
+        canon_workspace_root: lexical_normalize_path(Path::new("/private/tmp/proj")),
+        raw_workspace_root: Some(lexical_normalize_path(Path::new("/tmp/proj"))),
         uri_key_cache: std::sync::Mutex::new(HashMap::new()),
     };
 
