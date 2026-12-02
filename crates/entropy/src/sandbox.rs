@@ -1261,7 +1261,8 @@ mod tests {
         let ssh_str = ssh_dir.display().to_string();
         assert!(!bwrap.windows(3).any(|w| w == ["--bind", ssh_str.as_str(), ssh_str.as_str()]), "{bwrap:?}");
         // Credential masks must appear AFTER workspace `--bind` so even `ws == home` cannot unmask them.
-        let ws_bind_pos = bwrap.iter().position(|a| a == &ws.display().to_string()).unwrap();
+        let canon_ws = std::fs::canonicalize(&ws).unwrap().display().to_string();
+        let ws_bind_pos = bwrap.iter().position(|a| a == &canon_ws).unwrap();
         let ssh_mask_pos = bwrap.iter().rposition(|a| a == &ssh_str).unwrap();
         assert!(ssh_mask_pos > ws_bind_pos, "bwrap credential mask must follow workspace bind: {bwrap:?}");
 
