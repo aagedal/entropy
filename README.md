@@ -23,7 +23,7 @@ See [COMPARISON.md](COMPARISON.md) for a detailed comparison with **Pi**, **Open
 
 ## Quick Start
 
-Prebuilt release binaries (macOS Apple Silicon / Intel and Linux x86_64 / arm64) and a generated Homebrew formula (`entropy.rb`) are published on [GitHub Releases](https://github.com/aagedal/entropy/releases), or build from source (needs Rust 1.90+):
+Prebuilt release binaries (macOS Apple Silicon / Intel, Linux x86_64 / arm64, and Windows x86_64) and a generated Homebrew formula (`entropy.rb`) are published on [GitHub Releases](https://github.com/aagedal/entropy/releases), or build from source (needs Rust 1.90+):
 
 ```sh
 # Install via Cargo directly from GitHub
@@ -172,7 +172,7 @@ Add `entropy` as a git dependency in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.5.0" }
+entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.6.0" }
 ```
 
 Implement `CommandRunner` (for custom OS sandboxes or VMs), `EventSink`, and optionally `SubagentHandler` / `ToolProvider`, then call `entropy::run_turn(...)`.

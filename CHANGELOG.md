@@ -2,7 +2,7 @@
 
 All notable changes to Entropy are documented in this file.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-02
 
 ### ACP v1 Host Integration
 - **Host-delegated filesystem (`fs/read_text_file`, `fs/write_text_file`)**: Added pluggable `entropy::HostFileSystem` on `Workspace` and wired `AcpHostFileSystem` when advertised by `clientCapabilities.fs`, allowing editors to serve unsaved dirty buffers to `read`/`edit` and track agent writes in their native undo stack.
@@ -22,11 +22,17 @@ All notable changes to Entropy are documented in this file.
 - **Fact-preserving pruning & compaction (`S5` retention)**: Deterministically retains key constant/definition declarations in Stage 1 `read` pruning stubs (`Key defs: ...`), Stage 2 clipped compaction transcripts (`[tool key defs]`), and fallback extractive summaries; updated `S5-compaction-retention` benchmark paths for modularized `subagent/mod.rs` and `mcp/mod.rs`.
 
 ### Ecosystem, Security & Daily-Driver Polish
-- **MCP 2025-03-26 OAuth 2.0 Interactive PKCE + Dynamic Client Registration**: Added `entropy::mcp::oauth` with zero-dependency FIPS 180-4 SHA-256 PKCE `S256`, RFC 9728/8414 metadata discovery, RFC 7591 Dynamic Client Registration, `0o600` persistent token store (`~/.config/entropy/mcp-tokens.json`), automatic `refresh_token` renewal on expiry/401, CLI `--mcp-auth <server>`, and TUI `/mcp auth <server>` + `/mcp reconnect`.
-- **`/redo` checkpoints across TUI, RPC & ACP**: Added `TurnCheckpoint::restore_with_redo()` producing exact inverse checkpoints so `/undo` can be cleanly re-applied via `/redo` (TUI & ACP) and `redo` (RPC).
+- **Workspace-trust gating for `.entropy/config.toml`**: Added SHA-256-pinned `WorkspaceTrustStore` (`~/.config/entropy/trusted-workspaces.json`, `0o600` on Unix) gating sensitive project-local settings (`[mcp.*]`, `[lsp.*]`, `[[hooks]]`, `post_edit_check`, `[[tools]]`, `approvals`, `sandbox`, `permissions`, `web_fetch`, elevated `subagent` limits, project prompts, and endpoint/credential overrides) with interactive TUI trust modal, `/trust [status|revoke]`, `--trust-workspace` CLI flag, and fail-closed defaults in headless/ACP/RPC modes.
+- **MCP 2025-03-26 OAuth 2.0 Interactive PKCE + Dynamic Client Registration**: Added `entropy::mcp::oauth` with zero-dependency FIPS 180-4 SHA-256 PKCE `S256`, RFC 9728/8414 metadata discovery, RFC 7591 Dynamic Client Registration, `0o600` persistent token store (`~/.config/entropy/mcp-tokens.json`) with cross-process locking, automatic `refresh_token` renewal on expiry/401, CLI `--mcp-auth <server>`, and TUI `/mcp auth <server>` + `/mcp reconnect`.
+- **`/redo` checkpoints across TUI, RPC & ACP**: Added `TurnCheckpoint::restore_with_redo()` (with workspace-containment and symlink checks) producing exact inverse checkpoints so `/undo` can be cleanly re-applied via `/redo` (TUI & ACP) and `redo` (RPC).
 - **Pre-approval colored unified diff previews**: When approving `edit` or `write` calls in the TUI (e.g. under `approvals = "everything"`), the inline approval bar dynamically expands to preview colored `+`/`-`/`@@` unified diff lines before pressing `[y]`/`[n]`.
 - **`/learn [focus]` project memory curation**: Added `distill_project_memory` and `/learn [focus]` to distill durable project lessons from the active session into `.entropy/MEMORY.md` while strictly deduplicating and enforcing the 3,000-char cap.
 - **Windows CI/Release & `crates.io` readiness**: Added `windows-latest` to CI and `x86_64-pc-windows-msvc` `.zip` + `.sha256` artifacts to Release workflows, made shell quoting and tests cross-platform for `cmd.exe`, and added full `crates.io` metadata (`readme`, `homepage`, `documentation`, `keywords`, `categories`) to both crate manifests.
+
+### Security, Reliability & Performance Hardening
+- **OS sandbox & approval hardening**: Allocated per-session `0o700` `TMPDIR`, tightened Seatbelt/Bubblewrap/Landlock IPC/network/socket/credential rules (including Landlock ABI v6 and hiding `~/.config/entropy`), hardened POSIX & Windows `cmd.exe` shell parsing and wrapper/flag bypass checks (`env`, `timeout`, `chrt`, `taskset`, `sh -c`, `git`, `cargo`, `go`, `ruff`, `pytest`, `tsc`), unified quote-state-aware `interpolate_shell_template` across hooks/tools/`post_edit_check`, and eliminated `write`/`edit` symlink TOCTOU and FIFO hangs.
+- **MCP, OAuth & LSP safety & stability**: Added DNS/IP SSRF pinning, strict RFC 8414/9728 validation, redirect/frame size caps, concurrent 401 refresh deduplication, verified absolute `PATH` resolution for auto-detected LSPs, process-group (`killpg`) child cleanup, and incremental read/cache optimizations (`doc_versions` hashing + URI key caching).
+- **Engine, wire adapters & TUI performance**: Added Anthropic multi-block `thinking`/`redacted_thinking` signature preservation, OpenAI SSE reused `index: 0` tool-call handling, cancel-safe bounded `LimitedLineReader` and non-blocking `AsyncFrameWriter` for ACP/RPC stdio, per-message `TranscriptCache` with idle redraw gating and O(M+K) notice merging, shared `OnceLock` HTTP clients, `spawn_blocking` offloading for heavy filesystem operations, and LTO/stripped release builds.
 
 ## [0.5.0] - 2026-11-30
 
