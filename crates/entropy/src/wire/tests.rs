@@ -928,3 +928,27 @@ fn openai_sse_reused_index_zero_with_new_id_allocates_distinct_tool_calls() {
     assert_eq!(calls[1].name, "read");
     assert_eq!(calls[1].arguments, r#"{"path":"b.rs"}"#);
 }
+
+#[test]
+fn openai_sse_reused_index_zero_multi_chunk_arguments_stay_routed_to_second_call() {
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut state = crate::engine::sse::OpenAiStreamState::default();
+    let chunks: &[&[u8]] = &[
+        br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#,
+        br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b","function":{"name":"read","arguments":"{\"path\":"}}]}}]}"#,
+        // Continuation chunk omitting `id` with `index: 0` must append to `call_b`, NOT `call_a`.
+        br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"b.rs\""}}]}}]}"#,
+        // Continuation chunk repeating `id: "call_b"` with `index: 0` must also append to `call_b`.
+        br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b","function":{"arguments":"}"}}]}}]}"#,
+    ];
+    for chunk in chunks {
+        crate::engine::sse::consume_sse_event_with_state(chunk, &mut reply, &mut calls, &mut state)
+            .unwrap();
+    }
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].id, "call_a");
+    assert_eq!(calls[0].arguments, r#"{"path":"a.rs"}"#);
+    assert_eq!(calls[1].id, "call_b");
+    assert_eq!(calls[1].arguments, r#"{"path":"b.rs"}"#);
+}

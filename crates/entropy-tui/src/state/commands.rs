@@ -18,10 +18,22 @@ impl AppState {
     /// without ever writing raw API keys to disk.
     pub fn save_project_config(&mut self) {
         let path = EntropyConfig::project_path(&self.workspace_root);
+        // Never silently auto-trust an untrusted `.entropy/config.toml` that contains withheld
+        // sensitive settings (hooks, MCP, tools, approvals, sandbox, etc.).
+        if self.pending_trust.is_some()
+            || matches!(self.workspace_trust, WorkspaceTrustStatus::Untrusted { .. })
+        {
+            self.push_notice(
+                "Workspace has untrusted settings in `.entropy/config.toml`; run `/trust` to review and approve (or edit the file) before pinning project config.",
+                true,
+            );
+            return;
+        }
         let mut proj = EntropyConfig::load_file(&path).unwrap_or_default();
         // Clear previous endpoint overrides so the newly pinned target is unambiguous.
         proj.profile = None;
         proj.provider = None;
+        proj.wire = None;
         proj.base_url = None;
         proj.api_key = None;
         proj.api_key_env = None;
@@ -44,7 +56,9 @@ impl AppState {
         } else {
             proj.model = None;
         }
-        proj.context_window = Some(self.connection.context_window);
+        if !self.connection.connecting {
+            proj.context_window = Some(self.connection.context_window);
+        }
         if self.connection.reasoning_effort != ReasoningEffort::Auto {
             proj.reasoning_effort = Some(self.connection.reasoning_effort);
         } else {
@@ -260,7 +274,7 @@ impl AppState {
     /// Processes a submitted input line starting with `/`.
     pub fn handle_slash_command(&mut self, input: &str) -> CommandAction {
         let trimmed = input.trim();
-        let without_slash = trimmed.trim_start_matches('/');
+        let without_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
         let (cmd_raw, rest) = match without_slash.split_once(char::is_whitespace) {
             Some((c, r)) => (c.trim(), r.trim()),
             None => (without_slash.trim(), ""),
@@ -601,6 +615,10 @@ impl AppState {
                 CommandAction::GitStatus
             }
             "commit" | "git-commit" => {
+                if self.busy {
+                    self.push_notice("Wait for the current turn to finish before committing.", true);
+                    return CommandAction::None;
+                }
                 let message = (!rest.is_empty()).then(|| rest.to_string());
                 if message.is_some() {
                     self.push_notice("Staging and committing changes…", false);
@@ -922,15 +940,32 @@ impl AppState {
                     );
                 } else if let Some(path) = path {
                     let mut to_save = EntropyConfig::load_file(&path).unwrap_or_default();
+                    let endpoint_changed = to_save.profile != self.connection.profile
+                        || to_save.provider != self.connection.provider
+                        || (self.connection.profile.is_none()
+                            && self.connection.provider.is_none()
+                            && to_save.base_url.as_deref() != Some(self.connection.base_url.as_str()));
                     to_save.profile = None;
                     to_save.provider = None;
                     to_save.base_url = None;
+                    to_save.wire = None;
+                    if endpoint_changed {
+                        // Never carry an old provider's secret key or env var over to a different endpoint.
+                        to_save.api_key = None;
+                        to_save.api_key_env = None;
+                    }
                     if let Some(profile) = &self.connection.profile {
                         to_save.profile = Some(profile.clone());
                     } else if let Some(provider) = &self.connection.provider {
                         to_save.provider = Some(provider.clone());
+                        if let Some(env) = &self.connection.api_key_env {
+                            to_save.api_key_env = Some(env.clone());
+                        }
                     } else if !self.connection.base_url.is_empty() {
                         to_save.base_url = Some(self.connection.base_url.clone());
+                        if let Some(env) = &self.connection.api_key_env {
+                            to_save.api_key_env = Some(env.clone());
+                        }
                     }
                     if !self.connection.model.is_empty() {
                         to_save.model = Some(self.connection.model.clone());

@@ -22,6 +22,59 @@ const SYSTEM_OVERRIDE_FILES: &[&str] = &[".entropy/SYSTEM.md", ".pi/SYSTEM.md"];
 /// Optional prompt-append locations (first found appends to the prompt).
 const SYSTEM_APPEND_FILES: &[&str] = &[".entropy/APPEND_SYSTEM.md", ".pi/APPEND_SYSTEM.md"];
 
+/// Maximum bytes read from project instruction / prompt override / memory files.
+const MAX_PROJECT_PROMPT_FILE_BYTES: usize = 256 * 1024;
+
+/// Safely reads a relative project file only if it is a regular file whose canonical path stays
+/// strictly inside `workspace_root` (blocking symlink exfiltration & FIFO/OOM reads).
+fn read_contained_project_file(workspace_root: &Path, rel: &str) -> Option<String> {
+    use std::io::Read as _;
+    let canon_root = std::fs::canonicalize(workspace_root).ok()?;
+    let target = workspace_root.join(rel);
+    let canon_target = std::fs::canonicalize(&target).ok()?;
+    if !canon_target.starts_with(&canon_root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canon_target).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(&canon_target).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_PROJECT_PROMPT_FILE_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    String::from_utf8(buf).ok()
+}
+
+/// Verifies `.entropy` and `.entropy/MEMORY.md` are not symlinks escaping `workspace_root` before
+/// mutating or deleting project memory.
+fn validate_memory_write_path(workspace_root: &Path) -> anyhow::Result<PathBuf> {
+    let canon_root = std::fs::canonicalize(workspace_root)
+        .map_err(|e| anyhow::anyhow!("cannot resolve workspace root: {e}"))?;
+    let entropy_dir = workspace_root.join(".entropy");
+    if let Ok(meta) = std::fs::symlink_metadata(&entropy_dir) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to write project memory through symlinked `.entropy` directory");
+        }
+        let canon_dir = std::fs::canonicalize(&entropy_dir)?;
+        if !canon_dir.starts_with(&canon_root) {
+            anyhow::bail!("`.entropy` resolves outside workspace root");
+        }
+    }
+    let path = project_memory_path(workspace_root);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to modify symlinked `{PROJECT_MEMORY_FILE}`");
+        }
+        let canon_path = std::fs::canonicalize(&path)?;
+        if !canon_path.starts_with(&canon_root) {
+            anyhow::bail!("`{PROJECT_MEMORY_FILE}` resolves outside workspace root");
+        }
+    }
+    Ok(path)
+}
+
 /// Returns the canonical path to a project's `.entropy/MEMORY.md` file.
 pub fn project_memory_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(PROJECT_MEMORY_FILE)
@@ -29,7 +82,7 @@ pub fn project_memory_path(workspace_root: &Path) -> PathBuf {
 
 /// Loads and caps `.entropy/MEMORY.md` when present and non-empty (`None` adds 0 tokens).
 pub fn load_project_memory(workspace_root: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(project_memory_path(workspace_root)).ok()?;
+    let raw = read_contained_project_file(workspace_root, PROJECT_MEMORY_FILE)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -48,8 +101,8 @@ pub fn append_project_memory(workspace_root: &Path, note: &str) -> anyhow::Resul
         .unwrap_or(raw);
     let cleaned: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     anyhow::ensure!(!cleaned.is_empty(), "memory note cannot be empty");
-    let path = project_memory_path(workspace_root);
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let path = validate_memory_write_path(workspace_root)?;
+    let existing = read_contained_project_file(workspace_root, PROJECT_MEMORY_FILE).unwrap_or_default();
     let bullet = format!("- {cleaned}");
     let cleaned_lower = cleaned.to_ascii_lowercase();
     let is_duplicate = existing.lines().any(|line| {
@@ -78,13 +131,18 @@ pub fn append_project_memory(workspace_root: &Path, note: &str) -> anyhow::Resul
         updated.push_str(&bullet);
         updated.push('\n');
     }
-    std::fs::write(&path, updated)?;
+    let tmp = path.with_extension(format!("md.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, updated)?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok((path, true))
 }
 
 /// Removes `.entropy/MEMORY.md` if present. Returns `true` when a file was deleted.
 pub fn clear_project_memory(workspace_root: &Path) -> anyhow::Result<bool> {
-    let path = project_memory_path(workspace_root);
+    let path = validate_memory_write_path(workspace_root)?;
     if path.exists() {
         std::fs::remove_file(&path)?;
         Ok(true)
@@ -320,7 +378,7 @@ impl PromptConfig {
 pub fn build(cfg: &PromptConfig) -> String {
     // Pi-style full system prompt override if the project explicitly defines one.
     for rel in SYSTEM_OVERRIDE_FILES {
-        if let Ok(custom) = std::fs::read_to_string(cfg.main_folder.join(rel)) {
+        if let Some(custom) = read_contained_project_file(&cfg.main_folder, rel) {
             let trimmed = custom.trim();
             if !trimmed.is_empty() {
                 return clip(trimmed, MAX_INSTRUCTIONS * 2);
@@ -409,7 +467,7 @@ pub fn build(cfg: &PromptConfig) -> String {
     }
 
     for rel in SYSTEM_APPEND_FILES {
-        if let Ok(extra) = std::fs::read_to_string(cfg.main_folder.join(rel)) {
+        if let Some(extra) = read_contained_project_file(&cfg.main_folder, rel) {
             let trimmed = extra.trim();
             if !trimmed.is_empty() {
                 prompt.push_str(&format!("\n{}\n", clip(trimmed, MAX_INSTRUCTIONS)));
@@ -423,7 +481,7 @@ pub fn build(cfg: &PromptConfig) -> String {
 
 fn append_project_instructions(main: &Path, prompt: &mut String) {
     for name in INSTRUCTION_FILES {
-        if let Ok(text) = std::fs::read_to_string(main.join(name)) {
+        if let Some(text) = read_contained_project_file(main, name) {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 prompt.push_str(&format!("\nProject instructions ({name}):\n\n{}\n", clip(trimmed, MAX_INSTRUCTIONS)));

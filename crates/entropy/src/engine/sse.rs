@@ -1,9 +1,19 @@
 //! OpenAI-compatible SSE stream parsing, token usage telemetry, and stop-reason normalization.
 
+use std::collections::HashMap;
+
 use anyhow::bail;
 use serde_json::Value;
 
 use super::ToolCall;
+
+/// Per-stream state for OpenAI Chat Completions SSE tool-call slot tracking.
+#[derive(Debug, Default)]
+pub(crate) struct OpenAiStreamState {
+    /// Maps provider wire `tool_calls[i].index` to the allocated slot in `calls` so gateways
+    /// that reuse `index: 0` across distinct tool calls route continuation deltas accurately.
+    index_to_slot: HashMap<usize, usize>,
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TokenUsage {
@@ -140,6 +150,16 @@ pub fn consume_sse_event(
     reply: &mut StreamReply,
     calls: &mut Vec<ToolCall>,
 ) -> anyhow::Result<()> {
+    let mut state = OpenAiStreamState::default();
+    consume_sse_event_with_state(raw, reply, calls, &mut state)
+}
+
+pub(crate) fn consume_sse_event_with_state(
+    raw: &[u8],
+    reply: &mut StreamReply,
+    calls: &mut Vec<ToolCall>,
+    state: &mut OpenAiStreamState,
+) -> anyhow::Result<()> {
     for value in crate::wire::extract_sse_json_values(raw) {
         if let Some(error) = value.get("error").filter(|v| !v.is_null()) {
             let msg = error
@@ -177,25 +197,15 @@ pub fn consume_sse_event(
                     cache_write_tokens: 0,
                 });
             }
-        } else if let Some(cache_n) = value
-            .get("timings")
-            .and_then(|t| t.get("cache_n"))
-            .and_then(Value::as_u64)
-            && cache_n > 0
-        {
+        } else if let Some(timings) = value.get("timings").and_then(Value::as_object) {
+            let cache_n = timings.get("cache_n").and_then(Value::as_u64).unwrap_or(0);
             if let Some(u) = reply.usage.as_mut() {
-                u.cached_tokens = cache_n;
+                if cache_n > 0 {
+                    u.cached_tokens = cache_n;
+                }
             } else {
-                let prompt_n = value
-                    .get("timings")
-                    .and_then(|t| t.get("prompt_n"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let pred_n = value
-                    .get("timings")
-                    .and_then(|t| t.get("predicted_n"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
+                let prompt_n = timings.get("prompt_n").and_then(Value::as_u64).unwrap_or(0);
+                let pred_n = timings.get("predicted_n").and_then(Value::as_u64).unwrap_or(0);
                 let prompt_tokens = cache_n.saturating_add(prompt_n);
                 let total_tokens = prompt_tokens.saturating_add(pred_n);
                 if total_tokens > 0 {
@@ -220,12 +230,22 @@ pub fn consume_sse_event(
                 }
             }
         }
-        read_delta(&value["choices"][0]["delta"], reply, calls);
+        read_delta_with_state(&value["choices"][0]["delta"], reply, calls, state);
     }
     Ok(())
 }
 
 pub fn read_delta(delta: &Value, reply: &mut StreamReply, calls: &mut Vec<ToolCall>) {
+    let mut state = OpenAiStreamState::default();
+    read_delta_with_state(delta, reply, calls, &mut state);
+}
+
+fn read_delta_with_state(
+    delta: &Value,
+    reply: &mut StreamReply,
+    calls: &mut Vec<ToolCall>,
+    state: &mut OpenAiStreamState,
+) {
     if let Some(text) = delta["content"].as_str() {
         reply.content.push_str(text);
     }
@@ -240,29 +260,51 @@ pub fn read_delta(delta: &Value, reply: &mut StreamReply, calls: &mut Vec<ToolCa
         let has_new_id = new_id.is_some();
         let index = match part["index"].as_u64() {
             Some(i) if i <= 256 => {
-                let idx = i as usize;
-                // Some OpenAI-compatible gateways (e.g., Gemini OpenAI-compat) reuse `index: 0`
-                // for multiple tool calls with distinct `id`s. Allocate a fresh slot instead of
-                // overwriting the previous call and concatenating its name/arguments.
-                if let Some(id) = new_id
-                    && idx < calls.len()
-                    && !calls[idx].id.is_empty()
-                    && calls[idx].id != id
-                {
-                    if calls.len() > 256 {
-                        continue;
+                let wire_idx = i as usize;
+                // Some OpenAI-compatible gateways (e.g., Gemini OpenAI-compat, Ollama/proxies)
+                // reuse `index: 0` across multiple distinct tool calls. Track `wire_idx -> slot`
+                // so continuation chunks (whether they omit or repeat `id`) land on the right call.
+                if let Some(id) = new_id {
+                    if let Some(existing) = calls.iter().position(|c| c.id == id) {
+                        state.index_to_slot.insert(wire_idx, existing);
+                        existing
+                    } else {
+                        let mapped = state.index_to_slot.get(&wire_idx).copied().unwrap_or(wire_idx);
+                        if mapped < calls.len()
+                            && !calls[mapped].id.is_empty()
+                            && calls[mapped].id != id
+                        {
+                            if calls.len() > 256 {
+                                continue;
+                            }
+                            let new_slot = calls.len();
+                            state.index_to_slot.insert(wire_idx, new_slot);
+                            new_slot
+                        } else {
+                            state.index_to_slot.insert(wire_idx, mapped);
+                            mapped
+                        }
                     }
-                    calls.len()
                 } else {
-                    idx
+                    state.index_to_slot.get(&wire_idx).copied().unwrap_or(wire_idx)
                 }
             }
             Some(_) => continue,
             None => {
-                if !has_new_id && !calls.is_empty() {
+                if let Some(id) = new_id {
+                    if let Some(existing) = calls.iter().position(|c| c.id == id) {
+                        existing
+                    } else if calls.len() <= 256 {
+                        calls.len()
+                    } else {
+                        continue;
+                    }
+                } else if !has_new_id && !calls.is_empty() {
                     calls.len() - 1
-                } else {
+                } else if calls.len() <= 256 {
                     calls.len()
+                } else {
+                    continue;
                 }
             }
         };
@@ -270,7 +312,7 @@ pub fn read_delta(delta: &Value, reply: &mut StreamReply, calls: &mut Vec<ToolCa
             calls.resize(index + 1, ToolCall::default());
         }
         let call = &mut calls[index];
-        if let Some(id) = part["id"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(id) = new_id {
             call.id = id.to_string();
         }
         if let Some(name) = part["function"]["name"].as_str() {

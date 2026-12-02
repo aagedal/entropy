@@ -92,8 +92,12 @@ impl WireProtocol {
 
     /// Infers the wire protocol from a full endpoint URL.
     pub fn from_endpoint_url(url: &str) -> Self {
-        let trimmed = url.trim().trim_end_matches('/').to_ascii_lowercase();
-        let path = trimmed.split('?').next().unwrap_or(&trimmed);
+        let trimmed = url.trim().to_ascii_lowercase();
+        let path = trimmed
+            .split('?')
+            .next()
+            .unwrap_or(&trimmed)
+            .trim_end_matches('/');
         if path.ends_with("/messages") {
             Self::AnthropicMessages
         } else if path.ends_with("/responses") {

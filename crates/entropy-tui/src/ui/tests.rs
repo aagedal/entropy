@@ -321,7 +321,11 @@ fn agents_overlay_displays_worktree_patch_and_roundtrips_diff_and_discard() {
     let root = std::env::temp_dir().join(format!("entropy-tui-wt-patch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let patch_file = root.join("entropy-out-wt-demo.txt");
+    let patch_file = std::env::temp_dir().join(format!(
+        "entropy-out-wt-demo-ui-{}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&patch_file);
     std::fs::write(
         &patch_file,
         "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",

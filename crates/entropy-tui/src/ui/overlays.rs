@@ -22,6 +22,7 @@ use super::{
 use super::format::{
     fmt_relative_age, fmt_tokens, sanitize_terminal_multiline, truncate_display, wrap_plain,
 };
+use super::format::sanitize_terminal_text;
 use super::transcript::render_markdown_rows;
 
 pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overlay) {
@@ -566,7 +567,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 for item in pending.sensitive_items.iter().take(12) {
                     lines.push(Line::from(vec![
                         Span::styled("  • ", Style::default().fg(WARN)),
-                        Span::styled(item.clone(), Style::default().fg(BOT_FG)),
+                        Span::styled(sanitize_terminal_text(item), Style::default().fg(BOT_FG)),
                     ]));
                 }
                 if pending.sensitive_items.len() > 12 {

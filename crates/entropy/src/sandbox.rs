@@ -81,6 +81,7 @@ const SENSITIVE_HOME_RELPATHS: &[&str] = &[
     ".pypirc",
     ".git-credentials",
     ".vault-token",
+    ".config/entropy",
     ".config/gh",
     ".config/gcloud",
     ".docker",
@@ -301,6 +302,7 @@ impl CommandRunner for SandboxedShellRunner {
             let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
             c.args(["-p", &profile, &self.shell_program, "-c", command]);
             c.current_dir(&self.cwd);
+            scrub_sandbox_ipc_env(&mut c);
             Ok(c)
         }
 
@@ -317,8 +319,10 @@ impl CommandRunner for SandboxedShellRunner {
                         self.mode.allows_network(),
                         &self.extra_writable_paths,
                     );
-                    let mut c = std::process::Command::new("bwrap");
+                    let bwrap_bin = find_in_path("bwrap").unwrap_or_else(|| PathBuf::from("bwrap"));
+                    let mut c = std::process::Command::new(bwrap_bin);
                     c.args(args);
+                    scrub_sandbox_ipc_env(&mut c);
                     Ok(c)
                 }
                 Some(LinuxSandboxBackend::Landlock { abi_version }) => {
@@ -339,6 +343,7 @@ impl CommandRunner for SandboxedShellRunner {
                     let mut c = std::process::Command::new(&self.shell_program);
                     c.args(["-c", command]);
                     c.current_dir(&self.cwd);
+                    scrub_sandbox_ipc_env(&mut c);
                     use std::os::unix::process::CommandExt as _;
                     // SAFETY: `apply_in_child` only executes async-signal-safe raw syscalls
                     // (`open`, `syscall(landlock_*)`, `close`, `prctl`) on pre-allocated buffers.
@@ -410,6 +415,41 @@ fn resolve_best_effort(path: &Path) -> PathBuf {
     resolve_best_effort_depth(path, 0)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn scrub_sandbox_ipc_env(cmd: &mut std::process::Command) {
+    for var in [
+        "SSH_AUTH_SOCK",
+        "DOCKER_HOST",
+        "GPG_AGENT_INFO",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        cmd.env_remove(var);
+    }
+}
+
+fn is_safe_sandbox_temp_dir(temp_dir: &Path, home_dir: Option<&Path>) -> bool {
+    let canon = resolve_best_effort(temp_dir);
+    if canon.parent().is_none() || is_sensitive_path(temp_dir, home_dir) {
+        return false;
+    }
+    !matches!(
+        canon.to_str(),
+        Some(
+            "/" | "/etc"
+                | "/usr"
+                | "/var"
+                | "/private"
+                | "/private/var"
+                | "/private/etc"
+                | "/System"
+                | "/Library"
+                | "/Users"
+                | "/home"
+                | "/root"
+        )
+    )
+}
+
 fn resolve_best_effort_depth(path: &Path, depth: usize) -> PathBuf {
     if depth >= 8 {
         return lexical_normalize(path);
@@ -417,49 +457,46 @@ fn resolve_best_effort_depth(path: &Path, depth: usize) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    let normalized = lexical_normalize(path);
-    if let Ok(canon) = std::fs::canonicalize(&normalized) {
-        return canon;
-    }
-    let mut existing = normalized;
-    let mut suffix = Vec::new();
-    while std::fs::symlink_metadata(&existing).is_err() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        suffix.push(name.to_os_string());
-        if !existing.pop() {
-            break;
-        }
-    }
-    // If `existing` is a dangling symlink (`symlink_metadata` succeeded but `canonicalize` failed),
-    // follow the symlink target so `~/link -> ~/.ssh/new` still resolves into `~/.ssh`.
-    let mut base = match std::fs::canonicalize(&existing) {
-        Ok(canon) => canon,
-        Err(_) => {
-            if let Ok(meta) = std::fs::symlink_metadata(&existing)
-                && meta.file_type().is_symlink()
-                && let Ok(target) = std::fs::read_link(&existing)
-            {
-                let next = if target.is_absolute() {
-                    target
-                } else {
-                    existing.parent().unwrap_or_else(|| Path::new("/")).join(target)
-                };
-                resolve_best_effort_depth(&next, depth + 1)
-            } else {
-                existing
+    // Walk components left-to-right resolving symlinks as each existing prefix is encountered,
+    // so `/tmp/link/../.ssh` follows `link` BEFORE applying `..` instead of collapsing lexically.
+    let mut resolved = PathBuf::new();
+    let comps: Vec<std::path::Component<'_>> = path.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        match comp {
+            std::path::Component::Prefix(p) => resolved.push(p.as_os_str()),
+            std::path::Component::RootDir => resolved.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !resolved.pop() {
+                    resolved.push(comp.as_os_str());
+                }
+            }
+            std::path::Component::Normal(name) => {
+                resolved.push(name);
+                if let Ok(meta) = std::fs::symlink_metadata(&resolved)
+                    && meta.file_type().is_symlink()
+                    && let Ok(target) = std::fs::read_link(&resolved)
+                {
+                    let mut next = if target.is_absolute() {
+                        target
+                    } else {
+                        resolved
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .join(target)
+                    };
+                    for rest in &comps[idx + 1..] {
+                        next.push(rest.as_os_str());
+                    }
+                    return resolve_best_effort_depth(&next, depth + 1);
+                }
             }
         }
-    };
-    for comp in suffix.into_iter().rev() {
-        if comp == ".." {
-            base.pop();
-        } else if comp != "." {
-            base.push(comp);
-        }
     }
-    lexical_normalize(&base)
+    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+        return canon;
+    }
+    lexical_normalize(&resolved)
 }
 
 /// Case-normalized comparison helper for macOS/Windows case-insensitive filesystems so
@@ -550,14 +587,21 @@ pub fn build_macos_seatbelt_profile_with_extras(
     extra_writable: &[PathBuf],
 ) -> String {
     let ws = sbpl_escape(&resolve_best_effort(workspace_root));
-    let tmp_raw = sbpl_escape(temp_dir);
-    let tmp_canon = resolve_best_effort(temp_dir);
-    let tmp_canon_esc = sbpl_escape(&tmp_canon);
-    let tmp_canon_rule = if tmp_canon_esc != tmp_raw {
-        format!("  (subpath \"{tmp_canon_esc}\")\n")
-    } else {
-        String::new()
-    };
+    let mut tmp_rules = String::new();
+    let mut unix_sock_subpaths = format!(
+        "  (subpath \"{ws}\")\n  (subpath \"/tmp\")\n  (subpath \"/private/tmp\")\n"
+    );
+    if is_safe_sandbox_temp_dir(temp_dir, home_dir) {
+        let tmp_raw = sbpl_escape(temp_dir);
+        let tmp_canon = resolve_best_effort(temp_dir);
+        let tmp_canon_esc = sbpl_escape(&tmp_canon);
+        tmp_rules.push_str(&format!("  (subpath \"{tmp_raw}\")\n"));
+        unix_sock_subpaths.push_str(&format!("  (subpath \"{tmp_raw}\")\n"));
+        if tmp_canon_esc != tmp_raw {
+            tmp_rules.push_str(&format!("  (subpath \"{tmp_canon_esc}\")\n"));
+            unix_sock_subpaths.push_str(&format!("  (subpath \"{tmp_canon_esc}\")\n"));
+        }
+    }
 
     let mut rules = String::from(
         "(version 1)\n\
@@ -565,7 +609,16 @@ pub fn build_macos_seatbelt_profile_with_extras(
          (allow process*)\n\
          (allow signal (target same-sandbox))\n\
          (allow sysctl-read)\n\
-         (allow mach-lookup)\n\
+         (allow mach-lookup\n\
+         \x20 (global-name \"com.apple.system.logger\")\n\
+         \x20 (global-name \"com.apple.system.opendirectoryd.libinfo\")\n\
+         \x20 (global-name \"com.apple.system.opendirectoryd.membership\")\n\
+         \x20 (global-name \"com.apple.system.notification_center\")\n\
+         \x20 (global-name \"com.apple.cfprefsd.daemon\")\n\
+         \x20 (global-name \"com.apple.cfprefsd.agent\")\n\
+         \x20 (global-name \"com.apple.CoreServices.coreservicesd\")\n\
+         \x20 (global-name \"com.apple.bsd.dirhelper\")\n\
+         \x20 (global-name \"com.apple.FSEvents\"))\n\
          (allow ipc-posix-shm*)\n\
          (allow file-read*)\n\
          (allow file-ioctl (literal \"/dev/tty\") (literal \"/dev/null\"))\n",
@@ -583,8 +636,7 @@ pub fn build_macos_seatbelt_profile_with_extras(
     rules.push_str(&format!(
         "(allow file-write*\n\
          \x20 (subpath \"{ws}\")\n\
-         \x20 (subpath \"{tmp_raw}\")\n\
-         {tmp_canon_rule}\
+         {tmp_rules}\
          \x20 (subpath \"/tmp\")\n\
          \x20 (subpath \"/private/tmp\")\n\
          {extra_rules}\
@@ -606,12 +658,24 @@ pub fn build_macos_seatbelt_profile_with_extras(
     }
 
     if allow_network {
-        rules.push_str("(allow network*)\n");
+        rules.push_str(
+            "(allow mach-lookup\n\
+             \x20 (global-name \"com.apple.SystemConfiguration.configd\")\n\
+             \x20 (global-name \"com.apple.SystemConfiguration.DNSConfiguration\")\n\
+             \x20 (global-name \"com.apple.networkd\")\n\
+             \x20 (global-name \"com.apple.dnssd.service\")\n\
+             \x20 (global-name \"com.apple.mDNSResponder\")\n\
+             \x20 (global-name \"com.apple.trustd.agent\"))\n\
+             (allow network*)\n",
+        );
     } else {
-        // Allow local UNIX domain sockets (used by compilers/git/tools) while blocking outbound IP network.
-        rules.push_str("(allow network-outbound (local unix))\n");
-        rules.push_str("(allow network-inbound (local unix))\n");
-        rules.push_str("(allow network-bind (local unix))\n");
+        // Confine local UNIX domain sockets to workspace & temp directories so sandboxed commands
+        // cannot connect to host SSH/GPG/Docker sockets while blocking outbound IP network.
+        rules.push_str(&format!(
+            "(allow network-outbound (remote unix-socket\n{unix_sock_subpaths}))\n\
+             (allow network-inbound (local unix-socket\n{unix_sock_subpaths}))\n\
+             (allow network-bind (local unix-socket\n{unix_sock_subpaths}))\n"
+        ));
     }
 
     rules
@@ -641,6 +705,10 @@ pub fn build_linux_bwrap_args_with_extras(
     let mut args: Vec<String> = vec![
         "--die-with-parent".into(),
         "--unshare-pid".into(),
+        "--unshare-ipc".into(),
+        "--unshare-uts".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
         "--new-session".into(),
         "--ro-bind".into(),
         "/".into(),
@@ -651,12 +719,21 @@ pub fn build_linux_bwrap_args_with_extras(
         "/proc".into(),
         "--tmpfs".into(),
         "/tmp".into(),
+        // Mask host `/run` so sandboxed commands cannot reach D-Bus user bus, Docker, or SSH sockets.
+        "--tmpfs".into(),
+        "/run".into(),
     ];
+
+    if allow_network {
+        args.push("--ro-bind-try".into());
+        args.push("/run/systemd/resolve".into());
+        args.push("/run/systemd/resolve".into());
+    }
 
     // Bind-mount any configured extra writable cache dirs (when existing and non-sensitive).
     for path in extra_writable {
         if path.exists() && !is_sensitive_path(path, home_dir) {
-            let s = path.display().to_string();
+            let s = resolve_best_effort(path).display().to_string();
             args.push("--bind".into());
             args.push(s.clone());
             args.push(s);
@@ -724,6 +801,7 @@ pub fn build_linux_landlock_policy(
     };
 
     // Standard system prefixes needed for shells, compilers, shared libraries, DNS/certs, and `/proc`.
+    // Omit wholesale `/run` so D-Bus user bus, Docker, and SSH agent sockets stay unreachable.
     for sys_dir in [
         "/usr",
         "/bin",
@@ -737,16 +815,18 @@ pub fn build_linux_landlock_policy(
         "/dev",
         "/opt",
         "/nix",
-        "/run",
         "/var/lib",
         "/var/cache",
     ] {
         push_unique(&mut read_only_paths, PathBuf::from(sys_dir));
     }
+    if allow_network {
+        push_unique(&mut read_only_paths, PathBuf::from("/run/systemd/resolve"));
+    }
 
     // Enumerate non-sensitive top-level entries inside `$HOME` (descending through nested
     // sensitive containers like `~/.config` so `~/.config/git` remains readable while
-    // `~/.config/gh` and `~/.config/gcloud` stay completely withheld).
+    // `~/.config/gh`, `~/.config/gcloud`, and `~/.config/entropy` stay completely withheld).
     if let Some(home) = home_dir {
         collect_nonsensitive_home_entries(home, home, &mut read_only_paths);
     }
@@ -764,8 +844,10 @@ pub fn build_linux_landlock_policy(
     }
 
     // Temp directories and writable pseudo-devices.
+    if is_safe_sandbox_temp_dir(temp_dir, home_dir) {
+        push_unique(&mut read_write_paths, resolve_best_effort(temp_dir));
+    }
     for rw in [
-        resolve_best_effort(temp_dir),
         PathBuf::from("/tmp"),
         PathBuf::from("/var/tmp"),
         PathBuf::from("/dev/null"),
@@ -779,9 +861,18 @@ pub fn build_linux_landlock_policy(
     }
 
     // Approved extra writable cache directories (rejecting sensitive targets & symlinks to them).
+    // If an extra writable cache dir (e.g. `~/.cargo`) currently contains sensitive cache
+    // credential files (`~/.cargo/credentials*`), allow only its non-credential children.
     for path in extra_writable {
         if !is_sensitive_path(path, home_dir) {
-            push_unique(&mut read_write_paths, resolve_best_effort(path));
+            let resolved = resolve_best_effort(path);
+            if let Some(home) = home_dir
+                && has_existing_cache_credentials_under(&resolved, home)
+            {
+                collect_nonsensitive_home_entries(&resolved, home, &mut read_write_paths);
+            } else {
+                push_unique(&mut read_write_paths, resolved);
+            }
         }
     }
 
@@ -792,8 +883,45 @@ pub fn build_linux_landlock_policy(
     }
 }
 
+fn is_cache_credential_path(path: &Path, home: &Path) -> bool {
+    let canon = resolve_best_effort(path);
+    let canon_home = resolve_best_effort(home);
+    for rel in SENSITIVE_CACHE_CREDENTIAL_RELPATHS {
+        let target = home.join(rel);
+        let canon_target = resolve_best_effort(&target);
+        let via_canon = canon_home.join(rel);
+        if path_starts_with_fs(path, &target)
+            || path_starts_with_fs(&canon, &canon_target)
+            || path_starts_with_fs(&canon, &via_canon)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_existing_cache_credentials_under(dir: &Path, home: &Path) -> bool {
+    let canon = resolve_best_effort(dir);
+    let canon_home = resolve_best_effort(home);
+    for rel in SENSITIVE_CACHE_CREDENTIAL_RELPATHS {
+        let target = home.join(rel);
+        let via_canon = canon_home.join(rel);
+        let exists = std::fs::symlink_metadata(&target).is_ok()
+            || std::fs::symlink_metadata(&via_canon).is_ok();
+        if exists
+            && (path_starts_with_fs(&target, dir)
+                || path_starts_with_fs(&via_canon, &canon)
+                || path_starts_with_fs(&resolve_best_effort(&target), &canon))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when `path` is a strict ancestor of at least one sensitive target inside `home`
-/// (e.g. `~/.config` for `~/.config/gh`), while not itself being a sensitive target or inside one.
+/// (e.g. `~/.config` for `~/.config/gh`, or `~/.cargo` when `~/.cargo/credentials*` exists),
+/// while not itself being a sensitive target or inside one.
 fn is_sensitive_parent_dir(path: &Path, home: &Path) -> bool {
     let canon = resolve_best_effort(path);
     let canon_home = resolve_best_effort(home);
@@ -809,7 +937,10 @@ fn is_sensitive_parent_dir(path: &Path, home: &Path) -> bool {
             is_strict_ancestor = true;
         }
     }
-    is_strict_ancestor
+    if is_strict_ancestor {
+        return true;
+    }
+    has_existing_cache_credentials_under(path, home)
 }
 
 fn collect_nonsensitive_home_entries(dir: &Path, home: &Path, out: &mut Vec<PathBuf>) {
@@ -839,7 +970,7 @@ fn collect_nonsensitive_home_entries_inner(
         if meta.file_type().is_symlink() {
             // Never recurse through symlinks (prevents symlink loops/escapes out of `$HOME`);
             // only allow the symlink target when it is strictly non-sensitive.
-            if !is_sensitive_path(&child, Some(home)) {
+            if !is_sensitive_path(&child, Some(home)) && !is_cache_credential_path(&child, home) {
                 let resolved = resolve_best_effort(&child);
                 if !out.contains(&resolved) {
                     out.push(resolved);
@@ -849,7 +980,7 @@ fn collect_nonsensitive_home_entries_inner(
         }
         if meta.file_type().is_dir() && is_sensitive_parent_dir(&child, home) {
             collect_nonsensitive_home_entries_inner(&child, home, out, visited, depth + 1);
-        } else if !is_sensitive_path(&child, Some(home)) {
+        } else if !is_sensitive_path(&child, Some(home)) && !is_cache_credential_path(&child, home) {
             let resolved = resolve_best_effort(&child);
             if !out.contains(&resolved) {
                 out.push(resolved);
@@ -945,11 +1076,14 @@ mod landlock {
 
     const NET_BIND_TCP: u64 = 1 << 0; // ABI v4 (Linux 6.7)
     const NET_CONNECT_TCP: u64 = 1 << 1; // ABI v4 (Linux 6.7)
+    const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0; // ABI v6 (Linux 6.12)
+    const SCOPE_SIGNAL: u64 = 1 << 1; // ABI v6 (Linux 6.12)
 
     #[repr(C)]
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
         handled_access_net: u64,
+        scoped: u64,
     }
 
     #[repr(C, packed)]
@@ -1080,12 +1214,20 @@ mod landlock {
         /// Applies the Landlock ruleset in the forked child process right before `exec`.
         /// Uses strictly async-signal-safe raw syscalls with zero heap allocations.
         pub(super) fn apply_in_child(&self) -> std::io::Result<()> {
+            let scoped = if self.abi_version >= 6 {
+                SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+            } else {
+                0
+            };
             let attr = LandlockRulesetAttr {
                 handled_access_fs: self.handled_access_fs,
                 handled_access_net: self.handled_access_net,
+                scoped,
             };
-            let attr_size: usize = if self.abi_version >= 4 {
+            let attr_size: usize = if self.abi_version >= 6 {
                 std::mem::size_of::<LandlockRulesetAttr>()
+            } else if self.abi_version >= 4 {
+                std::mem::size_of::<u64>() * 2
             } else {
                 std::mem::size_of::<u64>()
             };
@@ -1309,8 +1451,10 @@ mod tests {
 
         let bwrap = build_linux_bwrap_args_with_extras(&ws, Some(&dir), "/bin/sh", "cargo test", false, &extras);
         assert!(bwrap.contains(&"--unshare-pid".to_string()));
+        assert!(bwrap.contains(&"--unshare-ipc".to_string()));
+        assert!(bwrap.contains(&"--unshare-uts".to_string()));
         assert!(bwrap.contains(&"--new-session".to_string()));
-        let cargo_str = cargo_cache.display().to_string();
+        let cargo_str = canon_cargo.display().to_string();
         assert!(bwrap.windows(3).any(|w| w == ["--bind", cargo_str.as_str(), cargo_str.as_str()]), "{bwrap:?}");
         let ssh_str = ssh_dir.display().to_string();
         assert!(!bwrap.windows(3).any(|w| w == ["--bind", ssh_str.as_str(), ssh_str.as_str()]), "{bwrap:?}");
@@ -1459,6 +1603,49 @@ mod tests {
             !policy.read_only_paths.contains(&canon_dir),
             "symlink to $HOME must not leak $HOME into read_only_paths"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_hides_entropy_config_rejects_unsafe_tmpdir_and_masks_run() {
+        let dir = std::env::temp_dir().join(format!("entropy-sb-hardening-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("project");
+        let entropy_cfg = dir.join(".config/entropy");
+        let cargo_dir = dir.join(".cargo");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&entropy_cfg).unwrap();
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        std::fs::write(entropy_cfg.join("config.toml"), "api_key = \"sk-secret\"\n").unwrap();
+        std::fs::write(cargo_dir.join("credentials.toml"), "token = \"crates-secret\"\n").unwrap();
+        std::fs::create_dir_all(cargo_dir.join("registry")).unwrap();
+
+        // Seatbelt: hides `.config/entropy`, rejects unsafe `TMPDIR=/` or `$HOME`, no blanket mach-lookup.
+        let sbpl = build_macos_seatbelt_profile(&ws, Some(&dir), Path::new("/"), false);
+        assert!(sbpl.contains(".config/entropy"), "{sbpl}");
+        assert!(!sbpl.contains("(allow mach-lookup)\n"), "blanket mach-lookup must be replaced");
+        assert!(!sbpl.contains("(allow network-outbound (local unix))"), "blanket unix sockets must be scoped");
+        let write_block = sbpl.split("(allow file-write*").nth(1).unwrap().split("(deny file-read*").next().unwrap();
+        assert!(!write_block.contains("(subpath \"/\")"), "unsafe TMPDIR=/ leaked into write rules");
+
+        // Bubblewrap: masks `/run` and isolates IPC/UTS/caps.
+        let bwrap = build_linux_bwrap_args(&ws, Some(&dir), "/bin/sh", "ls", false);
+        assert!(bwrap.windows(2).any(|w| w == ["--tmpfs", "/run"]));
+        assert!(bwrap.contains(&"--unshare-ipc".to_string()));
+        assert!(bwrap.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
+
+        // Landlock: excludes `.config/entropy`, `/run`, unsafe `TMPDIR=$HOME`, and `.cargo/credentials.toml`.
+        let ll = build_linux_landlock_policy(&ws, Some(&dir), &dir, false, std::slice::from_ref(&cargo_dir));
+        let canon_home = resolve_best_effort(&dir);
+        for p in ll.read_only_paths.iter().chain(ll.read_write_paths.iter()) {
+            let s = p.display().to_string();
+            assert_ne!(p, &PathBuf::from("/run"));
+            assert_ne!(p, &canon_home);
+            assert!(!s.contains(".config/entropy"), "leaked .config/entropy: {s}");
+            assert!(!s.contains("credentials.toml"), "leaked .cargo/credentials.toml: {s}");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

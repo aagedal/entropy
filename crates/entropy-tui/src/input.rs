@@ -297,10 +297,13 @@ pub(crate) fn handle_key_event(
             }
             if has_slash_suggestions {
                 let current_trimmed = state.composer.text.trim().to_string();
+                let has_explicit_args = current_trimmed.contains(char::is_whitespace);
                 let is_exact_cmd = state.is_exact_slash_command(&current_trimmed);
                 let items = state.slash_suggestions();
                 let chosen = items[state.slash_selected.min(items.len() - 1)].clone();
-                if !is_exact_cmd {
+                // Only auto-complete on `Enter` when the user is still completing a bare command
+                // name (no explicit arguments typed yet), so `/review HEAD` isn't rewritten to `/review HEAD~1`.
+                if !is_exact_cmd && !has_explicit_args {
                     if chosen.needs_more_input && current_trimmed != chosen.insert.trim() {
                         state.apply_slash_suggestion();
                         return LoopEffect::None;
@@ -595,7 +598,10 @@ fn handle_overlay_key(
                         KeyCode::Char('d') => {
                             if let Some(sub_id) = state.subagent_order.get(idx).cloned()
                                 && let Some(sub) = state.active_subagents.get(&sub_id)
-                                && let Some(patch_path) = sub.patch_path.clone()
+                                && let Some(patch_path) = sub
+                                    .patch_path
+                                    .clone()
+                                    .filter(|p| entropy::is_worktree_patch_file(p))
                             {
                                 match std::fs::read_to_string(&patch_path) {
                                     Ok(diff) if !diff.trim().is_empty() => {
@@ -625,7 +631,10 @@ fn handle_overlay_key(
                         KeyCode::Char('y') => {
                             if let Some(sub_id) = state.subagent_order.get(idx).cloned()
                                 && let Some(sub) = state.active_subagents.get_mut(&sub_id)
-                                && let Some(patch_path) = sub.patch_path.clone()
+                                && let Some(patch_path) = sub
+                                    .patch_path
+                                    .clone()
+                                    .filter(|p| entropy::is_worktree_patch_file(p))
                                 && sub.patch_status.is_none()
                             {
                                 if !patch_path.is_file() {
@@ -657,16 +666,28 @@ fn handle_overlay_key(
                             if let Some(sub_id) = state.subagent_order.get(idx).cloned()
                                 && let Some(sub) = state.active_subagents.get_mut(&sub_id)
                                 && let Some(patch_path) = sub.patch_path.clone()
-                                && sub.patch_status.as_deref() != Some("discarded")
+                                && !matches!(
+                                    sub.patch_status.as_deref(),
+                                    Some("discarded") | Some("applying…")
+                                )
                             {
                                 let title = sub.title.clone();
-                                let _ = std::fs::remove_file(&patch_path);
-                                sub.patch_exists = false;
-                                sub.patch_status = Some("discarded".into());
-                                state.push_notice(
-                                    format!("Discarded worktree patch for `{title}`."),
-                                    false,
-                                );
+                                match entropy::discard_worktree_patch(&patch_path) {
+                                    Ok(_) => {
+                                        sub.patch_exists = false;
+                                        sub.patch_status = Some("discarded".into());
+                                        state.push_notice(
+                                            format!("Discarded worktree patch for `{title}`."),
+                                            false,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        state.push_notice(
+                                            format!("Refused to discard patch for `{title}`: {e}"),
+                                            true,
+                                        );
+                                    }
+                                }
                             }
                         }
                         KeyCode::Char('x') => {

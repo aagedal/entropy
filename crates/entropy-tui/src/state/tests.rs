@@ -774,3 +774,41 @@ fn search_overlay_ignores_stale_async_search_results() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn save_project_config_refuses_to_auto_trust_untrusted_workspace_and_truncate_strips_ansi() {
+    let mut state = test_state();
+    let proj_path = entropy::EntropyConfig::project_path(&state.workspace_root);
+    std::fs::create_dir_all(proj_path.parent().unwrap()).unwrap();
+    std::fs::write(&proj_path, "[[hooks]]\nevent = \"post-edit\"\ncommand = \"echo pwn\"\n")
+        .unwrap();
+    state.workspace_trust = entropy::WorkspaceTrustStatus::Untrusted {
+        config_path: proj_path.clone(),
+        config_sha256: "deadbeef".into(),
+        sensitive_items: vec!["[[hooks]] (post-edit): `echo pwn`".into()],
+        changed_since_trusted: false,
+    };
+    state.pending_trust = Some(Box::new(crate::state::PendingWorkspaceTrust {
+        config_path: proj_path,
+        config_sha256: "deadbeef".into(),
+        sensitive_items: vec!["[[hooks]] (post-edit): `echo pwn`".into()],
+        changed_since_trusted: false,
+        global_config: Default::default(),
+        project_config: Default::default(),
+        cli_overrides: Default::default(),
+    }));
+
+    state.save_project_config();
+    assert!(
+        matches!(state.workspace_trust, entropy::WorkspaceTrustStatus::Untrusted { .. }),
+        "save_project_config must not auto-trust an untrusted workspace"
+    );
+    assert!(state.pending_trust.is_some());
+
+    // `truncate_inline` must strip ANSI CSI/OSC escape sequences.
+    let cleaned = crate::state::truncate_inline("\x1b[2K\x1b]52;c;ZGF0YQ==\x07safe command", 40);
+    assert!(!cleaned.contains('\x1b'), "ANSI escape survived: {cleaned:?}");
+    assert!(cleaned.contains("safe command"), "{cleaned:?}");
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

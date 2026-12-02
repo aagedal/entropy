@@ -158,7 +158,8 @@ impl ToolProvider for CustomToolRegistry {
         match policy {
             crate::engine::ApprovalPolicy::Never => false,
             crate::engine::ApprovalPolicy::Commands => !read_only,
-            crate::engine::ApprovalPolicy::Everything => !read_only,
+            // Under `Everything`, even `read_only` custom shell tools require approval.
+            crate::engine::ApprovalPolicy::Everything => true,
         }
     }
 
@@ -201,7 +202,15 @@ impl ToolProvider for CustomToolRegistry {
                     _ => return format!("Error: invalid JSON object arguments for custom tool `{name}`"),
                 }
             };
-            let cmd = interpolate_custom_command(&tool.command, &args_val);
+            let body = interpolate_custom_command(&tool.command, &args_val);
+            #[cfg(unix)]
+            let cmd = format!(
+                "export ENTROPY_TOOL_ARGS={}; {}",
+                shell_single_quote(&args_val.to_string()),
+                body
+            );
+            #[cfg(not(unix))]
+            let cmd = body;
             match self
                 .runner
                 .run_streaming(&cmd, Duration::from_secs(DEFAULT_TIMEOUT), cancel, on_output)
@@ -215,7 +224,8 @@ impl ToolProvider for CustomToolRegistry {
 }
 
 /// Single-pass `{{key}}` template substitution so substituted argument values are never re-scanned
-/// for further placeholders (preventing second-order shell injection).
+/// for further placeholders (preventing second-order shell injection). Strips redundant
+/// surrounding `'...'` or `"..."` around `{{key}}` so pre-quoted templates stay safely quoted.
 fn interpolate_custom_command(template: &str, args: &Value) -> String {
     let Some(map) = args.as_object() else {
         return template.to_string();
@@ -223,23 +233,37 @@ fn interpolate_custom_command(template: &str, args: &Value) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(open) = rest.find("{{") {
-        out.push_str(&rest[..open]);
         let after_open = &rest[open + 2..];
         if let Some(close) = after_open.find("}}") {
             let key = &after_open[..close];
+            let after_close = &after_open[close + 2..];
             if let Some(val) = map.get(key) {
                 let raw = match val {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                out.push_str(&shell_single_quote(&raw));
+                let quoted = shell_single_quote(&raw);
+                let prefix = &rest[..open];
+                let wrapped = (prefix.ends_with('\'') && after_close.starts_with('\''))
+                    || (prefix.ends_with('"') && after_close.starts_with('"'));
+                if wrapped {
+                    out.push_str(&prefix[..prefix.len() - 1]);
+                    out.push_str(&quoted);
+                    rest = &after_close[1..];
+                } else {
+                    out.push_str(prefix);
+                    out.push_str(&quoted);
+                    rest = after_close;
+                }
             } else {
+                out.push_str(&rest[..open]);
                 out.push_str("{{");
                 out.push_str(key);
                 out.push_str("}}");
+                rest = after_close;
             }
-            rest = &after_open[close + 2..];
         } else {
+            out.push_str(&rest[..open]);
             out.push_str(&rest[open..]);
             return out;
         }
@@ -284,12 +308,25 @@ impl LocalShellRunner {
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
         #[cfg(unix)]
         let (shell_program, shell_label) = {
+            // Restrict to POSIX-compatible shells (`sh`, `bash`, `zsh`, `dash`, `ksh`, `ash`) so
+            // non-POSIX user login shells like `fish` (where `\'` escapes inside single quotes)
+            // cannot break POSIX quoting in hooks, custom tools, or `bash` commands.
+            let is_posix_shell = |p: &str| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|name| {
+                        matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash")
+                    })
+            };
             let prog = std::env::var("SHELL")
                 .ok()
-                .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
+                .filter(|s| !s.trim().is_empty() && Path::new(s).is_file() && is_posix_shell(s))
                 .unwrap_or_else(|| {
                     if Path::new("/bin/zsh").is_file() {
                         "/bin/zsh".to_string()
+                    } else if Path::new("/bin/bash").is_file() {
+                        "/bin/bash".to_string()
                     } else {
                         "/bin/sh".to_string()
                     }

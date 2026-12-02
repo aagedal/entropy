@@ -18,7 +18,7 @@ const MAX_DIFF_PREVIEW_BYTES: u64 = 256 * 1024;
 
 use super::{
     PendingClientRequest, PendingClientRequests, emit_session_update, emit_text_chunk,
-    try_emit_session_update, try_emit_text_chunk, try_write_json_line,
+    try_emit_session_update, try_emit_text_chunk, write_json_line,
 };
 
 struct DeltaCursor {
@@ -295,11 +295,21 @@ impl EventSink for AcpEventSink {
                         ]
                     }
                 });
-                try_write_json_line(&self.writer, &perm_req);
-
+                let writer = self.writer.clone();
+                let pending_client_reqs = self.pending_client_reqs.clone();
                 let sessions = self.sessions.clone();
                 let cancelled = self.cancelled.clone();
                 tokio::spawn(async move {
+                    if !write_json_line(&writer, &perm_req).await {
+                        pending_client_reqs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&req_id);
+                        if !cancelled.load(Ordering::SeqCst) {
+                            sessions.answer(&chat, &call, false);
+                        }
+                        return;
+                    }
                     let (allow, persist_allow) = match rx.await {
                         Ok(Ok(result)) => {
                             let outcome = result.get("outcome").unwrap_or(&result);

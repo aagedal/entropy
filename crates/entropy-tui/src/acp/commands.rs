@@ -146,6 +146,16 @@ pub(super) async fn try_handle_acp_slash_command(
             true
         }
         "undo" => {
+            if !sess.capabilities.edits {
+                write_rpc_error(
+                    writer,
+                    Some(req_id),
+                    JSONRPC_INVALID_PARAMS,
+                    "`/undo` is disabled when file edits are off (`--no-edits` or `plan` mode)",
+                )
+                .await;
+                return true;
+            }
             let mut checkpoints = cfg.store.load_checkpoints(&sess.project_id, &sess.chat.id);
             let Some(ckpt) = checkpoints.pop() else {
                 emit_text_chunk(
@@ -158,7 +168,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             };
-            match ckpt.restore_with_redo() {
+            match ckpt.restore_with_redo_in(std::slice::from_ref(&sess.cwd)) {
                 Ok((report, redo)) => {
                     sess.redo_checkpoints.push(redo);
                     let _ = cfg
@@ -187,6 +197,16 @@ pub(super) async fn try_handle_acp_slash_command(
             true
         }
         "redo" => {
+            if !sess.capabilities.edits {
+                write_rpc_error(
+                    writer,
+                    Some(req_id),
+                    JSONRPC_INVALID_PARAMS,
+                    "`/redo` is disabled when file edits are off (`--no-edits` or `plan` mode)",
+                )
+                .await;
+                return true;
+            }
             let Some(redo) = sess.redo_checkpoints.pop() else {
                 emit_text_chunk(
                     writer,
@@ -198,7 +218,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             };
-            match redo.restore_with_redo() {
+            match redo.restore_with_redo_in(std::slice::from_ref(&sess.cwd)) {
                 Ok((report, undo)) => {
                     let mut checkpoints = cfg.store.load_checkpoints(&sess.project_id, &sess.chat.id);
                     checkpoints.push(undo);
@@ -524,6 +544,16 @@ pub(super) async fn try_handle_acp_slash_command(
             true
         }
         "apply-patch" => {
+            if !sess.capabilities.edits {
+                write_rpc_error(
+                    writer,
+                    Some(req_id),
+                    JSONRPC_INVALID_PARAMS,
+                    "`/apply-patch` is disabled when file edits are off (`--no-edits` or `plan` mode)",
+                )
+                .await;
+                return true;
+            }
             let mut three_way = false;
             let mut target_parts = Vec::new();
             for tok in rest.split_whitespace() {

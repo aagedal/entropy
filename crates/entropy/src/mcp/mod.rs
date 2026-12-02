@@ -222,6 +222,7 @@ impl StdioMcpClient {
             initialize_params(),
         )
         .await
+        .map_err(StdioError::into_anyhow)
         .with_context(|| format!("initializing MCP server `{}`", self.name))?;
         *self.capabilities.lock().await = ServerCapabilities::from_init_result(&init_res);
         send_stdio_notify(&mut proc, "notifications/initialized", json!({})).await?;
@@ -253,7 +254,9 @@ impl StdioMcpClient {
                     *guard = Some(proc);
                     return Ok(val);
                 }
-                Err(err) if attempt == 0 && is_stdio_transport_error(&err) => {
+                Err(StdioError::TransportWrite(err) | StdioError::TransportRead(err))
+                    if attempt == 0 =>
+                {
                     tracing::debug!(
                         server = %self.name,
                         method,
@@ -263,11 +266,15 @@ impl StdioMcpClient {
                     drop(proc);
                     continue;
                 }
-                Err(err) => {
-                    if !is_stdio_desync_error(&err) {
-                        *guard = Some(proc);
-                    }
+                Err(StdioError::JsonRpc(err)) => {
+                    // Application-level JSON-RPC error: stdio framing is intact, keep process alive!
+                    *guard = Some(proc);
                     return Err(err);
+                }
+                Err(err) => {
+                    // Transport / Timeout / Framing error: drop potentially desynced child.
+                    drop(proc);
+                    return Err(err.into_anyhow());
                 }
             }
         }
@@ -275,16 +282,56 @@ impl StdioMcpClient {
     }
 }
 
-fn is_stdio_transport_error(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}").to_ascii_lowercase();
-    msg.contains("closed stdout")
-        || msg.contains("broken pipe")
-        || msg.contains("unexpected eof")
-        || msg.contains("connection reset")
+enum StdioError {
+    TransportWrite(anyhow::Error),
+    TransportRead(anyhow::Error),
+    Timeout(anyhow::Error),
+    JsonRpc(anyhow::Error),
 }
 
-fn is_stdio_desync_error(err: &anyhow::Error) -> bool {
-    is_stdio_transport_error(err) || format!("{err:#}").to_ascii_lowercase().contains("timed out")
+impl StdioError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::TransportWrite(e)
+            | Self::TransportRead(e)
+            | Self::Timeout(e)
+            | Self::JsonRpc(e) => e,
+        }
+    }
+}
+
+async fn read_bounded_stdio_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> anyhow::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(nl) > max_bytes {
+                bail!("MCP stdio line exceeded {max_bytes} byte limit");
+            }
+            buf.extend_from_slice(&available[..nl]);
+            reader.consume(nl + 1);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            bail!("MCP stdio line exceeded {max_bytes} byte limit");
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 async fn send_stdio_notify(proc: &mut StdioProcess, method: &str, params: Value) -> anyhow::Result<()> {
@@ -295,8 +342,13 @@ async fn send_stdio_notify(proc: &mut StdioProcess, method: &str, params: Value)
     });
     let mut line = serde_json::to_string(&payload)?;
     line.push('\n');
-    proc.stdin.write_all(line.as_bytes()).await?;
-    proc.stdin.flush().await?;
+    tokio::time::timeout(MCP_REQUEST_TIMEOUT, async {
+        proc.stdin.write_all(line.as_bytes()).await?;
+        proc.stdin.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .with_context(|| format!("MCP notify `{method}` timed out"))??;
     Ok(())
 }
 
@@ -306,42 +358,73 @@ async fn send_stdio_request(
     id: u64,
     method: &str,
     params: Value,
-) -> anyhow::Result<Value> {
+) -> Result<Value, StdioError> {
     let payload = json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": method,
         "params": params
     });
-    let mut line = serde_json::to_string(&payload)?;
+    let mut line = serde_json::to_string(&payload)
+        .map_err(|e| StdioError::TransportWrite(e.into()))?;
     line.push('\n');
-    proc.stdin.write_all(line.as_bytes()).await?;
-    proc.stdin.flush().await?;
+
+    tokio::time::timeout(MCP_REQUEST_TIMEOUT, async {
+        proc.stdin.write_all(line.as_bytes()).await?;
+        proc.stdin.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| StdioError::Timeout(anyhow::anyhow!("MCP request `{method}` write timed out")))?
+    .map_err(|e| StdioError::TransportWrite(e.into()))?;
 
     let read_fut = async {
-        let mut buf = String::new();
         loop {
-            buf.clear();
-            let n = proc.stdout.read_line(&mut buf).await?;
-            if n == 0 {
-                bail!("MCP server `{server_name}` closed stdout");
-            }
-            let trimmed = buf.trim();
+            let line = read_bounded_stdio_line(&mut proc.stdout, MCP_MAX_RESPONSE_BYTES)
+                .await
+                .map_err(StdioError::TransportRead)?;
+            let Some(raw) = line else {
+                return Err(StdioError::TransportRead(anyhow::anyhow!(
+                    "MCP server `{server_name}` closed stdout"
+                )));
+            };
+            let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
+            // Respond to server-to-client requests (e.g., `ping`) so the server doesn't stall
+            // awaiting a reply before answering our in-flight request.
+            if let Some(req_method) = val.get("method").and_then(Value::as_str)
+                && let Some(req_id) = val.get("id")
+            {
+                let reply = if req_method == "ping" {
+                    json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32601, "message": format!("Method not found: {req_method}") }
+                    })
+                };
+                if let Ok(mut s) = serde_json::to_string(&reply) {
+                    s.push('\n');
+                    let _ = proc.stdin.write_all(s.as_bytes()).await;
+                    let _ = proc.stdin.flush().await;
+                }
+                continue;
+            }
             if let Some(res) = extract_jsonrpc_response(&val, id) {
-                return res;
+                return res.map_err(StdioError::JsonRpc);
             }
         }
     };
 
     tokio::time::timeout(MCP_REQUEST_TIMEOUT, read_fut)
         .await
-        .with_context(|| format!("MCP request `{method}` timed out"))?
+        .map_err(|_| StdioError::Timeout(anyhow::anyhow!("MCP request `{method}` timed out")))?
 }
 
 // ---------------------------------------------------------------------------
@@ -358,7 +441,11 @@ struct HttpMcpClient {
     url: String,
     cfg: McpServerConfig,
     http: reqwest::Client,
+    /// Redirect-disabled HTTP client used for OAuth token endpoints so `client_secret` and
+    /// `refresh_token` POST bodies can never be forwarded across origins on 307/308 redirects.
+    oauth_http: reqwest::Client,
     session_id: Mutex<Option<String>>,
+    reinit_lock: Mutex<()>,
     oauth_token: Mutex<Option<CachedOAuthToken>>,
     capabilities: Mutex<ServerCapabilities>,
     next_id: AtomicU64,
@@ -373,12 +460,19 @@ impl HttpMcpClient {
             .filter(|s| !s.is_empty())
             .context("Streamable HTTP MCP server missing `url`")?
             .to_string();
+        let oauth_http = reqwest::Client::builder()
+            .timeout(MCP_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| crate::wire::http_client());
         let client = Self {
             name: name.to_string(),
             url,
             cfg,
             http: crate::wire::http_client(),
+            oauth_http,
             session_id: Mutex::new(None),
+            reinit_lock: Mutex::new(()),
             oauth_token: Mutex::new(None),
             capabilities: Mutex::new(ServerCapabilities::default()),
             next_id: AtomicU64::new(1),
@@ -419,7 +513,9 @@ impl HttpMcpClient {
             {
                 return Ok(Some(cached.access_token.clone()));
             }
-            let fetched = fetch_oauth_client_credentials(&self.http, &self.name, &self.url, oauth).await?;
+            let fetched =
+                fetch_oauth_client_credentials(&self.oauth_http, &self.name, &self.url, oauth)
+                    .await?;
             let token = fetched.access_token.clone();
             *guard = Some(fetched);
             return Ok(Some(token));
@@ -443,7 +539,7 @@ impl HttpMcpClient {
             if let Some(existing) = store.get(&self.url).cloned()
                 && existing.refresh_token.is_some()
             {
-                let refreshed = oauth::refresh_oauth_token(&self.http, &existing).await?;
+                let refreshed = oauth::refresh_oauth_token(&self.oauth_http, &existing).await?;
                 if let Err(err) =
                     McpTokenStore::upsert_and_save(&store_path, &self.url, refreshed.clone())
                 {
@@ -458,7 +554,7 @@ impl HttpMcpClient {
                 None
             }
         } else {
-            oauth::load_or_refresh_stored_token(&self.http, &self.url, &store_path).await?
+            oauth::load_or_refresh_stored_token(&self.oauth_http, &self.url, &store_path).await?
         };
 
         let Some(record) = record_opt else {
@@ -502,27 +598,36 @@ impl HttpMcpClient {
     }
 
     async fn request_with_reinit(&self, method: &str, params: Value) -> anyhow::Result<Value> {
-        match self.post_jsonrpc(method, params.clone(), false, false).await {
-            Ok(v) => Ok(v),
-            Err(HttpMcpError::Unauthorized) if self.can_refresh_auth() => {
-                tracing::debug!(server = %self.name, "MCP HTTP 401; refreshing OAuth token");
-                self.post_jsonrpc(method, params, false, true)
-                    .await
-                    .map_err(HttpMcpError::into_anyhow)
+        let mut refreshed_auth = false;
+        let mut reinitialized = false;
+        loop {
+            let sent_sid = self.session_id.lock().await.clone();
+            match self
+                .post_jsonrpc(method, params.clone(), false, refreshed_auth && !reinitialized)
+                .await
+            {
+                Ok(v) => return Ok(v),
+                Err(HttpMcpError::Unauthorized) if !refreshed_auth && self.can_refresh_auth() => {
+                    tracing::debug!(server = %self.name, "MCP HTTP 401; refreshing OAuth token");
+                    refreshed_auth = true;
+                }
+                Err(HttpMcpError::SessionExpired) if !reinitialized => {
+                    tracing::debug!(server = %self.name, "MCP HTTP session expired (404); re-initializing");
+                    reinitialized = true;
+                    // Serialize re-init so concurrent 404s don't wipe a newly established session ID.
+                    let _reinit_guard = self.reinit_lock.lock().await;
+                    let current_sid = self.session_id.lock().await.clone();
+                    if current_sid == sent_sid {
+                        *self.session_id.lock().await = None;
+                        self.initialize().await?;
+                    }
+                }
+                Err(err) => return Err(err.into_anyhow()),
             }
-            Err(HttpMcpError::SessionExpired) => {
-                tracing::debug!(server = %self.name, "MCP HTTP session expired (404); re-initializing");
-                *self.session_id.lock().await = None;
-                self.initialize().await?;
-                self.post_jsonrpc(method, params, false, false)
-                    .await
-                    .map_err(HttpMcpError::into_anyhow)
-            }
-            Err(err) => Err(err.into_anyhow()),
         }
     }
 
-    async fn build_post(&self, payload: &Value, force_refresh_auth: bool) -> anyhow::Result<reqwest::RequestBuilder> {
+    async fn build_post(&self, payload: &Value, force_refresh_auth: bool) -> anyhow::Result<(reqwest::RequestBuilder, Option<String>)> {
         let mut req = self
             .http
             .post(&self.url)
@@ -531,8 +636,9 @@ impl HttpMcpClient {
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
             .json(payload);
-        if let Some(sid) = self.session_id.lock().await.clone() {
-            req = req.header("Mcp-Session-Id", sid);
+        let sid = self.session_id.lock().await.clone();
+        if let Some(ref sid_val) = sid {
+            req = req.header("Mcp-Session-Id", sid_val);
         }
         if let Some(token) = self.resolve_auth_token(force_refresh_auth).await? {
             req = req.bearer_auth(token);
@@ -540,7 +646,7 @@ impl HttpMcpClient {
         for (k, v) in &self.cfg.headers {
             req = req.header(k, v);
         }
-        Ok(req)
+        Ok((req, sid))
     }
 
     async fn post_notification(&self, method: &str, params: Value) -> anyhow::Result<()> {
@@ -549,7 +655,8 @@ impl HttpMcpClient {
             "method": method,
             "params": params
         });
-        let resp = self.build_post(&payload, false).await?.send().await?;
+        let (req, _) = self.build_post(&payload, false).await?;
+        let resp = req.send().await?;
         if let Some(sid) = extract_session_id(resp.headers()) {
             *self.session_id.lock().await = Some(sid);
         }
@@ -570,7 +677,7 @@ impl HttpMcpClient {
             "method": method,
             "params": params
         });
-        let req = self
+        let (req, sent_sid) = self
             .build_post(&payload, force_refresh_auth)
             .await
             .map_err(HttpMcpError::Other)?;
@@ -605,15 +712,18 @@ impl HttpMcpClient {
                 self.name
             )));
         }
-        // Per MCP Streamable HTTP spec, HTTP 404 on a request with a session ID signals session expiry.
+        // Per MCP Streamable HTTP spec, HTTP 404 on a request sent with a session ID signals expiry.
         if !is_init
             && status == reqwest::StatusCode::NOT_FOUND
-            && self.session_id.lock().await.is_some()
+            && sent_sid.is_some()
         {
             return Err(HttpMcpError::SessionExpired);
         }
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let bytes = read_bounded_http_body(resp, 64 * 1024)
+                .await
+                .unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes);
             return Err(HttpMcpError::Other(anyhow::anyhow!(
                 "MCP server `{}` returned {status}: {}",
                 self.name,
@@ -722,7 +832,10 @@ async fn fetch_oauth_client_credentials(
         .await
         .with_context(|| format!("fetching OAuth token for MCP server `{server_name}` from {token_url}"))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let bytes = read_bounded_http_body(resp, 1024 * 1024)
+        .await
+        .context("reading OAuth token response body")?;
+    let body = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
         bail!(
             "OAuth token endpoint for MCP server `{server_name}` returned {status}: {}",
@@ -841,8 +954,8 @@ fn extract_jsonrpc_response(val: &Value, expected_id: u64) -> Option<anyhow::Res
         }
         return None;
     }
-    // Ignore server-to-client requests/notifications (which carry a `"method"` field).
-    if val.get("method").is_some() {
+    // Ignore server-to-client requests/notifications (which carry a string `"method"` field).
+    if val.get("method").and_then(Value::as_str).is_some() {
         return None;
     }
     let id_matches = val.get("id").and_then(Value::as_u64) == Some(expected_id)
@@ -854,7 +967,7 @@ fn extract_jsonrpc_response(val: &Value, expected_id: u64) -> Option<anyhow::Res
     if !id_matches {
         return None;
     }
-    if let Some(err) = val.get("error") {
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
         let msg = err["message"].as_str().unwrap_or("unknown error");
         return Some(Err(anyhow::anyhow!("MCP error: {msg}")));
     }
@@ -975,6 +1088,7 @@ impl McpTransportClient {
     async fn list_resources(&self, server_name: &str) -> anyhow::Result<Vec<McpResourceInfo>> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
 
         for _ in 0..MAX_LIST_PAGES {
             let params = match &cursor {
@@ -1012,8 +1126,9 @@ impl McpTransportClient {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if cursor.is_none() {
-                break;
+            match &cursor {
+                Some(c) if seen_cursors.insert(c.clone()) => {}
+                _ => break,
             }
         }
         Ok(out)
@@ -1027,6 +1142,7 @@ impl McpTransportClient {
     async fn list_prompts(&self, server_name: &str) -> anyhow::Result<Vec<McpPromptInfo>> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
 
         for _ in 0..MAX_LIST_PAGES {
             let params = match &cursor {
@@ -1069,8 +1185,9 @@ impl McpTransportClient {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if cursor.is_none() {
-                break;
+            match &cursor {
+                Some(c) if seen_cursors.insert(c.clone()) => {}
+                _ => break,
             }
         }
         Ok(out)

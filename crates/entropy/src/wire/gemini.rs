@@ -53,6 +53,9 @@ pub fn build_gemini_request_with_effort(
                 let sig = msg["reasoning_signature"]
                     .as_str()
                     .filter(|s| !s.is_empty());
+                let has_calls = msg["tool_calls"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|call| !call["function"]["name"].as_str().unwrap_or("").is_empty()));
                 if let Some(thinking) = msg["reasoning"].as_str()
                     && !thinking.is_empty()
                     && let Some(sig) = sig
@@ -66,7 +69,14 @@ pub fn build_gemini_request_with_effort(
                 if let Some(text) = msg["content"].as_str()
                     && !text.is_empty()
                 {
-                    parts.push(json!({ "text": text }));
+                    let mut text_part = json!({ "text": text });
+                    if !has_calls
+                        && msg["reasoning"].as_str().unwrap_or("").is_empty()
+                        && let Some(sig) = sig
+                    {
+                        text_part["thoughtSignature"] = json!(sig);
+                    }
+                    parts.push(text_part);
                 }
                 if let Some(calls) = msg["tool_calls"].as_array() {
                     let mut sig_attached = false;
@@ -343,10 +353,14 @@ pub fn consume_gemini_sse(
         if let Some(candidate) = chunk["candidates"].as_array().and_then(|c| c.first()) {
             if let Some(parts) = candidate["content"]["parts"].as_array() {
                 for part in parts {
+                    let has_fc = part.get("functionCall").is_some_and(Value::is_object);
                     if let Some(sig) = part["thoughtSignature"]
                         .as_str()
                         .filter(|s| !s.is_empty())
+                        && (has_fc || calls.is_empty())
                     {
+                        // Preserve the `functionCall` thoughtSignature if a trailing non-FC part
+                        // emits a different signature at stream end.
                         reply.reasoning_signature = Some(sig.to_string());
                     }
                     if part["thought"].as_bool() == Some(true) {

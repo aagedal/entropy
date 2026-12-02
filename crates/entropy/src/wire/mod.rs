@@ -42,9 +42,7 @@ use anyhow::{Context, bail};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
-use crate::engine::{
-    ModelEndpoint, StreamReply, TokenUsage, ToolCall, consume_sse_event, find_sse_event_end,
-};
+use crate::engine::{ModelEndpoint, StreamReply, TokenUsage, ToolCall, find_sse_event_end};
 use crate::models::{ReasoningEffort, WireProtocol, is_local_url};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -332,12 +330,16 @@ pub async fn stream_chat_with_cache(
         endpoint.reasoning_effort,
     );
     // `chat_template_kwargs` is a local-server extension (llama.cpp / vLLM / SGLang); strict cloud
-    // OpenAI-compatible APIs reject unknown top-level parameters with HTTP 400.
+    // OpenAI-compatible APIs reject unknown top-level parameters (and `"reasoning_effort": "none"`)
+    // with HTTP 400.
     if wire == WireProtocol::OpenAiCompletions
         && !crate::models::is_local_url(&endpoint.completions_url)
         && let Some(obj) = body.as_object_mut()
     {
         obj.remove("chat_template_kwargs");
+        if obj.get("reasoning_effort").and_then(Value::as_str) == Some("none") {
+            obj.remove("reasoning_effort");
+        }
     }
     apply_cache_hints(&mut body, endpoint, wire, cache_hint);
     let response =
@@ -345,6 +347,7 @@ pub async fn stream_chat_with_cache(
 
     let mut reply = StreamReply::default();
     let mut calls: Vec<ToolCall> = Vec::new();
+    let mut openai_state = crate::engine::sse::OpenAiStreamState::default();
     let mut anthropic_state = AnthropicStreamState::default();
     let mut responses_state = ResponsesStreamState::default();
     let mut buffer: Vec<u8> = Vec::new();
@@ -375,7 +378,12 @@ pub async fn stream_chat_with_cache(
             let event = &buffer[consumed..start];
             match wire {
                 WireProtocol::OpenAiCompletions => {
-                    consume_sse_event(event, &mut reply, &mut calls)?;
+                    crate::engine::sse::consume_sse_event_with_state(
+                        event,
+                        &mut reply,
+                        &mut calls,
+                        &mut openai_state,
+                    )?;
                 }
                 WireProtocol::AnthropicMessages => {
                     consume_anthropic_sse(
@@ -413,7 +421,12 @@ pub async fn stream_chat_with_cache(
     if !buffer.is_empty() {
         match wire {
             WireProtocol::OpenAiCompletions => {
-                consume_sse_event(&buffer, &mut reply, &mut calls)?;
+                crate::engine::sse::consume_sse_event_with_state(
+                    &buffer,
+                    &mut reply,
+                    &mut calls,
+                    &mut openai_state,
+                )?;
             }
             WireProtocol::AnthropicMessages => {
                 consume_anthropic_sse(&buffer, &mut reply, &mut calls, &mut anthropic_state)?;
@@ -441,10 +454,14 @@ pub async fn stream_chat_with_cache(
         }
     }
     let truncated = reply.is_truncated();
+    // Drop unnamed placeholder slots BEFORE computing `last_call_idx` and deduplicate call IDs.
+    calls.retain(|c| !c.name.is_empty());
     let last_call_idx = calls.len().saturating_sub(1);
+    let mut seen_ids = std::collections::HashSet::with_capacity(calls.len());
     for (i, call) in calls.iter_mut().enumerate() {
-        if call.id.is_empty() {
+        if call.id.is_empty() || !seen_ids.insert(call.id.clone()) {
             call.id = next_synthetic_call_id("call");
+            seen_ids.insert(call.id.clone());
         }
         if call.arguments.trim().is_empty() {
             // If the stream hit the output/context limit right after starting the final tool call
@@ -459,7 +476,7 @@ pub async fn stream_chat_with_cache(
             call.arguments = repair_tool_arguments(&call.arguments);
         }
     }
-    reply.calls = calls.into_iter().filter(|c| !c.name.is_empty()).collect();
+    reply.calls = calls;
 
     // Fallback for local models that occasionally emit `<tool_call>{...}</tool_call>` in text
     // when server-side tool-call parsing slips.
@@ -879,29 +896,48 @@ pub fn build_text_request(
         }
         WireProtocol::OpenAiResponses => {
             let msgs = vec![json!({ "role": "user", "content": user_prompt })];
-            let mut body = build_responses_request(model, system_prompt, &msgs, &[], false, Some(max_tokens));
-            // OpenAI reasoning models (gpt-5, o1, o3, o4) reject explicit `temperature`.
+            // OpenAI reasoning models (gpt-5, o1, o3, o4) reject explicit `temperature` and charge
+            // reasoning tokens against `max_output_tokens`, which can starve short 350–1024 budgets.
             let lower_model = model.to_ascii_lowercase();
             let is_reasoning_model = lower_model.starts_with("gpt-5")
                 || lower_model.starts_with("o1")
                 || lower_model.starts_with("o3")
                 || lower_model.starts_with("o4");
-            if let Some(t) = temperature
-                && !is_reasoning_model
-            {
+            let effective_max = if is_reasoning_model {
+                max_tokens.saturating_add(1_024)
+            } else {
+                max_tokens
+            };
+            let mut body = build_responses_request(
+                model,
+                system_prompt,
+                &msgs,
+                &[],
+                false,
+                Some(effective_max),
+            );
+            if is_reasoning_model {
+                body["reasoning"] = json!({ "effort": "low" });
+            } else if let Some(t) = temperature {
                 body["temperature"] = json!(t);
             }
             body
         }
         WireProtocol::GoogleGenAi => {
             let msgs = vec![json!({ "role": "user", "content": user_prompt })];
-            // Use `ReasoningEffort::Auto` rather than `Off` (`thinkingBudget: 0`), because
-            // `gemini-2.5-pro` rejects `thinkingBudget: 0` and `gemini-2.0-*` rejects `thinkingConfig`.
+            // `gemini-2.5-pro` / `gemini-3` charge thinking tokens against `maxOutputTokens` and
+            // reject `thinkingBudget: 0`, so add headroom on thinking-capable models.
+            let lower_model = model.to_ascii_lowercase();
+            let effective_max = if lower_model.contains("2.5") || lower_model.contains("gemini-3") {
+                max_tokens.saturating_add(1_024)
+            } else {
+                max_tokens
+            };
             build_gemini_request_with_effort(
                 system_prompt,
                 &msgs,
                 &[],
-                Some(max_tokens),
+                Some(effective_max),
                 temperature,
                 ReasoningEffort::Auto,
             )
@@ -941,9 +977,14 @@ pub fn extract_text_response(wire: WireProtocol, payload: &Value) -> String {
                 .map(|items| {
                     let mut out = String::new();
                     for item in items {
+                        if item["type"].as_str() != Some("message") {
+                            continue;
+                        }
                         if let Some(parts) = item["content"].as_array() {
                             for p in parts {
-                                if let Some(t) = p["text"].as_str() {
+                                if p["type"].as_str() == Some("output_text")
+                                    && let Some(t) = p["text"].as_str()
+                                {
                                     out.push_str(t);
                                 }
                             }

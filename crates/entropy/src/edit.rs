@@ -375,16 +375,26 @@ fn find_unique_block_anchor(text: &str, spans: &[LineSpan], old_lines: &[&str]) 
         if first != first_target || last != last_target {
             continue;
         }
-        let interior = n - 2;
-        let matching_interior = (1..n - 1)
-            .filter(|&off| {
-                let a = text[spans[i + off].start..spans[i + off].content_end].trim();
-                let b = old_lines[off].trim();
-                a == b || token_similarity(a, b) >= 0.75
-            })
-            .count();
-        let ratio = matching_interior as f32 / interior as f32;
-        if ratio >= 0.65 {
+        // Only score non-blank interior lines so blank lines (`"" == ""`) can't inflate similarity.
+        let mut non_blank_interior = 0usize;
+        let mut matching_interior = 0usize;
+        for off in 1..n - 1 {
+            let a = text[spans[i + off].start..spans[i + off].content_end].trim();
+            let b = old_lines[off].trim();
+            if a.is_empty() && b.is_empty() {
+                continue;
+            }
+            non_blank_interior += 1;
+            if a == b || token_similarity(a, b) >= 0.75 {
+                matching_interior += 1;
+            }
+        }
+        let ratio = if non_blank_interior == 0 {
+            0.0
+        } else {
+            matching_interior as f32 / non_blank_interior as f32
+        };
+        if non_blank_interior > 0 && ratio >= 0.65 {
             let window_lines = (i..i + n).map(|k| &text[spans[k].start..spans[k].content_end]);
             let file_indent = common_indent(window_lines);
             candidates.push((
