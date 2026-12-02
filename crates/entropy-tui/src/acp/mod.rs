@@ -41,7 +41,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::Context;
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, EntropyConfig, LspManager, MAX_STEPS,
     McpManager, McpServerConfig, ReasoningEffort, SandboxMode, SessionManager, Skill,
@@ -128,6 +127,7 @@ pub(super) struct AcpSession {
     pub(super) lsp_manager: Option<Arc<LspManager>>,
     pub(super) skills: Vec<Skill>,
     pub(super) client_caps: AcpClientCapabilities,
+    pub(super) transport_closed: watch::Receiver<bool>,
     pub(super) redo_checkpoints: Vec<entropy::TurnCheckpoint>,
     pub(super) active_prompt: Option<ActivePrompt>,
 }
@@ -183,6 +183,7 @@ where
 
     let mut acp_sessions: HashMap<String, AcpSession> = HashMap::new();
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
+    let (transport_closed_tx, transport_closed_rx) = watch::channel(false);
 
     let mut lines = reader.lines();
     let mut stdin_closed = false;
@@ -228,10 +229,14 @@ where
             }
 
             line_res = lines.next_line(), if !stdin_closed => {
-                match line_res.context("reading ACP stdin")? {
-                    None => {
+                match line_res {
+                    Err(_) | Ok(None) => {
                         stdin_closed = true;
-                        pending_client_reqs.lock().unwrap().clear();
+                        let _ = transport_closed_tx.send(true);
+                        pending_client_reqs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clear();
                         for (sid, sess) in &acp_sessions {
                             if let Some(active) = &sess.active_prompt {
                                 active.cancelled.store(true, Ordering::SeqCst);
@@ -240,7 +245,7 @@ where
                             }
                         }
                     }
-                    Some(raw) => {
+                    Ok(Some(raw)) => {
                         let trimmed = raw.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -297,6 +302,7 @@ where
                             &writer,
                             &pending_client_reqs,
                             &next_client_req_id,
+                            &transport_closed_rx,
                             &internal_tx,
                         )
                         .await;
@@ -320,6 +326,7 @@ async fn handle_client_message(
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
     pending_client_reqs: &PendingClientRequests,
     next_client_req_id: &Arc<AtomicU64>,
+    transport_closed: &watch::Receiver<bool>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
     match method {
@@ -381,9 +388,17 @@ async fn handle_client_message(
                 return;
             }
             let session_id = chat.id.clone();
-            let session =
-                build_acp_session(chat, cwd, project_id, project_name, &params, cfg, *client_caps)
-                    .await;
+            let session = build_acp_session(
+                chat,
+                cwd,
+                project_id,
+                project_name,
+                &params,
+                cfg,
+                *client_caps,
+                transport_closed.clone(),
+            )
+            .await;
             let modes = session_modes_payload(&session);
             let models = session_models_payload(&session);
             let config_options = session_config_options(&session);
@@ -479,6 +494,7 @@ async fn handle_client_message(
                 &params,
                 cfg,
                 *client_caps,
+                transport_closed.clone(),
             )
             .await;
             let modes = session_modes_payload(&session);
@@ -522,6 +538,15 @@ async fn handle_client_message(
             let project_name = project_name_for(&cwd);
 
             let (source_chat, inherited_state) = if let Some(existing) = acp_sessions.get(source_id) {
+                if existing.active_prompt.is_some() {
+                    write_rpc_error(
+                        writer,
+                        Some(req_id),
+                        JSONRPC_INVALID_REQUEST,
+                        "cannot fork session while a prompt turn is active",
+                    );
+                    return;
+                }
                 (
                     existing.chat.clone(),
                     Some((
@@ -572,6 +597,7 @@ async fn handle_client_message(
                 &params,
                 cfg,
                 *client_caps,
+                transport_closed.clone(),
             )
             .await;
             if let Some((mode, conn, approvals, sandbox)) = inherited_state {
@@ -1029,6 +1055,7 @@ pub(super) fn spawn_acp_turn(
                     writer.clone(),
                     pending_client_reqs.clone(),
                     next_client_req_id.clone(),
+                    sess.transport_closed.clone(),
                     sess.client_caps.fs_read_text_file,
                     sess.client_caps.fs_write_text_file,
                 )) as Arc<dyn entropy::HostFileSystem>
@@ -1043,6 +1070,7 @@ pub(super) fn spawn_acp_turn(
                     writer.clone(),
                     pending_client_reqs.clone(),
                     next_client_req_id.clone(),
+                    sess.transport_closed.clone(),
                 )) as Arc<dyn entropy::CommandRunner>
             }),
     };
@@ -1082,6 +1110,8 @@ pub(super) fn spawn_acp_turn(
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let (cancel_tx, _cancel_rx) = watch::channel(false);
+    // Starting a new turn invalidates any earlier undone checkpoints.
+    sess.redo_checkpoints.clear();
     sess.active_prompt = Some(ActivePrompt {
         cancelled: cancelled.clone(),
         cancel_tx,
@@ -1105,6 +1135,33 @@ pub(super) fn spawn_acp_turn(
     let internal_tx = internal_tx.clone();
 
     tokio::spawn(async move {
+        struct PanicCleanupGuard {
+            sessions: Arc<SessionManager>,
+            session_id: String,
+            request_id: Option<Value>,
+            internal_tx: mpsc::UnboundedSender<InternalEvent>,
+        }
+        impl Drop for PanicCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(request_id) = self.request_id.take() {
+                    self.sessions.end_turn(&self.session_id);
+                    let _ = self.internal_tx.send(InternalEvent::PromptFinished {
+                        session_id: self.session_id.clone(),
+                        request_id,
+                        stop_reason: "end_turn",
+                        error: Some("internal error: turn task panicked".into()),
+                        updated_chat: None,
+                    });
+                }
+            }
+        }
+        let mut panic_guard = PanicCleanupGuard {
+            sessions: sessions_for_task.clone(),
+            session_id: sid.clone(),
+            request_id: Some(req_id.clone()),
+            internal_tx: internal_tx.clone(),
+        };
+
         let res = run_turn(
             &sessions_for_task,
             sink,
@@ -1135,6 +1192,7 @@ pub(super) fn spawn_acp_turn(
                 }
             }
         };
+        panic_guard.request_id = None;
         let _ = internal_tx.send(InternalEvent::PromptFinished {
             session_id: sid,
             request_id: req_id,
@@ -1145,6 +1203,7 @@ pub(super) fn spawn_acp_turn(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_acp_session(
     chat: Chat,
     cwd: PathBuf,
@@ -1153,6 +1212,7 @@ async fn build_acp_session(
     params: &Value,
     cfg: &AcpConfig,
     client_caps: AcpClientCapabilities,
+    transport_closed: watch::Receiver<bool>,
 ) -> AcpSession {
     let mut mcp_configs = cfg.config.mcp.clone();
     if let Some(arr) = params.get("mcpServers").and_then(Value::as_array) {
@@ -1210,6 +1270,7 @@ async fn build_acp_session(
         lsp_manager,
         skills,
         client_caps,
+        transport_closed,
         redo_checkpoints: Vec::new(),
         active_prompt: None,
     }

@@ -283,27 +283,43 @@ impl LspClient {
     }
 
     async fn request(&self, method: &str, params: Value, timeout: Duration) -> anyhow::Result<Value> {
+        struct PendingGuard<'a> {
+            shared: &'a LspShared,
+            id: u64,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.id);
+            }
+        }
+
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.shared.pending.lock().unwrap().insert(id, tx);
+        self.shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        let _guard = PendingGuard {
+            shared: &self.shared,
+            id,
+        };
         let msg = json!({
             "jsonrpc": "2.0",
             "id": id,
             "method": method,
             "params": params,
         });
-        if let Err(e) = send_lsp_message(&self.stdin, &msg).await {
-            self.shared.pending.lock().unwrap().remove(&id);
-            return Err(e);
-        }
+        send_lsp_message(&self.stdin, &msg).await?;
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(err))) => bail!("LSP `{method}` error: {err}"),
             Ok(Err(_)) => bail!("LSP `{method}` channel closed"),
-            Err(_) => {
-                self.shared.pending.lock().unwrap().remove(&id);
-                bail!("LSP `{method}` timed out after {}ms", timeout.as_millis())
-            }
+            Err(_) => bail!("LSP `{method}` timed out after {}ms", timeout.as_millis()),
         }
     }
 
@@ -341,11 +357,11 @@ impl LspClient {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let text = tokio::fs::read_to_string(&canonical).await?;
         let uri = path_to_file_uri(&canonical);
-        let prev_rev = self.revision_of(&uri);
         // Hold `doc_versions` across notification send so concurrent callers never deliver
-        // `didChange(v2)` before `didOpen(v1)` or out-of-order versions, and only commit the
-        // version bump after the write succeeds.
+        // `didChange(v2)` before `didOpen(v1)` or out-of-order versions, and snapshot `prev_rev`
+        // under the lock so concurrent diagnostics never race.
         let mut versions = self.doc_versions.lock().await;
+        let prev_rev = self.revision_of(&uri);
         if let Some(&existing_ver) = versions.get(&uri) {
             let next_ver = existing_ver + 1;
             self.notify(
@@ -357,16 +373,6 @@ impl LspClient {
             )
             .await?;
             versions.insert(uri.clone(), next_ver);
-            if notify_save {
-                self.notify(
-                    "textDocument/didSave",
-                    json!({
-                        "textDocument": { "uri": uri },
-                        "text": text,
-                    }),
-                )
-                .await?;
-            }
         } else {
             let lang = language_id_for_path(&canonical);
             self.notify(
@@ -382,6 +388,16 @@ impl LspClient {
             )
             .await?;
             versions.insert(uri.clone(), 1);
+        }
+        if notify_save {
+            self.notify(
+                "textDocument/didSave",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "text": text,
+                }),
+            )
+            .await?;
         }
         Ok((uri, prev_rev))
     }
@@ -418,6 +434,8 @@ impl LspClient {
     }
 }
 
+const LSP_UNAVAILABLE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
 /// Persistent manager of lazy-started stdio LSP servers for one workspace.
 pub struct LspManager {
     workspace_root: PathBuf,
@@ -426,7 +444,7 @@ pub struct LspManager {
     wait: Duration,
     clients: Mutex<HashMap<String, Arc<LspClient>>>,
     spawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    unavailable: Mutex<HashMap<String, ()>>,
+    unavailable: Mutex<HashMap<String, tokio::time::Instant>>,
 }
 
 impl LspManager {
@@ -504,7 +522,13 @@ impl LspManager {
             }
             self.clients.lock().await.remove(server_name);
         }
-        if self.unavailable.lock().await.contains_key(server_name) {
+        if self
+            .unavailable
+            .lock()
+            .await
+            .get(server_name)
+            .is_some_and(|until| tokio::time::Instant::now() < *until)
+        {
             return None;
         }
         // Serialize spawning per server_name so parallel read(outline: true) batches don't spawn
@@ -523,12 +547,19 @@ impl LspManager {
             }
             self.clients.lock().await.remove(server_name);
         }
-        if self.unavailable.lock().await.contains_key(server_name) {
+        if self
+            .unavailable
+            .lock()
+            .await
+            .get(server_name)
+            .is_some_and(|until| tokio::time::Instant::now() < *until)
+        {
             return None;
         }
         match LspClient::spawn(cfg, &self.workspace_root).await {
             Ok(client) => {
                 let arc = Arc::new(client);
+                self.unavailable.lock().await.remove(server_name);
                 self.clients
                     .lock()
                     .await
@@ -542,10 +573,10 @@ impl LspManager {
                     error = %err,
                     "LSP server unavailable; skipping diagnostics for this language"
                 );
-                self.unavailable
-                    .lock()
-                    .await
-                    .insert(server_name.to_string(), ());
+                self.unavailable.lock().await.insert(
+                    server_name.to_string(),
+                    tokio::time::Instant::now() + LSP_UNAVAILABLE_RETRY_COOLDOWN,
+                );
                 None
             }
         }
@@ -638,7 +669,11 @@ impl LspManager {
         }
         let ext = path.extension().and_then(|e| e.to_str())?;
         let (server_name, cfg) = self.resolve_server_for_ext(ext)?;
-        let client = self.get_or_spawn(&server_name, &cfg).await?;
+        let mut cancel_rx = cancel.clone();
+        let client = tokio::select! {
+            c = self.get_or_spawn(&server_name, &cfg) => c?,
+            _ = wait_cancelled(&mut cancel_rx) => return None,
+        };
         let (uri, _) = client.sync_file(path, false).await.ok()?;
         Some((client, uri))
     }
@@ -1335,11 +1370,20 @@ fn format_lsp_diagnostics(items: &mut [(String, LspDiagnostic)]) -> Option<Strin
 async fn send_lsp_message(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> anyhow::Result<()> {
     let payload = serde_json::to_vec(value)?;
     let header = format!("Content-Length: {}\r\n\r\n", payload.len());
-    let mut guard = stdin.lock().await;
-    guard.write_all(header.as_bytes()).await?;
-    guard.write_all(&payload).await?;
-    guard.flush().await?;
-    Ok(())
+    let mut frame = Vec::with_capacity(header.len() + payload.len());
+    frame.extend_from_slice(header.as_bytes());
+    frame.extend_from_slice(&payload);
+    let stdin = Arc::clone(stdin);
+    // Execute the frame write on a detached task so cancelling the caller's future mid-write
+    // cannot leave a partial `Content-Length` frame on the LSP stdin stream.
+    tokio::spawn(async move {
+        let mut guard = stdin.lock().await;
+        guard.write_all(&frame).await?;
+        guard.flush().await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("LSP writer task failed: {e}"))?
 }
 
 async fn read_lsp_message<R>(reader: &mut BufReader<R>) -> anyhow::Result<Option<Value>>

@@ -316,9 +316,14 @@ pub(crate) fn handle_key_event(
             if input.is_empty() && state.pending_images.is_empty() {
                 return LoopEffect::None;
             }
-            if let Some(shell_cmd) = input.strip_prefix('!')
-                && !state.busy
-            {
+            if let Some(shell_cmd) = input.strip_prefix('!') {
+                if state.busy {
+                    state.push_notice(
+                        "Wait for the active turn to finish before running `!` shell commands.",
+                        true,
+                    );
+                    return LoopEffect::None;
+                }
                 let cmd = shell_cmd.trim().to_string();
                 if cmd.is_empty() {
                     state.push_notice("Usage: `!<command>` runs a local shell command directly.", false);
@@ -1255,16 +1260,29 @@ pub(crate) fn dispatch_action(
             });
         }
         CommandAction::Compact { focus } => {
-            state.busy = true;
             let store = state.store.clone();
             let endpoint = state.connection.endpoint();
             let mut chat = state.chat.clone();
             let chat_id = chat.id.clone();
+            let sessions = state.sessions.clone();
+            let (mut stopped, _steer_rx, _follow_up_rx) =
+                match sessions.begin_turn(&chat_id, &state.project_id) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        state.push_notice(format!("Cannot compact right now: {e:#}"), true);
+                        return LoopEffect::None;
+                    }
+                };
+            state.busy = true;
             let tx = tx.clone();
             tokio::spawn(async move {
-                let res = compact_chat_with_focus(&store, &endpoint, &mut chat, 4, focus.as_deref())
-                    .await
-                    .map_err(|e| format!("{e:#}"));
+                let res = tokio::select! {
+                    r = compact_chat_with_focus(&store, &endpoint, &mut chat, 4, focus.as_deref()) => {
+                        r.map_err(|e| format!("{e:#}"))
+                    }
+                    _ = stopped.wait_for(|s| *s) => Err("Compaction cancelled.".into()),
+                };
+                sessions.end_turn(&chat_id);
                 let _ = tx.send(TuiEvent::CompactFinished {
                     chat_id,
                     result: res,

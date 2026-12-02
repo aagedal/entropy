@@ -35,7 +35,7 @@ pub mod wire;
 
 pub use approval::{
     ApprovalDecision, ApprovalRules, extract_bash_command, has_shell_metacharacters,
-    matches_command_prefix, suggest_command_prefix,
+    matches_command_prefix, session_tool_approval_key, suggest_command_prefix,
 };
 pub use attachments::{
     ImageAttachment, MAX_IMAGES_PER_MESSAGE, build_tool_message, build_user_message,

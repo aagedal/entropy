@@ -127,6 +127,15 @@ pub fn build_user_message(text: &str, images: &[ImageAttachment], meta_note: Opt
     json!({ "role": "user", "content": parts })
 }
 
+/// Returns `true` when `raw_result` carries an encoded multimodal image envelope produced by
+/// [`encode_tool_image_result`] (so text offloaders never splice truncation markers into base64).
+pub(crate) fn is_encoded_tool_image(raw_result: &str) -> bool {
+    let marker = tool_image_marker();
+    raw_result
+        .split_once(marker)
+        .is_some_and(|(_, data_url)| data_url.starts_with("data:image/"))
+}
+
 /// Encodes an image file read by `read` into a string transport envelope that [`build_tool_message`]
 /// expands into a canonical multimodal `role: "tool"` message across all wire adapters.
 pub fn encode_tool_image_result(shown: &str, mime: &str, size_bytes: usize, base64: &str) -> String {

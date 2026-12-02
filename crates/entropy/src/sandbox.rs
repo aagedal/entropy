@@ -311,6 +311,11 @@ impl CommandRunner for SandboxedShellRunner {
                     Ok(c)
                 }
                 Some(LinuxSandboxBackend::Landlock { abi_version }) => {
+                    if !self.mode.allows_network() && abi_version < 4 {
+                        return Err(format!(
+                            "Linux Landlock ABI v{abi_version} (kernel < 6.7) cannot block outbound network for `--sandbox workspace`; install `bubblewrap` (`bwrap`) or use `--sandbox workspace-net`."
+                        ));
+                    }
                     let tmpdir = std::env::temp_dir();
                     let policy = build_linux_landlock_policy(
                         &self.cwd,
@@ -373,13 +378,34 @@ pub fn expand_sandbox_path(raw: &str, workspace_root: &Path) -> Option<PathBuf> 
     Some(std::fs::canonicalize(&path).unwrap_or(path))
 }
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn resolve_best_effort(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    let mut existing = path.to_path_buf();
+    let normalized = lexical_normalize(path);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        return canon;
+    }
+    let mut existing = normalized;
     let mut suffix = Vec::new();
-    while !existing.exists() {
+    while std::fs::symlink_metadata(&existing).is_err() {
         let Some(name) = existing.file_name() else {
             break;
         };
@@ -396,7 +422,7 @@ fn resolve_best_effort(path: &Path) -> PathBuf {
             base.push(comp);
         }
     }
-    base
+    lexical_normalize(&base)
 }
 
 pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
@@ -557,7 +583,7 @@ pub fn build_linux_bwrap_args_with_extras(
     allow_network: bool,
     extra_writable: &[PathBuf],
 ) -> Vec<String> {
-    let ws = workspace_root.display().to_string();
+    let ws = resolve_best_effort(workspace_root).display().to_string();
     let mut args: Vec<String> = vec![
         "--die-with-parent".into(),
         "--unshare-pid".into(),
@@ -592,13 +618,20 @@ pub fn build_linux_bwrap_args_with_extras(
     args.push(ws);
 
     // Mask sensitive credential directories with empty tmpfs mounts and files with `/dev/null`.
-    // Applied LAST so no prior `--bind` can unmask them.
+    // Applied LAST so no prior `--bind` can unmask them. Skip symlink paths (their canonical
+    // target is also in `sensitive_targets` and gets masked directly without breaking `bwrap`).
     if let Some(home) = home_dir {
         for p in sensitive_targets(home) {
-            if p.is_dir() {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 args.push("--tmpfs".into());
                 args.push(p.display().to_string());
-            } else if p.is_file() {
+            } else if meta.is_file() {
                 args.push("--ro-bind".into());
                 args.push("/dev/null".into());
                 args.push(p.display().to_string());
@@ -726,14 +759,42 @@ fn is_sensitive_parent_dir(path: &Path, home: &Path) -> bool {
 }
 
 fn collect_nonsensitive_home_entries(dir: &Path, home: &Path, out: &mut Vec<PathBuf>) {
+    let mut visited = std::collections::HashSet::new();
+    collect_nonsensitive_home_entries_inner(dir, home, out, &mut visited, 0);
+}
+
+fn collect_nonsensitive_home_entries_inner(
+    dir: &Path,
+    home: &Path,
+    out: &mut Vec<PathBuf>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) {
+    if depth > 8 || !visited.insert(resolve_best_effort(dir)) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     children.sort();
     for child in children {
-        if is_sensitive_parent_dir(&child, home) && child.is_dir() {
-            collect_nonsensitive_home_entries(&child, home, out);
+        let Ok(meta) = std::fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            // Never recurse through symlinks (prevents symlink loops/escapes out of `$HOME`);
+            // only allow the symlink target when it is strictly non-sensitive.
+            if !is_sensitive_path(&child, Some(home)) {
+                let resolved = resolve_best_effort(&child);
+                if !out.contains(&resolved) {
+                    out.push(resolved);
+                }
+            }
+            continue;
+        }
+        if meta.file_type().is_dir() && is_sensitive_parent_dir(&child, home) {
+            collect_nonsensitive_home_entries_inner(&child, home, out, visited, depth + 1);
         } else if !is_sensitive_path(&child, Some(home)) {
             let resolved = resolve_best_effort(&child);
             if !out.contains(&resolved) {
@@ -764,7 +825,21 @@ fn probe_bwrap_usable() -> bool {
             return false;
         }
         std::process::Command::new("bwrap")
-            .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+            .args([
+                "--unshare-pid",
+                "--new-session",
+                "--ro-bind",
+                "/",
+                "/",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+                "--",
+                "/bin/sh",
+                "-c",
+                "true",
+            ])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -884,13 +959,10 @@ mod landlock {
         mask
     }
 
-    fn ro_access(is_dir: bool, abi: u32) -> u64 {
+    fn ro_access(is_dir: bool, _abi: u32) -> u64 {
         let mut mask = FS_EXECUTE | FS_READ_FILE;
         if is_dir {
             mask |= FS_READ_DIR;
-        }
-        if abi >= 5 {
-            mask |= FS_IOCTL_DEV;
         }
         mask
     }
@@ -1189,7 +1261,8 @@ mod tests {
         let ssh_str = ssh_dir.display().to_string();
         assert!(!bwrap.windows(3).any(|w| w == ["--bind", ssh_str.as_str(), ssh_str.as_str()]), "{bwrap:?}");
         // Credential masks must appear AFTER workspace `--bind` so even `ws == home` cannot unmask them.
-        let ws_bind_pos = bwrap.iter().position(|a| a == &ws.display().to_string()).unwrap();
+        let canon_ws = std::fs::canonicalize(&ws).unwrap().display().to_string();
+        let ws_bind_pos = bwrap.iter().position(|a| a == &canon_ws).unwrap();
         let ssh_mask_pos = bwrap.iter().rposition(|a| a == &ssh_str).unwrap();
         assert!(ssh_mask_pos > ws_bind_pos, "bwrap credential mask must follow workspace bind: {bwrap:?}");
 
@@ -1312,5 +1385,26 @@ mod tests {
         let denied_read = run_under_landlock(&format!("cat {}", secret_file.display()));
         assert!(!denied_read.status.success(), "reading ~/.ssh should be denied by Landlock");
         assert!(!String::from_utf8_lossy(&denied_read.stdout).contains("TOP_SECRET_KEY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn landlock_home_enumeration_ignores_self_symlink_loops() {
+        let dir = std::env::temp_dir().join(format!("entropy-ll-loop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".config/gh")).unwrap();
+        std::fs::create_dir_all(dir.join("notes")).unwrap();
+        // Self-referential symlink inside `$HOME` must not recurse infinitely or leak `$HOME`.
+        std::os::unix::fs::symlink(&dir, dir.join("loop_home")).unwrap();
+
+        let ws = dir.join("notes");
+        let tmp = std::env::temp_dir();
+        let policy = build_linux_landlock_policy(&ws, Some(&dir), &tmp, true, &[]);
+        let canon_dir = resolve_best_effort(&dir);
+        assert!(
+            !policy.read_only_paths.contains(&canon_dir),
+            "symlink to $HOME must not leak $HOME into read_only_paths"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

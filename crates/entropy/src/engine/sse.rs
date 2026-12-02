@@ -137,12 +137,7 @@ pub fn consume_sse_event(
     reply: &mut StreamReply,
     calls: &mut Vec<ToolCall>,
 ) -> anyhow::Result<()> {
-    let event = String::from_utf8_lossy(raw);
-    for data in event.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim) {
-        if data == "[DONE]" {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
+    for value in crate::wire::extract_sse_json_values(raw) {
         if let Some(error) = value.get("error").filter(|v| !v.is_null()) {
             bail!(
                 "the model server said: {}",

@@ -11,7 +11,7 @@
 //! ordering), paginate `tools/list` via `nextCursor`, and expose discovered tools through
 //! [`ToolProvider`] (`mcp__<server>__<tool>` or deferred `mcp_discover`/`mcp_call` when >5 tools).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use futures_util::StreamExt as _;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,6 +40,7 @@ pub use oauth::{
 };
 
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MCP_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_LIST_PAGES: usize = 20;
 const OAUTH_EXPIRY_SKEW: Duration = Duration::from_secs(30);
@@ -213,17 +215,22 @@ impl StdioMcpClient {
     }
 
     /// Sends one JSON-RPC request; if the child closed stdout or broke pipe, transparently
-    /// restarts the server once and retries the request.
+    /// restarts the server once and retries the request. Takes ownership of the child while I/O
+    /// is in flight so cancelling or timing out mid-frame drops the potentially desynchronized
+    /// stdio pipe instead of leaving corrupted state for subsequent requests.
     async fn request_with_restart(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let mut guard = self.proc.lock().await;
         for attempt in 0..2 {
-            if guard.is_none() {
-                *guard = Some(self.spawn_and_handshake().await?);
-            }
+            let mut proc = match guard.take() {
+                Some(p) => p,
+                None => self.spawn_and_handshake().await?,
+            };
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-            let proc = guard.as_mut().expect("spawned above");
-            match send_stdio_request(&self.name, proc, id, method, params.clone()).await {
-                Ok(val) => return Ok(val),
+            match send_stdio_request(&self.name, &mut proc, id, method, params.clone()).await {
+                Ok(val) => {
+                    *guard = Some(proc);
+                    return Ok(val);
+                }
                 Err(err) if attempt == 0 && is_stdio_transport_error(&err) => {
                     tracing::debug!(
                         server = %self.name,
@@ -231,11 +238,15 @@ impl StdioMcpClient {
                         error = %err,
                         "MCP stdio server disconnected; restarting"
                     );
-                    // Drop the dead child so `kill_on_drop` cleans it up before respawning.
-                    *guard = None;
+                    drop(proc);
                     continue;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if !is_stdio_desync_error(&err) {
+                        *guard = Some(proc);
+                    }
+                    return Err(err);
+                }
             }
         }
         bail!("MCP server `{}` failed after restart", self.name)
@@ -248,6 +259,10 @@ fn is_stdio_transport_error(err: &anyhow::Error) -> bool {
         || msg.contains("broken pipe")
         || msg.contains("unexpected eof")
         || msg.contains("connection reset")
+}
+
+fn is_stdio_desync_error(err: &anyhow::Error) -> bool {
+    is_stdio_transport_error(err) || format!("{err:#}").to_ascii_lowercase().contains("timed out")
 }
 
 async fn send_stdio_notify(proc: &mut StdioProcess, method: &str, params: Value) -> anyhow::Result<()> {
@@ -583,15 +598,16 @@ impl HttpMcpClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let body = resp
-            .bytes()
-            .await
-            .context("reading MCP HTTP response body")
-            .map_err(HttpMcpError::Other)?;
 
         if content_type.contains("text/event-stream") {
-            parse_mcp_sse_response(&body, id).map_err(HttpMcpError::Other)
+            read_mcp_sse_stream(resp, id, &self.name)
+                .await
+                .map_err(HttpMcpError::Other)
         } else {
+            let body = read_bounded_http_body(resp, MCP_MAX_RESPONSE_BYTES)
+                .await
+                .context("reading MCP HTTP response body")
+                .map_err(HttpMcpError::Other)?;
             let text = String::from_utf8_lossy(&body);
             let trimmed = text.trim();
             if trimmed.is_empty() {
@@ -705,16 +721,39 @@ fn extract_session_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-fn parse_mcp_sse_response(raw: &[u8], expected_id: u64) -> anyhow::Result<Value> {
-    let text = String::from_utf8_lossy(raw);
-    let mut data_lines: Vec<&str> = Vec::new();
-    let flush = |lines: &mut Vec<&str>| -> Option<anyhow::Result<Value>> {
+async fn read_bounded_http_body(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut stream = resp.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("MCP HTTP response exceeded {max_bytes} byte limit");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn read_mcp_sse_stream(
+    resp: reqwest::Response,
+    expected_id: u64,
+    server_name: &str,
+) -> anyhow::Result<Value> {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut data_lines: Vec<String> = Vec::new();
+
+    let flush = |lines: &mut Vec<String>| -> Option<anyhow::Result<Value>> {
         if lines.is_empty() {
             return None;
         }
-        let joined = lines.join("\n");
+        let payload = lines.join("\n");
         lines.clear();
-        let trimmed = joined.trim();
+        let trimmed = payload.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {
             return None;
         }
@@ -722,16 +761,31 @@ fn parse_mcp_sse_response(raw: &[u8], expected_id: u64) -> anyhow::Result<Value>
         extract_jsonrpc_response(&val, expected_id)
     };
 
-    for line in text.lines() {
-        let stripped = line.trim_end_matches('\r');
-        if stripped.is_empty() {
-            if let Some(res) = flush(&mut data_lines) {
-                return res;
-            }
-            continue;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.with_context(|| format!("reading MCP SSE stream from `{server_name}`"))?;
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        if total_bytes > MCP_MAX_RESPONSE_BYTES {
+            bail!("MCP SSE stream from `{server_name}` exceeded {MCP_MAX_RESPONSE_BYTES} byte limit");
         }
-        if let Some(rest) = stripped.strip_prefix("data:") {
-            data_lines.push(rest.trim_start());
+        buf.extend_from_slice(&chunk);
+        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                if let Some(res) = flush(&mut data_lines) {
+                    return res;
+                }
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.trim_start().to_string());
+            }
+        }
+    }
+    if !buf.is_empty() {
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\r', '\n']);
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.trim_start().to_string());
         }
     }
     if let Some(res) = flush(&mut data_lines) {
@@ -749,6 +803,10 @@ fn extract_jsonrpc_response(val: &Value, expected_id: u64) -> Option<anyhow::Res
         }
         return None;
     }
+    // Ignore server-to-client requests/notifications (which carry a `"method"` field).
+    if val.get("method").is_some() {
+        return None;
+    }
     let id_matches = val.get("id").and_then(Value::as_u64) == Some(expected_id)
         || val
             .get("id")
@@ -762,7 +820,10 @@ fn extract_jsonrpc_response(val: &Value, expected_id: u64) -> Option<anyhow::Res
         let msg = err["message"].as_str().unwrap_or("unknown error");
         return Some(Err(anyhow::anyhow!("MCP error: {msg}")));
     }
-    Some(Ok(val.get("result").cloned().unwrap_or(Value::Null)))
+    if let Some(result) = val.get("result") {
+        return Some(Ok(result.clone()));
+    }
+    None
 }
 
 fn initialize_params() -> Value {
@@ -813,6 +874,7 @@ impl McpTransportClient {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
 
+        let mut seen_cursors: HashSet<String> = HashSet::new();
         for _ in 0..MAX_LIST_PAGES {
             let params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
@@ -826,11 +888,15 @@ impl McpTransportClient {
                     continue;
                 };
                 let description = item["description"].as_str().unwrap_or("").to_string();
-                let input_schema = item
+                let mut input_schema = item
                     .get("inputSchema")
                     .filter(|v| v.is_object())
                     .cloned()
                     .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+                if let Some(obj) = input_schema.as_object_mut() {
+                    obj.entry("type").or_insert_with(|| json!("object"));
+                    obj.entry("properties").or_insert_with(|| json!({}));
+                }
                 out.push(McpToolInfo {
                     qualified_name: qualify_tool_name(server_name, remote_name),
                     server: server_name.to_string(),
@@ -845,7 +911,10 @@ impl McpTransportClient {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if cursor.is_none() {
+            let Some(next) = cursor.as_ref() else {
+                break;
+            };
+            if !seen_cursors.insert(next.clone()) {
                 break;
             }
         }
@@ -1122,10 +1191,27 @@ impl McpManager {
         let mut prompts = Vec::new();
         let mut statuses = Vec::with_capacity(results.len());
 
-        for (name, client_opt, server_tools, server_resources, server_prompts, status) in results {
+        let mut used_tool_names: HashSet<String> = HashSet::new();
+        for (name, client_opt, mut server_tools, server_resources, server_prompts, mut status) in
+            results
+        {
             if let Some(client) = client_opt {
                 clients.insert(name, client);
             }
+            for tool in &mut server_tools {
+                if !used_tool_names.insert(tool.qualified_name.clone()) {
+                    let base = tool.qualified_name.clone();
+                    let mut suffix = 2usize;
+                    while !used_tool_names.insert(format!("{base}_{suffix}")) {
+                        suffix += 1;
+                    }
+                    tool.qualified_name = format!("{base}_{suffix}");
+                }
+            }
+            status.tools = server_tools
+                .iter()
+                .map(|t| t.qualified_name.clone())
+                .collect();
             tools.extend(server_tools);
             resources.extend(server_resources);
             prompts.extend(server_prompts);
@@ -1568,7 +1654,7 @@ impl ToolProvider for McpManager {
                             Ok(out) => clip(&out, 128_000),
                             Err(e) => format!("Error: {e:#}"),
                         },
-                        _ = cancel.wait_for(|s| *s) => "Not run: the user stopped the agent.".into(),
+                        _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
                     };
                 }
                 return self.list_resources_text(&parsed_args);
@@ -1606,7 +1692,7 @@ impl ToolProvider for McpManager {
                             }
                             Err(e) => format!("Error: {e:#}"),
                         },
-                        _ = cancel.wait_for(|s| *s) => "Not run: the user stopped the agent.".into(),
+                        _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
                     };
                 }
                 return self.list_prompts_text(&parsed_args);
@@ -1647,10 +1733,22 @@ impl ToolProvider for McpManager {
                     Ok(out) => clip(&out, 128_000),
                     Err(e) => format!("Error: {e:#}"),
                 },
-                _ = cancel.wait_for(|s| *s) => "Not run: the user stopped the agent.".into(),
+                _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
             }
         })
     }
+}
+
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 fn qualify_tool_name(server: &str, tool: &str) -> String {

@@ -275,6 +275,7 @@ pub(super) async fn try_handle_acp_slash_command(
             let sid = session_id.to_string();
             let writer = writer.clone();
             let internal_tx = internal_tx.clone();
+            let file_tracker = sess.sessions.file_tracker();
             tokio::spawn(async move {
                 let res = tokio::select! {
                     r = compact_chat_with_focus(&store, &endpoint, &mut chat_clone, 6, focus.as_deref()) => Some(r),
@@ -290,6 +291,7 @@ pub(super) async fn try_handle_acp_slash_command(
                     None => ("cancelled", None, None),
                     Some(_) if cancelled.load(Ordering::SeqCst) => ("cancelled", None, None),
                     Some(Ok(Some(_))) => {
+                        file_tracker.clear_read_ranges();
                         let _ = store.save(&mut chat_clone);
                         emit_text_chunk(
                             &writer,

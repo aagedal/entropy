@@ -213,16 +213,19 @@ pub trait SubagentHandler: Send + Sync {
 }
 
 /// Endpoint and credentials for one model call (OpenAI Chat Completions, Anthropic Messages,
-/// or OpenAI Responses — inferred automatically from `completions_url`).
+/// OpenAI Responses, or Google GenAI — explicit `wire` takes precedence over URL inference).
 #[derive(Debug, Clone)]
 pub struct ModelEndpoint {
-    /// Full request endpoint URL (`/v1/chat/completions`, `/v1/messages`, or `/v1/responses`).
+    /// Full request endpoint URL (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, or Gemini base).
     pub completions_url: String,
     pub api_key: String,
     pub model: String,
     pub context_window: u64,
     /// Optional reasoning/thinking effort override (`Auto` leaves server defaults untouched).
     pub reasoning_effort: ReasoningEffort,
+    /// Optional explicit wire protocol override (prevents proxied/custom URLs from falling back
+    /// to URL-heuristic misclassification, e.g. proxied `GoogleGenAi` endpoints).
+    pub wire: Option<crate::models::WireProtocol>,
 }
 
 impl ModelEndpoint {
@@ -239,12 +242,20 @@ impl ModelEndpoint {
             model: model.into(),
             context_window,
             reasoning_effort: ReasoningEffort::Auto,
+            wire: None,
         }
     }
 
-    /// Returns the wire protocol implied by `completions_url`.
+    /// Returns the explicit wire protocol if set, otherwise infers it from `completions_url`.
     pub fn wire_protocol(&self) -> crate::models::WireProtocol {
-        crate::models::WireProtocol::from_endpoint_url(&self.completions_url)
+        self.wire
+            .unwrap_or_else(|| crate::models::WireProtocol::from_endpoint_url(&self.completions_url))
+    }
+
+    /// Sets an explicit wire protocol override on this endpoint.
+    pub fn with_wire_protocol(mut self, wire: crate::models::WireProtocol) -> Self {
+        self.wire = Some(wire);
+        self
     }
 
     /// Sets an explicit reasoning/thinking effort override on this endpoint.

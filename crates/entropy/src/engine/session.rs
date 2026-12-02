@@ -275,7 +275,10 @@ impl SessionManager {
         }
         impl Drop for ApprovalGuard<'_> {
             fn drop(&mut self) {
-                self.approvals.lock().unwrap().remove(&self.key);
+                self.approvals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.key);
             }
         }
 

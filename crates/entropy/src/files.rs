@@ -15,6 +15,9 @@ pub fn index_workspace_files(root: &Path) -> Vec<String> {
         .git_global(true)
         .git_exclude(true)
         .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
             !matches!(name.as_ref(), ".git" | "target" | "node_modules" | "DerivedData" | ".build")
         })

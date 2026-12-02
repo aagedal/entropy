@@ -241,10 +241,12 @@ impl AppState {
     pub fn handle_slash_command(&mut self, input: &str) -> CommandAction {
         let trimmed = input.trim();
         let without_slash = trimmed.trim_start_matches('/');
-        let (cmd, rest) = match without_slash.split_once(char::is_whitespace) {
+        let (cmd_raw, rest) = match without_slash.split_once(char::is_whitespace) {
             Some((c, r)) => (c.trim(), r.trim()),
             None => (without_slash.trim(), ""),
         };
+        let cmd_lower = cmd_raw.to_ascii_lowercase();
+        let cmd = cmd_lower.as_str();
 
         match cmd {
             "help" => {

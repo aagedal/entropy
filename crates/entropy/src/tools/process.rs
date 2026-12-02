@@ -248,10 +248,24 @@ fn interpolate_custom_command(template: &str, args: &Value) -> String {
     out
 }
 
-pub(super) fn shell_single_quote(s: &str) -> String {
+pub(crate) fn shell_single_quote(s: &str) -> String {
     #[cfg(windows)]
     {
-        format!("\"{}\"", s.replace('"', "\"\""))
+        // Escape for `cmd.exe /S /C`: strip control chars (`\r`/`\n`/`\0`) that terminate commands,
+        // and caret-escape cmd metacharacters/quotes/env expansions outside quotes so untrusted
+        // values cannot break out of quotes or expand `%VAR%`.
+        let mut out = String::with_capacity(s.len() + 8);
+        for ch in s.chars() {
+            match ch {
+                '\r' | '\n' | '\0' => out.push(' '),
+                '^' | '&' | '|' | '<' | '>' | '(' | ')' | '"' | '%' | '!' | ' ' | '\t' => {
+                    out.push('^');
+                    out.push(ch);
+                }
+                other => out.push(other),
+            }
+        }
+        out
     }
     #[cfg(not(windows))]
     {
@@ -390,8 +404,8 @@ impl BackgroundProcessManager {
 
         // Enforce concurrent running cap and evict oldest exited entries when over retention cap.
         {
-            let mut entries = self.entries.lock().unwrap();
-            let mut order = self.order.lock().unwrap();
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
             let running = entries
                 .values()
                 .filter(|e| e.state.lock().map(|g| g.exit_summary.is_none()).unwrap_or(false))
@@ -445,14 +459,17 @@ impl BackgroundProcessManager {
         let (kill_tx, mut kill_rx) = watch::channel(false);
 
         {
-            self.entries.lock().unwrap().insert(
+            self.entries.lock().unwrap_or_else(|e| e.into_inner()).insert(
                 id.clone(),
                 BgEntry {
                     state: state.clone(),
                     kill_tx,
                 },
             );
-            self.order.lock().unwrap().push(id.clone());
+            self.order
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(id.clone());
         }
 
         let state_task = state.clone();
@@ -473,6 +490,7 @@ impl BackgroundProcessManager {
                 }
             };
 
+            let mut stopped_early = false;
             loop {
                 if out_done && err_done {
                     break;
@@ -489,25 +507,29 @@ impl BackgroundProcessManager {
                     _ = wait_cancelled(&mut kill_rx) => {
                         kill_process_group(pid);
                         let _ = child.kill().await;
+                        stopped_early = true;
                         break;
                     }
                 }
             }
 
-            let summary = tokio::select! {
-                status = child.wait() => {
-                    match status {
-                        Ok(status) => status
-                            .code()
-                            .map_or("killed by a signal".into(), |c| format!("exit code {c}")),
-                        Err(e) => format!("unknown exit ({e})"),
+            let summary = if stopped_early {
+                "stopped".to_string()
+            } else {
+                tokio::select! {
+                    status = child.wait() => {
+                        match status {
+                            Ok(status) => status
+                                .code()
+                                .map_or("killed by a signal".into(), |c| format!("exit code {c}")),
+                            Err(e) => format!("unknown exit ({e})"),
+                        }
                     }
-                }
-                _ = wait_cancelled(&mut kill_rx) => {
-                    kill_process_group(pid);
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    "stopped".to_string()
+                    _ = wait_cancelled(&mut kill_rx) => {
+                        kill_process_group(pid);
+                        let _ = child.kill().await;
+                        "stopped".to_string()
+                    }
                 }
             };
             if let Ok(mut g) = state_task.lock() {
@@ -594,11 +616,11 @@ impl BackgroundProcessManager {
     /// Terminates background process `id` (and its process group) and returns its trailing output.
     pub async fn stop(&self, id: &str) -> Result<String, String> {
         let (state, kill_tx, pid) = {
-            let guard = self.entries.lock().unwrap();
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard
                 .get(id)
                 .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?;
-            let mut st = entry.state.lock().unwrap();
+            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             let pid = if st.exit_summary.is_none() {
                 st.pid.take()
             } else {
@@ -608,11 +630,12 @@ impl BackgroundProcessManager {
             (entry.state.clone(), entry.kill_tx.clone(), pid)
         };
 
-        let _ = kill_tx.send(true);
+        // Signal the process group BEFORE waking the reaper task so `pid` cannot be recycled first.
         kill_process_group(pid);
+        let _ = kill_tx.send(true);
         tokio::time::sleep(Duration::from_millis(80)).await;
 
-        let mut g = state.lock().unwrap();
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         if g.exit_summary.is_none() {
             g.exit_summary = Some("stopped".into());
         }
@@ -633,15 +656,15 @@ impl BackgroundProcessManager {
 
     /// Lists all tracked background processes and their current status.
     pub fn list(&self) -> String {
-        let order = self.order.lock().unwrap().clone();
-        let guard = self.entries.lock().unwrap();
+        let order = self.order.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if order.is_empty() {
             return "No background processes.".into();
         }
         let mut out = String::new();
         for id in &order {
             if let Some(entry) = guard.get(id) {
-                let g = entry.state.lock().unwrap();
+                let g = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                 let status = match &g.exit_summary {
                     Some(s) => format!("exited: {s}"),
                     None => format!("running, {}s", g.started_at.elapsed().as_secs()),
@@ -655,20 +678,23 @@ impl BackgroundProcessManager {
 
     /// Stops all running background processes (called automatically on [`Drop`]).
     pub fn stop_all(&self) {
-        let mut pids = Vec::new();
+        let mut to_stop = Vec::new();
         if let Ok(guard) = self.entries.lock() {
             for entry in guard.values() {
-                let _ = entry.kill_tx.send(true);
-                if let Ok(mut g) = entry.state.lock()
-                    && g.exit_summary.is_none()
-                    && let Some(pid) = g.pid.take()
-                {
-                    pids.push(pid);
-                }
+                let pid = entry
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.exit_summary.is_none().then(|| g.pid.take()).flatten());
+                to_stop.push((entry.kill_tx.clone(), pid));
             }
         }
-        for pid in pids {
-            kill_process_group(Some(pid));
+        // Signal process groups BEFORE waking background reaper tasks so PIDs aren't recycled.
+        for (_, pid) in &to_stop {
+            kill_process_group(*pid);
+        }
+        for (kill_tx, _) in to_stop {
+            let _ = kill_tx.send(true);
         }
     }
 }
@@ -681,13 +707,15 @@ impl Drop for BackgroundProcessManager {
 
 fn kill_process_group(pid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pid) = pid {
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+    if let Some(pid) = pid
+        && pid > 0
+        && let Ok(pgid) = libc::pid_t::try_from(pid)
+    {
+        // SAFETY: `kill(-pgid, SIGKILL)` is an async-signal-safe POSIX syscall; `pgid > 0`
+        // guarantees `-pgid < 0` targets only the child's dedicated process group (`process_group(0)`).
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
     }
     #[cfg(not(unix))]
     let _ = pid;

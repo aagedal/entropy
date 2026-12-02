@@ -515,11 +515,14 @@ impl AppState {
                     );
                 }
             } else {
-                self.sessions.allow_tool(pending.name.clone());
-                self.push_notice(
-                    format!("Allowed tool `{}` for this session (`/approvals reset` to clear).", pending.name),
-                    false,
-                );
+                let key = entropy::session_tool_approval_key(&pending.name, &pending.arguments);
+                if !key.is_empty() {
+                    self.sessions.allow_tool(key.clone());
+                    self.push_notice(
+                        format!("Allowed tool `{key}` for this session (`/approvals reset` to clear)."),
+                        false,
+                    );
+                }
             }
             self.sessions.answer(&pending.chat, &pending.call, true);
         }

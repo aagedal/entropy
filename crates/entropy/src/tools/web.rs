@@ -145,15 +145,25 @@ async fn fetch_url(
     let mut current = reqwest::Url::parse(raw_url)
         .map_err(|e| format!("invalid URL `{raw_url}`: {e}"))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(WEB_FETCH_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-
     for hop in 0..=MAX_REDIRECT_HOPS {
-        validate_url_target(&current, allow_private).await?;
+        let pinned = tokio::select! {
+            r = tokio::time::timeout(WEB_FETCH_TIMEOUT, validate_url_target(&current, allow_private)) => {
+                r.map_err(|_| format!("DNS resolution timed out for {}", current))??
+            }
+            _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
+        };
+
+        let mut builder = reqwest::Client::builder()
+            .timeout(WEB_FETCH_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")));
+        if let Some((ref host, ref addrs)) = pinned {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
         let req_fut = client
             .get(current.clone())
@@ -271,7 +281,10 @@ async fn fetch_url(
     Err(format!("too many redirects fetching {raw_url}"))
 }
 
-async fn validate_url_target(url: &reqwest::Url, allow_private: bool) -> Result<(), String> {
+async fn validate_url_target(
+    url: &reqwest::Url,
+    allow_private: bool,
+) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
     match url.scheme() {
         "http" | "https" => {}
         other => {
@@ -296,15 +309,17 @@ async fn validate_url_target(url: &reqwest::Url, allow_private: bool) -> Result<
             if is_blocked_ip(ip) {
                 return Err(format!("refused private/loopback IP `{ip}`"));
             }
-            return Ok(());
+            return Ok(None);
         }
         let port = url.port_or_known_default().unwrap_or(80);
-        let addrs = tokio::net::lookup_host((host, port))
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
             .await
-            .map_err(|e| format!("DNS resolution failed for `{host}`: {e}"))?;
-        let mut saw_any = false;
-        for addr in addrs {
-            saw_any = true;
+            .map_err(|e| format!("DNS resolution failed for `{host}`: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("DNS resolution returned no addresses for `{host}`"));
+        }
+        for addr in &addrs {
             if is_blocked_ip(addr.ip()) {
                 return Err(format!(
                     "refused host `{host}` resolving to private/loopback IP `{}`",
@@ -312,15 +327,14 @@ async fn validate_url_target(url: &reqwest::Url, allow_private: bool) -> Result<
                 ));
             }
         }
-        if !saw_any {
-            return Err(format!("DNS resolution returned no addresses for `{host}`"));
-        }
+        return Ok(Some((host.to_string(), addrs)));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Returns true for loopback, private RFC1918, link-local (including cloud metadata 169.254.169.254),
-/// CGNAT (100.64.0.0/10), ULA (`fc00::/7`), unspecified, and multicast IP addresses.
+/// CGNAT (100.64.0.0/10), ULA (`fc00::/7`), NAT64/6to4/Teredo/IPv4-compat IPv6, unspecified,
+/// reserved, and multicast IP addresses.
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_blocked_ipv4(v4),
@@ -328,11 +342,35 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_blocked_ipv4(mapped);
             }
+            let segs = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`)
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+                let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+                if is_blocked_ipv4(v4) {
+                    return true;
+                }
+            }
+            // NAT64 well-known prefix (`64:ff9b::/96`)
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+                let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+                if is_blocked_ipv4(v4) {
+                    return true;
+                }
+            }
+            // 6to4 (`2002::/16`) embeds IPv4 in segments 1..2; Teredo (`2001:0000::/32`); site-local (`fec0::/10`)
+            if segs[0] == 0x2002 {
+                let v4 = Ipv4Addr::from(((segs[1] as u32) << 16) | (segs[2] as u32));
+                if is_blocked_ipv4(v4) {
+                    return true;
+                }
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || is_ipv6_ula(v6)
                 || is_ipv6_link_local(v6)
+                || (segs[0] & 0xffc0) == 0xfec0 // site-local
+                || (segs[0] == 0x2001 && segs[1] == 0x0000) // Teredo
         }
     }
 }
@@ -346,6 +384,9 @@ fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
         || v4.is_broadcast()
         || v4.is_multicast()
         || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // RFC 6598 CGNAT 100.64.0.0/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // RFC 6890 IETF protocol assignments 192.0.0.0/24
+        || (o[0] == 198 && (o[1] & 0xfe) == 18) // RFC 2544 benchmarking 198.18.0.0/15
+        || o[0] >= 240 // RFC 1112 reserved 240.0.0.0/4
         || o[0] == 0 // 0.0.0.0/8
 }
 
@@ -420,6 +461,7 @@ pub fn html_to_markdown(html: &str) -> String {
                 continue;
             }
             let is_close = trimmed.starts_with('/');
+            let is_self_closing = !is_close && trimmed.ends_with('/');
             let inner = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
             let tag_name = inner
                 .split(|c: char| c.is_ascii_whitespace() || c == '/')
@@ -437,23 +479,33 @@ pub fn html_to_markdown(html: &str) -> String {
             if !is_close {
                 match tag_name.as_str() {
                     "script" => {
-                        skip_tag = Some("script");
+                        if !is_self_closing {
+                            skip_tag = Some("script");
+                        }
                         continue;
                     }
                     "style" => {
-                        skip_tag = Some("style");
+                        if !is_self_closing {
+                            skip_tag = Some("style");
+                        }
                         continue;
                     }
                     "noscript" => {
-                        skip_tag = Some("noscript");
+                        if !is_self_closing {
+                            skip_tag = Some("noscript");
+                        }
                         continue;
                     }
                     "svg" => {
-                        skip_tag = Some("svg");
+                        if !is_self_closing {
+                            skip_tag = Some("svg");
+                        }
                         continue;
                     }
                     "template" => {
-                        skip_tag = Some("template");
+                        if !is_self_closing {
+                            skip_tag = Some("template");
+                        }
                         continue;
                     }
                     "title" => {
@@ -593,6 +645,13 @@ pub fn html_to_markdown(html: &str) -> String {
         }
     }
 
+    if let Some(href) = active_link_href.take() {
+        let label = active_link_text.trim();
+        if !label.is_empty() {
+            out.push_str(&format!("[{label}]({href})"));
+        }
+    }
+
     let cleaned = normalize_markdown_lines(&out);
     let title = title_text.split_whitespace().collect::<Vec<_>>().join(" ");
     if !title.is_empty() && !cleaned.starts_with(&format!("# {title}")) {
@@ -662,7 +721,17 @@ fn normalize_markdown_lines(raw: &str) -> String {
 fn extract_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
     let lower = tag_inner.to_ascii_lowercase();
     let needle = format!("{attr_name}=");
-    let pos = lower.find(&needle)?;
+    let mut search_from = 0usize;
+    let pos = loop {
+        let off = lower[search_from..].find(&needle)?;
+        let candidate = search_from + off;
+        let boundary_ok = candidate == 0
+            || lower.as_bytes()[candidate - 1].is_ascii_whitespace();
+        if boundary_ok {
+            break candidate;
+        }
+        search_from = candidate + 1;
+    };
     let rest = tag_inner[pos + needle.len()..].trim_start();
     if let Some(quoted) = rest.strip_prefix('"') {
         let end = quoted.find('"')?;

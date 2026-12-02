@@ -41,9 +41,14 @@ struct AcpClientBridge {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pending: PendingClientRequests,
     next_req_id: Arc<AtomicU64>,
+    transport_closed: watch::Receiver<bool>,
 }
 
 impl AcpClientBridge {
+    fn is_closed(&self) -> bool {
+        *self.transport_closed.borrow()
+    }
+
     async fn request(
         &self,
         method: &str,
@@ -51,19 +56,22 @@ impl AcpClientBridge {
         timeout: Duration,
         mut cancel: Option<watch::Receiver<bool>>,
     ) -> Result<Value, ClientRpcError> {
-        if cancel.as_ref().is_some_and(|c| *c.borrow()) {
+        if self.is_closed() || cancel.as_ref().is_some_and(|c| *c.borrow()) {
             return Err(ClientRpcError::Cancelled);
         }
 
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(
-            req_id,
-            PendingClientRequest {
-                session_id: self.session_id.clone(),
-                tx,
-            },
-        );
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                req_id,
+                PendingClientRequest {
+                    session_id: self.session_id.clone(),
+                    tx,
+                },
+            );
 
         let req = json!({
             "jsonrpc": "2.0",
@@ -72,6 +80,20 @@ impl AcpClientBridge {
             "params": params,
         });
         write_json_line(&self.writer, &req);
+
+        let mut closed_rx = self.transport_closed.clone();
+        let wait_closed = async move {
+            if *closed_rx.borrow() {
+                return;
+            }
+            loop {
+                match closed_rx.changed().await {
+                    Ok(()) if *closed_rx.borrow() => return,
+                    Ok(()) => {}
+                    Err(_) => return,
+                }
+            }
+        };
 
         let wait_cancel = async {
             match cancel.as_mut() {
@@ -116,10 +138,14 @@ impl AcpClientBridge {
                 }
             }
             _ = wait_cancel => Err(ClientRpcError::Cancelled),
+            _ = wait_closed => Err(ClientRpcError::Cancelled),
         };
 
         if outcome.is_err() {
-            self.pending.lock().unwrap().remove(&req_id);
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id);
         }
         outcome
     }
@@ -135,11 +161,13 @@ pub(super) struct AcpHostFileSystem {
 }
 
 impl AcpHostFileSystem {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         session_id: String,
         writer: Arc<Mutex<Box<dyn Write + Send>>>,
         pending: PendingClientRequests,
         next_req_id: Arc<AtomicU64>,
+        transport_closed: watch::Receiver<bool>,
         read_enabled: bool,
         write_enabled: bool,
     ) -> Self {
@@ -149,6 +177,7 @@ impl AcpHostFileSystem {
                 writer,
                 pending,
                 next_req_id,
+                transport_closed,
             },
             read_enabled,
             write_enabled,
@@ -240,6 +269,7 @@ impl AcpTerminalRunner {
         writer: Arc<Mutex<Box<dyn Write + Send>>>,
         pending: PendingClientRequests,
         next_req_id: Arc<AtomicU64>,
+        transport_closed: watch::Receiver<bool>,
     ) -> Self {
         Self {
             bridge: AcpClientBridge {
@@ -247,6 +277,7 @@ impl AcpTerminalRunner {
                 writer,
                 pending,
                 next_req_id,
+                transport_closed,
             },
             cwd,
         }
@@ -388,9 +419,14 @@ impl CommandRunner for AcpTerminalRunner {
                     (out, summary)
                 }
                 Err(ClientRpcError::Cancelled) => {
-                    self.kill_terminal(&terminal_id).await;
-                    let out = self.fetch_output(&terminal_id).await;
-                    self.release_terminal(&terminal_id).await;
+                    let out = if self.bridge.is_closed() {
+                        String::new()
+                    } else {
+                        self.kill_terminal(&terminal_id).await;
+                        let out = self.fetch_output(&terminal_id).await;
+                        self.release_terminal(&terminal_id).await;
+                        out
+                    };
                     if let Some(cb) = &on_output
                         && !out.is_empty()
                     {
