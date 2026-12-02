@@ -1,8 +1,7 @@
 //! ACP slash command handlers, available command announcements, and prompt block parsing.
 
-use std::io::Write;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use base64::Engine as _;
@@ -14,14 +13,16 @@ use entropy::{
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
+use crate::stdio_writer::AsyncFrameWriter;
+
 use super::{
     AcpConfig, AcpSession, ActivePrompt, InternalEvent, JSONRPC_INTERNAL_ERROR,
     JSONRPC_INVALID_PARAMS, PendingClientRequests, apply_session_mode, emit_config_options_update,
     emit_session_update, emit_text_chunk, spawn_acp_turn, write_rpc_error, write_rpc_result,
 };
 
-pub(super) fn emit_available_commands(
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+pub(super) async fn emit_available_commands(
+    writer: &AsyncFrameWriter,
     session_id: &str,
     skills: &[Skill],
 ) {
@@ -61,7 +62,8 @@ pub(super) fn emit_available_commands(
             "sessionUpdate": "available_commands_update",
             "availableCommands": commands
         }),
-    );
+    )
+    .await;
 }
 
 /// Expands a `/skill_name [args]` invocation into its full prompt if `trimmed` matches a
@@ -93,7 +95,7 @@ pub(super) async fn try_handle_acp_slash_command(
     req_id: Value,
     trimmed: &str,
     cfg: &AcpConfig,
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: &AsyncFrameWriter,
     pending_client_reqs: &PendingClientRequests,
     next_client_req_id: &Arc<AtomicU64>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
@@ -113,7 +115,8 @@ pub(super) async fn try_handle_acp_slash_command(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     &format!("mode `{cmd}` is disabled by CLI restrictions"),
-                );
+                )
+                .await;
                 return true;
             }
             emit_session_update(
@@ -123,21 +126,23 @@ pub(super) async fn try_handle_acp_slash_command(
                     "sessionUpdate": "current_mode_update",
                     "currentModeId": sess.mode
                 }),
-            );
-            emit_config_options_update(writer, session_id, sess);
+            )
+            .await;
+            emit_config_options_update(writer, session_id, sess).await;
             emit_text_chunk(
                 writer,
                 session_id,
                 "agent_message_chunk",
                 &format!("Switched mode to `{}`.", sess.mode),
-            );
-            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+            )
+            .await;
+            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
             true
         }
         "context" | "ctx" => {
             let report = format_acp_context_breakdown(sess);
-            emit_text_chunk(writer, session_id, "agent_message_chunk", &report);
-            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+            emit_text_chunk(writer, session_id, "agent_message_chunk", &report).await;
+            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
             true
         }
         "undo" => {
@@ -148,8 +153,9 @@ pub(super) async fn try_handle_acp_slash_command(
                     session_id,
                     "agent_message_chunk",
                     "No turn checkpoints available to undo in this session.",
-                );
-                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                )
+                .await;
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             };
             match ckpt.restore_with_redo() {
@@ -165,8 +171,8 @@ pub(super) async fn try_handle_acp_slash_command(
                         report.removed.len(),
                         checkpoints.len()
                     );
-                    emit_text_chunk(writer, session_id, "agent_message_chunk", &msg);
-                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                    emit_text_chunk(writer, session_id, "agent_message_chunk", &msg).await;
+                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 }
                 Err(e) => {
                     write_rpc_error(
@@ -174,7 +180,8 @@ pub(super) async fn try_handle_acp_slash_command(
                         Some(req_id),
                         JSONRPC_INTERNAL_ERROR,
                         &format!("undo failed: {e:#}"),
-                    );
+                    )
+                    .await;
                 }
             }
             true
@@ -186,8 +193,9 @@ pub(super) async fn try_handle_acp_slash_command(
                     session_id,
                     "agent_message_chunk",
                     "No undone turn checkpoints available to redo in this session.",
-                );
-                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                )
+                .await;
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             };
             match redo.restore_with_redo() {
@@ -204,8 +212,8 @@ pub(super) async fn try_handle_acp_slash_command(
                         report.removed.len(),
                         checkpoints.len()
                     );
-                    emit_text_chunk(writer, session_id, "agent_message_chunk", &msg);
-                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                    emit_text_chunk(writer, session_id, "agent_message_chunk", &msg).await;
+                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 }
                 Err(e) => {
                     sess.redo_checkpoints.push(redo);
@@ -214,7 +222,8 @@ pub(super) async fn try_handle_acp_slash_command(
                         Some(req_id),
                         JSONRPC_INTERNAL_ERROR,
                         &format!("redo failed: {e:#}"),
-                    );
+                    )
+                    .await;
                 }
             }
             true
@@ -226,8 +235,9 @@ pub(super) async fn try_handle_acp_slash_command(
                     session_id,
                     "agent_message_chunk",
                     "Nothing to continue yet in this session.",
-                );
-                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                )
+                .await;
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             }
             if !sess.connection.is_ready() {
@@ -236,7 +246,8 @@ pub(super) async fn try_handle_acp_slash_command(
                     Some(req_id),
                     JSONRPC_INTERNAL_ERROR,
                     "No model configured.",
-                );
+                )
+                .await;
                 return true;
             }
             spawn_acp_turn(
@@ -249,7 +260,8 @@ pub(super) async fn try_handle_acp_slash_command(
                 pending_client_reqs,
                 next_client_req_id,
                 internal_tx,
-            );
+            )
+            .await;
             true
         }
         "compact" => {
@@ -259,7 +271,8 @@ pub(super) async fn try_handle_acp_slash_command(
                     Some(req_id),
                     JSONRPC_INTERNAL_ERROR,
                     "No model configured.",
-                );
+                )
+                .await;
                 return true;
             }
             let cancelled = Arc::new(AtomicBool::new(false));
@@ -320,7 +333,8 @@ pub(super) async fn try_handle_acp_slash_command(
                             &sid,
                             "agent_message_chunk",
                             "Compacted earlier turns into a summary checkpoint.",
-                        );
+                        )
+                        .await;
                         ("end_turn", None, Some(chat_clone))
                     }
                     Some(Ok(None)) => {
@@ -329,7 +343,8 @@ pub(super) async fn try_handle_acp_slash_command(
                             &sid,
                             "agent_message_chunk",
                             "Conversation is already compact enough.",
-                        );
+                        )
+                        .await;
                         ("end_turn", None, Some(chat_clone))
                     }
                     Some(Err(e)) => ("end_turn", Some(format!("Compaction failed: {e:#}")), None),
@@ -352,7 +367,8 @@ pub(super) async fn try_handle_acp_slash_command(
                     Some(req_id),
                     JSONRPC_INTERNAL_ERROR,
                     "No model configured.",
-                );
+                )
+                .await;
                 return true;
             }
             let cancelled = Arc::new(AtomicBool::new(false));
@@ -470,7 +486,7 @@ pub(super) async fn try_handle_acp_slash_command(
                         .messages
                         .push(json!({ "role": "assistant", "content": out }));
                     let _ = store.save(&mut chat_clone);
-                    emit_text_chunk(&writer, &sid, "agent_message_chunk", &out);
+                    emit_text_chunk(&writer, &sid, "agent_message_chunk", &out).await;
                     ("end_turn", None, Some(chat_clone))
                 };
                 let req_id = panic_guard.req_id.take().unwrap_or(req_id);
@@ -503,8 +519,8 @@ pub(super) async fn try_handle_acp_slash_command(
                 lines.push("Use `/apply-patch [id] [--3way]` or `/discard-patch [id]`.".into());
                 lines.join("\n")
             };
-            emit_text_chunk(writer, session_id, "agent_message_chunk", &msg);
-            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+            emit_text_chunk(writer, session_id, "agent_message_chunk", &msg).await;
+            write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
             true
         }
         "apply-patch" => {
@@ -525,15 +541,16 @@ pub(super) async fn try_handle_acp_slash_command(
                     session_id,
                     "agent_message_chunk",
                     "No matching worktree patch found in this session. Run `/patches` to list available patches.",
-                );
-                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                )
+                .await;
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             };
             match git::apply_patch_file_with_options(&sess.cwd, &chosen.patch_path, three_way).await
             {
                 Ok(summary) => {
-                    emit_text_chunk(writer, session_id, "agent_message_chunk", &summary);
-                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                    emit_text_chunk(writer, session_id, "agent_message_chunk", &summary).await;
+                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 }
                 Err(e) => {
                     write_rpc_error(
@@ -541,7 +558,8 @@ pub(super) async fn try_handle_acp_slash_command(
                         Some(req_id),
                         JSONRPC_INTERNAL_ERROR,
                         &format!("{e:#}"),
-                    );
+                    )
+                    .await;
                 }
             }
             true
@@ -554,8 +572,9 @@ pub(super) async fn try_handle_acp_slash_command(
                     session_id,
                     "agent_message_chunk",
                     "No matching worktree patch found in this session.",
-                );
-                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                )
+                .await;
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             };
             match discard_worktree_patch(&chosen.patch_path) {
@@ -568,8 +587,8 @@ pub(super) async fn try_handle_acp_slash_command(
                             chosen.subagent_id
                         )
                     };
-                    emit_text_chunk(writer, session_id, "agent_message_chunk", &msg);
-                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" }));
+                    emit_text_chunk(writer, session_id, "agent_message_chunk", &msg).await;
+                    write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 }
                 Err(e) => {
                     write_rpc_error(
@@ -577,7 +596,8 @@ pub(super) async fn try_handle_acp_slash_command(
                         Some(req_id),
                         JSONRPC_INTERNAL_ERROR,
                         &format!("{e:#}"),
-                    );
+                    )
+                    .await;
                 }
             }
             true

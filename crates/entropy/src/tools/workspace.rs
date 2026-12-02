@@ -227,14 +227,85 @@ pub struct PostEditChecker {
     pub timeout: Duration,
 }
 
-/// The folders the agent works in, and how it may use them.
-pub struct Workspace {
+/// Cloneable path-containment and display helper shared with `spawn_blocking` filesystem tasks.
+#[derive(Clone)]
+struct PathResolver {
     /// With symlinks resolved; the first is the main folder.
     folders: Vec<WorkspaceFolder>,
-    /// Pluggable shell runner; `None` when commands are off.
-    runner: Option<Arc<dyn CommandRunner>>,
     /// Optional virtual-path mapper (e.g. Linux VM `/workspace` → host path).
     path_mapper: Option<Arc<dyn PathMapper>>,
+    /// Extra canonical file paths explicitly allowed for read-only access outside workspace
+    /// folders (e.g. global `SKILL.md` files advertised via progressive disclosure).
+    allowed_read_files: HashSet<PathBuf>,
+}
+
+impl PathResolver {
+    fn main(&self) -> &Path {
+        &self.folders[0].path
+    }
+
+    /// `path` (relative to the main folder unless absolute) with symlinks resolved, if the
+    /// project lets the agent use it so.
+    fn resolve(&self, path: &str, access: Access) -> Result<PathBuf, String> {
+        let path = path.trim();
+        if path.is_empty() {
+            return Err("no path given".into());
+        }
+        let mapped = self
+            .path_mapper
+            .as_ref()
+            .and_then(|m| m.to_host(Path::new(path)));
+        let path = match mapped {
+            Some(host) => host,
+            None => path.strip_prefix("~/").map_or_else(
+                || PathBuf::from(path),
+                |rest| {
+                    directories::BaseDirs::new()
+                        .map_or(PathBuf::from(path), |d| d.home_dir().join(rest))
+                },
+            ),
+        };
+        let joined = if path.is_absolute() {
+            path
+        } else {
+            self.main().join(path)
+        };
+        let real =
+            real_path(&joined).ok_or_else(|| format!("{}: can't resolve it", joined.display()))?;
+        if access == Access::Read
+            && (is_offloaded_output_file(&real) || self.allowed_read_files.contains(&real))
+        {
+            return Ok(real);
+        }
+        let folder = self
+            .folders
+            .iter()
+            .filter(|f| real.starts_with(&f.path))
+            .max_by_key(|f| f.path.as_os_str().len())
+            .ok_or_else(|| format!("{} is outside the project's folders", real.display()))?;
+        if access == Access::Write && !folder.writable {
+            return Err(format!(
+                "{} is in a read-only folder of this project",
+                real.display()
+            ));
+        }
+        Ok(real)
+    }
+
+    fn show(&self, path: &Path) -> String {
+        match path.strip_prefix(self.main()) {
+            Ok(rest) if rest.as_os_str().is_empty() => ".".into(),
+            Ok(rest) => rest.display().to_string().replace('\\', "/"),
+            Err(_) => path.display().to_string(),
+        }
+    }
+}
+
+/// The folders the agent works in, and how it may use them.
+pub struct Workspace {
+    resolver: Arc<PathResolver>,
+    /// Pluggable shell runner; `None` when commands are off.
+    runner: Option<Arc<dyn CommandRunner>>,
     /// Optional host-delegated text filesystem (e.g. ACP `fs/read_text_file` & `fs/write_text_file`).
     host_fs: Option<Arc<dyn HostFileSystem>>,
     /// Optional per-turn file checkpoint recorder for `/undo` and turn rewind.
@@ -245,9 +316,6 @@ pub struct Workspace {
     lsp: Option<Arc<crate::lsp::LspManager>>,
     /// Session file-read tracker guarding against clobbering externally modified files.
     read_tracker: Arc<FileReadTracker>,
-    /// Extra canonical file paths explicitly allowed for read-only access outside workspace
-    /// folders (e.g. global `SKILL.md` files advertised via progressive disclosure).
-    allowed_read_files: HashSet<PathBuf>,
     /// Managed background shell processes started via `bash(background: true)`.
     background_processes: Arc<BackgroundProcessManager>,
     edits: bool,
@@ -278,15 +346,17 @@ impl Workspace {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Self {
-            folders,
+            resolver: Arc::new(PathResolver {
+                folders,
+                path_mapper: None,
+                allowed_read_files: HashSet::new(),
+            }),
             runner,
-            path_mapper: None,
             host_fs: None,
             checkpoint: None,
             post_edit_check: None,
             lsp: None,
             read_tracker: Arc::new(FileReadTracker::new()),
-            allowed_read_files: HashSet::new(),
             background_processes: Arc::new(BackgroundProcessManager::new()),
             edits,
         })
@@ -303,12 +373,13 @@ impl Workspace {
     /// (such as global `SKILL.md` files). Never grants write access or adds them to `glob`/`grep`.
     pub fn with_allowed_read_files(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
         let home_dir = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+        let allowed = &mut Arc::make_mut(&mut self.resolver).allowed_read_files;
         for p in paths {
             if let Ok(canon) = std::fs::canonicalize(&p)
                 && canon.is_file()
                 && !crate::sandbox::is_sensitive_path(&canon, home_dir.as_deref())
             {
-                self.allowed_read_files.insert(canon);
+                allowed.insert(canon);
             }
         }
         self
@@ -328,14 +399,14 @@ impl Workspace {
     /// Refreshes tracked file stamps from disk for `raw_paths` (call after `post-edit` auto-formatters).
     pub fn refresh_tracked_paths(&self, raw_paths: &[String]) {
         for raw in raw_paths {
-            if let Ok(resolved) = self.resolve(raw, Access::Read) {
+            if let Ok(resolved) = self.resolver.resolve(raw, Access::Read) {
                 self.read_tracker.refresh_from_disk(&resolved);
             }
         }
     }
 
     pub fn with_path_mapper(mut self, mapper: Arc<dyn PathMapper>) -> Self {
-        self.path_mapper = Some(mapper);
+        Arc::make_mut(&mut self.resolver).path_mapper = Some(mapper);
         self
     }
 
@@ -368,7 +439,7 @@ impl Workspace {
     }
 
     pub fn main(&self) -> &Path {
-        &self.folders[0].path
+        self.resolver.main()
     }
 
     /// The tools to offer the model, in OpenAI function-calling format.
@@ -557,8 +628,8 @@ impl Workspace {
         let read_budget = max_inline_chars.unwrap_or(MAX_RESULT);
         let result = match name {
             "read" => self.read(&args, read_budget, cancel.clone()).await,
-            "glob" => self.glob(&args),
-            "grep" => self.grep(&args),
+            "glob" => self.glob(&args).await,
+            "grep" => self.grep(&args, cancel.clone()).await,
             "lsp" if self.lsp.is_some() => self.lsp_query(&args, read_budget, cancel.clone()).await,
             "write" if self.edits => self.write(&args).await,
             "edit" if self.edits => self.edit(&args).await,
@@ -602,10 +673,16 @@ impl Workspace {
         let mut combined = String::new();
 
         if let Some(lsp) = &self.lsp {
-            let resolved: Vec<PathBuf> = paths
-                .iter()
-                .filter_map(|raw| self.resolve(raw, Access::Read).ok())
-                .collect();
+            let resolver = Arc::clone(&self.resolver);
+            let raw_paths = paths.to_vec();
+            let resolved: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
+                raw_paths
+                    .iter()
+                    .filter_map(|raw| resolver.resolve(raw, Access::Read).ok())
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
             if let Some(lsp_diag) = lsp.diagnostics_for_paths(&resolved, cancel.clone()).await {
                 combined.push_str(&lsp_diag);
             }
@@ -642,49 +719,16 @@ impl Workspace {
         self.run_post_edit_check_batch(&[raw_path.to_string()], cancel).await
     }
 
-    /// `path` (relative to the main folder unless absolute) with symlinks resolved, if the
-    /// project lets the agent use it so.
-    fn resolve(&self, path: &str, access: Access) -> Result<PathBuf, String> {
-        let path = path.trim();
-        if path.is_empty() {
-            return Err("no path given".into());
-        }
-        let mapped = self
-            .path_mapper
-            .as_ref()
-            .and_then(|m| m.to_host(Path::new(path)));
-        let path = match mapped {
-            Some(host) => host,
-            None => path.strip_prefix("~/").map_or_else(
-                || PathBuf::from(path),
-                |rest| directories::BaseDirs::new().map_or(PathBuf::from(path), |d| d.home_dir().join(rest)),
-            ),
-        };
-        let joined = if path.is_absolute() { path } else { self.main().join(path) };
-        let real = real_path(&joined).ok_or_else(|| format!("{}: can't resolve it", joined.display()))?;
-        if access == Access::Read
-            && (is_offloaded_output_file(&real) || self.allowed_read_files.contains(&real))
-        {
-            return Ok(real);
-        }
-        let folder = self
-            .folders
-            .iter()
-            .filter(|f| real.starts_with(&f.path))
-            .max_by_key(|f| f.path.as_os_str().len())
-            .ok_or_else(|| format!("{} is outside the project's folders", real.display()))?;
-        if access == Access::Write && !folder.writable {
-            return Err(format!("{} is in a read-only folder of this project", real.display()));
-        }
-        Ok(real)
-    }
-
-    fn show(&self, path: &Path) -> String {
-        match path.strip_prefix(self.main()) {
-            Ok(rest) if rest.as_os_str().is_empty() => ".".into(),
-            Ok(rest) => rest.display().to_string().replace('\\', "/"),
-            Err(_) => path.display().to_string(),
-        }
+    async fn resolve_async(&self, raw_path: &str, access: Access) -> Result<(PathBuf, String), String> {
+        let resolver = Arc::clone(&self.resolver);
+        let raw = raw_path.to_string();
+        tokio::task::spawn_blocking(move || {
+            let path = resolver.resolve(&raw, access)?;
+            let shown = resolver.show(&path);
+            Ok((path, shown))
+        })
+        .await
+        .map_err(|e| format!("path resolution task failed: {e}"))?
     }
 
     async fn read(
@@ -693,11 +737,23 @@ impl Workspace {
         byte_budget: usize,
         cancel: watch::Receiver<bool>,
     ) -> Result<String, String> {
-        let path = self.resolve(str_arg(args, "path")?, Access::Read)?;
-        if path.is_dir() {
-            return self.list(&path);
+        let raw_path = str_arg(args, "path")?.to_string();
+        let resolver = Arc::clone(&self.resolver);
+        let (path, shown, dir_listing) = tokio::task::spawn_blocking(move || {
+            let path = resolver.resolve(&raw_path, Access::Read)?;
+            let shown = resolver.show(&path);
+            if path.is_dir() {
+                let listing = list_dir(&resolver, &path)?;
+                Ok::<_, String>((path, shown, Some(listing)))
+            } else {
+                Ok((path, shown, None))
+            }
+        })
+        .await
+        .map_err(|e| format!("read task failed: {e}"))??;
+        if let Some(listing) = dir_listing {
+            return Ok(listing);
         }
-        let shown = self.show(&path);
         let bytes = if let Some(host_fs) = &self.host_fs
             && !is_likely_image_path(&path)
             && !is_offloaded_output_file(&path)
@@ -714,23 +770,11 @@ impl Workspace {
             }
             text.into_bytes()
         } else {
-            let file = std::fs::File::open(&path).map_err(|e| format!("{shown}: {e}"))?;
-            let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
-            if !meta.is_file() {
-                return Err(format!("{shown} is not a regular file"));
-            }
-            if meta.len() > MAX_READ_FILE {
-                return Err(format!("{shown} is too large to read ({} bytes)", meta.len()));
-            }
-            let mut bytes = Vec::with_capacity(meta.len().min(MAX_READ_FILE) as usize);
-            use std::io::Read as _;
-            file.take(MAX_READ_FILE + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| format!("{shown}: {e}"))?;
-            if (bytes.len() as u64) > MAX_READ_FILE {
-                return Err(format!("{shown} is too large to read (>{MAX_READ_FILE} bytes)"));
-            }
-            bytes
+            let read_path = path.clone();
+            let read_shown = shown.clone();
+            tokio::task::spawn_blocking(move || read_bounded_file_bytes(&read_path, &read_shown))
+                .await
+                .map_err(|e| format!("read task failed: {e}"))??
         };
         if let Some(mime) = crate::attachments::detect_mime(&bytes) {
             if bytes.len() > crate::attachments::MAX_IMAGE_BYTES {
@@ -889,80 +933,51 @@ impl Workspace {
         Ok(out)
     }
 
-    fn list(&self, dir: &Path) -> Result<String, String> {
-        let mut entries: Vec<String> = std::fs::read_dir(dir)
-            .map_err(|e| format!("{}: {e}", self.show(dir)))?
-            .flatten()
-            .map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if e.file_type().is_ok_and(|t| t.is_dir()) { format!("{name}/") } else { name }
-            })
-            .collect();
-        entries.sort();
-        let total = entries.len();
-        entries.truncate(MAX_LISTED);
-        let mut out = format!("{}/ ({total} entries)\n{}\n", self.show(dir), entries.join("\n"));
-        if total > MAX_LISTED {
-            out.push_str(&format!("({} more not shown)\n", total - MAX_LISTED));
-        }
-        Ok(out)
-    }
-
-    fn walk(&self, root: &Path, include: Option<&str>) -> Result<impl Iterator<Item = PathBuf>, String> {
-        let mut builder = ignore::WalkBuilder::new(root);
-        builder
-            .hidden(false)
-            .require_git(false)
-            .filter_entry(|e| e.file_name() != ".git");
-        // Build the include glob matcher separately instead of passing it to `builder.overrides(...)`:
-        // in the `ignore` crate, positive `OverrideBuilder` rules take precedence over `.gitignore`
-        // and would otherwise un-ignore `target/`, `node_modules/`, etc. on patterns like `*`.
-        let matcher = match include {
-            Some(pattern) => {
-                let mut overrides = ignore::overrides::OverrideBuilder::new(root);
-                overrides
-                    .add(pattern)
-                    .map_err(|e| format!("bad pattern {pattern}: {e}"))?;
-                Some(overrides.build().map_err(|e| e.to_string())?)
+    async fn glob(&self, args: &Value) -> Result<String, String> {
+        let pattern = str_arg(args, "pattern")?.to_string();
+        let raw_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or(".")
+            .to_string();
+        let resolver = Arc::clone(&self.resolver);
+        tokio::task::spawn_blocking(move || {
+            let root = resolver.resolve(&raw_path, Access::Read)?;
+            let mut found: Vec<String> = walk_files(&root, Some(&pattern))?
+                .map(|p| resolver.show(&p))
+                .collect();
+            found.sort();
+            if found.is_empty() {
+                return Ok(format!("No files match {pattern}."));
             }
-            None => None,
-        };
-        let root_owned = root.to_path_buf();
-        Ok(builder
-            .build()
-            .flatten()
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .map(|e| e.into_path())
-            .filter(move |path| match &matcher {
-                Some(m) => {
-                    let rel = path.strip_prefix(&root_owned).unwrap_or(path);
-                    m.matched(rel, false).is_whitelist()
-                }
-                None => true,
-            }))
+            let total = found.len();
+            found.truncate(MAX_MATCHES);
+            let mut out = found.join("\n") + "\n";
+            if total > MAX_MATCHES {
+                out.push_str(&format!("({} more; narrow the pattern)\n", total - MAX_MATCHES));
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| format!("glob task failed: {e}"))?
     }
 
-    fn glob(&self, args: &Value) -> Result<String, String> {
-        let pattern = str_arg(args, "pattern")?;
-        let root = self.resolve(args.get("path").and_then(Value::as_str).unwrap_or("."), Access::Read)?;
-        let mut found: Vec<String> = self.walk(&root, Some(pattern))?.map(|p| self.show(&p)).collect();
-        found.sort();
-        if found.is_empty() {
-            return Ok(format!("No files match {pattern}."));
-        }
-        let total = found.len();
-        found.truncate(MAX_MATCHES);
-        let mut out = found.join("\n") + "\n";
-        if total > MAX_MATCHES {
-            out.push_str(&format!("({} more; narrow the pattern)\n", total - MAX_MATCHES));
-        }
-        Ok(out)
-    }
-
-    fn grep(&self, args: &Value) -> Result<String, String> {
-        let pattern = str_arg(args, "pattern")?;
-        let regex = regex::Regex::new(pattern).map_err(|e| format!("bad regular expression: {e}"))?;
-        let root = self.resolve(args.get("path").and_then(Value::as_str).unwrap_or("."), Access::Read)?;
+    async fn grep(
+        &self,
+        args: &Value,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<String, String> {
+        let pattern = str_arg(args, "pattern")?.to_string();
+        let regex = regex::Regex::new(&pattern).map_err(|e| format!("bad regular expression: {e}"))?;
+        let raw_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or(".")
+            .to_string();
+        let include = args
+            .get("include")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let context = args
             .get("context")
             .and_then(Value::as_u64)
@@ -972,17 +987,70 @@ impl Workspace {
             .get("files_only")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let mut files: Vec<PathBuf> = if root.is_file() {
-            vec![root.clone()]
-        } else {
-            self.walk(&root, args.get("include").and_then(Value::as_str))?.collect()
-        };
-        files.sort();
+        let resolver = Arc::clone(&self.resolver);
 
-        if files_only {
-            let mut matched_files: Vec<(String, usize)> = Vec::new();
-            let mut has_more_files = false;
-            for file in files {
+        tokio::task::spawn_blocking(move || {
+            let root = resolver.resolve(&raw_path, Access::Read)?;
+            let mut files: Vec<PathBuf> = if root.is_file() {
+                vec![root.clone()]
+            } else {
+                walk_files(&root, include.as_deref())?.collect()
+            };
+            files.sort();
+
+            if files_only {
+                let mut matched_files: Vec<(String, usize)> = Vec::new();
+                let mut has_more_files = false;
+                for file in files {
+                    if *cancel.borrow() {
+                        break;
+                    }
+                    if std::fs::metadata(&file).map_or(true, |m| m.len() > MAX_SEARCHED_FILE) {
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(&file) else { continue };
+                    if bytes[..bytes.len().min(8000)].contains(&0) {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&bytes);
+                    if matched_files.len() >= MAX_MATCHES {
+                        if text.lines().any(|line| regex.is_match(line)) {
+                            has_more_files = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    let count = text
+                        .lines()
+                        .filter(|line| regex.is_match(line))
+                        .count();
+                    if count > 0 {
+                        matched_files.push((resolver.show(&file), count));
+                    }
+                }
+                if matched_files.is_empty() {
+                    return Ok(format!("No matches for {pattern}."));
+                }
+                let mut out = String::new();
+                for (shown, count) in matched_files {
+                    out.push_str(&format!(
+                        "{shown} ({count} match{})\n",
+                        if count == 1 { "" } else { "es" }
+                    ));
+                }
+                if has_more_files {
+                    out.push_str("(more matching files; narrow the search)\n");
+                }
+                return Ok(out);
+            }
+
+            let mut out = String::new();
+            let mut matches = 0usize;
+            let mut has_more = false;
+            'files: for file in files {
+                if *cancel.borrow() {
+                    break;
+                }
                 if std::fs::metadata(&file).map_or(true, |m| m.len() > MAX_SEARCHED_FILE) {
                     continue;
                 }
@@ -991,123 +1059,83 @@ impl Workspace {
                     continue;
                 }
                 let text = String::from_utf8_lossy(&bytes);
-                if matched_files.len() >= MAX_MATCHES {
-                    if text.lines().any(|line| regex.is_match(line)) {
-                        has_more_files = true;
-                        break;
-                    }
-                    continue;
-                }
-                let count = text
-                    .lines()
-                    .filter(|line| regex.is_match(line))
-                    .count();
-                if count > 0 {
-                    matched_files.push((self.show(&file), count));
-                }
-            }
-            if matched_files.is_empty() {
-                return Ok(format!("No matches for {pattern}."));
-            }
-            let mut out = String::new();
-            for (shown, count) in matched_files {
-                out.push_str(&format!(
-                    "{shown} ({count} match{})\n",
-                    if count == 1 { "" } else { "es" }
-                ));
-            }
-            if has_more_files {
-                out.push_str("(more matching files; narrow the search)\n");
-            }
-            return Ok(out);
-        }
-
-        let mut out = String::new();
-        let mut matches = 0usize;
-        let mut has_more = false;
-        'files: for file in files {
-            if std::fs::metadata(&file).map_or(true, |m| m.len() > MAX_SEARCHED_FILE) {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&file) else { continue };
-            if bytes[..bytes.len().min(8000)].contains(&0) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            if context == 0 {
-                let mut shown: Option<String> = None;
-                for (i, line) in text.lines().enumerate() {
-                    if regex.is_match(line) {
-                        if matches >= MAX_MATCHES {
-                            has_more = true;
-                            break 'files;
-                        }
-                        matches += 1;
-                        let s = shown.get_or_insert_with(|| self.show(&file));
-                        out.push_str(&format!(
-                            "{s}:{}: {}\n",
-                            i + 1,
-                            clip_inline(line.trim(), 300)
-                        ));
-                    }
-                }
-            } else {
-                // Fast check: skip collecting `Vec<&str>` for files with zero matches.
-                let mut hit_indices: Vec<usize> = Vec::new();
-                for (i, line) in text.lines().enumerate() {
-                    if regex.is_match(line) {
-                        if matches >= MAX_MATCHES {
-                            has_more = true;
-                            break;
-                        }
-                        matches += 1;
-                        hit_indices.push(i);
-                    }
-                }
-                if !hit_indices.is_empty() {
-                    let lines: Vec<&str> = text.lines().collect();
-                    // Merge overlapping/adjacent `[idx - context, idx + context]` hunks cleanly.
-                    let mut hunks: Vec<(usize, usize)> = Vec::new();
-                    for &idx in &hit_indices {
-                        let start = idx.saturating_sub(context);
-                        let end = (idx + context).min(lines.len() - 1);
-                        if let Some(last) = hunks.last_mut()
-                            && start <= last.1 + 1
-                        {
-                            last.1 = last.1.max(end);
-                        } else {
-                            hunks.push((start, end));
-                        }
-                    }
-                    let shown = self.show(&file);
-                    for (hunk_idx, (start, end)) in hunks.into_iter().enumerate() {
-                        if hunk_idx > 0 {
-                            out.push_str("--\n");
-                        }
-                        for (offset, line) in lines[start..=end].iter().enumerate() {
-                            let line_idx = start + offset;
-                            let is_match = hit_indices.binary_search(&line_idx).is_ok();
-                            let sep = if is_match { ':' } else { '-' };
+                if context == 0 {
+                    let mut shown: Option<String> = None;
+                    for (i, line) in text.lines().enumerate() {
+                        if regex.is_match(line) {
+                            if matches >= MAX_MATCHES {
+                                has_more = true;
+                                break 'files;
+                            }
+                            matches += 1;
+                            let s = shown.get_or_insert_with(|| resolver.show(&file));
                             out.push_str(&format!(
-                                "{shown}:{}{sep} {}\n",
-                                line_idx + 1,
+                                "{s}:{}: {}\n",
+                                i + 1,
                                 clip_inline(line.trim(), 300)
                             ));
                         }
                     }
-                }
-                if has_more {
-                    break 'files;
+                } else {
+                    // Fast check: skip collecting `Vec<&str>` for files with zero matches.
+                    let mut hit_indices: Vec<usize> = Vec::new();
+                    for (i, line) in text.lines().enumerate() {
+                        if regex.is_match(line) {
+                            if matches >= MAX_MATCHES {
+                                has_more = true;
+                                break;
+                            }
+                            matches += 1;
+                            hit_indices.push(i);
+                        }
+                    }
+                    if !hit_indices.is_empty() {
+                        let lines: Vec<&str> = text.lines().collect();
+                        // Merge overlapping/adjacent `[idx - context, idx + context]` hunks cleanly.
+                        let mut hunks: Vec<(usize, usize)> = Vec::new();
+                        for &idx in &hit_indices {
+                            let start = idx.saturating_sub(context);
+                            let end = (idx + context).min(lines.len() - 1);
+                            if let Some(last) = hunks.last_mut()
+                                && start <= last.1 + 1
+                            {
+                                last.1 = last.1.max(end);
+                            } else {
+                                hunks.push((start, end));
+                            }
+                        }
+                        let shown = resolver.show(&file);
+                        for (hunk_idx, (start, end)) in hunks.into_iter().enumerate() {
+                            if hunk_idx > 0 {
+                                out.push_str("--\n");
+                            }
+                            for (offset, line) in lines[start..=end].iter().enumerate() {
+                                let line_idx = start + offset;
+                                let is_match = hit_indices.binary_search(&line_idx).is_ok();
+                                let sep = if is_match { ':' } else { '-' };
+                                out.push_str(&format!(
+                                    "{shown}:{}{sep} {}\n",
+                                    line_idx + 1,
+                                    clip_inline(line.trim(), 300)
+                                ));
+                            }
+                        }
+                    }
+                    if has_more {
+                        break 'files;
+                    }
                 }
             }
-        }
-        if matches == 0 {
-            return Ok(format!("No matches for {pattern}."));
-        }
-        if has_more {
-            out.push_str("(more matches; narrow the search)\n");
-        }
-        Ok(out)
+            if matches == 0 {
+                return Ok(format!("No matches for {pattern}."));
+            }
+            if has_more {
+                out.push_str("(more matches; narrow the search)\n");
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| format!("grep task failed: {e}"))?
     }
 
     async fn lsp_query(
@@ -1121,11 +1149,13 @@ impl Workspace {
             .as_ref()
             .ok_or_else(|| "no LSP server is configured for this workspace".to_string())?;
         let op = str_arg(args, "op")?.trim().to_ascii_lowercase();
-        let path = self.resolve(str_arg(args, "path")?, Access::Read)?;
-        if path.is_dir() {
-            return Err(format!("{} is a directory; pass a source file path", self.show(&path)));
+        let (path, shown) = self.resolve_async(str_arg(args, "path")?, Access::Read).await?;
+        let is_dir = tokio::fs::metadata(&path)
+            .await
+            .is_ok_and(|m| m.is_dir());
+        if is_dir {
+            return Err(format!("{shown} is a directory; pass a source file path"));
         }
-        let shown = self.show(&path);
 
         if matches!(op.as_str(), "symbols" | "outline") {
             return match lsp.document_symbols(&path, cancel).await {
@@ -1147,14 +1177,23 @@ impl Workspace {
             ));
         }
 
-        let meta = std::fs::metadata(&path).map_err(|e| format!("{shown}: {e}"))?;
-        if !meta.is_file() {
-            return Err(format!("{shown} is not a regular file"));
-        }
-        if meta.len() > MAX_READ_FILE {
-            return Err(format!("{shown} is too large to inspect ({} bytes)", meta.len()));
-        }
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?;
+        let read_path = path.clone();
+        let read_shown = shown.clone();
+        let text = tokio::task::spawn_blocking(move || {
+            let meta = std::fs::metadata(&read_path).map_err(|e| format!("{read_shown}: {e}"))?;
+            if !meta.is_file() {
+                return Err(format!("{read_shown} is not a regular file"));
+            }
+            if meta.len() > MAX_READ_FILE {
+                return Err(format!(
+                    "{read_shown} is too large to inspect ({} bytes)",
+                    meta.len()
+                ));
+            }
+            std::fs::read_to_string(&read_path).map_err(|e| format!("{read_shown}: {e}"))
+        })
+        .await
+        .map_err(|e| format!("lsp read task failed: {e}"))??;
         let line = args.get("line").and_then(Value::as_u64).map(|n| n as u32);
         let col = args.get("col").and_then(Value::as_u64).map(|n| n as u32);
         let symbol = args.get("symbol").and_then(Value::as_str);
@@ -1164,22 +1203,32 @@ impl Workspace {
         match op.as_str() {
             "definition" | "def" => match lsp.definition(&path, resolved_line, resolved_col, cancel).await {
                 Some(locs) => {
-                    let body = crate::lsp::format_lsp_locations(self.main(), &locs, byte_budget);
+                    let loc_count = locs.len();
+                    let root = self.main().to_path_buf();
+                    let body = tokio::task::spawn_blocking(move || {
+                        crate::lsp::format_lsp_locations(&root, &locs, byte_budget)
+                    })
+                    .await
+                    .unwrap_or_default();
                     Ok(format!(
-                        "[{shown}:{resolved_line}:{resolved_col} — definition ({} location{})]\n{body}",
-                        locs.len(),
-                        if locs.len() == 1 { "" } else { "s" }
+                        "[{shown}:{resolved_line}:{resolved_col} — definition ({loc_count} location{})]\n{body}",
+                        if loc_count == 1 { "" } else { "s" }
                     ))
                 }
                 None => Ok(format!("No definition found at {shown}:{resolved_line}:{resolved_col}.")),
             },
             "references" | "refs" => match lsp.references(&path, resolved_line, resolved_col, true, cancel).await {
                 Some(locs) => {
-                    let body = crate::lsp::format_lsp_locations(self.main(), &locs, byte_budget);
+                    let loc_count = locs.len();
+                    let root = self.main().to_path_buf();
+                    let body = tokio::task::spawn_blocking(move || {
+                        crate::lsp::format_lsp_locations(&root, &locs, byte_budget)
+                    })
+                    .await
+                    .unwrap_or_default();
                     Ok(format!(
-                        "[{shown}:{resolved_line}:{resolved_col} — references ({} location{})]\n{body}",
-                        locs.len(),
-                        if locs.len() == 1 { "" } else { "s" }
+                        "[{shown}:{resolved_line}:{resolved_col} — references ({loc_count} location{})]\n{body}",
+                        if loc_count == 1 { "" } else { "s" }
                     ))
                 }
                 None => Ok(format!("No references found at {shown}:{resolved_line}:{resolved_col}.")),
@@ -1196,21 +1245,41 @@ impl Workspace {
     }
 
     async fn write(&self, args: &Value) -> Result<String, String> {
-        let path = self.resolve(str_arg(args, "path")?, Access::Write)?;
-        let content = str_arg(args, "content")?;
-        let shown = self.show(&path);
-        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(format!("{shown} is a symlink"));
-        }
-        let existed_on_disk = path.exists();
+        let raw_path = str_arg(args, "path")?.to_string();
+        let content = str_arg(args, "content")?.to_string();
+        let resolver = Arc::clone(&self.resolver);
+        let (path, shown, existed_on_disk) = tokio::task::spawn_blocking(move || {
+            let path = resolver.resolve(&raw_path, Access::Write)?;
+            let shown = resolver.show(&path);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!("{shown} is a symlink"));
+            }
+            let existed_on_disk = path.exists();
+            Ok((path, shown, existed_on_disk))
+        })
+        .await
+        .map_err(|e| format!("write resolve task failed: {e}"))??;
+
         let before_bytes = if let Some(host_fs) = &self.host_fs {
             match host_fs.read_text_file(&path).await {
                 Ok(Some(text)) => Some(text.into_bytes()),
-                Ok(None) => existed_on_disk.then(|| std::fs::read(&path).ok()).flatten(),
-                Err(_) => existed_on_disk.then(|| std::fs::read(&path).ok()).flatten(),
+                Ok(None) | Err(_) if existed_on_disk => {
+                    let p = path.clone();
+                    tokio::task::spawn_blocking(move || std::fs::read(&p).ok())
+                        .await
+                        .ok()
+                        .flatten()
+                }
+                Ok(None) | Err(_) => None,
             }
+        } else if existed_on_disk {
+            let p = path.clone();
+            tokio::task::spawn_blocking(move || std::fs::read(&p).ok())
+                .await
+                .ok()
+                .flatten()
         } else {
-            existed_on_disk.then(|| std::fs::read(&path).ok()).flatten()
+            None
         };
         let existed = existed_on_disk || before_bytes.is_some();
         if let Some(bytes) = &before_bytes
@@ -1221,22 +1290,41 @@ impl Workspace {
             ));
         }
         let before = before_bytes.and_then(|b| String::from_utf8(b).ok());
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", self.show(parent)))?;
-        }
-        if let Some(ckpt) = &self.checkpoint {
-            ckpt.record_before_write(&path);
-        }
+
+        let prep_resolver = Arc::clone(&self.resolver);
+        let prep_path = path.clone();
+        let ckpt = self.checkpoint.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = prep_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", prep_resolver.show(parent)))?;
+            }
+            if let Some(c) = &ckpt {
+                c.record_before_write(&prep_path);
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|e| format!("write prep task failed: {e}"))??;
+
         let written_via_host = if let Some(host_fs) = &self.host_fs {
             host_fs
-                .write_text_file(&path, content)
+                .write_text_file(&path, &content)
                 .await
                 .map_err(|e| format!("{shown}: {e}"))?
         } else {
             false
         };
         if !written_via_host {
-            std::fs::write(&path, content).map_err(|e| format!("{shown}: {e}"))?;
+            let write_path = path.clone();
+            let write_shown = shown.clone();
+            let write_body = content.clone();
+            tokio::task::spawn_blocking(move || {
+                std::fs::write(&write_path, &write_body)
+                    .map_err(|e| format!("{write_shown}: {e}"))
+            })
+            .await
+            .map_err(|e| format!("write task failed: {e}"))??;
         }
         self.read_tracker.record(&path, content.as_bytes());
         let mut msg = format!(
@@ -1246,7 +1334,7 @@ impl Workspace {
             content.lines().count()
         );
         if let Some(prev) = before {
-            let diff = edit::unified_diff(&shown, &prev, content, 2, 80);
+            let diff = edit::unified_diff(&shown, &prev, &content, 2, 80);
             if !diff.is_empty() {
                 msg.push_str("\n\n");
                 msg.push_str(&diff);
@@ -1256,8 +1344,7 @@ impl Workspace {
     }
 
     async fn edit(&self, args: &Value) -> Result<String, String> {
-        let path = self.resolve(str_arg(args, "path")?, Access::Write)?;
-        let shown = self.show(&path);
+        let (path, shown) = self.resolve_async(str_arg(args, "path")?, Access::Write).await?;
         let text = if let Some(host_fs) = &self.host_fs
             && let Some(host_text) = host_fs
                 .read_text_file(&path)
@@ -1266,7 +1353,13 @@ impl Workspace {
         {
             host_text
         } else {
-            std::fs::read_to_string(&path).map_err(|e| format!("{shown}: {e}"))?
+            let read_path = path.clone();
+            let read_shown = shown.clone();
+            tokio::task::spawn_blocking(move || {
+                std::fs::read_to_string(&read_path).map_err(|e| format!("{read_shown}: {e}"))
+            })
+            .await
+            .map_err(|e| format!("edit read task failed: {e}"))??
         };
         if !self.read_tracker.is_fresh(&path, text.as_bytes()) {
             return Err(format!(
@@ -1286,7 +1379,9 @@ impl Workspace {
         };
 
         if let Some(ckpt) = &self.checkpoint {
-            ckpt.record_before_write(&path);
+            let ckpt = Arc::clone(ckpt);
+            let ckpt_path = path.clone();
+            let _ = tokio::task::spawn_blocking(move || ckpt.record_before_write(&ckpt_path)).await;
         }
         let written_via_host = if let Some(host_fs) = &self.host_fs {
             host_fs
@@ -1297,7 +1392,14 @@ impl Workspace {
             false
         };
         if !written_via_host {
-            std::fs::write(&path, &outcome.updated).map_err(|e| format!("{shown}: {e}"))?;
+            let write_path = path.clone();
+            let write_shown = shown.clone();
+            let updated = outcome.updated.clone();
+            tokio::task::spawn_blocking(move || {
+                std::fs::write(&write_path, &updated).map_err(|e| format!("{write_shown}: {e}"))
+            })
+            .await
+            .map_err(|e| format!("edit write task failed: {e}"))??;
         }
         self.read_tracker.record(&path, outcome.updated.as_bytes());
         let note = if outcome.strategy == edit::MatchStrategy::Exact {
@@ -1362,6 +1464,92 @@ impl Workspace {
         output.output = super::compact_command_output(&output.output);
         Ok(output.format())
     }
+}
+
+fn read_bounded_file_bytes(path: &Path, shown: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a regular file"));
+    }
+    if meta.len() > MAX_READ_FILE {
+        return Err(format!(
+            "{shown} is too large to read ({} bytes)",
+            meta.len()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_READ_FILE) as usize);
+    use std::io::Read as _;
+    file.take(MAX_READ_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{shown}: {e}"))?;
+    if (bytes.len() as u64) > MAX_READ_FILE {
+        return Err(format!(
+            "{shown} is too large to read (>{MAX_READ_FILE} bytes)"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn list_dir(resolver: &PathResolver, dir: &Path) -> Result<String, String> {
+    let mut entries: Vec<String> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", resolver.show(dir)))?
+        .flatten()
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                format!("{name}/")
+            } else {
+                name
+            }
+        })
+        .collect();
+    entries.sort();
+    let total = entries.len();
+    entries.truncate(MAX_LISTED);
+    let mut out = format!(
+        "{}/ ({total} entries)\n{}\n",
+        resolver.show(dir),
+        entries.join("\n")
+    );
+    if total > MAX_LISTED {
+        out.push_str(&format!("({} more not shown)\n", total - MAX_LISTED));
+    }
+    Ok(out)
+}
+
+fn walk_files(root: &Path, include: Option<&str>) -> Result<impl Iterator<Item = PathBuf>, String> {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|e| e.file_name() != ".git");
+    // Build the include glob matcher separately instead of passing it to `builder.overrides(...)`:
+    // in the `ignore` crate, positive `OverrideBuilder` rules take precedence over `.gitignore`
+    // and would otherwise un-ignore `target/`, `node_modules/`, etc. on patterns like `*`.
+    let matcher = match include {
+        Some(pattern) => {
+            let mut overrides = ignore::overrides::OverrideBuilder::new(root);
+            overrides
+                .add(pattern)
+                .map_err(|e| format!("bad pattern {pattern}: {e}"))?;
+            Some(overrides.build().map_err(|e| e.to_string())?)
+        }
+        None => None,
+    };
+    let root_owned = root.to_path_buf();
+    Ok(builder
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .map(|e| e.into_path())
+        .filter(move |path| match &matcher {
+            Some(m) => {
+                let rel = path.strip_prefix(&root_owned).unwrap_or(path);
+                m.matched(rel, false).is_whitelist()
+            }
+            None => true,
+        }))
 }
 
 async fn exec_post_edit_cmd(

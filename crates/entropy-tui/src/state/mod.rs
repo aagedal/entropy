@@ -12,22 +12,125 @@ pub use tree::{
     build_session_tree, filtered_models, filtered_providers, filtered_sessions,
 };
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use entropy::{
     ApprovalPolicy, BUILTIN_PROVIDERS, Chat, ChatSearchHit, ChatStore, ChatSummary, EntropyConfig,
     EventSink, GitSummary, HarnessEvent, ImageAttachment, LspManager, MAX_IMAGES_PER_MESSAGE,
-    McpManager, McpServerStatus, ModelInfo, SandboxMode, SessionManager, Skill, SubagentEvent,
-    SubagentObserver, TurnCheckpoint, TurnMetrics, WireProtocol, find_provider_preset, skills,
+    McpManager, McpServerStatus, ModelInfo, ReasoningEffort, SandboxMode, SessionManager, Skill,
+    SubagentEvent, SubagentObserver, TurnCheckpoint, TurnMetrics, WireProtocol,
+    WorkspaceTrustStatus, WorkspaceTrustStore, find_provider_preset, skills,
 };
+use ratatui::text::Line;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::connect::{Connection, ConnectionSpec};
+
+/// Layout parameters that determine how finalized transcript messages render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptLayoutKey {
+    pub width: usize,
+    pub show_thinking: bool,
+    pub expand_tools: bool,
+    pub raw_mode: bool,
+    pub compaction_before: Option<usize>,
+}
+
+/// Per-message finalized transcript line cache + incrementally maintained tool-call metadata.
+#[derive(Debug, Default)]
+pub struct TranscriptCache {
+    pub key: Option<TranscriptLayoutKey>,
+    /// Cached rendered lines per message index (`None` while a message still has incomplete/live
+    /// tool calls and therefore must re-render until finalized).
+    pub rendered_messages: Vec<Option<Vec<Line<'static>>>>,
+    /// Incrementally indexed `tool_call_id -> (name, arguments)` for `messages[..indexed_messages]`.
+    pub call_meta: HashMap<String, (String, String)>,
+    /// Incrementally indexed completed `tool_call_id`s for `messages[..indexed_messages]`.
+    pub completed_calls: HashSet<String>,
+    /// Number of messages already reflected in `call_meta` and `completed_calls`.
+    pub indexed_messages: usize,
+}
+
+impl TranscriptCache {
+    pub fn invalidate(&mut self) {
+        self.key = None;
+        self.rendered_messages.clear();
+        self.call_meta.clear();
+        self.completed_calls.clear();
+        self.indexed_messages = 0;
+    }
+
+    /// Incrementally indexes newly appended chat messages (or resets if messages shrank).
+    pub fn sync_metadata(&mut self, messages: &[Value]) {
+        if messages.len() < self.indexed_messages {
+            self.invalidate();
+        }
+        for msg in &messages[self.indexed_messages..] {
+            if let Some(calls) = msg["tool_calls"].as_array() {
+                for c in calls {
+                    if let Some(id) = c["id"].as_str() {
+                        let name = c["function"]["name"].as_str().unwrap_or("tool").to_string();
+                        let args = c["function"]["arguments"].as_str().unwrap_or("").to_string();
+                        self.call_meta.insert(id.to_string(), (name, args));
+                    }
+                }
+            }
+            if msg["role"].as_str() == Some("tool")
+                && let Some(id) = msg["tool_call_id"].as_str()
+            {
+                self.completed_calls.insert(id.to_string());
+            }
+        }
+        self.indexed_messages = messages.len();
+    }
+
+    /// Ensures the cached line slots match `key` and `messages.len()`.
+    pub fn prepare_layout(&mut self, key: TranscriptLayoutKey, message_count: usize) {
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.rendered_messages.clear();
+        }
+        if self.rendered_messages.len() > message_count {
+            self.rendered_messages.truncate(message_count);
+        }
+        if self.rendered_messages.len() < message_count {
+            self.rendered_messages.resize(message_count, None);
+        }
+    }
+}
+
+/// CLI flag overrides preserved so accepting workspace trust mid-session does not clobber explicit CLI flags.
+#[derive(Debug, Clone, Default)]
+pub struct CliConfigOverrides {
+    pub profile: Option<String>,
+    pub provider: Option<String>,
+    pub url: Option<String>,
+    pub api_key: Option<String>,
+    pub model: Option<String>,
+    pub context: Option<u64>,
+    pub think: Option<ReasoningEffort>,
+    pub approvals: Option<ApprovalPolicy>,
+    pub sandbox: Option<SandboxMode>,
+    pub check: Option<String>,
+    pub web_fetch: bool,
+}
+
+/// Untrusted `.entropy/config.toml` metadata held while awaiting explicit user trust in TUI.
+#[derive(Debug, Clone)]
+pub struct PendingWorkspaceTrust {
+    pub config_path: PathBuf,
+    pub config_sha256: String,
+    pub sensitive_items: Vec<String>,
+    pub changed_since_trusted: bool,
+    pub global_config: EntropyConfig,
+    pub project_config: EntropyConfig,
+    pub cli_overrides: CliConfigOverrides,
+}
 
 /// Internal events fed from background harness tasks into the TUI loop.
 #[derive(Debug)]
@@ -56,6 +159,11 @@ pub enum TuiEvent {
         is_error: bool,
     },
     FilesIndexed(Vec<String>),
+    SearchResults {
+        seq: u64,
+        query: String,
+        hits: Vec<ChatSearchHit>,
+    },
     McpReady(Arc<McpManager>),
     Notice {
         message: String,
@@ -253,10 +361,15 @@ pub struct ActiveSubagent {
     pub live_text: Option<String>,
     pub result: Option<String>,
     pub patch_path: Option<PathBuf>,
+    pub patch_exists: bool,
     pub patch_status: Option<String>,
 }
 
 impl ActiveSubagent {
+    pub fn refresh_patch_exists(&mut self) {
+        self.patch_exists = self.patch_path.as_ref().is_some_and(|p| p.is_file());
+    }
+
     pub fn is_running(&self) -> bool {
         self.status == "running" || self.status == "synthesizing"
     }
@@ -347,6 +460,7 @@ pub enum Overlay {
         query: String,
         hits: Vec<ChatSearchHit>,
         selected: usize,
+        searching: bool,
     },
     Models {
         items: Vec<ModelInfo>,
@@ -379,6 +493,7 @@ pub enum Overlay {
         selected: usize,
     },
     Mcp,
+    TrustWorkspace,
     Shortcuts {
         scroll: usize,
     },
@@ -446,6 +561,13 @@ pub enum CommandAction {
         server: String,
     },
     McpReconnect,
+    ApplyWorkspaceTrust {
+        reconnect_mcp: bool,
+        connect: Option<ConnectionSpec>,
+    },
+    SearchSessions {
+        query: String,
+    },
     CopyLastResponse,
     EditMemory,
     RefreshGit,
@@ -461,6 +583,8 @@ pub struct AppState {
     pub sessions: Arc<SessionManager>,
     pub connection: Connection,
     pub config: EntropyConfig,
+    pub workspace_trust: WorkspaceTrustStatus,
+    pub pending_trust: Option<Box<PendingWorkspaceTrust>>,
     pub capabilities: WorkspaceCapabilities,
     pub build_capabilities: WorkspaceCapabilities,
     pub plan_mode: bool,
@@ -509,6 +633,8 @@ pub struct AppState {
     pub inline_mode: bool,
     pub raw_mode: bool,
     pub emitted_message_count: usize,
+    pub transcript_cache: RefCell<TranscriptCache>,
+    pub search_seq: u64,
     pub scroll_from_bottom: usize,
     pub max_scroll: Cell<usize>,
     pub overlay_max_scroll: Cell<usize>,
@@ -572,6 +698,8 @@ impl AppState {
             sessions: Arc::new(SessionManager::new()),
             connection,
             config,
+            workspace_trust: WorkspaceTrustStatus::NoProjectConfig,
+            pending_trust: None,
             capabilities,
             build_capabilities: capabilities,
             plan_mode,
@@ -619,6 +747,8 @@ impl AppState {
             inline_mode: false,
             raw_mode: false,
             emitted_message_count: 0,
+            transcript_cache: RefCell::new(TranscriptCache::default()),
+            search_seq: 0,
             scroll_from_bottom: 0,
             max_scroll: Cell::new(0),
             overlay_max_scroll: Cell::new(0),
@@ -644,6 +774,193 @@ impl AppState {
             self.capabilities.bash = false;
         }
         self
+    }
+
+    /// Attaches workspace trust status and opens the trust prompt overlay when sensitive
+    /// `.entropy/config.toml` settings were withheld.
+    pub fn with_workspace_trust(
+        mut self,
+        trust: WorkspaceTrustStatus,
+        pending: Option<Box<PendingWorkspaceTrust>>,
+    ) -> Self {
+        self.workspace_trust = trust;
+        if pending.is_some() {
+            self.pending_trust = pending;
+            self.overlay = Some(Overlay::TrustWorkspace);
+        }
+        self
+    }
+
+    /// Invalidates cached finalized transcript lines and incrementally indexed tool metadata.
+    pub fn invalidate_transcript_cache(&self) {
+        self.transcript_cache.borrow_mut().invalidate();
+    }
+
+    /// Approves the withheld `.entropy/config.toml` settings, optionally persisting trust to
+    /// `~/.config/entropy/trusted-workspaces.json`.
+    pub fn approve_workspace_trust(&mut self, persist: bool) -> CommandAction {
+        let store_path = WorkspaceTrustStore::default_path();
+        self.approve_workspace_trust_with_store(persist, store_path.as_deref())
+    }
+
+    /// Lower-level variant of [`Self::approve_workspace_trust`] accepting an explicit trust store path (for tests).
+    pub fn approve_workspace_trust_with_store(
+        &mut self,
+        persist: bool,
+        store_path: Option<&Path>,
+    ) -> CommandAction {
+        let Some(pending) = self.pending_trust.take() else {
+            return CommandAction::None;
+        };
+
+        let mut persisted_note = "this session only";
+        if persist && let Some(path) = store_path {
+            match WorkspaceTrustStore::trust_and_save(
+                path,
+                &self.workspace_root,
+                &pending.config_sha256,
+            ) {
+                Ok(()) => persisted_note = "saved to trusted-workspaces.json",
+                Err(e) => {
+                    self.push_notice(
+                        format!("Trusted for this session, but couldn't save allowlist: {e:#}"),
+                        true,
+                    );
+                }
+            }
+        }
+
+        let mut merged = pending.global_config.clone();
+        merged.merge(pending.project_config.clone());
+        if let Some(check) = &pending.cli_overrides.check {
+            merged.post_edit_check = Some(check.clone());
+        }
+        if pending.cli_overrides.web_fetch {
+            merged.web_fetch = Some(true);
+        }
+
+        let approvals = pending
+            .cli_overrides
+            .approvals
+            .or_else(|| merged.approval_policy())
+            .unwrap_or(self.approvals);
+        let sandbox = pending
+            .cli_overrides
+            .sandbox
+            .or_else(|| merged.sandbox_mode())
+            .unwrap_or(self.sandbox);
+        if pending.cli_overrides.sandbox.is_some() || sandbox.is_enabled() {
+            merged.sandbox = Some(sandbox.config_value().to_string());
+        }
+
+        let post_edit_check = merged
+            .post_edit_check
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let lsp_auto = entropy::is_lsp_post_edit_mode(post_edit_check.as_deref());
+        let lsp_manager = if lsp_auto || !merged.lsp.is_empty() {
+            let mgr = LspManager::new(&self.workspace_root, merged.lsp.clone(), lsp_auto);
+            mgr.is_active().then(|| Arc::new(mgr))
+        } else {
+            None
+        };
+
+        let proj = &pending.project_config;
+        let project_changes_endpoint = proj.profile.is_some()
+            || proj.provider.is_some()
+            || proj.wire.is_some()
+            || proj.base_url.is_some()
+            || proj.api_key.is_some()
+            || proj.api_key_env.is_some()
+            || !proj.profiles.is_empty();
+        let cli_locked_endpoint = pending.cli_overrides.url.is_some()
+            || pending.cli_overrides.provider.is_some()
+            || pending.cli_overrides.profile.is_some();
+        let connect = if project_changes_endpoint && !cli_locked_endpoint {
+            Some(ConnectionSpec::from_cli_and_config(
+                &merged,
+                pending.cli_overrides.profile.clone(),
+                pending.cli_overrides.provider.clone(),
+                pending.cli_overrides.url.clone(),
+                pending.cli_overrides.api_key.clone(),
+                pending.cli_overrides.model.clone(),
+                pending.cli_overrides.context,
+                pending.cli_overrides.think,
+            ))
+        } else {
+            None
+        };
+
+        let reconnect_mcp = !merged.mcp.is_empty();
+        self.config = merged;
+        self.approvals = approvals;
+        self.sandbox = sandbox;
+        self.post_edit_check = post_edit_check;
+        self.lsp_manager = lsp_manager;
+        self.workspace_trust = WorkspaceTrustStatus::Trusted {
+            config_path: pending.config_path,
+            config_sha256: pending.config_sha256,
+        };
+        if matches!(self.overlay, Some(Overlay::TrustWorkspace)) {
+            self.overlay = None;
+        }
+
+        self.push_notice(
+            format!(
+                "Trusted project .entropy/config.toml ({persisted_note}; {} sensitive setting(s) enabled).",
+                pending.sensitive_items.len()
+            ),
+            false,
+        );
+
+        if reconnect_mcp || connect.is_some() {
+            CommandAction::ApplyWorkspaceTrust {
+                reconnect_mcp,
+                connect,
+            }
+        } else {
+            CommandAction::None
+        }
+    }
+
+    /// Declines untrusted `.entropy/config.toml` sensitive settings (keeping safe preferences active).
+    pub fn decline_workspace_trust(&mut self) {
+        if matches!(self.overlay, Some(Overlay::TrustWorkspace)) {
+            self.overlay = None;
+        }
+        if let Some(pending) = &self.pending_trust {
+            self.push_notice(
+                format!(
+                    "Ignored {} sensitive setting(s) from untrusted .entropy/config.toml (safe display preferences remain active). Run `/trust` to review and enable.",
+                    pending.sensitive_items.len()
+                ),
+                false,
+            );
+        }
+    }
+
+    /// Revokes persisted workspace trust for the current workspace directory.
+    pub fn revoke_workspace_trust(&mut self) {
+        let store_path = WorkspaceTrustStore::default_path();
+        self.revoke_workspace_trust_with_store(store_path.as_deref());
+    }
+
+    pub fn revoke_workspace_trust_with_store(&mut self, store_path: Option<&Path>) {
+        let Some(path) = store_path else {
+            self.push_notice("Couldn't determine config directory for trusted-workspaces.json.", true);
+            return;
+        };
+        match WorkspaceTrustStore::revoke_and_save(path, &self.workspace_root) {
+            Ok(true) => self.push_notice(
+                "Revoked persisted trust for this workspace (restart Entropy to drop already-loaded project settings).",
+                false,
+            ),
+            Ok(false) => self.push_notice(
+                "This workspace is not currently in trusted-workspaces.json.",
+                false,
+            ),
+            Err(e) => self.push_notice(format!("Couldn't update trusted-workspaces.json: {e:#}"), true),
+        }
     }
 
     /// Returns `true` when `trimmed` is already an exact built-in slash command, alias, or skill
@@ -709,6 +1026,7 @@ impl AppState {
                 | "git-pr"
                 | "mcp"
                 | "config"
+                | "trust"
                 | "thinking"
                 | "reasoning"
                 | "tools"
@@ -869,6 +1187,7 @@ impl AppState {
         self.redo_checkpoints.clear();
         self.sessions.file_tracker().clear();
         self.emitted_message_count = 0;
+        self.invalidate_transcript_cache();
         self.usage_used = 0;
         self.usage_cached = 0;
         self.usage_cache_write = 0;
@@ -913,6 +1232,7 @@ impl AppState {
                         .as_deref()
                         .and_then(entropy::extract_worktree_patch_path)
                 });
+            let patch_exists = patch_path.as_ref().is_some_and(|p| p.is_file());
             self.active_subagents.insert(
                 call_id.clone(),
                 ActiveSubagent {
@@ -930,6 +1250,7 @@ impl AppState {
                     live_text: None,
                     result,
                     patch_path,
+                    patch_exists,
                     patch_status: prev_patch_status,
                 },
             );
@@ -1006,6 +1327,7 @@ impl AppState {
                 }
             }
             self.chat.messages.truncate(msg_idx);
+            self.invalidate_transcript_cache();
             self.chat.prune_state = Default::default();
             self.redo_checkpoints.clear();
             self.sessions.file_tracker().clear();
@@ -1031,6 +1353,7 @@ impl AppState {
             match self.store.save(&mut forked) {
                 Ok(()) => {
                     self.chat = forked;
+                    self.invalidate_transcript_cache();
                     self.notices.clear();
                     self.checkpoints.clear();
                     self.redo_checkpoints.clear();
@@ -1177,14 +1500,20 @@ impl AppState {
         });
     }
 
-    pub fn open_search_overlay(&mut self, initial_query: &str) {
+    pub fn open_search_overlay(&mut self, initial_query: &str) -> CommandAction {
         let query = initial_query.trim().to_string();
-        let hits = self.store.search(&self.project_id, &query, 30);
+        let searching = !query.is_empty();
         self.overlay = Some(Overlay::Search {
-            query,
-            hits,
+            query: query.clone(),
+            hits: Vec::new(),
             selected: 0,
+            searching,
         });
+        if searching {
+            CommandAction::SearchSessions { query }
+        } else {
+            CommandAction::None
+        }
     }
 
     pub fn open_models_overlay(&mut self) -> CommandAction {
@@ -1342,6 +1671,7 @@ impl AppState {
         match self.store.load(&self.project_id, id) {
             Ok(loaded) => {
                 self.chat = loaded;
+                self.invalidate_transcript_cache();
                 self.notices.clear();
                 self.streaming_content.clear();
                 self.streaming_reasoning.clear();

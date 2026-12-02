@@ -422,6 +422,22 @@ impl ChatStore {
         repaired
     }
 
+    /// Async wrapper around [`Self::reconcile_orphaned_subagents`] that offloads directory scanning
+    /// and JSON transcript reads/writes onto Tokio's blocking pool so turn startup never stalls
+    /// async worker threads.
+    pub async fn reconcile_orphaned_subagents_async(
+        &self,
+        project: &str,
+        parent_chat: &str,
+    ) -> usize {
+        let store = self.clone();
+        let project = project.to_string();
+        let parent_chat = parent_chat.to_string();
+        tokio::task::spawn_blocking(move || store.reconcile_orphaned_subagents(&project, &parent_chat))
+            .await
+            .unwrap_or(0)
+    }
+
     /// Finds the persisted sub-agent child chat for a given `(parent_chat, call_id)`.
     pub fn find_child_by_call(&self, project: &str, parent_chat: &str, call_id: &str) -> Option<Chat> {
         self.list_children(project, parent_chat)
@@ -1259,6 +1275,38 @@ mod tests {
 
         // Blank query returns empty.
         assert!(store.search("proj", "   ", 10).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reconcile_orphaned_subagents_async_offloads_and_repairs() {
+        let root = std::env::temp_dir().join(format!("entropy-orphan-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::in_data_dir(&root);
+
+        let mut parent = Chat::new("p1");
+        parent.messages.push(json!({"role": "user", "content": "Run check"}));
+        store.save(&mut parent).unwrap();
+
+        let mut child = Chat::new_subagent("p1", &parent.id, "call_async", "Explore", "Scan", "local");
+        child.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "s_async", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+        }));
+        store.save(&mut child).unwrap();
+
+        let count = store
+            .reconcile_orphaned_subagents_async("p1", &parent.id)
+            .await;
+        assert_eq!(count, 1);
+        let reloaded = store.find_child_by_call("p1", &parent.id, "call_async").unwrap();
+        assert_eq!(
+            reloaded.subagent.as_ref().unwrap().status.as_deref(),
+            Some("interrupted")
+        );
+        assert!(reloaded.dangling_tool_calls().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

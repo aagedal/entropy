@@ -127,6 +127,7 @@ impl AppState {
                             live_text: None,
                             result: None,
                             patch_path: None,
+                            patch_exists: false,
                             patch_status: None,
                         },
                     );
@@ -178,6 +179,7 @@ impl AppState {
                         sub.status = "done".into();
                         sub.live_text = None;
                         sub.patch_path = entropy::extract_worktree_patch_path(&result);
+                        sub.refresh_patch_exists();
                         sub.result = Some(result);
                         if let Some(u) = usage {
                             sub.tokens = u.total_tokens;
@@ -241,6 +243,7 @@ impl AppState {
                 Ok(summary) => {
                     if let Some(sub) = self.active_subagents.get_mut(&subagent_id) {
                         sub.patch_status = Some("applied".into());
+                        sub.refresh_patch_exists();
                     }
                     self.push_notice(summary, false);
                 }
@@ -279,6 +282,21 @@ impl AppState {
             }
             TuiEvent::FilesIndexed(files) => {
                 self.workspace_files = files;
+            }
+            TuiEvent::SearchResults { seq, query, hits } => {
+                if seq == self.search_seq
+                    && let Some(Overlay::Search {
+                        query: active_query,
+                        hits: active_hits,
+                        selected,
+                        searching,
+                    }) = &mut self.overlay
+                    && active_query == &query
+                {
+                    *active_hits = hits;
+                    *selected = 0;
+                    *searching = false;
+                }
             }
             TuiEvent::Notice { message, is_error } => {
                 self.push_notice(message, is_error);
@@ -409,6 +427,7 @@ impl AppState {
                     Ok(Some(_)) => {
                         if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
                             self.chat = reloaded;
+                            self.invalidate_transcript_cache();
                         }
                         self.sessions.file_tracker().clear_read_ranges();
                         self.push_notice("Compacted earlier turns into a summary checkpoint.", false);
@@ -478,6 +497,7 @@ impl AppState {
                     }
                     if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
                         self.chat = reloaded;
+                        self.invalidate_transcript_cache();
                     }
                     self.load_persisted_subagents();
                     if let Some(err) = error {

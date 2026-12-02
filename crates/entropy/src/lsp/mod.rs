@@ -13,17 +13,21 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, Notify, oneshot, watch};
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 
 /// Maximum time to wait for `initialize` handshake from a freshly spawned language server.
 const LSP_INIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum time allowed to enqueue or flush a single LSP frame to child stdin.
+const LSP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded outgoing frame queue capacity per LSP client.
+const LSP_WRITER_QUEUE_CAPACITY: usize = 128;
 /// Default wait window for fresh `textDocument/publishDiagnostics` after an edit.
 pub const DEFAULT_LSP_DIAGNOSTIC_WAIT: Duration = Duration::from_millis(1_500);
 /// Default timeout for interactive LSP symbol/navigation queries (`documentSymbol`, `definition`, `references`).
@@ -34,6 +38,8 @@ const MAX_REPORTED_DIAGNOSTICS: usize = 20;
 const MAX_FORMATTED_CHARS: usize = 2_000;
 /// Upper bound on an incoming LSP frame's `Content-Length` header (64 MiB).
 const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum file size read for 1-line source previews in [`format_lsp_locations`].
+const MAX_LOCATION_PREVIEW_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Configuration for one stdio Language Server Protocol server (`[lsp.<name>]` in `config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,19 +121,58 @@ struct LspShared {
     alive: AtomicBool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyncedDocState {
+    version: i32,
+    mtime: Option<SystemTime>,
+    len: u64,
+    content_hash: u64,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 struct LspClient {
     _child: Child,
-    stdin: Arc<Mutex<ChildStdin>>,
+    #[cfg(unix)]
+    child_pid: Option<u32>,
+    writer_tx: mpsc::Sender<Vec<u8>>,
     next_id: AtomicU64,
     shared: Arc<LspShared>,
-    doc_versions: Mutex<HashMap<String, i32>>,
+    doc_versions: Mutex<HashMap<String, SyncedDocState>>,
     reader_task: tokio::task::JoinHandle<()>,
+    writer_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for LspClient {
     fn drop(&mut self) {
         self.reader_task.abort();
+        self.writer_task.abort();
+        #[cfg(unix)]
+        if let Some(pid) = self.child_pid
+            && pid > 0
+        {
+            // SAFETY: `pid` is the process-group leader created via `process_group(0)` on spawn.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
     }
+}
+
+fn mark_client_dead(shared: &LspShared, reason: &str) {
+    shared.alive.store(false, Ordering::Release);
+    let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, tx) in pending.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    shared.diag_notify.notify_waiters();
 }
 
 impl LspClient {
@@ -143,15 +188,19 @@ impl LspClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         for (k, v) in &cfg.env {
             cmd.env(k, v);
         }
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn LSP server `{}`", cfg.command))?;
-        let stdin = child.stdin.take().context("LSP server missing stdin")?;
+        #[cfg(unix)]
+        let child_pid = child.id();
+        let mut stdin = child.stdin.take().context("LSP server missing stdin")?;
         let stdout = child.stdout.take().context("LSP server missing stdout")?;
-        let stdin = Arc::new(Mutex::new(stdin));
+        let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(LSP_WRITER_QUEUE_CAPACITY);
         let shared = Arc::new(LspShared {
             pending: std::sync::Mutex::new(HashMap::new()),
             diagnostics: std::sync::Mutex::new(HashMap::new()),
@@ -159,8 +208,33 @@ impl LspClient {
             alive: AtomicBool::new(true),
         });
 
+        let writer_shared = shared.clone();
+        let writer_task = tokio::spawn(async move {
+            while let Some(frame) = writer_rx.recv().await {
+                let write_res = tokio::time::timeout(LSP_WRITE_TIMEOUT, async {
+                    stdin.write_all(&frame).await?;
+                    stdin.flush().await?;
+                    Ok::<(), std::io::Error>(())
+                })
+                .await;
+                match write_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "LSP stdin write failed");
+                        mark_client_dead(&writer_shared, "LSP stdin write failed");
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::debug!("LSP stdin write timed out");
+                        mark_client_dead(&writer_shared, "LSP stdin write timed out");
+                        break;
+                    }
+                }
+            }
+        });
+
         let reader_shared = shared.clone();
-        let reader_stdin = stdin.clone();
+        let reader_writer_tx = writer_tx.clone();
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             while let Ok(Some(msg)) = read_lsp_message(&mut reader).await {
@@ -169,8 +243,8 @@ impl LspClient {
                         // Server-to-client request (e.g. `workspace/configuration`,
                         // `client/registerCapability`, `window/workDoneProgress/create`).
                         // LSP 3.17 requires `workspace/configuration` to return an array matching
-                        // `params.items.len()`. Spawn writes off the reader task to prevent pipe
-                        // deadlock when stdin is busy.
+                        // `params.items.len()`. Queue via bounded writer channel without blocking
+                        // the reader loop.
                         let result = if method == "workspace/configuration" {
                             let count = msg
                                 .pointer("/params/items")
@@ -185,10 +259,16 @@ impl LspClient {
                             "id": id,
                             "result": result
                         });
-                        let reply_stdin = reader_stdin.clone();
-                        tokio::spawn(async move {
-                            let _ = send_lsp_message(&reply_stdin, &reply).await;
-                        });
+                        if let Ok(frame) = encode_lsp_frame(&reply)
+                            && let Err(mpsc::error::TrySendError::Full(frame)) =
+                                reader_writer_tx.try_send(frame)
+                        {
+                            let tx = reader_writer_tx.clone();
+                            tokio::spawn(async move {
+                                let _ =
+                                    tokio::time::timeout(LSP_WRITE_TIMEOUT, tx.send(frame)).await;
+                            });
+                        }
                     } else if let Some(req_id) = id.as_u64()
                         && let Some(tx) = reader_shared.pending.lock().unwrap().remove(&req_id)
                     {
@@ -223,21 +303,19 @@ impl LspClient {
                 }
             }
             // Mark client dead and wake any pending requests/waiters if the server exited.
-            reader_shared.alive.store(false, Ordering::Release);
-            let mut pending = reader_shared.pending.lock().unwrap();
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err("LSP server exited".into()));
-            }
-            reader_shared.diag_notify.notify_waiters();
+            mark_client_dead(&reader_shared, "LSP server exited");
         });
 
         let client = Self {
             _child: child,
-            stdin,
+            #[cfg(unix)]
+            child_pid,
+            writer_tx,
             next_id: AtomicU64::new(1),
             shared,
             doc_versions: Mutex::new(HashMap::new()),
             reader_task,
+            writer_task,
         };
         client.initialize(workspace_root).await?;
         Ok(client)
@@ -314,7 +392,7 @@ impl LspClient {
             "method": method,
             "params": params,
         });
-        send_lsp_message(&self.stdin, &msg).await?;
+        send_lsp_message(&self.writer_tx, &msg).await?;
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(err))) => bail!("LSP `{method}` error: {err}"),
@@ -329,7 +407,7 @@ impl LspClient {
             "method": method,
             "params": params,
         });
-        send_lsp_message(&self.stdin, &msg).await
+        send_lsp_message(&self.writer_tx, &msg).await
     }
 
     fn revision_of(&self, uri: &str) -> u64 {
@@ -354,16 +432,42 @@ impl LspClient {
     }
 
     async fn sync_file(&self, path: &Path, notify_save: bool) -> anyhow::Result<(String, u64)> {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let text = tokio::fs::read_to_string(&canonical).await?;
+        let canonical = tokio::fs::canonicalize(path)
+            .await
+            .unwrap_or_else(|_| path.to_path_buf());
         let uri = path_to_file_uri(&canonical);
         // Hold `doc_versions` across notification send so concurrent callers never deliver
         // `didChange(v2)` before `didOpen(v1)` or out-of-order versions, and snapshot `prev_rev`
         // under the lock so concurrent diagnostics never race.
         let mut versions = self.doc_versions.lock().await;
         let prev_rev = self.revision_of(&uri);
-        if let Some(&existing_ver) = versions.get(&uri) {
-            let next_ver = existing_ver + 1;
+
+        let meta = tokio::fs::metadata(&canonical).await.ok();
+        let meta_mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let meta_len = meta.as_ref().map(|m| m.len());
+
+        // Fast path for read-only queries (`hover`, `definition`, `references`, `documentSymbol`):
+        // skip re-reading and re-sending full-text `didChange` when `(mtime, len)` is unchanged.
+        if !notify_save
+            && let Some(&existing) = versions.get(&uri)
+            && let (Some(prev_mtime), Some(cur_mtime), Some(cur_len)) =
+                (existing.mtime, meta_mtime, meta_len)
+            && prev_mtime == cur_mtime
+            && existing.len == cur_len
+        {
+            return Ok((uri, prev_rev));
+        }
+
+        let text = tokio::fs::read_to_string(&canonical).await?;
+        let cur_len = meta_len.unwrap_or(text.len() as u64);
+        let cur_hash = fnv1a_64(text.as_bytes());
+
+        if let Some(existing) = versions.get_mut(&uri) {
+            if !notify_save && existing.len == cur_len && existing.content_hash == cur_hash {
+                existing.mtime = meta_mtime;
+                return Ok((uri, prev_rev));
+            }
+            let next_ver = existing.version + 1;
             self.notify(
                 "textDocument/didChange",
                 json!({
@@ -372,7 +476,12 @@ impl LspClient {
                 }),
             )
             .await?;
-            versions.insert(uri.clone(), next_ver);
+            *existing = SyncedDocState {
+                version: next_ver,
+                mtime: meta_mtime,
+                len: cur_len,
+                content_hash: cur_hash,
+            };
         } else {
             let lang = language_id_for_path(&canonical);
             self.notify(
@@ -387,7 +496,15 @@ impl LspClient {
                 }),
             )
             .await?;
-            versions.insert(uri.clone(), 1);
+            versions.insert(
+                uri.clone(),
+                SyncedDocState {
+                    version: 1,
+                    mtime: meta_mtime,
+                    len: cur_len,
+                    content_hash: cur_hash,
+                },
+            );
         }
         if notify_save {
             self.notify(
@@ -438,13 +555,14 @@ const LSP_UNAVAILABLE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Persistent manager of lazy-started stdio LSP servers for one workspace.
 pub struct LspManager {
-    workspace_root: PathBuf,
+    canonical_workspace_root: PathBuf,
     configured: BTreeMap<String, LspServerConfig>,
     auto_detect: bool,
     wait: Duration,
     clients: Mutex<HashMap<String, Arc<LspClient>>>,
     spawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     unavailable: Mutex<HashMap<String, tokio::time::Instant>>,
+    path_lookup_cache: std::sync::Mutex<HashMap<String, bool>>,
 }
 
 impl LspManager {
@@ -459,14 +577,18 @@ impl LspManager {
         configured: BTreeMap<String, LspServerConfig>,
         auto_detect: bool,
     ) -> Self {
+        let workspace_root = workspace_root.into();
+        let canonical_workspace_root =
+            std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
         Self {
-            workspace_root: workspace_root.into(),
+            canonical_workspace_root,
             configured,
             auto_detect,
             wait: DEFAULT_LSP_DIAGNOSTIC_WAIT,
             clients: Mutex::new(HashMap::new()),
             spawn_locks: Mutex::new(HashMap::new()),
             unavailable: Mutex::new(HashMap::new()),
+            path_lookup_cache: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -478,6 +600,23 @@ impl LspManager {
     /// Returns whether any explicit server is enabled or auto-detection is active.
     pub fn is_active(&self) -> bool {
         self.auto_detect || self.configured.values().any(|s| !s.disabled)
+    }
+
+    fn has_command_in_path(&self, bin: &str) -> bool {
+        if let Some(&cached) = self
+            .path_lookup_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(bin)
+        {
+            return cached;
+        }
+        let found = command_in_path(bin);
+        self.path_lookup_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bin.to_string(), found);
+        found
     }
 
     fn resolve_server_for_ext(&self, ext: &str) -> Option<(String, LspServerConfig)> {
@@ -500,7 +639,8 @@ impl LspManager {
         if !self.auto_detect {
             return None;
         }
-        let (builtin_name, builtin_cfg) = builtin_lsp_for_extension(&ext_lower)?;
+        let (builtin_name, builtin_cfg) =
+            builtin_lsp_for_extension_with(&ext_lower, |bin| self.has_command_in_path(bin))?;
         if self
             .configured
             .get(&builtin_name)
@@ -516,11 +656,13 @@ impl LspManager {
         server_name: &str,
         cfg: &LspServerConfig,
     ) -> Option<Arc<LspClient>> {
-        if let Some(client) = self.clients.lock().await.get(server_name).cloned() {
-            if client.is_alive() {
-                return Some(client);
-            }
-            self.clients.lock().await.remove(server_name);
+        // Fast path: return an already-live client without acquiring the spawn lock.
+        // Never remove a dead client outside `_spawn_guard`, or a concurrent caller could evict a
+        // freshly spawned replacement client.
+        if let Some(client) = self.clients.lock().await.get(server_name).cloned()
+            && client.is_alive()
+        {
+            return Some(client);
         }
         if self
             .unavailable
@@ -541,11 +683,14 @@ impl LspManager {
                 .clone()
         };
         let _spawn_guard = lock.lock().await;
-        if let Some(client) = self.clients.lock().await.get(server_name).cloned() {
-            if client.is_alive() {
-                return Some(client);
+        {
+            let mut clients = self.clients.lock().await;
+            if let Some(client) = clients.get(server_name).cloned() {
+                if client.is_alive() {
+                    return Some(client);
+                }
+                clients.remove(server_name);
             }
-            self.clients.lock().await.remove(server_name);
         }
         if self
             .unavailable
@@ -556,7 +701,7 @@ impl LspManager {
         {
             return None;
         }
-        match LspClient::spawn(cfg, &self.workspace_root).await {
+        match LspClient::spawn(cfg, &self.canonical_workspace_root).await {
             Ok(client) => {
                 let arc = Arc::new(client);
                 self.unavailable.lock().await.remove(server_name);
@@ -597,7 +742,9 @@ impl LspManager {
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
         let mut by_server: BTreeMap<String, (LspServerConfig, Vec<PathBuf>)> = BTreeMap::new();
         for path in edited_paths {
-            let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let canon = tokio::fs::canonicalize(path)
+                .await
+                .unwrap_or_else(|_| path.clone());
             if !seen_paths.insert(canon) {
                 continue;
             }
@@ -628,7 +775,7 @@ impl LspManager {
             for path in paths {
                 match client.sync_file(&path, true).await {
                     Ok((uri, prev_rev)) => {
-                        let rel = display_rel_path(&self.workspace_root, &path);
+                        let rel = display_rel_path_cached(&self.canonical_workspace_root, &path);
                         synced.push((rel, uri, prev_rev));
                     }
                     Err(err) => {
@@ -715,7 +862,7 @@ impl LspManager {
             r = client.request("textDocument/definition", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok()?,
             _ = wait_cancelled(&mut cancel) => return None,
         };
-        let locs = parse_lsp_locations(&resp, &self.workspace_root);
+        let locs = parse_lsp_locations(&resp, &self.canonical_workspace_root);
         (!locs.is_empty()).then_some(locs)
     }
 
@@ -743,7 +890,7 @@ impl LspManager {
             r = client.request("textDocument/references", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok()?,
             _ = wait_cancelled(&mut cancel) => return None,
         };
-        let locs = parse_lsp_locations(&resp, &self.workspace_root);
+        let locs = parse_lsp_locations(&resp, &self.canonical_workspace_root);
         (!locs.is_empty()).then_some(locs)
     }
 
@@ -877,6 +1024,8 @@ pub fn format_lsp_locations(
                 };
                 if let Ok(canon) = std::fs::canonicalize(&candidate)
                     && canon.starts_with(&canon_root)
+                    && std::fs::metadata(&canon)
+                        .is_ok_and(|m| m.is_file() && m.len() <= MAX_LOCATION_PREVIEW_FILE_BYTES)
                     && let Ok(text) = std::fs::read_to_string(&canon)
                 {
                     text.lines().map(str::to_string).collect()
@@ -1045,6 +1194,13 @@ fn parse_lsp_hover(val: &Value) -> Option<String> {
 
 /// Built-in default stdio LSP server lookup by file extension (checks PATH via `which`-style scan).
 pub fn builtin_lsp_for_extension(ext: &str) -> Option<(String, LspServerConfig)> {
+    builtin_lsp_for_extension_with(ext, command_in_path)
+}
+
+fn builtin_lsp_for_extension_with(
+    ext: &str,
+    mut has_cmd: impl FnMut(&str) -> bool,
+) -> Option<(String, LspServerConfig)> {
     let candidates: &[(&str, &str, &[&str], &[&str])] = match ext {
         "rs" => &[("rust-analyzer", "rust-analyzer", &[], &["rs"])],
         "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" => &[(
@@ -1062,7 +1218,7 @@ pub fn builtin_lsp_for_extension(ext: &str) -> Option<(String, LspServerConfig)>
         _ => return None,
     };
     for (name, bin, args, exts) in candidates {
-        if command_in_path(bin) {
+        if has_cmd(bin) {
             return Some((
                 (*name).to_string(),
                 LspServerConfig {
@@ -1227,8 +1383,8 @@ fn parse_document_symbols(val: &Value) -> Vec<LspSymbol> {
     arr.iter().filter_map(parse_one).collect()
 }
 
-fn parse_lsp_locations(val: &Value, workspace_root: &Path) -> Vec<LspLocation> {
-    fn parse_one(item: &Value, workspace_root: &Path) -> Option<LspLocation> {
+fn parse_lsp_locations(val: &Value, canonical_workspace_root: &Path) -> Vec<LspLocation> {
+    fn parse_one(item: &Value, canonical_workspace_root: &Path) -> Option<LspLocation> {
         // Supports both `Location` (`uri` + `range`) and `LocationLink` (`targetUri` + `targetSelectionRange`/`targetRange`).
         let uri = item["uri"]
             .as_str()
@@ -1241,17 +1397,17 @@ fn parse_lsp_locations(val: &Value, workspace_root: &Path) -> Vec<LspLocation> {
         let line = start["line"].as_u64().unwrap_or(0) as u32 + 1;
         let col = start["character"].as_u64().unwrap_or(0) as u32 + 1;
         let path = file_uri_to_path(uri)
-            .map(|p| display_rel_path(workspace_root, &p))
+            .map(|p| display_rel_path_cached(canonical_workspace_root, &p))
             .unwrap_or_else(|| uri.to_string());
         Some(LspLocation { path, line, col })
     }
 
     if let Some(arr) = val.as_array() {
         arr.iter()
-            .filter_map(|item| parse_one(item, workspace_root))
+            .filter_map(|item| parse_one(item, canonical_workspace_root))
             .collect()
     } else if val.is_object() {
-        parse_one(val, workspace_root).into_iter().collect()
+        parse_one(val, canonical_workspace_root).into_iter().collect()
     } else {
         Vec::new()
     }
@@ -1282,11 +1438,10 @@ fn language_id_for_path(path: &Path) -> &'static str {
     }
 }
 
-fn display_rel_path(workspace_root: &Path, path: &Path) -> String {
-    let canon_root = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+fn display_rel_path_cached(canon_root: &Path, path: &Path) -> String {
     let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     canon_path
-        .strip_prefix(&canon_root)
+        .strip_prefix(canon_root)
         .unwrap_or(&canon_path)
         .to_string_lossy()
         .replace('\\', "/")
@@ -1367,23 +1522,25 @@ fn format_lsp_diagnostics(items: &mut [(String, LspDiagnostic)]) -> Option<Strin
     Some(out.trim_end().to_string())
 }
 
-async fn send_lsp_message(stdin: &Arc<Mutex<ChildStdin>>, value: &Value) -> anyhow::Result<()> {
+fn encode_lsp_frame(value: &Value) -> anyhow::Result<Vec<u8>> {
     let payload = serde_json::to_vec(value)?;
     let header = format!("Content-Length: {}\r\n\r\n", payload.len());
     let mut frame = Vec::with_capacity(header.len() + payload.len());
     frame.extend_from_slice(header.as_bytes());
     frame.extend_from_slice(&payload);
-    let stdin = Arc::clone(stdin);
-    // Execute the frame write on a detached task so cancelling the caller's future mid-write
-    // cannot leave a partial `Content-Length` frame on the LSP stdin stream.
-    tokio::spawn(async move {
-        let mut guard = stdin.lock().await;
-        guard.write_all(&frame).await?;
-        guard.flush().await?;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("LSP writer task failed: {e}"))?
+    Ok(frame)
+}
+
+async fn send_lsp_message(writer_tx: &mpsc::Sender<Vec<u8>>, value: &Value) -> anyhow::Result<()> {
+    let frame = encode_lsp_frame(value)?;
+    match tokio::time::timeout(LSP_WRITE_TIMEOUT, writer_tx.send(frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => bail!("LSP writer channel closed"),
+        Err(_) => bail!(
+            "LSP write queue timed out after {}ms",
+            LSP_WRITE_TIMEOUT.as_millis()
+        ),
+    }
 }
 
 async fn read_lsp_message<R>(reader: &mut BufReader<R>) -> anyhow::Result<Option<Value>>

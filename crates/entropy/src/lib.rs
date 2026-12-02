@@ -47,8 +47,9 @@ pub use chat::{
 };
 pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
 pub use config::{
-    CustomToolConfig, EntropyConfig, McpOAuthConfig, McpServerConfig, ProfileConfig,
-    ResolvedEndpointConfig, SubagentConfig,
+    CustomToolConfig, EntropyConfig, LoadedConfig, McpOAuthConfig, McpServerConfig, ProfileConfig,
+    ProjectConfigSplit, ResolvedEndpointConfig, SubagentConfig, TrustedWorkspaceEntry,
+    WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
 };
 pub use context::{CompactionPlan, ContextBudget, PruneReport, PruneState, TokenCalibrator};
 pub use edit::{EditOutcome, EditSpec, MatchStrategy, apply_edit, apply_multi_edit, unified_diff};

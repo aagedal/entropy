@@ -349,6 +349,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("tools", "", "Toggle expanded vs compact tool output (Ctrl+E)", false),
     ("mcp", "[auth <server>|reconnect]", "Inspect, OAuth-login, or reconnect MCP servers", false),
     ("config", "[save|project|show]", "Save defaults globally or pin provider/model to .entropy/config.toml", false),
+    ("trust", "[status|revoke]", "Review, trust, or revoke sensitive .entropy/config.toml settings", false),
     ("skills", "", "Browse discovered SKILL.md skills", false),
     ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high", true),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),

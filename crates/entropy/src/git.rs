@@ -116,6 +116,7 @@ pub struct EphemeralWorktree {
     pub workspace_path: PathBuf,
     /// Commit SHA captured when the worktree was created so even sub-agent commits are diffed.
     pub base_commit: String,
+    cleaned_up: bool,
 }
 
 impl EphemeralWorktree {
@@ -197,6 +198,7 @@ impl EphemeralWorktree {
             path: canonical,
             workspace_path,
             base_commit,
+            cleaned_up: false,
         })
     }
 
@@ -252,30 +254,53 @@ impl EphemeralWorktree {
             untracked,
         })
     }
+
+    /// Removes the ephemeral git worktree and temp directory on Tokio's blocking thread pool so
+    /// async worker threads never stall on `git worktree remove` / `remove_dir_all`.
+    pub async fn cleanup(mut self) {
+        self.cleaned_up = true;
+        let repo_root = self.repo_root.clone();
+        let path = self.path.clone();
+        let _ = tokio::task::spawn_blocking(move || cleanup_worktree_sync(&repo_root, &path)).await;
+    }
 }
 
-impl Drop for EphemeralWorktree {
-    fn drop(&mut self) {
-        let path_str = self.path.to_string_lossy().into_owned();
-        let removed = std::process::Command::new("git")
-            .args(["worktree", "remove", "--force", &path_str])
-            .current_dir(&self.repo_root)
+fn cleanup_worktree_sync(repo_root: &Path, path: &Path) {
+    let path_str = path.to_string_lossy().into_owned();
+    let removed = std::process::Command::new("git")
+        .args(["worktree", "remove", "--force", &path_str])
+        .current_dir(repo_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let _ = std::fs::remove_dir_all(path);
+    if !removed {
+        let _ = std::process::Command::new("git")
+            .args(["worktree", "prune"])
+            .current_dir(repo_root)
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        let _ = std::fs::remove_dir_all(&self.path);
-        if !removed {
-            let _ = std::process::Command::new("git")
-                .args(["worktree", "prune"])
-                .current_dir(&self.repo_root)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            .status();
+    }
+}
+
+impl Drop for EphemeralWorktree {
+    fn drop(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
+        let repo_root = self.repo_root.clone();
+        let path = self.path.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || cleanup_worktree_sync(&repo_root, &path));
+        } else {
+            cleanup_worktree_sync(&repo_root, &path);
         }
     }
 }
@@ -1324,8 +1349,12 @@ mod tests {
         let p2 = dir.join(".wt2.patch");
         std::fs::write(&p1, &c1.diff).unwrap();
         std::fs::write(&p2, &c2.diff).unwrap();
-        drop(wt1);
-        drop(wt2);
+        let wt1_path = wt1.path.clone();
+        let wt2_path = wt2.path.clone();
+        wt1.cleanup().await;
+        wt2.cleanup().await;
+        assert!(!wt1_path.exists());
+        assert!(!wt2_path.exists());
 
         apply_patch_file(&dir, &p1).await.unwrap();
         let msg = apply_patch_file_with_options(&dir, &p2, true).await.unwrap();

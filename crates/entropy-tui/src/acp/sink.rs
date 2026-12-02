@@ -1,7 +1,6 @@
 //! ACP `session/update` streaming sink, tool metadata/locations, usage updates, and history replay.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,11 +12,13 @@ use entropy::{
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
+use crate::stdio_writer::AsyncFrameWriter;
+
 const MAX_DIFF_PREVIEW_BYTES: u64 = 256 * 1024;
 
 use super::{
     PendingClientRequest, PendingClientRequests, emit_session_update, emit_text_chunk,
-    write_json_line,
+    try_emit_session_update, try_emit_text_chunk, try_write_json_line,
 };
 
 struct DeltaCursor {
@@ -32,7 +33,7 @@ struct DeltaCursor {
 pub(super) struct AcpEventSink {
     session_id: String,
     cwd: PathBuf,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: AsyncFrameWriter,
     sessions: Arc<SessionManager>,
     pending_client_reqs: PendingClientRequests,
     next_client_req_id: Arc<AtomicU64>,
@@ -45,7 +46,7 @@ impl AcpEventSink {
     pub(super) fn new(
         session_id: String,
         cwd: PathBuf,
-        writer: Arc<Mutex<Box<dyn Write + Send>>>,
+        writer: AsyncFrameWriter,
         sessions: Arc<SessionManager>,
         pending_client_reqs: PendingClientRequests,
         next_client_req_id: Arc<AtomicU64>,
@@ -85,7 +86,7 @@ impl EventSink for AcpEventSink {
                 if reasoning.len() > cur.sent_reasoning {
                     let chunk = &reasoning[cur.sent_reasoning..];
                     cur.sent_reasoning = reasoning.len();
-                    emit_text_chunk(&self.writer, &self.session_id, "agent_thought_chunk", chunk);
+                    try_emit_text_chunk(&self.writer, &self.session_id, "agent_thought_chunk", chunk);
                 }
                 if content.len() < cur.sent_content || !content.is_char_boundary(cur.sent_content) {
                     cur.sent_content = 0;
@@ -93,7 +94,7 @@ impl EventSink for AcpEventSink {
                 if content.len() > cur.sent_content {
                     let chunk = &content[cur.sent_content..];
                     cur.sent_content = content.len();
-                    emit_text_chunk(&self.writer, &self.session_id, "agent_message_chunk", chunk);
+                    try_emit_text_chunk(&self.writer, &self.session_id, "agent_message_chunk", chunk);
                 }
             }
             HarnessEvent::Message { message, .. } => {
@@ -107,7 +108,7 @@ impl EventSink for AcpEventSink {
                                 cur.sent_reasoning = 0;
                             }
                             if reasoning.len() > cur.sent_reasoning {
-                                emit_text_chunk(
+                                try_emit_text_chunk(
                                     &self.writer,
                                     &self.session_id,
                                     "agent_thought_chunk",
@@ -122,7 +123,7 @@ impl EventSink for AcpEventSink {
                                 cur.sent_content = 0;
                             }
                             if content.len() > cur.sent_content {
-                                emit_text_chunk(
+                                try_emit_text_chunk(
                                     &self.writer,
                                     &self.session_id,
                                     "agent_message_chunk",
@@ -152,7 +153,7 @@ impl EventSink for AcpEventSink {
                                         .unwrap_or_else(|e| e.into_inner())
                                         .insert(call_id.to_string(), diff_block);
                                 }
-                                emit_tool_call_start_parsed(
+                                try_emit_tool_call_start_parsed(
                                     &self.writer,
                                     &self.session_id,
                                     &self.cwd,
@@ -171,7 +172,7 @@ impl EventSink for AcpEventSink {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(call_id);
-                        emit_tool_call_result(
+                        try_emit_tool_call_result(
                             &self.writer,
                             &self.session_id,
                             &message,
@@ -183,7 +184,7 @@ impl EventSink for AcpEventSink {
             }
             HarnessEvent::ToolOutput { call, chunk, .. } => {
                 if !chunk.is_empty() {
-                    emit_session_update(
+                    try_emit_session_update(
                         &self.writer,
                         &self.session_id,
                         json!({
@@ -212,7 +213,7 @@ impl EventSink for AcpEventSink {
                 cur.last_size = size;
                 drop(cur);
                 if !estimated && size > 0 {
-                    emit_session_update(
+                    try_emit_session_update(
                         &self.writer,
                         &self.session_id,
                         json!({
@@ -240,7 +241,7 @@ impl EventSink for AcpEventSink {
                             "currency": "USD"
                         });
                     }
-                    emit_session_update(&self.writer, &self.session_id, payload);
+                    try_emit_session_update(&self.writer, &self.session_id, payload);
                 }
             }
             HarnessEvent::Approval {
@@ -294,7 +295,7 @@ impl EventSink for AcpEventSink {
                         ]
                     }
                 });
-                write_json_line(&self.writer, &perm_req);
+                try_write_json_line(&self.writer, &perm_req);
 
                 let sessions = self.sessions.clone();
                 let cancelled = self.cancelled.clone();
@@ -342,30 +343,13 @@ impl EventSink for AcpEventSink {
     }
 }
 
-fn emit_tool_call_start(
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
-    session_id: &str,
-    cwd: &Path,
-    call: &Value,
-    status: &str,
-) {
-    let call_id = call["id"].as_str().unwrap_or("");
-    let name = call["function"]["name"].as_str().unwrap_or("tool");
-    let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
-    let parsed_input: Value =
-        serde_json::from_str(raw_args).unwrap_or_else(|_| json!({ "raw": raw_args }));
-    emit_tool_call_start_parsed(writer, session_id, cwd, call_id, name, parsed_input, status);
-}
-
-fn emit_tool_call_start_parsed(
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
-    session_id: &str,
+fn build_tool_call_start_update(
     cwd: &Path,
     call_id: &str,
     name: &str,
     parsed_input: Value,
     status: &str,
-) {
+) -> Value {
     let locations = extract_tool_locations(cwd, name, &parsed_input);
     let title = format_tool_title_value(name, &parsed_input);
     let mut update = json!({
@@ -379,15 +363,39 @@ fn emit_tool_call_start_parsed(
     if !locations.is_empty() {
         update["locations"] = Value::Array(locations);
     }
-    emit_session_update(writer, session_id, update);
+    update
 }
 
-fn emit_tool_call_result(
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+fn try_emit_tool_call_start_parsed(
+    writer: &AsyncFrameWriter,
     session_id: &str,
-    message: &Value,
-    diff_block: Option<Value>,
+    cwd: &Path,
+    call_id: &str,
+    name: &str,
+    parsed_input: Value,
+    status: &str,
 ) {
+    let update = build_tool_call_start_update(cwd, call_id, name, parsed_input, status);
+    try_emit_session_update(writer, session_id, update);
+}
+
+async fn emit_tool_call_start(
+    writer: &AsyncFrameWriter,
+    session_id: &str,
+    cwd: &Path,
+    call: &Value,
+    status: &str,
+) {
+    let call_id = call["id"].as_str().unwrap_or("");
+    let name = call["function"]["name"].as_str().unwrap_or("tool");
+    let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
+    let parsed_input: Value =
+        serde_json::from_str(raw_args).unwrap_or_else(|_| json!({ "raw": raw_args }));
+    let update = build_tool_call_start_update(cwd, call_id, name, parsed_input, status);
+    emit_session_update(writer, session_id, update).await;
+}
+
+fn build_tool_call_result_update(message: &Value, diff_block: Option<Value>) -> Value {
     let call_id = message["tool_call_id"].as_str().unwrap_or("");
     let out = extract_message_text(&message["content"]);
     let status = if out.starts_with("Error:") {
@@ -408,23 +416,39 @@ fn emit_tool_call_result(
             "text": out
         }
     }));
-    emit_session_update(
-        writer,
-        session_id,
-        json!({
-            "sessionUpdate": "tool_call_update",
-            "toolCallId": call_id,
-            "status": status,
-            "content": content,
-            "rawOutput": out
-        }),
-    );
+    json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": call_id,
+        "status": status,
+        "content": content,
+        "rawOutput": out
+    })
+}
+
+fn try_emit_tool_call_result(
+    writer: &AsyncFrameWriter,
+    session_id: &str,
+    message: &Value,
+    diff_block: Option<Value>,
+) {
+    let update = build_tool_call_result_update(message, diff_block);
+    try_emit_session_update(writer, session_id, update);
+}
+
+async fn emit_tool_call_result(
+    writer: &AsyncFrameWriter,
+    session_id: &str,
+    message: &Value,
+    diff_block: Option<Value>,
+) {
+    let update = build_tool_call_result_update(message, diff_block);
+    emit_session_update(writer, session_id, update).await;
 }
 
 /// Replays persisted chat history (user messages, reasoning, assistant text, tool calls, and tool
 /// results) as ACP `session/update` notifications during `session/load`.
-pub(super) fn replay_chat_history(
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+pub(super) async fn replay_chat_history(
+    writer: &AsyncFrameWriter,
     session_id: &str,
     cwd: &Path,
     messages: &[Value],
@@ -434,27 +458,27 @@ pub(super) fn replay_chat_history(
             Some("user") => {
                 let text = extract_message_text(&msg["content"]);
                 if !text.is_empty() {
-                    emit_text_chunk(writer, session_id, "user_message_chunk", &text);
+                    emit_text_chunk(writer, session_id, "user_message_chunk", &text).await;
                 }
             }
             Some("assistant") => {
                 if let Some(reasoning) = msg.get("reasoning").and_then(Value::as_str)
                     && !reasoning.is_empty()
                 {
-                    emit_text_chunk(writer, session_id, "agent_thought_chunk", reasoning);
+                    emit_text_chunk(writer, session_id, "agent_thought_chunk", reasoning).await;
                 }
                 let text = extract_message_text(&msg["content"]);
                 if !text.is_empty() {
-                    emit_text_chunk(writer, session_id, "agent_message_chunk", &text);
+                    emit_text_chunk(writer, session_id, "agent_message_chunk", &text).await;
                 }
                 if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
-                        emit_tool_call_start(writer, session_id, cwd, call, "in_progress");
+                        emit_tool_call_start(writer, session_id, cwd, call, "in_progress").await;
                     }
                 }
             }
             Some("tool") => {
-                emit_tool_call_result(writer, session_id, msg, None);
+                emit_tool_call_result(writer, session_id, msg, None).await;
             }
             _ => {}
         }

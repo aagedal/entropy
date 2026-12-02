@@ -437,11 +437,22 @@ fn handle_overlay_key(
                 state.overlay = Some(overlay);
                 return;
             }
-            Overlay::Search { query, hits, selected } if !query.is_empty() => {
+            Overlay::Search {
+                query,
+                hits,
+                selected,
+                searching,
+            } if !query.is_empty() => {
                 query.clear();
                 hits.clear();
                 *selected = 0;
+                *searching = false;
+                state.search_seq = state.search_seq.wrapping_add(1);
                 state.overlay = Some(overlay);
+                return;
+            }
+            Overlay::TrustWorkspace => {
+                state.decline_workspace_trust();
                 return;
             }
             _ => return,
@@ -462,6 +473,23 @@ fn handle_overlay_key(
                 return;
             }
         }
+        Overlay::TrustWorkspace => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                let action = state.approve_workspace_trust(true);
+                let _ = dispatch_action(state, action, tx);
+                return;
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                let action = state.approve_workspace_trust(false);
+                let _ = dispatch_action(state, action, tx);
+                return;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                state.decline_workspace_trust();
+                return;
+            }
+            _ => {}
+        },
         Overlay::Shortcuts { scroll } => {
             let max_scroll = state.overlay_max_scroll.get();
             match key.code {
@@ -601,6 +629,7 @@ fn handle_overlay_key(
                                 && sub.patch_status.is_none()
                             {
                                 if !patch_path.is_file() {
+                                    sub.patch_exists = false;
                                     state.push_notice(
                                         format!(
                                             "Patch file no longer exists on disk: {}",
@@ -632,6 +661,7 @@ fn handle_overlay_key(
                             {
                                 let title = sub.title.clone();
                                 let _ = std::fs::remove_file(&patch_path);
+                                sub.patch_exists = false;
                                 sub.patch_status = Some("discarded".into());
                                 state.push_notice(
                                     format!("Discarded worktree patch for `{title}`."),
@@ -812,7 +842,12 @@ fn handle_overlay_key(
                 }
             }
         }
-        Overlay::Search { query, hits, selected } => {
+        Overlay::Search {
+            query,
+            hits,
+            selected,
+            searching,
+        } => {
             if key.modifiers.contains(KeyModifiers::CONTROL) {
                 match key.code {
                     KeyCode::Char('p') => {
@@ -827,6 +862,8 @@ fn handle_overlay_key(
                         query.clear();
                         hits.clear();
                         *selected = 0;
+                        *searching = false;
+                        state.search_seq = state.search_seq.wrapping_add(1);
                     }
                     _ => {}
                 }
@@ -842,8 +879,15 @@ fn handle_overlay_key(
                     }
                     KeyCode::Backspace => {
                         query.pop();
-                        *hits = state.store.search(&state.project_id, query, 30);
                         *selected = 0;
+                        if query.trim().is_empty() {
+                            hits.clear();
+                            *searching = false;
+                            state.search_seq = state.search_seq.wrapping_add(1);
+                        } else {
+                            *searching = true;
+                            spawn_session_search(state, query.clone(), tx);
+                        }
                     }
                     KeyCode::Enter => {
                         if let Some(hit) = hits.get((*selected).min(hits.len().saturating_sub(1))) {
@@ -854,8 +898,9 @@ fn handle_overlay_key(
                     }
                     KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
                         query.push(ch);
-                        *hits = state.store.search(&state.project_id, query, 30);
                         *selected = 0;
+                        *searching = true;
+                        spawn_session_search(state, query.clone(), tx);
                     }
                     _ => {}
                 }
@@ -1364,7 +1409,50 @@ pub(crate) fn dispatch_action(
                 let _ = tx.send(TuiEvent::McpReady(std::sync::Arc::new(mgr)));
             });
         }
+        CommandAction::ApplyWorkspaceTrust {
+            reconnect_mcp,
+            connect,
+        } => {
+            if reconnect_mcp {
+                let all_mcp = state.config.mcp.clone();
+                let root = state.workspace_root.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mgr = entropy::McpManager::connect_all(&all_mcp, &root).await;
+                    let _ = tx.send(TuiEvent::McpReady(std::sync::Arc::new(mgr)));
+                });
+            }
+            if let Some(spec) = connect {
+                state.connection.connecting = true;
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let conn = resolve_connection_spec(spec).await;
+                    let _ = tx.send(TuiEvent::Connected(conn));
+                });
+            }
+        }
+        CommandAction::SearchSessions { query } => {
+            spawn_session_search(state, query, tx);
+        }
     }
     LoopEffect::None
+}
+
+/// Offloads full-text chat search onto Tokio's blocking thread pool so typing in `Overlay::Search`
+/// never stalls the TUI event loop.
+fn spawn_session_search(
+    state: &mut AppState,
+    query: String,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
+    state.search_seq = state.search_seq.wrapping_add(1);
+    let seq = state.search_seq;
+    let store = state.store.clone();
+    let project_id = state.project_id.clone();
+    let tx = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let hits = store.search(&project_id, &query, 30);
+        let _ = tx.send(TuiEvent::SearchResults { seq, query, hits });
+    });
 }
 

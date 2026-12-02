@@ -134,8 +134,24 @@ impl ServerCapabilities {
 
 struct StdioProcess {
     _child: Child,
+    #[cfg(unix)]
+    pid: Option<u32>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+}
+
+#[cfg(unix)]
+impl Drop for StdioProcess {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid
+            && pid > 0
+        {
+            // SAFETY: `pid` is the process-group leader created via `process_group(0)` on spawn.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 struct StdioMcpClient {
@@ -177,16 +193,22 @@ impl StdioMcpClient {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         for (k, v) in &self.cfg.env {
             cmd.env(k, v);
         }
         let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning MCP server `{}` ({})", self.name, self.cfg.command))?;
+        #[cfg(unix)]
+        let pid = child.id();
         let stdin = child.stdin.take().context("MCP stdin not piped")?;
         let stdout = child.stdout.take().context("MCP stdout not piped")?;
         let mut proc = StdioProcess {
             _child: child,
+            #[cfg(unix)]
+            pid,
             stdin,
             stdout: BufReader::new(stdout),
         };
