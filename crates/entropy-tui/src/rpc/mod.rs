@@ -186,6 +186,13 @@ enum InternalEvent {
         error: Option<String>,
         checkpoint: Option<TurnCheckpoint>,
     },
+    CompactFinished {
+        chat_id: String,
+        req_id: Option<Value>,
+        updated_chat: Option<Box<Chat>>,
+        result: Result<Option<String>, String>,
+    },
+    AsyncOpDone,
 }
 
 /// Configuration for running an RPC session.
@@ -353,9 +360,10 @@ where
     let mut line_reader = crate::acp::LimitedLineReader::new(reader, MAX_RPC_LINE_BYTES);
     let mut stdin_closed = false;
     let mut active_turn = false;
+    let mut pending_async_ops = 0usize;
 
     loop {
-        if (stdin_closed && !active_turn) || *writer_closed_rx.borrow() {
+        if (stdin_closed && !active_turn && pending_async_ops == 0) || *writer_closed_rx.borrow() {
             break;
         }
 
@@ -386,6 +394,36 @@ where
                             busy: false,
                             error,
                         });
+                    }
+                    InternalEvent::CompactFinished {
+                        chat_id,
+                        req_id,
+                        updated_chat,
+                        result,
+                    } => {
+                        active_turn = false;
+                        match result {
+                            Ok(Some(summary)) => {
+                                if chat_id == chat.id {
+                                    if let Some(updated) = updated_chat {
+                                        chat = *updated;
+                                    } else if let Ok(reloaded) = cfg.store.load(&project_id, &chat_id) {
+                                        chat = reloaded;
+                                    }
+                                    sessions.file_tracker().clear_read_ranges();
+                                }
+                                write_ok(&writer, req_id, json!({"compacted": true, "summary": summary})).await;
+                            }
+                            Ok(None) => {
+                                write_ok(&writer, req_id, json!({"compacted": false})).await;
+                            }
+                            Err(e) => {
+                                write_err(&writer, req_id, format!("compaction failed: {e}")).await;
+                            }
+                        }
+                    }
+                    InternalEvent::AsyncOpDone => {
+                        pending_async_ops = pending_async_ops.saturating_sub(1);
                     }
                 }
             }
@@ -1022,15 +1060,63 @@ where
                             write_err(&writer, req_id, "no model connected").await;
                             continue;
                         }
+                        let (mut stopped, _steer_rx, _follow_up_rx) =
+                            match sessions.begin_turn(&chat.id, &project_id) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    write_err(&writer, req_id, format!("cannot compact right now: {e:#}")).await;
+                                    continue;
+                                }
+                            };
+                        active_turn = true;
+                        let store = cfg.store.clone();
                         let endpoint = cfg.connection.endpoint();
-                        match compact_chat_with_focus(&cfg.store, &endpoint, &mut chat, 4, focus.as_deref()).await {
-                            Ok(Some(summary)) => {
-                                sessions.file_tracker().clear_read_ranges();
-                                write_ok(&writer, req_id, json!({"compacted": true, "summary": summary})).await;
+                        let mut chat_clone = chat.clone();
+                        let chat_id = chat_clone.id.clone();
+                        let sessions_for_task = sessions.clone();
+                        let internal_tx_for_task = internal_tx.clone();
+                        tokio::spawn(async move {
+                            struct RpcCompactGuard {
+                                sessions: Arc<SessionManager>,
+                                chat_id: String,
+                                req_id: Option<Value>,
+                                internal_tx: Option<mpsc::UnboundedSender<InternalEvent>>,
                             }
-                            Ok(None) => write_ok(&writer, req_id, json!({"compacted": false})).await,
-                            Err(e) => write_err(&writer, req_id, format!("compaction failed: {e:#}")).await,
-                        }
+                            impl Drop for RpcCompactGuard {
+                                fn drop(&mut self) {
+                                    if let Some(tx) = self.internal_tx.take() {
+                                        self.sessions.end_turn(&self.chat_id);
+                                        let _ = tx.send(InternalEvent::CompactFinished {
+                                            chat_id: self.chat_id.clone(),
+                                            req_id: self.req_id.take(),
+                                            updated_chat: None,
+                                            result: Err("compaction task terminated unexpectedly".into()),
+                                        });
+                                    }
+                                }
+                            }
+                            let mut guard = RpcCompactGuard {
+                                sessions: sessions_for_task.clone(),
+                                chat_id: chat_id.clone(),
+                                req_id: req_id.clone(),
+                                internal_tx: Some(internal_tx_for_task.clone()),
+                            };
+                            let res = tokio::select! {
+                                r = compact_chat_with_focus(&store, &endpoint, &mut chat_clone, 4, focus.as_deref()) => {
+                                    r.map_err(|e| format!("{e:#}"))
+                                }
+                                _ = stopped.wait_for(|s| *s) => Err("cancelled".into()),
+                            };
+                            sessions_for_task.end_turn(&chat_id);
+                            guard.internal_tx = None;
+                            let updated_chat = res.is_ok().then(|| Box::new(chat_clone));
+                            let _ = internal_tx_for_task.send(InternalEvent::CompactFinished {
+                                chat_id,
+                                req_id,
+                                updated_chat,
+                                result: res,
+                            });
+                        });
                     }
 
                     RpcCommand::SetMode { mode } => {
@@ -1124,11 +1210,11 @@ where
                         match policy.trim().to_ascii_lowercase().as_str() {
                             "commands" => {
                                 cfg.approvals = ApprovalPolicy::Commands;
-                                sessions.set_auto_allow_session(false);
+                                sessions.clear_session_approvals();
                             }
                             "everything" => {
                                 cfg.approvals = ApprovalPolicy::Everything;
-                                sessions.set_auto_allow_session(false);
+                                sessions.clear_session_approvals();
                             }
                             "never" => cfg.approvals = ApprovalPolicy::Never,
                             other => {
@@ -1231,16 +1317,28 @@ where
                     }
 
                     RpcCommand::McpReadResource { server, uri } => {
-                        let Some(mcp) = &mcp_manager else {
+                        let Some(mcp) = mcp_manager.clone() else {
                             write_err(&writer, req_id, "no MCP servers connected").await;
                             continue;
                         };
-                        match mcp.read_resource(server.as_deref(), &uri).await {
-                            Ok(content) => {
-                                write_ok(&writer, req_id, json!({ "uri": uri, "content": content })).await
+                        pending_async_ops += 1;
+                        let writer = writer.clone();
+                        let done_tx = internal_tx.clone();
+                        tokio::spawn(async move {
+                            struct AsyncOpGuard(mpsc::UnboundedSender<InternalEvent>);
+                            impl Drop for AsyncOpGuard {
+                                fn drop(&mut self) {
+                                    let _ = self.0.send(InternalEvent::AsyncOpDone);
+                                }
                             }
-                            Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
-                        }
+                            let _guard = AsyncOpGuard(done_tx);
+                            match mcp.read_resource(server.as_deref(), &uri).await {
+                                Ok(content) => {
+                                    write_ok(&writer, req_id, json!({ "uri": uri, "content": content })).await
+                                }
+                                Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
+                            }
+                        });
                     }
 
                     RpcCommand::McpPrompts { server } => {
@@ -1259,17 +1357,29 @@ where
                     }
 
                     RpcCommand::McpGetPrompt { server, name, arguments } => {
-                        let Some(mcp) = &mcp_manager else {
+                        let Some(mcp) = mcp_manager.clone() else {
                             write_err(&writer, req_id, "no MCP servers connected").await;
                             continue;
                         };
                         let args_obj = if arguments.is_object() { arguments } else { json!({}) };
-                        match mcp.get_prompt(server.as_deref(), &name, args_obj).await {
-                            Ok(messages) => {
-                                write_ok(&writer, req_id, json!({ "name": name, "messages": messages })).await
+                        pending_async_ops += 1;
+                        let writer = writer.clone();
+                        let done_tx = internal_tx.clone();
+                        tokio::spawn(async move {
+                            struct AsyncOpGuard(mpsc::UnboundedSender<InternalEvent>);
+                            impl Drop for AsyncOpGuard {
+                                fn drop(&mut self) {
+                                    let _ = self.0.send(InternalEvent::AsyncOpDone);
+                                }
                             }
-                            Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
-                        }
+                            let _guard = AsyncOpGuard(done_tx);
+                            match mcp.get_prompt(server.as_deref(), &name, args_obj).await {
+                                Ok(messages) => {
+                                    write_ok(&writer, req_id, json!({ "name": name, "messages": messages })).await
+                                }
+                                Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
+                            }
+                        });
                     }
 
                     RpcCommand::Patches => {

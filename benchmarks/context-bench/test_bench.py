@@ -3,11 +3,18 @@
 
 from __future__ import annotations
 
+import gzip
+import http.client
+import io
 import json
+import os
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -274,6 +281,211 @@ class ContextBenchTests(unittest.TestCase):
         ):
             self.assertIn(rel, s5_prompt)
             self.assertTrue((repo_root / rel).is_file(), f"missing S5 target file: {rel}")
+
+    def test_stub_detection_checks_responses_output_and_multiblock_anthropic(self) -> None:
+        resp_body = {
+            "model": "gpt-5",
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "call_id": "c1",
+                    "output": "[Earlier tool output pruned to save context]",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "c2",
+                    "output": "[src/lib.rs unchanged since earlier read in this session]",
+                },
+            ],
+        }
+        rmeta = proxy.analyze_request_payload("openai-responses", resp_body, 300)
+        self.assertTrue(rmeta["has_pruned_stubs"])
+        self.assertTrue(rmeta["has_dedup_stubs"])
+
+        anth_body = {
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "keep going"},
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": [
+                                {"type": "text", "text": "header"},
+                                {"type": "text", "text": "[Pruned tool output: read]"},
+                            ],
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t2",
+                            "content": "[Conversation summary of earlier turns]",
+                        },
+                    ],
+                }
+            ],
+        }
+        ameta = proxy.analyze_request_payload("anthropic-messages", anth_body, 400)
+        self.assertTrue(ameta["has_pruned_stubs"])
+        self.assertTrue(ameta["has_compaction"])
+
+    def test_chunked_request_escaped_mock_model_and_gzip_sse_forwarding(self) -> None:
+        # 1. Mock proxy escapes model_id containing quotes and accepts Transfer-Encoding: chunked.
+        server, state, port = proxy.start_proxy_in_thread(
+            upstream_url="http://127.0.0.1:1/v1",
+            log_path=None,
+            harness="entropy",
+            scenario="S1-cold-question",
+            port=0,
+            mock=True,
+        )
+        try:
+            body_bytes = json.dumps(
+                {
+                    "model": 'weird"model\\name',
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }
+            ).encode("utf-8")
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.putrequest("POST", "/v1/chat/completions")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            part1, part2 = body_bytes[:20], body_bytes[20:]
+            conn.send(f"{len(part1):x}\r\n".encode() + part1 + b"\r\n")
+            conn.send(f"{len(part2):x}\r\n".encode() + part2 + b"\r\n0\r\n\r\n")
+            resp = conn.getresponse()
+            raw_sse = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            conn.close()
+            # Every SSE data JSON line must be valid JSON with the escaped model id.
+            parsed_models = []
+            for line in raw_sse.splitlines():
+                if line.startswith("data:") and "[DONE]" not in line:
+                    obj = json.loads(line[5:].strip())
+                    parsed_models.append(obj["model"])
+            self.assertTrue(parsed_models)
+            self.assertTrue(all(m == 'weird"model\\name' for m in parsed_models))
+            self.assertEqual(len(state.records), 1)
+            self.assertEqual(state.records[0]["model"], 'weird"model\\name')
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # 2. Upstream gzip-compressed SSE is decompressed incrementally and mid-stream error does not append 502.
+        sse_plain = (
+            b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            b'data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":5,"total_tokens":47}}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        gz_payload = gzip.compress(sse_plain)
+
+        class UpstreamHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(n)
+                if self.path.endswith("/fail-mid-stream"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.end_headers()
+                    # Send corrupt gzip bytes after 200 headers to trigger decompression error mid-stream.
+                    self.wfile.write(b"\x1f\x8b\x08\x00not-valid-gzip")
+                    self.wfile.flush()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(gz_payload)))
+                self.end_headers()
+                self.wfile.write(gz_payload)
+                self.wfile.flush()
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+        up_port = upstream.server_address[1]
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        p_server, p_state, p_port = proxy.start_proxy_in_thread(
+            upstream_url=f"http://127.0.0.1:{up_port}",
+            log_path=None,
+            harness="entropy",
+            scenario="S1-cold-question",
+            port=0,
+            mock=False,
+        )
+        try:
+            req = Request(
+                f"http://127.0.0.1:{p_port}/v1/chat/completions",
+                data=json.dumps({"model": "m", "stream": True, "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIsNone(resp.getheader("Content-Encoding"))
+                got = resp.read()
+            self.assertEqual(got, sse_plain)
+            self.assertEqual(p_state.records[0]["prompt_tokens"], 42)
+
+            # Mid-stream decompression failure after 200 headers must NOT inject a second HTTP/1.1 502 response.
+            conn = http.client.HTTPConnection("127.0.0.1", p_port, timeout=5)
+            conn.request(
+                "POST",
+                "/v1/chat/completions/fail-mid-stream",
+                body=json.dumps({"model": "m", "stream": True, "messages": []}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            resp2 = conn.getresponse()
+            body2 = resp2.read()
+            conn.close()
+            self.assertEqual(resp2.status, 200)
+            self.assertNotIn(b"HTTP/1.1 502", body2)
+        finally:
+            p_server.shutdown()
+            p_server.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_openai_api_key_forwarded_for_entropy_and_pi(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_patch = {"OPENAI_API_KEY": "sk-openai-test"}
+            with patch.dict(os.environ, env_patch, clear=False):
+                os.environ.pop("ENTROPY_API_KEY", None)
+                _, e_env = run_bench.build_harness_command(
+                    "entropy",
+                    "hi",
+                    "http://127.0.0.1:9999",
+                    "https://api.openai.com/v1",
+                    "gpt-5",
+                    tmp_path,
+                    "entropy",
+                    10,
+                    temp_dir=tmp_path,
+                )
+                self.assertEqual(e_env.get("ENTROPY_API_KEY"), "sk-openai-test")
+
+                _, _ = run_bench.build_harness_command(
+                    "pi",
+                    "hi",
+                    "http://127.0.0.1:9999",
+                    "https://api.openai.com/v1",
+                    "gpt-5",
+                    tmp_path,
+                    "entropy",
+                    10,
+                    temp_dir=tmp_path,
+                )
+                models_cfg = json.loads((tmp_path / "pi-agent" / "models.json").read_text(encoding="utf-8"))
+                self.assertEqual(models_cfg["providers"]["bench"]["apiKey"], "$OPENAI_API_KEY")
+
+    def test_read_chunked_body_handles_extensions_and_trailers(self) -> None:
+        raw = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n"
+        self.assertEqual(proxy._read_chunked_body(io.BytesIO(raw)), b"hello world")
 
 
 if __name__ == "__main__":

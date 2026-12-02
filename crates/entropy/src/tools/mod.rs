@@ -14,7 +14,7 @@ mod workspace;
 mod tests;
 
 pub use compact_output::{clean_ansi_and_cr, compact_command_output};
-pub(crate) use process::shell_single_quote;
+pub(crate) use process::{interpolate_shell_template, shell_single_quote};
 pub use process::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_TIMEOUT,
     LocalShellRunner, MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback, ToolProvider,
@@ -138,6 +138,12 @@ pub fn subagent_inline_output_cap(context_window: u64) -> usize {
     (inline_output_cap(context_window).saturating_mul(2) / 3).clamp(4_000, 12_000)
 }
 
+fn offloaded_output_registry() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 /// If `text` exceeds `max_inline_chars`, writes the full output to `<tmp>/entropy-out-<call_id>.txt`
 /// and returns a bounded head/tail snippet pointing to the file for on-demand `read(offset, limit)` / `grep`.
 pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> String {
@@ -184,6 +190,10 @@ pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> S
         .and_then(|mut f| f.write_all(text.as_bytes()));
     if written.is_ok() {
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        offloaded_output_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(canonical.clone());
         format!(
             "{head}\n… [{omitted} chars omitted; full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",
             text.len(),
@@ -194,21 +204,32 @@ pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> S
     }
 }
 
-pub(super) fn is_offloaded_output_file(real: &Path) -> bool {
-    let Ok(tmp_dir) = std::fs::canonicalize(std::env::temp_dir()) else {
-        return false;
-    };
-    if real.parent() != Some(tmp_dir.as_path()) {
-        return false;
-    }
-    if !real
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name.starts_with("entropy-out-") && name.ends_with(".txt"))
+/// Async variant of [`offload_if_large`] that performs temp-file I/O on a blocking thread pool.
+pub async fn offload_if_large_async(
+    text: String,
+    call_id: String,
+    max_inline_chars: usize,
+) -> String {
+    if crate::attachments::is_encoded_tool_image(&text) || text.chars().count() <= max_inline_chars
     {
+        return text;
+    }
+    tokio::task::spawn_blocking(move || offload_if_large(&text, &call_id, max_inline_chars))
+        .await
+        .unwrap_or_default()
+}
+
+pub(super) fn is_offloaded_output_file(real: &Path) -> bool {
+    let canonical = std::fs::canonicalize(real).unwrap_or_else(|_| real.to_path_buf());
+    let registered = offloaded_output_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&canonical);
+    if !registered {
         return false;
     }
-    std::fs::symlink_metadata(real).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    std::fs::symlink_metadata(&canonical)
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
 }
 
 pub(super) fn tail_diagnostic(output: &str, max_lines: usize, max_chars: usize) -> String {

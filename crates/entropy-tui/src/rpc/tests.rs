@@ -626,3 +626,112 @@ async fn rpc_exits_cleanly_on_stdout_broken_pipe() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn rpc_compact_does_not_block_stop_and_tightening_approvals_clears_overrides() {
+    let dir = std::env::temp_dir().join(format!("entropy-rpc-compact-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Hanging TCP listener so `compact` stays in flight until `stop` cancels it.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _accept_guard = tokio::spawn(async move {
+        let mut sockets = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            sockets.push(sock);
+        }
+    });
+
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let mut chat = Chat::new(&project_id);
+    // Seed enough tokens so `plan_compaction` definitely triggers an LLM compaction call.
+    let big_body = "detail ".repeat(600);
+    for i in 0..8 {
+        chat.messages.push(json!({"role": "user", "content": format!("msg {i}: {big_body}")}));
+        chat.messages.push(json!({"role": "assistant", "content": format!("reply {i}: {big_body}")}));
+    }
+    store.save(&mut chat).unwrap();
+
+    let cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store,
+        connection: Connection {
+            base_url: format!("http://{addr}/v1"),
+            api_key: String::new(),
+            model: "mock-model".into(),
+            context_window: 8_192,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Auto,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            startup_warning: None,
+        },
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        initial_chat: chat,
+        max_steps: 4,
+        include_deltas: false,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuf(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_rpc_io(cfg, BufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let _ = wait_for_event(&out_buf, |v| v["type"] == "ready").await;
+
+    // 1. Tightening approvals from `never` to `everything` succeeds cleanly.
+    client_tx
+        .write_all(b"{\"id\":\"ap1\",\"cmd\":\"set_approvals\",\"policy\":\"everything\"}\n")
+        .await
+        .unwrap();
+    let ap_resp = wait_for_event(&out_buf, |v| v["id"] == "ap1").await;
+    assert_eq!(ap_resp["ok"], true);
+    assert_eq!(ap_resp["approvals"], "everything");
+
+    // 2. Start `compact` (which hits the hanging server), verify `state` still responds immediately,
+    //    then send `stop` to cancel compaction promptly!
+    client_tx
+        .write_all(b"{\"id\":\"cmp1\",\"cmd\":\"compact\"}\n{\"id\":\"st1\",\"cmd\":\"state\"}\n")
+        .await
+        .unwrap();
+    let st_resp = wait_for_event(&out_buf, |v| v["id"] == "st1").await;
+    assert_eq!(st_resp["ok"], true);
+    assert_eq!(st_resp["busy"], true);
+
+    client_tx
+        .write_all(b"{\"id\":\"stp1\",\"cmd\":\"stop\"}\n")
+        .await
+        .unwrap();
+    let cmp_resp = wait_for_event(&out_buf, |v| v["id"] == "cmp1").await;
+    assert_eq!(cmp_resp["ok"], false);
+    assert!(
+        cmp_resp["error"].as_str().unwrap_or("").contains("cancelled"),
+        "expected cancelled compaction error: {cmp_resp}"
+    );
+
+    client_tx
+        .write_all(b"{\"id\":\"q1\",\"cmd\":\"quit\"}\n")
+        .await
+        .unwrap();
+    server.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

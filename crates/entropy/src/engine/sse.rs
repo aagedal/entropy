@@ -125,7 +125,7 @@ fn is_valid_json_object(raw: &str) -> bool {
     !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok_and(|v| v.is_object())
 }
 
-pub(super) fn is_truncated_tool_call(reply: &StreamReply, call: &ToolCall) -> bool {
+pub(crate) fn is_truncated_tool_call(reply: &StreamReply, call: &ToolCall) -> bool {
     reply.is_truncated() && !is_valid_json_object(&call.arguments)
 }
 
@@ -315,7 +315,10 @@ fn read_delta_with_state(
         if let Some(id) = new_id {
             call.id = id.to_string();
         }
-        if let Some(name) = part["function"]["name"].as_str() {
+        if let Some(name) = part["function"]["name"].as_str()
+            && !name.is_empty()
+            && (call.name.is_empty() || call.name != name)
+        {
             call.name.push_str(name);
         }
         if let Some(arguments) = part["function"]["arguments"].as_str() {

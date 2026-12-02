@@ -685,3 +685,61 @@ fn trust_workspace_overlay_and_cached_patch_badge_render_cleanly() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn inline_scrollback_renders_images_tools_notices_and_waits_for_pending_calls() {
+    let user_msg = json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Inspect this screenshot"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}, "entropy_image_name": "ui.png"}
+        ]
+    });
+    let assistant_msg = json!({
+        "role": "assistant",
+        "content": "Checking files.",
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": { "name": "read", "arguments": "{\"path\":\"Cargo.toml\"}" }
+        }]
+    });
+    let tool_msg = json!({
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "[package]\nname = \"demo\""
+    });
+
+    // `inline_flushable_limit` stops before assistant message until `call_1` is completed.
+    let pending_msgs = vec![user_msg.clone(), assistant_msg.clone()];
+    let empty_completed = std::collections::HashSet::new();
+    assert_eq!(crate::inline_flushable_limit(&pending_msgs, 0, &empty_completed), 1);
+
+    let full_msgs = vec![user_msg.clone(), assistant_msg.clone(), tool_msg];
+    let done_completed = std::collections::HashSet::from(["call_1".to_string()]);
+    assert_eq!(crate::inline_flushable_limit(&full_msgs, 0, &done_completed), 3);
+
+    // `render_message_for_scrollback` renders leading notices, user image badges, and tool calls.
+    let notice = crate::state::NoticeEntry {
+        after_message: 0,
+        is_error: false,
+        text: "Connected to local server".into(),
+    };
+    let meta = std::collections::HashMap::new();
+    let user_lines = render_message_for_scrollback(&user_msg, &meta, &[&notice], false, false, false, 90);
+    let user_rendered: String = user_lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(user_rendered.contains("Connected to local server"), "{user_rendered}");
+    assert!(user_rendered.contains("[img: ui.png]"), "{user_rendered}");
+
+    let asst_lines = render_message_for_scrollback(&assistant_msg, &meta, &[], false, false, false, 90);
+    let asst_rendered: String = asst_lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(asst_rendered.contains("read") && asst_rendered.contains("Cargo.toml"), "{asst_rendered}");
+}

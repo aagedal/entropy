@@ -39,7 +39,7 @@ fn encodes_file_uris_and_formats_errors_before_warnings() {
 #[tokio::test]
 async fn lsp_manager_spawns_lazily_syncs_edits_and_reports_diagnostics() {
     // Requires python3 for a tiny zero-dep mock stdio LSP server.
-    if !command_in_path("python3") {
+    if command_in_path("python3").is_none() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("entropy-lsp-test-{}", std::process::id()));
@@ -227,7 +227,7 @@ fn resolves_symbol_positions_with_utf16_columns_and_line_tolerance() {
 
 #[tokio::test]
 async fn lsp_skips_redundant_did_change_on_unchanged_readonly_queries_and_caps_preview_size() {
-    if !command_in_path("python3") {
+    if command_in_path("python3").is_none() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("entropy-lsp-cache-{}", std::process::id()));
@@ -332,6 +332,208 @@ while True:
     };
     let formatted = format_lsp_locations(&dir, &[loc], 4_000);
     assert_eq!(formatted.trim(), "huge.rs:1:1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn command_in_path_skips_relative_and_non_executable_entries_and_returns_absolute_path() {
+    let dir = std::env::temp_dir().join(format!("entropy-lsp-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nonexec_dir = dir.join("nonexec");
+    let exec_dir = dir.join("exec");
+    std::fs::create_dir_all(&nonexec_dir).unwrap();
+    std::fs::create_dir_all(&exec_dir).unwrap();
+
+    let nonexec_bin = nonexec_dir.join("rust-analyzer");
+    std::fs::write(&nonexec_bin, "#!/bin/sh\n").unwrap();
+    let exec_bin = exec_dir.join("rust-analyzer");
+    std::fs::write(&exec_bin, "#!/bin/sh\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&nonexec_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Relative and empty entries must be ignored; non-executable file must be skipped on Unix.
+    let path_var = std::env::join_paths([
+        PathBuf::from(""),
+        PathBuf::from("."),
+        PathBuf::from("relative/bin"),
+        nonexec_dir.clone(),
+        exec_dir.clone(),
+    ])
+    .unwrap();
+    let resolved = command_in_path_env("rust-analyzer", &path_var).unwrap();
+    #[cfg(unix)]
+    assert_eq!(resolved, exec_bin);
+    assert!(resolved.is_absolute());
+
+    // Relative-only PATH must never match anything.
+    let rel_only = std::env::join_paths([PathBuf::from("."), PathBuf::from("")]).unwrap();
+    assert!(command_in_path_env("rust-analyzer", &rel_only).is_none());
+
+    // `builtin_lsp_for_extension_with` must store the resolved absolute path in `config.command`.
+    let (name, cfg) =
+        builtin_lsp_for_extension_with("rs", |bin| command_in_path_env(bin, &path_var)).unwrap();
+    assert_eq!(name, "rust-analyzer");
+    assert_eq!(cfg.command, resolved.to_string_lossy());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn read_lsp_message_bounds_blank_lines_and_handles_truncated_large_content_length() {
+    // >64 leading blank lines must be rejected.
+    let too_many_blanks = "\r\n".repeat(MAX_LSP_LEADING_BLANK_LINES + 1);
+    let mut reader = BufReader::new(too_many_blanks.as_bytes());
+    let err = read_lsp_message(&mut reader).await.unwrap_err().to_string();
+    assert!(err.contains("leading blank lines"), "{err}");
+
+    // Valid large Content-Length followed by early EOF must error cleanly without OOM.
+    let truncated = b"Content-Length: 33554432\r\n\r\n{\"jsonrpc\":";
+    let mut reader = BufReader::new(&truncated[..]);
+    let err = read_lsp_message(&mut reader).await.unwrap_err().to_string();
+    assert!(err.contains("unexpected EOF"), "{err}");
+}
+
+#[test]
+fn lexical_normalize_and_cached_uri_keys_avoid_redundant_canonicalize() {
+    assert_eq!(
+        lexical_normalize_path(Path::new("/a/b/../c/./d.rs")),
+        PathBuf::from("/a/c/d.rs")
+    );
+    assert_eq!(
+        lexical_normalize_path(Path::new("/../../x.rs")),
+        PathBuf::from("/x.rs")
+    );
+
+    let shared = LspShared {
+        pending: std::sync::Mutex::new(HashMap::new()),
+        diagnostics: std::sync::Mutex::new(HashMap::new()),
+        diag_notify: Notify::new(),
+        dead_notify: Notify::new(),
+        alive: AtomicBool::new(true),
+        killed: AtomicBool::new(true),
+        child: std::sync::Mutex::new(None),
+        #[cfg(unix)]
+        child_pid: None,
+        canon_workspace_root: PathBuf::from("/private/tmp/proj"),
+        raw_workspace_root: Some(PathBuf::from("/tmp/proj")),
+        uri_key_cache: std::sync::Mutex::new(HashMap::new()),
+    };
+
+    // Raw workspace prefix maps to canonical workspace prefix without hitting disk.
+    let k1 = normalize_uri_key_cached(&shared, "file:///tmp/proj/src/./lib.rs");
+    let k2 = normalize_uri_key_cached(&shared, "file:///private/tmp/proj/src/lib.rs");
+    assert_eq!(k1, "/private/tmp/proj/src/lib.rs");
+    assert_eq!(k1, k2);
+    assert_eq!(shared.uri_key_cache.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn lsp_handles_null_id_notifications_caps_workspace_config_omits_didsave_text_and_caps_sync_size() {
+    if command_in_path("python3").is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("entropy-lsp-hardening-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("demo.rs");
+    std::fs::write(&file, "fn ok() {}\n").unwrap();
+
+    // Mock server sends a huge workspace/configuration request (5000 items), checks that our reply
+    // is capped at 4096, verifies didSave omits `text`, and sends publishDiagnostics with `"id": null`.
+    let mock_script = r#"
+import json, sys
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('utf-8', 'replace').strip()
+        if not s:
+            if length is not None:
+                break
+            continue
+        if s.lower().startswith('content-length:'):
+            length = int(s.split(':', 1)[1].strip())
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode('ascii') + data)
+    sys.stdout.buffer.flush()
+
+config_reply_len = None
+didsave_had_text = None
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        # Send server-to-client request with 5000 items before replying to initialize so
+        # `config_reply_len` is deterministically captured before `didSave` arrives.
+        send_msg({"jsonrpc": "2.0", "id": 999, "method": "workspace/configuration", "params": {"items": [{} for _ in range(5000)]}})
+        reply = read_msg()
+        if reply is not None and reply.get("id") == 999:
+            config_reply_len = len(reply.get("result", []))
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"textDocumentSync": 1}}})
+    elif method == "textDocument/didSave":
+        didsave_had_text = ("text" in msg.get("params", {}))
+        uri = msg["params"]["textDocument"]["uri"]
+        # Emit publishDiagnostics with explicit `"id": null` — must NOT be misrouted as a request!
+        diags = []
+        if config_reply_len != 4096:
+            diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "severity": 1, "message": f"bad config len {config_reply_len}"})
+        if didsave_had_text:
+            diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "severity": 1, "message": "didSave unexpectedly included text"})
+        if not diags:
+            diags.append({"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}, "severity": 2, "message": "hardening-verified"})
+        send_msg({"jsonrpc": "2.0", "id": None, "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": diags}})
+"#;
+    let script_path = dir.join("mock_lsp_hardening.py");
+    std::fs::write(&script_path, mock_script).unwrap();
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "mock-hardening".into(),
+        LspServerConfig {
+            command: "python3".into(),
+            args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
+            extensions: vec!["rs".into()],
+            env: BTreeMap::new(),
+            disabled: false,
+        },
+    );
+    let mgr = LspManager::new(&dir, servers, false).with_wait(Duration::from_secs(3));
+    let (_tx, cancel) = watch::channel(false);
+
+    let diag = mgr
+        .diagnostics_for_paths(std::slice::from_ref(&file), cancel.clone())
+        .await
+        .expect("expected hardening-verified diagnostic");
+    assert!(diag.contains("hardening-verified"), "{diag}");
+    assert!(!diag.contains("bad config len"), "{diag}");
+    assert!(!diag.contains("unexpectedly included text"), "{diag}");
+
+    // Oversized file (> 4 MiB) must be refused by `sync_file`.
+    let oversized = dir.join("oversized.rs");
+    let f = std::fs::File::create(&oversized).unwrap();
+    f.set_len(MAX_LSP_SYNC_FILE_BYTES + 1024).unwrap();
+    drop(f);
+    assert!(
+        mgr.diagnostics_for_paths(&[oversized], cancel)
+            .await
+            .is_none()
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -275,7 +275,7 @@ pub fn consume_responses_sse(
                     let total = usage
                         .get("total_tokens")
                         .and_then(Value::as_u64)
-                        .unwrap_or(input + output);
+                        .unwrap_or_else(|| input.saturating_add(output));
                     if total > 0 {
                         reply.usage = Some(TokenUsage {
                             prompt_tokens: input,

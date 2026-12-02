@@ -952,3 +952,182 @@ fn openai_sse_reused_index_zero_multi_chunk_arguments_stay_routed_to_second_call
     assert_eq!(calls[1].id, "call_b");
     assert_eq!(calls[1].arguments, r#"{"path":"b.rs"}"#);
 }
+
+#[test]
+fn openai_completions_merges_consecutive_user_messages_across_string_and_multimodal_variants() {
+    // 1. string + string
+    let req = build_stream_request(
+        WireProtocol::OpenAiCompletions,
+        "gpt-4o",
+        "sys",
+        &[
+            json!({"role": "user", "content": "First part"}),
+            json!({"role": "user", "content": "Second part"}),
+        ],
+        &[],
+    );
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2); // system + merged user
+    assert_eq!(msgs[1]["content"], json!("First part\n\nSecond part"));
+
+    // 2. string + array
+    let req = build_stream_request(
+        WireProtocol::OpenAiCompletions,
+        "gpt-4o",
+        "",
+        &[
+            json!({"role": "user", "content": "Context"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "Question"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+            ]}),
+        ],
+        &[],
+    );
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    let parts = msgs[0]["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["text"], json!("Context\n\nQuestion"));
+    assert_eq!(parts[1]["type"], json!("image_url"));
+
+    // 3. array + string (image then text)
+    let req = build_stream_request(
+        WireProtocol::OpenAiCompletions,
+        "gpt-4o",
+        "",
+        &[
+            json!({"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+            ]}),
+            json!({"role": "user", "content": "Describe this"}),
+        ],
+        &[],
+    );
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    let parts = msgs[0]["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["type"], json!("image_url"));
+    assert_eq!(parts[1]["text"], json!("Describe this"));
+
+    // 4. array + array (and hoisted tool image followed by user steer)
+    let img_tool = crate::attachments::encode_tool_image_result("shot.png", "image/png", 10, "AAAA");
+    let tool_msg = crate::attachments::build_tool_message("c1", &img_tool);
+    let req = build_stream_request(
+        WireProtocol::OpenAiCompletions,
+        "gpt-4o",
+        "",
+        &[
+            json!({"role": "user", "content": "check"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            tool_msg,
+            json!({"role": "user", "content": [{"type": "text", "text": "Now focus on top-left"}]}),
+        ],
+        &[],
+    );
+    let msgs = req["messages"].as_array().unwrap();
+    // user, assistant, tool, merged(hoisted_image + user)
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(msgs[3]["role"], json!("user"));
+    let parts = msgs[3]["content"].as_array().unwrap();
+    assert!(parts.iter().any(|p| p["type"] == "image_url"));
+    assert_eq!(parts.last().unwrap()["text"], json!("Now focus on top-left"));
+}
+
+#[tokio::test]
+async fn surfaces_http_200_non_sse_json_error_ending_with_double_newline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = "{\"error\":{\"message\":\"upstream quota exceeded\"}}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let client = http_client();
+    let endpoint = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "local-model",
+        32_768,
+    );
+    let err = stream_chat_with_options(
+        &client,
+        &endpoint,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Duration::from_millis(50),
+        StreamOptions {
+            max_retries: 0,
+            base_backoff: Duration::from_millis(10),
+            idle_timeout: Duration::from_secs(5),
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("upstream quota exceeded"),
+        "expected non-SSE JSON error to surface, got: {err}"
+    );
+}
+
+#[test]
+fn openai_sse_deduplicates_echoed_function_name_while_preserving_split_name_chunks() {
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut state = crate::engine::sse::OpenAiStreamState::default();
+
+    // Call 0 echoes `"read"` on every continuation chunk -> must stay `"read"`, not `"readread"`.
+    // Call 1 streams `"re"` + `"ad"` across chunks -> must concatenate to `"read"`.
+    let chunks: &[&[u8]] = &[
+        br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read","arguments":"{\"path\":"}}]}}]}"#,
+        br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read","arguments":"\"a.rs\"}"}}]}}]}"#,
+        br#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c1","function":{"name":"re","arguments":""}}]}}]}"#,
+        br#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"ad","arguments":"{\"path\":\"b.rs\"}"}}]}}]}"#,
+    ];
+    for chunk in chunks {
+        crate::engine::sse::consume_sse_event_with_state(chunk, &mut reply, &mut calls, &mut state)
+            .unwrap();
+    }
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].name, "read");
+    assert_eq!(calls[0].arguments, r#"{"path":"a.rs"}"#);
+    assert_eq!(calls[1].name, "read");
+    assert_eq!(calls[1].arguments, r#"{"path":"b.rs"}"#);
+}
+
+#[test]
+fn gemini_sse_preserves_first_function_call_thought_signature_across_multiple_calls() {
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+
+    let events: &[&[u8]] = &[
+        br#"data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Plan.","thoughtSignature":"sig_thought"}]}}]}"#,
+        br#"data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc1","name":"read","args":{"path":"a.rs"}},"thoughtSignature":"sig_fc1"},{"functionCall":{"id":"fc2","name":"read","args":{"path":"b.rs"}},"thoughtSignature":"sig_fc2"}]}}]}"#,
+        br#"data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc3","name":"glob","args":{"pattern":"*.rs"}},"thoughtSignature":"sig_fc3"}]},"finishReason":"STOP"}]}"#,
+    ];
+    for ev in events {
+        consume_gemini_sse(ev, &mut reply, &mut calls).unwrap();
+    }
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        reply.reasoning_signature.as_deref(),
+        Some("sig_fc1"),
+        "first functionCall thoughtSignature must not be overwritten by later functionCalls"
+    );
+}

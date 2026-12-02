@@ -1,12 +1,13 @@
 //! Slash-command dispatch, project config pinning, and local `/context` token breakdown.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use entropy::{
     ApprovalPolicy, ContextBudget, EntropyConfig, LspManager, MAX_MEMORY_CHARS, ModelInfo,
-    PROJECT_MEMORY_FILE, ReasoningEffort, SandboxMode, SandboxedShellRunner, WorkspaceTrustStatus,
-    WorkspaceTrustStore, append_project_memory, clear_project_memory, config_sha256_hex, context,
-    format_usd, load_project_memory, project_memory_path, skills,
+    PROJECT_MEMORY_FILE, ReasoningEffort, SandboxMode, SandboxedShellRunner, WireProtocol,
+    WorkspaceTrustStatus, WorkspaceTrustStore, append_project_memory, clear_project_memory,
+    config_sha256_hex, context, format_usd, load_project_memory, project_memory_path, skills,
 };
 use serde_json::json;
 
@@ -17,6 +18,12 @@ impl AppState {
     /// Saves the active provider/profile/model choice to `<workspace>/.entropy/config.toml`
     /// without ever writing raw API keys to disk.
     pub fn save_project_config(&mut self) {
+        let trust_path = WorkspaceTrustStore::default_path();
+        self.save_project_config_with_store(trust_path.as_deref());
+    }
+
+    /// Lower-level variant of [`Self::save_project_config`] accepting an explicit trust store path (for tests).
+    pub fn save_project_config_with_store(&mut self, trust_store_path: Option<&Path>) {
         let path = EntropyConfig::project_path(&self.workspace_root);
         // Never silently auto-trust an untrusted `.entropy/config.toml` that contains withheld
         // sensitive settings (hooks, MCP, tools, approvals, sandbox, etc.).
@@ -29,7 +36,41 @@ impl AppState {
             );
             return;
         }
-        let mut proj = EntropyConfig::load_file(&path).unwrap_or_default();
+        let mut proj = if path.exists() {
+            let loaded = EntropyConfig::load_from_paths(
+                None,
+                Some(&self.workspace_root),
+                trust_store_path,
+                false,
+            );
+            let Some(existing) = loaded.project else {
+                self.push_notice(
+                    format!(
+                        "Couldn't read or parse existing {}; refusing to overwrite.",
+                        path.display()
+                    ),
+                    true,
+                );
+                return;
+            };
+            if let WorkspaceTrustStatus::Untrusted { config_sha256, .. } = &loaded.trust {
+                let matches_session_trust = matches!(
+                    &self.workspace_trust,
+                    WorkspaceTrustStatus::Trusted { config_sha256: trusted_sha, .. }
+                        if trusted_sha == config_sha256
+                );
+                if !matches_session_trust {
+                    self.push_notice(
+                        "Workspace `.entropy/config.toml` has untrusted or modified sensitive settings on disk; run `/trust` or review the file before pinning project config.",
+                        true,
+                    );
+                    return;
+                }
+            }
+            existing
+        } else {
+            EntropyConfig::default()
+        };
         // Clear previous endpoint overrides so the newly pinned target is unambiguous.
         proj.profile = None;
         proj.provider = None;
@@ -47,6 +88,9 @@ impl AppState {
             }
         } else if !self.connection.base_url.is_empty() {
             proj.base_url = Some(self.connection.base_url.clone());
+            if self.connection.wire != WireProtocol::OpenAiCompletions {
+                proj.wire = Some(self.connection.wire);
+            }
             if let Some(env) = &self.connection.api_key_env {
                 proj.api_key_env = Some(env.clone());
             }
@@ -71,9 +115,9 @@ impl AppState {
                     && let Ok(bytes) = std::fs::read(&path)
                 {
                     let sha = config_sha256_hex(&bytes);
-                    if let Some(trust_path) = WorkspaceTrustStore::default_path() {
+                    if let Some(trust_path) = trust_store_path {
                         let _ = WorkspaceTrustStore::trust_and_save(
-                            &trust_path,
+                            trust_path,
                             &self.workspace_root,
                             &sha,
                         );
@@ -111,6 +155,8 @@ impl AppState {
         prompt_cfg.edits = self.capabilities.edits;
         prompt_cfg.commands = self.capabilities.bash;
         prompt_cfg.subagents = self.capabilities.subagents;
+        prompt_cfg.trust_project_prompts =
+            matches!(self.workspace_trust, WorkspaceTrustStatus::Trusted { .. });
         prompt_cfg.skills = self.skills.clone();
         let system_val = json!({ "role": "system", "content": entropy::prompt::build(&prompt_cfg) });
         let sys_toks = context::estimate_value_tokens(&system_val);
@@ -318,6 +364,7 @@ impl AppState {
                     let api_key = parts.next();
                     let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
                     self.connection.connecting = true;
+                    self.pin_after_connect = false;
                     let label = spec
                         .label
                         .clone()
@@ -662,6 +709,7 @@ impl AppState {
                 let api_key = parts.next();
                 let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
                 self.connection.connecting = true;
+                self.pin_after_connect = false;
                 if let Some(t) = target {
                     self.push_notice(format!("Connecting to {t}…"), false);
                 } else {
@@ -963,6 +1011,9 @@ impl AppState {
                         }
                     } else if !self.connection.base_url.is_empty() {
                         to_save.base_url = Some(self.connection.base_url.clone());
+                        if self.connection.wire != WireProtocol::OpenAiCompletions {
+                            to_save.wire = Some(self.connection.wire);
+                        }
                         if let Some(env) = &self.connection.api_key_env {
                             to_save.api_key_env = Some(env.clone());
                         }

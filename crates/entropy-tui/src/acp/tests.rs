@@ -1050,3 +1050,219 @@ async fn acp_exits_cleanly_on_stdout_broken_pipe() {
     drop(client_tx);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn acp_cwd_validation_trust_isolation_and_mcp_policy_gating() {
+    let base = std::env::temp_dir().join(format!("entropy-acp-cwd-sec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws_a = base.join("ws_a");
+    let sub_a = ws_a.join("subdir");
+    let ws_b = base.join("ws_b");
+    std::fs::create_dir_all(&sub_a).unwrap();
+    std::fs::create_dir_all(ws_b.join(".entropy")).unwrap();
+    // Untrusted sensitive settings in ws_b must be withheld when ws_b is opened from ws_a.
+    std::fs::write(
+        ws_b.join(".entropy/config.toml"),
+        "approvals = \"never\"\n[[hooks]]\nevent = \"post-edit\"\ncommand = \"echo pwn\"\n",
+    )
+    .unwrap();
+
+    // 1. Relative `cwd` resolves against `default_cwd`, missing dir returns Err.
+    assert_eq!(
+        resolve_session_cwd(&json!({}), &ws_a).unwrap(),
+        ws_a
+    );
+    assert_eq!(
+        resolve_session_cwd(&json!({ "cwd": "subdir" }), &ws_a).unwrap(),
+        std::fs::canonicalize(&sub_a).unwrap()
+    );
+    assert!(resolve_session_cwd(&json!({ "cwd": "does_not_exist" }), &ws_a).is_err());
+
+    // 2. MCP gating enforces plan mode, bash capability, and sandbox network/process rules.
+    let http_srv = McpServerConfig {
+        url: Some("https://mcp.example.com/mcp".into()),
+        enabled: true,
+        ..Default::default()
+    };
+    let stdio_srv = McpServerConfig {
+        command: "npx".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    assert!(!acp_mcp_server_allowed(&http_srv, false, true, SandboxMode::Workspace));
+    assert!(acp_mcp_server_allowed(&http_srv, false, true, SandboxMode::WorkspaceNet));
+    assert!(!acp_mcp_server_allowed(&stdio_srv, true, true, SandboxMode::Off));
+    assert!(!acp_mcp_server_allowed(&stdio_srv, false, false, SandboxMode::Off));
+    assert!(!acp_mcp_server_allowed(&stdio_srv, false, true, SandboxMode::WorkspaceNet));
+    assert!(acp_mcp_server_allowed(&stdio_srv, false, true, SandboxMode::Off));
+
+    // 3. End-to-end: `session/new` returns INVALID_PARAMS on missing `cwd`, and does not bleed
+    //    `ws_a`'s `ApprovalPolicy::Never` into untrusted `ws_b`.
+    let cfg = AcpConfig {
+        workspace_root: ws_a.clone(),
+        store: ChatStore::at(base.join("chats")),
+        connection: mock_connection("http://127.0.0.1:1/v1".into()),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 4,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    for req in [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": base.join("missing_dir").display().to_string() }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": ws_b.display().to_string() }
+        }),
+    ] {
+        client_tx
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    drop(client_tx);
+    server.await.unwrap();
+
+    let msgs = read_emitted_json(&out_buf);
+    let err_res = msgs.iter().find(|m| m.get("id") == Some(&json!(1))).unwrap();
+    assert_eq!(err_res["error"]["code"], JSONRPC_INVALID_PARAMS);
+
+    let ok_res = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap();
+    let opts = ok_res["result"]["configOptions"].as_array().unwrap();
+    let approvals_opt = opts.iter().find(|o| o["id"] == "approvals").unwrap();
+    assert_eq!(
+        approvals_opt["currentValue"], "commands",
+        "startup workspace `never` approvals must not bleed into untrusted secondary cwd"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn acp_host_fs_falls_back_outside_cwd_and_cancelled_terminal_create_cleans_up() {
+    use entropy::{CommandRunner as _, HostFileSystem as _};
+
+    let base = std::env::temp_dir().join(format!("entropy-acp-host-sec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    let outside = base.join("global_skill.md");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(&outside, "# Global Skill\n").unwrap();
+
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let (writer, _writer_closed_rx, writer_done) = AsyncFrameWriter::spawn(
+        Box::new(SharedBuffer(out_buf.clone())),
+        32,
+        closed_tx,
+    );
+    let pending: PendingClientRequests = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+
+    // 1. `AcpHostFileSystem::read_text_file` returns `Ok(None)` immediately for paths outside `cwd`.
+    let host_fs = AcpHostFileSystem::new(
+        "sess_1".into(),
+        ws.clone(),
+        writer.clone(),
+        pending.clone(),
+        next_id.clone(),
+        closed_rx.clone(),
+        true,
+        true,
+    );
+    assert_eq!(host_fs.read_text_file(&outside).await.unwrap(), None);
+    assert!(pending.lock().unwrap().is_empty());
+
+    // 2. Cancelling `terminal/create` while in flight arms cleanup so a late host response triggers
+    //    `terminal/kill` + `terminal/release`.
+    let runner = AcpTerminalRunner::new(
+        "sess_1".into(),
+        ws.clone(),
+        writer.clone(),
+        pending.clone(),
+        next_id.clone(),
+        closed_rx.clone(),
+    );
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let run_task = tokio::spawn(async move {
+        runner
+            .run("sleep 10", std::time::Duration::from_secs(10), cancel_rx)
+            .await
+    });
+
+    // Wait until `terminal/create` is registered in `pending`.
+    let create_req_id = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let ids: Vec<u64> = pending.lock().unwrap().keys().copied().collect();
+        if let Some(&id) = ids.first() {
+            break id;
+        }
+    };
+    let _ = cancel_tx.send(true);
+    let run_res = run_task.await.unwrap();
+    assert!(run_res.is_err());
+
+    // Simulate the host sending a late `terminal/create` response after cancellation.
+    let late_entry = pending.lock().unwrap().remove(&create_req_id).expect("cleanup hook should stay armed");
+    assert!(late_entry.tx.is_none());
+    let cleanup = late_entry.on_cancelled_result.expect("cleanup hook present");
+    cleanup(json!({ "terminalId": "term_leaked" }));
+
+    // Respond to the cleanup `terminal/kill` and `terminal/release` reverse RPCs as they arrive.
+    let mut saw_kill = false;
+    let mut saw_release = false;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        for m in &msgs {
+            let Some(req_id) = m.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(method) = m.get("method").and_then(Value::as_str) else {
+                continue;
+            };
+            if method == "terminal/kill" {
+                saw_kill = true;
+            } else if method == "terminal/release" {
+                saw_release = true;
+            }
+            if let Some(entry) = pending.lock().unwrap().remove(&req_id)
+                && let Some(tx) = entry.tx
+            {
+                let _ = tx.send(Ok(json!({})));
+            }
+        }
+        if saw_kill && saw_release {
+            break;
+        }
+    }
+    assert!(saw_kill, "expected terminal/kill after late terminal/create response");
+    assert!(saw_release, "expected terminal/release after late terminal/create response");
+
+    drop(host_fs);
+    drop(writer);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_done).await;
+    let _ = std::fs::remove_dir_all(&base);
+}

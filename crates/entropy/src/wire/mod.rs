@@ -351,6 +351,9 @@ pub async fn stream_chat_with_cache(
     let mut anthropic_state = AnthropicStreamState::default();
     let mut responses_state = ResponsesStreamState::default();
     let mut buffer: Vec<u8> = Vec::new();
+    let mut saw_sse_event = false;
+    let mut raw_non_sse: Vec<u8> = Vec::new();
+    const MAX_NON_SSE_CAPTURE: usize = 8 * 1024;
     let mut last = Instant::now();
     let mut stream = response.bytes_stream();
 
@@ -376,6 +379,14 @@ pub async fn stream_chat_with_cache(
             let start = scan_from + rel_start;
             let end = scan_from + rel_end;
             let event = &buffer[consumed..start];
+            if !saw_sse_event {
+                if has_sse_field_line(event) {
+                    saw_sse_event = true;
+                    raw_non_sse.clear();
+                } else {
+                    capture_non_sse(&mut raw_non_sse, &buffer[consumed..end], MAX_NON_SSE_CAPTURE);
+                }
+            }
             match wire {
                 WireProtocol::OpenAiCompletions => {
                     crate::engine::sse::consume_sse_event_with_state(
@@ -419,6 +430,14 @@ pub async fn stream_chat_with_cache(
         }
     }
     if !buffer.is_empty() {
+        if !saw_sse_event {
+            if has_sse_field_line(&buffer) {
+                saw_sse_event = true;
+                raw_non_sse.clear();
+            } else {
+                capture_non_sse(&mut raw_non_sse, &buffer, MAX_NON_SSE_CAPTURE);
+            }
+        }
         match wire {
             WireProtocol::OpenAiCompletions => {
                 crate::engine::sse::consume_sse_event_with_state(
@@ -438,20 +457,23 @@ pub async fn stream_chat_with_cache(
                 consume_gemini_sse(&buffer, &mut reply, &mut calls)?;
             }
         }
-        // Surface HTTP 200 non-SSE JSON error bodies (e.g. gateways returning `{"error": ...}`
-        // without `data:` prefixes) instead of silently succeeding with an empty reply.
-        if reply.content.is_empty()
-            && reply.reasoning.is_empty()
-            && calls.is_empty()
-            && let Ok(val) = serde_json::from_slice::<Value>(&buffer)
-            && let Some(err) = val.get("error").filter(|v| !v.is_null())
-        {
-            let msg = err["message"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| err.to_string());
-            bail!("the model server said: {msg}");
-        }
+    }
+    // Surface HTTP 200 non-SSE JSON error bodies (e.g. gateways returning `{"error": ...}` or
+    // `{"error": ...}\n\n` without `data:`/`event:` prefixes) instead of silently succeeding with
+    // an empty reply.
+    if !saw_sse_event
+        && reply.content.is_empty()
+        && reply.reasoning.is_empty()
+        && calls.is_empty()
+        && !raw_non_sse.is_empty()
+        && let Ok(val) = serde_json::from_slice::<Value>(&raw_non_sse)
+        && let Some(err) = val.get("error").filter(|v| !v.is_null())
+    {
+        let msg = err["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        bail!("the model server said: {msg}");
     }
     let truncated = reply.is_truncated();
     // Drop unnamed placeholder slots BEFORE computing `last_call_idx` and deduplicate call IDs.
@@ -776,7 +798,7 @@ pub fn build_stream_request_with_effort(
                         "text": "[Image(s) loaded by the preceding tool call(s)]"
                     })];
                     parts.append(&mut pending_tool_images);
-                    full.push(json!({ "role": "user", "content": parts }));
+                    push_openai_message(&mut full, json!({ "role": "user", "content": parts }));
                 }
                 if role == "tool"
                     && let Some(arr) = msg["content"].as_array()
@@ -797,9 +819,9 @@ pub fn build_stream_request_with_effort(
                     }
                     let mut flat = msg.clone();
                     flat["content"] = Value::String(text_parts.join("\n"));
-                    full.push(flat);
+                    push_openai_message(&mut full, flat);
                 } else {
-                    full.push(msg.clone());
+                    push_openai_message(&mut full, msg.clone());
                 }
             }
             if !pending_tool_images.is_empty() {
@@ -808,7 +830,7 @@ pub fn build_stream_request_with_effort(
                     "text": "[Image(s) loaded by the preceding tool call(s)]"
                 })];
                 parts.append(&mut pending_tool_images);
-                full.push(json!({ "role": "user", "content": parts }));
+                push_openai_message(&mut full, json!({ "role": "user", "content": parts }));
             }
             let mut body = json!({
                 "model": model,
@@ -1073,6 +1095,97 @@ pub(super) fn parse_data_image_url(url: &str) -> Option<(&str, &str)> {
     Some((media_type, data))
 }
 
+fn has_sse_field_line(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    text.lines().any(|line| {
+        let l = line.trim_end_matches('\r');
+        l.starts_with("data:") || l.starts_with("event:")
+    })
+}
+
+fn capture_non_sse(dst: &mut Vec<u8>, bytes: &[u8], cap: usize) {
+    let remaining = cap.saturating_sub(dst.len());
+    if remaining > 0 {
+        let take = bytes.len().min(remaining);
+        dst.extend_from_slice(&bytes[..take]);
+    }
+}
+
+/// Pushes an OpenAI Chat Completions message, merging adjacent `role: "user"` messages cleanly
+/// (string+string, string+array, array+string, and array+array multimodal contents) so strict
+/// chat templates and gateways never reject consecutive user turns.
+fn push_openai_message(out: &mut Vec<Value>, msg: Value) {
+    if msg["role"].as_str() == Some("user")
+        && let Some(prev) = out.last_mut()
+        && prev["role"].as_str() == Some("user")
+        && let Some(obj) = prev.as_object_mut()
+    {
+        let next_content = msg.get("content").cloned().unwrap_or(Value::Null);
+        let prev_content = obj
+            .entry("content".to_string())
+            .or_insert_with(|| Value::String(String::new()));
+        merge_openai_user_content(prev_content, next_content);
+        return;
+    }
+    out.push(msg);
+}
+
+fn merge_openai_user_content(prev: &mut Value, next: Value) {
+    match (prev, next) {
+        (Value::String(a), Value::String(b)) => {
+            if a.is_empty() {
+                *a = b;
+            } else if !b.is_empty() {
+                a.push_str("\n\n");
+                a.push_str(&b);
+            }
+        }
+        (prev_slot, next_val) => {
+            let mut parts = content_to_parts(std::mem::replace(prev_slot, Value::Null));
+            let next_parts = content_to_parts(next_val);
+            for part in next_parts {
+                if let Some(last) = parts.last_mut()
+                    && is_plain_text_part(last)
+                    && is_plain_text_part(&part)
+                    && let (Some(a), Some(b)) =
+                        (last["text"].as_str().map(str::to_string), part["text"].as_str())
+                {
+                    if a.is_empty() {
+                        last["text"] = Value::String(b.to_string());
+                    } else if !b.is_empty() {
+                        last["text"] = Value::String(format!("{a}\n\n{b}"));
+                    }
+                    continue;
+                }
+                parts.push(part);
+            }
+            *prev_slot = Value::Array(parts);
+        }
+    }
+}
+
+fn content_to_parts(content: Value) -> Vec<Value> {
+    match content {
+        Value::String(s) => {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({ "type": "text", "text": s })]
+            }
+        }
+        Value::Array(arr) => arr,
+        _ => Vec::new(),
+    }
+}
+
+fn is_plain_text_part(part: &Value) -> bool {
+    part.as_object().is_some_and(|obj| {
+        obj.len() == 2
+            && obj.get("type").and_then(Value::as_str) == Some("text")
+            && obj.get("text").is_some_and(Value::is_string)
+    })
+}
+
 pub(super) fn update_usage_with_cache(
     reply: &mut StreamReply,
     prompt_tokens: u64,
@@ -1080,7 +1193,7 @@ pub(super) fn update_usage_with_cache(
     cached_tokens: u64,
     cache_write_tokens: u64,
 ) {
-    let total_tokens = prompt_tokens + completion_tokens;
+    let total_tokens = prompt_tokens.saturating_add(completion_tokens);
     if total_tokens > 0 {
         reply.usage = Some(TokenUsage {
             prompt_tokens,

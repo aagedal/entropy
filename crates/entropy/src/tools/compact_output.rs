@@ -259,14 +259,21 @@ fn compact_go_test_output(text: &str) -> Option<String> {
         if is_go_passing_line(lines[i]) {
             let start = i;
             let mut passes = 0usize;
+            let mut last_pass_end = start;
             while i < lines.len() && is_go_passing_line(lines[i]) {
                 if lines[i].trim().starts_with("--- PASS: ") {
                     passes += 1;
+                    last_pass_end = i + 1;
                 }
                 i += 1;
             }
             if passes >= 6 {
                 out.push(format!("[go test: {passes} passing tests omitted]"));
+                // Never swallow trailing `=== RUN <Test>` lines after the last `--- PASS:`
+                // (e.g. a subsequent failing, panicking, or timed-out test).
+                for l in &lines[last_pass_end..i] {
+                    out.push((*l).to_string());
+                }
             } else {
                 for l in &lines[start..i] {
                     out.push((*l).to_string());
@@ -385,5 +392,21 @@ mod tests {
     fn leaves_short_or_regular_command_outputs_untouched() {
         let plain = "src/main.rs\nsrc/lib.rs\n(exit code 0)";
         assert_eq!(compact_command_output(plain), plain);
+    }
+
+    #[test]
+    fn go_test_compaction_preserves_trailing_run_line_before_panic_or_timeout() {
+        let mut raw = String::new();
+        for i in 1..=8 {
+            raw.push_str(&format!("=== RUN   TestOk{i}\n--- PASS: TestOk{i} (0.00s)\n"));
+        }
+        raw.push_str("=== RUN   TestPanics\n");
+        raw.push_str("panic: runtime error: invalid memory address or nil pointer dereference\n");
+        raw.push_str("exit status 2\n");
+
+        let compacted = compact_command_output(&raw);
+        assert!(compacted.contains("[go test: 8 passing tests omitted]"), "{compacted}");
+        assert!(compacted.contains("=== RUN   TestPanics"), "must not swallow panicking test header:\n{compacted}");
+        assert!(compacted.contains("panic: runtime error"), "{compacted}");
     }
 }

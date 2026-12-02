@@ -440,6 +440,8 @@ def build_harness_command(
                 env["ENTROPY_API_KEY"] = env["ANTHROPIC_API_KEY"]
         elif "api.openai.com" in up_lower:
             url_arg = f"{proxy_url}/v1/responses"
+            if env.get("OPENAI_API_KEY") and not env.get("ENTROPY_API_KEY"):
+                env["ENTROPY_API_KEY"] = env["OPENAI_API_KEY"]
         else:
             url_arg = f"{proxy_url}/v1"
         cmd = [
@@ -582,9 +584,15 @@ def build_harness_command(
         env["PI_OFFLINE"] = "1"
         up_lower = upstream.lower()
         is_anthropic = "anthropic.com" in up_lower
+        is_openai = "api.openai.com" in up_lower
         api_kind = "anthropic-messages" if is_anthropic else "openai-completions"
         base_url = proxy_url if is_anthropic else f"{proxy_url}/v1"
-        api_key = "$ANTHROPIC_API_KEY" if is_anthropic and env.get("ANTHROPIC_API_KEY") else "bench-proxy"
+        if is_anthropic and env.get("ANTHROPIC_API_KEY"):
+            api_key = "$ANTHROPIC_API_KEY"
+        elif is_openai and env.get("OPENAI_API_KEY"):
+            api_key = "$OPENAI_API_KEY"
+        else:
+            api_key = "bench-proxy"
         agent_dir = (temp_dir or Path(tempfile.mkdtemp(prefix="entropy-bench-pi-"))) / "pi-agent"
         agent_dir.mkdir(parents=True, exist_ok=True)
         pi_model: dict[str, Any] = {"id": model}

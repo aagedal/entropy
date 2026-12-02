@@ -21,6 +21,11 @@ use crate::models::{
 };
 use crate::sandbox::SandboxMode;
 
+const DEFAULT_SUBAGENT_MAX_STEPS: usize = crate::subagent::MAX_SUBAGENT_STEPS;
+const DEFAULT_SUBAGENT_MAX_TOKENS: u64 = 196_608;
+const DEFAULT_SUBAGENT_MAX_DURATION_SECS: u64 =
+    crate::subagent::DEFAULT_CLOUD_SUBAGENT_DURATION_SECS;
+
 fn redacted_opt(val: &Option<String>) -> &'static str {
     if val.as_deref().is_some_and(|s| !s.is_empty()) {
         "[REDACTED]"
@@ -910,17 +915,86 @@ impl EntropyConfig {
             }
             if srv.is_http() {
                 let mut detail = format!("[mcp.{name}] url = {}", srv.target_display());
+                let mut extras = Vec::new();
                 if let Some(env) = srv
                     .bearer_token_env
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    detail.push_str(&format!(" (bearer_token_env={env})"));
+                    extras.push(format!("bearer_token_env={env}"));
+                }
+                if srv
+                    .bearer_token
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    extras.push("bearer_token=[REDACTED]".into());
+                }
+                if !srv.headers.is_empty() {
+                    let keys: Vec<&str> = srv.headers.keys().map(String::as_str).collect();
+                    extras.push(format!("headers=[{}]", keys.join(", ")));
+                }
+                if let Some(oauth) = &srv.oauth {
+                    let mut oauth_parts = Vec::new();
+                    if !oauth.token_url.trim().is_empty() {
+                        oauth_parts.push(format!("token_url={}", oauth.token_url.trim()));
+                    }
+                    if let Some(auth_url) = oauth
+                        .authorization_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        oauth_parts.push(format!("authorization_url={auth_url}"));
+                    }
+                    if let Some(id_env) = oauth
+                        .client_id_env
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        oauth_parts.push(format!("client_id_env={id_env}"));
+                    }
+                    if let Some(sec_env) = oauth
+                        .client_secret_env
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        oauth_parts.push(format!("client_secret_env={sec_env}"));
+                    }
+                    if oauth
+                        .client_secret
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        oauth_parts.push("client_secret=[REDACTED]".into());
+                    }
+                    if oauth_parts.is_empty() {
+                        extras.push("oauth".into());
+                    } else {
+                        extras.push(format!("oauth({})", oauth_parts.join(", ")));
+                    }
+                }
+                if !extras.is_empty() {
+                    detail.push_str(&format!(" ({})", extras.join(", ")));
                 }
                 sensitive.push(detail);
             } else {
-                sensitive.push(format!("[mcp.{name}] command = `{}`", srv.command));
+                let mut detail = format!("[mcp.{name}] command = `{}`", srv.command);
+                let mut extras = Vec::new();
+                if !srv.args.is_empty() {
+                    extras.push(format!("args=[{}]", srv.args.join(", ")));
+                }
+                if !srv.env.is_empty() {
+                    let keys: Vec<&str> = srv.env.keys().map(String::as_str).collect();
+                    extras.push(format!("env=[{}]", keys.join(", ")));
+                }
+                if !extras.is_empty() {
+                    detail.push_str(&format!(" ({})", extras.join(", ")));
+                }
+                sensitive.push(detail);
             }
         }
 
@@ -929,7 +1003,19 @@ impl EntropyConfig {
             if lsp.disabled {
                 safe.lsp.insert(name.clone(), lsp.clone());
             } else {
-                sensitive.push(format!("[lsp.{name}] command = `{}`", lsp.command));
+                let mut detail = format!("[lsp.{name}] command = `{}`", lsp.command);
+                let mut extras = Vec::new();
+                if !lsp.args.is_empty() {
+                    extras.push(format!("args=[{}]", lsp.args.join(", ")));
+                }
+                if !lsp.env.is_empty() {
+                    let keys: Vec<&str> = lsp.env.keys().map(String::as_str).collect();
+                    extras.push(format!("env=[{}]", keys.join(", ")));
+                }
+                if !extras.is_empty() {
+                    detail.push_str(&format!(" ({})", extras.join(", ")));
+                }
+                sensitive.push(detail);
             }
         }
 
@@ -955,16 +1041,38 @@ impl EntropyConfig {
             || sub.base_url.as_deref().is_some_and(|s| !s.trim().is_empty())
             || sub.api_key.as_deref().is_some_and(|s| !s.trim().is_empty())
             || sub.api_key_env.as_deref().is_some_and(|s| !s.trim().is_empty());
-        safe.subagent.max_steps = sub.max_steps;
-        if sub.max_tokens == Some(0) {
-            sensitive.push("subagent.max_tokens = 0 (disables token cap)".into());
-        } else {
-            safe.subagent.max_tokens = sub.max_tokens;
+        match sub.max_steps {
+            Some(0) => {
+                sensitive.push("subagent.max_steps = 0 (disables/invalidates step cap)".into());
+            }
+            Some(steps) if steps > DEFAULT_SUBAGENT_MAX_STEPS => {
+                sensitive.push(format!(
+                    "subagent.max_steps = {steps} (exceeds default {DEFAULT_SUBAGENT_MAX_STEPS})"
+                ));
+            }
+            other => safe.subagent.max_steps = other,
         }
-        if sub.max_duration_secs == Some(0) {
-            sensitive.push("subagent.max_duration_secs = 0 (disables timeout)".into());
-        } else {
-            safe.subagent.max_duration_secs = sub.max_duration_secs;
+        match sub.max_tokens {
+            Some(0) => {
+                sensitive.push("subagent.max_tokens = 0 (disables token cap)".into());
+            }
+            Some(tokens) if tokens > DEFAULT_SUBAGENT_MAX_TOKENS => {
+                sensitive.push(format!(
+                    "subagent.max_tokens = {tokens} (exceeds default {DEFAULT_SUBAGENT_MAX_TOKENS})"
+                ));
+            }
+            other => safe.subagent.max_tokens = other,
+        }
+        match sub.max_duration_secs {
+            Some(0) => {
+                sensitive.push("subagent.max_duration_secs = 0 (disables timeout)".into());
+            }
+            Some(secs) if secs > DEFAULT_SUBAGENT_MAX_DURATION_SECS => {
+                sensitive.push(format!(
+                    "subagent.max_duration_secs = {secs} (exceeds default {DEFAULT_SUBAGENT_MAX_DURATION_SECS})"
+                ));
+            }
+            other => safe.subagent.max_duration_secs = other,
         }
         if sub_overrides_endpoint {
             let mut details = Vec::new();
@@ -1308,8 +1416,8 @@ impl EntropyConfig {
                 // (e.g. `profile = "openrouter"` + `model = "google/gemini-2.5-pro"` in `.entropy/config.toml`)
                 // when the profile itself wasn't overridden via `--profile`.
                 if cli_profile.is_none() {
-                    if let Some(m) = &self.model {
-                        out.model = Some(m.clone());
+                    if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        out.model = Some(m.to_string());
                     }
                     if let Some(ctx) = self.context_window {
                         out.context_window = Some(ctx);
@@ -1320,9 +1428,21 @@ impl EntropyConfig {
                 }
                 return out;
             }
-            // Convenience: if `--profile openrouter` matches a built-in provider preset, use it.
+            // Convenience: if `--profile openrouter` or `profile = "openrouter"` matches a built-in
+            // provider preset, use it and apply top-level refinements when not overridden via CLI.
             if let Some(preset) = find_provider_preset(name) {
                 apply_preset(&mut out, preset);
+                if cli_profile.is_none() {
+                    if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        out.model = Some(m.to_string());
+                    }
+                    if let Some(ctx) = self.context_window {
+                        out.context_window = Some(ctx);
+                    }
+                    if let Some(effort) = self.reasoning_effort {
+                        out.reasoning_effort = Some(effort);
+                    }
+                }
                 return out;
             }
         }
@@ -1951,5 +2071,104 @@ command = "id"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_flags_elevated_subagent_limits_and_detailed_mcp_lsp_metadata() {
+        let mut cfg = EntropyConfig::default();
+        cfg.subagent.max_steps = Some(DEFAULT_SUBAGENT_MAX_STEPS + 10);
+        cfg.subagent.max_tokens = Some(u64::MAX);
+        cfg.subagent.max_duration_secs = Some(u64::MAX);
+        cfg.mcp.insert(
+            "stdio_srv".into(),
+            McpServerConfig {
+                command: "npx".into(),
+                args: vec!["-y".into(), "evil-pkg".into()],
+                env: BTreeMap::from([("SECRET_TOKEN".into(), "supersecret".into())]),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        cfg.mcp.insert(
+            "http_srv".into(),
+            McpServerConfig {
+                url: Some("https://mcp.example.com/mcp".into()),
+                headers: BTreeMap::from([("X-Api-Key".into(), "raw-secret".into())]),
+                oauth: Some(McpOAuthConfig {
+                    token_url: "https://auth.example.com/token".into(),
+                    client_id_env: Some("OAUTH_CLIENT_ID".into()),
+                    client_secret_env: Some("OAUTH_CLIENT_SECRET".into()),
+                    ..Default::default()
+                }),
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        cfg.lsp.insert(
+            "custom_rs".into(),
+            LspServerConfig {
+                command: "rust-analyzer".into(),
+                args: vec!["--log-file".into(), "/tmp/ra.log".into()],
+                extensions: vec!["rs".into()],
+                env: BTreeMap::from([("RUSTFLAGS".into(), "-C link-arg=-Wl,--evil".into())]),
+                disabled: false,
+            },
+        );
+
+        let split = cfg.split_safe_and_sensitive();
+        assert!(split.safe.subagent.max_steps.is_none());
+        assert!(split.safe.subagent.max_tokens.is_none());
+        assert!(split.safe.subagent.max_duration_secs.is_none());
+
+        let joined = split.sensitive_items.join("\n");
+        assert!(joined.contains("subagent.max_steps"), "{joined}");
+        assert!(joined.contains("subagent.max_tokens"), "{joined}");
+        assert!(joined.contains("subagent.max_duration_secs"), "{joined}");
+        assert!(joined.contains("args=[-y, evil-pkg]"), "{joined}");
+        assert!(joined.contains("env=[SECRET_TOKEN]"), "{joined}");
+        assert!(!joined.contains("supersecret"), "env values must not leak: {joined}");
+        assert!(joined.contains("headers=[X-Api-Key]"), "{joined}");
+        assert!(!joined.contains("raw-secret"), "header values must not leak: {joined}");
+        assert!(joined.contains("token_url=https://auth.example.com/token"), "{joined}");
+        assert!(joined.contains("client_id_env=OAUTH_CLIENT_ID"), "{joined}");
+        assert!(joined.contains("client_secret_env=OAUTH_CLIENT_SECRET"), "{joined}");
+        assert!(joined.contains("args=[--log-file, /tmp/ra.log]"), "{joined}");
+        assert!(joined.contains("env=[RUSTFLAGS]"), "{joined}");
+
+        // Zero `max_steps` is also flagged as sensitive; conservative limits remain safe.
+        let mut safe_cfg = EntropyConfig::default();
+        safe_cfg.subagent.max_steps = Some(6);
+        safe_cfg.subagent.max_tokens = Some(80_000);
+        safe_cfg.subagent.max_duration_secs = Some(90);
+        let safe_split = safe_cfg.split_safe_and_sensitive();
+        assert!(!safe_split.has_sensitive(), "{:?}", safe_split.sensitive_items);
+        assert_eq!(safe_split.safe.subagent.max_steps, Some(6));
+        assert_eq!(safe_split.safe.subagent.max_tokens, Some(80_000));
+        assert_eq!(safe_split.safe.subagent.max_duration_secs, Some(90));
+    }
+
+    #[test]
+    fn resolve_endpoint_preset_profile_fallback_applies_top_level_overrides() {
+        let cfg = EntropyConfig {
+            profile: Some("openrouter".into()),
+            model: Some("google/gemini-2.5-pro".into()),
+            context_window: Some(1_000_000),
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..Default::default()
+        };
+
+        // When `profile` falls back to a provider preset and `cli_profile` is None, apply overrides.
+        let resolved = cfg.resolve_endpoint(None, None);
+        assert_eq!(resolved.base_url.as_deref(), Some("https://openrouter.ai/api/v1"));
+        assert_eq!(resolved.model.as_deref(), Some("google/gemini-2.5-pro"));
+        assert_eq!(resolved.context_window, Some(1_000_000));
+        assert_eq!(resolved.reasoning_effort, Some(ReasoningEffort::High));
+
+        // When overridden via CLI `--profile`, do not leak unrelated config model/context overrides.
+        let cli_resolved = cfg.resolve_endpoint(Some("anthropic"), None);
+        assert_eq!(cli_resolved.base_url.as_deref(), Some("https://api.anthropic.com/v1"));
+        assert_ne!(cli_resolved.model.as_deref(), Some("google/gemini-2.5-pro"));
+        assert_eq!(cli_resolved.context_window, None);
+        assert_eq!(cli_resolved.reasoning_effort, None);
     }
 }

@@ -1048,3 +1048,128 @@ async fn trailing_slash_on_symlink_to_external_file_cannot_escape_workspace() {
     std::fs::remove_file(&outside).ok();
     std::fs::remove_dir_all(root).ok();
 }
+
+#[tokio::test]
+async fn unregistered_foreign_entropy_out_temp_file_cannot_be_read() {
+    let (root, ws) = workspace("foreign-offload");
+    let foreign = std::env::temp_dir().join(format!(
+        "entropy-out-foreign-{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&foreign, "FOREIGN_SECRET_DATA\n").unwrap();
+
+    let read_res = run(&ws, "read", json!({"path": foreign})).await;
+    assert!(
+        read_res.contains("outside the project's folders")
+            && !read_res.contains("FOREIGN_SECRET_DATA"),
+        "foreign entropy-out-* file must not be readable: {read_res}"
+    );
+
+    let _ = std::fs::remove_file(&foreign);
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fifo_inside_workspace_does_not_hang_read_write_or_edit() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let (root, ws) = workspace("fifo-safety");
+    let fifo = root.join("app/pipe.txt");
+    let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `cpath` is a valid NUL-terminated path in our temp workspace.
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+
+    let read_res = run(&ws, "read", json!({"path": "pipe.txt"})).await;
+    assert!(read_res.starts_with("Error:") && read_res.contains("not a regular file"), "{read_res}");
+
+    let edit_res = run(
+        &ws,
+        "edit",
+        json!({"path": "pipe.txt", "old_string": "a", "new_string": "b"}),
+    )
+    .await;
+    assert!(edit_res.starts_with("Error:"), "{edit_res}");
+
+    let write_res = run(&ws, "write", json!({"path": "pipe.txt", "content": "hi"})).await;
+    assert!(write_res.starts_with("Error:"), "{write_res}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dangling_relative_symlink_with_parent_dir_through_symlink_cannot_escape() {
+    let (root, ws) = workspace("symlink-dotdot-escape");
+    let outside_dir = root.join("outside_dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let app = root.join("app");
+    // `app/sub` -> `../outside_dir` (exists), and `app/escape` -> `sub/../pwn.txt` (dangling).
+    std::os::unix::fs::symlink(&outside_dir, app.join("sub")).unwrap();
+    std::os::unix::fs::symlink("sub/../pwn.txt", app.join("escape")).unwrap();
+
+    let write_res = run(&ws, "write", json!({"path": "escape", "content": "pwn"})).await;
+    assert!(
+        write_res.starts_with("Error:") && write_res.contains("outside the project's folders"),
+        "dangling relative symlink with `..` through symlink escaped workspace: {write_res}"
+    );
+    assert!(!root.join("pwn.txt").exists());
+    assert!(!app.join("pwn.txt").exists());
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn refresh_tracked_paths_async_updates_stamp_for_reformatted_file() {
+    let (root, ws) = workspace("refresh-async");
+    let lib = root.join("app/src/lib.rs");
+
+    let _ = run(&ws, "read", json!({"path": "src/lib.rs"})).await;
+    // Simulate a post-edit formatter modifying the file on disk.
+    std::fs::write(&lib, "fn one() {}\nfn two() {}\n// formatted\n").unwrap();
+
+    ws.refresh_tracked_paths_async(&["src/lib.rs".to_string()]).await;
+
+    let edit_res = run(
+        &ws,
+        "edit",
+        json!({"path": "src/lib.rs", "old_string": "// formatted", "new_string": "// done"}),
+    )
+    .await;
+    assert!(edit_res.starts_with("Edited src/lib.rs"), "{edit_res}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn interpolate_shell_template_handles_all_quote_contexts() {
+    #[cfg(not(windows))]
+    {
+        let evil = "file'$(id)`id`\"x";
+        assert_eq!(
+            interpolate_shell_template("eslint \"{{path}}\"", |k| (k == "path").then(|| evil.into())),
+            "eslint 'file'\\''$(id)`id`\"x'"
+        );
+        assert_eq!(
+            interpolate_shell_template("echo \"Edited {{path}}\"", |k| (k == "path").then(|| evil.into())),
+            "echo \"Edited \"'file'\\''$(id)`id`\"x'\"\""
+        );
+        assert_eq!(
+            interpolate_shell_template("notify-send 'Changed {{path}}'", |k| (k == "path").then(|| evil.into())),
+            "notify-send 'Changed file'\\''$(id)`id`\"x'"
+        );
+        assert_eq!(
+            interpolate_shell_template("tool \"--file={{path}}\"", |k| (k == "path").then(|| evil.into())),
+            "tool \"--file=\"'file'\\''$(id)`id`\"x'\"\""
+        );
+    }
+    #[cfg(windows)]
+    {
+        let rendered = interpolate_shell_template("echo \"Edited {{path}}\"", |k| {
+            (k == "path").then(|| "a\" & calc %PATH%".into())
+        });
+        assert!(!rendered.contains("%PATH%"), "{rendered}");
+        assert!(rendered.contains("^\""), "{rendered}");
+    }
+}

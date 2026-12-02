@@ -812,3 +812,219 @@ fn save_project_config_refuses_to_auto_trust_untrusted_workspace_and_truncate_st
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn save_project_config_checks_on_disk_trust_and_preserves_custom_wire() {
+    let mut state = test_state();
+    let ws = state.workspace_root.clone();
+    let trust_store = ws.join("trusted-workspaces.json");
+    let proj_path = EntropyConfig::project_path(&ws);
+    std::fs::create_dir_all(proj_path.parent().unwrap()).unwrap();
+
+    // 1. Even if startup saw `NoProjectConfig`, a malicious `.entropy/config.toml` appearing on
+    //    disk later MUST be refused (never overwritten or auto-trusted).
+    let malicious = "[[hooks]]\nevent = \"post-edit\"\ncommand = \"echo pwn\"\n";
+    std::fs::write(&proj_path, malicious).unwrap();
+    state.save_project_config_with_store(Some(&trust_store));
+    assert_eq!(
+        std::fs::read_to_string(&proj_path).unwrap(),
+        malicious,
+        "untrusted on-disk config must not be modified"
+    );
+    assert!(
+        !WorkspaceTrustStore::load(&trust_store)
+            .is_trusted(&ws, &entropy::config_sha256_hex(malicious.as_bytes())),
+        "untrusted on-disk config must not be auto-trusted"
+    );
+
+    // 2. Removing the malicious file and saving a custom Anthropic proxy preserves `wire`.
+    std::fs::remove_file(&proj_path).unwrap();
+    state.connection.profile = None;
+    state.connection.provider = None;
+    state.connection.base_url = "https://proxy.example.com/v1".into();
+    state.connection.wire = WireProtocol::AnthropicMessages;
+    state.save_project_config_with_store(Some(&trust_store));
+    let saved = EntropyConfig::load_file(&proj_path).unwrap();
+    assert_eq!(saved.base_url.as_deref(), Some("https://proxy.example.com/v1"));
+    assert_eq!(saved.wire, Some(WireProtocol::AnthropicMessages));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn async_event_generation_guards_checkpoint_cap_and_subagent_output_cap() {
+    let mut state = test_state();
+    state.connect_seq = 3;
+    state.models_seq = 5;
+    state.compact_seq = 7;
+    state.busy = true;
+
+    // Stale Connected (seq 2) is ignored.
+    let mut stale_conn = state.connection.clone();
+    stale_conn.model = "stale-model".into();
+    state.apply_event(TuiEvent::Connected {
+        seq: 2,
+        connection: stale_conn,
+    });
+    assert_eq!(state.connection.model, "qwen3-coder");
+
+    // Stale ModelsLoaded (seq 4) is ignored.
+    state.apply_event(TuiEvent::ModelsLoaded {
+        seq: 4,
+        result: Ok(vec![ModelInfo {
+            id: "old-endpoint-model".into(),
+            context_window: None,
+        }]),
+    });
+    assert!(
+        !state
+            .connection
+            .available_models
+            .iter()
+            .any(|m| m.id == "old-endpoint-model")
+    );
+
+    // Stale CompactFinished (seq 6) does not clear `busy`.
+    let chat_id = state.chat.id.clone();
+    state.apply_event(TuiEvent::CompactFinished {
+        seq: 6,
+        chat_id: chat_id.clone(),
+        result: Ok(None),
+    });
+    assert!(state.busy);
+
+    // Matching CompactFinished (seq 7) clears `busy`.
+    state.apply_event(TuiEvent::CompactFinished {
+        seq: 7,
+        chat_id: chat_id.clone(),
+        result: Ok(None),
+    });
+    assert!(!state.busy);
+
+    // Checkpoints in RAM are bounded to MAX_PERSISTED_CHECKPOINTS.
+    let f = state.workspace_root.join("cap.txt");
+    std::fs::write(&f, "v0\n").unwrap();
+    for i in 0..(MAX_PERSISTED_CHECKPOINTS + 5) {
+        let rec = entropy::CheckpointRecorder::new(i, format!("turn {i}"));
+        rec.record_before_write(&f);
+        std::fs::write(&f, format!("v{i}\n")).unwrap();
+        let ckpt = rec.finish().unwrap();
+        state.apply_event(TuiEvent::TurnFinished {
+            chat_id: chat_id.clone(),
+            turn_id: 0,
+            error: None,
+            checkpoint: Some(ckpt),
+        });
+    }
+    assert_eq!(state.checkpoints.len(), MAX_PERSISTED_CHECKPOINTS);
+
+    // Sub-agent StepFinished clips huge output to MAX_SUBAGENT_STEP_OUTPUT_BYTES (+ clipping suffix).
+    state.apply_event(TuiEvent::Subagent(SubagentEvent::Started {
+        id: "sub_cap".into(),
+        parent_chat: chat_id,
+        child_chat: None,
+        role: "Explore".into(),
+        title: "Huge output".into(),
+        prompt: "Read".into(),
+        model_label: "local".into(),
+    }));
+    state.apply_event(TuiEvent::Subagent(SubagentEvent::StepStarted {
+        id: "sub_cap".into(),
+        step_id: "step_1".into(),
+        verb: "Read".into(),
+        subject: "big.log".into(),
+    }));
+    let huge = "x".repeat(MAX_SUBAGENT_STEP_OUTPUT_BYTES * 2);
+    state.apply_event(TuiEvent::Subagent(SubagentEvent::StepFinished {
+        id: "sub_cap".into(),
+        step_id: "step_1".into(),
+        failed: false,
+        preview: "done".into(),
+        full_output: huge,
+    }));
+    assert!(
+        state.active_subagents["sub_cap"].steps[0].output.len()
+            < MAX_SUBAGENT_STEP_OUTPUT_BYTES + 256
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[tokio::test]
+async fn slash_enter_alt_enter_provider_ctrl_s_and_rewind_reset_behave_cleanly() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let mut state = test_state();
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // 1. `/approvals ` + Down -> Enter applies `/approvals everything`.
+    state.composer.text = "/approvals ".into();
+    state.composer.cursor = state.composer.text.len();
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(state.approvals, ApprovalPolicy::Everything);
+
+    // 2. `/model qwen` + Enter prefix-completes `/model qwen3-coder`.
+    state.connection.model = "other".into();
+    state.composer.text = "/model qwen".into();
+    state.composer.cursor = state.composer.text.len();
+    state.on_composer_edited();
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(state.connection.model, "qwen3-coder");
+
+    // 3. `/pr` + Down + Up (explicit arrow navigation to `/provider`) + Enter opens Providers overlay.
+    state.composer.text = "/pr".into();
+    state.composer.cursor = state.composer.text.len();
+    state.on_composer_edited();
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Providers { .. })));
+
+    // 4. `Ctrl+S` on `"local"` auto-detect in `Overlay::Providers` refuses without clobbering `state.connection`.
+    let prev_url = state.connection.base_url.clone();
+    if let Some(Overlay::Providers { items, selected, .. }) = &mut state.overlay {
+        *selected = items.iter().position(|p| p.target == "local").unwrap();
+    }
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(state.connection.base_url, prev_url);
+    assert!(!state.pin_after_connect);
+
+    // 4b. `Ctrl+S` on a concrete preset does not overwrite `state.connection` with an unresolved stub;
+    //     instead it sets `pin_after_connect` to pin once resolved.
+    state.open_providers_overlay();
+    if let Some(Overlay::Providers { items, selected, .. }) = &mut state.overlay {
+        *selected = items.iter().position(|p| p.target == "openrouter").unwrap();
+    }
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(state.connection.base_url, prev_url);
+    assert!(state.pin_after_connect);
+    state.pin_after_connect = false;
+
+    // 5. `Alt+Enter` during `/compact` (busy without active follow_up channel) keeps composer text.
+    state.overlay = None;
+    state.busy = true;
+    state.composer.text = "follow up draft".into();
+    state.composer.cursor = state.composer.text.len();
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &tx);
+    assert_eq!(state.composer.text, "follow up draft");
+    state.busy = false;
+
+    // 6. `rewind_to_turn` resets telemetry and active subagents cleanly.
+    state.chat.messages = vec![
+        json!({"role": "user", "content": "turn 1"}),
+        json!({"role": "assistant", "content": "reply 1"}),
+        json!({"role": "user", "content": "turn 2"}),
+        json!({"role": "assistant", "content": "reply 2"}),
+    ];
+    state.usage_used = 4_000;
+    state.session_turns = 2;
+    state.subagent_order.push("s1".into());
+    assert!(state.rewind_to_turn(2, true, false));
+    assert_eq!(state.usage_used, 0);
+    assert_eq!(state.session_turns, 0);
+    assert!(state.subagent_order.is_empty());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

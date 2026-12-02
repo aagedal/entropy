@@ -80,6 +80,7 @@ mod base64_snapshot_map {
 pub struct RestoreReport {
     pub restored: Vec<PathBuf>,
     pub removed: Vec<PathBuf>,
+    pub skipped_oversized: Vec<PathBuf>,
 }
 
 impl TurnCheckpoint {
@@ -174,11 +175,14 @@ impl TurnCheckpoint {
         let mut report = RestoreReport::default();
         for (path, original) in &self.files {
             if oversized_paths.contains(path) {
-                // Skip overwriting files too large to capture in `redo_files` to avoid silent data loss.
+                // Skip overwriting files too large to capture in `redo_files` to avoid silent data loss,
+                // and report them explicitly so callers can inform the user.
+                report.skipped_oversized.push(path.clone());
                 continue;
             }
             match original {
                 Some(bytes) => {
+                    validate_checkpoint_target(path, canon_roots.as_deref())?;
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
@@ -195,6 +199,7 @@ impl TurnCheckpoint {
                     report.restored.push(path.clone());
                 }
                 None => {
+                    validate_checkpoint_target(path, canon_roots.as_deref())?;
                     if let Ok(meta) = std::fs::symlink_metadata(path)
                         && !meta.file_type().is_symlink()
                     {
@@ -220,15 +225,33 @@ fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> a
             path.display()
         );
     }
-    // Check immediate existing parent is not a symlink (and when `canon_roots` is provided,
-    // verify the resolved nearest existing ancestor is inside an allowed root and walk every
-    // component below that root to ensure no intermediate directory was swapped for a symlink).
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!(
+            "refusing to restore checkpoint over symlink `{}`",
+            path.display()
+        );
+    }
+
+    // When `canon_roots` is provided, locate the nearest existing (or dangling symlink) ancestor
+    // via `symlink_metadata`, verify it resolves inside an allowed root, then walk EVERY component
+    // below the matched root up to `path` (handling non-canonical OS prefixes like `/tmp` vs
+    // `/private/tmp` on macOS) so no intermediate symlink is ever traversed.
     if let Some(roots) = canon_roots {
         let mut ancestor = path.parent().unwrap_or(path).to_path_buf();
-        while !ancestor.exists() {
+        while std::fs::symlink_metadata(&ancestor).is_err() {
             if !ancestor.pop() {
                 break;
             }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&ancestor)
+            && meta.file_type().is_symlink()
+        {
+            anyhow::bail!(
+                "refusing to restore checkpoint through symlink `{}`",
+                ancestor.display()
+            );
         }
         let canon_ancestor = std::fs::canonicalize(&ancestor).map_err(|e| {
             anyhow::anyhow!(
@@ -242,10 +265,35 @@ fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> a
                 path.display()
             );
         };
-        // Walk every component of `path` below `matched_root` (checking both raw and canonical
-        // prefixes) so a symlinked subdirectory like `src/sub -> /etc` is caught immediately.
-        if let Ok(rel) = path.strip_prefix(matched_root) {
-            let mut cur = matched_root.clone();
+        let mut lexical_root: Option<PathBuf> = None;
+        let mut probe = ancestor;
+        loop {
+            if let Ok(canon_probe) = std::fs::canonicalize(&probe)
+                && canon_probe == *matched_root
+            {
+                lexical_root = Some(probe);
+                break;
+            }
+            if !probe.pop() {
+                break;
+            }
+        }
+        let Some(lexical_root) = lexical_root else {
+            anyhow::bail!(
+                "refusing to restore checkpoint path `{}` traversing symlinked ancestor into workspace",
+                path.display()
+            );
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&lexical_root)
+            && meta.file_type().is_symlink()
+        {
+            anyhow::bail!(
+                "refusing to restore checkpoint through symlinked root `{}`",
+                lexical_root.display()
+            );
+        }
+        if let Ok(rel) = path.strip_prefix(&lexical_root) {
+            let mut cur = lexical_root;
             for comp in rel.components() {
                 cur.push(comp);
                 if let Ok(meta) = std::fs::symlink_metadata(&cur)
@@ -257,23 +305,26 @@ fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> a
                     );
                 }
             }
-        } else if let Some(parent) = path.parent()
-            && let Ok(meta) = std::fs::symlink_metadata(parent)
-            && meta.file_type().is_symlink()
-        {
-            anyhow::bail!(
-                "refusing to restore checkpoint through symlinked parent `{}`",
-                parent.display()
-            );
         }
-    } else if let Some(parent) = path.parent()
-        && let Ok(meta) = std::fs::symlink_metadata(parent)
-        && meta.file_type().is_symlink()
-    {
-        anyhow::bail!(
-            "refusing to restore checkpoint through symlinked parent `{}`",
-            parent.display()
-        );
+    } else if let Some(parent) = path.parent() {
+        // Without explicit workspace roots, check all existing (and dangling symlink) ancestor
+        // components, skipping only OS top-level root entries directly under `/` (such as macOS
+        // `/var -> private/var` and `/tmp -> private/tmp`).
+        let mut cur = parent.to_path_buf();
+        loop {
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                let is_top_level_root_entry = cur.parent() == Some(Path::new("/"));
+                if meta.file_type().is_symlink() && !is_top_level_root_entry {
+                    anyhow::bail!(
+                        "refusing to restore checkpoint through symlinked ancestor `{}`",
+                        cur.display()
+                    );
+                }
+            }
+            if !cur.pop() {
+                break;
+            }
+        }
     }
     Ok(())
 }
@@ -430,6 +481,92 @@ mod tests {
         let _ = undo_again.restore().unwrap();
         assert_eq!(std::fs::read_to_string(&existing).unwrap(), "before\n");
         assert!(!created.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_dangling_and_intermediate_symlinks_under_workspace_root() {
+        let base = std::env::temp_dir().join(format!("entropy-ckpt-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(ws.join("real_target/nested")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. Dangling symlink at target file itself.
+        let dangling_file = ws.join("dangling.txt");
+        std::os::unix::fs::symlink(outside.join("nonexistent.txt"), &dangling_file).unwrap();
+        let mut files = BTreeMap::new();
+        files.insert(dangling_file.clone(), Some(b"data".to_vec()));
+        let ckpt_dangling_file = TurnCheckpoint {
+            turn_message_index: 0,
+            label: "dangling file".into(),
+            files,
+        };
+        assert!(ckpt_dangling_file.restore_in(std::slice::from_ref(&ws)).is_err());
+        assert!(ckpt_dangling_file.restore().is_err());
+
+        // 2. Dangling symlink as parent directory (`ws/dangling_dir/sub/file.txt`).
+        let dangling_dir = ws.join("dangling_dir");
+        std::os::unix::fs::symlink(outside.join("missing_dir"), &dangling_dir).unwrap();
+        let mut files = BTreeMap::new();
+        files.insert(dangling_dir.join("sub/file.txt"), Some(b"data".to_vec()));
+        let ckpt_dangling_dir = TurnCheckpoint {
+            turn_message_index: 0,
+            label: "dangling dir".into(),
+            files,
+        };
+        assert!(ckpt_dangling_dir.restore_in(std::slice::from_ref(&ws)).is_err());
+        assert!(ckpt_dangling_dir.restore().is_err());
+        assert!(!outside.join("missing_dir").exists());
+
+        // 3. Intermediate symlink pointing inside workspace (`ws/alias -> ws/real_target`).
+        let alias = ws.join("alias");
+        std::os::unix::fs::symlink(ws.join("real_target"), &alias).unwrap();
+        let mut files = BTreeMap::new();
+        files.insert(alias.join("nested/file.txt"), Some(b"data".to_vec()));
+        let ckpt_intermediate = TurnCheckpoint {
+            turn_message_index: 0,
+            label: "intermediate symlink".into(),
+            files,
+        };
+        assert!(ckpt_intermediate.restore_in(std::slice::from_ref(&ws)).is_err());
+        assert!(ckpt_intermediate.restore().is_err());
+        assert!(!ws.join("real_target/nested/file.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reports_skipped_oversized_files_on_restore() {
+        let dir = std::env::temp_dir().join(format!("entropy-ckpt-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let small = dir.join("small.txt");
+        let big = dir.join("big.bin");
+        std::fs::write(&small, "after\n").unwrap();
+        std::fs::write(&big, vec![b'X'; (MAX_CHECKPOINT_FILE_BYTES as usize) + 64]).unwrap();
+
+        let mut files = BTreeMap::new();
+        files.insert(small.clone(), Some(b"before\n".to_vec()));
+        files.insert(big.clone(), Some(b"tiny".to_vec()));
+        let ckpt = TurnCheckpoint {
+            turn_message_index: 0,
+            label: "mixed sizes".into(),
+            files,
+        };
+
+        let report = ckpt.restore_in(std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(report.restored, vec![small.clone()]);
+        assert_eq!(report.skipped_oversized, vec![big.clone()]);
+        assert_eq!(std::fs::read_to_string(&small).unwrap(), "before\n");
+        assert_eq!(
+            std::fs::metadata(&big).unwrap().len(),
+            MAX_CHECKPOINT_FILE_BYTES + 64
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

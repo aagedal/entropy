@@ -674,7 +674,32 @@ pub(crate) fn build_turn_config_with_host(
             shell_runner,
         )));
     }
-    if let Some(mcp_mgr) = mcp
+    let allow_mcp = if !capabilities.edits && !capabilities.bash {
+        // Read-only `--plan` / `--no-edits --no-bash` mode must not expose side-effecting MCP tools.
+        false
+    } else if !sandbox.allows_network() {
+        // Offline sandbox disallows both remote HTTP MCPs and unsandboxed local stdio MCPs.
+        false
+    } else {
+        let allow_stdio = capabilities.bash && !sandbox.is_enabled();
+        allow_stdio
+            || mcp.as_ref().is_some_and(|m| {
+                let connected: Vec<_> = m.statuses().iter().filter(|s| s.connected).collect();
+                !connected.is_empty()
+                    && connected.iter().all(|s| {
+                        config
+                            .mcp
+                            .get(&s.name)
+                            .map(entropy::McpServerConfig::is_http)
+                            .unwrap_or_else(|| {
+                                let target = s.command.trim().to_ascii_lowercase();
+                                target.starts_with("http://") || target.starts_with("https://")
+                            })
+                    })
+            })
+    };
+    if allow_mcp
+        && let Some(mcp_mgr) = mcp
         && mcp_mgr.tool_count() > 0
     {
         extra_tools.push(mcp_mgr);
@@ -747,10 +772,14 @@ async fn run_tui(
         }
     }
 
-    // Install a panic hook so terminal raw mode / alternate screen is restored even on panic.
+    // Install a panic hook so terminal raw mode / alternate screen is restored only when the
+    // TUI thread itself panics (background Tokio worker panics must not corrupt the active screen).
+    let tui_thread = std::thread::current().id();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        TerminalGuard::restore_raw(inline_mode, !inline_mode, true);
+        if std::thread::current().id() == tui_thread {
+            TerminalGuard::restore_raw(inline_mode, !inline_mode, true);
+        }
         prev_hook(info);
     }));
 
@@ -860,10 +889,15 @@ async fn tui_event_loop(
     // Kick off ALL initialization probes asynchronously in parallel so frame 1 renders in <10ms
     // and the user can immediately type and even queue a prompt before the backend responds.
     {
+        state.connect_seq = state.connect_seq.wrapping_add(1);
+        let connect_seq = state.connect_seq;
         let tx = tx.clone();
         tokio::spawn(async move {
             let conn = resolve_connection_spec(initial_spec).await;
-            let _ = tx.send(TuiEvent::Connected(conn));
+            let _ = tx.send(TuiEvent::Connected {
+                seq: connect_seq,
+                connection: conn,
+            });
         });
     }
     {
@@ -885,12 +919,17 @@ async fn tui_event_loop(
     }
     spawn_git_probe(&state.workspace_root, &tx);
     if !state.config.mcp.is_empty() {
+        state.mcp_seq = state.mcp_seq.wrapping_add(1);
+        let mcp_seq = state.mcp_seq;
         let servers = state.config.mcp.clone();
         let root = state.workspace_root.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
             let mgr = Arc::new(McpManager::connect_all(&servers, &root).await);
-            let _ = tx.send(TuiEvent::McpReady(mgr));
+            let _ = tx.send(TuiEvent::McpReady {
+                seq: mcp_seq,
+                manager: mgr,
+            });
         });
     }
 
@@ -989,7 +1028,10 @@ async fn tui_event_loop(
                         | TuiEvent::ShellFinished { .. }
                         | TuiEvent::PatchApplied { .. }
                 );
-                let mut check_queued = matches!(&ev, TuiEvent::Connected(_));
+                let mut check_queued = matches!(
+                    &ev,
+                    TuiEvent::Connected { seq, .. } if *seq == state.connect_seq
+                );
                 state.apply_event(ev);
                 // Cap per-tick draining so high-volume ToolOutput/Delta bursts never starve
                 // user input (Esc / Ctrl+C) or terminal redraws.
@@ -1006,7 +1048,10 @@ async fn tui_event_loop(
                     ) {
                         refresh_git = true;
                     }
-                    if matches!(&next, TuiEvent::Connected(_)) {
+                    if matches!(
+                        &next,
+                        TuiEvent::Connected { seq, .. } if *seq == state.connect_seq
+                    ) {
                         check_queued = true;
                     }
                     state.apply_event(next);
@@ -1029,6 +1074,30 @@ async fn tui_event_loop(
     Ok(())
 }
 
+/// Computes the exclusive upper message index safe to flush to native scrollback in `--inline`
+/// mode, stopping before any assistant message that still has pending/unanswered tool calls.
+pub(crate) fn inline_flushable_limit(
+    messages: &[serde_json::Value],
+    emitted: usize,
+    completed_calls: &std::collections::HashSet<String>,
+) -> usize {
+    let mut limit = emitted.min(messages.len());
+    while limit < messages.len() {
+        let msg = &messages[limit];
+        if msg["role"].as_str() == Some("assistant")
+            && let Some(calls) = msg["tool_calls"].as_array()
+            && calls.iter().any(|c| {
+                let id = c["id"].as_str().unwrap_or("");
+                !id.is_empty() && !completed_calls.contains(id)
+            })
+        {
+            break;
+        }
+        limit += 1;
+    }
+    limit
+}
+
 /// Flushes newly finalized messages directly into native terminal scrollback in `--inline` mode.
 fn flush_inline_messages(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -1041,10 +1110,24 @@ fn flush_inline_messages(
     let width = terminal.size().map(|s| s.width as usize).unwrap_or(100).max(20);
     let mut cache = state.transcript_cache.borrow_mut();
     cache.sync_metadata(&state.chat.messages);
-    for idx in state.emitted_message_count..total {
+    let flush_limit = inline_flushable_limit(
+        &state.chat.messages,
+        state.emitted_message_count,
+        &cache.completed_calls,
+    );
+    if flush_limit <= state.emitted_message_count {
+        return Ok(());
+    }
+    for idx in state.emitted_message_count..flush_limit {
+        let leading_notices: Vec<&crate::state::NoticeEntry> = state
+            .notices
+            .iter()
+            .filter(|n| n.after_message == idx)
+            .collect();
         let lines = ui::render_message_for_scrollback(
             &state.chat.messages[idx],
             &cache.call_meta,
+            &leading_notices,
             state.show_thinking,
             state.expand_tools,
             state.raw_mode,
@@ -1059,7 +1142,7 @@ fn flush_inline_messages(
         }
     }
     drop(cache);
-    state.emitted_message_count = total;
+    state.emitted_message_count = flush_limit;
     Ok(())
 }
 
@@ -1380,7 +1463,9 @@ pub(crate) fn spawn_git_probe(workspace_root: &std::path::Path, tx: &mpsc::Unbou
     });
 }
 
-pub(crate) fn spawn_model_refresh(state: &AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    state.models_seq = state.models_seq.wrapping_add(1);
+    let seq = state.models_seq;
     let base_url = state.connection.base_url.clone();
     let api_key = state.connection.api_key.clone();
     let tx = tx.clone();
@@ -1388,7 +1473,7 @@ pub(crate) fn spawn_model_refresh(state: &AppState, tx: &mpsc::UnboundedSender<T
         let res = models::fetch_models(&base_url, &api_key)
             .await
             .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(TuiEvent::ModelsLoaded(res));
+        let _ = tx.send(TuiEvent::ModelsLoaded { seq, result: res });
     });
 }
 
@@ -1594,6 +1679,31 @@ fn launch_turn_task(
     let tx = tx.clone();
 
     tokio::spawn(async move {
+        struct TuiTurnGuard {
+            sessions: Arc<SessionManager>,
+            chat_id: String,
+            turn_id: u64,
+            tx: Option<mpsc::UnboundedSender<TuiEvent>>,
+        }
+        impl Drop for TuiTurnGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.tx.take() {
+                    self.sessions.end_turn(&self.chat_id);
+                    let _ = tx.send(TuiEvent::TurnFinished {
+                        chat_id: self.chat_id.clone(),
+                        turn_id: self.turn_id,
+                        error: Some("internal error: turn task panicked".into()),
+                        checkpoint: None,
+                    });
+                }
+            }
+        }
+        let mut guard = TuiTurnGuard {
+            sessions: sessions.clone(),
+            chat_id: chat_id.clone(),
+            turn_id,
+            tx: Some(tx.clone()),
+        };
         let sink: Arc<dyn EventSink> = Arc::new(TuiEventSink { tx: tx.clone() });
         let res = run_turn(
             &sessions,
@@ -1606,6 +1716,7 @@ fn launch_turn_task(
         )
         .await;
         sessions.end_turn(&chat_id);
+        guard.tx = None;
         let _ = tx.send(TuiEvent::TurnFinished {
             chat_id,
             turn_id,

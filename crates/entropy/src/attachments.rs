@@ -44,13 +44,34 @@ pub struct ImageAttachment {
 impl ImageAttachment {
     /// Loads and validates an image file from disk (PNG, JPEG, WebP, or GIF, up to 10 MiB).
     pub fn from_path(path: &Path) -> anyhow::Result<Self> {
-        let file = std::fs::File::open(path)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = opts
+            .open(path)
             .with_context(|| format!("couldn't read image {}", path.display()))?;
         let meta = file
             .metadata()
             .with_context(|| format!("couldn't read image {}", path.display()))?;
         if !meta.is_file() {
             bail!("{} is not a regular file", path.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            let fd = file.as_raw_fd();
+            // SAFETY: `fd` is an open descriptor owned by `file`.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+                // SAFETY: clearing `O_NONBLOCK` after confirming `file` is a regular file.
+                unsafe {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+                }
+            }
         }
         if meta.len() > MAX_IMAGE_BYTES as u64 {
             bail!(
@@ -235,6 +256,26 @@ mod tests {
 
         let cleaned = crate::context::for_model(&msg);
         assert!(cleaned["content"][1].get("entropy_meta").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_path_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = std::env::temp_dir().join(format!("entropy-img-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe.png");
+        let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `cpath` is a valid NUL-terminated path in our temporary test directory.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+
+        let err = ImageAttachment::from_path(&fifo).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

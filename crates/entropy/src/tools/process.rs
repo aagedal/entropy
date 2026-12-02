@@ -223,66 +223,180 @@ impl ToolProvider for CustomToolRegistry {
     }
 }
 
-/// Single-pass `{{key}}` template substitution so substituted argument values are never re-scanned
-/// for further placeholders (preventing second-order shell injection). Strips redundant
-/// surrounding `'...'` or `"..."` around `{{key}}` so pre-quoted templates stay safely quoted.
+/// Single-pass shell-quote-aware `{{key}}` template substitution.
+///
+/// Tracks shell quote state so substituted values are never re-scanned for placeholders and
+/// cannot execute `$(...)`, backticks, `$VAR`, or break out of surrounding quotes:
+/// - Sole quoted tokens (`'{{key}}'` or `"{{key}}"`) are replaced with `shell_single_quote(&val)`.
+/// - Placeholders inside single quotes (`'Changed {{key}}'`) escape embedded `'` as `'\''`.
+/// - Placeholders inside double quotes (`"Edited {{key}}"`, `"--file={{key}}"`) close the double
+///   quote, splice `shell_single_quote(&val)`, and reopen the double quote.
+/// - Unquoted placeholders are replaced with `shell_single_quote(&val)`.
+pub(crate) fn interpolate_shell_template<F>(template: &str, mut lookup: F) -> String
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuoteState {
+        Outside,
+        #[cfg_attr(windows, allow(dead_code))]
+        SingleQuoted,
+        DoubleQuoted,
+    }
+
+    let mut out = String::with_capacity(template.len());
+    let mut state = QuoteState::Outside;
+    let mut quote_open_out_idx: Option<usize> = None;
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < template.len() {
+        if !escaped
+            && template[i..].starts_with("{{")
+            && let Some(close) = template[i + 2..].find("}}")
+        {
+            let key = &template[i + 2..i + 2 + close];
+            if let Some(val) = lookup(key) {
+                let end = i + 2 + close + 2;
+                match state {
+                    QuoteState::Outside => {
+                        out.push_str(&shell_single_quote(&val));
+                        i = end;
+                    }
+                    QuoteState::SingleQuoted => {
+                        let is_sole_token = quote_open_out_idx
+                            .is_some_and(|idx| idx + 1 == out.len())
+                            && template[end..].starts_with('\'');
+                        if is_sole_token {
+                            out.pop();
+                            out.push_str(&shell_single_quote(&val));
+                            state = QuoteState::Outside;
+                            quote_open_out_idx = None;
+                            i = end + 1;
+                        } else {
+                            #[cfg(windows)]
+                            {
+                                out.push_str(&shell_single_quote(&val));
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                out.push_str(&val.replace('\'', "'\\''"));
+                            }
+                            quote_open_out_idx = None;
+                            i = end;
+                        }
+                    }
+                    QuoteState::DoubleQuoted => {
+                        let is_sole_token = quote_open_out_idx
+                            .is_some_and(|idx| idx + 1 == out.len())
+                            && template[end..].starts_with('"');
+                        if is_sole_token {
+                            out.pop();
+                            out.push_str(&shell_single_quote(&val));
+                            state = QuoteState::Outside;
+                            quote_open_out_idx = None;
+                            i = end + 1;
+                        } else {
+                            out.push('"');
+                            out.push_str(&shell_single_quote(&val));
+                            out.push('"');
+                            quote_open_out_idx = None;
+                            i = end;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        let ch = template[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            i += ch_len;
+            continue;
+        }
+        match state {
+            QuoteState::Outside => {
+                #[cfg(not(windows))]
+                if ch == '\\' {
+                    escaped = true;
+                    out.push(ch);
+                    i += ch_len;
+                    continue;
+                }
+                #[cfg(not(windows))]
+                if ch == '\'' {
+                    quote_open_out_idx = Some(out.len());
+                    state = QuoteState::SingleQuoted;
+                    out.push(ch);
+                    i += ch_len;
+                    continue;
+                }
+                if ch == '"' {
+                    quote_open_out_idx = Some(out.len());
+                    state = QuoteState::DoubleQuoted;
+                    out.push(ch);
+                    i += ch_len;
+                    continue;
+                }
+                out.push(ch);
+            }
+            QuoteState::SingleQuoted => {
+                if ch == '\'' {
+                    state = QuoteState::Outside;
+                    quote_open_out_idx = None;
+                }
+                out.push(ch);
+            }
+            QuoteState::DoubleQuoted => {
+                #[cfg(not(windows))]
+                if ch == '\\' {
+                    escaped = true;
+                    out.push(ch);
+                    i += ch_len;
+                    continue;
+                }
+                if ch == '"' {
+                    state = QuoteState::Outside;
+                    quote_open_out_idx = None;
+                }
+                out.push(ch);
+            }
+        }
+        i += ch_len;
+    }
+
+    out
+}
+
+/// Single-pass `{{key}}` template substitution for custom tool commands.
 fn interpolate_custom_command(template: &str, args: &Value) -> String {
     let Some(map) = args.as_object() else {
         return template.to_string();
     };
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(open) = rest.find("{{") {
-        let after_open = &rest[open + 2..];
-        if let Some(close) = after_open.find("}}") {
-            let key = &after_open[..close];
-            let after_close = &after_open[close + 2..];
-            if let Some(val) = map.get(key) {
-                let raw = match val {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                let quoted = shell_single_quote(&raw);
-                let prefix = &rest[..open];
-                let wrapped = (prefix.ends_with('\'') && after_close.starts_with('\''))
-                    || (prefix.ends_with('"') && after_close.starts_with('"'));
-                if wrapped {
-                    out.push_str(&prefix[..prefix.len() - 1]);
-                    out.push_str(&quoted);
-                    rest = &after_close[1..];
-                } else {
-                    out.push_str(prefix);
-                    out.push_str(&quoted);
-                    rest = after_close;
-                }
-            } else {
-                out.push_str(&rest[..open]);
-                out.push_str("{{");
-                out.push_str(key);
-                out.push_str("}}");
-                rest = after_close;
-            }
-        } else {
-            out.push_str(&rest[..open]);
-            out.push_str(&rest[open..]);
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
+    interpolate_shell_template(template, |key| {
+        map.get(key).map(|val| match val {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+    })
 }
 
 pub(crate) fn shell_single_quote(s: &str) -> String {
     #[cfg(windows)]
     {
         // Escape for `cmd.exe /S /C`: strip control chars (`\r`/`\n`/`\0`) that terminate commands,
-        // and caret-escape cmd metacharacters/quotes/env expansions outside quotes so untrusted
-        // values cannot break out of quotes or expand `%VAR%`.
+        // neutralize `%` (expanded by `cmd.exe` Phase 1 before caret/quote parsing), and
+        // caret-escape cmd metacharacters/quotes/spaces outside quotes.
         let mut out = String::with_capacity(s.len() + 8);
         for ch in s.chars() {
             match ch {
                 '\r' | '\n' | '\0' => out.push(' '),
-                '^' | '&' | '|' | '<' | '>' | '(' | ')' | '"' | '%' | '!' | ' ' | '\t' => {
+                '%' => out.push('_'),
+                '^' | '&' | '|' | '<' | '>' | '(' | ')' | '"' | '!' | ' ' | '\t' => {
                     out.push('^');
                     out.push(ch);
                 }

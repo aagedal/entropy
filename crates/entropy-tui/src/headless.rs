@@ -196,21 +196,62 @@ pub(crate) async fn run_headless(
     config: EntropyConfig,
     approvals: ApprovalPolicy,
     capabilities: WorkspaceCapabilities,
-    mut chat: Chat,
+    chat: Chat,
     prompt_text: String,
     images: Vec<ImageAttachment>,
     output: OutputFormat,
     max_steps: usize,
 ) -> anyhow::Result<()> {
-    let started_at = Instant::now();
     let jsonl_sink = (output == OutputFormat::Jsonl).then(|| Arc::new(JsonlSink::stdout()));
+    run_headless_with_jsonl_sink(
+        workspace_root,
+        store,
+        connection,
+        config,
+        approvals,
+        capabilities,
+        chat,
+        prompt_text,
+        images,
+        jsonl_sink,
+        max_steps,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_headless_with_jsonl_sink(
+    workspace_root: PathBuf,
+    store: ChatStore,
+    connection: connect::Connection,
+    config: EntropyConfig,
+    approvals: ApprovalPolicy,
+    capabilities: WorkspaceCapabilities,
+    mut chat: Chat,
+    prompt_text: String,
+    images: Vec<ImageAttachment>,
+    jsonl_sink: Option<Arc<JsonlSink>>,
+    max_steps: usize,
+) -> anyhow::Result<()> {
+    let started_at = Instant::now();
+    let chat_id = chat.id.clone();
+    let emit_early_err = |err: anyhow::Error| -> anyhow::Error {
+        if let Some(js) = &jsonl_sink {
+            let msg = format!("{err:#}");
+            js.emit_summary(&chat_id, &connection, started_at.elapsed(), Some(&msg));
+            io::stdout().flush().ok();
+        }
+        err
+    };
+
     if !connection.is_ready() {
         let msg = connection
             .startup_warning
             .clone()
             .unwrap_or_else(|| "No model configured. Pass --url and --model.".into());
         if let Some(js) = &jsonl_sink {
-            js.emit_summary(&chat.id, &connection, started_at.elapsed(), Some(&msg));
+            js.emit_summary(&chat_id, &connection, started_at.elapsed(), Some(&msg));
+            io::stdout().flush().ok();
         }
         bail!("{msg}");
     }
@@ -221,10 +262,16 @@ pub(crate) async fn run_headless(
     };
 
     let sessions = Arc::new(SessionManager::new());
-    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, &chat.project)?;
+    let (stopped, steer_rx, follow_up_rx) = match sessions.begin_turn(&chat_id, &chat.project) {
+        Ok(chans) => chans,
+        Err(e) => return Err(emit_early_err(e)),
+    };
     chat.messages
         .push(build_user_message(&prompt_text, &images, None));
-    store.save(&mut chat)?;
+    if let Err(e) = store.save(&mut chat) {
+        sessions.end_turn(&chat_id);
+        return Err(emit_early_err(e));
+    }
 
     let project_name = workspace_root
         .file_name()
@@ -241,7 +288,7 @@ pub(crate) async fn run_headless(
     };
     let discovered_skills =
         entropy::skills::discover_in(Some(&workspace_root), &entropy::skills::default_global_dirs());
-    let mut cfg = build_turn_config(
+    let mut cfg = match build_turn_config(
         &project_name,
         &project_id,
         &workspace_root,
@@ -259,7 +306,13 @@ pub(crate) async fn run_headless(
         None,
         None,
         true,
-    )?;
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            sessions.end_turn(&chat_id);
+            return Err(emit_early_err(e));
+        }
+    };
     cfg.max_steps = max_steps;
 
     let sink: Arc<dyn EventSink> = match &jsonl_sink {
@@ -277,10 +330,10 @@ pub(crate) async fn run_headless(
         follow_up_rx,
     )
     .await;
-    sessions.end_turn(&chat.id);
+    sessions.end_turn(&chat_id);
     if let Some(js) = &jsonl_sink {
         let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));
-        js.emit_summary(&chat.id, &connection, started_at.elapsed(), err_msg.as_deref());
+        js.emit_summary(&chat_id, &connection, started_at.elapsed(), err_msg.as_deref());
     }
     io::stdout().flush().ok();
     res

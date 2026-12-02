@@ -6,8 +6,9 @@ use entropy::{ApprovalPolicy, HarnessEvent, SubagentEvent};
 use serde_json::json;
 
 use super::{
-    ActiveSubagent, AppState, Overlay, PendingApproval, SubagentStep, TuiEvent,
-    compute_approval_diff_preview, filtered_models, truncate_inline,
+    ActiveSubagent, AppState, MAX_PERSISTED_CHECKPOINTS, MAX_SUBAGENT_STEP_OUTPUT_BYTES, Overlay,
+    PendingApproval, SubagentStep, TuiEvent, compute_approval_diff_preview, filtered_models,
+    truncate_inline,
 };
 
 impl AppState {
@@ -154,7 +155,7 @@ impl AppState {
                         && let Some(step) = sub.steps.iter_mut().find(|s| s.step_id == step_id)
                     {
                         step.status = if failed { "failed" } else { "done" }.into();
-                        step.output = full_output;
+                        step.output = entropy::clip(&full_output, MAX_SUBAGENT_STEP_OUTPUT_BYTES);
                     }
                 }
                 SubagentEvent::Usage { id, usage } => {
@@ -346,7 +347,10 @@ impl AppState {
                     self.push_notice(format!("`/learn` failed: {e}"), true);
                 }
             },
-            TuiEvent::McpReady(mgr) => {
+            TuiEvent::McpReady { seq, manager: mgr } => {
+                if seq != self.mcp_seq {
+                    return;
+                }
                 self.mcp_statuses = mgr.statuses().to_vec();
                 let connected = self.mcp_statuses.iter().filter(|s| s.connected).count();
                 let tool_count = mgr.tool_count();
@@ -363,7 +367,15 @@ impl AppState {
                     );
                 }
             }
-            TuiEvent::Connected(conn) => {
+            TuiEvent::Connected {
+                seq,
+                connection: conn,
+            } => {
+                if seq != self.connect_seq {
+                    return;
+                }
+                // Invalidate any in-flight `/v1/models` refresh started against a prior endpoint.
+                self.models_seq = self.models_seq.wrapping_add(1);
                 let was_warning = conn.startup_warning.clone();
                 let reachable = conn.reachable;
                 let had_prior = !self.connection.base_url.is_empty() || !self.chat.messages.is_empty();
@@ -384,43 +396,56 @@ impl AppState {
                 {
                     self.push_notice(msg, !reachable);
                 }
+                if self.pin_after_connect {
+                    self.pin_after_connect = false;
+                    self.save_project_config();
+                }
             }
-            TuiEvent::ModelsLoaded(res) => match res {
-                Ok(models) => {
-                    self.connection.reachable = true;
-                    self.connection.available_models = models.clone();
-                    if self.connection.model.is_empty()
-                        && let Some(first) = models.first()
-                    {
-                        self.connection.model = first.id.clone();
-                        if let Some(ctx) = first.context_window {
-                            self.connection.context_window = ctx;
-                            self.usage_size = ctx;
+            TuiEvent::ModelsLoaded { seq, result: res } => {
+                if seq != self.models_seq {
+                    return;
+                }
+                match res {
+                    Ok(models) => {
+                        self.connection.reachable = true;
+                        self.connection.available_models = models.clone();
+                        if self.connection.model.is_empty()
+                            && let Some(first) = models.first()
+                        {
+                            self.connection.model = first.id.clone();
+                            if let Some(ctx) = first.context_window {
+                                self.connection.context_window = ctx;
+                                self.usage_size = ctx;
+                            }
+                        }
+                        if let Some(Overlay::Models { items, filter, selected, loading, error }) = &mut self.overlay {
+                            *items = models;
+                            let filtered = filtered_models(items, filter);
+                            *selected = filtered
+                                .iter()
+                                .position(|m| m.id == self.connection.model)
+                                .unwrap_or(0);
+                            *loading = false;
+                            *error = None;
                         }
                     }
-                    if let Some(Overlay::Models { items, filter, selected, loading, error }) = &mut self.overlay {
-                        *items = models;
-                        let filtered = filtered_models(items, filter);
-                        *selected = filtered
-                            .iter()
-                            .position(|m| m.id == self.connection.model)
-                            .unwrap_or(0);
-                        *loading = false;
-                        *error = None;
+                    Err(err) => {
+                        self.connection.reachable = false;
+                        if let Some(Overlay::Models { loading, error, .. }) = &mut self.overlay {
+                            *loading = false;
+                            *error = Some(err);
+                        } else {
+                            self.push_notice(format!("Model refresh failed: {err}"), true);
+                        }
                     }
                 }
-                Err(err) => {
-                    self.connection.reachable = false;
-                    if let Some(Overlay::Models { loading, error, .. }) = &mut self.overlay {
-                        *loading = false;
-                        *error = Some(err);
-                    } else {
-                        self.push_notice(format!("Model refresh failed: {err}"), true);
-                    }
-                }
-            },
-            TuiEvent::CompactFinished { chat_id, result } => {
-                if chat_id != self.chat.id {
+            }
+            TuiEvent::CompactFinished {
+                seq,
+                chat_id,
+                result,
+            } => {
+                if seq != self.compact_seq || chat_id != self.chat.id {
                     return;
                 }
                 self.busy = false;
@@ -489,6 +514,10 @@ impl AppState {
                     self.pending_approval = None;
                     if let Some(ckpt) = checkpoint {
                         self.checkpoints.push(ckpt);
+                        if self.checkpoints.len() > MAX_PERSISTED_CHECKPOINTS {
+                            let excess = self.checkpoints.len() - MAX_PERSISTED_CHECKPOINTS;
+                            self.checkpoints.drain(..excess);
+                        }
                         self.redo_checkpoints.clear();
                         let _ = self.store.save_checkpoints(
                             &self.project_id,

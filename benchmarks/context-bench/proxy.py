@@ -22,6 +22,7 @@ import ssl
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -90,19 +91,32 @@ def analyze_request_payload(protocol: str, body: dict[str, Any], raw_bytes_len: 
     has_pruned_stubs = False
     has_compaction = False
     has_dedup_stubs = False
+
+    def _collect_texts(val: Any) -> list[str]:
+        out: list[str] = []
+        if isinstance(val, str):
+            out.append(val)
+        elif isinstance(val, list):
+            for item in val:
+                out.extend(_collect_texts(item))
+        elif isinstance(val, dict):
+            for key in ("text", "content", "output"):
+                sub = val.get(key)
+                if sub is not None:
+                    out.extend(_collect_texts(sub))
+        return out
+
     for m in (body.get("messages") or body.get("input") or []):
         if not isinstance(m, dict):
             continue
-        mc = m.get("content")
-        text = mc if isinstance(mc, str) else ""
-        if isinstance(mc, list) and mc and isinstance(mc[0], dict):
-            text = str(mc[0].get("text") or mc[0].get("content") or "")
-        if text.startswith("[Earlier tool output pruned") or text.startswith("[Pruned tool output:"):
-            has_pruned_stubs = True
-        if text.startswith("[Conversation summary of earlier turns"):
-            has_compaction = True
-        if "unchanged since earlier read in this session" in text:
-            has_dedup_stubs = True
+        texts = _collect_texts(m.get("content")) + _collect_texts(m.get("output"))
+        for text in texts:
+            if text.startswith("[Earlier tool output pruned") or text.startswith("[Pruned tool output:"):
+                has_pruned_stubs = True
+            if text.startswith("[Conversation summary of earlier turns"):
+                has_compaction = True
+            if "unchanged since earlier read in this session" in text:
+                has_dedup_stubs = True
 
     return {
         "protocol": protocol,
@@ -293,6 +307,35 @@ class RecordingProxyState:
                     f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def _read_chunked_body(rfile: Any) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        size_line = rfile.readline()
+        if not size_line:
+            break
+        size_token = size_line.split(b";", 1)[0].strip()
+        if not size_token:
+            continue
+        chunk_size = int(size_token, 16)
+        if chunk_size == 0:
+            # Drain optional trailer headers through the terminating blank line.
+            while True:
+                trailer = rfile.readline()
+                if not trailer or trailer in (b"\r\n", b"\n"):
+                    break
+            break
+        remaining = chunk_size
+        while remaining > 0:
+            data = rfile.read(remaining)
+            if not data:
+                break
+            chunks.append(data)
+            remaining -= len(data)
+        # Consume trailing CRLF after the chunk payload.
+        rfile.readline()
+    return b"".join(chunks)
+
+
 def _join_upstream_path(base_path: str, req_path: str) -> str:
     base = base_path.rstrip("/")
     if not base:
@@ -318,8 +361,12 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
             self._handle("POST")
 
         def _handle(self, method: str) -> None:
-            content_len = int(self.headers.get("Content-Length") or 0)
-            raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+            te = (self.headers.get("Transfer-Encoding") or "").lower()
+            if "chunked" in te:
+                raw_body = _read_chunked_body(self.rfile)
+            else:
+                content_len = int(self.headers.get("Content-Length") or 0)
+                raw_body = self.rfile.read(content_len) if content_len > 0 else b""
             protocol = detect_protocol(self.path)
 
             parsed_body: dict[str, Any] | None = None
@@ -408,9 +455,10 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
 
             est_prompt = max(1, raw_len // 4)
             model_id = str((parsed_body or {}).get("model") or "mock-model")
+            model_json = json.dumps(model_id)
             if protocol == "anthropic-messages":
                 sse = (
-                    f'event: message_start\ndata: {{"type":"message_start","message":{{"id":"msg_mock","type":"message","role":"assistant","model":"{model_id}","content":[],"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{est_prompt},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}}}}\n\n'
+                    f'event: message_start\ndata: {{"type":"message_start","message":{{"id":"msg_mock","type":"message","role":"assistant","model":{model_json},"content":[],"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":{est_prompt},"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":0}}}}}}\n\n'
                     f'event: content_block_start\ndata: {{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}\n\n'
                     f'event: content_block_delta\ndata: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"Mock reply."}}}}\n\n'
                     f'event: content_block_stop\ndata: {{"type":"content_block_stop","index":0}}\n\n'
@@ -419,19 +467,19 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                 ).encode("utf-8")
             elif protocol == "openai-responses":
                 sse = (
-                    f'event: response.created\ndata: {{"type":"response.created","response":{{"id":"resp_mock","object":"response","status":"in_progress","model":"{model_id}","output":[]}}}}\n\n'
+                    f'event: response.created\ndata: {{"type":"response.created","response":{{"id":"resp_mock","object":"response","status":"in_progress","model":{model_json},"output":[]}}}}\n\n'
                     f'event: response.output_item.added\ndata: {{"type":"response.output_item.added","output_index":0,"item":{{"id":"msg_mock","type":"message","status":"in_progress","role":"assistant","content":[]}}}}\n\n'
                     f'event: response.content_part.added\ndata: {{"type":"response.content_part.added","item_id":"msg_mock","output_index":0,"content_index":0,"part":{{"type":"output_text","text":"","annotations":[]}}}}\n\n'
                     f'event: response.output_text.delta\ndata: {{"type":"response.output_text.delta","item_id":"msg_mock","output_index":0,"content_index":0,"delta":"Mock reply."}}\n\n'
                     f'event: response.output_text.done\ndata: {{"type":"response.output_text.done","item_id":"msg_mock","output_index":0,"content_index":0,"text":"Mock reply."}}\n\n'
                     f'event: response.output_item.done\ndata: {{"type":"response.output_item.done","output_index":0,"item":{{"id":"msg_mock","type":"message","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"Mock reply.","annotations":[]}}]}}}}\n\n'
-                    f'event: response.completed\ndata: {{"type":"response.completed","response":{{"id":"resp_mock","object":"response","status":"completed","model":"{model_id}","output":[{{"id":"msg_mock","type":"message","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"Mock reply.","annotations":[]}}]}}],"usage":{{"input_tokens":{est_prompt},"output_tokens":12,"total_tokens":{est_prompt + 12},"input_tokens_details":{{"cached_tokens":0}}}}}}}}\n\n'
+                    f'event: response.completed\ndata: {{"type":"response.completed","response":{{"id":"resp_mock","object":"response","status":"completed","model":{model_json},"output":[{{"id":"msg_mock","type":"message","status":"completed","role":"assistant","content":[{{"type":"output_text","text":"Mock reply.","annotations":[]}}]}}],"usage":{{"input_tokens":{est_prompt},"output_tokens":12,"total_tokens":{est_prompt + 12},"input_tokens_details":{{"cached_tokens":0}}}}}}}}\n\n'
                 ).encode("utf-8")
             else:
                 sse = (
-                    f'data: {{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1700000000,"model":"{model_id}","choices":[{{"index":0,"delta":{{"role":"assistant","content":"Mock reply."}},"finish_reason":null}}]}}\n\n'
-                    f'data: {{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1700000000,"model":"{model_id}","choices":[{{"index":0,"delta":{{}},"finish_reason":"stop"}}]}}\n\n'
-                    f'data: {{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1700000000,"model":"{model_id}","choices":[],"usage":{{"prompt_tokens":{est_prompt},"completion_tokens":12,"total_tokens":{est_prompt + 12}}}}}\n\n'
+                    f'data: {{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1700000000,"model":{model_json},"choices":[{{"index":0,"delta":{{"role":"assistant","content":"Mock reply."}},"finish_reason":null}}]}}\n\n'
+                    f'data: {{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1700000000,"model":{model_json},"choices":[{{"index":0,"delta":{{}},"finish_reason":"stop"}}]}}\n\n'
+                    f'data: {{"id":"chatcmpl-mock","object":"chat.completion.chunk","created":1700000000,"model":{model_json},"choices":[],"usage":{{"prompt_tokens":{est_prompt},"completion_tokens":12,"total_tokens":{est_prompt + 12}}}}}\n\n'
                     f'data: [DONE]\n\n'
                 ).encode("utf-8")
 
@@ -486,15 +534,18 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
             if method == "POST":
                 out_headers["Content-Length"] = str(len(forward_body))
 
+            headers_sent = False
+            resp_status: int | None = None
+            is_sse = False
+            captured = bytearray()
+            ttft_ms: int | None = None
             try:
                 conn.request(method, upstream_path, body=forward_body if method == "POST" else None, headers=out_headers)
                 resp = conn.getresponse()
+                resp_status = resp.status
                 ctype = resp.getheader("Content-Type") or ""
                 is_sse = "text/event-stream" in ctype.lower()
                 is_gzip = (resp.getheader("Content-Encoding") or "").lower() == "gzip"
-
-                captured = bytearray()
-                ttft_ms: int | None = None
 
                 if is_sse:
                     self.send_response(resp.status)
@@ -505,14 +556,27 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                     self.send_header("Connection", "close")
                     self.close_connection = True
                     self.end_headers()
+                    headers_sent = True
+                    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if is_gzip else None
                     while True:
                         chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
                         if not chunk:
+                            if decomp is not None:
+                                tail = decomp.flush()
+                                if tail:
+                                    if ttft_ms is None:
+                                        ttft_ms = int((time.monotonic() - t0) * 1000)
+                                    captured.extend(tail)
+                                    self.wfile.write(tail)
+                                    self.wfile.flush()
                             break
+                        out_chunk = decomp.decompress(chunk) if decomp is not None else chunk
+                        if not out_chunk:
+                            continue
                         if ttft_ms is None:
                             ttft_ms = int((time.monotonic() - t0) * 1000)
-                        captured.extend(chunk)
-                        self.wfile.write(chunk)
+                        captured.extend(out_chunk)
+                        self.wfile.write(out_chunk)
                         self.wfile.flush()
                 else:
                     body = resp.read()
@@ -526,6 +590,7 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                         self.send_header(hk, hv)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
+                    headers_sent = True
                     captured.extend(body)
                     self.wfile.write(body)
                     self.wfile.flush()
@@ -543,8 +608,25 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                     meta["timestamp_ms"] = int(time.time() * 1000)
                     state.record(meta)
             except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
                 return
             except Exception as exc:
+                self.close_connection = True
+                if headers_sent:
+                    latency_ms = int((time.monotonic() - t0) * 1000)
+                    if parsed_body is not None and protocol != "other":
+                        meta = analyze_request_payload(protocol, parsed_body, raw_len)
+                        if is_sse:
+                            meta.update(extract_usage_from_sse(protocol, bytes(captured)))
+                        else:
+                            meta.update(extract_usage_from_json(protocol, bytes(captured)))
+                        meta["status"] = resp_status if resp_status is not None else 502
+                        meta["error"] = f"proxy stream error: {exc}"
+                        meta["ttft_ms"] = ttft_ms or latency_ms
+                        meta["latency_ms"] = latency_ms
+                        meta["timestamp_ms"] = int(time.time() * 1000)
+                        state.record(meta)
+                    return
                 err_bytes = json.dumps({"error": {"message": f"proxy error: {exc}"}}).encode()
                 try:
                     self.send_response(502)

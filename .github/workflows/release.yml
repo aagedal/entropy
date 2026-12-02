@@ -79,7 +79,8 @@ jobs:
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           PKG="${PKG}" python -c '
           import hashlib, os, pathlib
-          p = pathlib.Path("dist") / f"{os.environ[\"PKG\"]}.tar.gz"
+          pkg_name = os.environ["PKG"]
+          p = pathlib.Path("dist") / f"{pkg_name}.tar.gz"
           digest = hashlib.sha256(p.read_bytes()).hexdigest()
           pathlib.Path(f"{p}.sha256").write_text(f"{digest}  {p.name}\n")
           '
@@ -97,8 +98,9 @@ jobs:
           cp README.md LICENSE "dist/${PKG}/"
           PKG="${PKG}" python -c '
           import hashlib, os, pathlib, zipfile
-          pkg = pathlib.Path("dist") / os.environ["PKG"]
-          archive = pathlib.Path("dist") / f"{os.environ[\"PKG\"]}.zip"
+          pkg_name = os.environ["PKG"]
+          pkg = pathlib.Path("dist") / pkg_name
+          archive = pathlib.Path("dist") / f"{pkg_name}.zip"
           with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
               for f in sorted(pkg.rglob("*")):
                   if f.is_file():
