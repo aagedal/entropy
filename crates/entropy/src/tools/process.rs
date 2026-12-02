@@ -474,19 +474,14 @@ impl BackgroundProcessManager {
 
         let state_task = state.clone();
         tokio::spawn(async move {
-            let mut out_buf = [0u8; 4096];
-            let mut err_buf = [0u8; 4096];
+            let mut out_buf = vec![0u8; 4096];
+            let mut err_buf = vec![0u8; 4096];
             let (mut out_done, mut err_done) = (false, false);
 
             let push_bytes = |st: &Arc<Mutex<BgProcessState>>, bytes: &[u8]| {
                 if let Ok(mut g) = st.lock() {
                     g.total_bytes += bytes.len();
-                    for &b in bytes {
-                        if g.output.len() >= BG_OUTPUT_CAP {
-                            g.output.pop_front();
-                        }
-                        g.output.push_back(b);
-                    }
+                    push_ring_bytes(&mut g.output, bytes, BG_OUTPUT_CAP);
                 }
             };
 
@@ -771,19 +766,19 @@ pub async fn run_process_streaming(
             if let Some(cb) = &on_output {
                 cb(&String::from_utf8_lossy(bytes));
             }
-            for &byte in bytes {
-                if head.len() < OUTPUT_HEAD {
-                    head.push(byte);
-                } else {
-                    tail.push_back(byte);
-                    if tail.len() > OUTPUT_TAIL {
-                        tail.pop_front();
-                    }
+            let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
+            if head_rem > 0 {
+                let take = head_rem.min(bytes.len());
+                head.extend_from_slice(&bytes[..take]);
+                if take < bytes.len() {
+                    push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
                 }
+            } else {
+                push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
             }
         };
-        let mut out_buf = [0u8; 8192];
-        let mut err_buf = [0u8; 8192];
+        let mut out_buf = vec![0u8; 8192];
+        let mut err_buf = vec![0u8; 8192];
         let (mut out_done, mut err_done) = (false, false);
         while !(out_done && err_done) {
             tokio::select! {
@@ -801,13 +796,20 @@ pub async fn run_process_streaming(
         (head, tail, total, status)
     };
 
-    let (head, tail, total, status) = tokio::select! {
+    let (head, mut tail, total, status) = tokio::select! {
         done = collect => {
             group_guard.0 = None;
             done
         }
-        _ = tokio::time::sleep(timeout) => return Err(format!("the command was stopped after {} s", timeout.as_secs())),
-        _ = wait_cancelled(&mut cancel) => return Err("the user stopped the command".to_string()),
+        _ = tokio::time::sleep(timeout) => {
+            // Signal the process group before `collect` (and `child`) are dropped and reaped.
+            kill_process_group(group_guard.0.take());
+            return Err(format!("the command was stopped after {} s", timeout.as_secs()));
+        }
+        _ = wait_cancelled(&mut cancel) => {
+            kill_process_group(group_guard.0.take());
+            return Err("the user stopped the command".to_string());
+        }
     };
 
     let mut output = String::from_utf8_lossy(&head).into_owned();
@@ -816,7 +818,7 @@ pub async fn run_process_streaming(
         if cut > 0 {
             output.push_str(&format!("\n… [{cut} bytes cut] …\n"));
         }
-        output.push_str(&String::from_utf8_lossy(&tail.into_iter().collect::<Vec<u8>>()));
+        output.push_str(&String::from_utf8_lossy(tail.make_contiguous()));
     }
     let exit_summary = match status {
         Ok(status) => status
@@ -825,6 +827,22 @@ pub async fn run_process_streaming(
         Err(e) => format!("unknown exit ({e})"),
     };
     Ok(CommandOutput { output, exit_summary })
+}
+
+fn push_ring_bytes(ring: &mut VecDeque<u8>, bytes: &[u8], cap: usize) {
+    if cap == 0 || bytes.is_empty() {
+        return;
+    }
+    if bytes.len() >= cap {
+        ring.clear();
+        ring.extend(&bytes[bytes.len() - cap..]);
+    } else {
+        let overflow = (ring.len() + bytes.len()).saturating_sub(cap);
+        if overflow > 0 {
+            ring.drain(..overflow);
+        }
+        ring.extend(bytes);
+    }
 }
 
 async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {

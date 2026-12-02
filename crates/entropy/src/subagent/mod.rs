@@ -516,16 +516,23 @@ pub async fn run_subagent_loop_with_capabilities(
     // Combine parent and subagent cancel signals into a single receiver passed to child tools
     // so parent cancellation cleanly notifies `CommandRunner` and `LspManager` instead of abruptly
     // dropping futures mid-flight.
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
     let (tool_cancel_tx, tool_cancel_rx) =
         watch::channel(*parent_cancel.borrow() || *subagent_cancel.borrow());
     let mut p_fwd = parent_cancel.clone();
     let mut s_fwd = subagent_cancel.clone();
-    let cancel_fwd_task = tokio::spawn(async move {
+    let fwd_tx = tool_cancel_tx.clone();
+    let _cancel_fwd_guard = AbortOnDrop(tokio::spawn(async move {
         tokio::select! {
-            _ = wait_cancelled(&mut p_fwd) => { let _ = tool_cancel_tx.send(true); }
-            _ = wait_cancelled(&mut s_fwd) => { let _ = tool_cancel_tx.send(true); }
+            _ = wait_cancelled(&mut p_fwd) => { let _ = fwd_tx.send(true); }
+            _ = wait_cancelled(&mut s_fwd) => { let _ = fwd_tx.send(true); }
         }
-    });
+    }));
 
     let outcome: anyhow::Result<SubagentOutcome> = async {
         let mut worktree: Option<EphemeralWorktree> = None;
@@ -755,6 +762,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                     _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                     _ = wait_deadline(deadline) => {
+                        let _ = tool_cancel_tx.send(true);
                         stop_reason = BudgetStopReason::TimeBudget;
                         reply.calls.iter().map(|_| "Error: Sub-agent wall-clock budget reached.".to_string()).collect()
                     }
@@ -763,6 +771,10 @@ pub async fn run_subagent_loop_with_capabilities(
                 // Mutating or shell calls run sequentially with destructive-command denylist enforcement.
                 let mut seq_out = Vec::with_capacity(reply.calls.len());
                 for sub_call in &reply.calls {
+                    if stop_reason == BudgetStopReason::TimeBudget {
+                        seq_out.push("Error: Sub-agent wall-clock budget reached.".to_string());
+                        continue;
+                    }
                     if *parent_cancel.borrow() {
                         return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
                     }
@@ -788,6 +800,7 @@ pub async fn run_subagent_loop_with_capabilities(
                         _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                         _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                         _ = wait_deadline(deadline) => {
+                            let _ = tool_cancel_tx.send(true);
                             stop_reason = BudgetStopReason::TimeBudget;
                             "Error: Sub-agent wall-clock budget reached.".to_string()
                         }
@@ -825,35 +838,32 @@ pub async fn run_subagent_loop_with_capabilities(
                 let failed = tool_out.starts_with("Error:");
                 if let Some(nudge) = doom_guard.record(&sub_call.name, &sub_call.arguments, &tool_out)
                 {
-                    tool_out.push_str("\n\n");
-                    tool_out.push_str(&nudge);
+                    crate::attachments::append_tool_result_note(&mut tool_out, &format!("\n\n{nudge}"));
                 }
                 // Append a one-shot wrap-up nudge only to the trailing tool result of the batch so
                 // earlier messages stay byte-for-byte stable for KV-cache prefix reuse.
                 if should_soft_nudge && call_idx + 1 == total_calls {
                     soft_nudged = true;
-                    tool_out.push_str(&format!(
+                    let note = format!(
                         "\n\n[Sub-agent budget: step {}/{}, ~{}k tok, {}s elapsed — wrap up now and return your concise final summary without further exploration.]",
                         step + 1,
                         max_steps,
                         used_tokens.div_ceil(1_000),
                         elapsed.as_secs(),
-                    ));
+                    );
+                    crate::attachments::append_tool_result_note(&mut tool_out, &note);
                 }
                 if let Some(obs) = observer {
+                    let display_out = crate::attachments::redact_tool_image_for_display(&tool_out);
                     obs.on_event(SubagentEvent::StepFinished {
                         id: req.id.clone(),
                         step_id: sub_call.id.clone(),
                         failed,
-                        preview: tool_out.chars().take(600).collect(),
-                        full_output: tool_out.clone(),
+                        preview: display_out.chars().take(600).collect(),
+                        full_output: display_out.to_string(),
                     });
                 }
-                let tool_msg = json!({
-                    "role": "tool",
-                    "tool_call_id": sub_call.id,
-                    "content": tool_out
-                });
+                let tool_msg = crate::attachments::build_tool_message(&sub_call.id, &tool_out);
                 messages.push(tool_msg.clone());
                 save_child_message(
                     persistence,
@@ -981,7 +991,7 @@ pub async fn run_subagent_loop_with_capabilities(
     }
     .await;
 
-    cancel_fwd_task.abort();
+    drop(_cancel_fwd_guard);
     let final_usage = has_usage.then_some(cumulative_usage);
 
     match outcome {
@@ -1052,6 +1062,9 @@ fn build_assistant_message(reply: &StreamReply) -> Value {
         && !sig.is_empty()
     {
         msg["reasoning_signature"] = json!(sig);
+    }
+    if !reply.reasoning_blocks.is_empty() {
+        msg["reasoning_blocks"] = Value::Array(reply.reasoning_blocks.clone());
     }
     if !reply.calls.is_empty() {
         msg["tool_calls"] = json!(
@@ -1315,12 +1328,14 @@ async fn finalize_worktree_summary(
                     changes.untracked.join(", ")
                 ));
             }
-            section.push_str(&saved_note);
             if !changes.diff.trim().is_empty() {
                 section.push_str("\n\n```diff\n");
                 section.push_str(&clip(changes.diff.trim_end(), 8_000));
                 section.push_str("\n```");
             }
+            // Place the saved-patch footer at the very end so head+tail truncation (`offload_if_large`)
+            // never slices it out of the middle.
+            section.push_str(&saved_note);
             summary.push_str(&section);
         }
         Ok(_) => {
@@ -1408,7 +1423,7 @@ pub fn list_worktree_patches(
                     .filter(|m| m["role"] == "assistant")
                     .find_map(|m| m["content"].as_str().and_then(extract_worktree_patch_path))
             });
-        let Some(patch_path) = patch_path else {
+        let Some(patch_path) = patch_path.filter(|p| is_worktree_patch_file(p)) else {
             continue;
         };
         if seen_paths.insert(patch_path.clone()) {
@@ -1433,7 +1448,9 @@ pub fn list_worktree_patches(
             let Some(content) = msg["content"].as_str() else {
                 continue;
             };
-            let Some(patch_path) = extract_worktree_patch_path(content) else {
+            let Some(patch_path) = extract_worktree_patch_path(content)
+                .filter(|p| is_worktree_patch_file(p))
+            else {
                 continue;
             };
             if seen_paths.insert(patch_path.clone()) {

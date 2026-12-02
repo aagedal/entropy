@@ -222,13 +222,36 @@ impl Default for StreamOptions {
     }
 }
 
-/// Builds a shared `reqwest::Client` configured with connect timeout and TCP keepalive.
+/// Returns a shared `reqwest::Client` configured with connect timeout and TCP keepalive.
+///
+/// Reuses a process-wide connection pool and TLS configuration (`reqwest::Client` is `Arc`-backed).
 pub fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .tcp_keepalive(HTTP_TCP_KEEPALIVE)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(HTTP_CONNECT_TIMEOUT)
+                .tcp_keepalive(HTTP_TCP_KEEPALIVE)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
+/// Shared `reqwest::Client` with a 60-second overall request timeout for short one-shot calls
+/// (commit/PR drafts, skill drafting, etc.).
+pub(crate) fn short_http_client() -> reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(HTTP_CONNECT_TIMEOUT)
+                .tcp_keepalive(HTTP_TCP_KEEPALIVE)
+                .timeout(Duration::from_secs(60))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
 }
 
 /// Streams a chat turn over whichever [`WireProtocol`] matches `endpoint.wire_protocol()`.
@@ -340,16 +363,23 @@ pub async fn stream_chat_with_cache(
         let Some(chunk) = next else {
             break;
         };
+        let prev_len = buffer.len();
         buffer.extend_from_slice(&chunk.context("the reply was cut off")?);
-        while let Some((start, end)) = find_sse_event_end(&buffer) {
-            let event: Vec<u8> = buffer.drain(..end).collect();
+        let mut consumed = 0usize;
+        // Start scanning just before the newly appended bytes so incomplete large events
+        // aren't rescanned from byte 0 on every chunk (`\r\n\r\n` is 4 bytes, so back up 3).
+        let mut scan_from = prev_len.saturating_sub(3);
+        while let Some((rel_start, rel_end)) = find_sse_event_end(&buffer[scan_from..]) {
+            let start = scan_from + rel_start;
+            let end = scan_from + rel_end;
+            let event = &buffer[consumed..start];
             match wire {
                 WireProtocol::OpenAiCompletions => {
-                    consume_sse_event(&event[..start], &mut reply, &mut calls)?;
+                    consume_sse_event(event, &mut reply, &mut calls)?;
                 }
                 WireProtocol::AnthropicMessages => {
                     consume_anthropic_sse(
-                        &event[..start],
+                        event,
                         &mut reply,
                         &mut calls,
                         &mut anthropic_state,
@@ -357,16 +387,21 @@ pub async fn stream_chat_with_cache(
                 }
                 WireProtocol::OpenAiResponses => {
                     consume_responses_sse(
-                        &event[..start],
+                        event,
                         &mut reply,
                         &mut calls,
                         &mut responses_state,
                     )?;
                 }
                 WireProtocol::GoogleGenAi => {
-                    consume_gemini_sse(&event[..start], &mut reply, &mut calls)?;
+                    consume_gemini_sse(event, &mut reply, &mut calls)?;
                 }
             }
+            consumed = end;
+            scan_from = end;
+        }
+        if consumed > 0 {
+            buffer.drain(..consumed);
         }
         if last.elapsed() >= delta_every
             && let Some(cb) = on_delta.as_deref_mut()
@@ -454,12 +489,10 @@ pub async fn complete_text(
         if local_cache_support(&endpoint.completions_url) != LocalCacheSupport::None {
             body["cache_prompt"] = json!(false);
         }
-        if temperature.is_some() {
-            // Keep local thinking models snappy for short commit/PR/skill side requests without
-            // sending non-standard fields to strict cloud OpenAI-compatible gateways.
-            body["reasoning_effort"] = json!("none");
-            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
-        }
+        // Keep local thinking models snappy and prevent thinking tokens from exhausting short
+        // `max_tokens` budgets (e.g. 1024-token compaction summaries, commit/PR drafts, skills).
+        body["reasoning_effort"] = json!("none");
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
     }
     let response =
         send_request_with_retry(client, endpoint, wire, &body, false, StreamOptions::default(), None)

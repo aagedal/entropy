@@ -397,7 +397,7 @@ impl HttpMcpClient {
             {
                 return Ok(Some(cached.access_token.clone()));
             }
-            let fetched = fetch_oauth_client_credentials(&self.http, &self.name, oauth).await?;
+            let fetched = fetch_oauth_client_credentials(&self.http, &self.name, &self.url, oauth).await?;
             let token = fetched.access_token.clone();
             *guard = Some(fetched);
             return Ok(Some(token));
@@ -417,13 +417,20 @@ impl HttpMcpClient {
             return Ok(None);
         };
         let record_opt = if force_refresh {
-            let mut store = McpTokenStore::load(&store_path);
+            let store = McpTokenStore::load(&store_path);
             if let Some(existing) = store.get(&self.url).cloned()
                 && existing.refresh_token.is_some()
             {
                 let refreshed = oauth::refresh_oauth_token(&self.http, &existing).await?;
-                store.insert(&self.url, refreshed.clone());
-                let _ = store.save(&store_path);
+                if let Err(err) =
+                    McpTokenStore::upsert_and_save(&store_path, &self.url, refreshed.clone())
+                {
+                    tracing::warn!(
+                        server = %self.name,
+                        error = %err,
+                        "failed to persist refreshed MCP OAuth token"
+                    );
+                }
                 Some(refreshed)
             } else {
                 None
@@ -646,12 +653,16 @@ impl HttpMcpError {
 async fn fetch_oauth_client_credentials(
     http: &reqwest::Client,
     server_name: &str,
+    server_url: &str,
     oauth: &McpOAuthConfig,
 ) -> anyhow::Result<CachedOAuthToken> {
     let token_url = oauth.token_url.trim();
     if token_url.is_empty() {
         bail!("MCP server `{server_name}` oauth config is missing `token_url`");
     }
+    let allow_loopback = oauth::url_is_loopback(server_url);
+    let token_url =
+        oauth::validate_oauth_endpoint_url_scoped(token_url, "token_url", allow_loopback)?;
     let client_id = oauth.resolved_client_id().with_context(|| {
         format!("MCP server `{server_name}` oauth config is missing `client_id` / `client_id_env`")
     })?;
@@ -681,7 +692,7 @@ async fn fetch_oauth_client_credentials(
     }
 
     let resp = http
-        .post(token_url)
+        .post(&token_url)
         .timeout(MCP_REQUEST_TIMEOUT)
         .header("Accept", "application/json")
         .form(&form)
@@ -768,10 +779,12 @@ async fn read_mcp_sse_stream(
             bail!("MCP SSE stream from `{server_name}` exceeded {MCP_MAX_RESPONSE_BYTES} byte limit");
         }
         buf.extend_from_slice(&chunk);
-        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
-            let line = String::from_utf8_lossy(&line_bytes);
-            let line = line.trim_end_matches(['\r', '\n']);
+        let mut consumed = 0usize;
+        while let Some(rel_nl) = buf[consumed..].iter().position(|&b| b == b'\n') {
+            let line_end = consumed + rel_nl;
+            let line = String::from_utf8_lossy(&buf[consumed..line_end]);
+            let line = line.trim_end_matches('\r');
+            consumed = line_end + 1;
             if line.is_empty() {
                 if let Some(res) = flush(&mut data_lines) {
                     return res;
@@ -779,6 +792,9 @@ async fn read_mcp_sse_stream(
             } else if let Some(rest) = line.strip_prefix("data:") {
                 data_lines.push(rest.trim_start().to_string());
             }
+        }
+        if consumed > 0 {
+            buf.drain(..consumed);
         }
     }
     if !buf.is_empty() {

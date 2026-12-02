@@ -723,20 +723,46 @@ async fn run_tui(
     // Ensure terminal is always restored even on error or panic.
     let result = tui_event_loop(&mut terminal, app_state, initial_spec).await;
 
-    term_guard.active = false;
-    disable_raw_mode()?;
-    if inline_mode {
-        execute!(terminal.backend_mut(), DisableBracketedPaste)?;
+    // Best-effort restore every terminal mode without short-circuiting so a failure in
+    // `disable_raw_mode()` never skips leaving the alternate screen or showing the cursor.
+    let raw_res = disable_raw_mode();
+    let exec_res = if inline_mode {
+        execute!(terminal.backend_mut(), DisableBracketedPaste)
     } else {
         execute!(
             terminal.backend_mut(),
             LeaveAlternateScreen,
             DisableMouseCapture,
             DisableBracketedPaste
-        )?;
-    }
-    terminal.show_cursor()?;
+        )
+    };
+    let cursor_res = terminal.show_cursor();
+    term_guard.active = false;
+    raw_res?;
+    exec_res?;
+    cursor_res?;
     result
+}
+
+fn is_repeatable_key(key: &crossterm::event::KeyEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'q')) {
+        return false;
+    }
+    matches!(
+        key.code,
+        KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Char(_)
+    )
 }
 
 async fn tui_event_loop(
@@ -747,6 +773,7 @@ async fn tui_event_loop(
     let (tx, mut rx) = mpsc::unbounded_channel::<TuiEvent>();
     let mut term_events = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // Kick off ALL initialization probes asynchronously in parallel so frame 1 renders in <10ms
     // and the user can immediately type and even queue a prompt before the backend responds.
@@ -785,52 +812,35 @@ async fn tui_event_loop(
         });
     }
 
+    let mut dirty = true;
     while !state.should_quit {
-        if state.inline_mode {
-            flush_inline_messages(terminal, &mut state)?;
+        if dirty {
+            if state.inline_mode {
+                flush_inline_messages(terminal, &mut state)?;
+            }
+            terminal.draw(|f| ui::draw(f, &state))?;
+            dirty = false;
         }
-        terminal.draw(|f| ui::draw(f, &state))?;
+
+        let needs_animation = state.busy
+            || state.connection.connecting
+            || state.queued_prompt.is_some()
+            || state.active_subagents.values().any(|s| s.is_running());
 
         tokio::select! {
-            _ = ticker.tick() => {
-                state.tick = state.tick.wrapping_add(1);
-            }
-            Some(ev) = rx.recv() => {
-                let mut refresh_git = matches!(
-                    &ev,
-                    TuiEvent::TurnFinished { .. }
-                        | TuiEvent::ShellFinished { .. }
-                        | TuiEvent::PatchApplied { .. }
-                );
-                let mut check_queued = matches!(&ev, TuiEvent::Connected(_));
-                state.apply_event(ev);
-                while let Ok(next) = rx.try_recv() {
-                    if matches!(
-                        &next,
-                        TuiEvent::TurnFinished { .. }
-                            | TuiEvent::ShellFinished { .. }
-                            | TuiEvent::PatchApplied { .. }
-                    ) {
-                        refresh_git = true;
-                    }
-                    if matches!(&next, TuiEvent::Connected(_)) {
-                        check_queued = true;
-                    }
-                    state.apply_event(next);
-                }
-                if refresh_git {
-                    spawn_git_probe(&state.workspace_root, &tx);
-                }
-                if check_queued {
-                    flush_queued_prompt(&mut state, &tx);
-                }
-            }
+            biased;
             maybe_ev = term_events.next() => {
                 let Some(Ok(ev)) = maybe_ev else {
                     break;
                 };
                 match ev {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    Event::Key(key)
+                        if key.kind == KeyEventKind::Press
+                            || (key.kind == KeyEventKind::Repeat
+                                && state.pending_approval.is_none()
+                                && is_repeatable_key(&key)) =>
+                    {
+                        dirty = true;
                         match handle_key_event(&mut state, key, &tx) {
                             LoopEffect::None => {}
                             LoopEffect::OpenEditor => {
@@ -866,8 +876,14 @@ async fn tui_event_loop(
                         }
                     }
                     Event::Mouse(mouse) => match mouse.kind {
-                        MouseEventKind::ScrollUp => state.scroll_up(3),
-                        MouseEventKind::ScrollDown => state.scroll_down(3),
+                        MouseEventKind::ScrollUp => {
+                            state.scroll_up(3);
+                            dirty = true;
+                        }
+                        MouseEventKind::ScrollDown => {
+                            state.scroll_down(3);
+                            dirty = true;
+                        }
                         _ => {}
                     },
                     Event::Paste(pasted)
@@ -875,9 +891,54 @@ async fn tui_event_loop(
                     {
                         state.composer.insert_str(&pasted);
                         state.on_composer_edited();
+                        dirty = true;
+                    }
+                    Event::Resize(_, _) => {
+                        dirty = true;
                     }
                     _ => {}
                 }
+            }
+            Some(ev) = rx.recv() => {
+                dirty = true;
+                let mut refresh_git = matches!(
+                    &ev,
+                    TuiEvent::TurnFinished { .. }
+                        | TuiEvent::ShellFinished { .. }
+                        | TuiEvent::PatchApplied { .. }
+                );
+                let mut check_queued = matches!(&ev, TuiEvent::Connected(_));
+                state.apply_event(ev);
+                // Cap per-tick draining so high-volume ToolOutput/Delta bursts never starve
+                // user input (Esc / Ctrl+C) or terminal redraws.
+                let mut drained = 0usize;
+                while drained < 256
+                    && let Ok(next) = rx.try_recv()
+                {
+                    drained += 1;
+                    if matches!(
+                        &next,
+                        TuiEvent::TurnFinished { .. }
+                            | TuiEvent::ShellFinished { .. }
+                            | TuiEvent::PatchApplied { .. }
+                    ) {
+                        refresh_git = true;
+                    }
+                    if matches!(&next, TuiEvent::Connected(_)) {
+                        check_queued = true;
+                    }
+                    state.apply_event(next);
+                }
+                if refresh_git {
+                    spawn_git_probe(&state.workspace_root, &tx);
+                }
+                if check_queued {
+                    flush_queued_prompt(&mut state, &tx);
+                }
+            }
+            _ = ticker.tick(), if needs_animation => {
+                state.tick = state.tick.wrapping_add(1);
+                dirty = true;
             }
         }
     }

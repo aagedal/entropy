@@ -19,8 +19,7 @@ use super::{
     TOOL_BORDER, USER_BG, USER_BORDER, USER_FG, WARN,
 };
 use super::format::{
-    extract_image_names, extract_text, sanitize_terminal_multiline, sanitize_terminal_text,
-    summarize_tool_args, truncate_display, wrap_plain,
+    extract_image_names, extract_text, sanitize_terminal_text, summarize_tool_args, truncate_display, wrap_plain,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -868,10 +867,10 @@ fn render_live_tool_card(
         Span::styled(" (running)", Style::default().fg(ACCENT)),
     ];
 
-    let clean = sanitize_terminal_multiline(live_output.trim_end());
-    let all_lines: Vec<&str> = clean.lines().collect();
+    let raw_trimmed = live_output.trim_end();
     let max_lines = if expand_tools { 120 } else { 10 };
-    let start = all_lines.len().saturating_sub(max_lines);
+    let total_lines = raw_trimmed.lines().count();
+    let start = total_lines.saturating_sub(max_lines);
     let mut body: Vec<Vec<Span<'static>>> = Vec::new();
     if start > 0 {
         body.push(vec![Span::styled(
@@ -879,7 +878,7 @@ fn render_live_tool_card(
             Style::default().fg(MUTED),
         )]);
     }
-    for line in &all_lines[start..] {
+    for line in raw_trimmed.lines().skip(start) {
         body.push(vec![Span::styled(
             truncate_display(line, inner_max),
             Style::default().fg(BOT_FG),
@@ -955,26 +954,27 @@ fn render_tool_card(
 
     let mut body: Vec<Vec<Span<'static>>> = Vec::new();
 
-    // Render unified diffs from `edit` with tinted green/red rows.
-    let clean_content = sanitize_terminal_multiline(trimmed);
-    if tool_name == "edit" && clean_content.contains("\n@@") {
-        let all_lines: Vec<&str> = clean_content.lines().collect();
+    // Render unified diffs from `edit` with tinted green/red rows. Only sanitize displayed rows
+    // (via `truncate_display`) instead of sanitizing & collecting the entire tool output.
+    if tool_name == "edit" && trimmed.contains("\n@@") {
         let max_lines = if expand_tools { 250 } else { 22 };
-        for line in all_lines.iter().take(max_lines) {
-            let style = if line.starts_with('+') && !line.starts_with("+++") {
+        let total_lines = trimmed.lines().count();
+        for line in trimmed.lines().take(max_lines) {
+            let display = truncate_display(line, inner_max);
+            let style = if display.starts_with('+') && !display.starts_with("+++") {
                 Style::default().fg(OK).bg(DIFF_ADD_BG)
-            } else if line.starts_with('-') && !line.starts_with("---") {
+            } else if display.starts_with('-') && !display.starts_with("---") {
                 Style::default().fg(ERR).bg(DIFF_DEL_BG)
-            } else if line.starts_with("@@") {
+            } else if display.starts_with("@@") {
                 Style::default().fg(ACCENT)
             } else {
                 Style::default().fg(MUTED)
             };
-            body.push(vec![Span::styled(truncate_display(line, inner_max), style)]);
+            body.push(vec![Span::styled(display, style)]);
         }
-        if all_lines.len() > max_lines {
+        if total_lines > max_lines {
             body.push(vec![Span::styled(
-                format!("… ({} more diff lines · Ctrl+E to expand)", all_lines.len() - max_lines),
+                format!("… ({} more diff lines · Ctrl+E to expand)", total_lines - max_lines),
                 Style::default().fg(MUTED),
             )]);
         }
@@ -998,18 +998,18 @@ fn render_tool_card(
     } else {
         6
     };
-    let all_lines: Vec<&str> = clean_content.lines().collect();
+    let total_lines = trimmed.lines().count();
     let style = if is_error {
         Style::default().fg(ERR)
     } else {
         Style::default().fg(MUTED)
     };
-    for line in all_lines.iter().take(max_lines) {
+    for line in trimmed.lines().take(max_lines) {
         body.push(vec![Span::styled(truncate_display(line, inner_max), style)]);
     }
-    if all_lines.len() > max_lines {
+    if total_lines > max_lines {
         body.push(vec![Span::styled(
-            format!("… ({} more lines · Ctrl+E to expand)", all_lines.len() - max_lines),
+            format!("… ({} more lines · Ctrl+E to expand)", total_lines - max_lines),
             Style::default().fg(MUTED),
         )]);
     }
@@ -1029,14 +1029,14 @@ fn render_tool_card(
 pub(super) fn render_markdown_rows(text: &str, width: usize) -> Vec<Vec<Span<'static>>> {
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     let mut in_code_block = false;
-    let mut code_lang = String::new();
+    let mut code_lang = crate::highlight::Lang::Generic;
     for raw_line in text.lines() {
         let trimmed = raw_line.trim_start();
         if let Some(fence_rest) = trimmed.strip_prefix("```") {
             in_code_block = !in_code_block;
             let label = fence_rest.trim();
             if in_code_block {
-                code_lang = label.to_string();
+                code_lang = crate::highlight::detect_lang(label);
                 let hdr = if label.is_empty() {
                     "┌─ code".to_string()
                 } else {
@@ -1044,7 +1044,7 @@ pub(super) fn render_markdown_rows(text: &str, width: usize) -> Vec<Vec<Span<'st
                 };
                 rows.push(vec![Span::styled(hdr, Style::default().fg(MUTED))]);
             } else {
-                code_lang.clear();
+                code_lang = crate::highlight::Lang::Generic;
                 rows.push(vec![Span::styled("└─", Style::default().fg(MUTED))]);
             }
             continue;
@@ -1053,7 +1053,7 @@ pub(super) fn render_markdown_rows(text: &str, width: usize) -> Vec<Vec<Span<'st
         if in_code_block {
             let clipped = truncate_display(raw_line, width.saturating_sub(2));
             let mut spans = vec![Span::styled("│ ", Style::default().fg(MUTED).bg(CODE_BG))];
-            spans.extend(crate::highlight::highlight_line(&code_lang, &clipped));
+            spans.extend(crate::highlight::highlight_line_with_lang(code_lang, &clipped));
             rows.push(spans);
             continue;
         }

@@ -49,7 +49,6 @@ def analyze_request_payload(protocol: str, body: dict[str, Any], raw_bytes_len: 
     system_chars = 0
     message_count = 0
     messages_chars = 0
-    raw_body_str = json.dumps(body, ensure_ascii=False)
 
     if protocol == "anthropic-messages":
         sys_val = body.get("system")
@@ -492,23 +491,20 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                 resp = conn.getresponse()
                 ctype = resp.getheader("Content-Type") or ""
                 is_sse = "text/event-stream" in ctype.lower()
-
-                self.send_response(resp.status)
-                for hk, hv in resp.getheaders():
-                    if hk.lower() in ("transfer-encoding", "connection", "content-encoding"):
-                        continue
-                    if is_sse and hk.lower() == "content-length":
-                        continue
-                    self.send_header(hk, hv)
-                if is_sse:
-                    self.send_header("Connection", "close")
-                    self.close_connection = True
-                self.end_headers()
+                is_gzip = (resp.getheader("Content-Encoding") or "").lower() == "gzip"
 
                 captured = bytearray()
                 ttft_ms: int | None = None
 
                 if is_sse:
+                    self.send_response(resp.status)
+                    for hk, hv in resp.getheaders():
+                        if hk.lower() in ("transfer-encoding", "connection", "content-encoding", "content-length"):
+                            continue
+                        self.send_header(hk, hv)
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                    self.end_headers()
                     while True:
                         chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
                         if not chunk:
@@ -521,8 +517,15 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                 else:
                     body = resp.read()
                     ttft_ms = int((time.monotonic() - t0) * 1000)
-                    if (resp.getheader("Content-Encoding") or "").lower() == "gzip":
+                    if is_gzip:
                         body = gzip.decompress(body)
+                    self.send_response(resp.status)
+                    for hk, hv in resp.getheaders():
+                        if hk.lower() in ("transfer-encoding", "connection", "content-encoding", "content-length"):
+                            continue
+                        self.send_header(hk, hv)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
                     captured.extend(body)
                     self.wfile.write(body)
                     self.wfile.flush()

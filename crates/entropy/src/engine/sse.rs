@@ -92,8 +92,11 @@ impl StopReason {
 pub struct StreamReply {
     pub content: String,
     pub reasoning: String,
-    /// Optional cryptographic signature for Anthropic `thinking` blocks (required for multi-step tool turns).
+    /// Optional cryptographic signature for Anthropic/Gemini thinking blocks (single-block or primary).
     pub reasoning_signature: Option<String>,
+    /// Optional structured thinking / `redacted_thinking` blocks preserved verbatim for Anthropic
+    /// multi-block interleaved thinking round-trips so signatures are never concatenated.
+    pub reasoning_blocks: Vec<Value>,
     pub calls: Vec<ToolCall>,
     pub usage: Option<TokenUsage>,
     /// Normalized stop/finish reason reported by the wire adapter (`Stop`, `ToolCalls`, `Length`, `Other`).
@@ -139,10 +142,13 @@ pub fn consume_sse_event(
 ) -> anyhow::Result<()> {
     for value in crate::wire::extract_sse_json_values(raw) {
         if let Some(error) = value.get("error").filter(|v| !v.is_null()) {
-            bail!(
-                "the model server said: {}",
-                error["message"].as_str().unwrap_or("an error")
-            );
+            let msg = error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string());
+            bail!("the model server said: {msg}");
         }
         if let Some(usage) = value.get("usage").and_then(Value::as_object) {
             let prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -161,7 +167,7 @@ pub fn consume_sse_event(
             let total_tokens = usage
                 .get("total_tokens")
                 .and_then(Value::as_u64)
-                .unwrap_or(prompt_tokens + completion_tokens);
+                .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
             if total_tokens > 0 {
                 reply.usage = Some(TokenUsage {
                     prompt_tokens,
@@ -190,12 +196,13 @@ pub fn consume_sse_event(
                     .and_then(|t| t.get("predicted_n"))
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let prompt_tokens = cache_n + prompt_n;
-                if prompt_tokens + pred_n > 0 {
+                let prompt_tokens = cache_n.saturating_add(prompt_n);
+                let total_tokens = prompt_tokens.saturating_add(pred_n);
+                if total_tokens > 0 {
                     reply.usage = Some(TokenUsage {
                         prompt_tokens,
                         completion_tokens: pred_n,
-                        total_tokens: prompt_tokens + pred_n,
+                        total_tokens,
                         cached_tokens: cache_n,
                         cache_write_tokens: 0,
                     });
@@ -229,9 +236,27 @@ pub fn read_delta(delta: &Value, reply: &mut StreamReply, calls: &mut Vec<ToolCa
         reply.reasoning.push_str(text);
     }
     for part in delta["tool_calls"].as_array().into_iter().flatten() {
-        let has_new_id = part["id"].as_str().is_some_and(|s| !s.is_empty());
+        let new_id = part["id"].as_str().filter(|s| !s.is_empty());
+        let has_new_id = new_id.is_some();
         let index = match part["index"].as_u64() {
-            Some(i) if i <= 256 => i as usize,
+            Some(i) if i <= 256 => {
+                let idx = i as usize;
+                // Some OpenAI-compatible gateways (e.g., Gemini OpenAI-compat) reuse `index: 0`
+                // for multiple tool calls with distinct `id`s. Allocate a fresh slot instead of
+                // overwriting the previous call and concatenating its name/arguments.
+                if let Some(id) = new_id
+                    && idx < calls.len()
+                    && !calls[idx].id.is_empty()
+                    && calls[idx].id != id
+                {
+                    if calls.len() > 256 {
+                        continue;
+                    }
+                    calls.len()
+                } else {
+                    idx
+                }
+            }
             Some(_) => continue,
             None => {
                 if !has_new_id && !calls.is_empty() {

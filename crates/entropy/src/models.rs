@@ -313,7 +313,15 @@ pub fn infer_context_window(model_id: &str) -> Option<u64> {
     if m.contains("gpt-4.1") {
         return Some(1_047_576);
     }
-    if m.contains("gpt-4o") || m.contains("o1") || m.contains("o3") || m.contains("o4") {
+    let bare = m.rsplit('/').next().unwrap_or(&m);
+    if bare.contains("gpt-4o")
+        || bare == "o1"
+        || bare.starts_with("o1-")
+        || bare == "o3"
+        || bare.starts_with("o3-")
+        || bare == "o4"
+        || bare.starts_with("o4-")
+    {
         return Some(128_000);
     }
     if m.contains("deepseek") {
@@ -385,30 +393,31 @@ pub fn completions_url(base_url: &str) -> String {
 /// root (or preserves an explicit `:streamGenerateContent`/`:generateContent` URL verbatim).
 pub fn endpoint_url(base_url: &str, wire: WireProtocol) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
+    let path_part = trimmed.split('?').next().unwrap_or(trimmed).trim_end_matches('/');
     match wire {
         WireProtocol::OpenAiCompletions => {
-            if trimmed.ends_with("/chat/completions") {
+            if path_part.ends_with("/chat/completions") {
                 trimmed.to_string()
             } else {
                 format!("{}/chat/completions", normalize_base_url(trimmed))
             }
         }
         WireProtocol::AnthropicMessages => {
-            if trimmed.ends_with("/messages") {
+            if path_part.ends_with("/messages") {
                 trimmed.to_string()
             } else {
                 format!("{}/messages", normalize_base_url(trimmed))
             }
         }
         WireProtocol::OpenAiResponses => {
-            if trimmed.ends_with("/responses") {
+            if path_part.ends_with("/responses") {
                 trimmed.to_string()
             } else {
                 format!("{}/responses", normalize_base_url(trimmed))
             }
         }
         WireProtocol::GoogleGenAi => {
-            let lower = trimmed.split('?').next().unwrap_or(trimmed).to_ascii_lowercase();
+            let lower = path_part.to_ascii_lowercase();
             if lower.ends_with(":streamgeneratecontent") || lower.ends_with(":generatecontent") {
                 trimmed.to_string()
             } else {
@@ -435,8 +444,8 @@ pub async fn fetch_models_with_timeout(
     timeout: Duration,
 ) -> anyhow::Result<Vec<ModelInfo>> {
     let url = models_url(base_url);
-    let client = reqwest::Client::builder().timeout(timeout).build()?;
-    let mut req = client.get(&url);
+    let client = crate::wire::http_client();
+    let mut req = client.get(&url).timeout(timeout);
     let key = api_key.trim();
     if !key.is_empty() {
         let lower_url = url.to_ascii_lowercase();

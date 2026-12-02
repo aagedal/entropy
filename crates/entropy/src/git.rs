@@ -938,9 +938,7 @@ async fn complete_short(
     user: &str,
     max_tokens: u32,
 ) -> anyhow::Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
+    let client = crate::wire::short_http_client();
     crate::wire::complete_text(&client, endpoint, system, user, max_tokens, Some(0.2)).await
 }
 

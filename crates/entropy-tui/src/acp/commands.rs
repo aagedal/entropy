@@ -277,6 +277,29 @@ pub(super) async fn try_handle_acp_slash_command(
             let internal_tx = internal_tx.clone();
             let file_tracker = sess.sessions.file_tracker();
             tokio::spawn(async move {
+                struct CompactPanicGuard {
+                    internal_tx: mpsc::UnboundedSender<InternalEvent>,
+                    sid: String,
+                    req_id: Option<Value>,
+                }
+                impl Drop for CompactPanicGuard {
+                    fn drop(&mut self) {
+                        if let Some(req_id) = self.req_id.take() {
+                            let _ = self.internal_tx.send(InternalEvent::PromptFinished {
+                                session_id: self.sid.clone(),
+                                request_id: req_id,
+                                stop_reason: "end_turn",
+                                error: Some("internal error: compaction task terminated unexpectedly".into()),
+                                updated_chat: None,
+                            });
+                        }
+                    }
+                }
+                let mut panic_guard = CompactPanicGuard {
+                    internal_tx: internal_tx.clone(),
+                    sid: sid.clone(),
+                    req_id: Some(req_id.clone()),
+                };
                 let res = tokio::select! {
                     r = compact_chat_with_focus(&store, &endpoint, &mut chat_clone, 6, focus.as_deref()) => Some(r),
                     _ = async {
@@ -292,7 +315,6 @@ pub(super) async fn try_handle_acp_slash_command(
                     Some(_) if cancelled.load(Ordering::SeqCst) => ("cancelled", None, None),
                     Some(Ok(Some(_))) => {
                         file_tracker.clear_read_ranges();
-                        let _ = store.save(&mut chat_clone);
                         emit_text_chunk(
                             &writer,
                             &sid,
@@ -312,6 +334,7 @@ pub(super) async fn try_handle_acp_slash_command(
                     }
                     Some(Err(e)) => ("end_turn", Some(format!("Compaction failed: {e:#}")), None),
                 };
+                let req_id = panic_guard.req_id.take().unwrap_or(req_id);
                 let _ = internal_tx.send(InternalEvent::PromptFinished {
                     session_id: sid,
                     request_id: req_id,
@@ -357,9 +380,40 @@ pub(super) async fn try_handle_acp_slash_command(
             let internal_tx = internal_tx.clone();
             tokio::spawn(async move {
                 static REVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
+                struct ReviewPanicGuard {
+                    internal_tx: mpsc::UnboundedSender<InternalEvent>,
+                    sessions_mgr: Arc<entropy::SessionManager>,
+                    sid: String,
+                    req_id: Option<Value>,
+                    registered_sub_id: Option<String>,
+                }
+                impl Drop for ReviewPanicGuard {
+                    fn drop(&mut self) {
+                        if let Some(sub_id) = self.registered_sub_id.take() {
+                            self.sessions_mgr.unregister_subagent_cancel(&sub_id);
+                        }
+                        if let Some(req_id) = self.req_id.take() {
+                            let _ = self.internal_tx.send(InternalEvent::PromptFinished {
+                                session_id: self.sid.clone(),
+                                request_id: req_id,
+                                stop_reason: "end_turn",
+                                error: Some("internal error: review task terminated unexpectedly".into()),
+                                updated_chat: None,
+                            });
+                        }
+                    }
+                }
+                let mut panic_guard = ReviewPanicGuard {
+                    internal_tx: internal_tx.clone(),
+                    sessions_mgr: sessions_mgr.clone(),
+                    sid: sid.clone(),
+                    req_id: Some(req_id.clone()),
+                    registered_sub_id: None,
+                };
                 let (review_diff, focus) = match git::collect_review_diff(&root, &args).await {
                     Ok(pair) => pair,
                     Err(e) => {
+                        let req_id = panic_guard.req_id.take().unwrap_or(req_id);
                         let _ = internal_tx.send(InternalEvent::PromptFinished {
                             session_id: sid,
                             request_id: req_id,
@@ -376,6 +430,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 let max_diff = (endpoint.context_window.saturating_mul(2)).clamp(12_000, 32_000) as usize;
                 let req = build_review_request(&call_id, &review_diff, focus.as_deref(), max_diff);
                 let sub_cancel = sessions_mgr.register_subagent_cancel(&req.id);
+                panic_guard.registered_sub_id = Some(req.id.clone());
                 let persistence = SubagentPersistence {
                     store: store.clone(),
                     project_id,
@@ -399,7 +454,9 @@ pub(super) async fn try_handle_acp_slash_command(
                     lsp,
                 )
                 .await;
-                sessions_mgr.unregister_subagent_cancel(&req.id);
+                if let Some(sub_id) = panic_guard.registered_sub_id.take() {
+                    sessions_mgr.unregister_subagent_cancel(&sub_id);
+                }
 
                 let (stop_reason, error, updated) = if cancelled.load(Ordering::SeqCst) {
                     ("cancelled", None, None)
@@ -416,6 +473,7 @@ pub(super) async fn try_handle_acp_slash_command(
                     emit_text_chunk(&writer, &sid, "agent_message_chunk", &out);
                     ("end_turn", None, Some(chat_clone))
                 };
+                let req_id = panic_guard.req_id.take().unwrap_or(req_id);
                 let _ = internal_tx.send(InternalEvent::PromptFinished {
                     session_id: sid,
                     request_id: req_id,

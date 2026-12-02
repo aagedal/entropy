@@ -25,18 +25,19 @@ impl EventSink for StdoutSink {
                     if let Some(text) = message["content"].as_str()
                         && !text.trim().is_empty()
                     {
-                        println!("{text}");
+                        let _ = writeln!(io::stdout(), "{text}");
                     }
                     if let Some(calls) = message["tool_calls"].as_array() {
+                        let mut err = io::stderr();
                         for call in calls {
                             let name = call["function"]["name"].as_str().unwrap_or("tool");
-                            eprintln!("[tool] {name}");
+                            let _ = writeln!(err, "[tool] {name}");
                         }
                     }
                 }
             }
             HarnessEvent::Notice { text, .. } => {
-                eprintln!("[entropy] {text}");
+                let _ = writeln!(io::stderr(), "[entropy] {text}");
             }
             _ => {}
         }
@@ -76,11 +77,12 @@ impl JsonlSink {
         }
     }
 
-    fn write_json_line(&self, value: &serde_json::Value) {
-        if let Ok(line) = serde_json::to_string(value)
-            && let Ok(mut w) = self.writer.lock()
-        {
-            let _ = writeln!(w, "{line}");
+    fn write_json_line<T: serde::Serialize + ?Sized>(&self, value: &T) {
+        let mut buf = Vec::with_capacity(256);
+        if serde_json::to_writer(&mut buf, value).is_ok() {
+            buf.push(b'\n');
+            let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = w.write_all(&buf);
             let _ = w.flush();
         }
     }
@@ -92,45 +94,47 @@ impl JsonlSink {
         elapsed: Duration,
         error: Option<&str>,
     ) {
-        let stats = self.stats.lock().unwrap();
-        let cache_hit_pct = if stats.prompt_tokens > 0 && stats.cached_tokens > 0 {
-            Some(
-                ((stats.cached_tokens.min(stats.prompt_tokens) as f64 / stats.prompt_tokens as f64)
-                    * 100.0)
-                    .round() as u64,
-            )
-        } else {
-            None
+        let summary = {
+            let stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+            let cache_hit_pct = if stats.prompt_tokens > 0 && stats.cached_tokens > 0 {
+                Some(
+                    ((stats.cached_tokens.min(stats.prompt_tokens) as f64 / stats.prompt_tokens as f64)
+                        * 100.0)
+                        .round() as u64,
+                )
+            } else {
+                None
+            };
+            let tokens_per_sec = if stats.completion_tokens > 0 && stats.llm_ms > 0 {
+                Some(((stats.completion_tokens as f64) / (stats.llm_ms as f64 / 1_000.0) * 10.0).round() / 10.0)
+            } else {
+                None
+            };
+            serde_json::json!({
+                "type": "summary",
+                "chat": chat_id,
+                "model": connection.model,
+                "wire": connection.wire.label(),
+                "context_window": connection.context_window,
+                "steps": stats.steps,
+                "tool_calls": stats.tool_calls,
+                "first_prompt_tokens": stats.first_prompt_tokens,
+                "peak_prompt_tokens": stats.peak_prompt_tokens,
+                "prompt_tokens": stats.prompt_tokens,
+                "completion_tokens": stats.completion_tokens,
+                "total_tokens": stats.total_tokens,
+                "cached_tokens": stats.cached_tokens,
+                "cache_write_tokens": stats.cache_write_tokens,
+                "cache_hit_pct": cache_hit_pct,
+                "elapsed_ms": elapsed.as_millis() as u64,
+                "llm_ms": stats.llm_ms,
+                "tool_ms": stats.tool_ms,
+                "tokens_per_sec": tokens_per_sec,
+                "estimated_cost_usd": stats.estimated_cost_usd,
+                "ok": error.is_none(),
+                "error": error,
+            })
         };
-        let tokens_per_sec = if stats.completion_tokens > 0 && stats.llm_ms > 0 {
-            Some(((stats.completion_tokens as f64) / (stats.llm_ms as f64 / 1_000.0) * 10.0).round() / 10.0)
-        } else {
-            None
-        };
-        let summary = serde_json::json!({
-            "type": "summary",
-            "chat": chat_id,
-            "model": connection.model,
-            "wire": connection.wire.label(),
-            "context_window": connection.context_window,
-            "steps": stats.steps,
-            "tool_calls": stats.tool_calls,
-            "first_prompt_tokens": stats.first_prompt_tokens,
-            "peak_prompt_tokens": stats.peak_prompt_tokens,
-            "prompt_tokens": stats.prompt_tokens,
-            "completion_tokens": stats.completion_tokens,
-            "total_tokens": stats.total_tokens,
-            "cached_tokens": stats.cached_tokens,
-            "cache_write_tokens": stats.cache_write_tokens,
-            "cache_hit_pct": cache_hit_pct,
-            "elapsed_ms": elapsed.as_millis() as u64,
-            "llm_ms": stats.llm_ms,
-            "tool_ms": stats.tool_ms,
-            "tokens_per_sec": tokens_per_sec,
-            "estimated_cost_usd": stats.estimated_cost_usd,
-            "ok": error.is_none(),
-            "error": error,
-        });
         self.write_json_line(&summary);
     }
 }
@@ -142,7 +146,7 @@ impl EventSink for JsonlSink {
             HarnessEvent::Delta { .. } => return,
             HarnessEvent::Message { message, .. } => {
                 if message["role"].as_str() == Some("assistant") {
-                    let mut stats = self.stats.lock().unwrap();
+                    let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                     stats.steps += 1;
                     if let Some(calls) = message["tool_calls"].as_array() {
                         stats.tool_calls += calls.len();
@@ -158,7 +162,7 @@ impl EventSink for JsonlSink {
                 estimated,
                 ..
             } if !*estimated => {
-                let mut stats = self.stats.lock().unwrap();
+                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                 let p = if *prompt > 0 { *prompt } else { *used };
                 if stats.first_prompt_tokens.is_none() && p > 0 {
                     stats.first_prompt_tokens = Some(p);
@@ -171,7 +175,7 @@ impl EventSink for JsonlSink {
                 stats.cache_write_tokens = stats.cache_write_tokens.saturating_add(*cache_write);
             }
             HarnessEvent::Metrics { metrics, .. } => {
-                let mut stats = self.stats.lock().unwrap();
+                let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
                 stats.llm_ms = stats.llm_ms.saturating_add(metrics.llm_ms);
                 stats.tool_ms = stats.tool_ms.saturating_add(metrics.tool_ms);
                 if let Some(cost) = metrics.estimated_cost_usd {
@@ -180,9 +184,7 @@ impl EventSink for JsonlSink {
             }
             _ => {}
         }
-        if let Ok(val) = serde_json::to_value(&event) {
-            self.write_json_line(&val);
-        }
+        self.write_json_line(&event);
     }
 }
 

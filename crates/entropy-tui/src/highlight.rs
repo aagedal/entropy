@@ -14,7 +14,7 @@ const CODE_MACRO: Color = Color::Rgb(122, 178, 255);   // Sky blue for macros/ke
 const CODE_DEL: Color = Color::Rgb(240, 113, 103);     // Red for diff -
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lang {
+pub enum Lang {
     Rust,
     Python,
     JsTs,
@@ -26,23 +26,61 @@ enum Lang {
     Generic,
 }
 
-fn detect_lang(label: &str) -> Lang {
-    match label.trim().to_ascii_lowercase().as_str() {
-        "rs" | "rust" => Lang::Rust,
-        "py" | "python" => Lang::Python,
-        "js" | "jsx" | "ts" | "tsx" | "javascript" | "typescript" => Lang::JsTs,
-        "json" | "jsonc" => Lang::Json,
-        "toml" => Lang::Toml,
-        "sh" | "bash" | "zsh" | "shell" => Lang::Shell,
-        "sql" => Lang::Sql,
-        "diff" | "patch" => Lang::Diff,
-        _ => Lang::Generic,
+pub fn detect_lang(label: &str) -> Lang {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case("rs") || trimmed.eq_ignore_ascii_case("rust") {
+        Lang::Rust
+    } else if trimmed.eq_ignore_ascii_case("py") || trimmed.eq_ignore_ascii_case("python") {
+        Lang::Python
+    } else if trimmed.eq_ignore_ascii_case("js")
+        || trimmed.eq_ignore_ascii_case("jsx")
+        || trimmed.eq_ignore_ascii_case("ts")
+        || trimmed.eq_ignore_ascii_case("tsx")
+        || trimmed.eq_ignore_ascii_case("javascript")
+        || trimmed.eq_ignore_ascii_case("typescript")
+    {
+        Lang::JsTs
+    } else if trimmed.eq_ignore_ascii_case("json") || trimmed.eq_ignore_ascii_case("jsonc") {
+        Lang::Json
+    } else if trimmed.eq_ignore_ascii_case("toml") {
+        Lang::Toml
+    } else if trimmed.eq_ignore_ascii_case("sh")
+        || trimmed.eq_ignore_ascii_case("bash")
+        || trimmed.eq_ignore_ascii_case("zsh")
+        || trimmed.eq_ignore_ascii_case("shell")
+    {
+        Lang::Shell
+    } else if trimmed.eq_ignore_ascii_case("sql") {
+        Lang::Sql
+    } else if trimmed.eq_ignore_ascii_case("diff") || trimmed.eq_ignore_ascii_case("patch") {
+        Lang::Diff
+    } else {
+        Lang::Generic
+    }
+}
+
+#[inline]
+fn push_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.style == style
+    {
+        last.content.to_mut().push_str(text);
+    } else {
+        spans.push(Span::styled(text.to_string(), style));
     }
 }
 
 /// Highlights a single sanitized line of code for `lang_label`.
+#[cfg(test)]
 pub fn highlight_line(lang_label: &str, line: &str) -> Vec<Span<'static>> {
-    let lang = detect_lang(lang_label);
+    highlight_line_with_lang(detect_lang(lang_label), line)
+}
+
+/// Highlights a single sanitized line of code for an already-detected [`Lang`].
+pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
     let plain = Style::default().fg(CODE_PLAIN).bg(CODE_BG);
 
     if lang == Lang::Diff {
@@ -84,13 +122,14 @@ pub fn highlight_line(lang_label: &str, line: &str) -> Vec<Span<'static>> {
                 && !(lang == Lang::Rust && line[i..].starts_with("#[")))
             || (lang == Lang::Sql && line[i..].starts_with("--"))
         {
-            spans.push(Span::styled(
-                line[i..].to_string(),
+            push_span(
+                &mut spans,
+                &line[i..],
                 Style::default()
                     .fg(CODE_COMMENT)
                     .bg(CODE_BG)
                     .add_modifier(Modifier::ITALIC),
-            ));
+            );
             break;
         }
 
@@ -106,10 +145,11 @@ pub fn highlight_line(lang_label: &str, line: &str) -> Vec<Span<'static>> {
                     break;
                 }
             }
-            spans.push(Span::styled(
-                line[start..i].to_string(),
+            push_span(
+                &mut spans,
+                &line[start..i],
                 Style::default().fg(CODE_MACRO).bg(CODE_BG),
-            ));
+            );
             continue;
         }
 
@@ -127,10 +167,11 @@ pub fn highlight_line(lang_label: &str, line: &str) -> Vec<Span<'static>> {
                     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                         i += 1;
                     }
-                    spans.push(Span::styled(
-                        line[start..i].to_string(),
+                    push_span(
+                        &mut spans,
+                        &line[start..i],
                         Style::default().fg(CODE_MACRO).bg(CODE_BG),
-                    ));
+                    );
                     continue;
                 }
             }
@@ -156,7 +197,7 @@ pub fn highlight_line(lang_label: &str, line: &str) -> Vec<Span<'static>> {
             } else {
                 Style::default().fg(CODE_STR).bg(CODE_BG)
             };
-            spans.push(Span::styled(token.to_string(), style));
+            push_span(&mut spans, token, style);
             continue;
         }
 
@@ -169,10 +210,11 @@ pub fn highlight_line(lang_label: &str, line: &str) -> Vec<Span<'static>> {
             {
                 i += 1;
             }
-            spans.push(Span::styled(
-                line[start..i].to_string(),
+            push_span(
+                &mut spans,
+                &line[start..i],
                 Style::default().fg(CODE_NUM).bg(CODE_BG),
-            ));
+            );
             continue;
         }
 
@@ -186,26 +228,43 @@ pub fn highlight_line(lang_label: &str, line: &str) -> Vec<Span<'static>> {
             // Include trailing `!` for Rust macros like `println!`.
             if lang == Lang::Rust && i < bytes.len() && bytes[i] == b'!' {
                 i += 1;
-                spans.push(Span::styled(
-                    line[start..i].to_string(),
+                push_span(
+                    &mut spans,
+                    &line[start..i],
                     Style::default().fg(CODE_MACRO).bg(CODE_BG),
-                ));
+                );
                 continue;
             }
             let word = &line[start..i];
             let style = classify_word(lang, word, &line[i..]);
-            spans.push(Span::styled(word.to_string(), style));
+            push_span(&mut spans, word, style);
             continue;
         }
 
-        // Advance one UTF-8 char of punctuation/whitespace.
-        let ch = line[i..].chars().next().unwrap();
-        let next = i + ch.len_utf8();
-        spans.push(Span::styled(line[i..next].to_string(), plain));
-        i = next;
+        // Coalesce consecutive plain punctuation/whitespace/non-ASCII bytes into one slice.
+        let start = i;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'"' | b'\'' | b'`' | b'#' | b'@' | b'/' | b'-')
+            {
+                if i > start {
+                    break;
+                }
+                i += 1;
+                break;
+            }
+            if b.is_ascii() {
+                i += 1;
+            } else {
+                let ch = line[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+        }
+        push_span(&mut spans, &line[start..i], plain);
     }
 
-    merge_adjacent_spans(spans)
+    spans
 }
 
 fn classify_word(lang: Lang, word: &str, trailing: &str) -> Style {
@@ -244,12 +303,13 @@ fn classify_word(lang: Lang, word: &str, trailing: &str) -> Style {
                 | "case" | "esac" | "export" | "local" | "return" | "exit" | "echo" | "cd"
                 | "cargo" | "git"
         ),
-        Lang::Sql => matches!(
-            word.to_ascii_uppercase().as_str(),
-            "SELECT" | "FROM" | "WHERE" | "JOIN" | "LEFT" | "RIGHT" | "INNER" | "ON" | "GROUP"
-                | "ORDER" | "BY" | "LIMIT" | "INSERT" | "INTO" | "VALUES" | "UPDATE" | "SET"
-                | "DELETE" | "CREATE" | "TABLE" | "AND" | "OR" | "NOT" | "AS" | "DISTINCT"
-        ),
+        Lang::Sql => [
+            "SELECT", "FROM", "WHERE", "JOIN", "LEFT", "RIGHT", "INNER", "ON", "GROUP",
+            "ORDER", "BY", "LIMIT", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
+            "DELETE", "CREATE", "TABLE", "AND", "OR", "NOT", "AS", "DISTINCT",
+        ]
+        .iter()
+        .any(|kw| word.eq_ignore_ascii_case(kw)),
         Lang::Generic => matches!(
             word,
             "fn" | "def" | "function" | "let" | "const" | "var" | "if" | "else" | "for" | "while"
@@ -270,22 +330,6 @@ fn classify_word(lang: Lang, word: &str, trailing: &str) -> Style {
         return Style::default().fg(CODE_TYPE).bg(CODE_BG);
     }
     Style::default().fg(CODE_PLAIN).bg(CODE_BG)
-}
-
-fn merge_adjacent_spans(spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
-    let mut out: Vec<Span<'static>> = Vec::with_capacity(spans.len());
-    for span in spans {
-        if let Some(last) = out.last_mut()
-            && last.style == span.style
-        {
-            let mut combined = last.content.to_string();
-            combined.push_str(&span.content);
-            last.content = combined.into();
-        } else {
-            out.push(span);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

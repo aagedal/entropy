@@ -129,7 +129,37 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
             }
             "assistant" => {
                 let mut blocks: Vec<Value> = Vec::new();
-                if let Some(thinking) = msg["reasoning"].as_str()
+                if let Some(saved_blocks) = msg["reasoning_blocks"].as_array()
+                    && !saved_blocks.is_empty()
+                {
+                    for b in saved_blocks {
+                        match b["type"].as_str().unwrap_or("") {
+                            "thinking" => {
+                                if let Some(thinking) = b["thinking"].as_str()
+                                    && let Some(sig) = b["signature"].as_str()
+                                    && !sig.is_empty()
+                                {
+                                    blocks.push(json!({
+                                        "type": "thinking",
+                                        "thinking": thinking,
+                                        "signature": sig,
+                                    }));
+                                }
+                            }
+                            "redacted_thinking" => {
+                                if let Some(data) = b["data"].as_str()
+                                    && !data.is_empty()
+                                {
+                                    blocks.push(json!({
+                                        "type": "redacted_thinking",
+                                        "data": data,
+                                    }));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Some(thinking) = msg["reasoning"].as_str()
                     && !thinking.is_empty()
                     && let Some(sig) = msg["reasoning_signature"].as_str()
                     && !sig.is_empty()
@@ -249,6 +279,8 @@ fn content_to_anthropic_user_blocks(content: &Value) -> Vec<Value> {
 pub struct AnthropicStreamState {
     /// Maps Anthropic `content_block` index -> index inside `calls` for `tool_use` blocks.
     block_to_call: HashMap<usize, usize>,
+    /// Maps Anthropic `content_block` index -> index inside `reply.reasoning_blocks` for `thinking` blocks.
+    block_to_thinking: HashMap<usize, usize>,
     input_tokens: u64,
     output_tokens: u64,
     cached_tokens: u64,
@@ -266,6 +298,7 @@ pub fn consume_anthropic_sse(
             "error" => {
                 let msg = value["error"]["message"]
                     .as_str()
+                    .or_else(|| value["error"].as_str())
                     .unwrap_or("Anthropic stream error");
                 bail!("the model server said: {msg}");
             }
@@ -280,7 +313,7 @@ pub fn consume_anthropic_sse(
                         .get("cache_creation_input_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    state.input_tokens = base + cache_read + cache_create;
+                    state.input_tokens = base.saturating_add(cache_read).saturating_add(cache_create);
                     state.cached_tokens = cache_read;
                     state.cache_write_tokens = cache_create;
                     update_usage_with_cache(
@@ -311,13 +344,30 @@ pub fn consume_anthropic_sse(
                         }
                     }
                     "thinking" => {
-                        if let Some(t) = block["thinking"].as_str() {
-                            reply.reasoning.push_str(t);
+                        let initial_thinking = block["thinking"].as_str().unwrap_or("");
+                        let initial_sig = block["signature"].as_str().unwrap_or("");
+                        if !initial_thinking.is_empty() {
+                            reply.reasoning.push_str(initial_thinking);
                         }
-                        if let Some(sig) = block["signature"].as_str()
-                            && !sig.is_empty()
+                        let block_idx = reply.reasoning_blocks.len();
+                        reply.reasoning_blocks.push(json!({
+                            "type": "thinking",
+                            "thinking": initial_thinking,
+                            "signature": initial_sig,
+                        }));
+                        state.block_to_thinking.insert(idx, block_idx);
+                        if block_idx == 0 && !initial_sig.is_empty() {
+                            reply.reasoning_signature = Some(initial_sig.to_string());
+                        }
+                    }
+                    "redacted_thinking" => {
+                        if let Some(data) = block["data"].as_str()
+                            && !data.is_empty()
                         {
-                            reply.reasoning_signature = Some(sig.to_string());
+                            reply.reasoning_blocks.push(json!({
+                                "type": "redacted_thinking",
+                                "data": data,
+                            }));
                         }
                     }
                     _ => {}
@@ -335,14 +385,39 @@ pub fn consume_anthropic_sse(
                     "thinking_delta" => {
                         if let Some(t) = delta["thinking"].as_str() {
                             reply.reasoning.push_str(t);
+                            if let Some(&b_idx) = state.block_to_thinking.get(&idx)
+                                && let Some(Value::String(s)) = reply
+                                    .reasoning_blocks
+                                    .get_mut(b_idx)
+                                    .and_then(|v| v.get_mut("thinking"))
+                            {
+                                s.push_str(t);
+                            }
                         }
                     }
                     "signature_delta" => {
                         if let Some(sig) = delta["signature"].as_str() {
-                            reply
-                                .reasoning_signature
-                                .get_or_insert_with(String::new)
-                                .push_str(sig);
+                            if let Some(&b_idx) = state.block_to_thinking.get(&idx) {
+                                if let Some(Value::String(s)) = reply
+                                    .reasoning_blocks
+                                    .get_mut(b_idx)
+                                    .and_then(|v| v.get_mut("signature"))
+                                {
+                                    s.push_str(sig);
+                                }
+                                if b_idx == 0 {
+                                    reply
+                                        .reasoning_signature
+                                        .get_or_insert_with(String::new)
+                                        .push_str(sig);
+                                }
+                            } else {
+                                // Fallback for streams sending `signature_delta` without `content_block_start`.
+                                reply
+                                    .reasoning_signature
+                                    .get_or_insert_with(String::new)
+                                    .push_str(sig);
+                            }
                         }
                     }
                     "input_json_delta" => {

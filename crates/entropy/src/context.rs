@@ -236,6 +236,33 @@ pub fn estimate_value_tokens(value: &Value) -> u64 {
     }
 }
 
+/// Estimates serialized JSON byte length without allocating a `String` (used for tool schemas).
+fn estimate_json_bytes(value: &Value) -> u64 {
+    match value {
+        Value::Null => 4,
+        Value::Bool(b) => if *b { 4 } else { 5 },
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                6
+            } else {
+                10
+            }
+        }
+        Value::String(s) => s.len() as u64 + 2,
+        Value::Array(arr) => {
+            let inner: u64 = arr.iter().map(estimate_json_bytes).sum();
+            inner + arr.len().saturating_sub(1) as u64 + 2
+        }
+        Value::Object(map) => {
+            let inner: u64 = map
+                .iter()
+                .map(|(k, v)| k.len() as u64 + 3 + estimate_json_bytes(v))
+                .sum();
+            inner + map.len().saturating_sub(1) as u64 + 2
+        }
+    }
+}
+
 /// Estimates total prompt tokens for a system message, active chat messages, and tool schemas.
 pub fn estimate_request_tokens(system: &Value, messages: &[Value], tools: &[Value]) -> u64 {
     let sys = estimate_value_tokens(system);
@@ -243,7 +270,7 @@ pub fn estimate_request_tokens(system: &Value, messages: &[Value], tools: &[Valu
     // Tool schemas are serialized by the server's chat template (compact prose/JSON), typically ~4 chars/token.
     let tls: u64 = tools
         .iter()
-        .map(|t| (t.to_string().len() as u64).div_ceil(4))
+        .map(|t| estimate_json_bytes(t).div_ceil(4))
         .sum();
     sys + msgs + tls
 }
@@ -268,14 +295,24 @@ pub fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
                 WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi
             ),
         };
-        let keep_signed_thinking = wire_matches
+        let has_reasoning_blocks = wire == WireProtocol::AnthropicMessages
+            && wire_matches
             && object
-                .get("reasoning_signature")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
+                .get("reasoning_blocks")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+        let keep_signed_thinking = wire_matches
+            && (has_reasoning_blocks
+                || object
+                    .get("reasoning_signature")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()));
         if !keep_signed_thinking {
             object.remove("reasoning");
             object.remove("reasoning_signature");
+            object.remove("reasoning_blocks");
+        } else if !has_reasoning_blocks {
+            object.remove("reasoning_blocks");
         }
         if let Some(parts) = object.get_mut("content").and_then(Value::as_array_mut) {
             for part in parts {
@@ -838,11 +875,26 @@ pub fn apply_pruning_epoch(
     budget: &ContextBudget,
     state: &mut PruneState,
 ) -> PruneReport {
-    let call_meta = build_tool_call_meta_map(messages);
+    apply_pruning_epoch_with_calibrator(system, messages, tools, budget, state, None).0
+}
+
+/// Calibrator-aware variant of [`apply_pruning_epoch`] that also returns the updated raw
+/// `estimate_request_tokens` count so callers don't re-walk the prompt immediately afterward.
+pub(crate) fn apply_pruning_epoch_with_calibrator(
+    system: &Value,
+    messages: &mut [Value],
+    tools: &[Value],
+    budget: &ContextBudget,
+    state: &mut PruneState,
+    calibrator: Option<&TokenCalibrator>,
+) -> (PruneReport, u64) {
+    let adjust = |raw: u64| calibrator.map_or(raw, |c| c.adjust(raw));
+    let mut call_meta: Option<HashMap<String, ToolCallMeta>> = None;
     let mut total_stubbed = 0usize;
 
     // 1. Deterministically re-apply already-pruned tool outputs so the prefix never drifts.
     if !state.pruned_call_ids.is_empty() {
+        let meta_map = call_meta.get_or_insert_with(|| build_tool_call_meta_map(messages));
         for msg in messages.iter_mut() {
             if msg["role"].as_str() != Some("tool") {
                 continue;
@@ -854,7 +906,7 @@ pub fn apply_pruning_epoch(
                 continue;
             }
             if let Some((content, _)) = tool_content_for_pruning(&msg["content"]) {
-                let stub = format_pruned_stub(call_meta.get(call_id), &content);
+                let stub = format_pruned_stub(meta_map.get(call_id), &content);
                 msg["content"] = Value::String(stub);
                 total_stubbed += 1;
             }
@@ -862,15 +914,20 @@ pub fn apply_pruning_epoch(
     }
 
     // 2. Hysteresis check: only open a new epoch if we crossed the high-water threshold.
-    if estimate_request_tokens(system, messages, tools) < budget.prune_threshold() {
-        return PruneReport {
-            epoch_triggered: false,
-            newly_pruned: 0,
-            total_stubbed,
-            epoch: state.epoch,
-        };
+    let mut current_raw_tokens = estimate_request_tokens(system, messages, tools);
+    if adjust(current_raw_tokens) < budget.prune_threshold() {
+        return (
+            PruneReport {
+                epoch_triggered: false,
+                newly_pruned: 0,
+                total_stubbed,
+                epoch: state.epoch,
+            },
+            current_raw_tokens,
+        );
     }
 
+    let meta_map = call_meta.get_or_insert_with(|| build_tool_call_meta_map(messages));
     let tool_indices: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -878,7 +935,7 @@ pub fn apply_pruning_epoch(
         .collect();
     let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
     let target = budget.prune_target();
-    let superseded = find_superseded_tool_indices(messages, &tool_indices, &call_meta);
+    let superseded = find_superseded_tool_indices(messages, &tool_indices, meta_map);
 
     // Order candidates: superseded reads first (oldest→newest), then remaining older tool outputs (oldest→newest).
     let mut ordered_candidates: Vec<usize> = Vec::with_capacity(cutoff);
@@ -902,16 +959,22 @@ pub fn apply_pruning_epoch(
             continue;
         }
         let call_id = messages[idx]["tool_call_id"].as_str().map(str::to_string);
-        let meta = call_id.as_deref().and_then(|id| call_meta.get(id));
+        let meta = call_id.as_deref().and_then(|id| meta_map.get(id));
         let stub = format_pruned_stub(meta, &content);
         if let Some(id) = call_id {
             state.pruned_call_ids.insert(id);
         }
-        messages[idx]["content"] = Value::String(stub);
+        let old_tokens = estimate_value_tokens(&messages[idx]["content"]);
+        let new_val = Value::String(stub);
+        let new_tokens = estimate_value_tokens(&new_val);
+        messages[idx]["content"] = new_val;
+        current_raw_tokens = current_raw_tokens
+            .saturating_sub(old_tokens)
+            .saturating_add(new_tokens);
         newly_pruned += 1;
         total_stubbed += 1;
 
-        if estimate_request_tokens(system, messages, tools) <= target {
+        if adjust(current_raw_tokens) <= target {
             break;
         }
     }
@@ -920,12 +983,15 @@ pub fn apply_pruning_epoch(
         state.epoch += 1;
     }
 
-    PruneReport {
-        epoch_triggered: newly_pruned > 0,
-        newly_pruned,
-        total_stubbed,
-        epoch: state.epoch,
-    }
+    (
+        PruneReport {
+            epoch_triggered: newly_pruned > 0,
+            newly_pruned,
+            total_stubbed,
+            epoch: state.epoch,
+        },
+        current_raw_tokens,
+    )
 }
 
 /// Stage 1 (stateless single-shot helper): Replaces large stale `role: "tool"` outputs
