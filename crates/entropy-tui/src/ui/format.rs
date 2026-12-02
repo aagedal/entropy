@@ -136,7 +136,7 @@ pub(super) fn fmt_relative_age(now_secs: u64, ts_secs: u64) -> String {
 
 /// Strips ANSI escape sequences, expands tabs to spaces, and removes control chars on one line
 /// so `ratatui`'s cell buffer never desynchronizes from the terminal emulator during scrolling.
-pub(super) fn sanitize_terminal_text(s: &str) -> String {
+pub(crate) fn sanitize_terminal_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {

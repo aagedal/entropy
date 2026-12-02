@@ -1600,7 +1600,12 @@ fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
 /// outside it; symlink loops and unresolved `..` climbs return `None`.
 fn real_path(path: &Path) -> Option<PathBuf> {
     const MAX_SYMLINKS: usize = 40;
-    let mut current = path.to_path_buf();
+    // Strip trailing path separators (e.g., `link/` -> `link`) while preserving `..` so POSIX
+    // `canonicalize` / `symlink_metadata` cannot fail with `ENOTDIR` on a symlink to a regular file.
+    let mut current: PathBuf = path.components().collect();
+    if current.as_os_str().is_empty() {
+        return None;
+    }
     let mut hops = 0usize;
     'resolve: loop {
         let mut existing = current.clone();
@@ -1609,21 +1614,32 @@ fn real_path(path: &Path) -> Option<PathBuf> {
             if let Ok(resolved) = std::fs::canonicalize(&existing) {
                 return Some(rest.into_iter().rev().fold(resolved, |p: PathBuf, part| p.join(part)));
             }
-            if std::fs::symlink_metadata(&existing).is_ok_and(|m| m.file_type().is_symlink()) {
-                hops += 1;
-                if hops > MAX_SYMLINKS {
-                    return None;
+            match std::fs::symlink_metadata(&existing) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    hops += 1;
+                    if hops > MAX_SYMLINKS {
+                        return None;
+                    }
+                    let target = std::fs::read_link(&existing).ok()?;
+                    let base = if target.is_absolute() {
+                        target
+                    } else {
+                        let parent = existing.parent()?;
+                        let resolved_parent = std::fs::canonicalize(parent).ok()?;
+                        lexical_join(&resolved_parent, &target)?
+                    };
+                    let next = rest.into_iter().rev().fold(base, |p: PathBuf, part| p.join(part));
+                    current = next.components().collect();
+                    if current.as_os_str().is_empty() {
+                        return None;
+                    }
+                    continue 'resolve;
                 }
-                let target = std::fs::read_link(&existing).ok()?;
-                let base = if target.is_absolute() {
-                    target
-                } else {
-                    let parent = existing.parent()?;
-                    let resolved_parent = std::fs::canonicalize(parent).ok()?;
-                    lexical_join(&resolved_parent, &target)?
-                };
-                current = rest.into_iter().rev().fold(base, |p: PathBuf, part| p.join(part));
-                continue 'resolve;
+                // `existing` is present and not a symlink, yet `canonicalize` failed (e.g., EACCES,
+                // ELOOP, ENOTDIR): fail closed instead of popping an existing path component.
+                Ok(_) => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
             }
             match existing.components().next_back()? {
                 std::path::Component::Normal(name) => rest.push(name.to_owned()),

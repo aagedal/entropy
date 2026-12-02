@@ -787,6 +787,46 @@ pub async fn run_subagent_loop_with_capabilities(
                             seq_out.push(format!("Error: Blocked by safety rule ({reason})."));
                             continue;
                         }
+                        // In `Verify` mode, enforce the read-only/verification contract: allow only
+                        // safe verification commands (built-in safe commands + user `allow_commands`,
+                        // without shell metacharacters) and disallow background daemons.
+                        if req.mode == SubagentMode::Verify {
+                            let is_bg = serde_json::from_str::<Value>(&sub_call.arguments)
+                                .ok()
+                                .and_then(|v| v.get("background").and_then(Value::as_bool))
+                                .unwrap_or(false);
+                            if is_bg {
+                                seq_out.push(
+                                    "Error: `verify` sub-agent cannot launch background processes."
+                                        .to_string(),
+                                );
+                                continue;
+                            }
+                            match caps.rules.evaluate(
+                                "bash",
+                                &sub_call.arguments,
+                                crate::engine::ApprovalPolicy::Commands,
+                                None,
+                                &[],
+                                &[],
+                                false,
+                            ) {
+                                crate::approval::ApprovalDecision::Allow => {}
+                                crate::approval::ApprovalDecision::Deny { reason } => {
+                                    seq_out.push(format!(
+                                        "Error: Blocked by safety rule ({reason})."
+                                    ));
+                                    continue;
+                                }
+                                crate::approval::ApprovalDecision::Ask => {
+                                    seq_out.push(
+                                        "Error: Blocked in `verify` mode — only safe read-only/verification commands (e.g. tests, linters, builds without shell chaining) are permitted without approval."
+                                            .to_string(),
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
                     }
                     let res = tokio::select! {
                         r = workspace.run_streaming_for_call(
@@ -816,9 +856,10 @@ pub async fn run_subagent_loop_with_capabilities(
             let hit_token_budget = sub_budget
                 .max_tokens
                 .is_some_and(|cap| used_tokens >= cap);
-            let hit_time_budget = sub_budget
-                .max_duration
-                .is_some_and(|cap| elapsed >= cap);
+            let hit_time_budget = stop_reason == BudgetStopReason::TimeBudget
+                || sub_budget
+                    .max_duration
+                    .is_some_and(|cap| elapsed >= cap);
 
             let near_token_budget = sub_budget
                 .max_tokens
@@ -916,6 +957,8 @@ pub async fn run_subagent_loop_with_capabilities(
             .map(|m| context::for_model_with_wire(m, wire))
             .collect();
         context::apply_pruning_epoch(&system, &mut active, &[], &budget, &mut prune_state);
+        const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(60);
+        let synth_deadline = tokio::time::Instant::now() + SYNTHESIS_TIMEOUT;
         let synth_reply = {
             let mut overflow_retried = false;
             loop {
@@ -923,6 +966,9 @@ pub async fn run_subagent_loop_with_capabilities(
                     r = stream_subagent_reply(&req.id, &client, endpoint, &system_text, &active, &[], observer) => r,
                     _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                     _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                    _ = tokio::time::sleep_until(synth_deadline) => {
+                        Err(anyhow::anyhow!("sub-agent synthesis timed out after {}s", SYNTHESIS_TIMEOUT.as_secs()))
+                    }
                 };
                 match synth_res {
                     Ok(r) => break r,
@@ -1441,11 +1487,40 @@ pub fn list_worktree_patches(
         }
     }
 
-    // Also scan parent chat `role: "tool"` messages for worktree patch markers (covers runs
-    // where child persistence wasn't enabled or predated `SubagentMeta.patch_path`).
+    // Also scan parent chat `role: "tool"` messages ONLY for `subagent` calls with `mode == "worktree"`
+    // (covers runs where child persistence wasn't enabled or predated `SubagentMeta.patch_path`,
+    // without letting arbitrary `read`/`grep`/`bash` tool outputs spoof a worktree patch).
     if let Ok(parent) = store.load(project_id, parent_chat_id) {
+        let mut worktree_call_ids = std::collections::HashSet::new();
+        for msg in &parent.messages {
+            if msg["role"] != "assistant" {
+                continue;
+            }
+            for call in msg["tool_calls"].as_array().into_iter().flatten() {
+                if call["function"]["name"].as_str() != Some("subagent") {
+                    continue;
+                }
+                let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
+                let is_worktree = serde_json::from_str::<Value>(raw_args)
+                    .ok()
+                    .and_then(|v| v.get("mode").and_then(Value::as_str).map(str::to_string))
+                    .is_some_and(|m| m.eq_ignore_ascii_case("worktree"));
+                if is_worktree
+                    && let Some(id) = call["id"].as_str().filter(|s| !s.is_empty())
+                {
+                    worktree_call_ids.insert(id.to_string());
+                }
+            }
+        }
         for msg in &parent.messages {
             if msg["role"] != "tool" {
+                continue;
+            }
+            let call_id = msg["tool_call_id"].as_str().unwrap_or("");
+            if !worktree_call_ids.is_empty() && !worktree_call_ids.contains(call_id) {
+                continue;
+            }
+            if worktree_call_ids.is_empty() {
                 continue;
             }
             let Some(content) = msg["content"].as_str() else {
@@ -1457,7 +1532,7 @@ pub fn list_worktree_patches(
                 continue;
             };
             if seen_paths.insert(patch_path.clone()) {
-                let call_id = msg["tool_call_id"].as_str().unwrap_or("").to_string();
+                let call_id = call_id.to_string();
                 patches.push(WorktreePatchInfo {
                     subagent_id: call_id.clone(),
                     child_chat_id: String::new(),

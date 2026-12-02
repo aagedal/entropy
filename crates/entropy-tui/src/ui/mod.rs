@@ -2,7 +2,7 @@
 //! Entropy left-aligned) with subtle tinted fills, colored diffs, markdown formatting,
 //! rounded composer & modals, inline approval banner, and live context gauge.
 
-mod format;
+pub(crate) mod format;
 mod overlays;
 mod transcript;
 #[cfg(test)]
@@ -473,7 +473,7 @@ fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
     let inner_w = area.width.saturating_sub(4) as usize;
     let mut lines = vec![Line::from(vec![
         Span::styled(
-            format!(" {} ", pending.name),
+            format!(" {} ", format::sanitize_terminal_text(&pending.name)),
             Style::default()
                 .fg(Color::Black)
                 .bg(WARN)
@@ -488,7 +488,7 @@ fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
     if diff_budget > 0 && !pending.diff_preview.is_empty() {
         let max_cols = inner_w.max(12);
         for raw_line in pending.diff_preview.iter().take(diff_budget) {
-            let expanded = raw_line.replace('\t', "  ");
+            let expanded = format::sanitize_terminal_text(&raw_line.replace('\t', "  "));
             let clipped = if expanded.chars().count() > max_cols {
                 let take = max_cols.saturating_sub(1);
                 format!("{}…", expanded.chars().take(take).collect::<String>())

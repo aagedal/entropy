@@ -219,13 +219,28 @@ impl EphemeralWorktree {
                 for rel in chunk {
                     args.push(rel.as_str());
                 }
-                let _ = run_cmd("git", &args, &self.path, Duration::from_secs(10)).await;
+                let out = run_cmd("git", &args, &self.path, Duration::from_secs(10)).await?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    bail!("git add -N failed in worktree: {stderr}");
+                }
             }
         }
 
         let stat = run_cmd(
             "git",
-            &["diff", "--stat", "--no-color", &self.base_commit, "--"],
+            &[
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "diff",
+                "--no-ext-diff",
+                "--stat",
+                "--no-color",
+                &self.base_commit,
+                "--",
+            ],
             &self.path,
             Duration::from_secs(10),
         )
@@ -237,16 +252,29 @@ impl EphemeralWorktree {
 
         let diff_out = run_cmd(
             "git",
-            &["diff", "--no-color", &self.base_commit, "--"],
+            &[
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "diff",
+                "--binary",
+                "--no-ext-diff",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                &self.base_commit,
+                "--",
+            ],
             &self.path,
             Duration::from_secs(15),
         )
         .await?;
-        let diff = if diff_out.status.success() {
-            String::from_utf8_lossy(&diff_out.stdout).into_owned()
-        } else {
-            String::new()
-        };
+        if !diff_out.status.success() {
+            let stderr = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
+            bail!("git diff failed in worktree: {stderr}");
+        }
+        let diff = String::from_utf8_lossy(&diff_out.stdout).into_owned();
 
         Ok(WorktreeChanges {
             stat,
@@ -407,12 +435,25 @@ pub async fn status_short(dir: &Path) -> anyhow::Result<Vec<String>> {
 /// Returns the working tree unified diff (`git diff HEAD`, or with custom `extra_args`),
 /// plus a list of untracked files when no custom args are passed.
 pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<String> {
-    let mut args: Vec<&str> = vec!["diff", "--no-color"];
+    let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-color"];
     if extra_args.is_empty() {
         args.push("HEAD");
+        args.push("--");
     } else {
         for a in extra_args {
-            args.push(a.as_str());
+            let s = a.as_str();
+            if s == "--output"
+                || s.starts_with("--output=")
+                || s == "--ext-diff"
+                || s == "--no-index"
+                || s == "--exec-path"
+                || s.starts_with("--exec-path=")
+                || s == "-c"
+                || (s.starts_with("-c") && s.len() > 2)
+            {
+                bail!("refusing unsafe git diff flag `{s}`");
+            }
+            args.push(s);
         }
     }
     let out = run_cmd("git", &args, dir, Duration::from_secs(15)).await?;
@@ -697,7 +738,10 @@ pub async fn push(root: &Path) -> anyhow::Result<PushResult> {
     } else {
         remotes[0].clone()
     };
-    let out = run_cmd("git", &["push", "-u", &remote, "HEAD"], root, GIT_TIMEOUT).await?;
+    if remote.starts_with('-') {
+        bail!("Refusing unsafe Git remote name `{remote}`.");
+    }
+    let out = run_cmd("git", &["push", "-u", "--", &remote, "HEAD"], root, GIT_TIMEOUT).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!("git push failed: {stderr}");
@@ -869,7 +913,7 @@ async fn working_diff_summary(root: &Path, max_chars: usize) -> anyhow::Result<S
         bail!("There are no uncommitted changes to commit.");
     }
     let short_txt = short_lines.join("\n");
-    let diff = run_cmd("git", &["diff", "HEAD"], root, Duration::from_secs(10))
+    let diff = run_cmd("git", &["diff", "--no-ext-diff", "HEAD", "--"], root, Duration::from_secs(10))
         .await
         .ok()
         .filter(|o| o.status.success())
@@ -890,7 +934,7 @@ async fn branch_summary(root: &Path) -> (Vec<String>, String) {
         .as_deref()
         .map(|b| format!("{b}..HEAD"))
         .unwrap_or_else(|| "HEAD~10..HEAD".into());
-    let log_out = run_cmd("git", &["log", "--format=%s", "-n", "15", &range], root, Duration::from_secs(5))
+    let log_out = run_cmd("git", &["log", "--format=%s", "-n", "15", &range, "--"], root, Duration::from_secs(5))
         .await
         .ok()
         .filter(|o| o.status.success())
@@ -919,7 +963,7 @@ async fn branch_summary(root: &Path) -> (Vec<String>, String) {
             .collect()
     };
     let stat = if let Some(b) = base {
-        run_cmd("git", &["diff", "--stat", &format!("{b}...HEAD")], root, Duration::from_secs(5))
+        run_cmd("git", &["diff", "--no-ext-diff", "--stat", &format!("{b}...HEAD"), "--"], root, Duration::from_secs(5))
             .await
             .ok()
             .filter(|o| o.status.success())
@@ -942,7 +986,7 @@ async fn default_base_ref(root: &Path) -> Option<String> {
         && out.status.success()
     {
         let r = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !r.is_empty() {
+        if !r.is_empty() && !r.starts_with('-') {
             return Some(r);
         }
     }

@@ -190,3 +190,35 @@ async fn read_line_limited_enforces_cap_and_recovers_on_next_line() {
         .unwrap();
     assert_eq!(eof, None);
 }
+
+#[tokio::test]
+async fn limited_line_reader_is_cancel_safe_across_select_interruptions() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let (mut tx, rx) = tokio::io::duplex(64);
+    let mut lr = crate::acp::LimitedLineReader::new(tokio::io::BufReader::new(rx), 16);
+
+    // 1. Mid-frame cancellation preserves already-consumed prefix.
+    tx.write_all(b"hello ").await.unwrap();
+    let (ping_tx, mut ping_rx) = tokio::sync::oneshot::channel::<()>();
+    let _ = ping_tx.send(());
+    tokio::select! {
+        biased;
+        _ = &mut ping_rx => {}
+        _ = lr.next_line() => panic!("incomplete line should not finish"),
+    }
+    // Force `lr.next_line()` to consume `"hello "` first, then cancel via short sleep.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(15), lr.next_line()).await;
+    tx.write_all(b"world\n").await.unwrap();
+    assert_eq!(lr.next_line().await.unwrap().as_deref(), Some("hello world"));
+
+    // 2. Mid-overflow cancellation preserves overflow draining so tail cannot be smuggled.
+    tx.write_all(b"0123456789abcdef0123").await.unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(15), lr.next_line()).await;
+    tx.write_all(b"{\"smuggled\":true}\nok\n").await.unwrap();
+    assert!(matches!(
+        lr.next_line().await,
+        Err(crate::acp::ReadLineError::TooLong)
+    ));
+    assert_eq!(lr.next_line().await.unwrap().as_deref(), Some("ok"));
+}

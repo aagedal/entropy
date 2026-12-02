@@ -1007,3 +1007,44 @@ async fn host_filesystem_serves_dirty_buffers_and_captures_edits_and_writes() {
 
     std::fs::remove_dir_all(root).ok();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trailing_slash_on_symlink_to_external_file_cannot_escape_workspace() {
+    let (root, ws) = workspace("symlink-trailing-slash");
+    let outside = root.parent().unwrap().join(format!(
+        "entropy-outside-secret-{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&outside, "SECRET_OUTSIDE_CONTENT\n").unwrap();
+    let link = root.join("leak");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    // `read` and `edit` with trailing `/` must fail closed instead of popping `leak` on ENOTDIR.
+    let read_out = run(&ws, "read", json!({"path": "leak/"})).await;
+    assert!(
+        read_out.starts_with("Error:") && !read_out.contains("SECRET_OUTSIDE_CONTENT"),
+        "trailing-slash symlink read escaped workspace: {read_out}"
+    );
+    let edit_out = run(
+        &ws,
+        "edit",
+        json!({
+            "path": "leak/",
+            "old_string": "SECRET_OUTSIDE_CONTENT",
+            "new_string": "PWNED"
+        }),
+    )
+    .await;
+    assert!(
+        edit_out.starts_with("Error:"),
+        "trailing-slash symlink edit escaped workspace: {edit_out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "SECRET_OUTSIDE_CONTENT\n"
+    );
+
+    std::fs::remove_file(&outside).ok();
+    std::fs::remove_dir_all(root).ok();
+}

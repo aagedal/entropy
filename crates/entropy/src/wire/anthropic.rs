@@ -117,6 +117,41 @@ pub fn build_anthropic_request_with_effort(
 fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
 
+    let mut id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut sanitize_id = |raw: &str| -> String {
+        if let Some(mapped) = id_map.get(raw) {
+            return mapped.clone();
+        }
+        let valid = !raw.is_empty()
+            && raw.len() <= 64
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let sanitized = if valid {
+            raw.to_string()
+        } else {
+            let mut s: String = raw
+                .bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                        b as char
+                    } else {
+                        '_'
+                    }
+                })
+                .take(48)
+                .collect();
+            if s.is_empty() {
+                s.push_str("tool");
+            }
+            let suffix = format!("_{}", id_map.len());
+            s.push_str(&suffix);
+            s
+        };
+        id_map.insert(raw.to_string(), sanitized.clone());
+        sanitized
+    };
+
     for msg in messages {
         let role = msg["role"].as_str().unwrap_or("");
         match role {
@@ -177,7 +212,7 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                 }
                 if let Some(calls) = msg["tool_calls"].as_array() {
                     for call in calls {
-                        let id = call["id"].as_str().unwrap_or("call_0");
+                        let id = sanitize_id(call["id"].as_str().unwrap_or("call_0"));
                         let name = call["function"]["name"].as_str().unwrap_or("tool");
                         let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
                         let input: Value = serde_json::from_str(raw_args)
@@ -197,7 +232,7 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                 }
             }
             "tool" => {
-                let tool_use_id = msg["tool_call_id"].as_str().unwrap_or("call_0");
+                let tool_use_id = sanitize_id(msg["tool_call_id"].as_str().unwrap_or("call_0"));
                 let (content_val, is_error) = if msg["content"].is_array() {
                     let blocks = content_to_anthropic_user_blocks(&msg["content"]);
                     (Value::Array(blocks), false)
@@ -220,8 +255,11 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
         }
     }
 
-    if out.is_empty() {
-        out.push(json!({ "role": "user", "content": [{ "type": "text", "text": "Continue." }] }));
+    if out.first().and_then(|m| m["role"].as_str()) != Some("user") {
+        out.insert(
+            0,
+            json!({ "role": "user", "content": [{ "type": "text", "text": "Continue." }] }),
+        );
     }
     out
 }

@@ -956,8 +956,16 @@ impl EntropyConfig {
             || sub.api_key.as_deref().is_some_and(|s| !s.trim().is_empty())
             || sub.api_key_env.as_deref().is_some_and(|s| !s.trim().is_empty());
         safe.subagent.max_steps = sub.max_steps;
-        safe.subagent.max_tokens = sub.max_tokens;
-        safe.subagent.max_duration_secs = sub.max_duration_secs;
+        if sub.max_tokens == Some(0) {
+            sensitive.push("subagent.max_tokens = 0 (disables token cap)".into());
+        } else {
+            safe.subagent.max_tokens = sub.max_tokens;
+        }
+        if sub.max_duration_secs == Some(0) {
+            sensitive.push("subagent.max_duration_secs = 0 (disables timeout)".into());
+        } else {
+            safe.subagent.max_duration_secs = sub.max_duration_secs;
+        }
         if sub_overrides_endpoint {
             let mut details = Vec::new();
             if let Some(p) = sub.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1047,7 +1055,10 @@ impl EntropyConfig {
                             Ok(proj) => {
                                 let split = proj.split_safe_and_sensitive();
                                 if !split.has_sensitive() {
-                                    merged.merge(proj.clone());
+                                    // Always merge the vetted `split.safe` subset so empty/whitespace
+                                    // security/endpoint fields or disabled-MCP overrides cannot
+                                    // silently clobber global defaults without trust.
+                                    merged.merge(split.safe);
                                     trust = WorkspaceTrustStatus::SafeOnly;
                                 } else {
                                     let sha = config_sha256_hex(&raw_bytes);
@@ -1156,10 +1167,23 @@ impl EntropyConfig {
 
     /// Merges `other` (higher precedence, e.g. project config) into `self`.
     pub fn merge(&mut self, other: Self) {
+        let non_empty = |opt: Option<String>| -> Option<String> {
+            opt.filter(|s| !s.trim().is_empty())
+        };
+        let other_profile = non_empty(other.profile);
+        let other_provider = non_empty(other.provider);
+        let other_base_url = non_empty(other.base_url);
+        let other_api_key = non_empty(other.api_key);
+        let other_api_key_env = non_empty(other.api_key_env);
+        let other_model = non_empty(other.model);
+        let other_approvals = non_empty(other.approvals);
+        let other_sandbox = non_empty(other.sandbox);
+        let other_post_edit_check = non_empty(other.post_edit_check);
+
         // Switching profile, provider, or base_url in a project config resets inherited global
         // endpoint fields so a global `model`, `profile`, or `api_key` cannot leak into or
         // shadow the project's endpoint.
-        if other.profile.is_some() || other.provider.is_some() || other.base_url.is_some() {
+        if other_profile.is_some() || other_provider.is_some() || other_base_url.is_some() {
             self.profile = None;
             self.provider = None;
             self.wire = None;
@@ -1170,28 +1194,28 @@ impl EntropyConfig {
             self.context_window = None;
             self.reasoning_effort = None;
         }
-        if other.profile.is_some() {
-            self.profile = other.profile;
+        if other_profile.is_some() {
+            self.profile = other_profile;
         }
-        if other.provider.is_some() {
-            self.provider = other.provider;
+        if other_provider.is_some() {
+            self.provider = other_provider;
         }
         if other.wire.is_some() {
             self.wire = other.wire;
         }
-        if other.base_url.is_some() {
-            self.base_url = other.base_url;
+        if other_base_url.is_some() {
+            self.base_url = other_base_url;
         }
-        if other.api_key.is_some() {
-            self.api_key = other.api_key;
-        } else if other.api_key_env.is_some() {
+        if other_api_key.is_some() {
+            self.api_key = other_api_key;
+        } else if other_api_key_env.is_some() {
             self.api_key = None;
         }
-        if other.api_key_env.is_some() {
-            self.api_key_env = other.api_key_env;
+        if other_api_key_env.is_some() {
+            self.api_key_env = other_api_key_env;
         }
-        if other.model.is_some() {
-            self.model = other.model;
+        if other_model.is_some() {
+            self.model = other_model;
         }
         if other.context_window.is_some() {
             self.context_window = other.context_window;
@@ -1199,12 +1223,12 @@ impl EntropyConfig {
         if other.reasoning_effort.is_some() {
             self.reasoning_effort = other.reasoning_effort;
         }
-        if other.approvals.is_some() {
-            self.approvals = other.approvals;
+        if other_approvals.is_some() {
+            self.approvals = other_approvals;
         }
         self.permissions.merge(other.permissions);
-        if other.sandbox.is_some() {
-            self.sandbox = other.sandbox;
+        if other_sandbox.is_some() {
+            self.sandbox = other_sandbox;
         }
         for p in other.sandbox_writable_paths {
             if !self.sandbox_writable_paths.contains(&p) {
@@ -1217,8 +1241,8 @@ impl EntropyConfig {
         if other.expand_tools.is_some() {
             self.expand_tools = other.expand_tools;
         }
-        if other.post_edit_check.is_some() {
-            self.post_edit_check = other.post_edit_check;
+        if other_post_edit_check.is_some() {
+            self.post_edit_check = other_post_edit_check;
         }
         if other.post_edit_check_timeout_secs.is_some() {
             self.post_edit_check_timeout_secs = other.post_edit_check_timeout_secs;
@@ -1886,6 +1910,45 @@ command = "id"
         // 5. Revoking trust removes the allowlist entry cleanly.
         assert!(WorkspaceTrustStore::revoke_and_save(&trust_path, &ws).unwrap());
         assert!(!WorkspaceTrustStore::revoke_and_save(&trust_path, &ws).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_project_security_fields_cannot_disable_global_sandbox_or_approvals() {
+        let dir = std::env::temp_dir().join(format!("entropy-empty-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("repo");
+        std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+        let global_path = dir.join("global.toml");
+        let trust_path = dir.join("trusted.json");
+
+        std::fs::write(
+            &global_path,
+            "sandbox = \"workspace\"\napprovals = \"everything\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".entropy/config.toml"),
+            "sandbox = \"\"\napprovals = \"   \"\nbase_url = \"\"\n",
+        )
+        .unwrap();
+
+        let loaded = EntropyConfig::load_from_paths(
+            Some(&global_path),
+            Some(&ws),
+            Some(&trust_path),
+            false,
+        );
+        assert_eq!(loaded.config.sandbox_mode(), Some(crate::SandboxMode::Workspace));
+        assert_eq!(
+            loaded.config.approval_policy(),
+            Some(crate::engine::ApprovalPolicy::Everything)
+        );
+        assert_eq!(
+            loaded.config.base_url.as_deref(),
+            Some("http://127.0.0.1:8080/v1")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

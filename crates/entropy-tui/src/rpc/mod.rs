@@ -350,8 +350,7 @@ where
 
     const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
-    let mut reader = reader;
-    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut line_reader = crate::acp::LimitedLineReader::new(reader, MAX_RPC_LINE_BYTES);
     let mut stdin_closed = false;
     let mut active_turn = false;
 
@@ -391,7 +390,7 @@ where
                 }
             }
 
-            line_res = crate::acp::read_line_limited(&mut reader, &mut line_buf, MAX_RPC_LINE_BYTES), if !stdin_closed => {
+            line_res = line_reader.next_line(), if !stdin_closed => {
                 let line = match line_res {
                     Ok(Some(l)) => l,
                     Ok(None) => {
@@ -603,18 +602,14 @@ where
                         allow_tool,
                         auto_allow_session,
                     } => {
-                        if allow {
-                            if let Some(prefix) = allow_prefix {
-                                sessions.allow_command_prefix(prefix);
-                            }
-                            if let Some(tool) = allow_tool {
-                                sessions.allow_tool(tool);
-                            }
-                            if auto_allow_session {
-                                sessions.set_auto_allow_session(true);
-                            }
-                        }
-                        let answered = sessions.answer_checked(&chat.id, &call, allow);
+                        let answered = sessions.answer_checked_with_overrides(
+                            &chat.id,
+                            &call,
+                            allow,
+                            allow_prefix,
+                            allow_tool,
+                            auto_allow_session,
+                        );
                         write_ok(&writer, req_id, json!({"answered": answered, "call": call, "allow": allow})).await;
                     }
 
@@ -873,6 +868,10 @@ where
                     }
 
                     RpcCommand::Undo => {
+                        if !cfg.capabilities.edits {
+                            write_err(&writer, req_id, "undo is disabled when file edits are off (`--no-edits`)").await;
+                            continue;
+                        }
                         if active_turn {
                             write_err(&writer, req_id, "wait for the active turn before running undo").await;
                             continue;
@@ -881,7 +880,7 @@ where
                             write_err(&writer, req_id, "no turn checkpoints to undo").await;
                             continue;
                         };
-                        match ckpt.restore_with_redo() {
+                        match ckpt.restore_with_redo_in(std::slice::from_ref(&cfg.workspace_root)) {
                             Ok((report, redo)) => {
                                 redo_checkpoints.push(redo);
                                 let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
@@ -907,6 +906,10 @@ where
                     }
 
                     RpcCommand::Redo => {
+                        if !cfg.capabilities.edits {
+                            write_err(&writer, req_id, "redo is disabled when file edits are off (`--no-edits`)").await;
+                            continue;
+                        }
                         if active_turn {
                             write_err(&writer, req_id, "wait for the active turn before running redo").await;
                             continue;
@@ -915,7 +918,7 @@ where
                             write_err(&writer, req_id, "no undone turn checkpoints to redo").await;
                             continue;
                         };
-                        match redo.restore_with_redo() {
+                        match redo.restore_with_redo_in(std::slice::from_ref(&cfg.workspace_root)) {
                             Ok((report, undo)) => {
                                 checkpoints.push(undo);
                                 let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
@@ -941,6 +944,10 @@ where
                     }
 
                     RpcCommand::Rewind { turn_index, restore_files } => {
+                        if restore_files && !cfg.capabilities.edits {
+                            write_err(&writer, req_id, "rewind with `restore_files` is disabled when file edits are off (`--no-edits`)").await;
+                            continue;
+                        }
                         if active_turn {
                             write_err(&writer, req_id, "wait for the active turn before rewinding").await;
                             continue;
@@ -955,7 +962,7 @@ where
                                 .is_some_and(|c| c.turn_message_index >= target)
                             {
                                 let ckpt = checkpoints.pop().unwrap();
-                                match ckpt.restore() {
+                                match ckpt.restore_in(std::slice::from_ref(&cfg.workspace_root)) {
                                     Ok(rep) => {
                                         restored_files += rep.restored.len();
                                         removed_files += rep.removed.len();
@@ -987,7 +994,10 @@ where
                         }
                         chat.prune_state = Default::default();
                         sessions.file_tracker().clear();
-                        let _ = cfg.store.save(&mut chat);
+                        if let Err(e) = cfg.store.save(&mut chat) {
+                            write_err(&writer, req_id, format!("rewind save failed: {e:#}")).await;
+                            continue;
+                        }
                         let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
                         write_ok(
                             &writer,
@@ -1268,6 +1278,10 @@ where
                     }
 
                     RpcCommand::ApplyPatch { target, three_way } => {
+                        if !cfg.capabilities.edits {
+                            write_err(&writer, req_id, "apply_patch is disabled when file edits are off (`--no-edits`)").await;
+                            continue;
+                        }
                         if active_turn {
                             write_err(&writer, req_id, "wait for the active turn before applying a patch").await;
                             continue;

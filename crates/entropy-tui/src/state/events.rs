@@ -178,7 +178,8 @@ impl AppState {
                         sub.started_at = None;
                         sub.status = "done".into();
                         sub.live_text = None;
-                        sub.patch_path = entropy::extract_worktree_patch_path(&result);
+                        sub.patch_path = entropy::extract_worktree_patch_path(&result)
+                            .filter(|p| entropy::is_worktree_patch_file(p));
                         sub.refresh_patch_exists();
                         sub.result = Some(result);
                         if let Some(u) = usage {

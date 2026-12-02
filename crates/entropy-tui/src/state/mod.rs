@@ -1231,7 +1231,8 @@ impl AppState {
                     result
                         .as_deref()
                         .and_then(entropy::extract_worktree_patch_path)
-                });
+                })
+                .filter(|p| entropy::is_worktree_patch_file(p));
             let patch_exists = patch_path.as_ref().is_some_and(|p| p.is_file());
             self.active_subagents.insert(
                 call_id.clone(),
@@ -1306,23 +1307,32 @@ impl AppState {
         if msg_idx >= self.chat.messages.len() {
             return false;
         }
+        if in_place && self.busy {
+            self.push_notice(
+                "Wait for the current turn to finish before rewinding in place.",
+                true,
+            );
+            return false;
+        }
         let prompt = extract_user_text(&self.chat.messages[msg_idx]["content"]);
         if in_place {
             // Restore checkpoints from newest back to `msg_idx`.
             let mut restored_files = 0usize;
             let mut removed_files = 0usize;
+            let mut restore_warnings: Vec<String> = Vec::new();
+            let allowed_roots = [self.workspace_root.clone()];
             while let Some(last) = self.checkpoints.last() {
                 if last.turn_message_index < msg_idx {
                     break;
                 }
                 let ckpt = self.checkpoints.pop().unwrap();
-                match ckpt.restore() {
+                match ckpt.restore_in(&allowed_roots) {
                     Ok(rep) => {
                         restored_files += rep.restored.len();
                         removed_files += rep.removed.len();
                     }
                     Err(e) => {
-                        self.push_notice(format!("Checkpoint restore warning: {e:#}"), true);
+                        restore_warnings.push(format!("Checkpoint restore warning: {e:#}"));
                     }
                 }
             }
@@ -1342,6 +1352,9 @@ impl AppState {
                 .store
                 .save_checkpoints(&self.project_id, &self.chat.id, &self.checkpoints);
             self.notices.retain(|n| n.after_message <= msg_idx);
+            for warn in restore_warnings {
+                self.push_notice(warn, true);
+            }
             let file_note = if restored_files + removed_files > 0 {
                 format!(" (reverted {restored_files} modified, {removed_files} created file(s))")
             } else {
@@ -1391,7 +1404,8 @@ impl AppState {
             self.push_notice("No turn file checkpoints to undo in this session.", false);
             return false;
         };
-        match ckpt.restore_with_redo() {
+        let allowed_roots = [self.workspace_root.clone()];
+        match ckpt.restore_with_redo_in(&allowed_roots) {
             Ok((report, redo_ckpt)) => {
                 self.redo_checkpoints.push(redo_ckpt);
                 let _ = self
@@ -1436,7 +1450,8 @@ impl AppState {
             self.push_notice("No undone turn checkpoints to redo in this session.", false);
             return false;
         };
-        match redo.restore_with_redo() {
+        let allowed_roots = [self.workspace_root.clone()];
+        match redo.restore_with_redo_in(&allowed_roots) {
             Ok((report, undo_ckpt)) => {
                 self.checkpoints.push(undo_ckpt);
                 let _ = self
@@ -1665,11 +1680,15 @@ impl AppState {
     }
 
     pub fn switch_to_session(&mut self, id: &str) {
-        if self.busy {
-            self.sessions.stop(&self.chat.id);
+        if id == self.chat.id {
+            return;
         }
         match self.store.load(&self.project_id, id) {
             Ok(loaded) => {
+                if self.busy {
+                    self.sessions.stop(&self.chat.id);
+                }
+                self.active_turn_id = self.active_turn_id.wrapping_add(1);
                 self.chat = loaded;
                 self.invalidate_transcript_cache();
                 self.notices.clear();
@@ -1820,7 +1839,8 @@ pub fn approval_label(policy: ApprovalPolicy) -> &'static str {
 }
 
 pub fn truncate_inline(s: &str, max_chars: usize) -> String {
-    let single = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = crate::ui::format::sanitize_terminal_text(s);
+    let single = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     if single.chars().count() <= max_chars {
         single
     } else {

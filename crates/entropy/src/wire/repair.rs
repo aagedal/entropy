@@ -206,6 +206,11 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                 arguments,
             });
             cursor = body_end + CLOSE.len();
+        } else if content[body_start..body_end].contains(OPEN) {
+            // An unclosed prose `<tool_call>` preceded a real `<tool_call>...</tool_call>` block:
+            // preserve the prose mention and resume scanning from the nested opening tag.
+            cleaned.push_str(&content[cursor..body_start]);
+            cursor = body_start;
         } else {
             // Leave unrecognized tag untouched.
             cleaned.push_str(&content[cursor..body_end + CLOSE.len()]);

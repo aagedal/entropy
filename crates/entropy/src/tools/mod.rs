@@ -201,9 +201,14 @@ pub(super) fn is_offloaded_output_file(real: &Path) -> bool {
     if real.parent() != Some(tmp_dir.as_path()) {
         return false;
     }
-    real.file_name()
+    if !real
+        .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name.starts_with("entropy-out-") && name.ends_with(".txt"))
+    {
+        return false;
+    }
+    std::fs::symlink_metadata(real).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
 }
 
 pub(super) fn tail_diagnostic(output: &str, max_lines: usize, max_chars: usize) -> String {

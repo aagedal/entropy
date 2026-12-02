@@ -292,7 +292,15 @@ pub async fn run_turn(
                 cfg.store.save(chat)?;
             }
             active = context::active_messages_for_wire(chat, wire);
-            raw_sent_est = context::estimate_request_tokens(&system, &active, &tools);
+            let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
+                &system,
+                &mut active,
+                &tools,
+                &budget,
+                &mut chat.prune_state,
+                Some(&calibrator),
+            );
+            raw_sent_est = post_compact_raw;
             est_now = calibrator.adjust(raw_sent_est);
             sink.emit(HarnessEvent::Notice {
                 chat: chat.id.clone(),
@@ -427,6 +435,17 @@ pub async fn run_turn(
                                     let _ = cfg.store.save(chat);
                                 }
                                 active = context::active_messages_for_wire(chat, wire);
+                                // Re-apply any retained prune stubs (and allow one emergency prune pass
+                                // on the compacted tail if it still overflows).
+                                let (_, _) = context::apply_pruning_epoch_with_calibrator(
+                                    &system,
+                                    &mut active,
+                                    &tools,
+                                    &budget,
+                                    &mut chat.prune_state,
+                                    Some(&calibrator),
+                                );
+                                overflow_pruned = false;
                                 raw_sent_est =
                                     context::estimate_request_tokens(&system, &active, &tools);
                                 let est_recovered = calibrator.adjust(raw_sent_est);
@@ -663,6 +682,15 @@ pub async fn run_turn(
                         text: note.trim().to_string(),
                     });
                 }
+            }
+            // Atomically check for steer/follow-up messages that arrived during PostTurn or right
+            // before exit; if none arrived, close both channels under the session lock so no
+            // concurrent `steer()` / `follow_up()` can return `true` and be silently dropped.
+            let late_messages = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
+            if !late_messages.is_empty() {
+                append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)?;
+                truncation_recovered = false;
+                continue;
             }
             let elapsed_ms = turn_started.elapsed().as_millis() as u64;
             let estimated_cost_usd = crate::models::estimate_cost_usd(

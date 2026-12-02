@@ -81,9 +81,34 @@ impl SessionManager {
                     follow_up_tx,
                 },
             );
+            // Clear any prior tombstone atomically under the same `running -> deleted` lock order
+            // used by `stop_and_delete` / `stop_project` so a concurrent delete can't be erased.
+            self.deleted.lock().unwrap().remove(chat_id);
         }
-        self.deleted.lock().unwrap().remove(chat_id);
         Ok((stop_rx, steer_rx, follow_up_rx))
+    }
+
+    /// Atomically checks for any late `steer` / `follow_up` messages under the `running` lock.
+    /// If none are queued, closes both receivers under the lock so no concurrent `steer()` or
+    /// `follow_up()` call can return `true` after the turn decides to exit.
+    pub(crate) fn try_finish_or_drain(
+        &self,
+        steer_rx: &mut mpsc::UnboundedReceiver<Value>,
+        follow_up_rx: &mut mpsc::UnboundedReceiver<Value>,
+    ) -> Vec<Value> {
+        let _running = self.running.lock().unwrap();
+        let mut pending = Vec::new();
+        while let Ok(msg) = steer_rx.try_recv() {
+            pending.push(msg);
+        }
+        while let Ok(msg) = follow_up_rx.try_recv() {
+            pending.push(msg);
+        }
+        if pending.is_empty() {
+            steer_rx.close();
+            follow_up_rx.close();
+        }
+        pending
     }
 
     pub fn end_turn(&self, chat_id: &str) {
@@ -189,6 +214,40 @@ impl SessionManager {
         } else {
             false
         }
+    }
+
+    /// Resolves a pending approval for `(chat, call)` and applies optional session-scoped
+    /// allow overrides **only** if that exact approval was actually pending.
+    pub fn answer_checked_with_overrides(
+        &self,
+        chat: &str,
+        call: &str,
+        allow: bool,
+        allow_prefix: Option<String>,
+        allow_tool: Option<String>,
+        auto_allow_session: bool,
+    ) -> bool {
+        let Some(entry) = self
+            .approvals
+            .lock()
+            .unwrap()
+            .remove(&format!("{chat}:{call}"))
+        else {
+            return false;
+        };
+        if allow {
+            if let Some(prefix) = allow_prefix {
+                self.allow_command_prefix(prefix);
+            }
+            if let Some(tool) = allow_tool {
+                self.allow_tool(tool);
+            }
+            if auto_allow_session {
+                self.set_auto_allow_session(true);
+            }
+        }
+        let _ = entry.tx.send(allow);
+        true
     }
 
     /// Returns any tool calls currently awaiting interactive approval for `chat`.

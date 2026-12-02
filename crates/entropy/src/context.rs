@@ -295,12 +295,32 @@ pub fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
                 WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi
             ),
         };
-        let has_reasoning_blocks = wire == WireProtocol::AnthropicMessages
+        let valid_reasoning_blocks: Vec<Value> = if wire == WireProtocol::AnthropicMessages
             && wire_matches
-            && object
+        {
+            object
                 .get("reasoning_blocks")
                 .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty());
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|b| match b["type"].as_str().unwrap_or("") {
+                            "thinking" => b["signature"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty()),
+                            "redacted_thinking" => b["data"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty()),
+                            _ => false,
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let has_reasoning_blocks = !valid_reasoning_blocks.is_empty();
         let keep_signed_thinking = wire_matches
             && (has_reasoning_blocks
                 || object
@@ -311,7 +331,13 @@ pub fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
             object.remove("reasoning");
             object.remove("reasoning_signature");
             object.remove("reasoning_blocks");
-        } else if !has_reasoning_blocks {
+        } else if has_reasoning_blocks {
+            // Anthropic sends only `reasoning_blocks`; drop duplicate `reasoning` / `reasoning_signature`
+            // so token estimation doesn't double-count thinking text and signatures.
+            object.insert("reasoning_blocks".into(), Value::Array(valid_reasoning_blocks));
+            object.remove("reasoning");
+            object.remove("reasoning_signature");
+        } else {
             object.remove("reasoning_blocks");
         }
         if let Some(parts) = object.get_mut("content").and_then(Value::as_array_mut) {
@@ -1385,7 +1411,8 @@ pub fn build_compaction_prompt_with_options(
     }
 
     // Scale compaction transcript budget to the model's context window (leaving room for system + output).
-    let char_cap = ((context_window as usize).saturating_mul(2)).clamp(16_000, 96_000);
+    let char_cap = ((context_window as usize).saturating_sub(1_500).saturating_mul(2))
+        .clamp(3_000, 96_000);
     let split_turn_clause = if plan.is_split_turn {
         "\n- Current in-progress turn: exact user request and work already completed before this cut"
     } else {

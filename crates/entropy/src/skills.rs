@@ -197,12 +197,56 @@ pub fn save_skill_in(
         desc.to_string()
     };
 
+    // Reject pre-planted symlinks at `base_dir`, `<base_dir>/<slug>`, or `SKILL.md` so saving a
+    // project skill in an untrusted repository cannot overwrite files outside `base_dir`.
+    if let Ok(meta) = std::fs::symlink_metadata(base_dir)
+        && meta.file_type().is_symlink()
+    {
+        bail!("Refusing to save skill into symlinked directory `{}`.", base_dir.display());
+    }
+    std::fs::create_dir_all(base_dir)
+        .with_context(|| format!("creating {}", base_dir.display()))?;
+    let canon_base = std::fs::canonicalize(base_dir)
+        .with_context(|| format!("resolving {}", base_dir.display()))?;
+
     let skill_dir = base_dir.join(&slug);
+    if let Ok(meta) = std::fs::symlink_metadata(&skill_dir)
+        && meta.file_type().is_symlink()
+    {
+        bail!("Refusing to save skill into symlinked folder `{}`.", skill_dir.display());
+    }
     std::fs::create_dir_all(&skill_dir)
         .with_context(|| format!("creating {}", skill_dir.display()))?;
+    let canon_skill_dir = std::fs::canonicalize(&skill_dir)
+        .with_context(|| format!("resolving {}", skill_dir.display()))?;
+    if !canon_skill_dir.starts_with(&canon_base) {
+        bail!("Skill folder `{}` escapes skills directory.", skill_dir.display());
+    }
+
     let path = skill_dir.join("SKILL.md");
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        bail!("Refusing to overwrite symlinked skill file `{}`.", path.display());
+    }
     let content = render_skill_md(&slug, &desc, body);
-    std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
+    let tmp = skill_dir.join(format!(".SKILL.md.tmp.{}", std::process::id()));
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("creating temp file {}", tmp.display()))?;
+        if let Err(err) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("writing {}", path.display()));
+        }
+    }
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {}", path.display()));
+    }
 
     Ok(Skill {
         name: slug,

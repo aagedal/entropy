@@ -606,14 +606,21 @@ impl Chat {
         read_files: Vec<String>,
         modified_files: Vec<String>,
     ) {
+        let clamped = before_index.min(self.messages.len());
         self.compaction = Some(Compaction {
-            before_index: before_index.min(self.messages.len()),
+            before_index: clamped,
             summary,
             created: now(),
             read_files,
             modified_files,
         });
-        self.prune_state.reset();
+        // Preserve already-pruned call IDs still present in the retained tail so compaction never
+        // un-prunes large tool outputs; reset cleanly when no pruned calls remain in the tail.
+        self.prune_state
+            .retain_existing_calls(&self.messages[clamped..]);
+        if self.prune_state.pruned_count() == 0 {
+            self.prune_state.reset();
+        }
     }
 
     /// Inspects `self.messages` for any assistant `tool_calls` that are missing matching
@@ -1099,9 +1106,11 @@ mod tests {
         let forked = reloaded.fork(2);
         assert_eq!(forked.prune_state.pruned_count(), 1);
 
-        // Compaction resets prune_state.
+        // Compaction retains pruned IDs still in the tail (`c2`) and resets once none remain.
         let mut compacted = reloaded;
         compacted.set_compaction(2, "Summary".into());
+        assert_eq!(compacted.prune_state.pruned_count(), 1);
+        compacted.set_compaction(4, "Full summary".into());
         assert!(compacted.prune_state.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);

@@ -3,7 +3,7 @@
 
 mod compact;
 mod session;
-mod sse;
+pub(crate) mod sse;
 mod turn;
 #[cfg(test)]
 mod tests;

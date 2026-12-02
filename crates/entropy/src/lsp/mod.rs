@@ -167,8 +167,10 @@ impl Drop for LspClient {
 }
 
 fn mark_client_dead(shared: &LspShared, reason: &str) {
-    shared.alive.store(false, Ordering::Release);
+    // Flip `alive` while holding `pending` so `request()` cannot race and insert a pending waiter
+    // after `drain()` has already run.
     let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+    shared.alive.store(false, Ordering::Release);
     for (_, tx) in pending.drain() {
         let _ = tx.send(Err(reason.to_string()));
     }
@@ -236,15 +238,27 @@ impl LspClient {
         let reader_shared = shared.clone();
         let reader_writer_tx = writer_tx.clone();
         let reader_task = tokio::spawn(async move {
+            struct DeadGuard(Arc<LspShared>);
+            impl Drop for DeadGuard {
+                fn drop(&mut self) {
+                    mark_client_dead(&self.0, "LSP server exited");
+                }
+            }
+            let _dead_guard = DeadGuard(reader_shared.clone());
             let mut reader = BufReader::new(stdout);
-            while let Ok(Some(msg)) = read_lsp_message(&mut reader).await {
+            loop {
+                let msg = match read_lsp_message(&mut reader).await {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "LSP reader exited with framing error");
+                        break;
+                    }
+                };
                 if let Some(id) = msg.get("id") {
                     if let Some(method) = msg.get("method").and_then(Value::as_str) {
                         // Server-to-client request (e.g. `workspace/configuration`,
                         // `client/registerCapability`, `window/workDoneProgress/create`).
-                        // LSP 3.17 requires `workspace/configuration` to return an array matching
-                        // `params.items.len()`. Queue via bounded writer channel without blocking
-                        // the reader loop.
                         let result = if method == "workspace/configuration" {
                             let count = msg
                                 .pointer("/params/items")
@@ -260,19 +274,18 @@ impl LspClient {
                             "result": result
                         });
                         if let Ok(frame) = encode_lsp_frame(&reply)
-                            && let Err(mpsc::error::TrySendError::Full(frame)) =
-                                reader_writer_tx.try_send(frame)
+                            && let Err(err) = reader_writer_tx.try_send(frame)
                         {
-                            let tx = reader_writer_tx.clone();
-                            tokio::spawn(async move {
-                                let _ =
-                                    tokio::time::timeout(LSP_WRITE_TIMEOUT, tx.send(frame)).await;
-                            });
+                            tracing::debug!(error = %err, "LSP write queue full; dropping server-to-client reply");
                         }
                     } else if let Some(req_id) = id.as_u64()
-                        && let Some(tx) = reader_shared.pending.lock().unwrap().remove(&req_id)
+                        && let Some(tx) = reader_shared
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&req_id)
                     {
-                        if let Some(err) = msg.get("error") {
+                        if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
                             let emsg = err["message"]
                                 .as_str()
                                 .map(str::to_string)
@@ -289,7 +302,10 @@ impl LspClient {
                     let parsed = parse_lsp_diagnostics(&params["diagnostics"]);
                     let key = normalize_uri_key(uri);
                     {
-                        let mut guard = reader_shared.diagnostics.lock().unwrap();
+                        let mut guard = reader_shared
+                            .diagnostics
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let next_rev = guard.get(&key).map_or(1, |e| e.revision.saturating_add(1));
                         guard.insert(
                             key,
@@ -302,8 +318,6 @@ impl LspClient {
                     reader_shared.diag_notify.notify_waiters();
                 }
             }
-            // Mark client dead and wake any pending requests/waiters if the server exited.
-            mark_client_dead(&reader_shared, "LSP server exited");
         });
 
         let client = Self {
@@ -377,11 +391,17 @@ impl LspClient {
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.shared
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, tx);
+        {
+            let mut pending = self
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.shared.alive.load(Ordering::Acquire) {
+                bail!("LSP server is no longer running");
+            }
+            pending.insert(id, tx);
+        }
         let _guard = PendingGuard {
             shared: &self.shared,
             id,
@@ -1132,12 +1152,11 @@ pub fn resolve_symbol_position(
     Err("provide `line` (and optional `col`/`symbol`) or `symbol`".into())
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 fn find_symbol_utf16_col(line_text: &str, symbol: &str) -> Option<u32> {
-    let bytes = line_text.as_bytes();
     let mut start = 0usize;
     let mut first_substring: Option<usize> = None;
     while let Some(rel) = line_text[start..].find(symbol) {
@@ -1146,8 +1165,14 @@ fn find_symbol_utf16_col(line_text: &str, symbol: &str) -> Option<u32> {
         if first_substring.is_none() {
             first_substring = Some(abs);
         }
-        let left_ok = abs == 0 || !is_ident_byte(bytes[abs - 1]);
-        let right_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
+        let left_ok = line_text[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c));
+        let right_ok = line_text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c));
         if left_ok && right_ok {
             return Some(line_text[..abs].encode_utf16().count() as u32 + 1);
         }
@@ -1254,10 +1279,20 @@ fn command_in_path(bin: &str) -> bool {
 /// Converts a filesystem path into an RFC 8089 `file://` URI suitable for LSP `DocumentUri`.
 pub fn path_to_file_uri(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let normalized = raw.replace('\\', "/");
+    // Strip Windows verbatim prefixes (`\\?\UNC\server\share` / `\\?\C:\...`) returned by `canonicalize()`.
+    let (is_unc, stripped) = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        (false, rest)
+    } else if let Some(rest) = raw.strip_prefix(r"\\") {
+        (true, rest)
+    } else {
+        (false, raw.as_ref())
+    };
+    let normalized = stripped.replace('\\', "/");
     let mut encoded = String::with_capacity(normalized.len() + 8);
     encoded.push_str("file://");
-    if !normalized.starts_with('/') {
+    if !is_unc && !normalized.starts_with('/') {
         encoded.push('/');
     }
     for byte in normalized.bytes() {
@@ -1275,13 +1310,29 @@ pub fn path_to_file_uri(path: &Path) -> String {
 /// Converts a `file://` URI back into a local [`PathBuf`], decoding `%XX` sequences.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let bytes = rest.as_bytes();
+    // Strip optional query/fragment suffixes.
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    // Split authority and path: accept only empty authority (`file:///...`) or case-insensitive
+    // `localhost` (`file://localhost/...`).
+    let path_part = if rest.starts_with('/') {
+        rest
+    } else {
+        let slash = rest.find('/')?;
+        let authority = &rest[..slash];
+        if authority.eq_ignore_ascii_case("localhost") {
+            &rest[slash..]
+        } else {
+            return None;
+        }
+    };
+    let bytes = path_part.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
             && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
             && let Ok(val) = u8::from_str_radix(hex, 16)
         {
@@ -1297,6 +1348,7 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let path_str = if path_str.len() >= 3
         && path_str.as_bytes()[0] == b'/'
+        && path_str.as_bytes()[1].is_ascii_alphabetic()
         && path_str.as_bytes()[2] == b':'
     {
         path_str[1..].to_string()
@@ -1356,11 +1408,16 @@ fn parse_document_symbols(val: &Value) -> Vec<LspSymbol> {
         let range = item
             .get("range")
             .or_else(|| item.get("location").and_then(|l| l.get("range")))?;
-        let start_line = range["start"]["line"].as_u64().unwrap_or(0) as u32 + 1;
-        let end_line = range["end"]["line"]
-            .as_u64()
-            .unwrap_or(start_line.saturating_sub(1) as u64) as u32
-            + 1;
+        let start_line = u32::try_from(range["start"]["line"].as_u64().unwrap_or(0))
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        let end_line = u32::try_from(
+            range["end"]["line"]
+                .as_u64()
+                .unwrap_or(start_line.saturating_sub(1) as u64),
+        )
+        .unwrap_or(u32::MAX)
+        .saturating_add(1);
         let children = item
             .get("children")
             .and_then(Value::as_array)
@@ -1394,8 +1451,12 @@ fn parse_lsp_locations(val: &Value, canonical_workspace_root: &Path) -> Vec<LspL
             .or_else(|| item.get("targetSelectionRange"))
             .or_else(|| item.get("targetRange"))?;
         let start = &range["start"];
-        let line = start["line"].as_u64().unwrap_or(0) as u32 + 1;
-        let col = start["character"].as_u64().unwrap_or(0) as u32 + 1;
+        let line = u32::try_from(start["line"].as_u64().unwrap_or(0))
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        let col = u32::try_from(start["character"].as_u64().unwrap_or(0))
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
         let path = file_uri_to_path(uri)
             .map(|p| display_rel_path_cached(canonical_workspace_root, &p))
             .unwrap_or_else(|| uri.to_string());
@@ -1459,8 +1520,12 @@ fn parse_lsp_diagnostics(val: &Value) -> Vec<LspDiagnostic> {
                 return None;
             }
             let start = &item["range"]["start"];
-            let line = start["line"].as_u64().unwrap_or(0) as u32 + 1;
-            let col = start["character"].as_u64().unwrap_or(0) as u32 + 1;
+            let line = u32::try_from(start["line"].as_u64().unwrap_or(0))
+                .unwrap_or(u32::MAX)
+                .saturating_add(1);
+            let col = u32::try_from(start["character"].as_u64().unwrap_or(0))
+                .unwrap_or(u32::MAX)
+                .saturating_add(1);
             let severity = item["severity"].as_u64().unwrap_or(1).clamp(1, 4) as u8;
             let code = match item.get("code") {
                 Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
@@ -1543,28 +1608,72 @@ async fn send_lsp_message(writer_tx: &mpsc::Sender<Vec<u8>>, value: &Value) -> a
     }
 }
 
+const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_LSP_HEADERS_PER_FRAME: usize = 64;
+
+async fn read_lsp_header_line<R>(reader: &mut BufReader<R>) -> anyhow::Result<Option<Vec<u8>>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(buf));
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if buf.len().saturating_add(nl) > MAX_LSP_HEADER_LINE_BYTES {
+                bail!("LSP header line exceeded {MAX_LSP_HEADER_LINE_BYTES} bytes");
+            }
+            buf.extend_from_slice(&available[..nl]);
+            reader.consume(nl + 1);
+            return Ok(Some(buf));
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > MAX_LSP_HEADER_LINE_BYTES {
+            bail!("LSP header line exceeded {MAX_LSP_HEADER_LINE_BYTES} bytes");
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
 async fn read_lsp_message<R>(reader: &mut BufReader<R>) -> anyhow::Result<Option<Value>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut content_length: Option<usize> = None;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
+        let Some(raw) = read_lsp_header_line(reader).await? else {
             return Ok(None);
-        }
+        };
+        let line = String::from_utf8_lossy(&raw);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             if content_length.is_some() {
                 break;
             }
+            if header_count > 0 {
+                bail!("LSP header block missing valid Content-Length");
+            }
             continue;
+        }
+        header_count += 1;
+        if header_count > MAX_LSP_HEADERS_PER_FRAME {
+            bail!("LSP frame exceeded {MAX_LSP_HEADERS_PER_FRAME} headers");
         }
         if let Some((key, val)) = trimmed.split_once(':')
             && key.trim().eq_ignore_ascii_case("Content-Length")
         {
-            content_length = val.trim().parse::<usize>().ok();
+            let parsed = val
+                .trim()
+                .parse::<usize>()
+                .context("invalid Content-Length header in LSP frame")?;
+            content_length = Some(parsed);
         }
     }
     let len = content_length.context("missing Content-Length header in LSP frame")?;

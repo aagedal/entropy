@@ -172,7 +172,11 @@ impl HookRunner {
                 continue;
             }
             if hook.command.contains("{{path}}") {
+                let mut seen = std::collections::HashSet::new();
                 for p in paths {
+                    if !seen.insert(p.as_str()) {
+                        continue;
+                    }
                     if let Some(diag) = self
                         .exec_diagnostic_hook(hook, Some(tool_name), Some(p.as_str()), cancel.clone())
                         .await
@@ -315,12 +319,13 @@ pub fn is_lsp_post_edit_mode(configured: Option<&str>) -> bool {
 }
 
 /// Resolves a configured `post_edit_check` shell command, expanding `"auto"` via
-/// [`detect_post_edit_check`] and returning `None` for `"off"`, `"none"`, or `"lsp"`.
+/// [`detect_post_edit_check`] and returning `None` for `"off"`, `"none"`, `"false"`, or `"lsp"`.
 pub fn resolve_post_edit_check(configured: Option<&str>, workspace_root: &Path) -> Option<String> {
     let raw = configured?.trim();
     if raw.is_empty()
         || raw.eq_ignore_ascii_case("off")
         || raw.eq_ignore_ascii_case("none")
+        || raw.eq_ignore_ascii_case("false")
         || raw.eq_ignore_ascii_case("lsp")
     {
         return None;
@@ -353,26 +358,45 @@ fn render_hook_command(hook: &HookConfig, tool_name: Option<&str>, path: Option<
 }
 
 /// Single-pass `{{tool}}` / `{{path}}` substitution so a value containing `{{path}}` or `{{tool}}`
-/// is never re-scanned and cannot break out of shell quoting.
+/// is never re-scanned and cannot break out of shell quoting. Strips redundant surrounding
+/// `'...'` or `"..."` around `{{key}}` so pre-quoted templates cannot cancel shell quoting.
 fn interpolate_hook_template(template: &str, tool: &str, path: &str) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(open) = rest.find("{{") {
-        out.push_str(&rest[..open]);
         let after_open = &rest[open + 2..];
         if let Some(close) = after_open.find("}}") {
             let key = &after_open[..close];
-            match key {
-                "tool" => out.push_str(&crate::tools::shell_single_quote(tool)),
-                "path" => out.push_str(&crate::tools::shell_single_quote(path)),
-                other => {
-                    out.push_str("{{");
-                    out.push_str(other);
-                    out.push_str("}}");
+            let replacement = match key {
+                "tool" => Some(crate::tools::shell_single_quote(tool)),
+                "path" => Some(crate::tools::shell_single_quote(path)),
+                _ => None,
+            };
+            let after_close = &after_open[close + 2..];
+            if let Some(quoted) = replacement {
+                let prefix = &rest[..open];
+                // Strip matching `'{{key}}'` or `"{{key}}"` quotes so `shell_single_quote` isn't
+                // nested inside quotes (which cancels single-quoting or leaves `$(...)` active).
+                let wrapped = (prefix.ends_with('\'') && after_close.starts_with('\''))
+                    || (prefix.ends_with('"') && after_close.starts_with('"'));
+                if wrapped {
+                    out.push_str(&prefix[..prefix.len() - 1]);
+                    out.push_str(&quoted);
+                    rest = &after_close[1..];
+                } else {
+                    out.push_str(prefix);
+                    out.push_str(&quoted);
+                    rest = after_close;
                 }
+            } else {
+                out.push_str(&rest[..open]);
+                out.push_str("{{");
+                out.push_str(key);
+                out.push_str("}}");
+                rest = after_close;
             }
-            rest = &after_open[close + 2..];
         } else {
+            out.push_str(&rest[..open]);
             out.push_str(&rest[open..]);
             return out;
         }

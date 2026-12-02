@@ -49,11 +49,13 @@ jobs:
       - name: Resolve release tag
         id: meta
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.tag }}" ]]; then
-            TAG="${{ inputs.tag }}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
           else
             VER="$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
             TAG="v${VER}"
@@ -64,44 +66,46 @@ jobs:
       - name: Package archive and SHA256 (Unix)
         if: runner.os != 'Windows'
         shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          TARGET="${{ matrix.target }}"
           PKG="entropy-${TAG}-${TARGET}"
           mkdir -p "dist/${PKG}"
           cp "target/${TARGET}/release/entropy" "dist/${PKG}/entropy"
           cp README.md LICENSE "dist/${PKG}/"
           chmod +x "dist/${PKG}/entropy"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-          python -c "
-          import hashlib, pathlib
-          p = pathlib.Path('dist/${PKG}.tar.gz')
+          PKG="${PKG}" python -c '
+          import hashlib, os, pathlib
+          p = pathlib.Path("dist") / f"{os.environ[\"PKG\"]}.tar.gz"
           digest = hashlib.sha256(p.read_bytes()).hexdigest()
-          pathlib.Path('dist/${PKG}.tar.gz.sha256').write_text(f'{digest}  {p.name}\n')
-          "
+          pathlib.Path(f"{p}.sha256").write_text(f"{digest}  {p.name}\n")
+          '
       - name: Package zip and SHA256 (Windows)
         if: runner.os == 'Windows'
         shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          TARGET="${{ matrix.target }}"
           PKG="entropy-${TAG}-${TARGET}"
           mkdir -p "dist/${PKG}"
           cp "target/${TARGET}/release/entropy.exe" "dist/${PKG}/entropy.exe"
           cp README.md LICENSE "dist/${PKG}/"
-          python -c "
-          import hashlib, pathlib, zipfile
-          pkg = pathlib.Path('dist/${PKG}')
-          archive = pathlib.Path('dist/${PKG}.zip')
-          with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-              for f in sorted(pkg.rglob('*')):
+          PKG="${PKG}" python -c '
+          import hashlib, os, pathlib, zipfile
+          pkg = pathlib.Path("dist") / os.environ["PKG"]
+          archive = pathlib.Path("dist") / f"{os.environ[\"PKG\"]}.zip"
+          with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for f in sorted(pkg.rglob("*")):
                   if f.is_file():
-                      zf.write(f, f.relative_to('dist'))
+                      zf.write(f, f.relative_to("dist"))
           digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-          pathlib.Path('dist/${PKG}.zip.sha256').write_text(f'{digest}  {archive.name}\n')
-          "
+          pathlib.Path(f"{archive}.sha256").write_text(f"{digest}  {archive.name}\n")
+          '
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

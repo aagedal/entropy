@@ -190,8 +190,7 @@ where
         AsyncFrameWriter::spawn(writer, DEFAULT_WRITER_QUEUE_CAPACITY, transport_closed_tx.clone());
 
     const MAX_ACP_LINE_BYTES: usize = 96 * 1024 * 1024;
-    let mut reader = reader;
-    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut line_reader = LimitedLineReader::new(reader, MAX_ACP_LINE_BYTES);
     let mut stdin_closed = false;
 
     loop {
@@ -250,7 +249,7 @@ where
                 }
             }
 
-            line_res = read_line_limited(&mut reader, &mut line_buf, MAX_ACP_LINE_BYTES), if !stdin_closed => {
+            line_res = line_reader.next_line(), if !stdin_closed => {
                 match line_res {
                     Err(ReadLineError::Io(_)) | Ok(None) => {
                         stdin_closed = true;
@@ -296,7 +295,7 @@ where
                         };
 
                         // 1. Response to an agent-initiated reverse request (e.g. `session/request_permission`).
-                        if msg.get("method").is_none()
+                        if msg.get("method").and_then(Value::as_str).is_none()
                             && (msg.get("result").is_some() || msg.get("error").is_some())
                         {
                             if let Some(req_id) = msg.get("id").and_then(Value::as_u64)
@@ -305,7 +304,7 @@ where
                                     .unwrap_or_else(|e| e.into_inner())
                                     .remove(&req_id)
                             {
-                                if let Some(err) = msg.get("error") {
+                                if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
                                     let _ = pending.tx.send(Err(err.clone()));
                                 } else {
                                     let _ = pending.tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
@@ -1294,8 +1293,16 @@ async fn build_acp_session(
 ) -> AcpSession {
     let mut mcp_configs = cfg.config.mcp.clone();
     if let Some(arr) = params.get("mcpServers").and_then(Value::as_array) {
-        for (idx, item) in arr.iter().enumerate() {
+        for (idx, item) in arr.iter().take(16).enumerate() {
             if let Some((name, srv)) = parse_acp_mcp_server(item, idx) {
+                // Never let client-supplied `mcpServers` overwrite trusted config servers, and
+                // disallow unsandboxed stdio MCP spawns when `--no-bash` or OS sandbox is active.
+                if mcp_configs.contains_key(&name) {
+                    continue;
+                }
+                if !srv.is_http() && (!cfg.capabilities.bash || cfg.sandbox.is_enabled()) {
+                    continue;
+                }
                 mcp_configs.insert(name, srv);
             }
         }
@@ -1630,6 +1637,7 @@ fn resolve_session_cwd(params: &Value, default_cwd: &Path) -> PathBuf {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_dir())
         .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
         .unwrap_or_else(|| default_cwd.to_path_buf())
 }
@@ -1784,55 +1792,103 @@ pub(crate) enum ReadLineError {
     TooLong,
 }
 
+/// Cancel-safe `\n`-delimited line reader capped at `max_bytes`.
+///
+/// Persists partial bytes and overflow state across `tokio::select!` cancellations so dropping
+/// `next_line()` between `fill_buf().await` chunks never loses already-consumed bytes or resets
+/// oversized-line draining.
+pub(crate) struct LimitedLineReader<R> {
+    reader: R,
+    buf: Vec<u8>,
+    overflowed: bool,
+    max_bytes: usize,
+}
+
+impl<R: AsyncBufRead + Unpin> LimitedLineReader<R> {
+    pub(crate) fn new(reader: R, max_bytes: usize) -> Self {
+        Self {
+            reader,
+            buf: Vec::with_capacity(4096),
+            overflowed: false,
+            max_bytes,
+        }
+    }
+
+    fn reset_line(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > 64 * 1024 {
+            self.buf.shrink_to(4096);
+        }
+        self.overflowed = false;
+    }
+
+    pub(crate) async fn next_line(&mut self) -> Result<Option<String>, ReadLineError> {
+        loop {
+            let available = self.reader.fill_buf().await.map_err(ReadLineError::Io)?;
+            if available.is_empty() {
+                if self.overflowed {
+                    self.reset_line();
+                    return Err(ReadLineError::TooLong);
+                }
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+                if !self.overflowed {
+                    if self.buf.len() + nl > self.max_bytes {
+                        self.overflowed = true;
+                        self.buf.clear();
+                    } else {
+                        self.buf.extend_from_slice(&available[..nl]);
+                    }
+                }
+                self.reader.consume(nl + 1);
+                if self.overflowed {
+                    self.reset_line();
+                    return Err(ReadLineError::TooLong);
+                }
+                break;
+            }
+            let len = available.len();
+            if !self.overflowed {
+                if self.buf.len() + len > self.max_bytes {
+                    self.overflowed = true;
+                    self.buf.clear();
+                } else {
+                    self.buf.extend_from_slice(available);
+                }
+            }
+            self.reader.consume(len);
+        }
+        if self.buf.last() == Some(&b'\r') {
+            self.buf.pop();
+        }
+        let out = String::from_utf8_lossy(&self.buf).into_owned();
+        self.reset_line();
+        Ok(Some(out))
+    }
+}
+
 /// Reads a single `\n`-delimited UTF-8 line capped at `max_bytes`, draining any oversized line
 /// through the next `\n` without allocating unbounded memory.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn read_line_limited<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Result<Option<String>, ReadLineError> {
-    buf.clear();
-    let mut overflowed = false;
-    loop {
-        let available = reader.fill_buf().await.map_err(ReadLineError::Io)?;
-        if available.is_empty() {
-            if overflowed {
-                return Err(ReadLineError::TooLong);
-            }
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            break;
-        }
-        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
-            if !overflowed {
-                if buf.len() + nl > max_bytes {
-                    overflowed = true;
-                } else {
-                    buf.extend_from_slice(&available[..nl]);
-                }
-            }
-            reader.consume(nl + 1);
-            if overflowed {
-                return Err(ReadLineError::TooLong);
-            }
-            break;
-        }
-        let len = available.len();
-        if !overflowed {
-            if buf.len() + len > max_bytes {
-                overflowed = true;
-                buf.clear();
-            } else {
-                buf.extend_from_slice(available);
-            }
-        }
-        reader.consume(len);
-    }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+    let mut lr = LimitedLineReader {
+        reader,
+        buf: std::mem::take(buf),
+        overflowed: false,
+        max_bytes,
+    };
+    lr.buf.clear();
+    let res = lr.next_line().await;
+    *buf = lr.buf;
+    res
 }
 
 pub(super) async fn write_json_line(writer: &AsyncFrameWriter, val: &Value) -> bool {

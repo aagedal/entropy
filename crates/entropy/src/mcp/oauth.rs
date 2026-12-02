@@ -329,9 +329,50 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 // Metadata Discovery (RFC 9728 Protected Resource + RFC 8414 Auth Server)
 // ---------------------------------------------------------------------------
 
+const MAX_OAUTH_RESPONSE_BYTES: usize = 1024 * 1024;
+
+async fn read_bounded_oauth_text(mut resp: reqwest::Response) -> anyhow::Result<String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_OAUTH_RESPONSE_BYTES {
+            bail!(
+                "OAuth HTTP response exceeded {} byte limit",
+                MAX_OAUTH_RESPONSE_BYTES
+            );
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn is_loopback_host(host: &str) -> bool {
-    let lower = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
-    matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1")
+    let lower = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    lower
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        })
 }
 
 pub(crate) fn url_is_loopback(raw: &str) -> bool {
@@ -342,8 +383,8 @@ pub(crate) fn url_is_loopback(raw: &str) -> bool {
 }
 
 /// Validates an OAuth endpoint/metadata URL: requires `https://`, permitting `http://` only for
-/// loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) when `allow_loopback_http` is true, and
-/// rejecting control characters.
+/// loopback hosts when `allow_loopback_http` is true, rejecting userinfo/fragments/control chars,
+/// and blocking private/metadata/link-local IP literals. Returns the normalized URL string.
 pub(crate) fn validate_oauth_endpoint_url_scoped(
     raw: &str,
     label: &str,
@@ -355,9 +396,27 @@ pub(crate) fn validate_oauth_endpoint_url_scoped(
     }
     let parsed = reqwest::Url::parse(trimmed)
         .with_context(|| format!("invalid OAuth {label} URL `{trimmed}`"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("refused OAuth {label} URL containing userinfo credentials");
+    }
+    if parsed.fragment().is_some() {
+        bail!("refused OAuth {label} URL containing `#fragment`");
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("OAuth {label} URL missing host"))?;
+    let host_unbracketed = host.trim_matches(['[', ']']);
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+        let is_loop = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+        if crate::tools::is_blocked_ip(ip) && !(allow_loopback_http && is_loop) {
+            bail!("refused OAuth {label} URL targeting blocked/private IP `{ip}`");
+        }
+    }
     match parsed.scheme() {
         "https" => {
             if !allow_loopback_http && is_loopback_host(host) {
@@ -371,7 +430,7 @@ pub(crate) fn validate_oauth_endpoint_url_scoped(
             );
         }
     }
-    Ok(trimmed.to_string())
+    Ok(parsed.to_string())
 }
 
 /// Validates an OAuth endpoint/metadata URL: requires `https://`, permitting `http://` only for
@@ -662,7 +721,8 @@ async fn fetch_json_best_effort(http: &reqwest::Client, url: &str) -> Option<Val
     if !resp.status().is_success() {
         return None;
     }
-    resp.json::<Value>().await.ok()
+    let body = read_bounded_oauth_text(resp).await.ok()?;
+    serde_json::from_str::<Value>(&body).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -713,7 +773,7 @@ pub async fn register_oauth_client(
         .await
         .with_context(|| format!("OAuth Dynamic Client Registration POST {registration_endpoint}"))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
     if !status.is_success() {
         bail!(
             "OAuth Dynamic Client Registration at {registration_endpoint} failed with HTTP {}: {}",
@@ -749,7 +809,13 @@ pub async fn refresh_oauth_token(
     http: &reqwest::Client,
     existing: &McpOAuthTokenRecord,
 ) -> anyhow::Result<McpOAuthTokenRecord> {
-    let token_url = validate_oauth_endpoint_url(&existing.token_url, "token_endpoint")?;
+    let allow_loopback = existing
+        .resource
+        .as_deref()
+        .map(url_is_loopback)
+        .unwrap_or(true);
+    let token_url =
+        validate_oauth_endpoint_url_scoped(&existing.token_url, "token_endpoint", allow_loopback)?;
     let refresh_token = existing
         .refresh_token
         .as_deref()
@@ -786,7 +852,7 @@ pub async fn refresh_oauth_token(
         .await
         .with_context(|| format!("refreshing OAuth token at {token_url}"))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
     if !status.is_success() {
         bail!(
             "OAuth token refresh failed with HTTP {}: {}",
@@ -870,7 +936,13 @@ pub async fn load_or_refresh_stored_token(
         return Ok(None);
     }
     let refreshed = refresh_oauth_token(http, &existing).await?;
-    let _ = McpTokenStore::upsert_and_save(store_path, server_url, refreshed.clone());
+    if let Err(err) = McpTokenStore::upsert_and_save(store_path, server_url, refreshed.clone()) {
+        tracing::warn!(
+            server_url = %server_url,
+            error = %err,
+            "failed to persist refreshed MCP OAuth token"
+        );
+    }
     Ok(Some(refreshed))
 }
 
@@ -946,6 +1018,11 @@ pub async fn authorize_mcp_oauth(
         .timeout(DISCOVERY_TIMEOUT)
         .redirect(redirect_policy)
         .build()?;
+    // Never follow redirects when POSTing DCR payloads or OAuth code/client_secret credentials.
+    let no_redirect_http = reqwest::Client::builder()
+        .timeout(DISCOVERY_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
 
     let oauth_cfg = cfg.oauth.as_ref();
 
@@ -980,7 +1057,8 @@ pub async fn authorize_mcp_oauth(
                      does not advertise a `registration_endpoint` for Dynamic Client Registration"
                 )
             })?;
-            let registered = register_oauth_client(&http, reg_ep, &redirect_uri).await?;
+            let registered =
+                register_oauth_client(&no_redirect_http, reg_ep, &redirect_uri).await?;
             (registered.client_id, registered.client_secret)
         }
     };
@@ -1035,7 +1113,7 @@ pub async fn authorize_mcp_oauth(
         form.push(("client_secret", secret.clone()));
     }
 
-    let resp = http
+    let resp = no_redirect_http
         .post(&metadata.token_endpoint)
         .header("Accept", "application/json")
         .form(&form)
@@ -1044,7 +1122,7 @@ pub async fn authorize_mcp_oauth(
         .await
         .with_context(|| format!("exchanging OAuth code at {}", metadata.token_endpoint))?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
     if !status.is_success() {
         bail!(
             "OAuth token exchange failed with HTTP {}: {}",
@@ -1113,16 +1191,32 @@ async fn receive_loopback_callback(
             .await
             .map_err(|_| anyhow::anyhow!("timed out waiting for OAuth callback in browser"))??;
 
-        let mut buf = [0u8; 8192];
-        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(0);
-        if n == 0 {
+        // Read up to 32 KiB until the end of the HTTP request line/headers so fragmented TCP
+        // segments or large browser cookies do not truncate the OAuth `code`/`state` query.
+        let mut raw_req = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 4096];
+        let read_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while raw_req.len() < 32 * 1024 {
+            let rem = read_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(rem, stream.read(&mut chunk)).await {
+                Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => {
+                    raw_req.extend_from_slice(&chunk[..n]);
+                    if raw_req.windows(4).any(|w| w == b"\r\n\r\n")
+                        || raw_req.windows(2).any(|w| w == b"\r\n")
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        if raw_req.is_empty() {
             continue;
         }
-        let req = String::from_utf8_lossy(&buf[..n]);
+        let req = String::from_utf8_lossy(&raw_req);
         let request_line = req.lines().next().unwrap_or("");
         let mut req_parts = request_line.split_whitespace();
         let method = req_parts.next().unwrap_or("");
@@ -1132,9 +1226,13 @@ async fn receive_loopback_callback(
         // Ignore non-GET or stray browser probes (favicon, apple-touch-icon, etc.) without
         // consuming the callback listener.
         if !method.eq_ignore_ascii_case("GET") || path != "/callback" {
-            let _ = stream
-                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+            )
+            .await;
             continue;
         }
 
@@ -1143,7 +1241,7 @@ async fn receive_loopback_callback(
         // Always validate CSRF `state` BEFORE inspecting `error` or `code`, and keep listening on
         // mismatch so an unrelated browser tab cannot abort an in-progress login.
         let got_state = params.get("state").map(String::as_str).unwrap_or("");
-        if got_state != expected_state {
+        if !constant_time_eq(got_state.as_bytes(), expected_state.as_bytes()) {
             let _ = write_http_html(
                 &mut stream,
                 "400 Bad Request",
@@ -1193,11 +1291,15 @@ async fn write_http_html(
     html: &str,
 ) -> std::io::Result<()> {
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
         html.len()
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        stream.write_all(resp.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await;
+    Ok(())
 }
 
 fn open_url_in_browser(url: &str) {
@@ -1237,21 +1339,30 @@ fn open_url_in_browser(url: &str) {
 // ---------------------------------------------------------------------------
 
 fn split_url_origin_and_path(url: &str) -> Option<(String, String)> {
-    let scheme_end = url.find("://")?;
-    let after_scheme = &url[scheme_end + 3..];
-    let (host, path) = match after_scheme.find('/') {
-        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
-        None => (after_scheme, ""),
-    };
-    if host.is_empty() {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
         return None;
     }
-    let origin = format!("{}://{host}", &url[..scheme_end]);
-    let clean_path = path.split('?').next().unwrap_or(path).to_string();
+    let path = parsed.path().to_string();
+    let clean_path = if path == "/" && !url.ends_with('/') {
+        String::new()
+    } else {
+        path
+    };
     Some((origin, clean_path))
 }
 
 fn build_url_with_query(base: &str, params: &[(&str, String)]) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(base) {
+        {
+            let mut pairs = parsed.query_pairs_mut();
+            for (k, v) in params {
+                pairs.append_pair(k, v);
+            }
+        }
+        return parsed.to_string();
+    }
     let mut out = base.to_string();
     let mut sep = if base.contains('?') { '&' } else { '?' };
     for (k, v) in params {

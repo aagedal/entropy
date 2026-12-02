@@ -96,15 +96,58 @@ impl TurnCheckpoint {
         self.restore_with_redo().map(|(report, _)| report)
     }
 
+    /// Restores every file recorded in this checkpoint to its pre-turn state, strictly confining
+    /// writes and deletions to `allowed_roots` and rejecting symlinked ancestor directories.
+    pub fn restore_in(&self, allowed_roots: &[PathBuf]) -> anyhow::Result<RestoreReport> {
+        self.restore_with_redo_in(allowed_roots)
+            .map(|(report, _)| report)
+    }
+
     /// Restores every file recorded in this checkpoint to its pre-turn state AND returns an
     /// inverse [`TurnCheckpoint`] capturing the pre-restore on-disk state so the operation can be
     /// re-applied with `/redo`.
     pub fn restore_with_redo(&self) -> anyhow::Result<(RestoreReport, TurnCheckpoint)> {
+        self.restore_with_redo_inner(None)
+    }
+
+    /// Workspace-contained variant of [`Self::restore_with_redo`]: rejects any checkpoint path
+    /// escaping `allowed_roots` or traversing a symlink inside an allowed root.
+    pub fn restore_with_redo_in(
+        &self,
+        allowed_roots: &[PathBuf],
+    ) -> anyhow::Result<(RestoreReport, TurnCheckpoint)> {
+        self.restore_with_redo_inner(Some(allowed_roots))
+    }
+
+    fn restore_with_redo_inner(
+        &self,
+        allowed_roots: Option<&[PathBuf]>,
+    ) -> anyhow::Result<(RestoreReport, TurnCheckpoint)> {
+        let canon_roots: Option<Vec<PathBuf>> = match allowed_roots {
+            Some(roots) => {
+                let mut out = Vec::with_capacity(roots.len());
+                for r in roots {
+                    out.push(std::fs::canonicalize(r).map_err(|e| {
+                        anyhow::anyhow!("cannot resolve allowed checkpoint root `{}`: {e}", r.display())
+                    })?);
+                }
+                Some(out)
+            }
+            None => None,
+        };
+
         let mut redo_files = BTreeMap::new();
         let mut oversized_paths = BTreeSet::new();
         for path in self.files.keys() {
+            validate_checkpoint_target(path, canon_roots.as_deref())?;
             let current = match std::fs::symlink_metadata(path) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    anyhow::bail!(
+                        "cannot inspect checkpoint target `{}`: {err}",
+                        path.display()
+                    );
+                }
                 Ok(meta) if meta.file_type().is_symlink() => {
                     anyhow::bail!(
                         "refusing to restore checkpoint over symlink `{}`",
@@ -118,7 +161,12 @@ impl TurnCheckpoint {
                     oversized_paths.insert(path.clone());
                     continue;
                 }
-                _ => continue,
+                Ok(_) => {
+                    anyhow::bail!(
+                        "refusing to restore checkpoint over non-regular path `{}`",
+                        path.display()
+                    );
+                }
             };
             redo_files.insert(path.clone(), current);
         }
@@ -134,6 +182,7 @@ impl TurnCheckpoint {
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
+                    validate_checkpoint_target(path, canon_roots.as_deref())?;
                     if let Ok(meta) = std::fs::symlink_metadata(path)
                         && meta.file_type().is_symlink()
                     {
@@ -162,6 +211,71 @@ impl TurnCheckpoint {
         };
         Ok((report, redo))
     }
+}
+
+fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> anyhow::Result<()> {
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        anyhow::bail!(
+            "refusing to restore checkpoint path containing `..`: `{}`",
+            path.display()
+        );
+    }
+    // Check immediate existing parent is not a symlink (and when `canon_roots` is provided,
+    // verify the resolved nearest existing ancestor is inside an allowed root and walk every
+    // component below that root to ensure no intermediate directory was swapped for a symlink).
+    if let Some(roots) = canon_roots {
+        let mut ancestor = path.parent().unwrap_or(path).to_path_buf();
+        while !ancestor.exists() {
+            if !ancestor.pop() {
+                break;
+            }
+        }
+        let canon_ancestor = std::fs::canonicalize(&ancestor).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot resolve ancestor for checkpoint path `{}`: {e}",
+                path.display()
+            )
+        })?;
+        let Some(matched_root) = roots.iter().find(|r| canon_ancestor.starts_with(r)) else {
+            anyhow::bail!(
+                "refusing to restore checkpoint path `{}` outside workspace",
+                path.display()
+            );
+        };
+        // Walk every component of `path` below `matched_root` (checking both raw and canonical
+        // prefixes) so a symlinked subdirectory like `src/sub -> /etc` is caught immediately.
+        if let Ok(rel) = path.strip_prefix(matched_root) {
+            let mut cur = matched_root.clone();
+            for comp in rel.components() {
+                cur.push(comp);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    anyhow::bail!(
+                        "refusing to restore checkpoint through symlink `{}`",
+                        cur.display()
+                    );
+                }
+            }
+        } else if let Some(parent) = path.parent()
+            && let Ok(meta) = std::fs::symlink_metadata(parent)
+            && meta.file_type().is_symlink()
+        {
+            anyhow::bail!(
+                "refusing to restore checkpoint through symlinked parent `{}`",
+                parent.display()
+            );
+        }
+    } else if let Some(parent) = path.parent()
+        && let Ok(meta) = std::fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!(
+            "refusing to restore checkpoint through symlinked parent `{}`",
+            parent.display()
+        );
+    }
+    Ok(())
 }
 
 /// Thread-safe recorder attached to a [`crate::tools::Workspace`] for the duration of a turn.
