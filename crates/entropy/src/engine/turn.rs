@@ -228,22 +228,25 @@ pub async fn run_turn(
         drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
 
         // Build active request history and apply Stage 1 KV-cache-friendly pruning epochs FIRST
-        // so already-pruned tool outputs are never double-counted toward Stage 2 compaction.
+        // using the same TokenCalibrator as Stage 2 so compaction never bypasses pruning.
         let mut active = context::active_messages_for_wire(chat, wire);
-        let prune_report = context::apply_pruning_epoch(
+        let (prune_report, mut raw_sent_est) = context::apply_pruning_epoch_with_calibrator(
             &system,
             &mut active,
             &tools,
             &budget,
             &mut chat.prune_state,
+            Some(&calibrator),
         );
         if prune_report.epoch_triggered {
             // A fresh pruning epoch shrank the outgoing prompt; discard the stale pre-prune server total
             // and invalidate cached read-dedup ranges so pruned files can always be re-read in full.
             last_reported_prompt_tokens = None;
             cfg.workspace.clear_read_cache();
-            if !sessions.is_deleted(&chat.id) {
-                let _ = cfg.store.save(chat);
+            if !sessions.is_deleted(&chat.id)
+                && let Err(err) = cfg.store.save(chat)
+            {
+                tracing::warn!(chat = %chat.id, error = %err, "failed saving chat after pruning");
             }
             tracing::debug!(
                 chat = %chat.id,
@@ -254,7 +257,6 @@ pub async fn run_turn(
         }
 
         // Stage 2: only auto-compact if context STILL crosses the compaction threshold after Stage 1 pruning.
-        let mut raw_sent_est = context::estimate_request_tokens(&system, &active, &tools);
         let mut est_now = calibrator.adjust(raw_sent_est);
         let effective_used = last_reported_prompt_tokens.map_or(est_now, |r| r.max(est_now));
 
@@ -265,29 +267,38 @@ pub async fn run_turn(
                 r = run_compaction_summary_with_plan(&client, &cfg.endpoint, chat, &plan, None) => r,
                 _ = stopped.wait_for(|s| *s) => return Ok(()),
             };
-            if let Ok(summary) = compact_res {
-                chat.set_compaction_with_files(
-                    plan.split_index,
-                    summary,
-                    plan.read_files,
-                    plan.modified_files,
-                );
-                cfg.workspace.clear_read_cache();
-                if !sessions.is_deleted(&chat.id) {
-                    cfg.store.save(chat)?;
+            let summary = match compact_res {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!(
+                        chat = %chat.id,
+                        error = %err,
+                        "Stage 2 compaction LLM call failed; falling back to extractive summary"
+                    );
+                    context::fallback_extractive_summary(chat, plan.split_index)
                 }
-                active = context::active_messages_for_wire(chat, wire);
-                raw_sent_est = context::estimate_request_tokens(&system, &active, &tools);
-                est_now = calibrator.adjust(raw_sent_est);
-                sink.emit(HarnessEvent::Notice {
-                    chat: chat.id.clone(),
-                    text: format!(
-                        "Compacted earlier turns to keep context lean (~{}k → ~{}k tokens).",
-                        effective_used.div_ceil(1_000),
-                        est_now.div_ceil(1_000)
-                    ),
-                });
+            };
+            chat.set_compaction_with_files(
+                plan.split_index,
+                summary,
+                plan.read_files,
+                plan.modified_files,
+            );
+            cfg.workspace.clear_read_cache();
+            if !sessions.is_deleted(&chat.id) {
+                cfg.store.save(chat)?;
             }
+            active = context::active_messages_for_wire(chat, wire);
+            raw_sent_est = context::estimate_request_tokens(&system, &active, &tools);
+            est_now = calibrator.adjust(raw_sent_est);
+            sink.emit(HarnessEvent::Notice {
+                chat: chat.id.clone(),
+                text: format!(
+                    "Compacted earlier turns to keep context lean (~{}k → ~{}k tokens).",
+                    effective_used.div_ceil(1_000),
+                    est_now.div_ceil(1_000)
+                ),
+            });
         }
 
         sink.emit(HarnessEvent::Usage {
@@ -460,7 +471,20 @@ pub async fn run_turn(
 
         if let Some(usage) = reply.usage {
             calibrator.record(raw_sent_est, usage.prompt_tokens);
-            last_reported_prompt_tokens = Some(usage.total_tokens);
+            // Exclude stripped reasoning tokens from the carried-forward context estimate so a
+            // long thinking block dropped by `for_model_with_wire` never triggers premature compaction.
+            let keeps_signed_thinking = matches!(
+                wire,
+                crate::WireProtocol::AnthropicMessages | crate::WireProtocol::GoogleGenAi
+            ) && (reply.reasoning_signature.as_deref().is_some_and(|s| !s.is_empty())
+                || !reply.reasoning_blocks.is_empty());
+            let stripped_reasoning_est = if reply.reasoning.is_empty() || keeps_signed_thinking {
+                0
+            } else {
+                (reply.reasoning.len() as u64).div_ceil(4)
+            };
+            let carried_completion = usage.completion_tokens.saturating_sub(stripped_reasoning_est);
+            last_reported_prompt_tokens = Some(usage.prompt_tokens.saturating_add(carried_completion));
             turn_prompt_tokens = turn_prompt_tokens.saturating_add(usage.prompt_tokens);
             turn_completion_tokens = turn_completion_tokens.saturating_add(usage.completion_tokens);
             turn_cached_tokens = turn_cached_tokens.saturating_add(usage.cached_tokens);
@@ -483,16 +507,24 @@ pub async fn run_turn(
         if !reply.reasoning.is_empty() {
             message["reasoning"] = json!(reply.reasoning);
         }
+        let wire_tag = match wire {
+            crate::WireProtocol::AnthropicMessages => "anthropic-messages",
+            crate::WireProtocol::GoogleGenAi => "google-genai",
+            crate::WireProtocol::OpenAiResponses => "openai-responses",
+            crate::WireProtocol::OpenAiCompletions => "openai-completions",
+        };
+        let mut tagged_wire = false;
         if let Some(sig) = &reply.reasoning_signature
             && !sig.is_empty()
         {
             message["reasoning_signature"] = json!(sig);
-            let wire_tag = match wire {
-                crate::WireProtocol::AnthropicMessages => "anthropic-messages",
-                crate::WireProtocol::GoogleGenAi => "google-genai",
-                crate::WireProtocol::OpenAiResponses => "openai-responses",
-                crate::WireProtocol::OpenAiCompletions => "openai-completions",
-            };
+            tagged_wire = true;
+        }
+        if !reply.reasoning_blocks.is_empty() {
+            message["reasoning_blocks"] = Value::Array(reply.reasoning_blocks.clone());
+            tagged_wire = true;
+        }
+        if tagged_wire {
             message["reasoning_signature_wire"] = json!(wire_tag);
         }
         if !reply.calls.is_empty() {
@@ -699,19 +731,17 @@ pub async fn run_turn(
                     pending_edited_paths.clear();
                 }
                 let skipped_count = total_calls - idx;
-                for skipped_call in &reply.calls[idx..] {
-                    append_and_save(
-                        sessions,
-                        sink.as_ref(),
-                        &cfg.store,
-                        chat,
+                let skipped_msgs: Vec<Value> = reply.calls[idx..]
+                    .iter()
+                    .map(|skipped_call| {
                         json!({
                             "role": "tool",
                             "tool_call_id": skipped_call.id,
                             "content": SKIPPED_STEERED
-                        }),
-                    )?;
-                }
+                        })
+                    })
+                    .collect();
+                append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, skipped_msgs)?;
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
                     text: format!(
@@ -748,6 +778,7 @@ pub async fn run_turn(
                         }
                     });
                     let results = join_all(futs).await;
+                    let mut batch_msgs = Vec::with_capacity(slice.len());
                     for (call, mut result) in slice.iter().zip(results) {
                         if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
                             crate::attachments::append_tool_result_note(
@@ -759,14 +790,9 @@ pub async fn run_turn(
                                 text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
                             });
                         }
-                        append_and_save(
-                            sessions,
-                            sink.as_ref(),
-                            &cfg.store,
-                            chat,
-                            crate::attachments::build_tool_message(&call.id, &result),
-                        )?;
+                        batch_msgs.push(crate::attachments::build_tool_message(&call.id, &result));
                     }
+                    append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, batch_msgs)?;
                     idx = run_end;
                     continue;
                 }
@@ -832,6 +858,7 @@ pub async fn run_turn(
                         }
                     });
                     let results = join_all(futs).await;
+                    let mut batch_msgs = Vec::with_capacity(slice.len());
                     for (call, mut result) in slice.iter().zip(results) {
                         if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
                             crate::attachments::append_tool_result_note(
@@ -843,14 +870,9 @@ pub async fn run_turn(
                                 text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
                             });
                         }
-                        append_and_save(
-                            sessions,
-                            sink.as_ref(),
-                            &cfg.store,
-                            chat,
-                            crate::attachments::build_tool_message(&call.id, &result),
-                        )?;
+                        batch_msgs.push(crate::attachments::build_tool_message(&call.id, &result));
                     }
+                    append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, batch_msgs)?;
                     idx = run_end;
                     continue;
                 }
@@ -1225,10 +1247,13 @@ fn drain_messages(
     chat: &mut Chat,
     rx: &mut mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<usize> {
-    let mut count = 0;
+    let mut batch = Vec::new();
     while let Ok(msg) = rx.try_recv() {
-        append_and_save(sessions, sink, store, chat, msg)?;
-        count += 1;
+        batch.push(msg);
+    }
+    let count = batch.len();
+    if count > 0 {
+        append_batch_and_save(sessions, sink, store, chat, batch)?;
     }
     Ok(count)
 }
@@ -1248,6 +1273,26 @@ fn append_and_save(
         message: message.clone(),
     });
     chat.messages.push(message);
+    store.save(chat)
+}
+
+fn append_batch_and_save(
+    sessions: &SessionManager,
+    sink: &dyn EventSink,
+    store: &ChatStore,
+    chat: &mut Chat,
+    messages: Vec<Value>,
+) -> anyhow::Result<()> {
+    if messages.is_empty() || sessions.is_deleted(&chat.id) {
+        return Ok(());
+    }
+    for message in messages {
+        sink.emit(HarnessEvent::Message {
+            chat: chat.id.clone(),
+            message: message.clone(),
+        });
+        chat.messages.push(message);
+    }
     store.save(chat)
 }
 

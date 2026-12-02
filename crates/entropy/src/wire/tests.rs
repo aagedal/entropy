@@ -860,3 +860,71 @@ async fn local_slot_rejection_downgrades_and_remembers_per_endpoint() {
     assert_eq!(bodies[2]["cache_prompt"], json!(true));
     assert!(bodies[2].get("id_slot").is_none());
 }
+
+#[test]
+fn anthropic_multi_block_thinking_preserves_distinct_signatures_and_redacted_blocks() {
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut state = AnthropicStreamState::default();
+
+    let events = [
+        br#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#.as_slice(),
+        br#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"first thought"}}"#,
+        br#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_1"}}"#,
+        br#"data: {"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque_blob"}}"#,
+        br#"data: {"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        br#"data: {"type":"content_block_delta","index":2,"delta":{"type":"thinking_delta","thinking":"second thought"}}"#,
+        br#"data: {"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"sig_2"}}"#,
+        br#"data: {"type":"content_block_start","index":3,"content_block":{"type":"text","text":"final answer"}}"#,
+    ];
+    for ev in events {
+        consume_anthropic_sse(ev, &mut reply, &mut calls, &mut state).unwrap();
+    }
+
+    assert_eq!(reply.reasoning_signature.as_deref(), Some("sig_1"));
+    assert_eq!(reply.reasoning_blocks.len(), 3);
+    assert_eq!(reply.reasoning_blocks[0]["thinking"], json!("first thought"));
+    assert_eq!(reply.reasoning_blocks[0]["signature"], json!("sig_1"));
+    assert_eq!(reply.reasoning_blocks[1]["type"], json!("redacted_thinking"));
+    assert_eq!(reply.reasoning_blocks[1]["data"], json!("opaque_blob"));
+    assert_eq!(reply.reasoning_blocks[2]["thinking"], json!("second thought"));
+    assert_eq!(reply.reasoning_blocks[2]["signature"], json!("sig_2"));
+
+    // Round-trip through `build_anthropic_request` preserves every block separately.
+    let history = vec![
+        json!({ "role": "user", "content": "hi" }),
+        json!({
+            "role": "assistant",
+            "content": reply.content,
+            "reasoning": reply.reasoning,
+            "reasoning_signature": reply.reasoning_signature,
+            "reasoning_blocks": reply.reasoning_blocks,
+            "reasoning_signature_wire": "anthropic-messages",
+        }),
+        json!({ "role": "user", "content": "continue" }),
+    ];
+    let body = build_anthropic_request("claude-sonnet-4-5", "sys", &history, &[], true, 4096);
+    let assistant_blocks = body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(assistant_blocks.len(), 4);
+    assert_eq!(assistant_blocks[0]["signature"], json!("sig_1"));
+    assert_eq!(assistant_blocks[1]["type"], json!("redacted_thinking"));
+    assert_eq!(assistant_blocks[2]["signature"], json!("sig_2"));
+    assert_eq!(assistant_blocks[3]["text"], json!("final answer"));
+}
+
+#[test]
+fn openai_sse_reused_index_zero_with_new_id_allocates_distinct_tool_calls() {
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let ev1 = br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}]}}]}"#;
+    let ev2 = br#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b","function":{"name":"read","arguments":"{\"path\":\"b.rs\"}"}}]}}]}"#;
+    crate::engine::consume_sse_event(ev1, &mut reply, &mut calls).unwrap();
+    crate::engine::consume_sse_event(ev2, &mut reply, &mut calls).unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].id, "call_a");
+    assert_eq!(calls[0].name, "read");
+    assert_eq!(calls[0].arguments, r#"{"path":"a.rs"}"#);
+    assert_eq!(calls[1].id, "call_b");
+    assert_eq!(calls[1].name, "read");
+    assert_eq!(calls[1].arguments, r#"{"path":"b.rs"}"#);
+}

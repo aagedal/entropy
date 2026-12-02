@@ -11,7 +11,6 @@ use entropy::{
     EntropyConfig, ModelEndpoint, ModelInfo, ReasoningEffort, WireProtocol, endpoint_url,
     find_provider_by_url, find_provider_preset, infer_context_window, models,
 };
-use tokio::sync::mpsc;
 
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 65_536;
 
@@ -90,7 +89,9 @@ impl ConnectionSpec {
                         .filter(|s| !s.trim().is_empty())
                 })
                 .or_else(|| same_configured_host.then(|| config.api_key.clone()).flatten());
-            let model = cli_model.or_else(|| same_configured_host.then(|| config.model.clone()).flatten());
+            let model = cli_model
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| same_configured_host.then(|| config.model.clone()).flatten());
             return Self {
                 profile: None,
                 provider: preset.map(|p| p.id.to_string()),
@@ -120,6 +121,9 @@ impl ConnectionSpec {
             .api_key_env
             .or_else(|| preset_from_url.and_then(|p| p.api_key_env.map(str::to_string)));
 
+        let wire = resolved
+            .wire
+            .or_else(|| preset_from_url.map(|p| p.wire));
         let api_key = cli_api_key
             .filter(|s| !s.trim().is_empty())
             .or(resolved.api_key)
@@ -130,8 +134,15 @@ impl ConnectionSpec {
                     .filter(|s| !s.trim().is_empty())
             })
             .or_else(|| {
-                // Only fall back to OPENAI_API_KEY if we're connecting to a configured URL (not local auto-discovery).
-                if url.is_some() && api_key_env.is_none() {
+                // Only fall back to OPENAI_API_KEY for non-local, non-Anthropic/Gemini configured URLs
+                // so we never leak OPENAI_API_KEY to local servers (or shadow Agent Superviser auth).
+                let allow_openai_env = url.as_deref().is_some_and(|u| !is_local_url(u))
+                    && api_key_env.is_none()
+                    && !matches!(
+                        wire,
+                        Some(WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi)
+                    );
+                if allow_openai_env {
                     std::env::var("OPENAI_API_KEY")
                         .ok()
                         .filter(|s| !s.trim().is_empty())
@@ -150,9 +161,7 @@ impl ConnectionSpec {
             provider: resolved
                 .provider
                 .or_else(|| preset_from_url.map(|p| p.id.to_string())),
-            wire: resolved
-                .wire
-                .or_else(|| preset_from_url.map(|p| p.wire)),
+            wire,
             label: resolved
                 .label
                 .or_else(|| preset_from_url.map(|p| p.label.to_string())),
@@ -372,7 +381,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             .api_key
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
-                if base_url.contains("127.0.0.1:8787") || base_url.contains("localhost:8787") {
+                if is_local_superviser_url(&base_url) {
                     read_superviser_local_key()
                 } else {
                     None
@@ -457,24 +466,24 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
     ];
 
     let total = candidates.len();
-    let (tx, mut rx) = mpsc::unbounded_channel::<(usize, anyhow::Result<Vec<ModelInfo>>)>();
+    let mut probes: tokio::task::JoinSet<(usize, anyhow::Result<Vec<ModelInfo>>)> =
+        tokio::task::JoinSet::new();
     for (idx, (_, base, key, _)) in candidates.iter().enumerate() {
-        let tx = tx.clone();
         let base = (*base).to_string();
         let key = key.clone();
-        tokio::spawn(async move {
+        probes.spawn(async move {
             let res = models::fetch_models_with_timeout(&base, &key, probe_timeout).await;
-            let _ = tx.send((idx, res));
+            (idx, res)
         });
     }
-    drop(tx);
 
     let mut settled: Vec<Option<anyhow::Result<Vec<ModelInfo>>>> = (0..total).map(|_| None).collect();
-    let mut received = 0usize;
 
-    while let Some((idx, res)) = rx.recv().await {
+    while let Some(joined) = probes.join_next().await {
+        let Ok((idx, res)) = joined else {
+            continue;
+        };
         settled[idx] = Some(res);
-        received += 1;
 
         // Check if the highest-priority prefix has a winner with at least one model!
         let mut winner: Option<usize> = None;
@@ -489,6 +498,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             }
         }
         if let Some(i) = winner {
+            probes.abort_all();
             let (prov_id, base, key, label) = &candidates[i];
             let found = settled[i].take().unwrap().unwrap();
             let picked = pick_model(spec.model.as_deref(), &found);
@@ -518,9 +528,6 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 connecting: false,
                 startup_warning: None,
             };
-        }
-        if received >= total {
-            break;
         }
     }
 
@@ -689,6 +696,25 @@ fn pick_model(requested: Option<&str>, available: &[ModelInfo]) -> String {
         .first()
         .map(|m| m.id.clone())
         .unwrap_or_default()
+}
+
+/// Returns `true` only when `base_url`'s actual authority (scheme + host + port) points to a
+/// local Agent Superviser listener (`127.0.0.1:8787`, `localhost:8787`, or `[::1]:8787`),
+/// preventing substring spoofing such as `https://evil.example/127.0.0.1:8787/v1`.
+fn is_local_superviser_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let after_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    host_port.eq_ignore_ascii_case("127.0.0.1:8787")
+        || host_port.eq_ignore_ascii_case("localhost:8787")
+        || host_port.eq_ignore_ascii_case("[::1]:8787")
 }
 
 /// Opportunistically reads Agent Superviser's local API key file if present on this machine.

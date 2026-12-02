@@ -205,8 +205,7 @@ impl ChatStore {
             chat.title = title(&first);
         }
         let dir = self.folder(&chat.project)?;
-        ensure_private_dir(&dir)?;
-        write_private(&dir.join(format!("{}.json", chat.id)), serde_json::to_string(chat)?.as_bytes())?;
+        write_private_json(&dir.join(format!("{}.json", chat.id)), chat)?;
         Ok(())
     }
 
@@ -224,8 +223,8 @@ impl ChatStore {
             .flatten()
             .filter(|e| is_chat_json_path(&e.path()))
             .filter_map(|e| {
-                let raw = std::fs::read_to_string(e.path()).ok()?;
-                serde_json::from_str::<ChatListHeader>(&raw).ok()
+                let file = std::fs::File::open(e.path()).ok()?;
+                serde_json::from_reader::<_, ChatListHeader>(std::io::BufReader::new(file)).ok()
             })
             .filter(|c| c.subagent.is_none())
             .map(|c| ChatSummary {
@@ -380,7 +379,15 @@ impl ChatStore {
             .flatten()
             .flatten()
             .filter(|e| is_chat_json_path(&e.path()))
-            .filter_map(|e| serde_json::from_str::<Chat>(&std::fs::read_to_string(e.path()).ok()?).ok())
+            .filter_map(|e| {
+                let raw = std::fs::read_to_string(e.path()).ok()?;
+                // Fast pre-filter: skip full JSON deserialization for unrelated top-level chats
+                // (which may contain multi-MB transcripts/images).
+                if !raw.contains("\"subagent\"") || !raw.contains(parent_chat) {
+                    return None;
+                }
+                serde_json::from_str::<Chat>(&raw).ok()
+            })
             .filter(|c| {
                 c.subagent
                     .as_ref()
@@ -454,8 +461,7 @@ impl ChatStore {
         }
         let start = checkpoints.len().saturating_sub(MAX_PERSISTED_CHECKPOINTS);
         let slice = &checkpoints[start..];
-        ensure_private_dir(&dir)?;
-        write_private(&path, serde_json::to_string(slice)?.as_bytes())?;
+        write_private_json(&path, slice)?;
         Ok(())
     }
 
@@ -473,6 +479,14 @@ impl ChatStore {
         let dir = self.folder(project)?;
         std::fs::remove_file(dir.join(format!("{id}.json")))?;
         let _ = std::fs::remove_file(dir.join(format!("{id}.checkpoints.json")));
+        // Also remove persisted child sub-agent transcripts belonging to this chat so they
+        // don't accumulate indefinitely and slow down directory scans.
+        for child in self.list_children(project, id) {
+            if valid_id(&child.id) {
+                let _ = std::fs::remove_file(dir.join(format!("{}.json", child.id)));
+                let _ = std::fs::remove_file(dir.join(format!("{}.checkpoints.json", child.id)));
+            }
+        }
         Ok(())
     }
 
@@ -810,7 +824,8 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> anyhow::Result<()> {
+    use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -819,23 +834,29 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    let write_res: std::io::Result<()> = (|| {
+    let write_res: anyhow::Result<()> = (|| {
         #[cfg(unix)]
-        {
-            use std::io::Write;
+        let mut f = {
             use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
+            std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
                 .mode(0o600)
-                .open(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-        }
+                .open(&tmp)?
+        };
         #[cfg(not(unix))]
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
         {
-            std::fs::write(&tmp, bytes)?;
+            let mut writer = std::io::BufWriter::new(&mut f);
+            serde_json::to_writer(&mut writer, value)?;
+            writer.flush()?;
         }
+        #[cfg(unix)]
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, path)?;
         Ok(())
     })();

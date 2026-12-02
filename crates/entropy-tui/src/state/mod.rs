@@ -511,11 +511,12 @@ pub struct AppState {
     pub emitted_message_count: usize,
     pub scroll_from_bottom: usize,
     pub max_scroll: Cell<usize>,
+    pub overlay_max_scroll: Cell<usize>,
     pub auto_follow: bool,
     pub tick: u64,
     pub should_quit: bool,
-    pub last_ctrl_c_tick: Option<u64>,
-    pub last_esc_tick: Option<u64>,
+    pub last_ctrl_c_at: Option<Instant>,
+    pub last_esc_at: Option<Instant>,
 }
 
 impl AppState {
@@ -620,11 +621,12 @@ impl AppState {
             emitted_message_count: 0,
             scroll_from_bottom: 0,
             max_scroll: Cell::new(0),
+            overlay_max_scroll: Cell::new(0),
             auto_follow: true,
             tick: 0,
             should_quit: false,
-            last_ctrl_c_tick: None,
-            last_esc_tick: None,
+            last_ctrl_c_at: None,
+            last_esc_at: None,
         };
         if has_existing_messages {
             state.hydrate_loaded_session();

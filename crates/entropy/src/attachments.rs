@@ -15,7 +15,18 @@ fn tool_image_marker() -> &'static str {
     static MARKER: OnceLock<String> = OnceLock::new();
     MARKER.get_or_init(|| {
         let mut bytes = [0u8; 16];
-        let _ = getrandom::fill(&mut bytes);
+        if getrandom::fill(&mut bytes).is_err() {
+            // Mix non-zero runtime entropy if the OS CSPRNG ever fails so the marker is never all-zero.
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos());
+            let pid = u64::from(std::process::id());
+            let addr = (&bytes as *const [u8; 16] as usize) as u64;
+            let lo = (nanos as u64) ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let hi = ((nanos >> 64) as u64) ^ addr.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            bytes[..8].copy_from_slice(&lo.to_le_bytes());
+            bytes[8..].copy_from_slice(&hi.to_le_bytes());
+        }
         format!("\n__ENTROPY_IMAGE_{}__:", hex::encode(bytes))
     })
 }
@@ -134,6 +145,19 @@ pub(crate) fn is_encoded_tool_image(raw_result: &str) -> bool {
     raw_result
         .split_once(marker)
         .is_some_and(|(_, data_url)| data_url.starts_with("data:image/"))
+}
+
+/// Returns the human-readable header portion of an encoded tool image envelope, stripping the
+/// per-process anti-forgery marker and raw base64 payload before displaying in UI/observer events.
+pub(crate) fn redact_tool_image_for_display(raw_result: &str) -> &str {
+    let marker = tool_image_marker();
+    if let Some((header, data_url)) = raw_result.split_once(marker)
+        && data_url.starts_with("data:image/")
+    {
+        header
+    } else {
+        raw_result
+    }
 }
 
 /// Encodes an image file read by `read` into a string transport envelope that [`build_tool_message`]

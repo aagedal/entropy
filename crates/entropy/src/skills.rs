@@ -307,9 +307,7 @@ pub async fn draft_skill(
         goal.trim()
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()?;
+    let client = crate::wire::short_http_client();
     let raw_str = crate::wire::complete_text(
         &client,
         endpoint,

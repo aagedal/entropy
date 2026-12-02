@@ -173,3 +173,20 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
         );
     }
 }
+
+#[tokio::test]
+async fn read_line_limited_enforces_cap_and_recovers_on_next_line() {
+    let input = b"0123456789abcdef\nok\n";
+    let mut reader = tokio::io::BufReader::new(&input[..]);
+    let mut buf = Vec::new();
+    let first = crate::acp::read_line_limited(&mut reader, &mut buf, 8).await;
+    assert!(matches!(first, Err(crate::acp::ReadLineError::TooLong)));
+    let second = crate::acp::read_line_limited(&mut reader, &mut buf, 8)
+        .await
+        .unwrap();
+    assert_eq!(second.as_deref(), Some("ok"));
+    let eof = crate::acp::read_line_limited(&mut reader, &mut buf, 8)
+        .await
+        .unwrap();
+    assert_eq!(eof, None);
+}

@@ -116,20 +116,33 @@ fn replace_one(
     let old_norm = normalize_eol(old, file_uses_crlf);
     let new_norm = normalize_eol(new, file_uses_crlf);
 
-    // 1. Exact substring match.
-    let exact_count = text.matches(&old_norm).count();
-    if exact_count > 0 {
-        if exact_count > 1 && !replace_all {
-            return Err(format!(
-                "old_string appears {exact_count} times in {display_path}; add surrounding lines to pick one, or set replace_all"
-            ));
+    // 1. Exact substring match (single-pass for unique replacement).
+    let mut exact_iter = text.match_indices(&old_norm);
+    if let Some((first_pos, _)) = exact_iter.next() {
+        if !replace_all {
+            if exact_iter.next().is_some() {
+                let exact_count = 2 + exact_iter.count();
+                return Err(format!(
+                    "old_string appears {exact_count} times in {display_path}; add surrounding lines to pick one, or set replace_all"
+                ));
+            }
+            let mut updated =
+                String::with_capacity(text.len() - old_norm.len() + new_norm.len());
+            updated.push_str(&text[..first_pos]);
+            updated.push_str(&new_norm);
+            updated.push_str(&text[first_pos + old_norm.len()..]);
+            return Ok((updated, 1, MatchStrategy::Exact));
         }
-        let updated = if replace_all {
-            text.replace(&old_norm, &new_norm)
-        } else {
-            text.replacen(&old_norm, &new_norm, 1)
-        };
-        let count = if replace_all { exact_count } else { 1 };
+        let mut updated = String::with_capacity(text.len());
+        let mut last_end = 0usize;
+        let mut count = 0usize;
+        for (pos, _) in std::iter::once((first_pos, "")).chain(exact_iter) {
+            updated.push_str(&text[last_end..pos]);
+            updated.push_str(&new_norm);
+            last_end = pos + old_norm.len();
+            count += 1;
+        }
+        updated.push_str(&text[last_end..]);
         return Ok((updated, count, MatchStrategy::Exact));
     }
 
@@ -248,7 +261,12 @@ fn common_indent<'a>(lines: impl Iterator<Item = &'a str>) -> &'a str {
 }
 
 fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
-    let len = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    let len = a
+        .chars()
+        .zip(b.chars())
+        .take_while(|(x, y)| x == y)
+        .map(|(x, _)| x.len_utf8())
+        .sum();
     &a[..len]
 }
 
@@ -267,17 +285,31 @@ fn find_indentation_matches(
         return Vec::new();
     }
     let old_indent = common_indent(old_lines.iter().copied());
-    let old_dedented: Vec<&str> = old_lines.iter().map(|l| strip_indent(l, old_indent).trim_end()).collect();
+    let old_dedented: Vec<&str> = old_lines
+        .iter()
+        .map(|l| strip_indent(l, old_indent).trim_end())
+        .collect();
+    // Pick the first non-blank line as a fast O(1) trimmed pre-filter so non-matching offsets
+    // never compute `common_indent` or scan the rest of the window.
+    let anchor = old_dedented
+        .iter()
+        .enumerate()
+        .find(|(_, l)| !l.is_empty())
+        .map(|(idx, l)| (idx, l.trim()));
 
     let mut out = Vec::new();
     let mut i = 0;
     while i + n <= spans.len() {
-        let window_lines: Vec<&str> = (i..i + n)
-            .map(|k| &text[spans[k].start..spans[k].content_end])
-            .collect();
-        let file_indent = common_indent(window_lines.iter().copied());
-        let matches = window_lines
-            .iter()
+        if let Some((anchor_off, anchor_trimmed)) = anchor {
+            let candidate = &text[spans[i + anchor_off].start..spans[i + anchor_off].content_end];
+            if candidate.trim() != anchor_trimmed {
+                i += 1;
+                continue;
+            }
+        }
+        let window_iter = (i..i + n).map(|k| &text[spans[k].start..spans[k].content_end]);
+        let file_indent = common_indent(window_iter.clone());
+        let matches = window_iter
             .zip(&old_dedented)
             .all(|(wl, ol)| strip_indent(wl, file_indent).trim_end() == *ol);
         if matches {
@@ -436,23 +468,77 @@ fn token_similarity(a: &str, b: &str) -> f32 {
     (2.0 * common as f32) / total as f32
 }
 
+fn token_similarity_slices(a_toks: &[&str], b_toks: &[&str], used: &mut Vec<bool>) -> f32 {
+    if a_toks.is_empty() || b_toks.is_empty() {
+        return 0.0;
+    }
+    let total = a_toks.len() + b_toks.len();
+    used.clear();
+    used.resize(b_toks.len(), false);
+    let mut common = 0usize;
+    for tok in a_toks {
+        for (idx, b_tok) in b_toks.iter().enumerate() {
+            if !used[idx] && b_tok == tok {
+                used[idx] = true;
+                common += 1;
+                break;
+            }
+        }
+    }
+    (2.0 * common as f32) / total as f32
+}
+
 /// Finds the closest line window in `text` to `old_lines` to give the model a concise hint.
 fn closest_snippet_hint(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> Option<String> {
-    let non_empty_old: Vec<&str> = old_lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
-    if non_empty_old.is_empty() || spans.is_empty() {
+    // Skip expensive fuzzy scan on huge files.
+    if spans.is_empty() || spans.len() > 25_000 {
+        return None;
+    }
+    let non_empty_old: Vec<&str> = old_lines
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty_old.is_empty() {
         return None;
     }
     let window = old_lines.len().clamp(1, 12).min(spans.len());
+    let target_count = non_empty_old.len().min(window);
+    let target_lines = &non_empty_old[..target_count];
+    let target_tokens: Vec<Vec<&str>> = target_lines
+        .iter()
+        .map(|l| l.split_whitespace().take(64).collect())
+        .collect();
+
+    // Pre-tokenize each file line once instead of up to `window` times inside the inner loop.
+    let file_trimmed: Vec<&str> = spans
+        .iter()
+        .map(|s| text[s.start..s.content_end].trim())
+        .collect();
+    let file_tokens: Vec<Vec<&str>> = file_trimmed
+        .iter()
+        .map(|l| l.split_whitespace().take(64).collect())
+        .collect();
+
+    let mut used_scratch: Vec<bool> = Vec::with_capacity(64);
     let mut best_score = 0.0f32;
     let mut best_idx = 0usize;
 
     for i in 0..=spans.len() - window {
         let mut score = 0.0f32;
-        for (off, target) in non_empty_old.iter().take(window).enumerate() {
-            let line = text[spans[i + off].start..spans[i + off].content_end].trim();
-            score += token_similarity(line, target);
+        for off in 0..target_count {
+            let line = file_trimmed[i + off];
+            if line == target_lines[off] {
+                score += 1.0;
+            } else {
+                score += token_similarity_slices(
+                    &file_tokens[i + off],
+                    &target_tokens[off],
+                    &mut used_scratch,
+                );
+            }
         }
-        let avg = score / non_empty_old.len().min(window) as f32;
+        let avg = score / target_count as f32;
         if avg > best_score {
             best_score = avg;
             best_idx = i;
@@ -503,8 +589,12 @@ pub fn unified_diff(path: &str, before: &str, after: &str, context: usize, max_l
         Insert(usize),
     }
 
-    let mut ops: Vec<Op> = Vec::new();
-    for i in 0..prefix {
+    let prefix_ctx_start = prefix.saturating_sub(context);
+    let suffix_ctx_len = suffix.min(context);
+    let mut ops: Vec<Op> = Vec::with_capacity(
+        (prefix - prefix_ctx_start) + a_mid.len() + b_mid.len() + suffix_ctx_len,
+    );
+    for i in prefix_ctx_start..prefix {
         ops.push(Op::Equal(i, i));
     }
 
@@ -554,7 +644,7 @@ pub fn unified_diff(path: &str, before: &str, after: &str, context: usize, max_l
         }
     }
 
-    for k in 0..suffix {
+    for k in 0..suffix_ctx_len {
         ops.push(Op::Equal(a.len() - suffix + k, b.len() - suffix + k));
     }
 

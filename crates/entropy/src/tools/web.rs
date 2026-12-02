@@ -350,8 +350,20 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                     return true;
                 }
             }
-            // NAT64 well-known prefix (`64:ff9b::/96`)
-            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+            // NAT64 well-known prefix (`64:ff9b::/96`) and local-use NAT64 (`64:ff9b:1::/48`, RFC 8215)
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                if segs[2] == 0x0001 {
+                    return true;
+                }
+                if segs[2..6] == [0, 0, 0, 0] {
+                    let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
+                    if is_blocked_ipv4(v4) {
+                        return true;
+                    }
+                }
+            }
+            // RFC 2765 SIIT IPv4-translated (`::ffff:0:0:0/96`)
+            if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
                 let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
                 if is_blocked_ipv4(v4) {
                     return true;
@@ -371,6 +383,8 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                 || is_ipv6_link_local(v6)
                 || (segs[0] & 0xffc0) == 0xfec0 // site-local
                 || (segs[0] == 0x2001 && segs[1] == 0x0000) // Teredo
+                || (segs[0] == 0x0100 && segs[1..4] == [0, 0, 0]) // RFC 6666 discard-only (`100::/64`)
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // RFC 3849 documentation (`2001:db8::/32`)
         }
     }
 }

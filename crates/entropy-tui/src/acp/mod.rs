@@ -185,7 +185,9 @@ where
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
     let (transport_closed_tx, transport_closed_rx) = watch::channel(false);
 
-    let mut lines = reader.lines();
+    const MAX_ACP_LINE_BYTES: usize = 96 * 1024 * 1024;
+    let mut reader = reader;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut stdin_closed = false;
 
     loop {
@@ -228,9 +230,9 @@ where
                 }
             }
 
-            line_res = lines.next_line(), if !stdin_closed => {
+            line_res = read_line_limited(&mut reader, &mut line_buf, MAX_ACP_LINE_BYTES), if !stdin_closed => {
                 match line_res {
-                    Err(_) | Ok(None) => {
+                    Err(ReadLineError::Io(_)) | Ok(None) => {
                         stdin_closed = true;
                         let _ = transport_closed_tx.send(true);
                         pending_client_reqs
@@ -244,6 +246,14 @@ where
                                 sess.sessions.stop(sid);
                             }
                         }
+                    }
+                    Err(ReadLineError::TooLong) => {
+                        write_rpc_error(
+                            &writer,
+                            None,
+                            JSONRPC_PARSE_ERROR,
+                            "JSON-RPC frame exceeded maximum size limit",
+                        );
                     }
                     Ok(Some(raw)) => {
                         let trimmed = raw.trim();
@@ -268,7 +278,10 @@ where
                             && (msg.get("result").is_some() || msg.get("error").is_some())
                         {
                             if let Some(req_id) = msg.get("id").and_then(Value::as_u64)
-                                && let Some(pending) = pending_client_reqs.lock().unwrap().remove(&req_id)
+                                && let Some(pending) = pending_client_reqs
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&req_id)
                             {
                                 if let Some(err) = msg.get("error") {
                                     let _ = pending.tx.send(Err(err.clone()));
@@ -485,7 +498,6 @@ async fn handle_client_message(
                     return;
                 }
             };
-            let replay_messages = chat.messages.clone();
             let session = build_acp_session(
                 chat,
                 cwd.clone(),
@@ -501,12 +513,11 @@ async fn handle_client_message(
             let models = session_models_payload(&session);
             let config_options = session_config_options(&session);
             let skills = session.skills.clone();
-            acp_sessions.insert(session_id.to_string(), session);
-
             if method == "session/load" {
                 // Replay persisted transcript chunks (including tool calls) before returning per ACP spec.
-                replay_chat_history(writer, session_id, &cwd, &replay_messages);
+                replay_chat_history(writer, session_id, &cwd, &session.chat.messages);
             }
+            acp_sessions.insert(session_id.to_string(), session);
             emit_available_commands(writer, session_id, &skills);
             write_rpc_result(
                 writer,
@@ -1655,11 +1666,69 @@ pub(super) fn write_rpc_error(
     );
 }
 
+#[derive(Debug)]
+pub(crate) enum ReadLineError {
+    Io(std::io::Error),
+    TooLong,
+}
+
+/// Reads a single `\n`-delimited UTF-8 line capped at `max_bytes`, draining any oversized line
+/// through the next `\n` without allocating unbounded memory.
+pub(crate) async fn read_line_limited<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Option<String>, ReadLineError> {
+    buf.clear();
+    let mut overflowed = false;
+    loop {
+        let available = reader.fill_buf().await.map_err(ReadLineError::Io)?;
+        if available.is_empty() {
+            if overflowed {
+                return Err(ReadLineError::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if !overflowed {
+                if buf.len() + nl > max_bytes {
+                    overflowed = true;
+                } else {
+                    buf.extend_from_slice(&available[..nl]);
+                }
+            }
+            reader.consume(nl + 1);
+            if overflowed {
+                return Err(ReadLineError::TooLong);
+            }
+            break;
+        }
+        let len = available.len();
+        if !overflowed {
+            if buf.len() + len > max_bytes {
+                overflowed = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(buf).into_owned()))
+}
+
 pub(super) fn write_json_line(writer: &Arc<Mutex<Box<dyn Write + Send>>>, val: &Value) {
-    if let Ok(line) = serde_json::to_string(val)
-        && let Ok(mut w) = writer.lock()
-    {
-        let _ = writeln!(w, "{line}");
+    let mut buf = Vec::with_capacity(256);
+    if serde_json::to_writer(&mut buf, val).is_ok() {
+        buf.push(b'\n');
+        let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = w.write_all(&buf);
         let _ = w.flush();
     }
 }

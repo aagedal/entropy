@@ -26,7 +26,7 @@ use entropy::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, BufReader};
 use tokio::sync::mpsc;
 
 use crate::connect::Connection;
@@ -289,9 +289,7 @@ where
             {
                 return;
             }
-            if let Ok(val) = serde_json::to_value(ev) {
-                write_json_line(&writer_for_events, &val);
-            }
+            write_json_line(&writer_for_events, ev);
         };
         loop {
             match event_rx.recv().await {
@@ -337,8 +335,10 @@ where
         }),
     );
 
+    const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
-    let mut lines = reader.lines();
+    let mut reader = reader;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut stdin_closed = false;
     let mut active_turn = false;
 
@@ -373,7 +373,7 @@ where
                 }
             }
 
-            line_res = lines.next_line(), if !stdin_closed => {
+            line_res = crate::acp::read_line_limited(&mut reader, &mut line_buf, MAX_RPC_LINE_BYTES), if !stdin_closed => {
                 let line = match line_res {
                     Ok(Some(l)) => l,
                     Ok(None) => {
@@ -383,7 +383,15 @@ where
                         sessions.stop_all();
                         continue;
                     }
-                    Err(e) => {
+                    Err(crate::acp::ReadLineError::TooLong) => {
+                        write_json_line(&writer, &json!({
+                            "type": "response",
+                            "ok": false,
+                            "error": "RPC line exceeded maximum size limit"
+                        }));
+                        continue;
+                    }
+                    Err(crate::acp::ReadLineError::Io(e)) => {
                         write_json_line(&writer, &json!({
                             "type": "response",
                             "ok": false,
@@ -998,6 +1006,14 @@ where
                                 );
                             }
                             "build" | "default" => {
+                                if !build_capabilities.edits && !build_capabilities.bash {
+                                    write_err(
+                                        &writer,
+                                        req_id,
+                                        "cannot switch to `build` mode when edits and bash are both disabled by CLI flags",
+                                    );
+                                    continue;
+                                }
                                 plan_mode = false;
                                 cfg.capabilities = build_capabilities;
                                 write_ok(
@@ -1035,6 +1051,13 @@ where
                         }
                         cfg.connection.model = trimmed.to_string();
                         cfg.connection.context_window = context_window
+                            .or_else(|| {
+                                cfg.connection
+                                    .available_models
+                                    .iter()
+                                    .find(|m| m.id == trimmed)
+                                    .and_then(|m| m.context_window)
+                            })
                             .or_else(|| infer_context_window(trimmed))
                             .unwrap_or(cfg.connection.context_window);
                         write_ok(
@@ -1474,11 +1497,15 @@ fn write_err(
     write_json_line(writer, &obj);
 }
 
-fn write_json_line(writer: &Arc<Mutex<Box<dyn Write + Send>>>, val: &Value) {
-    if let Ok(line) = serde_json::to_string(val)
-        && let Ok(mut w) = writer.lock()
-    {
-        let _ = writeln!(w, "{line}");
+fn write_json_line<T: serde::Serialize + ?Sized>(
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    val: &T,
+) {
+    let mut buf = Vec::with_capacity(256);
+    if serde_json::to_writer(&mut buf, val).is_ok() {
+        buf.push(b'\n');
+        let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = w.write_all(&buf);
         let _ = w.flush();
     }
 }

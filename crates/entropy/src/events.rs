@@ -89,16 +89,22 @@ impl EventLog {
 
     /// Emits an event into the log and returns the stamped [`SequencedEvent`].
     pub fn record(&self, event: HarnessEvent) -> SequencedEvent {
+        let has_downstream = self.downstream.is_some();
+        let downstream_ev = if has_downstream {
+            Some(event.clone())
+        } else {
+            None
+        };
         let sequenced = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let seq = guard.next_seq;
             guard.next_seq = guard.next_seq.saturating_add(1);
+            let is_delta = matches!(event, HarnessEvent::Delta { .. });
             let stamped = SequencedEvent {
                 seq,
                 timestamp_ms: now_ms(),
-                event: event.clone(),
+                event,
             };
-            let is_delta = matches!(stamped.event, HarnessEvent::Delta { .. });
             if !is_delta || self.buffer_deltas {
                 if guard.buffer.len() >= self.capacity {
                     guard.buffer.pop_front();
@@ -106,35 +112,43 @@ impl EventLog {
                 guard.buffer.push_back(stamped.clone());
             }
             // Send while holding the lock so `subscribe_since` never observes a gap between
-            // the buffered snapshot and the live broadcast receiver.
-            let _ = self.tx.send(stamped.clone());
+            // the buffered snapshot and the live broadcast receiver. Skip cloning when no
+            // broadcast receivers are subscribed.
+            if self.tx.receiver_count() > 0 {
+                let _ = self.tx.send(stamped.clone());
+            }
             stamped
         };
-        if let Some(sink) = &self.downstream {
-            sink.emit(event);
+        if let (Some(sink), Some(ev)) = (&self.downstream, downstream_ev) {
+            sink.emit(ev);
         }
         sequenced
     }
 
     /// Highest sequence number emitted so far (`0` if no events have been recorded yet).
     pub fn latest_seq(&self) -> u64 {
-        self.inner.lock().unwrap().next_seq.saturating_sub(1)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next_seq
+            .saturating_sub(1)
     }
 
     /// Lowest sequence number still present in the replay ring buffer, if non-empty.
     pub fn oldest_buffered_seq(&self) -> Option<u64> {
-        self.inner.lock().unwrap().buffer.front().map(|e| e.seq)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffer
+            .front()
+            .map(|e| e.seq)
     }
 
     /// Returns all buffered events with `seq > after_seq`, in ascending sequence order.
     pub fn since(&self, after_seq: u64) -> Vec<SequencedEvent> {
-        let guard = self.inner.lock().unwrap();
-        guard
-            .buffer
-            .iter()
-            .filter(|e| e.seq > after_seq)
-            .cloned()
-            .collect()
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let start = guard.buffer.partition_point(|e| e.seq <= after_seq);
+        guard.buffer.range(start..).cloned().collect()
     }
 
     /// Atomically returns `(missed_events, live_receiver)` for a client resuming from `after_seq`.
@@ -145,14 +159,10 @@ impl EventLog {
         &self,
         after_seq: u64,
     ) -> (Vec<SequencedEvent>, broadcast::Receiver<SequencedEvent>) {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let rx = self.tx.subscribe();
-        let missed = guard
-            .buffer
-            .iter()
-            .filter(|e| e.seq > after_seq)
-            .cloned()
-            .collect();
+        let start = guard.buffer.partition_point(|e| e.seq <= after_seq);
+        let missed = guard.buffer.range(start..).cloned().collect();
         (missed, rx)
     }
 

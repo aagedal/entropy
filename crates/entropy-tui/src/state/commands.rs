@@ -540,11 +540,18 @@ impl AppState {
                 match self.store.save(&mut forked) {
                     Ok(()) => {
                         self.chat = forked;
+                        self.sessions.file_tracker().clear();
                         self.notices.clear();
                         self.checkpoints.clear();
                         self.redo_checkpoints.clear();
                         self.active_subagents.clear();
                         self.subagent_order.clear();
+                        self.usage_used = 0;
+                        self.usage_cached = 0;
+                        self.usage_cache_write = 0;
+                        self.last_turn_metrics = None;
+                        self.session_metrics = entropy::TurnMetrics::default();
+                        self.session_turns = 0;
                         self.emitted_message_count = 0;
                         self.push_notice(
                             format!("Forked into new branch \"{}\" ({count} messages).", self.chat.title),

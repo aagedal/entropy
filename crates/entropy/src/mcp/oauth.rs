@@ -334,9 +334,21 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(lower.as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
+pub(crate) fn url_is_loopback(raw: &str) -> bool {
+    reqwest::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(is_loopback_host))
+        .unwrap_or(false)
+}
+
 /// Validates an OAuth endpoint/metadata URL: requires `https://`, permitting `http://` only for
-/// loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) and rejecting control characters.
-fn validate_oauth_endpoint_url(raw: &str, label: &str) -> anyhow::Result<String> {
+/// loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) when `allow_loopback_http` is true, and
+/// rejecting control characters.
+pub(crate) fn validate_oauth_endpoint_url_scoped(
+    raw: &str,
+    label: &str,
+    allow_loopback_http: bool,
+) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         bail!("invalid OAuth {label} URL");
@@ -347,15 +359,25 @@ fn validate_oauth_endpoint_url(raw: &str, label: &str) -> anyhow::Result<String>
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("OAuth {label} URL missing host"))?;
     match parsed.scheme() {
-        "https" => {}
-        "http" if is_loopback_host(host) => {}
+        "https" => {
+            if !allow_loopback_http && is_loopback_host(host) {
+                bail!("refused loopback OAuth {label} URL for remote MCP server");
+            }
+        }
+        "http" if allow_loopback_http && is_loopback_host(host) => {}
         other => {
             bail!(
-                "refused insecure/unsupported OAuth {label} URL scheme `{other}` (must be `https://`, or `http://` on loopback)"
+                "refused insecure/unsupported OAuth {label} URL scheme `{other}` (must be `https://`, or `http://` on loopback for local servers)"
             );
         }
     }
     Ok(trimmed.to_string())
+}
+
+/// Validates an OAuth endpoint/metadata URL: requires `https://`, permitting `http://` only for
+/// loopback hosts (`127.0.0.1`, `localhost`, `[::1]`) and rejecting control characters.
+fn validate_oauth_endpoint_url(raw: &str, label: &str) -> anyhow::Result<String> {
+    validate_oauth_endpoint_url_scoped(raw, label, true)
 }
 
 fn html_escape(input: &str) -> String {
@@ -440,13 +462,27 @@ pub async fn discover_oauth_metadata(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    // If both endpoints are already explicitly configured, skip network discovery.
+    let allow_loopback = url_is_loopback(server_url);
+
+    // If both endpoints are already explicitly configured, validate them and skip network discovery.
     if let (Some(auth), Some(token)) = (&cfg_auth, &cfg_token) {
+        let authorization_endpoint =
+            validate_oauth_endpoint_url_scoped(auth, "authorization_endpoint", allow_loopback)?;
+        let token_endpoint =
+            validate_oauth_endpoint_url_scoped(token, "token_endpoint", allow_loopback)?;
+        let registration_endpoint = match cfg_reg {
+            Some(ep) => Some(validate_oauth_endpoint_url_scoped(
+                &ep,
+                "registration_endpoint",
+                allow_loopback,
+            )?),
+            None => None,
+        };
         return Ok(OAuthMetadata {
             issuer: None,
-            authorization_endpoint: auth.clone(),
-            token_endpoint: token.clone(),
-            registration_endpoint: cfg_reg,
+            authorization_endpoint,
+            token_endpoint,
+            registration_endpoint,
             scopes_supported: Vec::new(),
         });
     }
@@ -458,7 +494,8 @@ pub async fn discover_oauth_metadata(
     let mut prm_candidates = Vec::new();
     if let Some(hdr) = www_authenticate
         && let Some(meta_url) = parse_www_authenticate_resource_metadata(hdr)
-        && let Ok(valid_meta) = validate_oauth_endpoint_url(&meta_url, "resource_metadata")
+        && let Ok(valid_meta) =
+            validate_oauth_endpoint_url_scoped(&meta_url, "resource_metadata", allow_loopback)
     {
         prm_candidates.push(valid_meta);
     }
@@ -480,7 +517,11 @@ pub async fn discover_oauth_metadata(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                && let Ok(valid_as) = validate_oauth_endpoint_url(first_as, "authorization_server")
+                && let Ok(valid_as) = validate_oauth_endpoint_url_scoped(
+                    first_as,
+                    "authorization_server",
+                    allow_loopback,
+                )
             {
                 auth_server_base = valid_as.trim_end_matches('/').to_string();
             }
@@ -524,8 +565,11 @@ pub async fn discover_oauth_metadata(
                  set `authorization_url` and `token_url` under `[mcp.<name>.oauth]` in config.toml"
             )
         })?;
-    let authorization_endpoint =
-        validate_oauth_endpoint_url(&authorization_endpoint, "authorization_endpoint")?;
+    let authorization_endpoint = validate_oauth_endpoint_url_scoped(
+        &authorization_endpoint,
+        "authorization_endpoint",
+        allow_loopback,
+    )?;
     let token_endpoint = cfg_token
         .or_else(|| {
             doc["token_endpoint"]
@@ -540,7 +584,8 @@ pub async fn discover_oauth_metadata(
                  set `token_url` under `[mcp.<name>.oauth]` in config.toml"
             )
         })?;
-    let token_endpoint = validate_oauth_endpoint_url(&token_endpoint, "token_endpoint")?;
+    let token_endpoint =
+        validate_oauth_endpoint_url_scoped(&token_endpoint, "token_endpoint", allow_loopback)?;
     let registration_endpoint = match cfg_reg.or_else(|| {
         doc["registration_endpoint"]
             .as_str()
@@ -548,7 +593,11 @@ pub async fn discover_oauth_metadata(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     }) {
-        Some(ep) => Some(validate_oauth_endpoint_url(&ep, "registration_endpoint")?),
+        Some(ep) => Some(validate_oauth_endpoint_url_scoped(
+            &ep,
+            "registration_endpoint",
+            allow_loopback,
+        )?),
         None => None,
     };
     let issuer = doc["issuer"]
@@ -866,13 +915,36 @@ pub async fn authorize_mcp_oauth(
         })?
         .to_string();
 
+    let server_url = validate_oauth_endpoint_url(&server_url, "server_url")?;
+    let allow_loopback = url_is_loopback(&server_url);
+
     let store_path = token_store_path
         .map(Path::to_path_buf)
         .or_else(McpTokenStore::default_path)
         .ok_or_else(|| anyhow::anyhow!("cannot determine config directory for MCP token store"))?;
 
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many OAuth redirects");
+        }
+        let target = attempt.url().as_str();
+        if let Err(err) = validate_oauth_endpoint_url_scoped(target, "redirect", allow_loopback) {
+            return attempt.error(err);
+        }
+        // Reject redirects to private/link-local IPs for remote servers.
+        if !allow_loopback
+            && let Some(host) = attempt.url().host_str()
+            && let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+            && crate::tools::is_blocked_ip(ip)
+        {
+            return attempt.error("refused OAuth redirect to private/link-local IP");
+        }
+        attempt.follow()
+    });
+
     let http = reqwest::Client::builder()
         .timeout(DISCOVERY_TIMEOUT)
+        .redirect(redirect_policy)
         .build()?;
 
     let oauth_cfg = cfg.oauth.as_ref();

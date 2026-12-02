@@ -43,7 +43,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             }
         }
         Overlay::Diff { title, lines, scroll, .. } => {
-            draw_diff_overlay(frame, popup, title, lines, *scroll);
+            draw_diff_overlay(frame, popup, state, title, lines, *scroll);
         }
         Overlay::Rewind { turns, selected } => {
             let block = Block::default()
@@ -525,7 +525,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
         }
         Overlay::Shortcuts { scroll } => {
-            draw_shortcuts_overlay(frame, popup, *scroll);
+            draw_shortcuts_overlay(frame, popup, state, *scroll);
         }
         Overlay::Help => {
             let lines = vec![
@@ -571,7 +571,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
     }
 }
 
-fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, scroll: usize) {
+fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scroll: usize) {
     let block = Block::default()
         .title(Span::styled(
             " Keyboard Shortcuts ",
@@ -664,11 +664,12 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, scroll: usize) {
     }
 
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    state.overlay_max_scroll.set(max_scroll);
     let scroll_top = scroll.min(max_scroll);
+    let visible_end = (scroll_top + inner.height as usize).min(lines.len());
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(scroll_top).take(visible_end - scroll_top).collect();
     frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((scroll_top.min(u16::MAX as usize) as u16, 0))
-            .wrap(Wrap { trim: false }),
+        Paragraph::new(visible).wrap(Wrap { trim: false }),
         inner,
     );
     if max_scroll > 0 && inner.width > 2 {
@@ -1007,11 +1008,15 @@ fn draw_agent_detail_overlay(
     }
 
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    state.overlay_max_scroll.set(max_scroll);
     let scroll_top = view.scroll.min(max_scroll);
-    frame.render_widget(
-        Paragraph::new(lines).scroll((scroll_top.min(u16::MAX as usize) as u16, 0)),
-        inner,
-    );
+    let visible_end = (scroll_top + inner.height as usize).min(lines.len());
+    let visible: Vec<Line<'static>> = lines
+        .into_iter()
+        .skip(scroll_top)
+        .take(visible_end - scroll_top)
+        .collect();
+    frame.render_widget(Paragraph::new(visible), inner);
     if max_scroll > 0 && inner.width > 2 {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -1026,6 +1031,7 @@ fn draw_agent_detail_overlay(
 fn draw_diff_overlay(
     frame: &mut Frame,
     popup: Rect,
+    state: &AppState,
     title: &str,
     diff_lines: &[String],
     scroll: usize,
@@ -1038,8 +1044,12 @@ fn draw_diff_overlay(
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
+    let max_scroll = diff_lines.len().saturating_sub(inner.height as usize);
+    state.overlay_max_scroll.set(max_scroll);
+    let scroll_top = scroll.min(max_scroll);
+    let visible_end = (scroll_top + inner.height as usize).min(diff_lines.len());
     let width = inner.width.saturating_sub(2).max(16) as usize;
-    let rendered: Vec<Line<'static>> = diff_lines
+    let rendered: Vec<Line<'static>> = diff_lines[scroll_top..visible_end]
         .iter()
         .map(|raw| {
             let line = truncate_display(raw, width);
@@ -1060,12 +1070,7 @@ fn draw_diff_overlay(
         })
         .collect();
 
-    let max_scroll = rendered.len().saturating_sub(inner.height as usize);
-    let scroll_top = scroll.min(max_scroll);
-    frame.render_widget(
-        Paragraph::new(rendered).scroll((scroll_top.min(u16::MAX as usize) as u16, 0)),
-        inner,
-    );
+    frame.render_widget(Paragraph::new(rendered), inner);
     if max_scroll > 0 && inner.width > 2 {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)

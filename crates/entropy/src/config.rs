@@ -21,12 +21,20 @@ use crate::models::{
 };
 use crate::sandbox::SandboxMode;
 
+fn redacted_opt(val: &Option<String>) -> &'static str {
+    if val.as_deref().is_some_and(|s| !s.is_empty()) {
+        "[REDACTED]"
+    } else {
+        "None"
+    }
+}
+
 /// A named model/provider profile (`[profiles.<name>]` in `config.toml`).
 ///
 /// Profiles make it effortless to keep local servers and cloud APIs side by side and switch
 /// per project (via `profile = "claude"` in `.entropy/config.toml`) or per task (`--profile`
 /// or `/provider`). Using `api_key_env` keeps project configs safe to commit to git.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileConfig {
     /// Built-in provider preset name (e.g. `"openai"`, `"anthropic"`, `"openrouter"`, `"gemini"`,
     /// `"deepseek"`, `"groq"`, `"ollama"`, `"llama-server"`, `"superviser"`).
@@ -52,7 +60,7 @@ pub struct ProfileConfig {
 }
 
 /// Effective endpoint settings resolved from config, active profile, and provider preset.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ResolvedEndpointConfig {
     pub profile: Option<String>,
     pub provider: Option<String>,
@@ -66,12 +74,44 @@ pub struct ResolvedEndpointConfig {
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
+impl std::fmt::Debug for ProfileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileConfig")
+            .field("provider", &self.provider)
+            .field("wire", &self.wire)
+            .field("base_url", &self.base_url)
+            .field("api_key", &redacted_opt(&self.api_key))
+            .field("api_key_env", &self.api_key_env)
+            .field("model", &self.model)
+            .field("context_window", &self.context_window)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ResolvedEndpointConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedEndpointConfig")
+            .field("profile", &self.profile)
+            .field("provider", &self.provider)
+            .field("wire", &self.wire)
+            .field("label", &self.label)
+            .field("base_url", &self.base_url)
+            .field("api_key", &redacted_opt(&self.api_key))
+            .field("api_key_env", &self.api_key_env)
+            .field("model", &self.model)
+            .field("context_window", &self.context_window)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .finish()
+    }
+}
+
 /// Optional dedicated model/profile routing for read-only sub-agents (`[subagent]` in `config.toml`).
 ///
 /// Allows pairing a frontier or large main model with a faster/cheaper model for isolated
 /// codebase exploration (e.g. `profile = "local-fast"` or just `model = "claude-haiku-4-5"`
 /// with `reasoning_effort = "off"` on the active provider).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentConfig {
     /// Named profile from `[profiles.<name>]` (or built-in provider preset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,6 +188,8 @@ impl SubagentConfig {
         }
         if other.api_key.is_some() {
             self.api_key = other.api_key;
+        } else if other.api_key_env.is_some() {
+            self.api_key = None;
         }
         if other.api_key_env.is_some() {
             self.api_key_env = other.api_key_env;
@@ -182,7 +224,7 @@ impl SubagentConfig {
 ///   `entropy --mcp-auth <name>` or `/mcp auth <name>`.
 /// - **Machine-to-machine Client Credentials**: set `token_url`, `client_id`/`client_id_env`, and
 ///   `client_secret`/`client_secret_env` (or `flow = "client_credentials"`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpOAuthConfig {
     /// OAuth flow: `"pkce"` (interactive browser login with refresh tokens) or `"client_credentials"`.
     /// When omitted, inferred automatically from whether a client secret is configured.
@@ -263,7 +305,7 @@ fn resolve_direct_or_env(direct: Option<&str>, env_name: Option<&str>) -> Option
 
 /// Configuration for one Model Context Protocol (MCP) server — either local stdio (`command`)
 /// or remote Streamable HTTP (`url`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     /// Executable command for stdio MCP transport (omit when using `url`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -347,7 +389,7 @@ pub struct CustomToolConfig {
 }
 
 /// Persisted Entropy configuration (global + per-project merged).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct EntropyConfig {
     /// Active named profile from `[profiles.<name>]` (ideal for per-project `.entropy/config.toml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +458,91 @@ pub struct EntropyConfig {
     /// Optional dedicated model/profile routing for read-only sub-agents (`[subagent]`).
     #[serde(default, skip_serializing_if = "SubagentConfig::is_empty")]
     pub subagent: SubagentConfig,
+}
+
+impl std::fmt::Debug for SubagentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubagentConfig")
+            .field("profile", &self.profile)
+            .field("provider", &self.provider)
+            .field("wire", &self.wire)
+            .field("base_url", &self.base_url)
+            .field("api_key", &redacted_opt(&self.api_key))
+            .field("api_key_env", &self.api_key_env)
+            .field("model", &self.model)
+            .field("context_window", &self.context_window)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("max_steps", &self.max_steps)
+            .field("max_tokens", &self.max_tokens)
+            .field("max_duration_secs", &self.max_duration_secs)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for McpOAuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpOAuthConfig")
+            .field("flow", &self.flow)
+            .field("authorization_url", &self.authorization_url)
+            .field("token_url", &self.token_url)
+            .field("registration_url", &self.registration_url)
+            .field("redirect_port", &self.redirect_port)
+            .field("client_id", &self.client_id)
+            .field("client_id_env", &self.client_id_env)
+            .field("client_secret", &redacted_opt(&self.client_secret))
+            .field("client_secret_env", &self.client_secret_env)
+            .field("scopes", &self.scopes)
+            .field("audience", &self.audience)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for McpServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let header_keys: Vec<&String> = self.headers.keys().collect();
+        f.debug_struct("McpServerConfig")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("url", &self.url)
+            .field("header_keys", &header_keys)
+            .field("bearer_token", &redacted_opt(&self.bearer_token))
+            .field("bearer_token_env", &self.bearer_token_env)
+            .field("oauth", &self.oauth)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for EntropyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EntropyConfig")
+            .field("profile", &self.profile)
+            .field("provider", &self.provider)
+            .field("wire", &self.wire)
+            .field("base_url", &self.base_url)
+            .field("api_key", &redacted_opt(&self.api_key))
+            .field("api_key_env", &self.api_key_env)
+            .field("model", &self.model)
+            .field("context_window", &self.context_window)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("approvals", &self.approvals)
+            .field("permissions", &self.permissions)
+            .field("sandbox", &self.sandbox)
+            .field("sandbox_writable_paths", &self.sandbox_writable_paths)
+            .field("show_thinking", &self.show_thinking)
+            .field("expand_tools", &self.expand_tools)
+            .field("post_edit_check", &self.post_edit_check)
+            .field("post_edit_check_timeout_secs", &self.post_edit_check_timeout_secs)
+            .field("web_fetch", &self.web_fetch)
+            .field("profiles", &self.profiles)
+            .field("mcp", &self.mcp)
+            .field("lsp", &self.lsp)
+            .field("tools", &self.tools)
+            .field("hooks", &self.hooks)
+            .field("subagent", &self.subagent)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -536,6 +663,8 @@ impl EntropyConfig {
         }
         if other.api_key.is_some() {
             self.api_key = other.api_key;
+        } else if other.api_key_env.is_some() {
+            self.api_key = None;
         }
         if other.api_key_env.is_some() {
             self.api_key_env = other.api_key_env;

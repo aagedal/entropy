@@ -73,15 +73,26 @@ impl SandboxMode {
 const SENSITIVE_HOME_RELPATHS: &[&str] = &[
     ".ssh",
     ".aws",
+    ".azure",
     ".gnupg",
     ".kube",
     ".netrc",
     ".npmrc",
     ".pypirc",
     ".git-credentials",
+    ".vault-token",
     ".config/gh",
     ".config/gcloud",
     ".docker",
+    ".local/share/keyrings",
+    "Library/Keychains",
+];
+
+/// Credential files inside otherwise-writable cache directories (denied in Seatbelt without
+/// rejecting `~/.cargo` as an `extra_writable` cache root).
+const SENSITIVE_CACHE_CREDENTIAL_RELPATHS: &[&str] = &[
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
 ];
 
 /// Linux OS sandbox backend selected automatically at runtime.
@@ -396,6 +407,13 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 fn resolve_best_effort(path: &Path) -> PathBuf {
+    resolve_best_effort_depth(path, 0)
+}
+
+fn resolve_best_effort_depth(path: &Path, depth: usize) -> PathBuf {
+    if depth >= 8 {
+        return lexical_normalize(path);
+    }
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -414,7 +432,26 @@ fn resolve_best_effort(path: &Path) -> PathBuf {
             break;
         }
     }
-    let mut base = std::fs::canonicalize(&existing).unwrap_or(existing);
+    // If `existing` is a dangling symlink (`symlink_metadata` succeeded but `canonicalize` failed),
+    // follow the symlink target so `~/link -> ~/.ssh/new` still resolves into `~/.ssh`.
+    let mut base = match std::fs::canonicalize(&existing) {
+        Ok(canon) => canon,
+        Err(_) => {
+            if let Ok(meta) = std::fs::symlink_metadata(&existing)
+                && meta.file_type().is_symlink()
+                && let Ok(target) = std::fs::read_link(&existing)
+            {
+                let next = if target.is_absolute() {
+                    target
+                } else {
+                    existing.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                };
+                resolve_best_effort_depth(&next, depth + 1)
+            } else {
+                existing
+            }
+        }
+    };
     for comp in suffix.into_iter().rev() {
         if comp == ".." {
             base.pop();
@@ -423,6 +460,20 @@ fn resolve_best_effort(path: &Path) -> PathBuf {
         }
     }
     lexical_normalize(&base)
+}
+
+/// Case-normalized comparison helper for macOS/Windows case-insensitive filesystems so
+/// non-existent paths like `~/.SSH` still match `~/.ssh`.
+fn path_starts_with_fs(a: &Path, b: &Path) -> bool {
+    if a.starts_with(b) {
+        return true;
+    }
+    if cfg!(any(target_os = "macos", windows)) {
+        let a_low = a.to_string_lossy().to_ascii_lowercase();
+        let b_low = b.to_string_lossy().to_ascii_lowercase();
+        return Path::new(&a_low).starts_with(Path::new(&b_low));
+    }
+    false
 }
 
 pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
@@ -436,7 +487,7 @@ pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
     };
     let canon_home = resolve_best_effort(home);
     // Reject `$HOME` itself or any ancestor of `$HOME` (e.g. `/Users`, `/home`).
-    if path == home || canon_path == canon_home || canon_home.starts_with(&canon_path) {
+    if path == home || canon_path == canon_home || path_starts_with_fs(&canon_home, &canon_path) {
         return true;
     }
     for rel in SENSITIVE_HOME_RELPATHS {
@@ -444,10 +495,10 @@ pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
         let canon_target = resolve_best_effort(&target);
         // Reject the sensitive path, anything inside it, AND any ancestor of a nested sensitive
         // path (such as `~/.config` which contains `~/.config/gh` and `~/.config/gcloud`).
-        if path.starts_with(&target)
-            || target.starts_with(path)
-            || canon_path.starts_with(&canon_target)
-            || canon_target.starts_with(&canon_path)
+        if path_starts_with_fs(path, &target)
+            || path_starts_with_fs(&target, path)
+            || path_starts_with_fs(&canon_path, &canon_target)
+            || path_starts_with_fs(&canon_target, &canon_path)
         {
             return true;
         }
@@ -458,7 +509,10 @@ pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
 fn sensitive_targets(home: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let canon_home = resolve_best_effort(home);
-    for rel in SENSITIVE_HOME_RELPATHS {
+    for rel in SENSITIVE_HOME_RELPATHS
+        .iter()
+        .chain(SENSITIVE_CACHE_CREDENTIAL_RELPATHS.iter())
+    {
         let raw = home.join(rel);
         if !out.contains(&raw) {
             out.push(raw.clone());
@@ -509,7 +563,7 @@ pub fn build_macos_seatbelt_profile_with_extras(
         "(version 1)\n\
          (deny default)\n\
          (allow process*)\n\
-         (allow signal (target self))\n\
+         (allow signal (target same-sandbox))\n\
          (allow sysctl-read)\n\
          (allow mach-lookup)\n\
          (allow ipc-posix-shm*)\n\

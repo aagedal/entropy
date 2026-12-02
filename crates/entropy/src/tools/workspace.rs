@@ -981,6 +981,7 @@ impl Workspace {
 
         if files_only {
             let mut matched_files: Vec<(String, usize)> = Vec::new();
+            let mut has_more_files = false;
             for file in files {
                 if std::fs::metadata(&file).map_or(true, |m| m.len() > MAX_SEARCHED_FILE) {
                     continue;
@@ -989,7 +990,15 @@ impl Workspace {
                 if bytes[..bytes.len().min(8000)].contains(&0) {
                     continue;
                 }
-                let count = String::from_utf8_lossy(&bytes)
+                let text = String::from_utf8_lossy(&bytes);
+                if matched_files.len() >= MAX_MATCHES {
+                    if text.lines().any(|line| regex.is_match(line)) {
+                        has_more_files = true;
+                        break;
+                    }
+                    continue;
+                }
+                let count = text
                     .lines()
                     .filter(|line| regex.is_match(line))
                     .count();
@@ -1000,26 +1009,23 @@ impl Workspace {
             if matched_files.is_empty() {
                 return Ok(format!("No matches for {pattern}."));
             }
-            let total_files = matched_files.len();
             let mut out = String::new();
-            for (shown, count) in matched_files.into_iter().take(MAX_MATCHES) {
+            for (shown, count) in matched_files {
                 out.push_str(&format!(
                     "{shown} ({count} match{})\n",
                     if count == 1 { "" } else { "es" }
                 ));
             }
-            if total_files > MAX_MATCHES {
-                out.push_str(&format!(
-                    "({} more matching files; narrow the search)\n",
-                    total_files - MAX_MATCHES
-                ));
+            if has_more_files {
+                out.push_str("(more matching files; narrow the search)\n");
             }
             return Ok(out);
         }
 
         let mut out = String::new();
         let mut matches = 0usize;
-        for file in files {
+        let mut has_more = false;
+        'files: for file in files {
             if std::fs::metadata(&file).map_or(true, |m| m.len() > MAX_SEARCHED_FILE) {
                 continue;
             }
@@ -1029,69 +1035,77 @@ impl Workspace {
             }
             let text = String::from_utf8_lossy(&bytes);
             if context == 0 {
+                let mut shown: Option<String> = None;
                 for (i, line) in text.lines().enumerate() {
                     if regex.is_match(line) {
+                        if matches >= MAX_MATCHES {
+                            has_more = true;
+                            break 'files;
+                        }
                         matches += 1;
-                        if matches <= MAX_MATCHES {
+                        let s = shown.get_or_insert_with(|| self.show(&file));
+                        out.push_str(&format!(
+                            "{s}:{}: {}\n",
+                            i + 1,
+                            clip_inline(line.trim(), 300)
+                        ));
+                    }
+                }
+            } else {
+                // Fast check: skip collecting `Vec<&str>` for files with zero matches.
+                let mut hit_indices: Vec<usize> = Vec::new();
+                for (i, line) in text.lines().enumerate() {
+                    if regex.is_match(line) {
+                        if matches >= MAX_MATCHES {
+                            has_more = true;
+                            break;
+                        }
+                        matches += 1;
+                        hit_indices.push(i);
+                    }
+                }
+                if !hit_indices.is_empty() {
+                    let lines: Vec<&str> = text.lines().collect();
+                    // Merge overlapping/adjacent `[idx - context, idx + context]` hunks cleanly.
+                    let mut hunks: Vec<(usize, usize)> = Vec::new();
+                    for &idx in &hit_indices {
+                        let start = idx.saturating_sub(context);
+                        let end = (idx + context).min(lines.len() - 1);
+                        if let Some(last) = hunks.last_mut()
+                            && start <= last.1 + 1
+                        {
+                            last.1 = last.1.max(end);
+                        } else {
+                            hunks.push((start, end));
+                        }
+                    }
+                    let shown = self.show(&file);
+                    for (hunk_idx, (start, end)) in hunks.into_iter().enumerate() {
+                        if hunk_idx > 0 {
+                            out.push_str("--\n");
+                        }
+                        for (offset, line) in lines[start..=end].iter().enumerate() {
+                            let line_idx = start + offset;
+                            let is_match = hit_indices.binary_search(&line_idx).is_ok();
+                            let sep = if is_match { ':' } else { '-' };
                             out.push_str(&format!(
-                                "{}:{}: {}\n",
-                                self.show(&file),
-                                i + 1,
+                                "{shown}:{}{sep} {}\n",
+                                line_idx + 1,
                                 clip_inline(line.trim(), 300)
                             ));
                         }
                     }
                 }
-            } else {
-                let lines: Vec<&str> = text.lines().collect();
-                let mut hit_indices: Vec<usize> = Vec::new();
-                for (i, line) in lines.iter().enumerate() {
-                    if regex.is_match(line) {
-                        matches += 1;
-                        if matches <= MAX_MATCHES {
-                            hit_indices.push(i);
-                        }
-                    }
-                }
-                if hit_indices.is_empty() {
-                    continue;
-                }
-                // Merge overlapping/adjacent `[idx - context, idx + context]` hunks cleanly.
-                let mut hunks: Vec<(usize, usize)> = Vec::new();
-                for &idx in &hit_indices {
-                    let start = idx.saturating_sub(context);
-                    let end = (idx + context).min(lines.len() - 1);
-                    if let Some(last) = hunks.last_mut()
-                        && start <= last.1 + 1
-                    {
-                        last.1 = last.1.max(end);
-                    } else {
-                        hunks.push((start, end));
-                    }
-                }
-                let shown = self.show(&file);
-                for (hunk_idx, (start, end)) in hunks.into_iter().enumerate() {
-                    if hunk_idx > 0 {
-                        out.push_str("--\n");
-                    }
-                    for (offset, line) in lines[start..=end].iter().enumerate() {
-                        let line_idx = start + offset;
-                        let is_match = hit_indices.binary_search(&line_idx).is_ok();
-                        let sep = if is_match { ':' } else { '-' };
-                        out.push_str(&format!(
-                            "{shown}:{}{sep} {}\n",
-                            line_idx + 1,
-                            clip_inline(line.trim(), 300)
-                        ));
-                    }
+                if has_more {
+                    break 'files;
                 }
             }
         }
         if matches == 0 {
             return Ok(format!("No matches for {pattern}."));
         }
-        if matches > MAX_MATCHES {
-            out.push_str(&format!("({} more matches; narrow the search)\n", matches - MAX_MATCHES));
+        if has_more {
+            out.push_str("(more matches; narrow the search)\n");
         }
         Ok(out)
     }

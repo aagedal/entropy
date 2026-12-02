@@ -86,13 +86,13 @@ pub(crate) fn handle_key_event(
             state.push_notice("Stopping current turn…", false);
             return LoopEffect::None;
         }
-        if let Some(prev) = state.last_ctrl_c_tick
-            && state.tick.saturating_sub(prev) < 20
+        if let Some(prev) = state.last_ctrl_c_at
+            && prev.elapsed() < std::time::Duration::from_millis(1_600)
         {
             state.should_quit = true;
             return LoopEffect::None;
         }
-        state.last_ctrl_c_tick = Some(state.tick);
+        state.last_ctrl_c_at = Some(std::time::Instant::now());
         state.push_notice("Press Ctrl+C again (or Ctrl+Q) to quit.", false);
         return LoopEffect::None;
     }
@@ -227,10 +227,10 @@ pub(crate) fn handle_key_event(
         KeyCode::Esc => {
             if has_slash_suggestions {
                 state.slash_dismissed = true;
-                state.last_esc_tick = None;
+                state.last_esc_at = None;
             } else if has_at_suggestions {
                 state.at_dismissed = true;
-                state.last_esc_tick = None;
+                state.last_esc_at = None;
             } else if let Some(queued) = state.queued_prompt.take() {
                 if state.composer.text.is_empty() {
                     state.composer.text = queued.text;
@@ -241,24 +241,24 @@ pub(crate) fn handle_key_event(
                     state.pending_images = queued.images;
                 }
                 state.push_notice("Cancelled queued prompt and restored draft to composer.", false);
-                state.last_esc_tick = None;
+                state.last_esc_at = None;
             } else if state.busy {
                 state.sessions.stop(&state.chat.id);
                 state.push_notice("Stopping current turn…", false);
-                state.last_esc_tick = None;
+                state.last_esc_at = None;
             } else if !state.composer.text.is_empty() {
                 state.composer.clear();
                 state.on_composer_edited();
-                state.last_esc_tick = None;
+                state.last_esc_at = None;
             } else {
                 // `Esc Esc` double-tap opens the rewind/fork overlay.
-                if let Some(prev) = state.last_esc_tick
-                    && state.tick.saturating_sub(prev) <= 10
+                if let Some(prev) = state.last_esc_at
+                    && prev.elapsed() <= std::time::Duration::from_millis(800)
                 {
-                    state.last_esc_tick = None;
+                    state.last_esc_at = None;
                     state.open_rewind_overlay();
                 } else {
-                    state.last_esc_tick = Some(state.tick);
+                    state.last_esc_at = Some(std::time::Instant::now());
                 }
             }
         }
@@ -290,7 +290,7 @@ pub(crate) fn handle_key_event(
             state.on_composer_edited();
         }
         KeyCode::Enter => {
-            state.last_esc_tick = None;
+            state.last_esc_at = None;
             if has_at_suggestions {
                 state.apply_at_suggestion();
                 return LoopEffect::None;
@@ -384,7 +384,7 @@ pub(crate) fn handle_key_event(
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
-            state.last_esc_tick = None;
+            state.last_esc_at = None;
             state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
         }
         KeyCode::Char(ch)
@@ -392,7 +392,7 @@ pub(crate) fn handle_key_event(
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
-            state.last_esc_tick = None;
+            state.last_esc_at = None;
             state.composer.insert_char(ch);
             state.on_composer_edited();
         }
@@ -462,24 +462,33 @@ fn handle_overlay_key(
                 return;
             }
         }
-        Overlay::Shortcuts { scroll } => match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                *scroll = scroll.saturating_sub(1);
+        Overlay::Shortcuts { scroll } => {
+            let max_scroll = state.overlay_max_scroll.get();
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::PageUp => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10).min(max_scroll);
+                }
+                KeyCode::Char('g') => {
+                    *scroll = 0;
+                }
+                KeyCode::Char('G') => {
+                    *scroll = max_scroll;
+                }
+                KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1) => {
+                    return;
+                }
+                _ => {}
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                *scroll = scroll.saturating_add(1);
-            }
-            KeyCode::PageUp => {
-                *scroll = scroll.saturating_sub(10);
-            }
-            KeyCode::PageDown => {
-                *scroll = scroll.saturating_add(10);
-            }
-            KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1) => {
-                return;
-            }
-            _ => {}
-        },
+        }
         Overlay::Agents { selected, detail } => {
             let total = state.subagent_order.len();
             if let Some(view) = detail.as_mut() {
@@ -510,18 +519,19 @@ fn handle_overlay_key(
                         view.expanded_steps.clear();
                     }
                 } else {
+                    let max_scroll = state.overlay_max_scroll.get();
                     match key.code {
                         KeyCode::Up | KeyCode::Char('k') => {
-                            view.scroll = view.scroll.saturating_sub(1);
+                            view.scroll = view.scroll.min(max_scroll).saturating_sub(1);
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            view.scroll = view.scroll.saturating_add(1);
+                            view.scroll = view.scroll.saturating_add(1).min(max_scroll);
                         }
                         KeyCode::PageUp => {
-                            view.scroll = view.scroll.saturating_sub(12);
+                            view.scroll = view.scroll.min(max_scroll).saturating_sub(12);
                         }
                         KeyCode::PageDown => {
-                            view.scroll = view.scroll.saturating_add(12);
+                            view.scroll = view.scroll.saturating_add(12).min(max_scroll);
                         }
                         KeyCode::Tab | KeyCode::Char('n') => {
                             if step_count > 0 {
@@ -549,7 +559,7 @@ fn handle_overlay_key(
                             view.scroll = 0;
                         }
                         KeyCode::Char('G') => {
-                            view.scroll = usize::MAX / 2;
+                            view.scroll = max_scroll;
                         }
                         KeyCode::Char('a') => {
                             view.expand_all = !view.expand_all;
@@ -678,33 +688,36 @@ fn handle_overlay_key(
                 }
             }
         }
-        Overlay::Diff { lines, scroll, return_to, .. } => match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                *scroll = scroll.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                *scroll = scroll.saturating_add(1).min(lines.len());
-            }
-            KeyCode::PageUp => {
-                *scroll = scroll.saturating_sub(15);
-            }
-            KeyCode::PageDown => {
-                *scroll = scroll.saturating_add(15).min(lines.len());
-            }
-            KeyCode::Char('g') => {
-                *scroll = 0;
-            }
-            KeyCode::Char('G') => {
-                *scroll = lines.len();
-            }
-            KeyCode::Char('q') => {
-                if let Some(prev) = return_to.take() {
-                    state.overlay = Some(*prev);
+        Overlay::Diff { lines, scroll, return_to, .. } => {
+            let max_scroll = state.overlay_max_scroll.get().min(lines.len());
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(1);
                 }
-                return;
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::PageUp => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(15);
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(15).min(max_scroll);
+                }
+                KeyCode::Char('g') => {
+                    *scroll = 0;
+                }
+                KeyCode::Char('G') => {
+                    *scroll = max_scroll;
+                }
+                KeyCode::Char('q') => {
+                    if let Some(prev) = return_to.take() {
+                        state.overlay = Some(*prev);
+                    }
+                    return;
+                }
+                _ => {}
             }
-            _ => {}
-        },
+        }
         Overlay::Rewind { turns, selected } => match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 *selected = selected.saturating_sub(1);

@@ -139,22 +139,26 @@ impl EventSink for AcpEventSink {
                                 let call_id = call["id"].as_str().unwrap_or("");
                                 let name = call["function"]["name"].as_str().unwrap_or("tool");
                                 let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
+                                let parsed_input: Value = serde_json::from_str(raw_args)
+                                    .unwrap_or_else(|_| json!({ "raw": raw_args }));
                                 if matches!(name, "edit" | "write")
                                     && !call_id.is_empty()
-                                    && let Ok(parsed) = serde_json::from_str::<Value>(raw_args)
+                                    && parsed_input.is_object()
                                     && let Some(diff_block) =
-                                        build_acp_diff_content(&self.cwd, name, &parsed)
+                                        build_acp_diff_content(&self.cwd, name, &parsed_input)
                                 {
                                     self.pending_diffs
                                         .lock()
-                                        .unwrap()
+                                        .unwrap_or_else(|e| e.into_inner())
                                         .insert(call_id.to_string(), diff_block);
                                 }
-                                emit_tool_call_start(
+                                emit_tool_call_start_parsed(
                                     &self.writer,
                                     &self.session_id,
                                     &self.cwd,
-                                    call,
+                                    call_id,
+                                    name,
+                                    parsed_input,
                                     "in_progress",
                                 );
                             }
@@ -162,7 +166,11 @@ impl EventSink for AcpEventSink {
                     }
                     Some("tool") => {
                         let call_id = message["tool_call_id"].as_str().unwrap_or("");
-                        let diff_block = self.pending_diffs.lock().unwrap().remove(call_id);
+                        let diff_block = self
+                            .pending_diffs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(call_id);
                         emit_tool_call_result(
                             &self.writer,
                             &self.session_id,
@@ -243,21 +251,25 @@ impl EventSink for AcpEventSink {
             } => {
                 let req_id = self.next_client_req_id.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = oneshot::channel();
-                self.pending_client_reqs.lock().unwrap().insert(
-                    req_id,
-                    PendingClientRequest {
-                        session_id: self.session_id.clone(),
-                        tx,
-                    },
-                );
+                self.pending_client_reqs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        req_id,
+                        PendingClientRequest {
+                            session_id: self.session_id.clone(),
+                            tx,
+                        },
+                    );
 
                 let raw_input: Value =
                     serde_json::from_str(&arguments).unwrap_or_else(|_| json!({ "raw": arguments }));
                 let locations = extract_tool_locations(&self.cwd, &name, &raw_input);
                 let diff_block = build_acp_diff_content(&self.cwd, &name, &raw_input);
+                let title = format_tool_title_value(&name, &raw_input);
                 let mut tool_call_obj = json!({
                     "toolCallId": call,
-                    "title": format_tool_title(&name, &arguments),
+                    "title": title,
                     "kind": acp_tool_kind(&name),
                     "status": "pending",
                     "rawInput": raw_input
@@ -342,11 +354,24 @@ fn emit_tool_call_start(
     let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
     let parsed_input: Value =
         serde_json::from_str(raw_args).unwrap_or_else(|_| json!({ "raw": raw_args }));
+    emit_tool_call_start_parsed(writer, session_id, cwd, call_id, name, parsed_input, status);
+}
+
+fn emit_tool_call_start_parsed(
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    session_id: &str,
+    cwd: &Path,
+    call_id: &str,
+    name: &str,
+    parsed_input: Value,
+    status: &str,
+) {
     let locations = extract_tool_locations(cwd, name, &parsed_input);
+    let title = format_tool_title_value(name, &parsed_input);
     let mut update = json!({
         "sessionUpdate": "tool_call",
         "toolCallId": call_id,
-        "title": format_tool_title(name, raw_args),
+        "title": title,
         "kind": acp_tool_kind(name),
         "status": status,
         "rawInput": parsed_input
@@ -594,8 +619,13 @@ pub(super) fn acp_tool_kind(name: &str) -> &'static str {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn format_tool_title(name: &str, raw_args: &str) -> String {
     let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
+    format_tool_title_value(name, &args)
+}
+
+fn format_tool_title_value(name: &str, args: &Value) -> String {
     match name {
         "read" => {
             let p = args["path"].as_str().unwrap_or("");
