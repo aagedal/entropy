@@ -534,8 +534,8 @@ pub async fn run_subagent_loop_with_capabilities(
         }
     }));
 
+    let mut worktree: Option<EphemeralWorktree> = None;
     let outcome: anyhow::Result<SubagentOutcome> = async {
-        let mut worktree: Option<EphemeralWorktree> = None;
         let (mut workspace, system_text) = match req.mode {
             SubagentMode::ReadOnly => {
                 let ws = Workspace::new(folders, None, false)?;
@@ -992,6 +992,9 @@ pub async fn run_subagent_loop_with_capabilities(
     .await;
 
     drop(_cancel_fwd_guard);
+    if let Some(wt) = worktree.take() {
+        wt.cleanup().await;
+    }
     let final_usage = has_usage.then_some(cumulative_usage);
 
     match outcome {

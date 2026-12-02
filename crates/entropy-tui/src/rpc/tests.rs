@@ -558,3 +558,71 @@ async fn rpc_worktree_patches_list_apply_and_discard() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn rpc_exits_cleanly_on_stdout_broken_pipe() {
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("entropy-rpc-pipe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let chat = Chat::new(&project_id);
+    let cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store,
+        connection: Connection {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            model: "mock-model".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Auto,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            startup_warning: None,
+        },
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        initial_chat: chat,
+        max_steps: 4,
+        include_deltas: false,
+    };
+
+    // Keep `client_tx` alive (no stdin EOF); the initial `ready` frame hits BrokenPipe and must
+    // trigger a clean, prompt exit without deadlocking.
+    let (_client_tx, server_rx) = tokio::io::duplex(16_384);
+    let writer: Box<dyn Write + Send> = Box::new(BrokenPipeWriter);
+    let server = tokio::spawn(async move {
+        run_rpc_io(cfg, BufReader::new(server_rx), writer).await
+    });
+
+    let res = tokio::time::timeout(std::time::Duration::from_secs(3), server)
+        .await
+        .expect("RPC loop should exit promptly when stdout breaks");
+    assert!(res.unwrap().is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

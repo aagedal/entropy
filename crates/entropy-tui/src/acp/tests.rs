@@ -997,3 +997,56 @@ fn acp_diff_preview_refuses_paths_outside_workspace() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn acp_exits_cleanly_on_stdout_broken_pipe() {
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("entropy-acp-pipe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let cfg = AcpConfig {
+        workspace_root: root.clone(),
+        store: ChatStore::at(root.join("chats")),
+        connection: mock_connection("http://127.0.0.1:1/v1".into()),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 4,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(16_384);
+    let writer: Box<dyn Write + Send> = Box::new(BrokenPipeWriter);
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer).await
+    });
+
+    // Keep `client_tx` open (no stdin EOF) while sending a request whose response hits BrokenPipe.
+    client_tx
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        .await
+        .unwrap();
+
+    let res = tokio::time::timeout(std::time::Duration::from_secs(3), server)
+        .await
+        .expect("ACP loop should exit promptly when stdout breaks");
+    assert!(res.unwrap().is_ok());
+
+    drop(client_tx);
+    let _ = std::fs::remove_dir_all(&root);
+}

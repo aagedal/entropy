@@ -111,7 +111,10 @@ pub async fn run_turn(
     //   calls receive explicit interrupted receipts (never blindly replayed).
     // - If dangling calls precede a newer user message, all missing receipts are inserted
     //   in-place right after the interrupted assistant turn so every wire adapter stays valid.
-    let orphaned_subagents = cfg.store.reconcile_orphaned_subagents(&chat.project, &chat.id);
+    let orphaned_subagents = cfg
+        .store
+        .reconcile_orphaned_subagents_async(&chat.project, &chat.id)
+        .await;
     let dangling = chat.dangling_tool_calls();
     if !dangling.is_empty() {
         let all_at_tail = dangling.iter().all(|d| d.at_tail);

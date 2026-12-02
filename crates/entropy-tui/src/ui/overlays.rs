@@ -158,7 +158,12 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             list_state.select(Some((*selected).min(rows.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
-        Overlay::Search { query, hits, selected } => {
+        Overlay::Search {
+            query,
+            hits,
+            selected,
+            searching,
+        } => {
             let block = Block::default()
                 .title(Span::styled(
                     " Search Sessions ",
@@ -188,20 +193,22 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     ),
                 ]
             } else {
+                let status_text = if *searching {
+                    "  (searching…)".to_string()
+                } else {
+                    format!(
+                        "  ({} {})",
+                        hits.len(),
+                        if hits.len() == 1 { "session" } else { "sessions" }
+                    )
+                };
                 vec![
                     Span::styled(" ⌕ ", Style::default().fg(ACCENT)),
                     Span::styled(
                         query.clone(),
                         Style::default().fg(USER_FG).add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        format!(
-                            "  ({} {})",
-                            hits.len(),
-                            if hits.len() == 1 { "session" } else { "sessions" }
-                        ),
-                        Style::default().fg(MUTED),
-                    ),
+                    Span::styled(status_text, Style::default().fg(MUTED)),
                 ]
             };
             frame.render_widget(Paragraph::new(Line::from(bar_spans)), chunks[0]);
@@ -219,9 +226,13 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 return;
             }
             if hits.is_empty() {
+                let empty_msg = if *searching {
+                    format!("Searching saved sessions for \"{query}\"…")
+                } else {
+                    format!("No saved sessions match \"{query}\".")
+                };
                 frame.render_widget(
-                    Paragraph::new(format!("No saved sessions match \"{query}\"."))
-                        .style(Style::default().fg(MUTED)),
+                    Paragraph::new(empty_msg).style(Style::default().fg(MUTED)),
                     chunks[1],
                 );
                 return;
@@ -524,6 +535,81 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .style(Style::default().bg(BOT_BG));
             frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
         }
+        Overlay::TrustWorkspace => {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            if let Some(pending) = &state.pending_trust {
+                let short_sha = &pending.config_sha256[..pending.config_sha256.len().min(12)];
+                if pending.changed_since_trusted {
+                    lines.push(Line::from(Span::styled(
+                        "⚠ This workspace's .entropy/config.toml changed since it was last trusted.",
+                        Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                    )));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        "This workspace defines security-sensitive settings in .entropy/config.toml.",
+                        Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                    )));
+                }
+                lines.push(Line::from(vec![
+                    Span::styled("File: ", Style::default().fg(MUTED)),
+                    Span::styled(
+                        pending.config_path.display().to_string(),
+                        Style::default().fg(ACCENT_ALT),
+                    ),
+                    Span::styled(format!("  (sha256:{short_sha}…)"), Style::default().fg(MUTED)),
+                ]));
+                lines.push(Line::default());
+                lines.push(Line::from(Span::styled(
+                    "Withheld settings (not active until trusted):",
+                    Style::default().fg(BOT_FG).add_modifier(Modifier::BOLD),
+                )));
+                for item in pending.sensitive_items.iter().take(12) {
+                    lines.push(Line::from(vec![
+                        Span::styled("  • ", Style::default().fg(WARN)),
+                        Span::styled(item.clone(), Style::default().fg(BOT_FG)),
+                    ]));
+                }
+                if pending.sensitive_items.len() > 12 {
+                    lines.push(Line::from(Span::styled(
+                        format!("  … and {} more setting(s)", pending.sensitive_items.len() - 12),
+                        Style::default().fg(MUTED),
+                    )));
+                }
+                lines.push(Line::default());
+                lines.push(Line::from(Span::styled(
+                    "Only trust repositories whose configuration you have reviewed.",
+                    Style::default().fg(MUTED),
+                )));
+                lines.push(Line::default());
+                lines.push(Line::from(vec![
+                    Span::styled("[y]", Style::default().fg(OK).add_modifier(Modifier::BOLD)),
+                    Span::raw(" Trust & remember   "),
+                    Span::styled("[o]", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                    Span::raw(" Trust this session   "),
+                    Span::styled("[n]", Style::default().fg(ERR).add_modifier(Modifier::BOLD)),
+                    Span::raw(" Keep untrusted"),
+                ]));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "No untrusted project settings pending.",
+                    Style::default().fg(MUTED),
+                )));
+            }
+            let block = Block::default()
+                .title(Span::styled(
+                    " Workspace Trust Required ",
+                    Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(Span::styled(
+                    " y/Enter trust & save · o session only · n/Esc keep untrusted ",
+                    Style::default().fg(MUTED),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(WARN))
+                .style(Style::default().bg(BOT_BG));
+            frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
+        }
         Overlay::Shortcuts { scroll } => {
             draw_shortcuts_overlay(frame, popup, state, *scroll);
         }
@@ -760,7 +846,7 @@ fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, se
                 (Some(_), Some("applied")) => (" [applied]", OK),
                 (Some(_), Some("discarded")) => (" [discarded]", MUTED),
                 (Some(_), Some("applying…")) => (" [applying…]", ACCENT),
-                (Some(p), _) if p.is_file() => (" [patch]", WARN),
+                (Some(_), _) if sub.patch_exists => (" [patch]", WARN),
                 _ => ("", MUTED),
             };
             let title_budget = inner_w
@@ -816,13 +902,10 @@ fn draw_agent_detail_overlay(
         String::new()
     };
     let cancel_hint = if sub.is_running() { " · x cancel" } else { "" };
-    let has_live_patch = sub
-        .patch_path
-        .as_ref()
-        .is_some_and(|p| p.is_file() && sub.patch_status.is_none());
+    let has_live_patch = sub.patch_path.is_some() && sub.patch_exists && sub.patch_status.is_none();
     let patch_hint = if has_live_patch {
         " · d diff · y apply · D discard"
-    } else if sub.patch_path.as_ref().is_some_and(|p| p.is_file()) {
+    } else if sub.patch_path.is_some() && sub.patch_exists {
         " · d diff"
     } else {
         ""
@@ -888,7 +971,7 @@ fn draw_agent_detail_overlay(
             ),
             Some("discarded") => ("Worktree patch discarded".to_string(), MUTED),
             Some("applying…") => (format!("Applying worktree patch ({fname})…"), ACCENT),
-            _ if patch_path.is_file() => (
+            _ if sub.patch_exists => (
                 format!("Worktree patch ready ({fname}) · d view diff · y apply to workspace · D discard"),
                 WARN,
             ),

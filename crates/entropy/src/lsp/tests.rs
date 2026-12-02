@@ -224,3 +224,114 @@ fn resolves_symbol_positions_with_utf16_columns_and_line_tolerance() {
     assert_eq!(resolve_symbol_position(src, None, None, Some("alpha")), Ok((1, 4)));
     assert!(resolve_symbol_position(src, Some(1), None, Some("missing_sym")).is_err());
 }
+
+#[tokio::test]
+async fn lsp_skips_redundant_did_change_on_unchanged_readonly_queries_and_caps_preview_size() {
+    if !command_in_path("python3") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("entropy-lsp-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("cached.rs");
+    std::fs::write(&file, "fn alpha() -> i32 { 1 }\n").unwrap();
+
+    // Mock LSP server that counts didOpen/didChange notifications and reports them in hover.
+    let mock_script = r#"
+import json, sys
+
+counts = {"open": 0, "change": 0}
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('utf-8', 'replace').strip()
+        if not s:
+            if length is not None:
+                break
+            continue
+        if s.lower().startswith('content-length:'):
+            length = int(s.split(':', 1)[1].strip())
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode('ascii') + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"textDocumentSync": 1, "hoverProvider": True, "definitionProvider": True}}})
+    elif method == "textDocument/didOpen":
+        counts["open"] += 1
+    elif method == "textDocument/didChange":
+        counts["change"] += 1
+    elif method == "textDocument/hover":
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {"contents": {"kind": "plaintext", "value": f"open={counts['open']} change={counts['change']}"}}
+        })
+    elif method == "textDocument/definition":
+        uri = msg["params"]["textDocument"]["uri"]
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": [{"uri": uri, "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 8}}}]
+        })
+"#;
+    let script_path = dir.join("mock_lsp_cache.py");
+    std::fs::write(&script_path, mock_script).unwrap();
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "mock-cache".into(),
+        LspServerConfig {
+            command: "python3".into(),
+            args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
+            extensions: vec!["rs".into()],
+            env: BTreeMap::new(),
+            disabled: false,
+        },
+    );
+    let mgr = LspManager::new(&dir, servers, false);
+    let (_tx, cancel) = watch::channel(false);
+
+    // Three consecutive read-only queries on the unchanged file must send didOpen once and 0 didChange.
+    let h1 = mgr.hover(&file, 1, 4, cancel.clone()).await.unwrap();
+    assert_eq!(h1, "open=1 change=0");
+    let defs = mgr.definition(&file, 1, 4, cancel.clone()).await.unwrap();
+    assert_eq!(defs.len(), 1);
+    let h2 = mgr.hover(&file, 1, 4, cancel.clone()).await.unwrap();
+    assert_eq!(h2, "open=1 change=0");
+
+    // Modifying the file on disk must trigger a single didChange, then subsequent queries skip again.
+    std::fs::write(&file, "fn alpha() -> i32 { 222 }\n").unwrap();
+    let h3 = mgr.hover(&file, 1, 4, cancel.clone()).await.unwrap();
+    assert_eq!(h3, "open=1 change=1");
+    let h4 = mgr.hover(&file, 1, 4, cancel).await.unwrap();
+    assert_eq!(h4, "open=1 change=1");
+
+    // `format_lsp_locations` must skip reading line previews for files larger than MAX_LOCATION_PREVIEW_FILE_BYTES.
+    let huge = dir.join("huge.rs");
+    let f = std::fs::File::create(&huge).unwrap();
+    f.set_len(MAX_LOCATION_PREVIEW_FILE_BYTES + 4096).unwrap();
+    drop(f);
+    let loc = LspLocation {
+        path: "huge.rs".into(),
+        line: 1,
+        col: 1,
+    };
+    let formatted = format_lsp_locations(&dir, &[loc], 4_000);
+    assert_eq!(formatted.trim(), "huge.rs:1:1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

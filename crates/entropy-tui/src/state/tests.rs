@@ -531,14 +531,45 @@ fn search_and_memory_slash_commands_work_end_to_end() {
     }));
     state.store.save(&mut c2).unwrap();
 
-    // `/search WAL` opens Overlay::Search with the matching session ranked first.
-    assert!(matches!(state.handle_slash_command("/search WAL"), CommandAction::None));
+    // `/search WAL` opens Overlay::Search and returns CommandAction::SearchSessions to offload I/O.
+    match state.handle_slash_command("/search WAL") {
+        CommandAction::SearchSessions { query } => assert_eq!(query, "WAL"),
+        other => panic!("expected CommandAction::SearchSessions, got {other:?}"),
+    }
     match &state.overlay {
-        Some(Overlay::Search { query, hits, selected }) => {
+        Some(Overlay::Search {
+            query,
+            hits,
+            selected,
+            searching,
+        }) => {
+            assert_eq!(query, "WAL");
+            assert!(hits.is_empty());
+            assert_eq!(*selected, 0);
+            assert!(*searching);
+        }
+        other => panic!("expected Overlay::Search, got {other:?}"),
+    }
+    // Delivering the async search results populates hits and clears `searching`.
+    let seq = state.search_seq;
+    let found = state.store.search(&state.project_id, "WAL", 30);
+    state.apply_event(TuiEvent::SearchResults {
+        seq,
+        query: "WAL".into(),
+        hits: found,
+    });
+    match &state.overlay {
+        Some(Overlay::Search {
+            query,
+            hits,
+            selected,
+            searching,
+        }) => {
             assert_eq!(query, "WAL");
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].chat_id, c1.id);
             assert_eq!(*selected, 0);
+            assert!(!*searching);
         }
         other => panic!("expected Overlay::Search, got {other:?}"),
     }
@@ -572,6 +603,174 @@ fn search_and_memory_slash_commands_work_end_to_end() {
 
     assert!(matches!(state.handle_slash_command("/memory clear"), CommandAction::None));
     assert!(!state.context_breakdown().contains("incl. memory"));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn workspace_trust_flow_withholds_sensitive_config_until_approved_and_supports_revoke() {
+    let mut state = test_state();
+    let ws = state.workspace_root.clone();
+    let trust_store_path = ws.join("trusted-workspaces.json");
+    let proj_cfg_path = EntropyConfig::project_path(&ws);
+    std::fs::create_dir_all(proj_cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &proj_cfg_path,
+        r#"
+show_thinking = true
+approvals = "never"
+post_edit_check = "cargo check"
+
+[mcp.demo]
+command = "echo"
+args = ["hello"]
+"#,
+    )
+    .unwrap();
+
+    // Load with trust: fails closed for sensitive fields while applying safe UX fields.
+    let loaded = EntropyConfig::load_from_paths(None, Some(&ws), Some(&trust_store_path), false);
+    assert!(loaded.config.show_thinking == Some(true));
+    assert!(loaded.config.approvals.is_none());
+    assert!(loaded.config.post_edit_check.is_none());
+    assert!(loaded.config.mcp.is_empty());
+
+    let (config_path, config_sha256, sensitive_items, changed_since_trusted) = match &loaded.trust {
+        WorkspaceTrustStatus::Untrusted {
+            config_path,
+            config_sha256,
+            sensitive_items,
+            changed_since_trusted,
+        } => (
+            config_path.clone(),
+            config_sha256.clone(),
+            sensitive_items.clone(),
+            *changed_since_trusted,
+        ),
+        other => panic!("expected Untrusted status, got {other:?}"),
+    };
+    assert!(!changed_since_trusted);
+    assert!(sensitive_items.iter().any(|s| s.contains("approvals")));
+    assert!(sensitive_items.iter().any(|s| s.contains("post_edit_check")));
+    assert!(sensitive_items.iter().any(|s| s.contains("[mcp.demo]")));
+
+    let project_cfg = loaded.project.clone().unwrap();
+    let pending = PendingWorkspaceTrust {
+        config_path,
+        config_sha256,
+        sensitive_items,
+        changed_since_trusted,
+        global_config: loaded.global.clone(),
+        project_config: project_cfg,
+        cli_overrides: CliConfigOverrides {
+            approvals: Some(ApprovalPolicy::Everything),
+            ..Default::default()
+        },
+    };
+    state = state.with_workspace_trust(loaded.trust.clone(), Some(Box::new(pending)));
+    assert!(matches!(state.overlay, Some(Overlay::TrustWorkspace)));
+    assert!(state.pending_trust.is_some());
+
+    // Declining closes the modal, keeps sensitive fields withheld, and hints `/trust`.
+    state.decline_workspace_trust();
+    assert!(state.overlay.is_none());
+    assert!(state.pending_trust.is_some());
+    assert!(state.config.mcp.is_empty());
+    assert!(state.post_edit_check.is_none());
+    assert!(state.notices.last().is_some_and(|n| n.text.contains("/trust")));
+
+    // `/trust` re-opens the modal.
+    assert!(matches!(state.handle_slash_command("/trust"), CommandAction::None));
+    assert!(matches!(state.overlay, Some(Overlay::TrustWorkspace)));
+
+    // Approving with persistence applies sensitive project config while preserving CLI overrides.
+    let action = state.approve_workspace_trust_with_store(true, Some(&trust_store_path));
+    assert!(matches!(
+        action,
+        CommandAction::ApplyWorkspaceTrust {
+            reconnect_mcp: true,
+            connect: None
+        }
+    ));
+    assert!(matches!(state.workspace_trust, WorkspaceTrustStatus::Trusted { .. }));
+    assert!(state.pending_trust.is_none());
+    assert!(state.config.mcp.contains_key("demo"));
+    assert_eq!(state.post_edit_check.as_deref(), Some("cargo check"));
+    // Explicit CLI `--approvals everything` must win over project `approvals = "never"`.
+    assert_eq!(state.approvals, ApprovalPolicy::Everything);
+
+    // Reloading from disk now trusts the workspace automatically for this config hash.
+    let reloaded = EntropyConfig::load_from_paths(None, Some(&ws), Some(&trust_store_path), false);
+    assert!(matches!(reloaded.trust, WorkspaceTrustStatus::Trusted { .. }));
+    assert!(reloaded.config.mcp.contains_key("demo"));
+
+    // Revoking removes the workspace from the persisted allowlist.
+    state.revoke_workspace_trust_with_store(Some(&trust_store_path));
+    let after_revoke = EntropyConfig::load_from_paths(None, Some(&ws), Some(&trust_store_path), false);
+    assert!(matches!(after_revoke.trust, WorkspaceTrustStatus::Untrusted { .. }));
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn search_overlay_ignores_stale_async_search_results() {
+    let mut state = test_state();
+    state.search_seq = 5;
+    state.overlay = Some(Overlay::Search {
+        query: "latest".into(),
+        hits: Vec::new(),
+        selected: 0,
+        searching: true,
+    });
+
+    // Stale result from seq 4 must be ignored and keep `searching = true`.
+    state.apply_event(TuiEvent::SearchResults {
+        seq: 4,
+        query: "late".into(),
+        hits: vec![entropy::ChatSearchHit {
+            chat_id: "old_chat".into(),
+            title: "Old".into(),
+            updated: 1,
+            role: "user".into(),
+            snippet: "late".into(),
+            match_count: 1,
+            message_count: 2,
+        }],
+    });
+    match &state.overlay {
+        Some(Overlay::Search {
+            hits, searching, ..
+        }) => {
+            assert!(hits.is_empty());
+            assert!(*searching);
+        }
+        other => panic!("unexpected overlay: {other:?}"),
+    }
+
+    // Matching seq 5 populates hits and clears `searching`.
+    state.apply_event(TuiEvent::SearchResults {
+        seq: 5,
+        query: "latest".into(),
+        hits: vec![entropy::ChatSearchHit {
+            chat_id: "new_chat".into(),
+            title: "New".into(),
+            updated: 2,
+            role: "user".into(),
+            snippet: "latest".into(),
+            match_count: 1,
+            message_count: 2,
+        }],
+    });
+    match &state.overlay {
+        Some(Overlay::Search {
+            hits, searching, ..
+        }) => {
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].chat_id, "new_chat");
+            assert!(!*searching);
+        }
+        other => panic!("unexpected overlay: {other:?}"),
+    }
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

@@ -52,6 +52,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::connect::Connection;
 use crate::state::WorkspaceCapabilities;
+use crate::stdio_writer::{
+    AsyncFrameWriter, DEFAULT_WRITER_QUEUE_CAPACITY, wait_transport_closed,
+};
 
 use commands::{
     emit_available_commands, expand_acp_skill_prompt, parse_acp_prompt_blocks,
@@ -176,7 +179,6 @@ pub async fn run_acp_io<R>(
 where
     R: AsyncBufRead + Unpin,
 {
-    let writer = Arc::new(Mutex::new(writer));
     let pending_client_reqs: PendingClientRequests = Arc::new(Mutex::new(HashMap::new()));
     let next_client_req_id = Arc::new(AtomicU64::new(1));
     let mut client_caps = AcpClientCapabilities::default();
@@ -184,6 +186,8 @@ where
     let mut acp_sessions: HashMap<String, AcpSession> = HashMap::new();
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
     let (transport_closed_tx, transport_closed_rx) = watch::channel(false);
+    let (writer, mut writer_closed_rx, writer_task) =
+        AsyncFrameWriter::spawn(writer, DEFAULT_WRITER_QUEUE_CAPACITY, transport_closed_tx.clone());
 
     const MAX_ACP_LINE_BYTES: usize = 96 * 1024 * 1024;
     let mut reader = reader;
@@ -192,12 +196,27 @@ where
 
     loop {
         let any_active = acp_sessions.values().any(|s| s.active_prompt.is_some());
-        if stdin_closed && !any_active {
+        if (stdin_closed && !any_active) || *writer_closed_rx.borrow() {
             break;
         }
 
         tokio::select! {
             biased;
+
+            _ = wait_transport_closed(&mut writer_closed_rx) => {
+                pending_client_reqs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                for (sid, sess) in &acp_sessions {
+                    if let Some(active) = &sess.active_prompt {
+                        active.cancelled.store(true, Ordering::SeqCst);
+                        let _ = active.cancel_tx.send(true);
+                        sess.sessions.stop(sid);
+                    }
+                }
+                break;
+            }
 
             Some(ev) = internal_rx.recv() => {
                 match ev {
@@ -218,13 +237,14 @@ where
                             }
                         }
                         if let Some(err) = error {
-                            write_rpc_error(&writer, Some(request_id), JSONRPC_INTERNAL_ERROR, &err);
+                            write_rpc_error(&writer, Some(request_id), JSONRPC_INTERNAL_ERROR, &err).await;
                         } else {
                             write_rpc_result(
                                 &writer,
                                 request_id,
                                 json!({ "stopReason": stop_reason }),
-                            );
+                            )
+                            .await;
                         }
                     }
                 }
@@ -253,7 +273,8 @@ where
                             None,
                             JSONRPC_PARSE_ERROR,
                             "JSON-RPC frame exceeded maximum size limit",
-                        );
+                        )
+                        .await;
                     }
                     Ok(Some(raw)) => {
                         let trimmed = raw.trim();
@@ -268,7 +289,8 @@ where
                                     None,
                                     JSONRPC_PARSE_ERROR,
                                     &format!("invalid JSON: {e}"),
-                                );
+                                )
+                                .await;
                                 continue;
                             }
                         };
@@ -299,7 +321,8 @@ where
                                 msg.get("id").cloned(),
                                 JSONRPC_INVALID_REQUEST,
                                 "missing JSON-RPC `method`",
-                            );
+                            )
+                            .await;
                             continue;
                         };
                         let id = msg.get("id").cloned();
@@ -325,6 +348,8 @@ where
         }
     }
 
+    drop(writer);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_task).await;
     Ok(())
 }
 
@@ -336,7 +361,7 @@ async fn handle_client_message(
     cfg: &AcpConfig,
     client_caps: &mut AcpClientCapabilities,
     acp_sessions: &mut HashMap<String, AcpSession>,
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: &AsyncFrameWriter,
     pending_client_reqs: &PendingClientRequests,
     next_client_req_id: &Arc<AtomicU64>,
     transport_closed: &watch::Receiver<bool>,
@@ -376,12 +401,13 @@ async fn handle_client_message(
                     },
                     "authMethods": []
                 }),
-            );
+            )
+            .await;
         }
 
         "authenticate" => {
             if let Some(req_id) = id {
-                write_rpc_result(writer, req_id, json!({}));
+                write_rpc_result(writer, req_id, json!({})).await;
             }
         }
 
@@ -397,7 +423,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INTERNAL_ERROR,
                     &format!("{e:#}"),
-                );
+                )
+                .await;
                 return;
             }
             let session_id = chat.id.clone();
@@ -427,8 +454,9 @@ async fn handle_client_message(
                     "models": models,
                     "configOptions": config_options
                 }),
-            );
-            emit_available_commands(writer, &session_id, &skills);
+            )
+            .await;
+            emit_available_commands(writer, &session_id, &skills).await;
         }
 
         "session/list" => {
@@ -457,7 +485,7 @@ async fn handle_client_message(
                     entry
                 })
                 .collect();
-            write_rpc_result(writer, req_id, json!({ "sessions": sessions }));
+            write_rpc_result(writer, req_id, json!({ "sessions": sessions })).await;
         }
 
         "session/load" | "session/resume" => {
@@ -468,7 +496,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     "missing `sessionId`",
-                );
+                )
+                .await;
                 return;
             };
             if acp_sessions
@@ -480,7 +509,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_REQUEST,
                     "cannot reload a session while a prompt turn is active",
-                );
+                )
+                .await;
                 return;
             }
             let cwd = resolve_session_cwd(&params, &cfg.workspace_root);
@@ -494,7 +524,8 @@ async fn handle_client_message(
                         Some(req_id),
                         JSONRPC_INVALID_PARAMS,
                         &format!("session `{session_id}` not found: {e:#}"),
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -515,10 +546,10 @@ async fn handle_client_message(
             let skills = session.skills.clone();
             if method == "session/load" {
                 // Replay persisted transcript chunks (including tool calls) before returning per ACP spec.
-                replay_chat_history(writer, session_id, &cwd, &session.chat.messages);
+                replay_chat_history(writer, session_id, &cwd, &session.chat.messages).await;
             }
             acp_sessions.insert(session_id.to_string(), session);
-            emit_available_commands(writer, session_id, &skills);
+            emit_available_commands(writer, session_id, &skills).await;
             write_rpc_result(
                 writer,
                 req_id,
@@ -527,7 +558,8 @@ async fn handle_client_message(
                     "models": models,
                     "configOptions": config_options
                 }),
-            );
+            )
+            .await;
         }
 
         "session/fork" => {
@@ -538,7 +570,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     "missing `sessionId`",
-                );
+                )
+                .await;
                 return;
             };
             let cwd = acp_sessions
@@ -555,7 +588,8 @@ async fn handle_client_message(
                         Some(req_id),
                         JSONRPC_INVALID_REQUEST,
                         "cannot fork session while a prompt turn is active",
-                    );
+                    )
+                    .await;
                     return;
                 }
                 (
@@ -576,7 +610,8 @@ async fn handle_client_message(
                             Some(req_id),
                             JSONRPC_INVALID_PARAMS,
                             &format!("session `{source_id}` not found: {e:#}"),
-                        );
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -596,7 +631,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INTERNAL_ERROR,
                     &format!("{e:#}"),
-                );
+                )
+                .await;
                 return;
             }
             let forked_id = forked_chat.id.clone();
@@ -632,8 +668,9 @@ async fn handle_client_message(
                     "models": models,
                     "configOptions": config_options
                 }),
-            );
-            emit_available_commands(writer, &forked_id, &skills);
+            )
+            .await;
+            emit_available_commands(writer, &forked_id, &skills).await;
         }
 
         "session/set_mode" => {
@@ -644,7 +681,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     "missing `sessionId`",
-                );
+                )
+                .await;
                 return;
             };
             let Some(mode_id) = params.get("modeId").and_then(Value::as_str) else {
@@ -653,7 +691,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     "missing `modeId`",
-                );
+                )
+                .await;
                 return;
             };
             let Some(sess) = acp_sessions.get_mut(session_id) else {
@@ -662,7 +701,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     "unknown `sessionId`",
-                );
+                )
+                .await;
                 return;
             };
             if !apply_session_mode(sess, mode_id) {
@@ -671,7 +711,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     &format!("unsupported mode `{mode_id}` (expected `build` or `plan`)"),
-                );
+                )
+                .await;
                 return;
             }
             emit_session_update(
@@ -681,9 +722,10 @@ async fn handle_client_message(
                     "sessionUpdate": "current_mode_update",
                     "currentModeId": sess.mode
                 }),
-            );
-            emit_config_options_update(writer, session_id, sess);
-            write_rpc_result(writer, req_id, json!({}));
+            )
+            .await;
+            emit_config_options_update(writer, session_id, sess).await;
+            write_rpc_result(writer, req_id, json!({})).await;
         }
 
         "session/set_model" | "session/set_config_option" => {
@@ -694,7 +736,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     "missing `sessionId`",
-                );
+                )
+                .await;
                 return;
             };
             let Some(sess) = acp_sessions.get_mut(session_id) else {
@@ -703,7 +746,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     "unknown `sessionId`",
-                );
+                )
+                .await;
                 return;
             };
             if method == "session/set_config_option" {
@@ -713,7 +757,8 @@ async fn handle_client_message(
                         Some(req_id),
                         JSONRPC_INVALID_PARAMS,
                         "missing `configId`",
-                    );
+                    )
+                    .await;
                     return;
                 };
                 let Some(value) = params.get("value").and_then(Value::as_str) else {
@@ -722,7 +767,8 @@ async fn handle_client_message(
                         Some(req_id),
                         JSONRPC_INVALID_PARAMS,
                         "missing `value`",
-                    );
+                    )
+                    .await;
                     return;
                 };
                 match config_id {
@@ -733,7 +779,8 @@ async fn handle_client_message(
                                 Some(req_id),
                                 JSONRPC_INVALID_PARAMS,
                                 &format!("unsupported mode `{value}`"),
-                            );
+                            )
+                            .await;
                             return;
                         }
                         emit_session_update(
@@ -743,7 +790,8 @@ async fn handle_client_message(
                                 "sessionUpdate": "current_mode_update",
                                 "currentModeId": sess.mode
                             }),
-                        );
+                        )
+                        .await;
                     }
                     "model" => {
                         if value.trim().is_empty() {
@@ -752,7 +800,8 @@ async fn handle_client_message(
                                 Some(req_id),
                                 JSONRPC_INVALID_PARAMS,
                                 "empty `model` value",
-                            );
+                            )
+                            .await;
                             return;
                         }
                         apply_session_model(sess, value);
@@ -764,7 +813,8 @@ async fn handle_client_message(
                                 Some(req_id),
                                 JSONRPC_INVALID_PARAMS,
                                 &format!("unsupported thought_level `{value}` (expected auto|off|low|medium|high)"),
-                            );
+                            )
+                            .await;
                             return;
                         };
                         sess.connection.reasoning_effort = effort;
@@ -776,7 +826,8 @@ async fn handle_client_message(
                                 Some(req_id),
                                 JSONRPC_INVALID_PARAMS,
                                 &format!("unsupported approvals `{value}` (expected commands|everything|never)"),
-                            );
+                            )
+                            .await;
                             return;
                         };
                         sess.approvals = policy;
@@ -788,7 +839,8 @@ async fn handle_client_message(
                                 Some(req_id),
                                 JSONRPC_INVALID_PARAMS,
                                 &format!("unsupported sandbox `{value}` (expected off|workspace|workspace-net)"),
-                            );
+                            )
+                            .await;
                             return;
                         };
                         sess.sandbox = mode;
@@ -799,7 +851,8 @@ async fn handle_client_message(
                             Some(req_id),
                             JSONRPC_INVALID_PARAMS,
                             &format!("unsupported configId `{other}`"),
-                        );
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -811,8 +864,9 @@ async fn handle_client_message(
                         "sessionUpdate": "config_option_update",
                         "configOptions": options
                     }),
-                );
-                write_rpc_result(writer, req_id, json!({ "configOptions": options }));
+                )
+                .await;
+                write_rpc_result(writer, req_id, json!({ "configOptions": options })).await;
                 return;
             }
 
@@ -826,12 +880,13 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     "missing `modelId`",
-                );
+                )
+                .await;
                 return;
             };
             apply_session_model(sess, model_id);
-            emit_config_options_update(writer, session_id, sess);
-            write_rpc_result(writer, req_id, json!({}));
+            emit_config_options_update(writer, session_id, sess).await;
+            write_rpc_result(writer, req_id, json!({})).await;
         }
 
         "session/cancel" => {
@@ -845,7 +900,7 @@ async fn handle_client_message(
                 cancel_pending_client_requests(pending_client_reqs, session_id);
             }
             if let Some(req_id) = id {
-                write_rpc_result(writer, req_id, json!({}));
+                write_rpc_result(writer, req_id, json!({})).await;
             }
         }
 
@@ -857,7 +912,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     "missing `sessionId`",
-                );
+                )
+                .await;
                 return;
             };
             let Some(sess) = acp_sessions.get_mut(session_id) else {
@@ -866,7 +922,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     "unknown `sessionId`",
-                );
+                )
+                .await;
                 return;
             };
             if sess.active_prompt.is_some() {
@@ -889,7 +946,8 @@ async fn handle_client_message(
                                 "stopReason": "end_turn",
                                 "_meta": { "steered": true }
                             }),
-                        );
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -898,7 +956,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_REQUEST,
                     "a prompt turn is already running in this session",
-                );
+                )
+                .await;
                 return;
             }
             let Some(blocks) = params.get("prompt").and_then(Value::as_array) else {
@@ -907,7 +966,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
                     "missing `prompt` array",
-                );
+                )
+                .await;
                 return;
             };
             let (mut prompt_text, images) = match parse_acp_prompt_blocks(blocks) {
@@ -918,12 +978,13 @@ async fn handle_client_message(
                         Some(req_id),
                         JSONRPC_INVALID_PARAMS,
                         &format!("{e:#}"),
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
             if prompt_text.trim().is_empty() && images.is_empty() {
-                write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, "empty prompt");
+                write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, "empty prompt").await;
                 return;
             }
 
@@ -958,7 +1019,7 @@ async fn handle_client_message(
                     .unwrap_or_else(|| {
                         "No model configured. Pass --url/--model or configure a profile.".into()
                     });
-                write_rpc_error(writer, Some(req_id), JSONRPC_INTERNAL_ERROR, &msg);
+                write_rpc_error(writer, Some(req_id), JSONRPC_INTERNAL_ERROR, &msg).await;
                 return;
             }
 
@@ -989,7 +1050,8 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_INTERNAL_ERROR,
                     &format!("{e:#}"),
-                );
+                )
+                .await;
                 return;
             }
             if let Some(title) = new_title {
@@ -1000,7 +1062,8 @@ async fn handle_client_message(
                         "sessionUpdate": "session_info_update",
                         "title": title
                     }),
-                );
+                )
+                .await;
             }
 
             spawn_acp_turn(
@@ -1013,7 +1076,8 @@ async fn handle_client_message(
                 pending_client_reqs,
                 next_client_req_id,
                 internal_tx,
-            );
+            )
+            .await;
         }
 
         other => {
@@ -1023,20 +1087,21 @@ async fn handle_client_message(
                     Some(req_id),
                     JSONRPC_METHOD_NOT_FOUND,
                     &format!("method `{other}` not implemented"),
-                );
+                )
+                .await;
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_acp_turn(
+pub(super) async fn spawn_acp_turn(
     sess: &mut AcpSession,
     session_id: &str,
     req_id: Value,
     checkpoint_label: &str,
     cfg: &AcpConfig,
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: &AsyncFrameWriter,
     pending_client_reqs: &PendingClientRequests,
     next_client_req_id: &Arc<AtomicU64>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
@@ -1051,7 +1116,8 @@ pub(super) fn spawn_acp_turn(
                     Some(req_id),
                     JSONRPC_INTERNAL_ERROR,
                     &format!("{e:#}"),
-                );
+                )
+                .await;
                 return;
             }
         };
@@ -1113,7 +1179,8 @@ pub(super) fn spawn_acp_turn(
                 Some(req_id),
                 JSONRPC_INTERNAL_ERROR,
                 &format!("{e:#}"),
-            );
+            )
+            .await;
             return;
         }
     };
@@ -1495,8 +1562,8 @@ pub(super) fn session_config_options(sess: &AcpSession) -> Value {
     ])
 }
 
-pub(super) fn emit_config_options_update(
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+pub(super) async fn emit_config_options_update(
+    writer: &AsyncFrameWriter,
     session_id: &str,
     sess: &AcpSession,
 ) {
@@ -1507,7 +1574,8 @@ pub(super) fn emit_config_options_update(
             "sessionUpdate": "config_option_update",
             "configOptions": session_config_options(sess)
         }),
-    );
+    )
+    .await;
 }
 
 fn session_modes_payload(sess: &AcpSession) -> Value {
@@ -1596,8 +1664,8 @@ pub(super) fn format_rfc3339_utc(unix_secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-pub(super) fn emit_text_chunk(
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+pub(super) async fn emit_text_chunk(
+    writer: &AsyncFrameWriter,
     session_id: &str,
     update_kind: &str,
     text: &str,
@@ -1615,11 +1683,34 @@ pub(super) fn emit_text_chunk(
                 "text": text
             }
         }),
+    )
+    .await;
+}
+
+pub(super) fn try_emit_text_chunk(
+    writer: &AsyncFrameWriter,
+    session_id: &str,
+    update_kind: &str,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    try_emit_session_update(
+        writer,
+        session_id,
+        json!({
+            "sessionUpdate": update_kind,
+            "content": {
+                "type": "text",
+                "text": text
+            }
+        }),
     );
 }
 
-pub(super) fn emit_session_update(
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+pub(super) async fn emit_session_update(
+    writer: &AsyncFrameWriter,
     session_id: &str,
     update: Value,
 ) {
@@ -1633,10 +1724,29 @@ pub(super) fn emit_session_update(
                 "update": update
             }
         }),
+    )
+    .await;
+}
+
+pub(super) fn try_emit_session_update(
+    writer: &AsyncFrameWriter,
+    session_id: &str,
+    update: Value,
+) {
+    try_write_json_line(
+        writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": update
+            }
+        }),
     );
 }
 
-pub(super) fn write_rpc_result(writer: &Arc<Mutex<Box<dyn Write + Send>>>, id: Value, result: Value) {
+pub(super) async fn write_rpc_result(writer: &AsyncFrameWriter, id: Value, result: Value) {
     write_json_line(
         writer,
         &json!({
@@ -1644,11 +1754,12 @@ pub(super) fn write_rpc_result(writer: &Arc<Mutex<Box<dyn Write + Send>>>, id: V
             "id": id,
             "result": result
         }),
-    );
+    )
+    .await;
 }
 
-pub(super) fn write_rpc_error(
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+pub(super) async fn write_rpc_error(
+    writer: &AsyncFrameWriter,
     id: Option<Value>,
     code: i64,
     message: &str,
@@ -1663,7 +1774,8 @@ pub(super) fn write_rpc_error(
                 "message": message
             }
         }),
-    );
+    )
+    .await;
 }
 
 #[derive(Debug)]
@@ -1723,12 +1835,10 @@ pub(crate) async fn read_line_limited<R: AsyncBufRead + Unpin>(
     Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
-pub(super) fn write_json_line(writer: &Arc<Mutex<Box<dyn Write + Send>>>, val: &Value) {
-    let mut buf = Vec::with_capacity(256);
-    if serde_json::to_writer(&mut buf, val).is_ok() {
-        buf.push(b'\n');
-        let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = w.write_all(&buf);
-        let _ = w.flush();
-    }
+pub(super) async fn write_json_line(writer: &AsyncFrameWriter, val: &Value) -> bool {
+    writer.send_json(val).await
+}
+
+pub(super) fn try_write_json_line(writer: &AsyncFrameWriter, val: &Value) -> bool {
+    writer.try_send_json(val)
 }

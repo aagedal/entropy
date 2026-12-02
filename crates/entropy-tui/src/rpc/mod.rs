@@ -27,10 +27,13 @@ use entropy::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::connect::Connection;
 use crate::state::WorkspaceCapabilities;
+use crate::stdio_writer::{
+    AsyncFrameWriter, DEFAULT_WRITER_QUEUE_CAPACITY, wait_transport_closed,
+};
 
 const RPC_PROTOCOL_VERSION: u32 = 1;
 
@@ -254,11 +257,16 @@ where
 
     let sessions = Arc::new(SessionManager::new());
     let event_log = Arc::new(EventLog::new(DEFAULT_EVENT_LOG_CAPACITY));
-    let writer = Arc::new(Mutex::new(writer));
+    let (transport_closed_tx, _transport_closed_rx) = watch::channel(false);
+    let (writer, mut writer_closed_rx, writer_task) =
+        AsyncFrameWriter::spawn(writer, DEFAULT_WRITER_QUEUE_CAPACITY, transport_closed_tx);
     let include_deltas = Arc::new(AtomicBool::new(cfg.include_deltas));
 
     let mut chat = cfg.initial_chat.clone();
-    let _ = cfg.store.reconcile_orphaned_subagents(&project_id, &chat.id);
+    let _ = cfg
+        .store
+        .reconcile_orphaned_subagents_async(&project_id, &chat.id)
+        .await;
     let mut checkpoints = cfg.store.load_checkpoints(&project_id, &chat.id);
     let mut redo_checkpoints: Vec<TurnCheckpoint> = Vec::new();
 
@@ -273,33 +281,37 @@ where
     let metrics_for_pump = metrics_state.clone();
     let event_pump = tokio::spawn(async move {
         let mut last_sent_seq = 0u64;
-        let emit_one = |ev: &entropy::SequencedEvent, last_seq: &mut u64| {
-            if ev.seq <= *last_seq {
-                return;
-            }
-            *last_seq = ev.seq;
-            if let HarnessEvent::Metrics { metrics, .. } = &ev.event
-                && let Ok(mut guard) = metrics_for_pump.lock()
-            {
-                guard.1.accumulate(metrics);
-                guard.0 = Some(metrics.clone());
-            }
-            if matches!(ev.event, HarnessEvent::Delta { .. })
-                && !deltas_flag.load(Ordering::Relaxed)
-            {
-                return;
-            }
-            write_json_line(&writer_for_events, ev);
-        };
         loop {
             match event_rx.recv().await {
-                Ok(ev) => emit_one(&ev, &mut last_sent_seq),
+                Ok(ev) => {
+                    if !emit_rpc_event(
+                        &ev,
+                        &mut last_sent_seq,
+                        &metrics_for_pump,
+                        &deltas_flag,
+                        &writer_for_events,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     // Recover any missed durable events (Approval, State, Message, Metrics)
                     // from the ring buffer so RPC clients never deadlock on a dropped event.
                     if let Some(log) = event_log_weak.upgrade() {
                         for missed in log.since(last_sent_seq) {
-                            emit_one(&missed, &mut last_sent_seq);
+                            if !emit_rpc_event(
+                                &missed,
+                                &mut last_sent_seq,
+                                &metrics_for_pump,
+                                &deltas_flag,
+                                &writer_for_events,
+                            )
+                            .await
+                            {
+                                return;
+                            }
                         }
                     } else {
                         break;
@@ -333,7 +345,8 @@ where
             "checkpoints": checkpoints.len(),
             "seq": event_log.latest_seq(),
         }),
-    );
+    )
+    .await;
 
     const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
@@ -343,12 +356,17 @@ where
     let mut active_turn = false;
 
     loop {
-        if stdin_closed && !active_turn {
+        if (stdin_closed && !active_turn) || *writer_closed_rx.borrow() {
             break;
         }
 
         tokio::select! {
             biased;
+
+            _ = wait_transport_closed(&mut writer_closed_rx) => {
+                sessions.stop_all();
+                break;
+            }
 
             Some(ev) = internal_rx.recv() => {
                 match ev {
@@ -388,7 +406,8 @@ where
                             "type": "response",
                             "ok": false,
                             "error": "RPC line exceeded maximum size limit"
-                        }));
+                        }))
+                        .await;
                         continue;
                     }
                     Err(crate::acp::ReadLineError::Io(e)) => {
@@ -396,7 +415,8 @@ where
                             "type": "response",
                             "ok": false,
                             "error": format!("stdin read error: {e}")
-                        }));
+                        }))
+                        .await;
                         stdin_closed = true;
                         sessions.stop_all();
                         continue;
@@ -413,7 +433,8 @@ where
                             "type": "response",
                             "ok": false,
                             "error": format!("invalid command JSON: {e}")
-                        }));
+                        }))
+                        .await;
                         continue;
                     }
                 };
@@ -421,7 +442,7 @@ where
                 let envelope: RpcEnvelope = match serde_json::from_value(raw_val) {
                     Ok(env) => env,
                     Err(e) => {
-                        write_err(&writer, fallback_id, format!("invalid command JSON: {e}"));
+                        write_err(&writer, fallback_id, format!("invalid command JSON: {e}")).await;
                         continue;
                     }
                 };
@@ -431,19 +452,19 @@ where
                         if active_turn {
                             match when_busy {
                                 WhenBusy::Reject => {
-                                    write_err(&writer, req_id, "busy: turn already running (use when_busy: \"steer\" or \"follow_up\")");
+                                    write_err(&writer, req_id, "busy: turn already running (use when_busy: \"steer\" or \"follow_up\")").await;
                                 }
                                 WhenBusy::Steer => {
                                     match load_rpc_images(&cfg.workspace_root, &images) {
                                         Ok(loaded_imgs) => {
                                             let msg = build_user_message(&text, &loaded_imgs, None);
                                             if sessions.steer(&chat.id, msg) {
-                                                write_ok(&writer, req_id, json!({"queued": "steer", "chat": chat.id}));
+                                                write_ok(&writer, req_id, json!({"queued": "steer", "chat": chat.id})).await;
                                             } else {
-                                                write_err(&writer, req_id, "failed to enqueue steer");
+                                                write_err(&writer, req_id, "failed to enqueue steer").await;
                                             }
                                         }
-                                        Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                                        Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
                                     }
                                 }
                                 WhenBusy::FollowUp => {
@@ -451,25 +472,25 @@ where
                                         Ok(loaded_imgs) => {
                                             let msg = build_user_message(&text, &loaded_imgs, None);
                                             if sessions.follow_up(&chat.id, msg) {
-                                                write_ok(&writer, req_id, json!({"queued": "follow_up", "chat": chat.id}));
+                                                write_ok(&writer, req_id, json!({"queued": "follow_up", "chat": chat.id})).await;
                                             } else {
-                                                write_err(&writer, req_id, "failed to enqueue follow_up");
+                                                write_err(&writer, req_id, "failed to enqueue follow_up").await;
                                             }
                                         }
-                                        Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                                        Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
                                     }
                                 }
                             }
                             continue;
                         }
                         if !cfg.connection.is_ready() {
-                            write_err(&writer, req_id, "no model connected");
+                            write_err(&writer, req_id, "no model connected").await;
                             continue;
                         }
                         let loaded_imgs = match load_rpc_images(&cfg.workspace_root, &images) {
                             Ok(v) => v,
                             Err(e) => {
-                                write_err(&writer, req_id, format!("{e:#}"));
+                                write_err(&writer, req_id, format!("{e:#}")).await;
                                 continue;
                             }
                         };
@@ -478,7 +499,7 @@ where
                         chat.messages.push(user_msg);
                         if let Err(e) = cfg.store.save(&mut chat) {
                             chat.messages.pop();
-                            write_err(&writer, req_id, format!("couldn't save chat: {e:#}"));
+                            write_err(&writer, req_id, format!("couldn't save chat: {e:#}")).await;
                             continue;
                         }
                         match spawn_rpc_turn(
@@ -497,59 +518,59 @@ where
                         ) {
                             Ok(()) => {
                                 active_turn = true;
-                                write_ok(&writer, req_id, json!({"started": true, "chat": chat.id}));
+                                write_ok(&writer, req_id, json!({"started": true, "chat": chat.id})).await;
                             }
-                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
                         }
                     }
 
                     RpcCommand::Steer { text, images } => {
                         if !active_turn {
-                            write_err(&writer, req_id, "no active turn to steer");
+                            write_err(&writer, req_id, "no active turn to steer").await;
                             continue;
                         }
                         match load_rpc_images(&cfg.workspace_root, &images) {
                             Ok(loaded_imgs) => {
                                 let msg = build_user_message(&text, &loaded_imgs, None);
                                 if sessions.steer(&chat.id, msg) {
-                                    write_ok(&writer, req_id, json!({"queued": "steer", "chat": chat.id}));
+                                    write_ok(&writer, req_id, json!({"queued": "steer", "chat": chat.id})).await;
                                 } else {
-                                    write_err(&writer, req_id, "failed to enqueue steer");
+                                    write_err(&writer, req_id, "failed to enqueue steer").await;
                                 }
                             }
-                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
                         }
                     }
 
                     RpcCommand::FollowUp { text, images } => {
                         if !active_turn {
-                            write_err(&writer, req_id, "no active turn for follow_up");
+                            write_err(&writer, req_id, "no active turn for follow_up").await;
                             continue;
                         }
                         match load_rpc_images(&cfg.workspace_root, &images) {
                             Ok(loaded_imgs) => {
                                 let msg = build_user_message(&text, &loaded_imgs, None);
                                 if sessions.follow_up(&chat.id, msg) {
-                                    write_ok(&writer, req_id, json!({"queued": "follow_up", "chat": chat.id}));
+                                    write_ok(&writer, req_id, json!({"queued": "follow_up", "chat": chat.id})).await;
                                 } else {
-                                    write_err(&writer, req_id, "failed to enqueue follow_up");
+                                    write_err(&writer, req_id, "failed to enqueue follow_up").await;
                                 }
                             }
-                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
                         }
                     }
 
                     RpcCommand::Continue => {
                         if active_turn {
-                            write_err(&writer, req_id, "turn already running");
+                            write_err(&writer, req_id, "turn already running").await;
                             continue;
                         }
                         if chat.messages.is_empty() {
-                            write_err(&writer, req_id, "nothing to continue");
+                            write_err(&writer, req_id, "nothing to continue").await;
                             continue;
                         }
                         if !cfg.connection.is_ready() {
-                            write_err(&writer, req_id, "no model connected");
+                            write_err(&writer, req_id, "no model connected").await;
                             continue;
                         }
                         let turn_message_index = chat.messages.len();
@@ -569,9 +590,9 @@ where
                         ) {
                             Ok(()) => {
                                 active_turn = true;
-                                write_ok(&writer, req_id, json!({"continued": true, "chat": chat.id}));
+                                write_ok(&writer, req_id, json!({"continued": true, "chat": chat.id})).await;
                             }
-                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
                         }
                     }
 
@@ -594,16 +615,16 @@ where
                             }
                         }
                         let answered = sessions.answer_checked(&chat.id, &call, allow);
-                        write_ok(&writer, req_id, json!({"answered": answered, "call": call, "allow": allow}));
+                        write_ok(&writer, req_id, json!({"answered": answered, "call": call, "allow": allow})).await;
                     }
 
                     RpcCommand::Stop { subagent } => {
                         if let Some(sub_id) = subagent {
                             let cancelled = sessions.cancel_subagent(&sub_id);
-                            write_ok(&writer, req_id, json!({"cancelled": cancelled, "subagent": sub_id}));
+                            write_ok(&writer, req_id, json!({"cancelled": cancelled, "subagent": sub_id})).await;
                         } else {
                             sessions.stop(&chat.id);
-                            write_ok(&writer, req_id, json!({"stopping": active_turn, "chat": chat.id}));
+                            write_ok(&writer, req_id, json!({"stopping": active_turn, "chat": chat.id})).await;
                         }
                     }
 
@@ -617,7 +638,8 @@ where
                                 "oldest_buffered_seq": event_log.oldest_buffered_seq(),
                                 "events": events,
                             }),
-                        );
+                        )
+                        .await;
                     }
 
                     RpcCommand::State => {
@@ -646,7 +668,8 @@ where
                                 "session_metrics": session_metrics,
                                 "latest_seq": event_log.latest_seq(),
                             }),
-                        );
+                        )
+                        .await;
                     }
 
                     RpcCommand::Context => {
@@ -701,7 +724,8 @@ where
                                 "approvals": approval_policy_label(cfg.approvals),
                                 "sandbox": cfg.sandbox.config_value(),
                             }),
-                        );
+                        )
+                        .await;
                     }
 
                     RpcCommand::Messages { offset, limit } => {
@@ -719,23 +743,27 @@ where
                                 "offset": start,
                                 "messages": &chat.messages[start..end],
                             }),
-                        );
+                        )
+                        .await;
                     }
 
                     RpcCommand::Sessions => {
                         let list = cfg.store.list(&project_id);
-                        write_ok(&writer, req_id, json!({"sessions": list}));
+                        write_ok(&writer, req_id, json!({"sessions": list})).await;
                     }
 
                     RpcCommand::Switch { session } => {
                         if active_turn {
-                            write_err(&writer, req_id, "stop the active turn before switching sessions");
+                            write_err(&writer, req_id, "stop the active turn before switching sessions").await;
                             continue;
                         }
                         match cfg.store.load(&project_id, &session) {
                             Ok(loaded) => {
                                 chat = loaded;
-                                let orphaned = cfg.store.reconcile_orphaned_subagents(&project_id, &chat.id);
+                                let orphaned = cfg
+                                    .store
+                                    .reconcile_orphaned_subagents_async(&project_id, &chat.id)
+                                    .await;
                                 checkpoints = cfg.store.load_checkpoints(&project_id, &chat.id);
                                 redo_checkpoints.clear();
                                 sessions.file_tracker().clear();
@@ -753,15 +781,16 @@ where
                                         "dangling_tool_calls": chat.dangling_tool_calls().len(),
                                         "orphaned_subagents": orphaned,
                                     }),
-                                );
+                                )
+                                .await;
                             }
-                            Err(e) => write_err(&writer, req_id, format!("couldn't load session: {e:#}")),
+                            Err(e) => write_err(&writer, req_id, format!("couldn't load session: {e:#}")).await,
                         }
                     }
 
                     RpcCommand::New => {
                         if active_turn {
-                            write_err(&writer, req_id, "stop the active turn before starting a new session");
+                            write_err(&writer, req_id, "stop the active turn before starting a new session").await;
                             continue;
                         }
                         chat = Chat::new(&project_id);
@@ -771,16 +800,16 @@ where
                         sessions.clear_session_approvals();
                         *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
                             (None, TurnMetrics::default());
-                        write_ok(&writer, req_id, json!({"chat": chat.id}));
+                        write_ok(&writer, req_id, json!({"chat": chat.id})).await;
                     }
 
                     RpcCommand::Fork { at } => {
                         if active_turn {
-                            write_err(&writer, req_id, "stop the active turn before forking");
+                            write_err(&writer, req_id, "stop the active turn before forking").await;
                             continue;
                         }
                         if chat.messages.is_empty() {
-                            write_err(&writer, req_id, "nothing to fork yet");
+                            write_err(&writer, req_id, "nothing to fork yet").await;
                             continue;
                         }
                         let count = at.unwrap_or(chat.messages.len()).min(chat.messages.len());
@@ -804,15 +833,16 @@ where
                                         "forked_at": chat.forked_at,
                                         "message_count": chat.messages.len(),
                                     }),
-                                );
+                                )
+                                .await;
                             }
-                            Err(e) => write_err(&writer, req_id, format!("fork failed: {e:#}")),
+                            Err(e) => write_err(&writer, req_id, format!("fork failed: {e:#}")).await,
                         }
                     }
 
                     RpcCommand::DeleteSession { session } => {
                         if active_turn && session == chat.id {
-                            write_err(&writer, req_id, "stop the active turn before deleting the active session");
+                            write_err(&writer, req_id, "stop the active turn before deleting the active session").await;
                             continue;
                         }
                         sessions.stop_and_delete(&session);
@@ -835,19 +865,20 @@ where
                                         "session": session,
                                         "active_chat": chat.id,
                                     }),
-                                );
+                                )
+                                .await;
                             }
-                            Err(e) => write_err(&writer, req_id, format!("delete failed: {e:#}")),
+                            Err(e) => write_err(&writer, req_id, format!("delete failed: {e:#}")).await,
                         }
                     }
 
                     RpcCommand::Undo => {
                         if active_turn {
-                            write_err(&writer, req_id, "wait for the active turn before running undo");
+                            write_err(&writer, req_id, "wait for the active turn before running undo").await;
                             continue;
                         }
                         let Some(ckpt) = checkpoints.pop() else {
-                            write_err(&writer, req_id, "no turn checkpoints to undo");
+                            write_err(&writer, req_id, "no turn checkpoints to undo").await;
                             continue;
                         };
                         match ckpt.restore_with_redo() {
@@ -865,22 +896,23 @@ where
                                         "remaining_checkpoints": checkpoints.len(),
                                         "redo_available": redo_checkpoints.len(),
                                     }),
-                                );
+                                )
+                                .await;
                             }
                             Err(e) => {
                                 checkpoints.push(ckpt);
-                                write_err(&writer, req_id, format!("undo failed: {e:#}"));
+                                write_err(&writer, req_id, format!("undo failed: {e:#}")).await;
                             }
                         }
                     }
 
                     RpcCommand::Redo => {
                         if active_turn {
-                            write_err(&writer, req_id, "wait for the active turn before running redo");
+                            write_err(&writer, req_id, "wait for the active turn before running redo").await;
                             continue;
                         }
                         let Some(redo) = redo_checkpoints.pop() else {
-                            write_err(&writer, req_id, "no undone turn checkpoints to redo");
+                            write_err(&writer, req_id, "no undone turn checkpoints to redo").await;
                             continue;
                         };
                         match redo.restore_with_redo() {
@@ -898,18 +930,19 @@ where
                                         "remaining_checkpoints": checkpoints.len(),
                                         "redo_available": redo_checkpoints.len(),
                                     }),
-                                );
+                                )
+                                .await;
                             }
                             Err(e) => {
                                 redo_checkpoints.push(redo);
-                                write_err(&writer, req_id, format!("redo failed: {e:#}"));
+                                write_err(&writer, req_id, format!("redo failed: {e:#}")).await;
                             }
                         }
                     }
 
                     RpcCommand::Rewind { turn_index, restore_files } => {
                         if active_turn {
-                            write_err(&writer, req_id, "wait for the active turn before rewinding");
+                            write_err(&writer, req_id, "wait for the active turn before rewinding").await;
                             continue;
                         }
                         let target = turn_index.min(chat.messages.len());
@@ -940,7 +973,7 @@ where
                         if let Some(err) = restore_err {
                             // Persist remaining checkpoints so disk stays consistent with partial restore.
                             let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
-                            write_err(&writer, req_id, err);
+                            write_err(&writer, req_id, err).await;
                             continue;
                         }
                         redo_checkpoints.clear();
@@ -966,26 +999,27 @@ where
                                 "removed_files": removed_files,
                                 "remaining_checkpoints": checkpoints.len(),
                             }),
-                        );
+                        )
+                        .await;
                     }
 
                     RpcCommand::Compact { focus } => {
                         if active_turn {
-                            write_err(&writer, req_id, "wait for the active turn before compacting");
+                            write_err(&writer, req_id, "wait for the active turn before compacting").await;
                             continue;
                         }
                         if !cfg.connection.is_ready() {
-                            write_err(&writer, req_id, "no model connected");
+                            write_err(&writer, req_id, "no model connected").await;
                             continue;
                         }
                         let endpoint = cfg.connection.endpoint();
                         match compact_chat_with_focus(&cfg.store, &endpoint, &mut chat, 4, focus.as_deref()).await {
                             Ok(Some(summary)) => {
                                 sessions.file_tracker().clear_read_ranges();
-                                write_ok(&writer, req_id, json!({"compacted": true, "summary": summary}));
+                                write_ok(&writer, req_id, json!({"compacted": true, "summary": summary})).await;
                             }
-                            Ok(None) => write_ok(&writer, req_id, json!({"compacted": false})),
-                            Err(e) => write_err(&writer, req_id, format!("compaction failed: {e:#}")),
+                            Ok(None) => write_ok(&writer, req_id, json!({"compacted": false})).await,
+                            Err(e) => write_err(&writer, req_id, format!("compaction failed: {e:#}")).await,
                         }
                     }
 
@@ -1003,7 +1037,8 @@ where
                                         "edits": cfg.capabilities.edits,
                                         "bash": cfg.capabilities.bash,
                                     }),
-                                );
+                                )
+                                .await;
                             }
                             "build" | "default" => {
                                 if !build_capabilities.edits && !build_capabilities.bash {
@@ -1011,7 +1046,8 @@ where
                                         &writer,
                                         req_id,
                                         "cannot switch to `build` mode when edits and bash are both disabled by CLI flags",
-                                    );
+                                    )
+                                    .await;
                                     continue;
                                 }
                                 plan_mode = false;
@@ -1024,10 +1060,11 @@ where
                                         "edits": cfg.capabilities.edits,
                                         "bash": cfg.capabilities.bash,
                                     }),
-                                );
+                                )
+                                .await;
                             }
                             other => {
-                                write_err(&writer, req_id, format!("unknown mode `{other}` (use `build` or `plan`)"));
+                                write_err(&writer, req_id, format!("unknown mode `{other}` (use `build` or `plan`)")).await;
                             }
                         }
                     }
@@ -1035,7 +1072,7 @@ where
                     RpcCommand::SetModel { model, context_window, think } => {
                         let trimmed = model.trim();
                         if trimmed.is_empty() {
-                            write_err(&writer, req_id, "model cannot be empty");
+                            write_err(&writer, req_id, "model cannot be empty").await;
                             continue;
                         }
                         if let Some(t) = think.as_deref() {
@@ -1044,7 +1081,8 @@ where
                                     &writer,
                                     req_id,
                                     format!("unknown think level `{t}` (use auto|off|low|medium|high)"),
-                                );
+                                )
+                                .await;
                                 continue;
                             };
                             cfg.connection.reasoning_effort = parsed;
@@ -1068,7 +1106,8 @@ where
                                 "context_window": cfg.connection.context_window,
                                 "think": cfg.connection.reasoning_effort.config_value(),
                             }),
-                        );
+                        )
+                        .await;
                     }
 
                     RpcCommand::SetApprovals { policy } => {
@@ -1087,7 +1126,8 @@ where
                                     &writer,
                                     req_id,
                                     format!("unknown approval policy `{other}` (use commands|everything|never)"),
-                                );
+                                )
+                                .await;
                                 continue;
                             }
                         }
@@ -1095,7 +1135,8 @@ where
                             &writer,
                             req_id,
                             json!({ "approvals": approval_policy_label(cfg.approvals) }),
-                        );
+                        )
+                        .await;
                     }
 
                     RpcCommand::SetSandbox { mode } => {
@@ -1104,7 +1145,8 @@ where
                                 &writer,
                                 req_id,
                                 format!("unknown sandbox mode `{mode}` (use workspace|workspace-net|off)"),
-                            );
+                            )
+                            .await;
                             continue;
                         };
                         cfg.sandbox = parsed;
@@ -1112,7 +1154,8 @@ where
                             &writer,
                             req_id,
                             json!({ "sandbox": cfg.sandbox.config_value() }),
-                        );
+                        )
+                        .await;
                     }
 
                     RpcCommand::Skills => {
@@ -1131,7 +1174,7 @@ where
                                 })
                             })
                             .collect();
-                        write_ok(&writer, req_id, json!({ "skills": list }));
+                        write_ok(&writer, req_id, json!({ "skills": list })).await;
                     }
 
                     RpcCommand::McpStatus => {
@@ -1145,7 +1188,8 @@ where
                                     "resource_count": mcp.resources().len(),
                                     "prompt_count": mcp.prompts().len(),
                                 }),
-                            );
+                            )
+                            .await;
                         } else {
                             write_ok(
                                 &writer,
@@ -1156,7 +1200,8 @@ where
                                     "resource_count": 0,
                                     "prompt_count": 0,
                                 }),
-                            );
+                            )
+                            .await;
                         }
                     }
 
@@ -1172,19 +1217,19 @@ where
                                     .collect()
                             })
                             .unwrap_or_default();
-                        write_ok(&writer, req_id, json!({ "resources": resources }));
+                        write_ok(&writer, req_id, json!({ "resources": resources })).await;
                     }
 
                     RpcCommand::McpReadResource { server, uri } => {
                         let Some(mcp) = &mcp_manager else {
-                            write_err(&writer, req_id, "no MCP servers connected");
+                            write_err(&writer, req_id, "no MCP servers connected").await;
                             continue;
                         };
                         match mcp.read_resource(server.as_deref(), &uri).await {
                             Ok(content) => {
-                                write_ok(&writer, req_id, json!({ "uri": uri, "content": content }))
+                                write_ok(&writer, req_id, json!({ "uri": uri, "content": content })).await
                             }
-                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
                         }
                     }
 
@@ -1200,37 +1245,37 @@ where
                                     .collect()
                             })
                             .unwrap_or_default();
-                        write_ok(&writer, req_id, json!({ "prompts": prompts }));
+                        write_ok(&writer, req_id, json!({ "prompts": prompts })).await;
                     }
 
                     RpcCommand::McpGetPrompt { server, name, arguments } => {
                         let Some(mcp) = &mcp_manager else {
-                            write_err(&writer, req_id, "no MCP servers connected");
+                            write_err(&writer, req_id, "no MCP servers connected").await;
                             continue;
                         };
                         let args_obj = if arguments.is_object() { arguments } else { json!({}) };
                         match mcp.get_prompt(server.as_deref(), &name, args_obj).await {
                             Ok(messages) => {
-                                write_ok(&writer, req_id, json!({ "name": name, "messages": messages }))
+                                write_ok(&writer, req_id, json!({ "name": name, "messages": messages })).await
                             }
-                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
                         }
                     }
 
                     RpcCommand::Patches => {
                         let patches = list_worktree_patches(&cfg.store, &project_id, &chat.id);
-                        write_ok(&writer, req_id, json!({ "patches": patches }));
+                        write_ok(&writer, req_id, json!({ "patches": patches })).await;
                     }
 
                     RpcCommand::ApplyPatch { target, three_way } => {
                         if active_turn {
-                            write_err(&writer, req_id, "wait for the active turn before applying a patch");
+                            write_err(&writer, req_id, "wait for the active turn before applying a patch").await;
                             continue;
                         }
                         let patches = list_worktree_patches(&cfg.store, &project_id, &chat.id);
                         let target_str = target.as_deref().map(str::trim).unwrap_or("");
                         let Some(chosen) = resolve_rpc_patch(&patches, target_str) else {
-                            write_err(&writer, req_id, "no matching worktree patch found");
+                            write_err(&writer, req_id, "no matching worktree patch found").await;
                             continue;
                         };
                         match git::apply_patch_file_with_options(
@@ -1240,18 +1285,21 @@ where
                         )
                         .await
                         {
-                            Ok(summary) => write_ok(
-                                &writer,
-                                req_id,
-                                json!({
-                                    "applied": true,
-                                    "subagent_id": chosen.subagent_id,
-                                    "patch_path": chosen.patch_path.display().to_string(),
-                                    "three_way": three_way,
-                                    "summary": summary,
-                                }),
-                            ),
-                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                            Ok(summary) => {
+                                write_ok(
+                                    &writer,
+                                    req_id,
+                                    json!({
+                                        "applied": true,
+                                        "subagent_id": chosen.subagent_id,
+                                        "patch_path": chosen.patch_path.display().to_string(),
+                                        "three_way": three_way,
+                                        "summary": summary,
+                                    }),
+                                )
+                                .await
+                            }
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
                         }
                     }
 
@@ -1259,20 +1307,23 @@ where
                         let patches = list_worktree_patches(&cfg.store, &project_id, &chat.id);
                         let target_str = target.as_deref().map(str::trim).unwrap_or("");
                         let Some(chosen) = resolve_rpc_patch(&patches, target_str) else {
-                            write_err(&writer, req_id, "no matching worktree patch found");
+                            write_err(&writer, req_id, "no matching worktree patch found").await;
                             continue;
                         };
                         match discard_worktree_patch(&chosen.patch_path) {
-                            Ok(removed) => write_ok(
-                                &writer,
-                                req_id,
-                                json!({
-                                    "discarded": removed,
-                                    "subagent_id": chosen.subagent_id,
-                                    "patch_path": chosen.patch_path.display().to_string(),
-                                }),
-                            ),
-                            Err(e) => write_err(&writer, req_id, format!("{e:#}")),
+                            Ok(removed) => {
+                                write_ok(
+                                    &writer,
+                                    req_id,
+                                    json!({
+                                        "discarded": removed,
+                                        "subagent_id": chosen.subagent_id,
+                                        "patch_path": chosen.patch_path.display().to_string(),
+                                    }),
+                                )
+                                .await
+                            }
+                            Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
                         }
                     }
 
@@ -1284,12 +1335,13 @@ where
                             &writer,
                             req_id,
                             json!({"include_deltas": include_deltas.load(Ordering::Relaxed)}),
-                        );
+                        )
+                        .await;
                     }
 
                     RpcCommand::Quit => {
                         sessions.stop_all();
-                        write_ok(&writer, req_id, json!({"quitting": true}));
+                        write_ok(&writer, req_id, json!({"quitting": true})).await;
                         event_pump.abort();
                         break;
                     }
@@ -1300,7 +1352,32 @@ where
 
     drop(event_log);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(200), event_pump).await;
+    drop(writer);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_task).await;
     Ok(())
+}
+
+async fn emit_rpc_event(
+    ev: &entropy::SequencedEvent,
+    last_seq: &mut u64,
+    metrics_for_pump: &Arc<Mutex<(Option<TurnMetrics>, TurnMetrics)>>,
+    deltas_flag: &Arc<AtomicBool>,
+    writer: &AsyncFrameWriter,
+) -> bool {
+    if ev.seq <= *last_seq {
+        return true;
+    }
+    *last_seq = ev.seq;
+    if let HarnessEvent::Metrics { metrics, .. } = &ev.event
+        && let Ok(mut guard) = metrics_for_pump.lock()
+    {
+        guard.1.accumulate(metrics);
+        guard.0 = Some(metrics.clone());
+    }
+    if matches!(ev.event, HarnessEvent::Delta { .. }) && !deltas_flag.load(Ordering::Relaxed) {
+        return true;
+    }
+    write_json_line(writer, ev).await
 }
 
 fn resolve_rpc_patch<'a>(
@@ -1470,7 +1547,7 @@ fn load_rpc_images(workspace_root: &Path, paths: &[String]) -> anyhow::Result<Ve
     Ok(out)
 }
 
-fn write_ok(writer: &Arc<Mutex<Box<dyn Write + Send>>>, id: Option<Value>, mut payload: Value) {
+async fn write_ok(writer: &AsyncFrameWriter, id: Option<Value>, mut payload: Value) {
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("type".into(), json!("response"));
         obj.insert("ok".into(), json!(true));
@@ -1478,14 +1555,10 @@ fn write_ok(writer: &Arc<Mutex<Box<dyn Write + Send>>>, id: Option<Value>, mut p
             obj.insert("id".into(), id);
         }
     }
-    write_json_line(writer, &payload);
+    write_json_line(writer, &payload).await;
 }
 
-fn write_err(
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
-    id: Option<Value>,
-    error: impl Into<String>,
-) {
+async fn write_err(writer: &AsyncFrameWriter, id: Option<Value>, error: impl Into<String>) {
     let mut obj = json!({
         "type": "response",
         "ok": false,
@@ -1494,20 +1567,14 @@ fn write_err(
     if let Some(id) = id {
         obj["id"] = id;
     }
-    write_json_line(writer, &obj);
+    write_json_line(writer, &obj).await;
 }
 
-fn write_json_line<T: serde::Serialize + ?Sized>(
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+async fn write_json_line<T: serde::Serialize + ?Sized>(
+    writer: &AsyncFrameWriter,
     val: &T,
-) {
-    let mut buf = Vec::with_capacity(256);
-    if serde_json::to_writer(&mut buf, val).is_ok() {
-        buf.push(b'\n');
-        let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = w.write_all(&buf);
-        let _ = w.flush();
-    }
+) -> bool {
+    writer.send_json(val).await
 }
 
 #[cfg(test)]

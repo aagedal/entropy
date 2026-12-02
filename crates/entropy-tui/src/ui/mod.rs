@@ -104,8 +104,8 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let queued_height = if state.queued_prompt.is_some() { 1 } else { 0 };
     let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
     let composer_inner_w = area.width.saturating_sub(2).max(1) as usize;
-    let (wrapped_rows, _) = state.composer.wrapped_layout(composer_inner_w);
-    let composer_lines = wrapped_rows.len().clamp(1, 6);
+    let composer_layout = state.composer.wrapped_layout(composer_inner_w);
+    let composer_lines = composer_layout.0.len().clamp(1, 6);
     let composer_height = (composer_lines as u16) + 2;
 
     let chunks = Layout::default()
@@ -136,7 +136,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if !state.pending_images.is_empty() {
         draw_attachments_strip(frame, chunks[5], state);
     }
-    draw_composer(frame, chunks[6], state);
+    draw_composer(frame, chunks[6], state, composer_layout, composer_inner_w);
     draw_footer(frame, chunks[7], state);
 
     let suggestions = state.slash_suggestions();
@@ -191,9 +191,7 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
     for id in &state.subagent_order {
         if let Some(sub) = state.active_subagents.get(id) {
             tokens = tokens.saturating_add(sub.tokens);
-            if sub.patch_status.is_none()
-                && sub.patch_path.as_ref().is_some_and(|p| p.is_file())
-            {
+            if sub.patch_status.is_none() && sub.patch_path.is_some() && sub.patch_exists {
                 ready_patches += 1;
             }
             if sub.is_running() {
@@ -519,7 +517,13 @@ fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
 }
 
-fn draw_composer(frame: &mut Frame, area: Rect, state: &AppState) {
+fn draw_composer(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    precomputed_layout: (Vec<String>, (usize, usize)),
+    precomputed_width: usize,
+) {
     let (title, border_color) = if state.pending_approval.is_some() {
         (" Approval ", WARN)
     } else if state.composer.text.starts_with('!') && !state.busy {
@@ -577,7 +581,11 @@ fn draw_composer(frame: &mut Frame, area: Rect, state: &AppState) {
 
     let inner_w = inner.width.max(1) as usize;
     let inner_h = inner.height.max(1) as usize;
-    let (wrapped_rows, (cursor_row, cursor_col)) = state.composer.wrapped_layout(inner_w);
+    let (wrapped_rows, (cursor_row, cursor_col)) = if inner_w == precomputed_width {
+        precomputed_layout
+    } else {
+        state.composer.wrapped_layout(inner_w)
+    };
     let scroll_y = if cursor_row >= inner_h {
         cursor_row + 1 - inner_h
     } else {

@@ -7,11 +7,11 @@ mod highlight;
 mod input;
 mod rpc;
 mod state;
+mod stdio_writer;
 mod ui;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,7 +34,8 @@ use entropy::{
     HostFileSystem, ImageAttachment, LocalShellRunner, LspManager, MAX_STEPS, McpManager,
     PromptConfig, ReasoningEffort, SandboxMode, SandboxedShellRunner, SessionManager,
     SubagentHandler, SubagentPersistence, ToolProvider, TurnConfig, WebFetchProvider, Workspace,
-    WorkspaceFolder, build_user_message, files, git, models, project_id_for_path, run_turn, skills,
+    WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, build_user_message, files, git,
+    models, project_id_for_path, run_turn, skills,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -45,7 +46,8 @@ use crate::connect::{Connection, ConnectionSpec, resolve_connection_spec};
 use crate::headless::run_headless;
 use crate::input::{AltShortcut, LoopEffect, handle_key_event, match_alt_shortcut};
 use crate::state::{
-    AppState, QueuedPrompt, TuiEvent, TuiEventSink, TuiSubagentObserver, WorkspaceCapabilities,
+    AppState, CliConfigOverrides, PendingWorkspaceTrust, QueuedPrompt, TuiEvent, TuiEventSink,
+    TuiSubagentObserver, WorkspaceCapabilities,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -221,6 +223,11 @@ struct Cli {
     #[arg(long = "mcp-auth", value_name = "SERVER")]
     mcp_auth: Option<String>,
 
+    /// Trust security-sensitive settings in `<workspace>/.entropy/config.toml` for this run
+    /// (MCP/LSP servers, hooks, custom tools, post_edit_check, approvals/sandbox, custom endpoints).
+    #[arg(long)]
+    trust_workspace: bool,
+
     /// Custom directory for storing Entropy chat transcripts.
     #[arg(long)]
     chats_dir: Option<PathBuf>,
@@ -241,14 +248,25 @@ async fn main() -> anyhow::Result<()> {
         None => ChatStore::default_store()?,
     };
 
-    let mut config = EntropyConfig::load(Some(&workspace_root));
+    let trust_store_path = WorkspaceTrustStore::default_path();
+    let loaded = EntropyConfig::load_with_trust(
+        Some(&workspace_root),
+        trust_store_path.as_deref(),
+        cli.trust_workspace,
+    );
+    let mut config = loaded.config;
     if let Some(server_name) = cli.mcp_auth {
         let Some(srv) = config.mcp.get(&server_name) else {
             let known: Vec<&str> = config.mcp.keys().map(String::as_str).collect();
-            let hint = if known.is_empty() {
-                "No MCP servers configured in config.toml.".to_string()
+            let trust_hint = if loaded.trust.is_untrusted() {
+                " Note: untrusted `.entropy/config.toml` MCP entries were withheld — pass `--trust-workspace` or trust this workspace in the TUI first."
             } else {
-                format!("Configured MCP servers: {}", known.join(", "))
+                ""
+            };
+            let hint = if known.is_empty() {
+                format!("No MCP servers configured in config.toml.{trust_hint}")
+            } else {
+                format!("Configured MCP servers: {}.{trust_hint}", known.join(", "))
             };
             anyhow::bail!("Unknown MCP server `{server_name}`. {hint}");
         };
@@ -273,6 +291,19 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    let cli_overrides = CliConfigOverrides {
+        profile: cli.profile.clone(),
+        provider: cli.provider.clone(),
+        url: cli.url.clone(),
+        api_key: cli.api_key.clone(),
+        model: cli.model.clone(),
+        context: cli.context,
+        think: cli.think.map(Into::into),
+        approvals: cli.approvals.map(Into::into),
+        sandbox: cli.sandbox.map(Into::into),
+        check: cli.check.clone(),
+        web_fetch: cli.web_fetch,
+    };
     if let Some(check_cmd) = cli.check {
         config.post_edit_check = Some(check_cmd);
     }
@@ -338,7 +369,30 @@ async fn main() -> anyhow::Result<()> {
         Chat::new(&project_id)
     };
 
+    let warn_untrusted_non_interactive = |trust: &WorkspaceTrustStatus| {
+        if let WorkspaceTrustStatus::Untrusted {
+            config_path,
+            sensitive_items,
+            changed_since_trusted,
+            ..
+        } = trust
+        {
+            let reason = if *changed_since_trusted {
+                "changed since it was last trusted"
+            } else {
+                "is not in the workspace trust allowlist"
+            };
+            eprintln!(
+                "[entropy] Withheld {} sensitive setting(s) from {} ({reason}): {}. Pass `--trust-workspace` or run interactive TUI to trust.",
+                sensitive_items.len(),
+                config_path.display(),
+                sensitive_items.join("; ")
+            );
+        }
+    };
+
     if cli.acp {
+        warn_untrusted_non_interactive(&loaded.trust);
         let connection = resolve_connection_spec(spec).await;
         return acp::run_acp_stdio(acp::AcpConfig {
             workspace_root,
@@ -355,6 +409,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if cli.rpc {
+        warn_untrusted_non_interactive(&loaded.trust);
         let connection = resolve_connection_spec(spec).await;
         return rpc::run_rpc_stdio(rpc::RpcConfig {
             workspace_root,
@@ -373,6 +428,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if let Some(prompt_text) = cli.prompt {
+        warn_untrusted_non_interactive(&loaded.trust);
         let connection = resolve_connection_spec(spec).await;
         return run_headless(
             workspace_root,
@@ -390,14 +446,37 @@ async fn main() -> anyhow::Result<()> {
         .await;
     }
 
+    let pending_trust = match (&loaded.trust, loaded.project) {
+        (
+            WorkspaceTrustStatus::Untrusted {
+                config_path,
+                config_sha256,
+                sensitive_items,
+                changed_since_trusted,
+            },
+            Some(project_config),
+        ) => Some(Box::new(PendingWorkspaceTrust {
+            config_path: config_path.clone(),
+            config_sha256: config_sha256.clone(),
+            sensitive_items: sensitive_items.clone(),
+            changed_since_trusted: *changed_since_trusted,
+            global_config: loaded.global,
+            project_config,
+            cli_overrides,
+        })),
+        _ => None,
+    };
+
     // Launch TUI immediately with zero network blocking; resolve connection & probes in the background.
     let pending_connection = Connection::pending(&spec);
-    run_tui(
+    Box::pin(run_tui(
         workspace_root,
         store,
         pending_connection,
         spec,
         config,
+        loaded.trust,
+        pending_trust,
         approvals,
         base_capabilities,
         cli.plan,
@@ -405,7 +484,7 @@ async fn main() -> anyhow::Result<()> {
         initial_chat,
         initial_images,
         cli.inline,
-    )
+    ))
     .await
 }
 
@@ -624,6 +703,8 @@ async fn run_tui(
     connection: connect::Connection,
     initial_spec: ConnectionSpec,
     config: EntropyConfig,
+    workspace_trust: WorkspaceTrustStatus,
+    pending_trust: Option<Box<PendingWorkspaceTrust>>,
     approvals: ApprovalPolicy,
     capabilities: WorkspaceCapabilities,
     start_in_plan_mode: bool,
@@ -716,7 +797,8 @@ async fn run_tui(
         capabilities,
         initial_chat,
     )
-    .with_cli_options(start_in_plan_mode, max_steps);
+    .with_cli_options(start_in_plan_mode, max_steps)
+    .with_workspace_trust(workspace_trust, pending_trust);
     app_state.pending_images = initial_images;
     app_state.inline_mode = inline_mode;
 
@@ -956,23 +1038,13 @@ fn flush_inline_messages(
     if state.emitted_message_count >= total {
         return Ok(());
     }
-    let mut call_meta: HashMap<String, (String, String)> = HashMap::new();
-    for msg in &state.chat.messages {
-        if let Some(calls) = msg["tool_calls"].as_array() {
-            for c in calls {
-                if let Some(id) = c["id"].as_str() {
-                    let name = c["function"]["name"].as_str().unwrap_or("tool").to_string();
-                    let args = c["function"]["arguments"].as_str().unwrap_or("").to_string();
-                    call_meta.insert(id.to_string(), (name, args));
-                }
-            }
-        }
-    }
     let width = terminal.size().map(|s| s.width as usize).unwrap_or(100).max(20);
+    let mut cache = state.transcript_cache.borrow_mut();
+    cache.sync_metadata(&state.chat.messages);
     for idx in state.emitted_message_count..total {
         let lines = ui::render_message_for_scrollback(
             &state.chat.messages[idx],
-            &call_meta,
+            &cache.call_meta,
             state.show_thinking,
             state.expand_tools,
             state.raw_mode,
@@ -986,6 +1058,7 @@ fn flush_inline_messages(
             })?;
         }
     }
+    drop(cache);
     state.emitted_message_count = total;
     Ok(())
 }

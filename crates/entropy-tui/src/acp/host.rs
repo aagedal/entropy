@@ -2,16 +2,17 @@
 //! and integrated terminal (`terminal/*`) execution.
 
 use std::future::Future;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use entropy::{CommandOutput, CommandRunner, HostFileSystem, OutputCallback};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
+
+use crate::stdio_writer::AsyncFrameWriter;
 
 use super::{
     JSONRPC_METHOD_NOT_FOUND, PendingClientRequest, PendingClientRequests, write_json_line,
@@ -38,7 +39,7 @@ impl ClientRpcError {
 #[derive(Clone)]
 struct AcpClientBridge {
     session_id: String,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    writer: AsyncFrameWriter,
     pending: PendingClientRequests,
     next_req_id: Arc<AtomicU64>,
     transport_closed: watch::Receiver<bool>,
@@ -79,7 +80,13 @@ impl AcpClientBridge {
             "method": method,
             "params": params,
         });
-        write_json_line(&self.writer, &req);
+        if !write_json_line(&self.writer, &req).await {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id);
+            return Err(ClientRpcError::Cancelled);
+        }
 
         let mut closed_rx = self.transport_closed.clone();
         let wait_closed = async move {
@@ -164,7 +171,7 @@ impl AcpHostFileSystem {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         session_id: String,
-        writer: Arc<Mutex<Box<dyn Write + Send>>>,
+        writer: AsyncFrameWriter,
         pending: PendingClientRequests,
         next_req_id: Arc<AtomicU64>,
         transport_closed: watch::Receiver<bool>,
@@ -266,7 +273,7 @@ impl AcpTerminalRunner {
     pub(super) fn new(
         session_id: String,
         cwd: PathBuf,
-        writer: Arc<Mutex<Box<dyn Write + Send>>>,
+        writer: AsyncFrameWriter,
         pending: PendingClientRequests,
         next_req_id: Arc<AtomicU64>,
         transport_closed: watch::Receiver<bool>,

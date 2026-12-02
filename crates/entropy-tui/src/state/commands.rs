@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use entropy::{
     ApprovalPolicy, ContextBudget, EntropyConfig, LspManager, MAX_MEMORY_CHARS, ModelInfo,
-    PROJECT_MEMORY_FILE, ReasoningEffort, SandboxMode, SandboxedShellRunner, append_project_memory,
-    clear_project_memory, context, format_usd, load_project_memory, project_memory_path, skills,
+    PROJECT_MEMORY_FILE, ReasoningEffort, SandboxMode, SandboxedShellRunner, WorkspaceTrustStatus,
+    WorkspaceTrustStore, append_project_memory, clear_project_memory, config_sha256_hex, context,
+    format_usd, load_project_memory, project_memory_path, skills,
 };
 use serde_json::json;
 
@@ -51,13 +52,32 @@ impl AppState {
         }
 
         match proj.save_file(&path) {
-            Ok(()) => self.push_notice(
-                format!(
-                    "Pinned project config to {} (no raw API keys written).",
-                    path.display()
-                ),
-                false,
-            ),
+            Ok(()) => {
+                if proj.split_safe_and_sensitive().has_sensitive()
+                    && let Ok(bytes) = std::fs::read(&path)
+                {
+                    let sha = config_sha256_hex(&bytes);
+                    if let Some(trust_path) = WorkspaceTrustStore::default_path() {
+                        let _ = WorkspaceTrustStore::trust_and_save(
+                            &trust_path,
+                            &self.workspace_root,
+                            &sha,
+                        );
+                    }
+                    self.workspace_trust = WorkspaceTrustStatus::Trusted {
+                        config_path: path.clone(),
+                        config_sha256: sha,
+                    };
+                    self.pending_trust = None;
+                }
+                self.push_notice(
+                    format!(
+                        "Pinned project config to {} (no raw API keys written).",
+                        path.display()
+                    ),
+                    false,
+                );
+            }
             Err(e) => self.push_notice(format!("Couldn't save project config: {e:#}"), true),
         }
     }
@@ -423,10 +443,7 @@ impl AppState {
                 self.open_sessions_overlay();
                 CommandAction::None
             }
-            "search" | "find" => {
-                self.open_search_overlay(rest);
-                CommandAction::None
-            }
+            "search" | "find" => self.open_search_overlay(rest),
             "memory" | "mem" => {
                 let (sub, arg) = match rest.split_once(char::is_whitespace) {
                     Some((s, a)) => (s.trim().to_ascii_lowercase(), a.trim()),
@@ -942,6 +959,47 @@ impl AppState {
                     }
                 } else {
                     self.push_notice("Couldn't determine home directory for config.toml.", true);
+                }
+                CommandAction::None
+            }
+            "trust" => {
+                let sub = rest.trim().to_ascii_lowercase();
+                match sub.as_str() {
+                    "revoke" | "reset" | "untrust" => {
+                        self.revoke_workspace_trust();
+                    }
+                    "" | "status" | "show" => {
+                        if self.pending_trust.is_some() {
+                            self.overlay = Some(Overlay::TrustWorkspace);
+                        } else {
+                            let summary = match &self.workspace_trust {
+                                WorkspaceTrustStatus::NoProjectConfig => {
+                                    "Workspace trust: no `.entropy/config.toml` in this workspace."
+                                        .to_string()
+                                }
+                                WorkspaceTrustStatus::SafeOnly => {
+                                    "Workspace trust: `.entropy/config.toml` has only safe display/UX preferences (no sensitive fields)."
+                                        .to_string()
+                                }
+                                WorkspaceTrustStatus::Trusted { config_sha256, .. } => {
+                                    let short = &config_sha256[..config_sha256.len().min(12)];
+                                    format!(
+                                        "Workspace trust: trusted (sha256:{short}…). Run `/trust revoke` to remove from allowlist."
+                                    )
+                                }
+                                WorkspaceTrustStatus::Untrusted { sensitive_items, .. } => {
+                                    format!(
+                                        "Workspace trust: untrusted ({} sensitive setting(s) withheld).",
+                                        sensitive_items.len()
+                                    )
+                                }
+                            };
+                            self.push_notice(summary, false);
+                        }
+                    }
+                    _ => {
+                        self.push_notice("Usage: `/trust [status | revoke]`.", true);
+                    }
                 }
                 CommandAction::None
             }

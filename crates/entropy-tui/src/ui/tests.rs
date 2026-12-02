@@ -104,6 +104,7 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
             live_text: None,
             result: None,
             patch_path: None,
+            patch_exists: false,
             patch_status: None,
         },
     );
@@ -373,6 +374,7 @@ fn agents_overlay_displays_worktree_patch_and_roundtrips_diff_and_discard() {
             live_text: None,
             result: Some(summary),
             patch_path: Some(patch_file.clone()),
+            patch_exists: true,
             patch_status: None,
         },
     );
@@ -474,4 +476,208 @@ fn render_buf_text(buf: &ratatui::buffer::Buffer) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[test]
+fn transcript_cache_caches_finalized_messages_invalidates_on_layout_and_merges_notices() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let store = ChatStore::at(root.join("chats"));
+    let mut chat = Chat::new("p_cache");
+    chat.messages
+        .push(json!({ "role": "user", "content": "Inspect Cargo.toml" }));
+    chat.messages.push(json!({
+        "role": "assistant",
+        "content": "Reading Cargo.toml.",
+        "tool_calls": [{
+            "id": "call_pending",
+            "type": "function",
+            "function": { "name": "read", "arguments": "{\"path\":\"Cargo.toml\"}" }
+        }]
+    }));
+
+    let conn = Connection::pending(&crate::connect::ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(32_768),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    // Push notices out of chronological `after_message` order to verify merge-walk handles unsorted entries.
+    state.notices.push(crate::state::NoticeEntry {
+        after_message: 2,
+        text: "notice-after-2".into(),
+        is_error: false,
+    });
+    state.notices.push(crate::state::NoticeEntry {
+        after_message: 0,
+        text: "notice-after-0".into(),
+        is_error: false,
+    });
+    state.notices.push(crate::state::NoticeEntry {
+        after_message: 1,
+        text: "notice-after-1".into(),
+        is_error: false,
+    });
+
+    // Frame 1: user message (idx 0) is finalized and cached; assistant message (idx 1) has an
+    // incomplete tool call so it must NOT be cached yet.
+    let mut term = Terminal::new(TestBackend::new(90, 40)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen1 = render_buf_text(term.backend().buffer());
+    assert!(screen1.contains("notice-after-0"), "{screen1}");
+    assert!(screen1.contains("notice-after-1"), "{screen1}");
+    assert!(screen1.contains("notice-after-2"), "{screen1}");
+    {
+        let cache = state.transcript_cache.borrow();
+        assert!(cache.rendered_messages[0].is_some(), "user msg should be cached");
+        assert!(
+            cache.rendered_messages[1].is_none(),
+            "assistant msg with pending tool call must stay dynamic"
+        );
+        assert!(cache.call_meta.contains_key("call_pending"));
+        assert!(!cache.completed_calls.contains("call_pending"));
+    }
+
+    // Appending the matching tool receipt finalizes idx 1 and idx 2 on the next frame.
+    state.chat.messages.push(json!({
+        "role": "tool",
+        "tool_call_id": "call_pending",
+        "content": "[package]\nname = \"demo\""
+    }));
+    term.draw(|f| draw(f, &state)).unwrap();
+    let first_key = {
+        let cache = state.transcript_cache.borrow();
+        assert!(cache.rendered_messages[0].is_some());
+        assert!(cache.rendered_messages[1].is_some());
+        assert!(cache.rendered_messages[2].is_some());
+        assert!(cache.completed_calls.contains("call_pending"));
+        cache.key
+    };
+
+    // Changing terminal width invalidates and rebuilds under the new layout key.
+    let mut wide_term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    let wide_key = state.transcript_cache.borrow().key;
+    assert_ne!(first_key, wide_key);
+
+    // Starting a new chat clears the transcript cache completely.
+    state.start_new_chat();
+    {
+        let cache = state.transcript_cache.borrow();
+        assert!(cache.rendered_messages.is_empty());
+        assert!(cache.call_meta.is_empty());
+        assert!(cache.completed_calls.is_empty());
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn trust_workspace_overlay_and_cached_patch_badge_render_cleanly() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-trust-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p_trust");
+    let conn = Connection::pending(&crate::connect::ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(32_768),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+
+    // Cached `patch_exists` controls `[patch]` badge without hitting disk.
+    state.subagent_order.push("wt_mem".into());
+    state.active_subagents.insert(
+        "wt_mem".into(),
+        ActiveSubagent {
+            id: "wt_mem".into(),
+            child_chat_id: None,
+            role: "Worktree".into(),
+            title: "Cached patch check".into(),
+            prompt: "test".into(),
+            model: "qwen3-coder".into(),
+            status: "done".into(),
+            started_at: None,
+            elapsed_ms: 100,
+            tokens: 100,
+            steps: Vec::new(),
+            live_text: None,
+            result: None,
+            patch_path: Some(root.join("nonexistent-on-disk.patch")),
+            patch_exists: false,
+            patch_status: None,
+        },
+    );
+    state.overlay = Some(Overlay::Agents {
+        selected: 0,
+        detail: None,
+    });
+    let mut term = Terminal::new(TestBackend::new(110, 34)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let no_badge = render_buf_text(term.backend().buffer());
+    assert!(!no_badge.contains("[patch]"), "expected no [patch] badge when patch_exists=false:\n{no_badge}");
+
+    state.active_subagents.get_mut("wt_mem").unwrap().patch_exists = true;
+    term.draw(|f| draw(f, &state)).unwrap();
+    let with_badge = render_buf_text(term.backend().buffer());
+    assert!(with_badge.contains("[patch]"), "expected [patch] badge when patch_exists=true:\n{with_badge}");
+
+    // Render `Overlay::TrustWorkspace` modal.
+    let pending = crate::state::PendingWorkspaceTrust {
+        config_path: root.join(".entropy/config.toml"),
+        config_sha256: "deadbeef".into(),
+        sensitive_items: vec![
+            "[mcp.github] (command)".into(),
+            "post_edit_check = \"cargo test\"".into(),
+        ],
+        changed_since_trusted: true,
+        global_config: entropy::EntropyConfig::default(),
+        project_config: entropy::EntropyConfig::default(),
+        cli_overrides: crate::state::CliConfigOverrides::default(),
+    };
+    state = state.with_workspace_trust(
+        entropy::WorkspaceTrustStatus::Untrusted {
+            config_path: pending.config_path.clone(),
+            config_sha256: pending.config_sha256.clone(),
+            sensitive_items: pending.sensitive_items.clone(),
+            changed_since_trusted: true,
+        },
+        Some(Box::new(pending)),
+    );
+    term.draw(|f| draw(f, &state)).unwrap();
+    let trust_screen = render_buf_text(term.backend().buffer());
+    assert!(trust_screen.contains("Workspace Trust"), "{trust_screen}");
+    assert!(trust_screen.contains("[mcp.github]"), "{trust_screen}");
+    assert!(trust_screen.contains("post_edit_check"), "{trust_screen}");
+    assert!(trust_screen.contains("Trust & remember"), "{trust_screen}");
+
+    let _ = std::fs::remove_dir_all(&root);
 }

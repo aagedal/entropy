@@ -1,6 +1,6 @@
 //! Chat transcript layout: bubbles, tool cards, markdown rows, thinking blocks, and scrollback formatting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -12,7 +12,7 @@ use ratatui::widgets::{
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use crate::state::AppState;
+use crate::state::{AppState, NoticeEntry, TranscriptLayoutKey};
 use super::{
     ACCENT, ACCENT_ALT, ALT_P_LABEL, BORDER_SUBTLE, BOT_BG, BOT_BORDER, BOT_FG, BRANCH, CODE_BG,
     CODE_FG, DIFF_ADD_BG, DIFF_DEL_BG, ERR, ERR_BG, MUTED, NOTICE_BG, OK, SPINNER, TOOL_BG,
@@ -169,25 +169,17 @@ fn build_transcript_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
         out.push(Line::default());
     }
 
-    // Map tool_call_id -> (name, arguments) and track which calls already have tool output cards.
-    let mut call_meta: HashMap<String, (String, String)> = HashMap::new();
-    let mut completed_calls: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for msg in &state.chat.messages {
-        if let Some(calls) = msg["tool_calls"].as_array() {
-            for c in calls {
-                if let Some(id) = c["id"].as_str() {
-                    let name = c["function"]["name"].as_str().unwrap_or("tool").to_string();
-                    let args = c["function"]["arguments"].as_str().unwrap_or("").to_string();
-                    call_meta.insert(id.to_string(), (name, args));
-                }
-            }
-        }
-        if msg["role"].as_str() == Some("tool")
-            && let Some(id) = msg["tool_call_id"].as_str()
-        {
-            completed_calls.insert(id.to_string());
-        }
-    }
+    // Maintain tool_call_id -> (name, args) and completed_calls incrementally across frames.
+    let layout_key = TranscriptLayoutKey {
+        width,
+        show_thinking: state.show_thinking,
+        expand_tools: state.expand_tools,
+        raw_mode: state.raw_mode,
+        compaction_before: state.chat.compaction.as_ref().map(|c| c.before_index),
+    };
+    let mut cache = state.transcript_cache.borrow_mut();
+    cache.sync_metadata(&state.chat.messages);
+    cache.prepare_layout(layout_key, state.chat.messages.len());
 
     // Width budgets: user bubbles snug on right (up to 72%), assistant cards on left (up to 84%).
     let user_max_box = ((width * 72) / 100).max(20).min(width.saturating_sub(2));
@@ -198,154 +190,37 @@ fn build_transcript_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
     } else {
         0
     };
+    let mut notices = NoticeWalker::new(&state.notices);
     if start_idx == 0 {
-        push_notices_at(&mut out, state, 0, width, bot_max_box);
+        notices.push_at(&mut out, 0, width, bot_max_box);
     } else if start_idx == state.chat.messages.len() {
         // In `--inline` mode, flushed messages are already in scrollback, so render any notices
         // attached after the latest flushed message instead of dropping them.
-        push_notices_at(&mut out, state, start_idx, width, bot_max_box);
+        notices.push_at(&mut out, start_idx, width, bot_max_box);
     }
 
     for (idx, msg) in state.chat.messages.iter().enumerate().skip(start_idx) {
-        if state.raw_mode {
-            push_raw_message_lines(&mut out, msg, &call_meta, state.show_thinking, width);
-            push_notices_at(&mut out, state, idx + 1, width, bot_max_box);
-            continue;
-        }
-        if let Some(comp) = &state.chat.compaction
-            && comp.before_index == idx
-        {
-            push_centered_divider(&mut out, "compacted earlier turns into summary", width, BRANCH);
-            out.push(Line::default());
-        }
-
-        match msg["role"].as_str().unwrap_or("") {
-            "user" => {
-                let text = extract_text(&msg["content"]);
-                let images = extract_image_names(&msg["content"]);
-                let inner_max = user_max_box.saturating_sub(4).max(12);
-                let mut body: Vec<Vec<Span<'static>>> = Vec::new();
-                if !images.is_empty() {
-                    let badges = images
-                        .iter()
-                        .map(|n| format!("[img: {n}]"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    body.push(vec![Span::styled(
-                        truncate_display(&badges, inner_max),
-                        Style::default().fg(ACCENT),
-                    )]);
-                }
-                if !text.trim().is_empty() || body.is_empty() {
-                    for line in wrap_plain(&text, inner_max) {
-                        body.push(vec![Span::styled(line, Style::default().fg(USER_FG))]);
-                    }
-                }
-                render_bubble(
-                    &mut out,
-                    BubbleAlign::Right,
-                    vec![Span::styled(
-                        "You",
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                    )],
-                    body,
-                    user_max_box,
-                    width,
-                    USER_BORDER,
-                    USER_BG,
-                );
-                out.push(Line::default());
+        if let Some(cached) = cache.rendered_messages[idx].as_ref() {
+            out.extend(cached.iter().cloned());
+        } else {
+            let (msg_lines, is_finalized) = render_message_lines(
+                idx,
+                msg,
+                state,
+                &cache.call_meta,
+                &cache.completed_calls,
+                width,
+                user_max_box,
+                bot_max_box,
+            );
+            out.extend(msg_lines.iter().cloned());
+            if is_finalized {
+                cache.rendered_messages[idx] = Some(msg_lines);
             }
-            "assistant" => {
-                let reasoning = msg["reasoning"].as_str().unwrap_or("").trim();
-                let content = msg["content"].as_str().unwrap_or("").trim();
-                let calls = msg["tool_calls"].as_array();
-
-                if !reasoning.is_empty() {
-                    render_thinking(&mut out, reasoning, state.show_thinking, bot_max_box, width, false);
-                }
-
-                if !content.is_empty() {
-                    let inner_max = bot_max_box.saturating_sub(4).max(16);
-                    let body = render_markdown_rows(content, inner_max);
-                    render_bubble(
-                        &mut out,
-                        BubbleAlign::Left,
-                        vec![Span::styled(
-                            "◆ Entropy",
-                            Style::default().fg(OK).add_modifier(Modifier::BOLD),
-                        )],
-                        body,
-                        bot_max_box,
-                        width,
-                        BOT_BORDER,
-                        BOT_BG,
-                    );
-                    out.push(Line::default());
-                }
-
-                if let Some(calls) = calls {
-                    for call in calls {
-                        let id = call["id"].as_str().unwrap_or("");
-                        if !id.is_empty() && completed_calls.contains(id) {
-                            continue;
-                        }
-                        let name = call["function"]["name"].as_str().unwrap_or("tool");
-                        let args = call["function"]["arguments"].as_str().unwrap_or("");
-                        if let Some(live) = state.live_tool_outputs.get(id) {
-                            let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
-                            render_live_tool_card(
-                                &mut out,
-                                spin,
-                                name,
-                                args,
-                                live,
-                                state.expand_tools,
-                                bot_max_box,
-                                width,
-                            );
-                            out.push(Line::default());
-                            continue;
-                        }
-                        let summary = summarize_tool_args(name, args);
-                        out.push(Line::from(vec![
-                            Span::raw("  "),
-                            Span::styled("⚙ ", Style::default().fg(WARN)),
-                            Span::styled(
-                                name.to_string(),
-                                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                format!(" {}", truncate_display(&summary, bot_max_box.saturating_sub(name.len() + 8))),
-                                Style::default().fg(MUTED),
-                            ),
-                        ]));
-                    }
-                }
-            }
-            "tool" => {
-                let call_id = msg["tool_call_id"].as_str().unwrap_or("");
-                let (tool_name, tool_args) = call_meta
-                    .get(call_id)
-                    .map(|(n, a)| (n.as_str(), a.as_str()))
-                    .unwrap_or(("tool", ""));
-                let content = msg["content"].as_str().unwrap_or("");
-                render_tool_card(
-                    &mut out,
-                    tool_name,
-                    tool_args,
-                    content,
-                    state.expand_tools,
-                    bot_max_box,
-                    width,
-                );
-                out.push(Line::default());
-            }
-            _ => {}
         }
-
-        push_notices_at(&mut out, state, idx + 1, width, bot_max_box);
+        notices.push_at(&mut out, idx + 1, width, bot_max_box);
     }
+    drop(cache);
 
     // Live streaming reasoning & assistant bubble.
     if state.busy {
@@ -538,52 +413,259 @@ fn push_centered_divider(out: &mut Vec<Line<'static>>, text: &str, width: usize,
     ]));
 }
 
-fn push_notices_at(
-    out: &mut Vec<Line<'static>>,
-    state: &AppState,
+/// Renders one transcript message and returns `(lines, is_finalized)`.
+/// A message is finalized (and safe to cache) unless it is an assistant message with uncompleted
+/// tool calls that may still be streaming live output or awaiting tool receipts.
+#[allow(clippy::too_many_arguments)]
+fn render_message_lines(
     idx: usize,
+    msg: &Value,
+    state: &AppState,
+    call_meta: &HashMap<String, (String, String)>,
+    completed_calls: &HashSet<String>,
+    width: usize,
+    user_max_box: usize,
+    bot_max_box: usize,
+) -> (Vec<Line<'static>>, bool) {
+    let mut out = Vec::new();
+    if state.raw_mode {
+        push_raw_message_lines(&mut out, msg, call_meta, state.show_thinking, width);
+        return (out, true);
+    }
+    if let Some(comp) = &state.chat.compaction
+        && comp.before_index == idx
+    {
+        push_centered_divider(&mut out, "compacted earlier turns into summary", width, BRANCH);
+        out.push(Line::default());
+    }
+
+    let mut is_finalized = true;
+    match msg["role"].as_str().unwrap_or("") {
+        "user" => {
+            let text = extract_text(&msg["content"]);
+            let images = extract_image_names(&msg["content"]);
+            let inner_max = user_max_box.saturating_sub(4).max(12);
+            let mut body: Vec<Vec<Span<'static>>> = Vec::new();
+            if !images.is_empty() {
+                let badges = images
+                    .iter()
+                    .map(|n| format!("[img: {n}]"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                body.push(vec![Span::styled(
+                    truncate_display(&badges, inner_max),
+                    Style::default().fg(ACCENT),
+                )]);
+            }
+            if !text.trim().is_empty() || body.is_empty() {
+                for line in wrap_plain(&text, inner_max) {
+                    body.push(vec![Span::styled(line, Style::default().fg(USER_FG))]);
+                }
+            }
+            render_bubble(
+                &mut out,
+                BubbleAlign::Right,
+                vec![Span::styled(
+                    "You",
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                )],
+                body,
+                user_max_box,
+                width,
+                USER_BORDER,
+                USER_BG,
+            );
+            out.push(Line::default());
+        }
+        "assistant" => {
+            let reasoning = msg["reasoning"].as_str().unwrap_or("").trim();
+            let content = msg["content"].as_str().unwrap_or("").trim();
+            let calls = msg["tool_calls"].as_array();
+
+            if !reasoning.is_empty() {
+                render_thinking(&mut out, reasoning, state.show_thinking, bot_max_box, width, false);
+            }
+
+            if !content.is_empty() {
+                let inner_max = bot_max_box.saturating_sub(4).max(16);
+                let body = render_markdown_rows(content, inner_max);
+                render_bubble(
+                    &mut out,
+                    BubbleAlign::Left,
+                    vec![Span::styled(
+                        "◆ Entropy",
+                        Style::default().fg(OK).add_modifier(Modifier::BOLD),
+                    )],
+                    body,
+                    bot_max_box,
+                    width,
+                    BOT_BORDER,
+                    BOT_BG,
+                );
+                out.push(Line::default());
+            }
+
+            if let Some(calls) = calls {
+                for call in calls {
+                    let id = call["id"].as_str().unwrap_or("");
+                    if !id.is_empty() && completed_calls.contains(id) {
+                        continue;
+                    }
+                    is_finalized = false;
+                    let name = call["function"]["name"].as_str().unwrap_or("tool");
+                    let args = call["function"]["arguments"].as_str().unwrap_or("");
+                    if let Some(live) = state.live_tool_outputs.get(id) {
+                        let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+                        render_live_tool_card(
+                            &mut out,
+                            spin,
+                            name,
+                            args,
+                            live,
+                            state.expand_tools,
+                            bot_max_box,
+                            width,
+                        );
+                        out.push(Line::default());
+                        continue;
+                    }
+                    let summary = summarize_tool_args(name, args);
+                    out.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled("⚙ ", Style::default().fg(WARN)),
+                        Span::styled(
+                            name.to_string(),
+                            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(
+                                " {}",
+                                truncate_display(&summary, bot_max_box.saturating_sub(name.len() + 8))
+                            ),
+                            Style::default().fg(MUTED),
+                        ),
+                    ]));
+                }
+            }
+        }
+        "tool" => {
+            let call_id = msg["tool_call_id"].as_str().unwrap_or("");
+            let (tool_name, tool_args) = call_meta
+                .get(call_id)
+                .map(|(n, a)| (n.as_str(), a.as_str()))
+                .unwrap_or(("tool", ""));
+            let content = msg["content"].as_str().unwrap_or("");
+            render_tool_card(
+                &mut out,
+                tool_name,
+                tool_args,
+                content,
+                state.expand_tools,
+                bot_max_box,
+                width,
+            );
+            out.push(Line::default());
+        }
+        _ => {}
+    }
+
+    (out, is_finalized)
+}
+
+/// Linear-time O(M + K) merge-walker for inline transcript notices.
+struct NoticeWalker<'a> {
+    notices: &'a [NoticeEntry],
+    sorted_indices: Option<Vec<usize>>,
+    cursor: usize,
+}
+
+impl<'a> NoticeWalker<'a> {
+    fn new(notices: &'a [NoticeEntry]) -> Self {
+        let is_sorted = notices
+            .windows(2)
+            .all(|w| w[0].after_message <= w[1].after_message);
+        let sorted_indices = if is_sorted {
+            None
+        } else {
+            let mut idxs: Vec<usize> = (0..notices.len()).collect();
+            idxs.sort_by_key(|&i| notices[i].after_message);
+            Some(idxs)
+        };
+        Self {
+            notices,
+            sorted_indices,
+            cursor: 0,
+        }
+    }
+
+    fn entry_at(&self, pos: usize) -> &'a NoticeEntry {
+        match &self.sorted_indices {
+            Some(idxs) => &self.notices[idxs[pos]],
+            None => &self.notices[pos],
+        }
+    }
+
+    fn push_at(
+        &mut self,
+        out: &mut Vec<Line<'static>>,
+        idx: usize,
+        width: usize,
+        bot_max_box: usize,
+    ) {
+        let len = self.notices.len();
+        while self.cursor < len && self.entry_at(self.cursor).after_message < idx {
+            self.cursor += 1;
+        }
+        while self.cursor < len && self.entry_at(self.cursor).after_message == idx {
+            render_notice_entry(out, self.entry_at(self.cursor), width, bot_max_box);
+            self.cursor += 1;
+        }
+    }
+}
+
+fn render_notice_entry(
+    out: &mut Vec<Line<'static>>,
+    n: &NoticeEntry,
     width: usize,
     bot_max_box: usize,
 ) {
-    for n in state.notices.iter().filter(|n| n.after_message == idx) {
-        let max_box = bot_max_box.min(width.saturating_sub(4));
-        let inner_max = max_box.saturating_sub(4).max(16);
-        if n.is_error {
-            let body: Vec<Vec<Span<'static>>> = wrap_plain(&n.text, inner_max)
-                .into_iter()
-                .map(|line| vec![Span::styled(line, Style::default().fg(ERR))])
-                .collect();
-            render_bubble(
-                out,
-                BubbleAlign::Left,
-                vec![Span::styled(
-                    "✖ Error",
-                    Style::default().fg(ERR).add_modifier(Modifier::BOLD),
-                )],
-                body,
-                max_box,
-                width,
-                ERR,
-                ERR_BG,
-            );
-        } else {
-            let body: Vec<Vec<Span<'static>>> = wrap_plain(&n.text, inner_max)
-                .into_iter()
-                .map(|line| vec![Span::styled(line, Style::default().fg(ACCENT_ALT))])
-                .collect();
-            render_bubble(
-                out,
-                BubbleAlign::Center,
-                vec![Span::styled("ℹ", Style::default().fg(ACCENT_ALT))],
-                body,
-                max_box,
-                width,
-                BORDER_SUBTLE,
-                NOTICE_BG,
-            );
-        }
-        out.push(Line::default());
+    let max_box = bot_max_box.min(width.saturating_sub(4));
+    let inner_max = max_box.saturating_sub(4).max(16);
+    if n.is_error {
+        let body: Vec<Vec<Span<'static>>> = wrap_plain(&n.text, inner_max)
+            .into_iter()
+            .map(|line| vec![Span::styled(line, Style::default().fg(ERR))])
+            .collect();
+        render_bubble(
+            out,
+            BubbleAlign::Left,
+            vec![Span::styled(
+                "✖ Error",
+                Style::default().fg(ERR).add_modifier(Modifier::BOLD),
+            )],
+            body,
+            max_box,
+            width,
+            ERR,
+            ERR_BG,
+        );
+    } else {
+        let body: Vec<Vec<Span<'static>>> = wrap_plain(&n.text, inner_max)
+            .into_iter()
+            .map(|line| vec![Span::styled(line, Style::default().fg(ACCENT_ALT))])
+            .collect();
+        render_bubble(
+            out,
+            BubbleAlign::Center,
+            vec![Span::styled("ℹ", Style::default().fg(ACCENT_ALT))],
+            body,
+            max_box,
+            width,
+            BORDER_SUBTLE,
+            NOTICE_BG,
+        );
     }
+    out.push(Line::default());
 }
 
 fn render_thinking(
@@ -773,18 +855,9 @@ pub fn render_message_for_scrollback(
 
 /// Formats the full chat transcript as clean, borderless plain text for `Alt+R` native scrollback view.
 pub fn format_plain_transcript(state: &AppState) -> String {
-    let mut call_meta: HashMap<String, (String, String)> = HashMap::new();
-    for msg in &state.chat.messages {
-        if let Some(calls) = msg["tool_calls"].as_array() {
-            for c in calls {
-                if let Some(id) = c["id"].as_str() {
-                    let name = c["function"]["name"].as_str().unwrap_or("tool").to_string();
-                    let args = c["function"]["arguments"].as_str().unwrap_or("").to_string();
-                    call_meta.insert(id.to_string(), (name, args));
-                }
-            }
-        }
-    }
+    let mut cache = state.transcript_cache.borrow_mut();
+    cache.sync_metadata(&state.chat.messages);
+    let call_meta = &cache.call_meta;
 
     let mut out = String::new();
     for msg in &state.chat.messages {
