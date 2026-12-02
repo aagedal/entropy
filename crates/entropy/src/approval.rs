@@ -189,15 +189,8 @@ impl ApprovalRules {
         let normalized = normalize_whitespace(trimmed);
         let lower = normalized.to_ascii_lowercase();
 
-        let unquoted_segments: Vec<String> = split_shell_segments(&lower)
-            .into_iter()
-            .map(|seg| {
-                let raw_tokens = shell_split_unquote(seg);
-                let tokens = strip_env_and_wrappers(&raw_tokens);
-                tokens.join(" ")
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mut unquoted_segments = Vec::new();
+        collect_unquoted_segments_recursive(&lower, 0, &mut unquoted_segments);
 
         for pattern in &self.deny_commands {
             let pat = normalize_whitespace(pattern);
@@ -580,17 +573,17 @@ fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
         let base = t.rsplit('/').next().unwrap_or(t);
         match base {
             "env" => {
-                // Keep `env -S <cmd>` intact for recursive inspection in `match_builtin_dangerous`
-                // (note: `match_builtin_dangerous` receives lowercased input, so `-S` becomes `-s`).
+                // Keep `env -S <cmd>` (including bundled short flags like `-iS` / `-is`) intact
+                // for recursive inspection (note: input may be lowercased, so `-S` becomes `-s`).
                 if tokens[idx + 1..]
                     .iter()
                     .take_while(|a| a.as_str() != "--")
                     .any(|a| {
-                        a.eq_ignore_ascii_case("-s")
-                            || a.starts_with("-S")
-                            || a.starts_with("-s")
-                            || a.eq_ignore_ascii_case("--split-string")
+                        a.eq_ignore_ascii_case("--split-string")
                             || a.to_ascii_lowercase().starts_with("--split-string=")
+                            || (a.starts_with('-')
+                                && !a.starts_with("--")
+                                && a[1..].bytes().any(|b| b == b's' || b == b'S'))
                     })
                 {
                     break;
@@ -603,7 +596,14 @@ fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
                         break;
                     }
                     if arg.starts_with('-') {
-                        let takes_val = matches!(arg, "-u" | "-C" | "--unset" | "--chdir");
+                        let takes_val = matches!(arg, "-u" | "-c" | "-C" | "--unset" | "--chdir")
+                            || (arg.starts_with('-')
+                                && !arg.starts_with("--")
+                                && arg.len() > 2
+                                && arg[1..arg.len() - 1]
+                                    .bytes()
+                                    .all(|b| matches!(b, b'i' | b'0' | b'v'))
+                                && matches!(arg.as_bytes()[arg.len() - 1], b'u' | b'c' | b'C'));
                         idx += 1;
                         if takes_val && idx < tokens.len() {
                             idx += 1;
@@ -644,7 +644,7 @@ fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
                     idx += 1;
                 }
             }
-            "nice" | "stdbuf" | "ionice" | "chrt" | "taskset" => {
+            "nice" | "stdbuf" | "ionice" => {
                 idx += 1;
                 while idx < tokens.len() && tokens[idx].starts_with('-') {
                     let arg = tokens[idx].as_str();
@@ -659,6 +659,54 @@ fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
                     {
                         idx += 1;
                     }
+                }
+            }
+            "chrt" => {
+                idx += 1;
+                let mut query_or_pid_only = false;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let arg = tokens[idx].as_str();
+                    idx += 1;
+                    if arg == "--" {
+                        break;
+                    }
+                    if matches!(
+                        arg,
+                        "--sched-runtime" | "--sched-period" | "--sched-deadline" | "-t" | "-T"
+                    ) && idx < tokens.len()
+                    {
+                        idx += 1;
+                    } else if matches!(arg, "-m" | "--max" | "-p" | "--pid")
+                        || (arg.starts_with('-')
+                            && !arg.starts_with("--")
+                            && arg[1..].bytes().any(|b| matches!(b, b'm' | b'p')))
+                    {
+                        query_or_pid_only = true;
+                    }
+                }
+                // Consume mandatory priority operand when launching a wrapped command.
+                if !query_or_pid_only && idx < tokens.len() {
+                    idx += 1;
+                }
+            }
+            "taskset" => {
+                idx += 1;
+                let mut pid_mode = false;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let arg = tokens[idx].as_str();
+                    idx += 1;
+                    if arg == "--" {
+                        break;
+                    }
+                    if matches!(arg, "-p" | "--pid")
+                        || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('p'))
+                    {
+                        pid_mode = true;
+                    }
+                }
+                // Consume mandatory mask/cpulist positional operand when launching a wrapped command.
+                if !pid_mode && idx < tokens.len() {
+                    idx += 1;
                 }
             }
             _ => break,
@@ -782,6 +830,55 @@ fn is_builtin_safe_command(command: &str) -> bool {
                 || t.starts_with("--config=")
                 || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('o'))
         }),
+        "pytest" => {
+            let mut end_of_flags = false;
+            for t in args {
+                if !end_of_flags && t == "--" {
+                    end_of_flags = true;
+                    continue;
+                }
+                if !end_of_flags && t.starts_with('-') {
+                    let flag = t.split('=').next().unwrap_or(t);
+                    if matches!(
+                        flag,
+                        "-c"
+                            | "-o"
+                            | "-p"
+                            | "--rootdir"
+                            | "--override-ini"
+                            | "--basetemp"
+                            | "--junitxml"
+                            | "--junit-xml"
+                            | "--log-file"
+                            | "--resultlog"
+                            | "--cov"
+                            | "--cov-report"
+                            | "--cache-dir"
+                            | "--confcutdir"
+                            | "--import-mode"
+                            | "--pyargs"
+                    ) || (!t.starts_with("--")
+                        && t[1..].bytes().any(|b| matches!(b, b'c' | b'o' | b'p')))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                let bytes = t.as_bytes();
+                let has_drive_prefix = bytes.len() >= 2
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && bytes.get(2) != Some(&b':');
+                if t.starts_with('/')
+                    || t.starts_with('\\')
+                    || t.contains("..")
+                    || has_drive_prefix
+                {
+                    return false;
+                }
+            }
+            true
+        }
         "tsc" => {
             for (i, t) in args.iter().enumerate() {
                 let lower = t.to_ascii_lowercase();
@@ -804,6 +901,7 @@ fn is_builtin_safe_command(command: &str) -> bool {
                             | "--composite"
                             | "-b"
                             | "--build"
+                            | "-i"
                     )
                     || lower.starts_with("--emitdeclarationonly=")
                     || lower.starts_with("--tsbuildinfofile=")
@@ -812,6 +910,9 @@ fn is_builtin_safe_command(command: &str) -> bool {
                     || lower.starts_with("--generatetrace=")
                     || lower.starts_with("--incremental=")
                     || lower.starts_with("--composite=")
+                    || (lower.starts_with('-')
+                        && !lower.starts_with("--")
+                        && lower[1..].contains('i'))
                 {
                     return false;
                 }
@@ -887,6 +988,98 @@ fn is_dangerous_rm_segment(tokens: &[String]) -> bool {
     })
 }
 
+fn extract_shell_c_command(tokens: &[String]) -> Option<&str> {
+    let mut has_c = false;
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "--" || tok == "-" {
+            return if has_c {
+                tokens.get(i + 1).map(String::as_str)
+            } else {
+                None
+            };
+        }
+        if matches!(tok, "-o" | "+o" | "--rcfile" | "--init-file") {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') || tok.starts_with('+') {
+            if tok == "-c"
+                || (tok.starts_with('-') && !tok.starts_with("--") && tok[1..].contains('c'))
+            {
+                has_c = true;
+            }
+            i += 1;
+            continue;
+        }
+        return has_c.then_some(tok);
+    }
+    None
+}
+
+fn extract_embedded_shell_commands(tokens: &[String]) -> Vec<&str> {
+    let Some(first) = tokens.first().map(String::as_str) else {
+        return Vec::new();
+    };
+    let first_base = first.rsplit('/').next().unwrap_or(first);
+    let mut out = Vec::new();
+    if first_base == "env" {
+        for (i, tok) in tokens.iter().enumerate().skip(1) {
+            if tok == "--" {
+                break;
+            }
+            if tok.eq_ignore_ascii_case("--split-string") {
+                if let Some(embedded) = tokens.get(i + 1) {
+                    out.push(embedded.as_str());
+                }
+            } else if tok.len() > "--split-string=".len()
+                && tok[.."--split-string=".len()].eq_ignore_ascii_case("--split-string=")
+            {
+                out.push(&tok["--split-string=".len()..]);
+            } else if tok.starts_with('-')
+                && !tok.starts_with("--")
+                && let Some(pos) = tok[1..].find(['s', 'S'])
+            {
+                let after_s = &tok[1 + pos + 1..];
+                if after_s.is_empty() {
+                    if let Some(embedded) = tokens.get(i + 1) {
+                        out.push(embedded.as_str());
+                    }
+                } else {
+                    out.push(after_s);
+                }
+            }
+        }
+    } else if matches!(first_base, "sh" | "bash" | "zsh" | "dash" | "fish")
+        && let Some(embedded) = extract_shell_c_command(tokens)
+    {
+        out.push(embedded);
+    }
+    out
+}
+
+fn collect_unquoted_segments_recursive(lower: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 4 {
+        return;
+    }
+    for seg in split_shell_segments(lower) {
+        let raw_tokens = shell_split_unquote(seg);
+        let tokens = strip_env_and_wrappers(&raw_tokens);
+        let joined = tokens.join(" ");
+        if !joined.is_empty() {
+            out.push(joined);
+        }
+        for embedded in extract_embedded_shell_commands(tokens) {
+            let embedded_norm = normalize_whitespace(embedded);
+            if !embedded_norm.is_empty() {
+                out.push(embedded_norm.clone());
+            }
+            collect_unquoted_segments_recursive(&embedded_norm, depth + 1, out);
+        }
+    }
+}
+
 fn match_builtin_dangerous(lower: &str) -> Option<&'static str> {
     match_builtin_dangerous_depth(lower, 0)
 }
@@ -932,39 +1125,10 @@ fn match_builtin_dangerous_depth(lower: &str, depth: usize) -> Option<&'static s
         };
         let first_base = first.rsplit('/').next().unwrap_or(first);
 
-        // Recursively inspect `env -S "<cmd>"` (lowercased to `-s`) and `sh`/`bash`/`zsh -c "<cmd>"`.
-        if first_base == "env" {
-            for (i, tok) in tokens.iter().enumerate().skip(1) {
-                if tok == "--" {
-                    break;
-                }
-                if tok.eq_ignore_ascii_case("-s") || tok.eq_ignore_ascii_case("--split-string") {
-                    if let Some(embedded) = tokens.get(i + 1)
-                        && let Some(reason) = match_builtin_dangerous_depth(embedded, depth + 1)
-                    {
-                        return Some(reason);
-                    }
-                } else if let Some(embedded) = tok
-                    .strip_prefix("--split-string=")
-                    .or_else(|| tok.strip_prefix("-s"))
-                    .or_else(|| tok.strip_prefix("-S"))
-                    && !embedded.is_empty()
-                    && let Some(reason) = match_builtin_dangerous_depth(embedded, depth + 1)
-                {
-                    return Some(reason);
-                }
-            }
-        } else if matches!(first_base, "sh" | "bash" | "zsh" | "dash" | "fish") {
-            for (i, tok) in tokens.iter().enumerate().skip(1) {
-                if tok == "--" {
-                    break;
-                }
-                if (tok == "-c" || (tok.starts_with('-') && !tok.starts_with("--") && tok[1..].contains('c')))
-                    && let Some(embedded) = tokens.get(i + 1)
-                    && let Some(reason) = match_builtin_dangerous_depth(embedded, depth + 1)
-                {
-                    return Some(reason);
-                }
+        // Recursively inspect `env -S`/`-iS "<cmd>"` and `sh`/`bash`/`zsh`/`dash`/`fish -c "<cmd>"`.
+        for embedded in extract_embedded_shell_commands(tokens) {
+            if let Some(reason) = match_builtin_dangerous_depth(embedded, depth + 1) {
+                return Some(reason);
             }
         }
 
@@ -1355,6 +1519,61 @@ mod tests {
                 suggest_command_prefix(cmd),
                 None,
                 "should not suggest bare prefix for `{cmd}`"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_wrapper_flag_and_embedded_deny_and_pytest_tsc_bypasses() {
+        let mut rules = ApprovalRules::default();
+        rules.deny_commands.push("kubectl delete".into());
+
+        for cmd in [
+            "env -C /tmp sudo id",
+            "env -iS \"rm -rf /\"",
+            "bash -c -- \"rm -rf /\"",
+            "sh -c -e \"sudo id\"",
+            "taskset 0x1 sudo id",
+            "chrt -f 1 rm -rf /",
+            "sh -c \"kubectl delete pod api\"",
+            "bash -c -- \"'kubectl' delete pod api\"",
+            "env -iS \"kubectl delete pod api\"",
+        ] {
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Never, None, &[], &[], true),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard deny for `{cmd}`"
+            );
+        }
+
+        // Unsafe pytest and tsc flags/paths must require approval.
+        for cmd in [
+            "pytest --junitxml=/tmp/x",
+            "pytest --junit-xml /tmp/x",
+            "pytest -o addopts=--basetemp=/tmp/pwn",
+            "pytest -c /tmp/evil.ini",
+            "pytest /tmp/evil.py",
+            "pytest ../evil.py",
+            "pytest C:\\evil.py",
+            "tsc --noEmit -i",
+            "tsc --noEmit -bi",
+            "tsc -i",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask for `{cmd}`"
+            );
+        }
+
+        // Safe pytest and tsc invocations remain auto-allowed.
+        for cmd in ["pytest -q tests/", "tsc --noEmit --strict"] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected Allow for `{cmd}`"
             );
         }
     }

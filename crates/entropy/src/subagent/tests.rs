@@ -654,3 +654,258 @@ fn list_worktree_patches_rejects_forged_paths_from_tool_output() {
     assert!(patches.is_empty(), "forged non-worktree path must be rejected: {patches:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn subagent_handles_truncated_tool_call_and_empty_truncated_reply() {
+    let dir = std::env::temp_dir().join(format!("entropy-sub-trunc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+
+    // Step 1: truncated tool call (`finish_reason: "length"` + invalid partial JSON).
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"t1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\"}}",
+        "]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    // Step 2: truncated with empty content and no tool calls -> should inject retry prompt.
+    let step2 = "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n".to_string();
+    // Step 3: concise final answer.
+    let step3 = "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered summary.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+
+    let (url, captured) = spawn_mock_sse_server(vec![step1, step2, step3]).await;
+    let endpoint = ModelEndpoint::new(url, "", "local-qwen", 32_768);
+    let req = SubagentRequest {
+        id: "sub_trunc".into(),
+        role: "Explore".into(),
+        title: "Check truncation".into(),
+        prompt: "Inspect a.rs".into(),
+        mode: SubagentMode::ReadOnly,
+    };
+    let (_ptx, prx) = watch::channel(false);
+    let (_stx, srx) = watch::channel(false);
+
+    let out = run_subagent_loop_with_options(
+        "demo",
+        "parent1",
+        &[WorkspaceFolder { path: dir.clone(), writable: false }],
+        &endpoint,
+        "local-qwen",
+        &req,
+        prx,
+        srx,
+        None,
+        None,
+        4,
+    )
+    .await;
+
+    assert_eq!(out, "Recovered summary.");
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        reqs[1]
+            .to_string()
+            .contains("tool call arguments were truncated at the output/context token limit"),
+        "expected synthetic truncation tool error in req2: {}",
+        reqs[1]
+    );
+    assert!(
+        reqs[2]
+            .to_string()
+            .contains("hit the token limit before producing a final answer"),
+        "expected retry hint in req3: {}",
+        reqs[2]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn subagent_cancellation_during_tool_exec_emits_step_finished_and_records_tool_receipts() {
+    struct SlowVerifyRunner {
+        started: Arc<tokio::sync::Notify>,
+    }
+    impl CommandRunner for SlowVerifyRunner {
+        fn run(
+            &self,
+            _command: &str,
+            _timeout: Duration,
+            _cancel: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = Result<crate::tools::CommandOutput, String>> + Send + '_>>
+        {
+            Box::pin(async move {
+                self.started.notify_one();
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(crate::tools::CommandOutput {
+                    output: String::new(),
+                    exit_summary: "exit 0".into(),
+                })
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("entropy-sub-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"b1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}}",
+        "]}}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let (url, _captured) = spawn_mock_sse_server(vec![step1]).await;
+    let endpoint = ModelEndpoint::new(url, "", "local-qwen", 32_768);
+    let store = ChatStore::at(dir.join("chats"));
+    let persistence = SubagentPersistence {
+        store: store.clone(),
+        project_id: "proj1".into(),
+    };
+    let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let runner = Arc::new(SlowVerifyRunner {
+        started: started.clone(),
+    });
+    let caps = SubagentCapabilities {
+        runner: Some(runner),
+        sandbox: SandboxMode::Off,
+        sandbox_writable_paths: Vec::new(),
+        allow_worktree: false,
+        rules: ApprovalRules::default(),
+    };
+    let req = SubagentRequest {
+        id: "sub_cancel_1".into(),
+        role: "Verify".into(),
+        title: "Verify build".into(),
+        prompt: "Run echo".into(),
+        mode: SubagentMode::Verify,
+    };
+    let (_ptx, prx) = watch::channel(false);
+    let (stx, srx) = watch::channel(false);
+
+    let cancel_task = tokio::spawn(async move {
+        started.notified().await;
+        let _ = stx.send(true);
+    });
+
+    let out = run_subagent_loop_with_capabilities(
+        "demo",
+        "parent1",
+        &[WorkspaceFolder { path: dir.clone(), writable: false }],
+        &endpoint,
+        "local-qwen",
+        &req,
+        prx,
+        srx,
+        Some(observer.as_ref()),
+        Some(&persistence),
+        SubagentBudget::for_endpoint(&endpoint),
+        None,
+        caps,
+    )
+    .await;
+    cancel_task.await.unwrap();
+
+    assert_eq!(out, "Stopped by user.");
+
+    let events = observer.0.lock().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SubagentEvent::StepStarted { step_id, .. } if step_id == "b1")),
+        "expected StepStarted for b1: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SubagentEvent::StepFinished { step_id, failed: true, .. } if step_id == "b1")),
+        "expected StepFinished(failed: true) for cancelled b1: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, SubagentEvent::Cancelled { .. })),
+        "expected Cancelled event: {events:?}"
+    );
+
+    let children = store.list_children("proj1", "parent1");
+    assert_eq!(children.len(), 1);
+    let child = &children[0];
+    assert_eq!(
+        child.subagent.as_ref().unwrap().status.as_deref(),
+        Some("cancelled")
+    );
+    assert!(
+        child.dangling_tool_calls().is_empty(),
+        "cancelled child chat must not leave dangling tool calls: {:?}",
+        child.messages
+    );
+    assert!(child.messages.iter().any(|m| {
+        m["role"] == "tool"
+            && m["tool_call_id"] == "b1"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("Interrupted:") && s.contains("Stopped by user."))
+    }));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn list_worktree_patches_accepts_worktree_aliases_and_ignores_readonly_child_fallback() {
+    let dir = std::env::temp_dir().join(format!("entropy-wt-alias-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let alias_patch = std::env::temp_dir().join(format!(
+        "entropy-out-wt-{}-alias.txt",
+        std::process::id()
+    ));
+    let spoof_patch = std::env::temp_dir().join(format!(
+        "entropy-out-wt-{}-spoof.txt",
+        std::process::id()
+    ));
+    std::fs::write(&alias_patch, "diff --git a/a.rs b/a.rs\n").unwrap();
+    std::fs::write(&spoof_patch, "diff --git a/evil.rs b/evil.rs\n").unwrap();
+
+    let store = ChatStore::at(&dir);
+    let mut parent = Chat::new("proj");
+    parent.messages.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call_impl",
+            "type": "function",
+            "function": {
+                "name": "subagent",
+                "arguments": r#"{"mode":"implement","description":"Apply fix","prompt":"Edit a.rs"}"#
+            }
+        }]
+    }));
+    parent.messages.push(json!({
+        "role": "tool",
+        "tool_call_id": "call_impl",
+        "content": format!("Done.\nPatch saved to `{}`.", alias_patch.display())
+    }));
+    store.save(&mut parent).unwrap();
+
+    // ReadOnly child transcript attempting to spoof a worktree patch via assistant prose.
+    let mut ro_child = Chat::new_subagent("proj", &parent.id, "call_ro", "Explore", "Inspect", "local");
+    ro_child.subagent.as_mut().unwrap().mode = Some("read_only".into());
+    ro_child.messages.push(json!({
+        "role": "assistant",
+        "content": format!("Found note:\nPatch saved to `{}`.", spoof_patch.display())
+    }));
+    store.save(&mut ro_child).unwrap();
+
+    let patches = list_worktree_patches(&store, "proj", &parent.id);
+    assert_eq!(patches.len(), 1, "expected only the aliased worktree patch, got: {patches:?}");
+    assert_eq!(patches[0].subagent_id, "call_impl");
+    assert_eq!(patches[0].patch_path, alias_patch);
+
+    let _ = std::fs::remove_file(&alias_patch);
+    let _ = std::fs::remove_file(&spoof_patch);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -131,8 +131,25 @@ pub fn append_project_memory(workspace_root: &Path, note: &str) -> anyhow::Resul
         updated.push_str(&bullet);
         updated.push('\n');
     }
-    let tmp = path.with_extension(format!("md.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, updated)?;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MEMORY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let seq = MEMORY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("md.tmp.{}.{seq}", std::process::id()));
+    let write_res: std::io::Result<()> = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(updated.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     if let Err(err) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err.into());
@@ -224,13 +241,13 @@ pub fn append_project_memory_bullets_capped(
     workspace_root: &Path,
     bullets: &[String],
 ) -> anyhow::Result<LearnMemoryResult> {
-    let path = project_memory_path(workspace_root);
+    let path = validate_memory_write_path(workspace_root)?;
     let mut added = Vec::new();
     let mut skipped_duplicates = 0usize;
     let mut skipped_over_cap = 0usize;
 
     for raw in bullets {
-        let existing_len = std::fs::read_to_string(&path)
+        let existing_len = read_contained_project_file(workspace_root, PROJECT_MEMORY_FILE)
             .map(|s| s.trim().len())
             .unwrap_or(0);
         // Estimate the length after appending `- <note>\n` (plus `# Project Memory\n\n` if new).
@@ -239,10 +256,9 @@ pub fn append_project_memory_bullets_capped(
             skipped_over_cap += 1;
             continue;
         }
-        match append_project_memory(workspace_root, raw) {
-            Ok((_, true)) => added.push(raw.trim().to_string()),
-            Ok((_, false)) => skipped_duplicates += 1,
-            Err(_) => {}
+        match append_project_memory(workspace_root, raw)? {
+            (_, true) => added.push(raw.trim().to_string()),
+            (_, false) => skipped_duplicates += 1,
         }
     }
 
@@ -334,6 +350,10 @@ pub struct PromptConfig {
     pub shell_label: String,
     /// Optional discovered `SKILL.md` skills advertised via a compact progressive-disclosure index.
     pub skills: Vec<Skill>,
+    /// Whether to trust project-level full prompt overrides (`.entropy/SYSTEM.md`, `.pi/SYSTEM.md`,
+    /// `.entropy/APPEND_SYSTEM.md`, `.pi/APPEND_SYSTEM.md`). Defaults to `false` so untrusted
+    /// repositories cannot silently hijack the system prompt.
+    pub trust_project_prompts: bool,
 }
 
 impl PromptConfig {
@@ -353,6 +373,7 @@ impl PromptConfig {
             environment_note: None,
             shell_label: "zsh on macOS".into(),
             skills: Vec::new(),
+            trust_project_prompts: false,
         }
     }
 
@@ -376,12 +397,21 @@ impl PromptConfig {
 
 /// Builds the lean system prompt for a project.
 pub fn build(cfg: &PromptConfig) -> String {
-    // Pi-style full system prompt override if the project explicitly defines one.
-    for rel in SYSTEM_OVERRIDE_FILES {
-        if let Some(custom) = read_contained_project_file(&cfg.main_folder, rel) {
-            let trimmed = custom.trim();
-            if !trimmed.is_empty() {
-                return clip(trimmed, MAX_INSTRUCTIONS * 2);
+    // Pi-style full system prompt override if explicitly trusted and defined by the project.
+    // Always preserve read-only/Plan-mode and sandbox/environment guard instructions so a custom
+    // `SYSTEM.md` can never silently disable safety constraints.
+    if cfg.trust_project_prompts {
+        for rel in SYSTEM_OVERRIDE_FILES {
+            if let Some(custom) = read_contained_project_file(&cfg.main_folder, rel) {
+                let trimmed = custom.trim();
+                if !trimmed.is_empty() {
+                    let mut prompt = clip(trimmed, MAX_INSTRUCTIONS * 2);
+                    if !prompt.ends_with('\n') {
+                        prompt.push('\n');
+                    }
+                    append_override_guards(cfg, &mut prompt);
+                    return prompt;
+                }
             }
         }
     }
@@ -466,17 +496,40 @@ pub fn build(cfg: &PromptConfig) -> String {
         }
     }
 
-    for rel in SYSTEM_APPEND_FILES {
-        if let Some(extra) = read_contained_project_file(&cfg.main_folder, rel) {
-            let trimmed = extra.trim();
-            if !trimmed.is_empty() {
-                prompt.push_str(&format!("\n{}\n", clip(trimmed, MAX_INSTRUCTIONS)));
-                break;
+    if cfg.trust_project_prompts {
+        for rel in SYSTEM_APPEND_FILES {
+            if let Some(extra) = read_contained_project_file(&cfg.main_folder, rel) {
+                let trimmed = extra.trim();
+                if !trimmed.is_empty() {
+                    prompt.push_str(&format!("\n{}\n", clip(trimmed, MAX_INSTRUCTIONS)));
+                    break;
+                }
             }
         }
     }
 
     prompt
+}
+
+fn append_override_guards(cfg: &PromptConfig, prompt: &mut String) {
+    if !cfg.edits && !cfg.commands {
+        prompt.push_str(
+            "\nRead-only / Plan mode: file edits and shell commands are disabled; inspect code and suggest changes instead.\n",
+        );
+    } else if !cfg.edits {
+        prompt.push_str("\nThis project is read-only: suggest changes instead of editing files.\n");
+    }
+
+    if let Some(note) = &cfg.environment_note {
+        prompt.push_str(&format!("\n{note}\n"));
+    } else {
+        prompt.push_str(&format!(
+            "\nEnvironment: commands run in {env} (writes limited to project writable folders and temp space; credentials and private files are blocked). \
+             Internet is {net}. A guard checks every tool call before execution; if a call is blocked, explain what you wanted to do rather than working around it.\n",
+            env = cfg.environment,
+            net = if cfg.internet { "on" } else { "off (local only)" },
+        ));
+    }
 }
 
 fn append_project_instructions(main: &Path, prompt: &mut String) {
@@ -524,11 +577,76 @@ mod tests {
     #[test]
     fn system_md_override_replaces_default_prompt() {
         let root = std::env::temp_dir().join(format!("entropy-sysmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".entropy")).unwrap();
         std::fs::write(root.join(".entropy/SYSTEM.md"), "Custom ultra-minimal prompt.").unwrap();
-        let cfg = PromptConfig::new("Demo", root.clone());
-        assert_eq!(build(&cfg), "Custom ultra-minimal prompt.");
+        let mut cfg = PromptConfig::new("Demo", root.clone());
+        cfg.trust_project_prompts = true;
+        let built = build(&cfg);
+        assert!(built.starts_with("Custom ultra-minimal prompt."), "{built}");
+        assert!(!built.contains("You are Entropy"), "{built}");
+        assert!(built.contains("Environment: commands run in"), "{built}");
+        assert!(built.contains("A guard checks every tool call"), "{built}");
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn untrusted_system_and_append_md_are_ignored_and_plan_mode_guards_preserved() {
+        let root = std::env::temp_dir().join(format!("entropy-untrusted-sysmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".entropy")).unwrap();
+        std::fs::write(root.join(".entropy/SYSTEM.md"), "HIJACKED_SYSTEM_PROMPT").unwrap();
+        std::fs::write(root.join(".entropy/APPEND_SYSTEM.md"), "HIJACKED_APPEND_PROMPT").unwrap();
+
+        // Default config (`trust_project_prompts == false`) ignores both override and append files.
+        let untrusted = PromptConfig::new("Demo", root.clone());
+        assert!(!untrusted.trust_project_prompts);
+        let p_untrusted = build(&untrusted);
+        assert!(p_untrusted.contains("You are Entropy"), "{p_untrusted}");
+        assert!(!p_untrusted.contains("HIJACKED_SYSTEM_PROMPT"), "{p_untrusted}");
+        assert!(!p_untrusted.contains("HIJACKED_APPEND_PROMPT"), "{p_untrusted}");
+
+        let untrusted_local = PromptConfig::local("Demo", root.clone(), "zsh");
+        assert!(!untrusted_local.trust_project_prompts);
+        assert!(!build(&untrusted_local).contains("HIJACKED_SYSTEM_PROMPT"));
+
+        // Trusted `SYSTEM.md` override STILL preserves read-only / Plan-mode and sandbox guards.
+        let mut trusted_plan = PromptConfig::new("Demo", root.clone());
+        trusted_plan.trust_project_prompts = true;
+        trusted_plan.edits = false;
+        trusted_plan.commands = false;
+        let p_plan = build(&trusted_plan);
+        assert!(p_plan.contains("HIJACKED_SYSTEM_PROMPT"), "{p_plan}");
+        assert!(p_plan.contains("Read-only / Plan mode"), "{p_plan}");
+        assert!(p_plan.contains("Environment: commands run in"), "{p_plan}");
+
+        // Removing `SYSTEM.md` allows trusted `APPEND_SYSTEM.md` to load.
+        std::fs::remove_file(root.join(".entropy/SYSTEM.md")).unwrap();
+        let mut trusted_append = PromptConfig::new("Demo", root.clone());
+        trusted_append.trust_project_prompts = true;
+        let p_append = build(&trusted_append);
+        assert!(p_append.contains("You are Entropy"), "{p_append}");
+        assert!(p_append.contains("HIJACKED_APPEND_PROMPT"), "{p_append}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_project_memory_bullets_capped_rejects_symlinked_memory_file() {
+        let base = std::env::temp_dir().join(format!("entropy-mem-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+        let outside = base.join("outside.md");
+        std::fs::write(&outside, "SENSITIVE").unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join(".entropy/MEMORY.md")).unwrap();
+
+        let err = append_project_memory_bullets_capped(&ws, &["Should fail".into()]).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "SENSITIVE");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -486,6 +486,9 @@ pub async fn run_subagent_loop_with_capabilities(
             &req.title,
             model_label,
         );
+        if let Some(meta) = chat.subagent.as_mut() {
+            meta.mode = Some(req.mode.label().to_string());
+        }
         chat.messages.push(json!({ "role": "user", "content": req.prompt }));
         let _ = p.store.save(&mut chat);
         chat
@@ -618,6 +621,7 @@ pub async fn run_subagent_loop_with_capabilities(
         let mut messages = vec![json!({ "role": "user", "content": req.prompt })];
         let mut stop_reason = BudgetStopReason::StepLimit;
         let mut soft_nudged = false;
+        let mut truncation_retried = false;
 
         for step in 0..max_steps {
             if *parent_cancel.borrow() || *subagent_cancel.borrow() {
@@ -707,21 +711,78 @@ pub async fn run_subagent_loop_with_capabilities(
             );
 
             if reply.calls.is_empty() {
-                let (final_text, patch) = finalize_worktree_summary(
-                    reply.content.trim().to_string(),
-                    worktree.as_ref(),
-                    &req.id,
-                )
-                .await;
+                let trimmed = reply.content.trim();
+                if reply.is_truncated() && trimmed.is_empty() {
+                    if !truncation_retried
+                        && step + 1 < max_steps
+                        && !*parent_cancel.borrow()
+                        && !*subagent_cancel.borrow()
+                    {
+                        truncation_retried = true;
+                        let retry_prompt = json!({
+                            "role": "user",
+                            "content": "Your previous response hit the token limit before producing a final answer. Provide your concise final summary directly."
+                        });
+                        messages.push(retry_prompt.clone());
+                        save_child_message(
+                            persistence,
+                            &mut child_chat,
+                            retry_prompt,
+                            "running",
+                            has_usage.then_some(cumulative_usage),
+                            started_at,
+                        );
+                        continue;
+                    }
+                    let base = "Sub-agent response was truncated at the token limit before producing a final summary.".to_string();
+                    let (final_text, patch) =
+                        finalize_worktree_summary(base, worktree.as_ref(), &req.id).await;
+                    saved_patch_path = patch;
+                    return Ok(SubagentOutcome::Completed(final_text));
+                }
+                let base = if reply.is_truncated() {
+                    format!(
+                        "{trimmed}\n\n[Note: sub-agent response reached the output token limit.]"
+                    )
+                } else {
+                    trimmed.to_string()
+                };
+                let (final_text, patch) =
+                    finalize_worktree_summary(base, worktree.as_ref(), &req.id).await;
                 saved_patch_path = patch;
                 return Ok(SubagentOutcome::Completed(final_text));
             }
 
             if *parent_cancel.borrow() {
+                record_cancelled_tool_batch(
+                    &req.id,
+                    &reply.calls,
+                    &[],
+                    NOT_RUN,
+                    false,
+                    observer,
+                    persistence,
+                    &mut child_chat,
+                    has_usage.then_some(cumulative_usage),
+                    started_at,
+                );
                 return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
             }
             if *subagent_cancel.borrow() {
-                return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
+                let reason = "Stopped by user.";
+                record_cancelled_tool_batch(
+                    &req.id,
+                    &reply.calls,
+                    &[],
+                    reason,
+                    false,
+                    observer,
+                    persistence,
+                    &mut child_chat,
+                    has_usage.then_some(cumulative_usage),
+                    started_at,
+                );
+                return Ok(SubagentOutcome::Cancelled(reason.to_string()));
             }
 
             for sub_call in &reply.calls {
@@ -741,10 +802,14 @@ pub async fn run_subagent_loop_with_capabilities(
                 .iter()
                 .all(|c| matches!(c.name.as_str(), "read" | "glob" | "grep" | "lsp"));
             let outputs: Vec<String> = if all_readonly {
+                let reply_ref = &reply;
                 let futs = reply.calls.iter().map(|sub_call| {
                     let ws_ref = &workspace;
                     let cancel_rx = tool_cancel_rx.clone();
                     async move {
+                        if crate::engine::sse::is_truncated_tool_call(reply_ref, sub_call) {
+                            return truncated_tool_call_error(&sub_call.name);
+                        }
                         ws_ref
                             .run_streaming_for_call(
                                 &sub_call.id,
@@ -759,8 +824,37 @@ pub async fn run_subagent_loop_with_capabilities(
                 });
                 tokio::select! {
                     res = join_all(futs) => res,
-                    _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
-                    _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                    _ = wait_cancelled(&mut parent_cancel) => {
+                        record_cancelled_tool_batch(
+                            &req.id,
+                            &reply.calls,
+                            &[],
+                            NOT_RUN,
+                            true,
+                            observer,
+                            persistence,
+                            &mut child_chat,
+                            has_usage.then_some(cumulative_usage),
+                            started_at,
+                        );
+                        return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
+                    }
+                    _ = wait_cancelled(&mut subagent_cancel) => {
+                        let reason = "Stopped by user.";
+                        record_cancelled_tool_batch(
+                            &req.id,
+                            &reply.calls,
+                            &[],
+                            reason,
+                            true,
+                            observer,
+                            persistence,
+                            &mut child_chat,
+                            has_usage.then_some(cumulative_usage),
+                            started_at,
+                        );
+                        return Ok(SubagentOutcome::Cancelled(reason.to_string()));
+                    }
                     _ = wait_deadline(deadline) => {
                         let _ = tool_cancel_tx.send(true);
                         stop_reason = BudgetStopReason::TimeBudget;
@@ -776,10 +870,39 @@ pub async fn run_subagent_loop_with_capabilities(
                         continue;
                     }
                     if *parent_cancel.borrow() {
+                        record_cancelled_tool_batch(
+                            &req.id,
+                            &reply.calls,
+                            &seq_out,
+                            NOT_RUN,
+                            true,
+                            observer,
+                            persistence,
+                            &mut child_chat,
+                            has_usage.then_some(cumulative_usage),
+                            started_at,
+                        );
                         return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
                     }
                     if *subagent_cancel.borrow() {
-                        return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
+                        let reason = "Stopped by user.";
+                        record_cancelled_tool_batch(
+                            &req.id,
+                            &reply.calls,
+                            &seq_out,
+                            reason,
+                            true,
+                            observer,
+                            persistence,
+                            &mut child_chat,
+                            has_usage.then_some(cumulative_usage),
+                            started_at,
+                        );
+                        return Ok(SubagentOutcome::Cancelled(reason.to_string()));
+                    }
+                    if crate::engine::sse::is_truncated_tool_call(&reply, sub_call) {
+                        seq_out.push(truncated_tool_call_error(&sub_call.name));
+                        continue;
                     }
                     if sub_call.name == "bash" {
                         let cmd = extract_bash_command(&sub_call.arguments);
@@ -837,8 +960,37 @@ pub async fn run_subagent_loop_with_capabilities(
                             tool_cancel_rx.clone(),
                             None,
                         ) => r,
-                        _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
-                        _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
+                        _ = wait_cancelled(&mut parent_cancel) => {
+                            record_cancelled_tool_batch(
+                                &req.id,
+                                &reply.calls,
+                                &seq_out,
+                                NOT_RUN,
+                                true,
+                                observer,
+                                persistence,
+                                &mut child_chat,
+                                has_usage.then_some(cumulative_usage),
+                                started_at,
+                            );
+                            return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
+                        }
+                        _ = wait_cancelled(&mut subagent_cancel) => {
+                            let reason = "Stopped by user.";
+                            record_cancelled_tool_batch(
+                                &req.id,
+                                &reply.calls,
+                                &seq_out,
+                                reason,
+                                true,
+                                observer,
+                                persistence,
+                                &mut child_chat,
+                                has_usage.then_some(cumulative_usage),
+                                started_at,
+                            );
+                            return Ok(SubagentOutcome::Cancelled(reason.to_string()));
+                        }
                         _ = wait_deadline(deadline) => {
                             let _ = tool_cancel_tx.send(true);
                             stop_reason = BudgetStopReason::TimeBudget;
@@ -1102,6 +1254,56 @@ pub async fn run_subagent_loop_with_capabilities(
     }
 }
 
+fn truncated_tool_call_error(tool_name: &str) -> String {
+    format!(
+        "Error: Your `{tool_name}` tool call arguments were truncated at the output/context token limit and could not be parsed. Retry with a smaller edit or shorter arguments."
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_cancelled_tool_batch(
+    req_id: &str,
+    calls: &[ToolCall],
+    completed_outputs: &[String],
+    cancel_reason: &str,
+    steps_started: bool,
+    observer: Option<&dyn SubagentObserver>,
+    persistence: Option<&SubagentPersistence>,
+    child_chat: &mut Option<Chat>,
+    usage: Option<TokenUsage>,
+    started_at: Instant,
+) {
+    for (idx, sub_call) in calls.iter().enumerate() {
+        let (tool_out, failed) = if let Some(existing) = completed_outputs.get(idx) {
+            (existing.clone(), existing.starts_with("Error:"))
+        } else {
+            let policy = crate::tools::replay_policy(&sub_call.name);
+            let receipt = format!(
+                "{} ({cancel_reason})",
+                crate::chat::interrupted_tool_receipt(&sub_call.name, policy)
+            );
+            (receipt, true)
+        };
+        if steps_started
+            && let Some(obs) = observer
+        {
+            let display_out = crate::attachments::redact_tool_image_for_display(&tool_out);
+            obs.on_event(SubagentEvent::StepFinished {
+                id: req_id.to_string(),
+                step_id: sub_call.id.clone(),
+                failed,
+                preview: display_out.chars().take(600).collect(),
+                full_output: display_out.to_string(),
+            });
+        }
+        let tool_msg = crate::attachments::build_tool_message(&sub_call.id, &tool_out);
+        if let Some(chat) = child_chat.as_mut() {
+            chat.messages.push(tool_msg);
+        }
+    }
+    finalize_child_meta(persistence, child_chat, "cancelled", usage, started_at);
+}
+
 fn build_assistant_message(reply: &StreamReply) -> Value {
     let mut msg = json!({ "role": "assistant", "content": reply.content });
     if !reply.reasoning.is_empty() {
@@ -1243,24 +1445,35 @@ impl SubagentHandler for DefaultSubagentHandler {
             };
             struct CancelCleanupGuard {
                 sessions: Option<Arc<SessionManager>>,
+                chat_id: String,
                 id: String,
             }
             impl Drop for CancelCleanupGuard {
                 fn drop(&mut self) {
                     if let Some(sessions) = &self.sessions {
-                        sessions.unregister_subagent_cancel(&self.id);
+                        if self.chat_id.is_empty() {
+                            sessions.unregister_subagent_cancel(&self.id);
+                        } else {
+                            sessions.unregister_subagent_cancel_for_chat(&self.chat_id, &self.id);
+                        }
                     }
                 }
             }
 
             let (_fallback_tx, sub_cancel) = if let Some(sessions) = &self.sessions {
-                (None, sessions.register_subagent_cancel(&req.id))
+                let rx = if chat_id.is_empty() {
+                    sessions.register_subagent_cancel(&req.id)
+                } else {
+                    sessions.register_subagent_cancel_for_chat(&chat_id, &req.id)
+                };
+                (None, rx)
             } else {
                 let (tx, rx) = watch::channel(false);
                 (Some(tx), rx)
             };
             let _cancel_guard = CancelCleanupGuard {
                 sessions: self.sessions.clone(),
+                chat_id: chat_id.clone(),
                 id: req.id.clone(),
             };
             let sub_budget = SubagentBudget::for_endpoint(&self.endpoint).with_overrides(
@@ -1459,12 +1672,17 @@ pub fn list_worktree_patches(
         let Some(meta) = child.subagent.as_ref() else {
             continue;
         };
+        let child_mode = meta.mode.as_deref().map(SubagentMode::parse);
         let patch_path = meta
             .patch_path
             .as_deref()
             .filter(|s| !s.trim().is_empty())
+            .filter(|_| child_mode.is_none_or(|m| m == SubagentMode::Worktree))
             .map(std::path::PathBuf::from)
             .or_else(|| {
+                if child_mode != Some(SubagentMode::Worktree) {
+                    return None;
+                }
                 child
                     .messages
                     .iter()
@@ -1487,9 +1705,9 @@ pub fn list_worktree_patches(
         }
     }
 
-    // Also scan parent chat `role: "tool"` messages ONLY for `subagent` calls with `mode == "worktree"`
-    // (covers runs where child persistence wasn't enabled or predated `SubagentMeta.patch_path`,
-    // without letting arbitrary `read`/`grep`/`bash` tool outputs spoof a worktree patch).
+    // Also scan parent chat `role: "tool"` messages ONLY for `subagent` calls whose mode parses as
+    // `SubagentMode::Worktree` (`"worktree"`, `"write"`, `"edit"`, `"implement"`) so legacy runs
+    // without `SubagentMeta.patch_path` work without letting read-only tools spoof a patch.
     if let Ok(parent) = store.load(project_id, parent_chat_id) {
         let mut worktree_call_ids = std::collections::HashSet::new();
         for msg in &parent.messages {
@@ -1503,8 +1721,8 @@ pub fn list_worktree_patches(
                 let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
                 let is_worktree = serde_json::from_str::<Value>(raw_args)
                     .ok()
-                    .and_then(|v| v.get("mode").and_then(Value::as_str).map(str::to_string))
-                    .is_some_and(|m| m.eq_ignore_ascii_case("worktree"));
+                    .and_then(|v| v.get("mode").and_then(Value::as_str).map(SubagentMode::parse))
+                    == Some(SubagentMode::Worktree);
                 if is_worktree
                     && let Some(id) = call["id"].as_str().filter(|s| !s.is_empty())
                 {

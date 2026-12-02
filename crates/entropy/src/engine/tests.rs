@@ -1562,3 +1562,89 @@ async fn parallel_worktree_subagents_execute_concurrently_and_preserve_order() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn chat_scoped_subagent_cancel_isolates_concurrent_chats_with_unique_legacy_fallback() {
+    let mgr = SessionManager::new();
+    let rx_a = mgr.register_subagent_cancel_for_chat("chat_a", "call_1");
+    let rx_b = mgr.register_subagent_cancel_for_chat("chat_b", "call_1");
+
+    // Ambiguous unscoped cancel refuses to guess when two chats share the same call ID.
+    assert!(!mgr.cancel_subagent("call_1"));
+    assert!(!*rx_a.borrow());
+    assert!(!*rx_b.borrow());
+
+    // Scoped cancel targets only `chat_a`.
+    assert!(mgr.cancel_subagent_for_chat("chat_a", "call_1"));
+    assert!(*rx_a.borrow());
+    assert!(!*rx_b.borrow());
+
+    // Once `chat_a` unregisters, legacy unscoped cancel uniquely matches `chat_b`.
+    mgr.unregister_subagent_cancel_for_chat("chat_a", "call_1");
+    assert!(mgr.cancel_subagent("call_1"));
+    assert!(*rx_b.borrow());
+    mgr.unregister_subagent_cancel_for_chat("chat_b", "call_1");
+    assert!(!mgr.cancel_subagent("call_1"));
+}
+
+#[tokio::test]
+async fn queued_follow_up_on_final_step_completes_without_max_steps_bail() {
+    let dir = std::env::temp_dir().join(format!("entropy-final-fu-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let step1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Initial answer.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let step2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Follow-up answer.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let url = spawn_engine_mock_sse(vec![step1, step2]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "First question"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    assert!(sessions.follow_up(&chat.id, json!({"role": "user", "content": "One more thing"})));
+
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let cfg = TurnConfig {
+        store,
+        endpoint: ModelEndpoint::new(url, "", "test", 32_768),
+        system_prompt: "sys".into(),
+        workspace: ws,
+        approvals: ApprovalPolicy::Never,
+        approval_rules: ApprovalRules::default(),
+        non_interactive: true,
+        subagents: None,
+        extra_tools: Vec::new(),
+        hooks: None,
+        max_steps: 1,
+    };
+
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let contents: Vec<&str> = chat
+        .messages
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            "First question",
+            "Initial answer.",
+            "One more thing",
+            "Follow-up answer.",
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

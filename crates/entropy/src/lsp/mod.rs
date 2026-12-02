@@ -38,6 +38,12 @@ const MAX_REPORTED_DIAGNOSTICS: usize = 20;
 const MAX_FORMATTED_CHARS: usize = 2_000;
 /// Upper bound on an incoming LSP frame's `Content-Length` header (64 MiB).
 const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum file size synced to an LSP server via `didOpen` / `didChange` (4 MiB).
+const MAX_LSP_SYNC_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum number of `workspace/configuration` items acknowledged in one server request.
+const MAX_WORKSPACE_CONFIG_ITEMS: usize = 4096;
+/// Maximum cached URI-to-canonical-key entries per LSP client.
+const MAX_URI_KEY_CACHE_ENTRIES: usize = 2048;
 /// Maximum file size read for 1-line source previews in [`format_lsp_locations`].
 const MAX_LOCATION_PREVIEW_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -118,7 +124,15 @@ struct LspShared {
     pending: std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     diagnostics: std::sync::Mutex<HashMap<String, DiagnosticEntry>>,
     diag_notify: Notify,
+    dead_notify: Notify,
     alive: AtomicBool,
+    killed: AtomicBool,
+    child: std::sync::Mutex<Option<Child>>,
+    #[cfg(unix)]
+    child_pid: Option<u32>,
+    canon_workspace_root: PathBuf,
+    raw_workspace_root: Option<PathBuf>,
+    uri_key_cache: std::sync::Mutex<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,9 +153,6 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 struct LspClient {
-    _child: Child,
-    #[cfg(unix)]
-    child_pid: Option<u32>,
     writer_tx: mpsc::Sender<Vec<u8>>,
     next_id: AtomicU64,
     shared: Arc<LspShared>,
@@ -154,26 +165,40 @@ impl Drop for LspClient {
     fn drop(&mut self) {
         self.reader_task.abort();
         self.writer_task.abort();
-        #[cfg(unix)]
-        if let Some(pid) = self.child_pid
-            && pid > 0
-        {
-            // SAFETY: `pid` is the process-group leader created via `process_group(0)` on spawn.
-            unsafe {
-                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-            }
-        }
+        mark_client_dead(&self.shared, "LSP client dropped");
     }
 }
 
 fn mark_client_dead(shared: &LspShared, reason: &str) {
     // Flip `alive` while holding `pending` so `request()` cannot race and insert a pending waiter
     // after `drain()` has already run.
-    let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
-    shared.alive.store(false, Ordering::Release);
-    for (_, tx) in pending.drain() {
-        let _ = tx.send(Err(reason.to_string()));
+    {
+        let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        shared.alive.store(false, Ordering::Release);
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
     }
+    // Terminate the child process immediately (at most once, before dropping `Child` so the process
+    // group PID cannot be recycled) so hung LSP servers never linger until the next request.
+    if !shared.killed.swap(true, Ordering::AcqRel) {
+        let mut child_opt = shared.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        #[cfg(unix)]
+        if let Some(pid) = shared.child_pid
+            && pid > 0
+        {
+            // SAFETY: `pid` is the process-group leader created via `process_group(0)` on spawn,
+            // and `child_opt` has not yet been dropped/reaped so the PID cannot have been recycled.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        if let Some(ref mut child) = child_opt {
+            let _ = child.start_kill();
+        }
+        drop(child_opt);
+    }
+    shared.dead_notify.notify_waiters();
     shared.diag_notify.notify_waiters();
 }
 
@@ -182,7 +207,11 @@ impl LspClient {
         self.shared.alive.load(Ordering::Acquire)
     }
 
-    async fn spawn(cfg: &LspServerConfig, workspace_root: &Path) -> anyhow::Result<Self> {
+    async fn spawn(
+        cfg: &LspServerConfig,
+        workspace_root: &Path,
+        raw_workspace_root: Option<&Path>,
+    ) -> anyhow::Result<Self> {
         let mut cmd = Command::new(&cfg.command);
         cmd.args(&cfg.args)
             .current_dir(workspace_root)
@@ -207,12 +236,33 @@ impl LspClient {
             pending: std::sync::Mutex::new(HashMap::new()),
             diagnostics: std::sync::Mutex::new(HashMap::new()),
             diag_notify: Notify::new(),
+            dead_notify: Notify::new(),
             alive: AtomicBool::new(true),
+            killed: AtomicBool::new(false),
+            child: std::sync::Mutex::new(Some(child)),
+            #[cfg(unix)]
+            child_pid,
+            canon_workspace_root: lexical_normalize_path(workspace_root),
+            raw_workspace_root: raw_workspace_root.map(lexical_normalize_path),
+            uri_key_cache: std::sync::Mutex::new(HashMap::new()),
         });
 
         let writer_shared = shared.clone();
         let writer_task = tokio::spawn(async move {
-            while let Some(frame) = writer_rx.recv().await {
+            loop {
+                let dead = writer_shared.dead_notify.notified();
+                tokio::pin!(dead);
+                dead.as_mut().enable();
+                if !writer_shared.alive.load(Ordering::Acquire) {
+                    break;
+                }
+                let frame = tokio::select! {
+                    maybe_frame = writer_rx.recv() => match maybe_frame {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                    _ = &mut dead => break,
+                };
                 let write_res = tokio::time::timeout(LSP_WRITE_TIMEOUT, async {
                     stdin.write_all(&frame).await?;
                     stdin.flush().await?;
@@ -247,15 +297,24 @@ impl LspClient {
             let _dead_guard = DeadGuard(reader_shared.clone());
             let mut reader = BufReader::new(stdout);
             loop {
-                let msg = match read_lsp_message(&mut reader).await {
-                    Ok(Some(msg)) => msg,
-                    Ok(None) => break,
-                    Err(err) => {
-                        tracing::debug!(error = %err, "LSP reader exited with framing error");
-                        break;
-                    }
+                let dead = reader_shared.dead_notify.notified();
+                tokio::pin!(dead);
+                dead.as_mut().enable();
+                if !reader_shared.alive.load(Ordering::Acquire) {
+                    break;
+                }
+                let msg = tokio::select! {
+                    res = read_lsp_message(&mut reader) => match res {
+                        Ok(Some(msg)) => msg,
+                        Ok(None) => break,
+                        Err(err) => {
+                            tracing::debug!(error = %err, "LSP reader exited with framing error");
+                            break;
+                        }
+                    },
+                    _ = &mut dead => break,
                 };
-                if let Some(id) = msg.get("id") {
+                if let Some(id) = msg.get("id").filter(|v| !v.is_null()) {
                     if let Some(method) = msg.get("method").and_then(Value::as_str) {
                         // Server-to-client request (e.g. `workspace/configuration`,
                         // `client/registerCapability`, `window/workDoneProgress/create`).
@@ -263,7 +322,8 @@ impl LspClient {
                             let count = msg
                                 .pointer("/params/items")
                                 .and_then(Value::as_array)
-                                .map_or(0, Vec::len);
+                                .map_or(0, Vec::len)
+                                .min(MAX_WORKSPACE_CONFIG_ITEMS);
                             Value::Array(vec![Value::Null; count])
                         } else {
                             Value::Null
@@ -273,10 +333,46 @@ impl LspClient {
                             "id": id,
                             "result": result
                         });
-                        if let Ok(frame) = encode_lsp_frame(&reply)
-                            && let Err(err) = reader_writer_tx.try_send(frame)
-                        {
-                            tracing::debug!(error = %err, "LSP write queue full; dropping server-to-client reply");
+                        if let Ok(frame) = encode_lsp_frame(&reply) {
+                            match reader_writer_tx.try_send(frame) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(frame)) => {
+                                    // Avoid blocking `reader_task` directly while still delivering
+                                    // the reply under a bounded timeout; kill the client if stalled.
+                                    let tx = reader_writer_tx.clone();
+                                    let shared = reader_shared.clone();
+                                    tokio::spawn(async move {
+                                        match tokio::time::timeout(
+                                            LSP_WRITE_TIMEOUT,
+                                            tx.send(frame),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(())) => {}
+                                            Ok(Err(_)) => {
+                                                mark_client_dead(
+                                                    &shared,
+                                                    "LSP writer channel closed replying to server request",
+                                                );
+                                            }
+                                            Err(_) => {
+                                                tracing::debug!("LSP server-to-client reply delivery timed out");
+                                                mark_client_dead(
+                                                    &shared,
+                                                    "LSP write queue timed out replying to server request",
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    mark_client_dead(
+                                        &reader_shared,
+                                        "LSP writer channel closed replying to server request",
+                                    );
+                                    break;
+                                }
+                            }
                         }
                     } else if let Some(req_id) = id.as_u64()
                         && let Some(tx) = reader_shared
@@ -300,7 +396,7 @@ impl LspClient {
                     && let Some(uri) = params["uri"].as_str()
                 {
                     let parsed = parse_lsp_diagnostics(&params["diagnostics"]);
-                    let key = normalize_uri_key(uri);
+                    let key = normalize_uri_key_cached(&reader_shared, uri);
                     {
                         let mut guard = reader_shared
                             .diagnostics
@@ -321,9 +417,6 @@ impl LspClient {
         });
 
         let client = Self {
-            _child: child,
-            #[cfg(unix)]
-            child_pid,
             writer_tx,
             next_id: AtomicU64::new(1),
             shared,
@@ -431,21 +524,21 @@ impl LspClient {
     }
 
     fn revision_of(&self, uri: &str) -> u64 {
-        let key = normalize_uri_key(uri);
+        let key = normalize_uri_key_cached(&self.shared, uri);
         self.shared
             .diagnostics
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .map_or(0, |e| e.revision)
     }
 
     fn diagnostics_of(&self, uri: &str) -> Vec<LspDiagnostic> {
-        let key = normalize_uri_key(uri);
+        let key = normalize_uri_key_cached(&self.shared, uri);
         self.shared
             .diagnostics
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .map(|e| e.items.clone())
             .unwrap_or_default()
@@ -456,31 +549,55 @@ impl LspClient {
             .await
             .unwrap_or_else(|_| path.to_path_buf());
         let uri = path_to_file_uri(&canonical);
+
+        // Enforce file size cap and inspect metadata before acquiring `doc_versions`.
+        let meta = tokio::fs::metadata(&canonical).await?;
+        let meta_len = meta.len();
+        if meta_len > MAX_LSP_SYNC_FILE_BYTES {
+            bail!(
+                "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP ({meta_len} bytes): {}",
+                canonical.display()
+            );
+        }
+        let meta_mtime = meta.modified().ok();
+
+        // Fast path for read-only queries (`hover`, `definition`, `references`, `documentSymbol`):
+        // skip re-reading and re-sending full-text `didChange` when `(mtime, len)` is unchanged.
+        if !notify_save {
+            let versions = self.doc_versions.lock().await;
+            let prev_rev = self.revision_of(&uri);
+            if let Some(&existing) = versions.get(&uri)
+                && let (Some(prev_mtime), Some(cur_mtime)) = (existing.mtime, meta_mtime)
+                && prev_mtime == cur_mtime
+                && existing.len == meta_len
+            {
+                return Ok((uri, prev_rev));
+            }
+        }
+
+        // Read bounded file contents BEFORE acquiring `doc_versions` so slow disk I/O never stalls
+        // other files syncing to the same language server.
+        let file = tokio::fs::File::open(&canonical).await?;
+        let mut raw_bytes = Vec::with_capacity((meta_len as usize).min(64 * 1024));
+        file.take(MAX_LSP_SYNC_FILE_BYTES + 1)
+            .read_to_end(&mut raw_bytes)
+            .await?;
+        if raw_bytes.len() as u64 > MAX_LSP_SYNC_FILE_BYTES {
+            bail!(
+                "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP: {}",
+                canonical.display()
+            );
+        }
+        let text = String::from_utf8(raw_bytes)
+            .with_context(|| format!("LSP sync requires UTF-8 text: {}", canonical.display()))?;
+        let cur_len = text.len() as u64;
+        let cur_hash = fnv1a_64(text.as_bytes());
+
         // Hold `doc_versions` across notification send so concurrent callers never deliver
         // `didChange(v2)` before `didOpen(v1)` or out-of-order versions, and snapshot `prev_rev`
         // under the lock so concurrent diagnostics never race.
         let mut versions = self.doc_versions.lock().await;
         let prev_rev = self.revision_of(&uri);
-
-        let meta = tokio::fs::metadata(&canonical).await.ok();
-        let meta_mtime = meta.as_ref().and_then(|m| m.modified().ok());
-        let meta_len = meta.as_ref().map(|m| m.len());
-
-        // Fast path for read-only queries (`hover`, `definition`, `references`, `documentSymbol`):
-        // skip re-reading and re-sending full-text `didChange` when `(mtime, len)` is unchanged.
-        if !notify_save
-            && let Some(&existing) = versions.get(&uri)
-            && let (Some(prev_mtime), Some(cur_mtime), Some(cur_len)) =
-                (existing.mtime, meta_mtime, meta_len)
-            && prev_mtime == cur_mtime
-            && existing.len == cur_len
-        {
-            return Ok((uri, prev_rev));
-        }
-
-        let text = tokio::fs::read_to_string(&canonical).await?;
-        let cur_len = meta_len.unwrap_or(text.len() as u64);
-        let cur_hash = fnv1a_64(text.as_bytes());
 
         if let Some(existing) = versions.get_mut(&uri) {
             if !notify_save && existing.len == cur_len && existing.content_hash == cur_hash {
@@ -527,11 +644,12 @@ impl LspClient {
             );
         }
         if notify_save {
+            // `didOpen`/`didChange` already transmitted the full document text; omit redundant
+            // `text` payload in `didSave`.
             self.notify(
                 "textDocument/didSave",
                 json!({
                     "textDocument": { "uri": uri },
-                    "text": text,
                 }),
             )
             .await?;
@@ -576,13 +694,14 @@ const LSP_UNAVAILABLE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 /// Persistent manager of lazy-started stdio LSP servers for one workspace.
 pub struct LspManager {
     canonical_workspace_root: PathBuf,
+    raw_workspace_root: Option<PathBuf>,
     configured: BTreeMap<String, LspServerConfig>,
     auto_detect: bool,
     wait: Duration,
     clients: Mutex<HashMap<String, Arc<LspClient>>>,
     spawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     unavailable: Mutex<HashMap<String, tokio::time::Instant>>,
-    path_lookup_cache: std::sync::Mutex<HashMap<String, bool>>,
+    path_lookup_cache: std::sync::Mutex<HashMap<String, Option<PathBuf>>>,
 }
 
 impl LspManager {
@@ -598,10 +717,14 @@ impl LspManager {
         auto_detect: bool,
     ) -> Self {
         let workspace_root = workspace_root.into();
+        let normalized_raw = lexical_normalize_path(&workspace_root);
         let canonical_workspace_root =
             std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
+        let raw_workspace_root =
+            (normalized_raw != canonical_workspace_root).then_some(normalized_raw);
         Self {
             canonical_workspace_root,
+            raw_workspace_root,
             configured,
             auto_detect,
             wait: DEFAULT_LSP_DIAGNOSTIC_WAIT,
@@ -622,12 +745,13 @@ impl LspManager {
         self.auto_detect || self.configured.values().any(|s| !s.disabled)
     }
 
-    fn has_command_in_path(&self, bin: &str) -> bool {
-        if let Some(&cached) = self
+    fn resolve_command_in_path(&self, bin: &str) -> Option<PathBuf> {
+        if let Some(cached) = self
             .path_lookup_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(bin)
+            .cloned()
         {
             return cached;
         }
@@ -635,7 +759,7 @@ impl LspManager {
         self.path_lookup_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(bin.to_string(), found);
+            .insert(bin.to_string(), found.clone());
         found
     }
 
@@ -660,7 +784,7 @@ impl LspManager {
             return None;
         }
         let (builtin_name, builtin_cfg) =
-            builtin_lsp_for_extension_with(&ext_lower, |bin| self.has_command_in_path(bin))?;
+            builtin_lsp_for_extension_with(&ext_lower, |bin| self.resolve_command_in_path(bin))?;
         if self
             .configured
             .get(&builtin_name)
@@ -721,7 +845,13 @@ impl LspManager {
         {
             return None;
         }
-        match LspClient::spawn(cfg, &self.canonical_workspace_root).await {
+        match LspClient::spawn(
+            cfg,
+            &self.canonical_workspace_root,
+            self.raw_workspace_root.as_deref(),
+        )
+        .await
+        {
             Ok(client) => {
                 let arc = Arc::new(client);
                 self.unavailable.lock().await.remove(server_name);
@@ -952,13 +1082,69 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn normalize_uri_key(uri: &str) -> String {
-    if let Some(p) = file_uri_to_path(uri) {
-        let canon = std::fs::canonicalize(&p).unwrap_or(p);
-        canon.to_string_lossy().into_owned()
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => stack.push(comp),
+            },
+            other => stack.push(other),
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+fn normalize_uri_key_cached(shared: &LspShared, uri: &str) -> String {
+    if let Some(cached) = shared
+        .uri_key_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(uri)
+        .cloned()
+    {
+        return cached;
+    }
+    let key = if let Some(p) = file_uri_to_path(uri) {
+        let normalized = lexical_normalize_path(&p);
+        if normalized.starts_with(&shared.canon_workspace_root) {
+            normalized.to_string_lossy().into_owned()
+        } else if let Some(raw_root) = shared.raw_workspace_root.as_ref()
+            && let Ok(rel) = normalized.strip_prefix(raw_root)
+        {
+            shared
+                .canon_workspace_root
+                .join(rel)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            std::fs::canonicalize(&normalized)
+                .unwrap_or(normalized)
+                .to_string_lossy()
+                .into_owned()
+        }
     } else {
         uri.to_string()
+    };
+    let mut cache = shared
+        .uri_key_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_URI_KEY_CACHE_ENTRIES {
+        cache.clear();
     }
+    cache.insert(uri.to_string(), key.clone());
+    key
 }
 
 /// Formats normalized [`LspSymbol`]s into a compact, token-efficient indented outline capped by
@@ -1224,7 +1410,7 @@ pub fn builtin_lsp_for_extension(ext: &str) -> Option<(String, LspServerConfig)>
 
 fn builtin_lsp_for_extension_with(
     ext: &str,
-    mut has_cmd: impl FnMut(&str) -> bool,
+    mut resolve_cmd: impl FnMut(&str) -> Option<PathBuf>,
 ) -> Option<(String, LspServerConfig)> {
     let candidates: &[(&str, &str, &[&str], &[&str])] = match ext {
         "rs" => &[("rust-analyzer", "rust-analyzer", &[], &["rs"])],
@@ -1243,11 +1429,11 @@ fn builtin_lsp_for_extension_with(
         _ => return None,
     };
     for (name, bin, args, exts) in candidates {
-        if has_cmd(bin) {
+        if let Some(resolved) = resolve_cmd(bin) {
             return Some((
                 (*name).to_string(),
                 LspServerConfig {
-                    command: (*bin).to_string(),
+                    command: resolved.to_string_lossy().into_owned(),
                     args: args.iter().map(|s| (*s).to_string()).collect(),
                     extensions: exts.iter().map(|s| (*s).to_string()).collect(),
                     env: BTreeMap::new(),
@@ -1259,21 +1445,44 @@ fn builtin_lsp_for_extension_with(
     None
 }
 
-fn command_in_path(bin: &str) -> bool {
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&path_var) {
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+fn command_in_path_env(bin: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
         let full = dir.join(bin);
-        if full.is_file() {
-            return true;
+        if is_executable_file(&full) {
+            return Some(full);
         }
         #[cfg(windows)]
         {
-            if dir.join(format!("{bin}.exe")).is_file() {
-                return true;
+            let exe = dir.join(format!("{bin}.exe"));
+            if is_executable_file(&exe) {
+                return Some(exe);
             }
         }
     }
-    false
+    None
+}
+
+fn command_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    command_in_path_env(bin, &path_var)
 }
 
 /// Converts a filesystem path into an RFC 8089 `file://` URI suitable for LSP `DocumentUri`.
@@ -1610,6 +1819,8 @@ async fn send_lsp_message(writer_tx: &mpsc::Sender<Vec<u8>>, value: &Value) -> a
 
 const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_LSP_HEADERS_PER_FRAME: usize = 64;
+const MAX_LSP_LEADING_BLANK_LINES: usize = 64;
+const INITIAL_LSP_BODY_CAP: usize = 64 * 1024;
 
 async fn read_lsp_header_line<R>(reader: &mut BufReader<R>) -> anyhow::Result<Option<Vec<u8>>>
 where
@@ -1647,6 +1858,7 @@ where
 {
     let mut content_length: Option<usize> = None;
     let mut header_count = 0usize;
+    let mut blank_lines = 0usize;
     loop {
         let Some(raw) = read_lsp_header_line(reader).await? else {
             return Ok(None);
@@ -1659,6 +1871,10 @@ where
             }
             if header_count > 0 {
                 bail!("LSP header block missing valid Content-Length");
+            }
+            blank_lines += 1;
+            if blank_lines > MAX_LSP_LEADING_BLANK_LINES {
+                bail!("LSP stream exceeded {MAX_LSP_LEADING_BLANK_LINES} leading blank lines");
             }
             continue;
         }
@@ -1680,8 +1896,13 @@ where
     if len > MAX_LSP_FRAME_BYTES {
         bail!("LSP frame too large ({len} bytes; max {MAX_LSP_FRAME_BYTES})");
     }
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).await?;
+    // Read payload incrementally instead of eagerly zero-allocating up to 64 MiB on an unverified
+    // Content-Length header.
+    let mut body = Vec::with_capacity(len.min(INITIAL_LSP_BODY_CAP));
+    let n = reader.take(len as u64).read_to_end(&mut body).await?;
+    if n < len {
+        bail!("unexpected EOF reading LSP frame body (expected {len} bytes, got {n})");
+    }
     let parsed: Value = serde_json::from_slice(&body).context("invalid JSON in LSP body")?;
     Ok(Some(parsed))
 }

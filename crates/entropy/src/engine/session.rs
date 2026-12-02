@@ -112,7 +112,8 @@ impl SessionManager {
     }
 
     pub fn end_turn(&self, chat_id: &str) {
-        self.running.lock().unwrap().remove(chat_id);
+        let mut running = self.running.lock().unwrap();
+        running.remove(chat_id);
         self.deleted.lock().unwrap().remove(chat_id);
         self.approvals
             .lock()
@@ -143,6 +144,10 @@ impl SessionManager {
         }
     }
 
+    fn subagent_cancel_key(chat_id: &str, subagent_id: &str) -> String {
+        format!("{chat_id}:{subagent_id}")
+    }
+
     /// Registers a per-subagent cancel token and returns its receiver.
     pub fn register_subagent_cancel(&self, subagent_id: &str) -> watch::Receiver<bool> {
         let (tx, rx) = watch::channel(false);
@@ -153,9 +158,47 @@ impl SessionManager {
         rx
     }
 
+    /// Registers a chat-scoped per-subagent cancel token (`"{chat_id}:{subagent_id}"`) so
+    /// identical tool-call IDs across concurrent chats cannot collide.
+    pub fn register_subagent_cancel_for_chat(
+        &self,
+        chat_id: &str,
+        subagent_id: &str,
+    ) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.subagent_cancels
+            .lock()
+            .unwrap()
+            .insert(Self::subagent_cancel_key(chat_id, subagent_id), tx);
+        rx
+    }
+
     /// Cancels an individual running sub-agent without stopping the parent turn.
+    /// Checks exact key first, then falls back to a unique `":{subagent_id}"` chat-scoped match
+    /// when unambiguous.
     pub fn cancel_subagent(&self, subagent_id: &str) -> bool {
-        if let Some(tx) = self.subagent_cancels.lock().unwrap().get(subagent_id) {
+        let guard = self.subagent_cancels.lock().unwrap();
+        if let Some(tx) = guard.get(subagent_id) {
+            return tx.send(true).is_ok();
+        }
+        let suffix = format!(":{subagent_id}");
+        let mut matches = guard
+            .iter()
+            .filter(|(key, _)| key.ends_with(&suffix))
+            .map(|(_, tx)| tx);
+        let Some(first) = matches.next() else {
+            return false;
+        };
+        if matches.next().is_some() {
+            return false;
+        }
+        first.send(true).is_ok()
+    }
+
+    /// Cancels an individual running sub-agent scoped to `chat_id`.
+    pub fn cancel_subagent_for_chat(&self, chat_id: &str, subagent_id: &str) -> bool {
+        let key = Self::subagent_cancel_key(chat_id, subagent_id);
+        if let Some(tx) = self.subagent_cancels.lock().unwrap().get(&key) {
             tx.send(true).is_ok()
         } else {
             false
@@ -165,6 +208,12 @@ impl SessionManager {
     /// Unregisters a completed/cancelled sub-agent cancel token.
     pub fn unregister_subagent_cancel(&self, subagent_id: &str) {
         self.subagent_cancels.lock().unwrap().remove(subagent_id);
+    }
+
+    /// Unregisters a completed/cancelled chat-scoped sub-agent cancel token.
+    pub fn unregister_subagent_cancel_for_chat(&self, chat_id: &str, subagent_id: &str) {
+        let key = Self::subagent_cancel_key(chat_id, subagent_id);
+        self.subagent_cancels.lock().unwrap().remove(&key);
     }
 
     pub fn stop(&self, chat: &str) {

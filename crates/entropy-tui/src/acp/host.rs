@@ -15,7 +15,8 @@ use tokio::sync::{oneshot, watch};
 use crate::stdio_writer::AsyncFrameWriter;
 
 use super::{
-    JSONRPC_METHOD_NOT_FOUND, PendingClientRequest, PendingClientRequests, write_json_line,
+    CancelledResultHook, JSONRPC_METHOD_NOT_FOUND, PendingClientRequest, PendingClientRequests,
+    write_json_line,
 };
 
 const HOST_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,7 +56,19 @@ impl AcpClientBridge {
         method: &str,
         params: Value,
         timeout: Duration,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> Result<Value, ClientRpcError> {
+        self.request_with_cancel_cleanup(method, params, timeout, cancel, None)
+            .await
+    }
+
+    async fn request_with_cancel_cleanup(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
         mut cancel: Option<watch::Receiver<bool>>,
+        on_cancelled_result: Option<CancelledResultHook>,
     ) -> Result<Value, ClientRpcError> {
         if self.is_closed() || cancel.as_ref().is_some_and(|c| *c.borrow()) {
             return Err(ClientRpcError::Cancelled);
@@ -70,7 +83,8 @@ impl AcpClientBridge {
                 req_id,
                 PendingClientRequest {
                     session_id: self.session_id.clone(),
-                    tx,
+                    tx: Some(tx),
+                    on_cancelled_result,
                 },
             );
 
@@ -149,10 +163,16 @@ impl AcpClientBridge {
         };
 
         if outcome.is_err() {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&req_id);
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&req_id) {
+                if entry.on_cancelled_result.is_some() && !self.is_closed() {
+                    // Keep the entry armed so a late host response (e.g. `terminal/create`)
+                    // runs its cleanup hook instead of leaking a host resource.
+                    entry.tx = None;
+                } else {
+                    guard.remove(&req_id);
+                }
+            }
         }
         outcome
     }
@@ -163,6 +183,7 @@ impl AcpClientBridge {
 /// stay in sync with Entropy's `read`, `edit`, and `write` tools.
 pub(super) struct AcpHostFileSystem {
     bridge: AcpClientBridge,
+    cwd: PathBuf,
     read_enabled: bool,
     write_enabled: bool,
 }
@@ -171,6 +192,7 @@ impl AcpHostFileSystem {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         session_id: String,
+        cwd: PathBuf,
         writer: AsyncFrameWriter,
         pending: PendingClientRequests,
         next_req_id: Arc<AtomicU64>,
@@ -186,10 +208,32 @@ impl AcpHostFileSystem {
                 next_req_id,
                 transport_closed,
             },
+            cwd,
             read_enabled,
             write_enabled,
         }
     }
+}
+
+fn path_is_inside_cwd(cwd: &Path, target: &Path) -> bool {
+    let Ok(ws_canon) = std::fs::canonicalize(cwd) else {
+        return true;
+    };
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        cwd.join(target)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+        return canon.starts_with(&ws_canon);
+    }
+    let mut ancestor = resolved;
+    while !ancestor.exists() {
+        if !ancestor.pop() {
+            return false;
+        }
+    }
+    std::fs::canonicalize(&ancestor).is_ok_and(|c| c.starts_with(&ws_canon))
 }
 
 impl HostFileSystem for AcpHostFileSystem {
@@ -197,9 +241,11 @@ impl HostFileSystem for AcpHostFileSystem {
         &self,
         path: &Path,
     ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+        let path_buf = path.to_path_buf();
         let path_str = path.display().to_string();
         Box::pin(async move {
-            if !self.read_enabled {
+            // Fall back to local disk for allowed files outside the workspace (e.g. global SKILL.md).
+            if !self.read_enabled || !path_is_inside_cwd(&self.cwd, &path_buf) {
                 return Ok(None);
             }
             let res = self
@@ -376,9 +422,47 @@ impl CommandRunner for AcpTerminalRunner {
             #[cfg(not(windows))]
             let (shell, flag) = ("sh", "-c");
 
+            let cleanup_bridge = self.bridge.clone();
+            let on_cancelled_create: CancelledResultHook = Box::new(move |val| {
+                if let Some(tid) = val
+                    .get("terminalId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                {
+                    tokio::spawn(async move {
+                        if cleanup_bridge.is_closed() {
+                            return;
+                        }
+                        let _ = cleanup_bridge
+                            .request(
+                                "terminal/kill",
+                                json!({
+                                    "sessionId": cleanup_bridge.session_id,
+                                    "terminalId": tid,
+                                }),
+                                Duration::from_secs(5),
+                                None,
+                            )
+                            .await;
+                        let _ = cleanup_bridge
+                            .request(
+                                "terminal/release",
+                                json!({
+                                    "sessionId": cleanup_bridge.session_id,
+                                    "terminalId": tid,
+                                }),
+                                Duration::from_secs(5),
+                                None,
+                            )
+                            .await;
+                    });
+                }
+            });
+
             let created = self
                 .bridge
-                .request(
+                .request_with_cancel_cleanup(
                     "terminal/create",
                     json!({
                         "sessionId": self.bridge.session_id,
@@ -389,6 +473,7 @@ impl CommandRunner for AcpTerminalRunner {
                     }),
                     HOST_RPC_TIMEOUT,
                     Some(cancel.clone()),
+                    Some(on_cancelled_create),
                 )
                 .await
                 .map_err(ClientRpcError::into_message)?;

@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use entropy::{compact_chat_with_focus, git};
 use tokio::sync::mpsc;
 
-use crate::connect::{Connection, ConnectionSpec, resolve_connection_spec};
+use crate::connect::{ConnectionSpec, resolve_connection_spec};
 use crate::state::{
     AgentDetailView, AppState, CommandAction, Overlay, TuiEvent, filtered_models,
     filtered_providers, filtered_sessions,
@@ -144,10 +144,17 @@ pub(crate) fn handle_key_event(
                 return LoopEffect::None;
             }
             AltShortcut::FollowUpEnter if state.busy => {
-                let input = state.composer.take_and_record();
-                state.on_composer_edited();
-                if !input.is_empty() {
-                    state.queue_follow_up(&input);
+                let text = state.composer.text.trim().to_string();
+                if !text.is_empty() {
+                    if state.queue_follow_up(&text) {
+                        let _ = state.composer.take_and_record();
+                        state.on_composer_edited();
+                    } else {
+                        state.push_notice(
+                            "Cannot queue a follow-up right now (e.g. compaction in progress) — your draft was kept in the composer.",
+                            false,
+                        );
+                    }
                 }
                 return LoopEffect::None;
             }
@@ -202,12 +209,20 @@ pub(crate) fn handle_key_event(
                 return LoopEffect::None;
             }
             KeyCode::Char('p') => {
-                if state.move_slash_selection(-1) || state.move_at_selection(-1) {
+                if state.move_slash_selection(-1) {
+                    state.slash_navigated = true;
+                    return LoopEffect::None;
+                }
+                if state.move_at_selection(-1) {
                     return LoopEffect::None;
                 }
             }
             KeyCode::Char('n') => {
-                if state.move_slash_selection(1) || state.move_at_selection(1) {
+                if state.move_slash_selection(1) {
+                    state.slash_navigated = true;
+                    return LoopEffect::None;
+                }
+                if state.move_at_selection(1) {
                     return LoopEffect::None;
                 }
             }
@@ -264,12 +279,15 @@ pub(crate) fn handle_key_event(
         }
         KeyCode::Tab if has_slash_suggestions => {
             state.apply_slash_suggestion();
+            state.slash_navigated = false;
         }
         KeyCode::Tab if has_at_suggestions => {
             state.apply_at_suggestion();
         }
         KeyCode::BackTab if has_slash_suggestions => {
-            state.move_slash_selection(-1);
+            if state.move_slash_selection(-1) {
+                state.slash_navigated = true;
+            }
         }
         KeyCode::BackTab if has_at_suggestions => {
             state.move_at_selection(-1);
@@ -296,20 +314,41 @@ pub(crate) fn handle_key_event(
                 return LoopEffect::None;
             }
             if has_slash_suggestions {
-                let current_trimmed = state.composer.text.trim().to_string();
+                let raw_text = state.composer.text.clone();
+                let current_trimmed = raw_text.trim();
+                let has_whitespace_after_cmd = raw_text
+                    .strip_prefix('/')
+                    .is_some_and(|s| s.contains(char::is_whitespace));
                 let has_explicit_args = current_trimmed.contains(char::is_whitespace);
-                let is_exact_cmd = state.is_exact_slash_command(&current_trimmed);
+                let is_exact_cmd =
+                    !has_whitespace_after_cmd && state.is_exact_slash_command(current_trimmed);
                 let items = state.slash_suggestions();
                 let chosen = items[state.slash_selected.min(items.len() - 1)].clone();
-                // Only auto-complete on `Enter` when the user is still completing a bare command
-                // name (no explicit arguments typed yet), so `/review HEAD` isn't rewritten to `/review HEAD~1`.
-                if !is_exact_cmd && !has_explicit_args {
-                    if chosen.needs_more_input && current_trimmed != chosen.insert.trim() {
+                let chosen_trimmed = chosen.insert.trim();
+                let prefix_matches = chosen_trimmed
+                    .to_ascii_lowercase()
+                    .starts_with(&current_trimmed.to_ascii_lowercase());
+                let navigated = state.slash_navigated || state.slash_selected > 0;
+                // Apply the highlighted suggestion when the user explicitly navigated with arrows,
+                // is completing a bare command or trailing-space sub-argument, or typed a prefix
+                // of the highlighted suggestion; never overwrite explicit non-prefix arguments.
+                let should_apply = if navigated {
+                    true
+                } else if is_exact_cmd {
+                    false
+                } else if has_explicit_args {
+                    prefix_matches
+                } else {
+                    true
+                };
+                if should_apply {
+                    if chosen.needs_more_input && current_trimmed != chosen_trimmed {
                         state.apply_slash_suggestion();
+                        state.slash_navigated = false;
                         return LoopEffect::None;
                     }
-                    if current_trimmed != chosen.insert.trim() {
-                        state.composer.text = chosen.insert.trim().to_string();
+                    if current_trimmed != chosen_trimmed {
+                        state.composer.text = chosen_trimmed.to_string();
                         state.composer.cursor = state.composer.text.len();
                     }
                 }
@@ -358,7 +397,9 @@ pub(crate) fn handle_key_event(
         KeyCode::End => state.composer.move_end(),
         KeyCode::Up => {
             if has_slash_suggestions {
-                state.move_slash_selection(-1);
+                if state.move_slash_selection(-1) {
+                    state.slash_navigated = true;
+                }
             } else if has_at_suggestions {
                 state.move_at_selection(-1);
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -369,7 +410,9 @@ pub(crate) fn handle_key_event(
         }
         KeyCode::Down => {
             if has_slash_suggestions {
-                state.move_slash_selection(1);
+                if state.move_slash_selection(1) {
+                    state.slash_navigated = true;
+                }
             } else if has_at_suggestions {
                 state.move_at_selection(1);
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -1013,13 +1056,35 @@ fn handle_overlay_key(
                             .get((*selected).min(filtered_len.saturating_sub(1)))
                             .map(|p| (*p).clone());
                         if let Some(opt) = chosen {
+                            if opt.target.eq_ignore_ascii_case("local")
+                                && !state.config.profiles.contains_key(&opt.target)
+                            {
+                                state.push_notice(
+                                    "Auto-detect local servers cannot be pinned directly — pick a specific server preset or connect first and run `/config project`.",
+                                    true,
+                                );
+                                return;
+                            }
+                            if state.pending_trust.is_some()
+                                || state.workspace_trust.is_untrusted()
+                            {
+                                state.push_notice(
+                                    "Workspace has untrusted settings in `.entropy/config.toml`; run `/trust` to review and approve before pinning project config.",
+                                    true,
+                                );
+                                return;
+                            }
                             let spec = ConnectionSpec::from_connect_target(
                                 &state.config,
                                 Some(&opt.target),
                                 None,
                             );
-                            state.connection = Connection::pending(&spec);
-                            state.save_project_config();
+                            state.connection.connecting = true;
+                            state.pin_after_connect = true;
+                            state.push_notice(
+                                format!("Switching to {} and pinning project config…", opt.label),
+                                false,
+                            );
                             let _ = dispatch_action(state, CommandAction::Connect(spec), tx);
                         }
                         return;
@@ -1051,6 +1116,7 @@ fn handle_overlay_key(
                                 None,
                             );
                             state.connection.connecting = true;
+                            state.pin_after_connect = false;
                             state.push_notice(format!("Switching to {}…", opt.label), false);
                             let _ = dispatch_action(state, CommandAction::Connect(spec), tx);
                         }
@@ -1102,10 +1168,16 @@ pub(crate) fn dispatch_action(
         CommandAction::ContinueTurn => resume_interrupted_turn(state, tx),
         CommandAction::RefreshModels => spawn_model_refresh(state, tx),
         CommandAction::Connect(spec) => {
+            state.connect_seq = state.connect_seq.wrapping_add(1);
+            state.models_seq = state.models_seq.wrapping_add(1);
+            let seq = state.connect_seq;
             let tx = tx.clone();
             tokio::spawn(async move {
                 let conn = resolve_connection_spec(spec).await;
-                let _ = tx.send(TuiEvent::Connected(conn));
+                let _ = tx.send(TuiEvent::Connected {
+                    seq,
+                    connection: conn,
+                });
             });
         }
         CommandAction::GitDiff { args } => {
@@ -1353,6 +1425,8 @@ pub(crate) fn dispatch_action(
                     }
                 };
             state.busy = true;
+            state.compact_seq = state.compact_seq.wrapping_add(1);
+            let seq = state.compact_seq;
             let tx = tx.clone();
             tokio::spawn(async move {
                 let res = tokio::select! {
@@ -1363,6 +1437,7 @@ pub(crate) fn dispatch_action(
                 };
                 sessions.end_turn(&chat_id);
                 let _ = tx.send(TuiEvent::CompactFinished {
+                    seq,
                     chat_id,
                     result: res,
                 });
@@ -1385,6 +1460,8 @@ pub(crate) fn dispatch_action(
                 state.push_notice(format!("Unknown MCP server `{server}`."), true);
                 return LoopEffect::None;
             };
+            state.mcp_seq = state.mcp_seq.wrapping_add(1);
+            let mcp_seq = state.mcp_seq;
             let all_mcp = state.config.mcp.clone();
             let root = state.workspace_root.clone();
             let tx = tx.clone();
@@ -1410,7 +1487,10 @@ pub(crate) fn dispatch_action(
                             is_error: false,
                         });
                         let mgr = entropy::McpManager::connect_all(&all_mcp, &root).await;
-                        let _ = tx.send(TuiEvent::McpReady(std::sync::Arc::new(mgr)));
+                        let _ = tx.send(TuiEvent::McpReady {
+                            seq: mcp_seq,
+                            manager: std::sync::Arc::new(mgr),
+                        });
                     }
                     Err(e) => {
                         let _ = tx.send(TuiEvent::Notice {
@@ -1422,12 +1502,17 @@ pub(crate) fn dispatch_action(
             });
         }
         CommandAction::McpReconnect => {
+            state.mcp_seq = state.mcp_seq.wrapping_add(1);
+            let mcp_seq = state.mcp_seq;
             let all_mcp = state.config.mcp.clone();
             let root = state.workspace_root.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
                 let mgr = entropy::McpManager::connect_all(&all_mcp, &root).await;
-                let _ = tx.send(TuiEvent::McpReady(std::sync::Arc::new(mgr)));
+                let _ = tx.send(TuiEvent::McpReady {
+                    seq: mcp_seq,
+                    manager: std::sync::Arc::new(mgr),
+                });
             });
         }
         CommandAction::ApplyWorkspaceTrust {
@@ -1435,20 +1520,32 @@ pub(crate) fn dispatch_action(
             connect,
         } => {
             if reconnect_mcp {
+                state.mcp_seq = state.mcp_seq.wrapping_add(1);
+                let mcp_seq = state.mcp_seq;
                 let all_mcp = state.config.mcp.clone();
                 let root = state.workspace_root.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let mgr = entropy::McpManager::connect_all(&all_mcp, &root).await;
-                    let _ = tx.send(TuiEvent::McpReady(std::sync::Arc::new(mgr)));
+                    let _ = tx.send(TuiEvent::McpReady {
+                        seq: mcp_seq,
+                        manager: std::sync::Arc::new(mgr),
+                    });
                 });
             }
             if let Some(spec) = connect {
                 state.connection.connecting = true;
+                state.pin_after_connect = false;
+                state.connect_seq = state.connect_seq.wrapping_add(1);
+                state.models_seq = state.models_seq.wrapping_add(1);
+                let connect_seq = state.connect_seq;
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let conn = resolve_connection_spec(spec).await;
-                    let _ = tx.send(TuiEvent::Connected(conn));
+                    let _ = tx.send(TuiEvent::Connected {
+                        seq: connect_seq,
+                        connection: conn,
+                    });
                 });
             }
         }

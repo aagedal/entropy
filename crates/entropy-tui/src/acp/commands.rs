@@ -355,7 +355,7 @@ pub(super) async fn try_handle_acp_slash_command(
                             "Compacted earlier turns into a summary checkpoint.",
                         )
                         .await;
-                        ("end_turn", None, Some(chat_clone))
+                        ("end_turn", None, Some(Box::new(chat_clone)))
                     }
                     Some(Ok(None)) => {
                         emit_text_chunk(
@@ -365,7 +365,7 @@ pub(super) async fn try_handle_acp_slash_command(
                             "Conversation is already compact enough.",
                         )
                         .await;
-                        ("end_turn", None, Some(chat_clone))
+                        ("end_turn", None, Some(Box::new(chat_clone)))
                     }
                     Some(Err(e)) => ("end_turn", Some(format!("Compaction failed: {e:#}")), None),
                 };
@@ -405,9 +405,9 @@ pub(super) async fn try_handle_acp_slash_command(
             let store = cfg.store.clone();
             let lsp = sess.lsp_manager.clone();
             let sub_budget = SubagentBudget::for_endpoint(&endpoint).with_overrides(
-                cfg.config.subagent.max_steps,
-                cfg.config.subagent.max_tokens,
-                cfg.config.subagent.max_duration_secs,
+                sess.config.subagent.max_steps,
+                sess.config.subagent.max_tokens,
+                sess.config.subagent.max_duration_secs,
             );
             let args = rest.to_string();
             let sid = session_id.to_string();
@@ -507,7 +507,7 @@ pub(super) async fn try_handle_acp_slash_command(
                         .push(json!({ "role": "assistant", "content": out }));
                     let _ = store.save(&mut chat_clone);
                     emit_text_chunk(&writer, &sid, "agent_message_chunk", &out).await;
-                    ("end_turn", None, Some(chat_clone))
+                    ("end_turn", None, Some(Box::new(chat_clone)))
                 };
                 let req_id = panic_guard.req_id.take().unwrap_or(req_id);
                 let _ = internal_tx.send(InternalEvent::PromptFinished {

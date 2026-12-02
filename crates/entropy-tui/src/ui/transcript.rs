@@ -191,13 +191,7 @@ fn build_transcript_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
         0
     };
     let mut notices = NoticeWalker::new(&state.notices);
-    if start_idx == 0 {
-        notices.push_at(&mut out, 0, width, bot_max_box);
-    } else if start_idx == state.chat.messages.len() {
-        // In `--inline` mode, flushed messages are already in scrollback, so render any notices
-        // attached after the latest flushed message instead of dropping them.
-        notices.push_at(&mut out, start_idx, width, bot_max_box);
-    }
+    notices.push_at(&mut out, start_idx, width, bot_max_box);
 
     for (idx, msg) in state.chat.messages.iter().enumerate().skip(start_idx) {
         if let Some(cached) = cache.rendered_messages[idx].as_ref() {
@@ -725,8 +719,23 @@ fn push_raw_message_lines(
                 "You:",
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )));
-            for line in wrap_plain(&extract_text(&msg["content"]), width) {
-                out.push(Line::from(Span::styled(line, Style::default().fg(USER_FG))));
+            let images = extract_image_names(&msg["content"]);
+            if !images.is_empty() {
+                let badges = images
+                    .iter()
+                    .map(|n| format!("[img: {n}]"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push(Line::from(Span::styled(
+                    truncate_display(&badges, width),
+                    Style::default().fg(ACCENT),
+                )));
+            }
+            let text = extract_text(&msg["content"]);
+            if !text.trim().is_empty() || images.is_empty() {
+                for line in wrap_plain(&text, width) {
+                    out.push(Line::from(Span::styled(line, Style::default().fg(USER_FG))));
+                }
             }
             out.push(Line::default());
         }
@@ -748,6 +757,20 @@ fn push_raw_message_lines(
                     out.push(Line::from(Span::styled(line, Style::default().fg(BOT_FG))));
                 }
                 out.push(Line::default());
+            }
+            if let Some(calls) = msg["tool_calls"].as_array() {
+                for call in calls {
+                    let name = call["function"]["name"].as_str().unwrap_or("tool");
+                    let args = call["function"]["arguments"].as_str().unwrap_or("");
+                    let summary = summarize_tool_args(name, args);
+                    out.push(Line::from(Span::styled(
+                        truncate_display(&format!("⚙ {name} {summary}"), width),
+                        Style::default().fg(WARN),
+                    )));
+                }
+                if !calls.is_empty() {
+                    out.push(Line::default());
+                }
             }
         }
         "tool" => {
@@ -774,30 +797,70 @@ fn push_raw_message_lines(
     }
 }
 
-/// Renders one finalized chat message as clean lines suitable for `terminal.insert_before` in `--inline` mode.
+/// Renders one finalized chat message (plus any inline notices attached before it) as clean lines
+/// suitable for `terminal.insert_before` in `--inline` mode.
+#[allow(clippy::too_many_arguments)]
 pub fn render_message_for_scrollback(
     msg: &Value,
     call_meta: &HashMap<String, (String, String)>,
+    notices_before: &[&NoticeEntry],
     show_thinking: bool,
     expand_tools: bool,
     raw_mode: bool,
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut out = Vec::new();
+    let user_max_box = ((width * 72) / 100).max(20).min(width.saturating_sub(2));
+    let bot_max_box = ((width * 84) / 100).max(24).min(width.saturating_sub(2));
+
+    for notice in notices_before {
+        if raw_mode {
+            let style = Style::default().fg(if notice.is_error { ERR } else { ACCENT_ALT });
+            let prefix = if notice.is_error { "Error: " } else { "Note: " };
+            for (i, line) in wrap_plain(&notice.text, width.saturating_sub(prefix.len()).max(12))
+                .into_iter()
+                .enumerate()
+            {
+                let text = if i == 0 {
+                    format!("{prefix}{line}")
+                } else {
+                    line
+                };
+                out.push(Line::from(Span::styled(text, style)));
+            }
+            out.push(Line::default());
+        } else {
+            render_notice_entry(&mut out, notice, width, bot_max_box);
+        }
+    }
+
     if raw_mode {
         push_raw_message_lines(&mut out, msg, call_meta, show_thinking, width);
         return out;
     }
-    let user_max_box = ((width * 72) / 100).max(20).min(width.saturating_sub(2));
-    let bot_max_box = ((width * 84) / 100).max(24).min(width.saturating_sub(2));
+
     match msg["role"].as_str().unwrap_or("") {
         "user" => {
             let text = extract_text(&msg["content"]);
+            let images = extract_image_names(&msg["content"]);
             let inner_max = user_max_box.saturating_sub(4).max(12);
-            let body: Vec<Vec<Span<'static>>> = wrap_plain(&text, inner_max)
-                .into_iter()
-                .map(|line| vec![Span::styled(line, Style::default().fg(USER_FG))])
-                .collect();
+            let mut body: Vec<Vec<Span<'static>>> = Vec::new();
+            if !images.is_empty() {
+                let badges = images
+                    .iter()
+                    .map(|n| format!("[img: {n}]"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                body.push(vec![Span::styled(
+                    truncate_display(&badges, inner_max),
+                    Style::default().fg(ACCENT),
+                )]);
+            }
+            if !text.trim().is_empty() || body.is_empty() {
+                for line in wrap_plain(&text, inner_max) {
+                    body.push(vec![Span::styled(line, Style::default().fg(USER_FG))]);
+                }
+            }
             render_bubble(
                 &mut out,
                 BubbleAlign::Right,
@@ -836,6 +899,31 @@ pub fn render_message_for_scrollback(
                     BOT_BG,
                 );
                 out.push(Line::default());
+            }
+            if let Some(calls) = msg["tool_calls"].as_array() {
+                for call in calls {
+                    let name = call["function"]["name"].as_str().unwrap_or("tool");
+                    let args = call["function"]["arguments"].as_str().unwrap_or("");
+                    let summary = summarize_tool_args(name, args);
+                    out.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled("⚙ ", Style::default().fg(WARN)),
+                        Span::styled(
+                            name.to_string(),
+                            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(
+                                " {}",
+                                truncate_display(
+                                    &summary,
+                                    bot_max_box.saturating_sub(name.len() + 8)
+                                )
+                            ),
+                            Style::default().fg(MUTED),
+                        ),
+                    ]));
+                }
             }
         }
         "tool" => {

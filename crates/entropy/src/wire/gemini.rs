@@ -357,10 +357,10 @@ pub fn consume_gemini_sse(
                     if let Some(sig) = part["thoughtSignature"]
                         .as_str()
                         .filter(|s| !s.is_empty())
-                        && (has_fc || calls.is_empty())
+                        && (calls.is_empty() || (has_fc && reply.reasoning_signature.is_none()))
                     {
-                        // Preserve the `functionCall` thoughtSignature if a trailing non-FC part
-                        // emits a different signature at stream end.
+                        // Preserve the first `functionCall`'s `thoughtSignature` so neither
+                        // subsequent `functionCall` parts nor trailing non-FC parts overwrite it.
                         reply.reasoning_signature = Some(sig.to_string());
                     }
                     if part["thought"].as_bool() == Some(true) {
@@ -415,8 +415,9 @@ pub fn consume_gemini_sse(
             let candidates = usage["candidatesTokenCount"].as_u64().unwrap_or(0);
             let thoughts = usage["thoughtsTokenCount"].as_u64().unwrap_or(0);
             let total = usage["totalTokenCount"].as_u64().unwrap_or(0);
-            let completion = if candidates + thoughts > 0 {
-                candidates + thoughts
+            let completion_sum = candidates.saturating_add(thoughts);
+            let completion = if completion_sum > 0 {
+                completion_sum
             } else {
                 total.saturating_sub(prompt)
             };

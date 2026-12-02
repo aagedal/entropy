@@ -13,11 +13,11 @@ use crate::checkpoint::CheckpointRecorder;
 use crate::edit::{self, EditSpec};
 use super::process::{
     BackgroundProcessManager, CommandRunner, DEFAULT_TIMEOUT, MAX_TIMEOUT, OutputCallback,
-    shell_single_quote,
+    interpolate_shell_template,
 };
 use super::{
     HostFileSystem, MAX_RESULT, PathMapper, WorkspaceFolder, clip, clip_inline,
-    is_offloaded_output_file, offload_if_large, tail_diagnostic,
+    is_offloaded_output_file, offload_if_large_async, tail_diagnostic,
 };
 
 const POST_EDIT_TAIL_LINES: usize = 30;
@@ -198,11 +198,17 @@ impl FileReadTracker {
     /// Updates the recorded stamp from disk if `canonical_path` is already tracked (used after a
     /// `post-edit` auto-formatter like `rustfmt` reformats an edited file), clearing cached ranges.
     pub fn refresh_from_disk(&self, canonical_path: &Path) {
+        let is_tracked = self.files.lock().unwrap().contains_key(canonical_path);
+        if !is_tracked {
+            return;
+        }
+        let Ok(bytes) = read_bounded_file_bytes_opt(canonical_path) else {
+            return;
+        };
+        let stamp = FileStamp::of(&bytes);
         let mut guard = self.files.lock().unwrap();
-        if let Some(tracked) = guard.get_mut(canonical_path)
-            && let Ok(bytes) = std::fs::read(canonical_path)
-        {
-            tracked.stamp = FileStamp::of(&bytes);
+        if let Some(tracked) = guard.get_mut(canonical_path) {
+            tracked.stamp = stamp;
             tracked.ranges.clear();
         }
     }
@@ -290,6 +296,18 @@ impl PathResolver {
             ));
         }
         Ok(real)
+    }
+
+    fn resolve_writable(&self, path: &str) -> Result<(PathBuf, PathBuf, String), String> {
+        let real = self.resolve(path, Access::Write)?;
+        let folder = self
+            .folders
+            .iter()
+            .filter(|f| f.writable && real.starts_with(&f.path))
+            .max_by_key(|f| f.path.as_os_str().len())
+            .ok_or_else(|| format!("{} is outside writable project folders", real.display()))?;
+        let shown = self.show(&real);
+        Ok((folder.path.clone(), real, shown))
     }
 
     fn show(&self, path: &Path) -> String {
@@ -403,6 +421,22 @@ impl Workspace {
                 self.read_tracker.refresh_from_disk(&resolved);
             }
         }
+    }
+
+    /// Async variant of [`Self::refresh_tracked_paths`] that performs path resolution and bounded
+    /// disk reads on a blocking thread pool.
+    pub async fn refresh_tracked_paths_async(&self, raw_paths: &[String]) {
+        let resolver = Arc::clone(&self.resolver);
+        let tracker = Arc::clone(&self.read_tracker);
+        let paths = raw_paths.to_vec();
+        let _ = tokio::task::spawn_blocking(move || {
+            for raw in &paths {
+                if let Ok(resolved) = resolver.resolve(raw, Access::Read) {
+                    tracker.refresh_from_disk(&resolved);
+                }
+            }
+        })
+        .await;
     }
 
     pub fn with_path_mapper(mut self, mapper: Arc<dyn PathMapper>) -> Self {
@@ -651,7 +685,7 @@ impl Workspace {
                 }
                 if let Some(cap) = max_inline_chars {
                     if !call_id.is_empty() {
-                        offload_if_large(&text, call_id, cap)
+                        offload_if_large_async(text, call_id.to_string(), cap).await
                     } else {
                         clip(&text, cap)
                     }
@@ -692,9 +726,9 @@ impl Workspace {
             let shell_diag = if checker.command.contains("{{path}}") {
                 let mut diags = Vec::new();
                 for raw_path in paths {
-                    let cmd = checker
-                        .command
-                        .replace("{{path}}", &shell_single_quote(raw_path));
+                    let cmd = interpolate_shell_template(&checker.command, |key| {
+                        (key == "path").then(|| raw_path.clone())
+                    });
                     if let Some(d) =
                         exec_post_edit_cmd(runner.as_ref(), &cmd, checker.timeout, cancel.clone())
                             .await
@@ -1180,17 +1214,8 @@ impl Workspace {
         let read_path = path.clone();
         let read_shown = shown.clone();
         let text = tokio::task::spawn_blocking(move || {
-            let meta = std::fs::metadata(&read_path).map_err(|e| format!("{read_shown}: {e}"))?;
-            if !meta.is_file() {
-                return Err(format!("{read_shown} is not a regular file"));
-            }
-            if meta.len() > MAX_READ_FILE {
-                return Err(format!(
-                    "{read_shown} is too large to inspect ({} bytes)",
-                    meta.len()
-                ));
-            }
-            std::fs::read_to_string(&read_path).map_err(|e| format!("{read_shown}: {e}"))
+            let bytes = read_bounded_file_bytes(&read_path, &read_shown)?;
+            String::from_utf8(bytes).map_err(|e| format!("{read_shown}: {e}"))
         })
         .await
         .map_err(|e| format!("lsp read task failed: {e}"))??;
@@ -1247,86 +1272,103 @@ impl Workspace {
     async fn write(&self, args: &Value) -> Result<String, String> {
         let raw_path = str_arg(args, "path")?.to_string();
         let content = str_arg(args, "content")?.to_string();
-        let resolver = Arc::clone(&self.resolver);
-        let (path, shown, existed_on_disk) = tokio::task::spawn_blocking(move || {
-            let path = resolver.resolve(&raw_path, Access::Write)?;
-            let shown = resolver.show(&path);
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(format!("{shown} is a symlink"));
-            }
-            let existed_on_disk = path.exists();
-            Ok((path, shown, existed_on_disk))
-        })
-        .await
-        .map_err(|e| format!("write resolve task failed: {e}"))??;
 
-        let before_bytes = if let Some(host_fs) = &self.host_fs {
-            match host_fs.read_text_file(&path).await {
-                Ok(Some(text)) => Some(text.into_bytes()),
-                Ok(None) | Err(_) if existed_on_disk => {
-                    let p = path.clone();
-                    tokio::task::spawn_blocking(move || std::fs::read(&p).ok())
-                        .await
-                        .ok()
-                        .flatten()
-                }
-                Ok(None) | Err(_) => None,
-            }
-        } else if existed_on_disk {
-            let p = path.clone();
-            tokio::task::spawn_blocking(move || std::fs::read(&p).ok())
+        let (shown, existed, before) = if let Some(host_fs) = &self.host_fs {
+            let resolver = Arc::clone(&self.resolver);
+            let (root, path, shown, existed_on_disk, disk_before) =
+                tokio::task::spawn_blocking(move || {
+                    let (root, path, shown) = resolver.resolve_writable(&raw_path)?;
+                    if std::fs::symlink_metadata(&path)
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        return Err(format!("{shown} is a symlink"));
+                    }
+                    let disk_before = match open_regular_file_nonblocking(&path, true) {
+                        Ok(file) => Some(read_bounded_from_file(file, &shown)?),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(format!("{shown}: {e}")),
+                    };
+                    let existed_on_disk = disk_before.is_some();
+                    Ok((root, path, shown, existed_on_disk, disk_before))
+                })
                 .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        let existed = existed_on_disk || before_bytes.is_some();
-        if let Some(bytes) = &before_bytes
-            && !self.read_tracker.is_fresh(&path, bytes)
-        {
-            return Err(format!(
-                "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before overwriting.",
-            ));
-        }
-        let before = before_bytes.and_then(|b| String::from_utf8(b).ok());
+                .map_err(|e| format!("write resolve task failed: {e}"))??;
 
-        let prep_resolver = Arc::clone(&self.resolver);
-        let prep_path = path.clone();
-        let ckpt = self.checkpoint.clone();
-        tokio::task::spawn_blocking(move || {
-            if let Some(parent) = prep_path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("{}: {e}", prep_resolver.show(parent)))?;
+            let before_bytes = match host_fs.read_text_file(&path).await {
+                Ok(Some(text)) => Some(text.into_bytes()),
+                Ok(None) | Err(_) => disk_before,
+            };
+            let existed = existed_on_disk || before_bytes.is_some();
+            if let Some(bytes) = &before_bytes
+                && !self.read_tracker.is_fresh(&path, bytes)
+            {
+                return Err(format!(
+                    "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before overwriting.",
+                ));
             }
-            if let Some(c) = &ckpt {
-                c.record_before_write(&prep_path);
-            }
-            Ok::<(), String>(())
-        })
-        .await
-        .map_err(|e| format!("write prep task failed: {e}"))??;
+            let before = before_bytes.and_then(|b| String::from_utf8(b).ok());
 
-        let written_via_host = if let Some(host_fs) = &self.host_fs {
-            host_fs
+            let ckpt = self.checkpoint.clone();
+            let ckpt_path = path.clone();
+            if let Some(c) = ckpt {
+                let _ = tokio::task::spawn_blocking(move || c.record_before_write(&ckpt_path)).await;
+            }
+            let written_via_host = host_fs
                 .write_text_file(&path, &content)
                 .await
-                .map_err(|e| format!("{shown}: {e}"))?
+                .map_err(|e| format!("{shown}: {e}"))?;
+            if !written_via_host {
+                let write_root = root;
+                let write_path = path.clone();
+                let write_shown = shown.clone();
+                let write_body = content.clone();
+                tokio::task::spawn_blocking(move || {
+                    write_file_contained(&write_root, &write_path, write_body.as_bytes(), true)
+                        .map_err(|e| format!("{write_shown}: {e}"))
+                })
+                .await
+                .map_err(|e| format!("write task failed: {e}"))??;
+            }
+            self.read_tracker.record(&path, content.as_bytes());
+            (shown, existed, before)
         } else {
-            false
-        };
-        if !written_via_host {
-            let write_path = path.clone();
-            let write_shown = shown.clone();
+            // Perform resolve, bounded non-blocking pre-read, freshness check, checkpoint, and
+            // contained atomic write in a single blocking task to eliminate multi-step TOCTOU races.
+            let resolver = Arc::clone(&self.resolver);
+            let tracker = Arc::clone(&self.read_tracker);
+            let ckpt = self.checkpoint.clone();
             let write_body = content.clone();
             tokio::task::spawn_blocking(move || {
-                std::fs::write(&write_path, &write_body)
-                    .map_err(|e| format!("{write_shown}: {e}"))
+                let (root, path, shown) = resolver.resolve_writable(&raw_path)?;
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("{shown} is a symlink"));
+                }
+                let before_bytes = match open_regular_file_nonblocking(&path, true) {
+                    Ok(file) => Some(read_bounded_from_file(file, &shown)?),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(format!("{shown}: {e}")),
+                };
+                let existed = before_bytes.is_some();
+                if let Some(bytes) = &before_bytes
+                    && !tracker.is_fresh(&path, bytes)
+                {
+                    return Err(format!(
+                        "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before overwriting.",
+                    ));
+                }
+                if let Some(c) = &ckpt {
+                    c.record_before_write(&path);
+                }
+                write_file_contained(&root, &path, write_body.as_bytes(), true)
+                    .map_err(|e| format!("{shown}: {e}"))?;
+                tracker.record(&path, write_body.as_bytes());
+                let before = before_bytes.and_then(|b| String::from_utf8(b).ok());
+                Ok::<_, String>((shown, existed, before))
             })
             .await
-            .map_err(|e| format!("write task failed: {e}"))??;
-        }
-        self.read_tracker.record(&path, content.as_bytes());
+            .map_err(|e| format!("write task failed: {e}"))??
+        };
+
         let mut msg = format!(
             "{} {} ({} lines).",
             if existed { "Replaced" } else { "Created" },
@@ -1344,64 +1386,127 @@ impl Workspace {
     }
 
     async fn edit(&self, args: &Value) -> Result<String, String> {
-        let (path, shown) = self.resolve_async(str_arg(args, "path")?, Access::Write).await?;
-        let text = if let Some(host_fs) = &self.host_fs
-            && let Some(host_text) = host_fs
+        enum EditOp {
+            Multi(Vec<EditSpec>),
+            Single {
+                old: String,
+                new: String,
+                replace_all: bool,
+            },
+        }
+
+        let raw_path = str_arg(args, "path")?.to_string();
+        let edit_op = if let Some(raw_edits) = args.get("edits") {
+            let specs: Vec<EditSpec> = serde_json::from_value(raw_edits.clone())
+                .map_err(|e| format!("invalid `edits` array: {e}"))?;
+            EditOp::Multi(specs)
+        } else {
+            EditOp::Single {
+                old: str_arg(args, "old_string")?.to_string(),
+                new: str_arg(args, "new_string")?.to_string(),
+                replace_all: args
+                    .get("replace_all")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            }
+        };
+
+        fn apply_op(shown: &str, text: &str, op: &EditOp) -> Result<edit::EditOutcome, String> {
+            match op {
+                EditOp::Multi(specs) => edit::apply_multi_edit(shown, text, specs),
+                EditOp::Single {
+                    old,
+                    new,
+                    replace_all,
+                } => edit::apply_edit(shown, text, old, new, *replace_all),
+            }
+        }
+
+        let (shown, outcome) = if let Some(host_fs) = &self.host_fs {
+            let resolver = Arc::clone(&self.resolver);
+            let (root, path, shown) = tokio::task::spawn_blocking(move || {
+                resolver.resolve_writable(&raw_path)
+            })
+            .await
+            .map_err(|e| format!("edit resolve task failed: {e}"))??;
+
+            let text = if let Some(host_text) = host_fs
                 .read_text_file(&path)
                 .await
                 .map_err(|e| format!("{shown}: {e}"))?
-        {
-            host_text
-        } else {
-            let read_path = path.clone();
-            let read_shown = shown.clone();
-            tokio::task::spawn_blocking(move || {
-                std::fs::read_to_string(&read_path).map_err(|e| format!("{read_shown}: {e}"))
-            })
-            .await
-            .map_err(|e| format!("edit read task failed: {e}"))??
-        };
-        if !self.read_tracker.is_fresh(&path, text.as_bytes()) {
-            return Err(format!(
-                "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before editing."
-            ));
-        }
+            {
+                host_text
+            } else {
+                let read_path = path.clone();
+                let read_shown = shown.clone();
+                tokio::task::spawn_blocking(move || {
+                    let file = open_regular_file_nonblocking(&read_path, true)
+                        .map_err(|e| format!("{read_shown}: {e}"))?;
+                    let bytes = read_bounded_from_file(file, &read_shown)?;
+                    String::from_utf8(bytes).map_err(|e| format!("{read_shown}: {e}"))
+                })
+                .await
+                .map_err(|e| format!("edit read task failed: {e}"))??
+            };
+            if !self.read_tracker.is_fresh(&path, text.as_bytes()) {
+                return Err(format!(
+                    "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before editing."
+                ));
+            }
+            let outcome = apply_op(&shown, &text, &edit_op)?;
 
-        let outcome = if let Some(raw_edits) = args.get("edits") {
-            let specs: Vec<EditSpec> = serde_json::from_value(raw_edits.clone())
-                .map_err(|e| format!("invalid `edits` array: {e}"))?;
-            edit::apply_multi_edit(&shown, &text, &specs)?
-        } else {
-            let old = str_arg(args, "old_string")?;
-            let new = str_arg(args, "new_string")?;
-            let all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
-            edit::apply_edit(&shown, &text, old, new, all)?
-        };
-
-        if let Some(ckpt) = &self.checkpoint {
-            let ckpt = Arc::clone(ckpt);
-            let ckpt_path = path.clone();
-            let _ = tokio::task::spawn_blocking(move || ckpt.record_before_write(&ckpt_path)).await;
-        }
-        let written_via_host = if let Some(host_fs) = &self.host_fs {
-            host_fs
+            if let Some(ckpt) = &self.checkpoint {
+                let ckpt = Arc::clone(ckpt);
+                let ckpt_path = path.clone();
+                let _ = tokio::task::spawn_blocking(move || ckpt.record_before_write(&ckpt_path)).await;
+            }
+            let written_via_host = host_fs
                 .write_text_file(&path, &outcome.updated)
                 .await
-                .map_err(|e| format!("{shown}: {e}"))?
+                .map_err(|e| format!("{shown}: {e}"))?;
+            if !written_via_host {
+                let write_path = path.clone();
+                let write_shown = shown.clone();
+                let updated = outcome.updated.clone();
+                tokio::task::spawn_blocking(move || {
+                    write_file_contained(&root, &write_path, updated.as_bytes(), false)
+                        .map_err(|e| format!("{write_shown}: {e}"))
+                })
+                .await
+                .map_err(|e| format!("edit write task failed: {e}"))??;
+            }
+            self.read_tracker.record(&path, outcome.updated.as_bytes());
+            (shown, outcome)
         } else {
-            false
-        };
-        if !written_via_host {
-            let write_path = path.clone();
-            let write_shown = shown.clone();
-            let updated = outcome.updated.clone();
+            // Perform resolve, bounded non-blocking read, freshness check, edit, checkpoint, and
+            // contained atomic write in a single blocking task to eliminate multi-step TOCTOU races.
+            let resolver = Arc::clone(&self.resolver);
+            let tracker = Arc::clone(&self.read_tracker);
+            let ckpt = self.checkpoint.clone();
             tokio::task::spawn_blocking(move || {
-                std::fs::write(&write_path, &updated).map_err(|e| format!("{write_shown}: {e}"))
+                let (root, path, shown) = resolver.resolve_writable(&raw_path)?;
+                let file = open_regular_file_nonblocking(&path, true)
+                    .map_err(|e| format!("{shown}: {e}"))?;
+                let bytes = read_bounded_from_file(file, &shown)?;
+                let text = String::from_utf8(bytes).map_err(|e| format!("{shown}: {e}"))?;
+                if !tracker.is_fresh(&path, text.as_bytes()) {
+                    return Err(format!(
+                        "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before editing."
+                    ));
+                }
+                let outcome = apply_op(&shown, &text, &edit_op)?;
+                if let Some(c) = &ckpt {
+                    c.record_before_write(&path);
+                }
+                write_file_contained(&root, &path, outcome.updated.as_bytes(), false)
+                    .map_err(|e| format!("{shown}: {e}"))?;
+                tracker.record(&path, outcome.updated.as_bytes());
+                Ok::<_, String>((shown, outcome))
             })
             .await
-            .map_err(|e| format!("edit write task failed: {e}"))??;
-        }
-        self.read_tracker.record(&path, outcome.updated.as_bytes());
+            .map_err(|e| format!("edit task failed: {e}"))??
+        };
+
         let note = if outcome.strategy == edit::MatchStrategy::Exact {
             String::new()
         } else {
@@ -1466,8 +1571,47 @@ impl Workspace {
     }
 }
 
-fn read_bounded_file_bytes(path: &Path, shown: &str) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("{shown}: {e}"))?;
+/// Opens `path` for reading without blocking on FIFOs (`O_NONBLOCK` on Unix), verifies via
+/// `fstat` that the opened descriptor is a regular file, and clears `O_NONBLOCK`.
+fn open_regular_file_nonblocking(path: &Path, nofollow: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut flags = libc::O_NONBLOCK;
+        if nofollow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    #[cfg(not(unix))]
+    let _ = nofollow;
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is an open descriptor owned by `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+            // SAFETY: clearing `O_NONBLOCK` after confirming `file` is a regular file.
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+    }
+    Ok(file)
+}
+
+fn read_bounded_from_file(file: std::fs::File, shown: &str) -> Result<Vec<u8>, String> {
     let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
     if !meta.is_file() {
         return Err(format!("{shown} is not a regular file"));
@@ -1489,6 +1633,264 @@ fn read_bounded_file_bytes(path: &Path, shown: &str) -> Result<Vec<u8>, String> 
         ));
     }
     Ok(bytes)
+}
+
+fn read_bounded_file_bytes(path: &Path, shown: &str) -> Result<Vec<u8>, String> {
+    let file = open_regular_file_nonblocking(path, false).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidInput {
+            format!("{shown} is not a regular file")
+        } else {
+            format!("{shown}: {e}")
+        }
+    })?;
+    read_bounded_from_file(file, shown)
+}
+
+fn read_bounded_file_bytes_opt(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = open_regular_file_nonblocking(path, false)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_READ_FILE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file too large",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_READ_FILE) as usize);
+    use std::io::Read as _;
+    file.take(MAX_READ_FILE + 1).read_to_end(&mut bytes)?;
+    if (bytes.len() as u64) > MAX_READ_FILE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file too large",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Atomically writes `bytes` to `target` strictly contained within canonical writable `root`.
+///
+/// On Unix, walks from `root` using `openat(..., O_DIRECTORY | O_NOFOLLOW)` (optionally creating
+/// missing subdirectories via `mkdirat`), creates a unique temporary file in the parent dirfd with
+/// `O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY`, preserves existing file mode bits, and atomically
+/// replaces the target via `renameat` — closing TOCTOU symlink-swap races.
+#[cfg(unix)]
+fn write_file_contained(
+    root: &Path,
+    target: &Path,
+    bytes: &[u8],
+    create_parents: bool,
+) -> std::io::Result<()> {
+    use std::ffi::{CString, OsStr};
+    use std::io::Write as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Component;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let rel = target.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "target escapes writable root",
+        )
+    })?;
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(name) => parts.push(name),
+            Component::CurDir => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "invalid path component",
+                ));
+            }
+        }
+    }
+    let (&file_name, parent_parts) = parts.split_last().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty target filename")
+    })?;
+
+    let root_c = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in root path"))?;
+    // SAFETY: `root_c` is a valid NUL-terminated path string.
+    let root_raw = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `root_raw >= 0` is a freshly opened owned file descriptor.
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    for part in parent_parts {
+        let part_c = CString::new(part.as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path component")
+        })?;
+        // SAFETY: `dir_fd` is a valid directory fd and `part_c` is a single component name.
+        let mut next_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                part_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if create_parents && err.kind() == std::io::ErrorKind::NotFound {
+                // SAFETY: `dir_fd` is a valid directory fd and `part_c` is a single component name.
+                let mk_rc = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), part_c.as_ptr(), 0o777) };
+                if mk_rc < 0 {
+                    let mk_err = std::io::Error::last_os_error();
+                    if mk_err.kind() != std::io::ErrorKind::AlreadyExists {
+                        return Err(mk_err);
+                    }
+                }
+                // SAFETY: re-opening the newly created directory with `O_DIRECTORY | O_NOFOLLOW`.
+                next_raw = unsafe {
+                    libc::openat(
+                        dir_fd.as_raw_fd(),
+                        part_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_raw < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            } else {
+                return Err(err);
+            }
+        }
+        // SAFETY: `next_raw >= 0` is a freshly opened owned directory descriptor.
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+
+    let file_c = CString::new(file_name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in filename"))?;
+    // Inspect existing entry without following symlinks so we reject symlinks/dirs and preserve mode.
+    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `fstatat`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is a valid directory fd and `file_c` is a valid component name.
+    let stat_rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            file_c.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    let existing_mode = if stat_rc == 0 {
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "is a symlink",
+            ));
+        }
+        if ftype == libc::S_IFDIR {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        Some(st.st_mode & 0o7777)
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err);
+        }
+        None
+    };
+
+    let pid = std::process::id();
+    let (tmp_c, mut tmp_file) = {
+        let mut opened = None;
+        for _ in 0..16 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".entropy-tmp-{pid}-{seq}");
+            let tmp_c = CString::new(tmp_name.as_bytes()).expect("ASCII temp filename");
+            #[allow(clippy::unnecessary_cast)]
+            let create_mode: libc::c_uint = existing_mode.map_or(0o666, |m| m as libc::c_uint);
+            // SAFETY: variadic `openat` receives promoted `c_uint` mode matching C ABI on all Unix targets.
+            let raw_fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    tmp_c.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    create_mode,
+                )
+            };
+            if raw_fd >= 0 {
+                // SAFETY: `raw_fd >= 0` is a freshly created owned file descriptor.
+                let file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+                opened = Some((tmp_c, file));
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+        }
+        opened.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temp file",
+            )
+        })?
+    };
+
+    if let Err(err) = tmp_file.write_all(bytes) {
+        drop(tmp_file);
+        // SAFETY: best-effort cleanup of temp file in `dir_fd`.
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0);
+        }
+        return Err(err);
+    }
+    if let Some(mode) = existing_mode {
+        // SAFETY: `tmp_file` holds a valid open file descriptor.
+        let _ = unsafe { libc::fchmod(tmp_file.as_raw_fd(), mode) };
+    }
+    drop(tmp_file);
+
+    // SAFETY: `dir_fd` is a valid directory fd; `tmp_c` and `file_c` are single-component names.
+    if unsafe { libc::renameat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), dir_fd.as_raw_fd(), file_c.as_ptr()) }
+        < 0
+    {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: best-effort cleanup of temp file after failed rename.
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0);
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_file_contained(
+    root: &Path,
+    target: &Path,
+    bytes: &[u8],
+    create_parents: bool,
+) -> std::io::Result<()> {
+    if !target.starts_with(root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "target escapes writable root",
+        ));
+    }
+    if create_parents
+        && let Some(parent) = target.parent()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(target, bytes)
 }
 
 fn list_dir(resolver: &PathResolver, dir: &Path) -> Result<String, String> {
@@ -1608,63 +2010,74 @@ fn real_path(path: &Path) -> Option<PathBuf> {
     }
     let mut hops = 0usize;
     'resolve: loop {
-        let mut existing = current.clone();
-        let mut rest = Vec::new();
-        loop {
-            if let Ok(resolved) = std::fs::canonicalize(&existing) {
-                return Some(rest.into_iter().rev().fold(resolved, |p: PathBuf, part| p.join(part)));
-            }
-            match std::fs::symlink_metadata(&existing) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    hops += 1;
-                    if hops > MAX_SYMLINKS {
-                        return None;
-                    }
-                    let target = std::fs::read_link(&existing).ok()?;
-                    let base = if target.is_absolute() {
-                        target
-                    } else {
-                        let parent = existing.parent()?;
-                        let resolved_parent = std::fs::canonicalize(parent).ok()?;
-                        lexical_join(&resolved_parent, &target)?
-                    };
-                    let next = rest.into_iter().rev().fold(base, |p: PathBuf, part| p.join(part));
-                    current = next.components().collect();
-                    if current.as_os_str().is_empty() {
-                        return None;
-                    }
-                    continue 'resolve;
-                }
-                // `existing` is present and not a symlink, yet `canonicalize` failed (e.g., EACCES,
-                // ELOOP, ENOTDIR): fail closed instead of popping an existing path component.
-                Ok(_) => return None,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return None,
-            }
-            match existing.components().next_back()? {
-                std::path::Component::Normal(name) => rest.push(name.to_owned()),
+        if let Ok(resolved) = std::fs::canonicalize(&current) {
+            return Some(resolved);
+        }
+        // Walk component-by-component left-to-right, following every existing symlink BEFORE
+        // applying any subsequent `..` so dangling relative symlinks like `sub/../secret` follow
+        // an existing `sub` symlink instead of lexically collapsing it.
+        let comps: Vec<std::path::Component<'_>> = current.components().collect();
+        let mut resolved = PathBuf::new();
+        let mut in_missing_tail = false;
+        for (idx, comp) in comps.iter().enumerate() {
+            match comp {
+                std::path::Component::Prefix(p) => resolved.push(p.as_os_str()),
+                std::path::Component::RootDir => resolved.push(comp.as_os_str()),
                 std::path::Component::CurDir => {}
-                _ => return None,
-            }
-            existing = existing.parent()?.to_path_buf();
-        }
-    }
-}
-
-fn lexical_join(base: &Path, rel: &Path) -> Option<PathBuf> {
-    let mut out = base.to_path_buf();
-    for component in rel.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    return None;
+                std::path::Component::ParentDir => {
+                    if in_missing_tail || !resolved.pop() {
+                        return None;
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                        resolved = canon;
+                    }
+                }
+                std::path::Component::Normal(name) => {
+                    if in_missing_tail {
+                        resolved.push(name);
+                        continue;
+                    }
+                    let candidate = resolved.join(name);
+                    match std::fs::symlink_metadata(&candidate) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            hops += 1;
+                            if hops > MAX_SYMLINKS {
+                                return None;
+                            }
+                            let target = std::fs::read_link(&candidate).ok()?;
+                            let mut next = if target.is_absolute() {
+                                target
+                            } else {
+                                resolved.join(target)
+                            };
+                            for rest in &comps[idx + 1..] {
+                                next.push(rest.as_os_str());
+                            }
+                            current = next;
+                            if current.as_os_str().is_empty() {
+                                return None;
+                            }
+                            continue 'resolve;
+                        }
+                        Ok(meta) => {
+                            if idx + 1 < comps.len() && !meta.is_dir() {
+                                return None;
+                            }
+                            resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                                resolved = canon;
+                            }
+                            resolved.push(name);
+                            in_missing_tail = true;
+                        }
+                        Err(_) => return None,
+                    }
                 }
             }
-            std::path::Component::Normal(part) => out.push(part),
-            _ => return None,
         }
+        return (!resolved.as_os_str().is_empty()).then_some(resolved);
     }
-    Some(out)
 }
 

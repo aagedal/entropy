@@ -311,20 +311,20 @@ async fn connects_multiple_servers_in_parallel_with_deterministic_order() {
 }
 
 #[cfg(unix)]
-#[cfg(unix)]
 #[tokio::test]
-async fn stdio_mcp_client_auto_restarts_after_child_exit() {
+async fn stdio_mcp_client_does_not_replay_tools_call_on_transport_read_and_restarts_on_next_call() {
     let dir = std::env::temp_dir().join(format!("entropy-mcp-restart-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let flag = dir.join("crashed_once");
+    let count_file = dir.join("call_count");
     let script = dir.join("mock_mcp.sh");
 
-    // First process handles initialize + tools/list, then exits immediately on tools/call (EOF).
-    // Respawned second process sees the flag file and answers tools/call cleanly!
+    // First process handles initialize + tools/list, records a tools/call invocation, then exits
+    // immediately (TransportRead EOF). `tools/call` must NOT silently auto-retry (count stays 1).
+    // A subsequent explicit `tools/call` respawns a fresh child and succeeds cleanly.
     let sh_body = format!(
         r#"#!/bin/sh
-FLAG="{flag}"
+COUNT_FILE="{count_file}"
 while IFS= read -r line; do
   ID=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
@@ -335,19 +335,19 @@ while IFS= read -r line; do
   echo "{{\"jsonrpc\":\"2.0\",\"id\":$ID,\"result\":{{\"tools\":[{{\"name\":\"echo\",\"description\":\"Echo\",\"inputSchema\":{{\"type\":\"object\"}}}}]}}}}"
   ;;
 *'"method":"tools/call"'*)
-  if [ ! -f "$FLAG" ]; then
-    touch "$FLAG"
+  if [ ! -f "$COUNT_FILE" ]; then
+    echo "1" > "$COUNT_FILE"
     exit 0
   fi
+  echo "2" > "$COUNT_FILE"
   echo "{{\"jsonrpc\":\"2.0\",\"id\":$ID,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"restarted-ok\"}}]}}}}"
   ;;
   esac
 done
 "#,
-        flag = flag.display()
+        count_file = count_file.display()
     );
     std::fs::write(&script, sh_body).unwrap();
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -365,10 +365,20 @@ done
 
     let mgr = McpManager::connect_all(&servers, &dir).await;
     assert!(mgr.statuses()[0].connected, "{:?}", mgr.statuses()[0].error);
-    let out = mgr
+
+    // First call hits TransportRead (EOF after delivery) -> must fail, NOT replay!
+    let first_out = mgr
         .run("mcp__local__echo", "{}", watch::channel(false).1, None)
         .await;
-    assert_eq!(out, "restarted-ok");
+    assert!(first_out.starts_with("Error:"), "{first_out}");
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "1");
+
+    // Next explicit call spawns a fresh child and succeeds.
+    let second_out = mgr
+        .run("mcp__local__echo", "{}", watch::channel(false).1, None)
+        .await;
+    assert_eq!(second_out, "restarted-ok");
+    assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -557,8 +567,10 @@ async fn streamable_http_supports_oauth_refresh_resources_and_prompts() {
     let defs = mgr.definitions();
     assert!(defs.iter().any(|d| d["function"]["name"] == "mcp_resource"));
     assert!(defs.iter().any(|d| d["function"]["name"] == "mcp_prompt"));
-    assert!(!mgr.needs_approval("mcp_resource", ApprovalPolicy::Everything));
-    assert!(!mgr.needs_approval("mcp_prompt", ApprovalPolicy::Everything));
+    assert!(mgr.needs_approval("mcp_resource", ApprovalPolicy::Everything));
+    assert!(mgr.needs_approval("mcp_prompt", ApprovalPolicy::Everything));
+    assert!(!mgr.needs_approval("mcp_resource", ApprovalPolicy::Commands));
+    assert!(!mgr.needs_approval("mcp_prompt", ApprovalPolicy::Commands));
     assert_eq!(mgr.replay_policy("mcp_resource"), crate::tools::ReplayPolicy::Safe);
     assert_eq!(mgr.replay_policy("mcp_prompt"), crate::tools::ReplayPolicy::Safe);
 
@@ -584,4 +596,322 @@ async fn streamable_http_supports_oauth_refresh_resources_and_prompts() {
         )
         .await;
     assert!(prompt_text.contains("Triage issue #42 carefully."), "{prompt_text}");
+}
+
+#[test]
+fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
+    assert_eq!(
+        validate_mcp_http_url("HTTPS://MCP.Example.COM:443/mcp").unwrap(),
+        "https://mcp.example.com/mcp"
+    );
+    assert!(validate_mcp_http_url("http://127.0.0.1:8080/mcp").is_ok());
+    assert!(validate_mcp_http_url("http://localhost:3000/mcp").is_ok());
+    assert!(validate_mcp_http_url("http://mcp.example.com/mcp").is_err());
+    assert!(validate_mcp_http_url("https://user:pass@mcp.example.com/mcp").is_err());
+    assert!(validate_mcp_http_url("https://mcp.example.com/a\nb").is_err());
+    assert!(validate_mcp_http_url("file:///etc/passwd").is_err());
+
+    let huge_desc = "x".repeat(20_000);
+    let huge_schema = json!({
+        "type": "object",
+        "properties": {
+            "blob": { "type": "string", "description": "y".repeat(30_000) }
+        }
+    });
+    let mgr = McpManager {
+        clients: HashMap::new(),
+        tools: vec![McpToolInfo {
+            qualified_name: "mcp__srv__big".into(),
+            server: "srv".into(),
+            remote_name: "big".into(),
+            description: huge_desc.clone(),
+            input_schema: huge_schema,
+        }],
+        resources: (0..40)
+            .map(|i| McpResourceInfo {
+                server: "srv".into(),
+                uri: format!("res://{i}"),
+                name: format!("r{i}"),
+                description: "r".repeat(10_000),
+                mime_type: None,
+            })
+            .collect(),
+        prompts: (0..40)
+            .map(|i| McpPromptInfo {
+                server: "srv".into(),
+                name: format!("p{i}"),
+                description: "p".repeat(10_000),
+                arguments: Vec::new(),
+            })
+            .collect(),
+        statuses: Vec::new(),
+    };
+
+    // Per-tool description and schema in `definitions()` must be capped.
+    let defs = mgr.definitions();
+    let tool_def = defs
+        .iter()
+        .find(|d| d["function"]["name"] == "mcp__srv__big")
+        .unwrap();
+    let desc_len = tool_def["function"]["description"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .count();
+    assert!(desc_len <= MCP_MAX_TOOL_DESC_CHARS + 64, "desc_len={desc_len}");
+    let schema_len = tool_def["function"]["parameters"].to_string().len();
+    assert!(schema_len <= MCP_MAX_TOOL_SCHEMA_BYTES, "schema_len={schema_len}");
+
+    // Discovery and list outputs must be bounded to MCP_MAX_TOOL_OUTPUT_CHARS.
+    let res_out = mgr.list_resources_text(&json!({}));
+    assert!(
+        res_out.chars().count() <= MCP_MAX_TOOL_OUTPUT_CHARS + 128,
+        "res_out len={}",
+        res_out.chars().count()
+    );
+    let prompt_out = mgr.list_prompts_text(&json!({}));
+    assert!(
+        prompt_out.chars().count() <= MCP_MAX_TOOL_OUTPUT_CHARS + 128,
+        "prompt_out len={}",
+        prompt_out.chars().count()
+    );
+    let disc_out = mgr.discover_tools(&json!({}));
+    assert!(
+        disc_out.chars().count() <= MCP_MAX_TOOL_OUTPUT_CHARS + 128,
+        "disc_out len={}",
+        disc_out.chars().count()
+    );
+}
+
+#[tokio::test]
+async fn http_mcp_refuses_redirects_and_handles_404_then_401_and_deduplicates_concurrent_401() {
+    // 1. Redirect refusal on connect.
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    let redir_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = redir_listener.accept().await {
+            let _ = read_http_request(&mut sock).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        }
+    });
+    let redir_cfg = McpServerConfig {
+        url: Some(format!("http://{redir_addr}/mcp")),
+        bearer_token: Some("secret".into()),
+        enabled: true,
+        ..Default::default()
+    };
+    let err = format!(
+        "{:#}",
+        HttpMcpClient::connect("redir", redir_cfg)
+            .await
+            .err()
+            .expect("redirect must be refused")
+    );
+    assert!(err.contains("307"), "{err}");
+    redir_srv.abort();
+
+    // 2. 404 -> 401 sequence AND concurrent 401 refresh deduplication.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let token_hits = Arc::new(AtomicUsize::new(0));
+    let token_hits_srv = token_hits.clone();
+    let init_hits = Arc::new(AtomicUsize::new(0));
+    let init_hits_srv = init_hits.clone();
+    let call_hits = Arc::new(AtomicUsize::new(0));
+    let call_hits_srv = call_hits.clone();
+    let concurrent_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let concurrent_barrier_srv = concurrent_barrier.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let token_hits = token_hits_srv.clone();
+            let init_hits = init_hits_srv.clone();
+            let call_hits = call_hits_srv.clone();
+            let concurrent_barrier = concurrent_barrier_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let Some(end) = header_end else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&raw[..end]).to_string();
+                let body_str = String::from_utf8_lossy(&raw[end..end + content_len]).to_string();
+
+                if head.starts_with("POST /oauth/token ") {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let n = token_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let resp_body = json!({
+                        "access_token": format!("tok-v{n}"),
+                        "token_type": "Bearer",
+                        "expires_in": 3600
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                    return;
+                }
+
+                let auth = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let req: Value = serde_json::from_str(&body_str).unwrap_or(Value::Null);
+                let method = req["method"].as_str().unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(Value::Null);
+
+                if method == "notifications/initialized" {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                if method == "initialize" {
+                    let n = init_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let resp_body = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {} }
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess_{n}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                    return;
+                }
+                if method == "tools/call" {
+                    let tool = req["params"]["name"].as_str().unwrap_or("");
+                    if tool == "seq_404_401" {
+                        let step = call_hits.fetch_add(1, Ordering::SeqCst);
+                        if step == 0 {
+                            // First: 404 session expired
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        if auth == "Bearer tok-v1" {
+                            // Second (after reinit!): 401 unauthorized -> must refresh to tok-v2!
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        assert_eq!(auth, "Bearer tok-v2");
+                    } else if tool == "concurrent_401" {
+                        // Synchronize both concurrent calls so both observe 401 with tok-v2
+                        // simultaneously; only ONE refresh to tok-v3 should occur.
+                        if auth == "Bearer tok-v2" {
+                            concurrent_barrier.wait().await;
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        assert_eq!(auth, "Bearer tok-v3");
+                    }
+                    let resp_body = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "content": [{ "type": "text", "text": "ok" }] }
+                    })
+                    .to_string();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(http.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let cfg = McpServerConfig {
+        url: Some(format!("http://{addr}/mcp")),
+        oauth: Some(McpOAuthConfig {
+            token_url: format!("http://{addr}/oauth/token"),
+            client_id: Some("cid".into()),
+            client_secret: Some("csec".into()),
+            ..Default::default()
+        }),
+        enabled: true,
+        ..Default::default()
+    };
+    let client = Arc::new(HttpMcpClient::connect("srv", cfg).await.unwrap());
+    assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+    // 404 -> reinit -> 401 -> refresh to tok-v2 -> success!
+    let res = client
+        .request_with_reinit("tools/call", json!({ "name": "seq_404_401", "arguments": {} }))
+        .await
+        .unwrap();
+    assert_eq!(format_mcp_result(&res), "ok");
+    assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(init_hits.load(Ordering::SeqCst), 2);
+
+    // Concurrent 401s with tok-v2 must deduplicate refresh to a single tok-v3 fetch!
+    let c1 = client.clone();
+    let c2 = client.clone();
+    let (r1, r2) = tokio::join!(
+        c1.request_with_reinit("tools/call", json!({ "name": "concurrent_401", "arguments": {} })),
+        c2.request_with_reinit("tools/call", json!({ "name": "concurrent_401", "arguments": {} })),
+    );
+    assert_eq!(format_mcp_result(&r1.unwrap()), "ok");
+    assert_eq!(format_mcp_result(&r2.unwrap()), "ok");
+    assert_eq!(
+        token_hits.load(Ordering::SeqCst),
+        3,
+        "concurrent 401s must share a single token refresh"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn read_bounded_stdio_line_reports_frame_too_large() {
+    let data = b"0123456789abcdef\n";
+    let mut reader = BufReader::new(&data[..]);
+    let err = read_bounded_stdio_line(&mut reader, 8).await.unwrap_err();
+    assert!(matches!(err, StdioReadError::FrameTooLarge(_)));
 }

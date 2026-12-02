@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, EntropyConfig, LspManager, MAX_STEPS,
     McpManager, McpServerConfig, ReasoningEffort, SandboxMode, SessionManager, Skill,
-    build_user_message, infer_context_window, project_id_for_path, run_turn,
+    WorkspaceTrustStore, build_user_message, infer_context_window, project_id_for_path, run_turn,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
@@ -119,6 +119,7 @@ pub(super) struct AcpSession {
     pub(super) project_id: String,
     pub(super) project_name: String,
     pub(super) mode: String,
+    pub(super) config: EntropyConfig,
     pub(super) connection: Connection,
     pub(super) approvals: ApprovalPolicy,
     pub(super) sandbox: SandboxMode,
@@ -135,6 +136,13 @@ pub(super) struct AcpSession {
     pub(super) active_prompt: Option<ActivePrompt>,
 }
 
+struct SessionOverrides {
+    mode: String,
+    connection: Connection,
+    approvals: ApprovalPolicy,
+    sandbox: SandboxMode,
+}
+
 pub(super) struct ActivePrompt {
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) cancel_tx: watch::Sender<bool>,
@@ -146,20 +154,35 @@ pub(super) enum InternalEvent {
         request_id: Value,
         stop_reason: &'static str,
         error: Option<String>,
-        updated_chat: Option<Chat>,
+        updated_chat: Option<Box<Chat>>,
+    },
+    McpReady {
+        session_id: String,
+        manager: Arc<McpManager>,
     },
 }
 
+pub(super) type CancelledResultHook = Box<dyn FnOnce(Value) + Send>;
+
 pub(super) struct PendingClientRequest {
     pub(super) session_id: String,
-    pub(super) tx: oneshot::Sender<Result<Value, Value>>,
+    pub(super) tx: Option<oneshot::Sender<Result<Value, Value>>>,
+    /// Optional cleanup hook invoked when a cancelled in-flight request later receives a
+    /// successful host response (e.g. killing a leaked terminal from `terminal/create`).
+    pub(super) on_cancelled_result: Option<CancelledResultHook>,
 }
 
 pub(super) type PendingClientRequests = Arc<Mutex<HashMap<u64, PendingClientRequest>>>;
 
 fn cancel_pending_client_requests(pending: &PendingClientRequests, session_id: &str) {
     if let Ok(mut guard) = pending.lock() {
-        guard.retain(|_, req| req.session_id != session_id);
+        guard.retain(|_, req| {
+            if req.session_id != session_id {
+                return true;
+            }
+            req.tx.take();
+            req.on_cancelled_result.is_some()
+        });
     }
 }
 
@@ -230,7 +253,7 @@ where
                         if let Some(sess) = acp_sessions.get_mut(&session_id) {
                             sess.active_prompt = None;
                             if let Some(chat) = updated_chat {
-                                sess.chat = chat;
+                                sess.chat = *chat;
                             } else if let Ok(reloaded) = cfg.store.load(&sess.project_id, &session_id) {
                                 sess.chat = reloaded;
                             }
@@ -244,6 +267,14 @@ where
                                 json!({ "stopReason": stop_reason }),
                             )
                             .await;
+                        }
+                    }
+                    InternalEvent::McpReady {
+                        session_id,
+                        manager,
+                    } => {
+                        if let Some(sess) = acp_sessions.get_mut(&session_id) {
+                            sess.mcp_manager = Some(manager);
                         }
                     }
                 }
@@ -304,10 +335,19 @@ where
                                     .unwrap_or_else(|e| e.into_inner())
                                     .remove(&req_id)
                             {
-                                if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
-                                    let _ = pending.tx.send(Err(err.clone()));
-                                } else {
-                                    let _ = pending.tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                                let err_val = msg.get("error").filter(|v| !v.is_null());
+                                if let Some(tx) = pending.tx {
+                                    if let Some(err) = err_val {
+                                        let _ = tx.send(Err(err.clone()));
+                                    } else {
+                                        let _ = tx.send(Ok(
+                                            msg.get("result").cloned().unwrap_or(Value::Null),
+                                        ));
+                                    }
+                                } else if err_val.is_none()
+                                    && let Some(cleanup) = pending.on_cancelled_result
+                                {
+                                    cleanup(msg.get("result").cloned().unwrap_or(Value::Null));
                                 }
                             }
                             continue;
@@ -412,7 +452,13 @@ async fn handle_client_message(
 
         "session/new" => {
             let Some(req_id) = id else { return };
-            let cwd = resolve_session_cwd(&params, &cfg.workspace_root);
+            let cwd = match resolve_session_cwd(&params, &cfg.workspace_root) {
+                Ok(p) => p,
+                Err(msg) => {
+                    write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, &msg).await;
+                    return;
+                }
+            };
             let project_id = project_id_for_path(&cwd);
             let project_name = project_name_for(&cwd);
             let mut chat = Chat::new(&project_id);
@@ -436,8 +482,9 @@ async fn handle_client_message(
                 cfg,
                 *client_caps,
                 transport_closed.clone(),
-            )
-            .await;
+                None,
+                internal_tx,
+            );
             let modes = session_modes_payload(&session);
             let models = session_models_payload(&session);
             let config_options = session_config_options(&session);
@@ -460,7 +507,13 @@ async fn handle_client_message(
 
         "session/list" => {
             let Some(req_id) = id else { return };
-            let cwd = resolve_session_cwd(&params, &cfg.workspace_root);
+            let cwd = match resolve_session_cwd(&params, &cfg.workspace_root) {
+                Ok(p) => p,
+                Err(msg) => {
+                    write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, &msg).await;
+                    return;
+                }
+            };
             let cwd_str = cwd.display().to_string();
             let project_id = project_id_for_path(&cwd);
             let sessions: Vec<Value> = cfg
@@ -512,7 +565,13 @@ async fn handle_client_message(
                 .await;
                 return;
             }
-            let cwd = resolve_session_cwd(&params, &cfg.workspace_root);
+            let cwd = match resolve_session_cwd(&params, &cfg.workspace_root) {
+                Ok(p) => p,
+                Err(msg) => {
+                    write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, &msg).await;
+                    return;
+                }
+            };
             let project_id = project_id_for_path(&cwd);
             let project_name = project_name_for(&cwd);
             let chat = match cfg.store.load(&project_id, session_id) {
@@ -537,8 +596,9 @@ async fn handle_client_message(
                 cfg,
                 *client_caps,
                 transport_closed.clone(),
-            )
-            .await;
+                None,
+                internal_tx,
+            );
             let modes = session_modes_payload(&session);
             let models = session_models_payload(&session);
             let config_options = session_config_options(&session);
@@ -573,10 +633,17 @@ async fn handle_client_message(
                 .await;
                 return;
             };
-            let cwd = acp_sessions
-                .get(source_id)
-                .map(|s| s.cwd.clone())
-                .unwrap_or_else(|| resolve_session_cwd(&params, &cfg.workspace_root));
+            let cwd = if let Some(existing) = acp_sessions.get(source_id) {
+                existing.cwd.clone()
+            } else {
+                match resolve_session_cwd(&params, &cfg.workspace_root) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, &msg).await;
+                        return;
+                    }
+                }
+            };
             let project_id = project_id_for_path(&cwd);
             let project_name = project_name_for(&cwd);
 
@@ -593,12 +660,12 @@ async fn handle_client_message(
                 }
                 (
                     existing.chat.clone(),
-                    Some((
-                        existing.mode.clone(),
-                        existing.connection.clone(),
-                        existing.approvals,
-                        existing.sandbox,
-                    )),
+                    Some(SessionOverrides {
+                        mode: existing.mode.clone(),
+                        connection: existing.connection.clone(),
+                        approvals: existing.approvals,
+                        sandbox: existing.sandbox,
+                    }),
                 )
             } else {
                 match cfg.store.load(&project_id, source_id) {
@@ -635,7 +702,7 @@ async fn handle_client_message(
                 return;
             }
             let forked_id = forked_chat.id.clone();
-            let mut session = build_acp_session(
+            let session = build_acp_session(
                 forked_chat,
                 cwd,
                 project_id,
@@ -644,14 +711,9 @@ async fn handle_client_message(
                 cfg,
                 *client_caps,
                 transport_closed.clone(),
-            )
-            .await;
-            if let Some((mode, conn, approvals, sandbox)) = inherited_state {
-                let _ = apply_session_mode(&mut session, &mode);
-                session.connection = conn;
-                session.approvals = approvals;
-                session.sandbox = sandbox;
-            }
+                inherited_state,
+                internal_tx,
+            );
             let modes = session_modes_payload(&session);
             let models = session_models_payload(&session);
             let config_options = session_config_options(&session);
@@ -830,6 +892,9 @@ async fn handle_client_message(
                             return;
                         };
                         sess.approvals = policy;
+                        if matches!(policy, ApprovalPolicy::Commands | ApprovalPolicy::Everything) {
+                            sess.sessions.clear_session_approvals();
+                        }
                     }
                     "sandbox" => {
                         let Some(mode) = SandboxMode::parse(value) else {
@@ -1128,6 +1193,7 @@ pub(super) async fn spawn_acp_turn(
             .then(|| {
                 Arc::new(AcpHostFileSystem::new(
                     session_id.to_string(),
+                    sess.cwd.clone(),
                     writer.clone(),
                     pending_client_reqs.clone(),
                     next_client_req_id.clone(),
@@ -1156,8 +1222,8 @@ pub(super) async fn spawn_acp_turn(
         &sess.cwd,
         cfg.store.clone(),
         &sess.connection,
-        &cfg.config,
-        cfg.config.post_edit_check.as_deref(),
+        &sess.config,
+        sess.config.post_edit_check.as_deref(),
         sess.mcp_manager.clone(),
         sess.lsp_manager.clone(),
         &sess.skills,
@@ -1275,13 +1341,26 @@ pub(super) async fn spawn_acp_turn(
             request_id: req_id,
             stop_reason,
             error,
-            updated_chat: Some(chat_clone),
+            updated_chat: Some(Box::new(chat_clone)),
         });
     });
 }
 
+fn acp_mcp_server_allowed(
+    srv: &McpServerConfig,
+    in_plan: bool,
+    bash_enabled: bool,
+    sandbox: SandboxMode,
+) -> bool {
+    if srv.is_http() {
+        sandbox.allows_network()
+    } else {
+        !in_plan && bash_enabled && !sandbox.is_enabled()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn build_acp_session(
+fn build_acp_session(
     chat: Chat,
     cwd: PathBuf,
     project_id: String,
@@ -1290,45 +1369,60 @@ async fn build_acp_session(
     cfg: &AcpConfig,
     client_caps: AcpClientCapabilities,
     transport_closed: watch::Receiver<bool>,
+    overrides: Option<SessionOverrides>,
+    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) -> AcpSession {
-    let mut mcp_configs = cfg.config.mcp.clone();
-    if let Some(arr) = params.get("mcpServers").and_then(Value::as_array) {
-        for (idx, item) in arr.iter().take(16).enumerate() {
-            if let Some((name, srv)) = parse_acp_mcp_server(item, idx) {
-                // Never let client-supplied `mcpServers` overwrite trusted config servers, and
-                // disallow unsandboxed stdio MCP spawns when `--no-bash` or OS sandbox is active.
-                if mcp_configs.contains_key(&name) {
-                    continue;
-                }
-                if !srv.is_http() && (!cfg.capabilities.bash || cfg.sandbox.is_enabled()) {
-                    continue;
-                }
-                mcp_configs.insert(name, srv);
-            }
+    let same_workspace = {
+        let ws_canon = std::fs::canonicalize(&cfg.workspace_root)
+            .unwrap_or_else(|_| cfg.workspace_root.clone());
+        let cwd_canon = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+        cwd_canon == ws_canon
+    };
+    let (session_config, default_approvals, default_sandbox) = if same_workspace {
+        (cfg.config.clone(), cfg.approvals, cfg.sandbox)
+    } else {
+        // Reload config fail-closed for a different workspace cwd so trusted settings
+        // from the startup workspace never bleed into an untrusted directory.
+        let trust_store_path = WorkspaceTrustStore::default_path();
+        let loaded =
+            EntropyConfig::load_with_trust(Some(&cwd), trust_store_path.as_deref(), false);
+        let eff_cfg = loaded.config;
+        let eff_approvals = eff_cfg
+            .approval_policy()
+            .unwrap_or(ApprovalPolicy::Commands);
+        let eff_sandbox = eff_cfg.sandbox_mode().unwrap_or(if cfg.sandbox.is_enabled() {
+            cfg.sandbox
+        } else {
+            SandboxMode::Off
+        });
+        (eff_cfg, eff_approvals, eff_sandbox)
+    };
+
+    let (initial_mode, connection, approvals, sandbox) = match overrides {
+        Some(ov) => {
+            let mode = if ov.mode == "build" && (cfg.capabilities.edits || cfg.capabilities.bash) {
+                "build".to_string()
+            } else {
+                "plan".to_string()
+            };
+            (mode, ov.connection, ov.approvals, ov.sandbox)
         }
-    }
-    let mcp_manager = if !mcp_configs.is_empty() {
-        Some(Arc::new(McpManager::connect_all(&mcp_configs, &cwd).await))
-    } else {
-        None
+        None => {
+            let default_plan =
+                cfg.start_in_plan_mode || (!cfg.capabilities.edits && !cfg.capabilities.bash);
+            (
+                if default_plan {
+                    "plan".to_string()
+                } else {
+                    "build".to_string()
+                },
+                cfg.connection.clone(),
+                default_approvals,
+                default_sandbox,
+            )
+        }
     };
-
-    let lsp_auto = entropy::is_lsp_post_edit_mode(cfg.config.post_edit_check.as_deref());
-    let lsp_manager = if lsp_auto || !cfg.config.lsp.is_empty() {
-        let mgr = LspManager::new(&cwd, cfg.config.lsp.clone(), lsp_auto);
-        mgr.is_active().then(|| Arc::new(mgr))
-    } else {
-        None
-    };
-
-    let skills = entropy::skills::discover_in(Some(&cwd), &entropy::skills::default_global_dirs());
-
-    let in_plan = cfg.start_in_plan_mode || (!cfg.capabilities.edits && !cfg.capabilities.bash);
-    let initial_mode = if in_plan {
-        "plan".to_string()
-    } else {
-        "build".to_string()
-    };
+    let in_plan = initial_mode == "plan";
     let active_caps = if in_plan {
         WorkspaceCapabilities {
             edits: false,
@@ -1339,19 +1433,70 @@ async fn build_acp_session(
         cfg.capabilities
     };
 
+    let mut mcp_configs: BTreeMap<String, McpServerConfig> = session_config
+        .mcp
+        .iter()
+        .filter(|(_, srv)| acp_mcp_server_allowed(srv, in_plan, cfg.capabilities.bash, sandbox))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Some(arr) = params.get("mcpServers").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().take(16).enumerate() {
+            if let Some((name, srv)) = parse_acp_mcp_server(item, idx) {
+                // Never let client-supplied `mcpServers` overwrite configured servers, and
+                // enforce mode/capability/sandbox rules for both stdio and HTTP transports.
+                if mcp_configs.contains_key(&name) || session_config.mcp.contains_key(&name) {
+                    continue;
+                }
+                if !acp_mcp_server_allowed(&srv, in_plan, cfg.capabilities.bash, sandbox) {
+                    continue;
+                }
+                mcp_configs.insert(name, srv);
+            }
+        }
+    }
+    if !mcp_configs.is_empty() {
+        let sid = chat.id.clone();
+        let mcp_cwd = cwd.clone();
+        let tx = internal_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(mgr) = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                McpManager::connect_all(&mcp_configs, &mcp_cwd),
+            )
+            .await
+            {
+                let _ = tx.send(InternalEvent::McpReady {
+                    session_id: sid,
+                    manager: Arc::new(mgr),
+                });
+            }
+        });
+    }
+
+    let lsp_auto = entropy::is_lsp_post_edit_mode(session_config.post_edit_check.as_deref());
+    let lsp_manager = if lsp_auto || !session_config.lsp.is_empty() {
+        let mgr = LspManager::new(&cwd, session_config.lsp.clone(), lsp_auto);
+        mgr.is_active().then(|| Arc::new(mgr))
+    } else {
+        None
+    };
+
+    let skills = entropy::skills::discover_in(Some(&cwd), &entropy::skills::default_global_dirs());
+
     AcpSession {
         chat,
         cwd,
         project_id,
         project_name,
         mode: initial_mode,
-        connection: cfg.connection.clone(),
-        approvals: cfg.approvals,
-        sandbox: cfg.sandbox,
+        config: session_config,
+        connection,
+        approvals,
+        sandbox,
         base_capabilities: cfg.capabilities,
         capabilities: active_caps,
         sessions: Arc::new(SessionManager::new()),
-        mcp_manager,
+        mcp_manager: None,
         lsp_manager,
         skills,
         client_caps,
@@ -1631,15 +1776,28 @@ fn session_models_payload(sess: &AcpSession) -> Value {
     })
 }
 
-fn resolve_session_cwd(params: &Value, default_cwd: &Path) -> PathBuf {
-    params
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
-        .unwrap_or_else(|| default_cwd.to_path_buf())
+fn resolve_session_cwd(params: &Value, default_cwd: &Path) -> Result<PathBuf, String> {
+    let raw = match params.get("cwd") {
+        None | Some(Value::Null) => return Ok(default_cwd.to_path_buf()),
+        Some(v) => match v.as_str() {
+            Some(s) if s.trim().is_empty() => return Ok(default_cwd.to_path_buf()),
+            Some(s) => s.trim(),
+            None => return Err("`cwd` must be a string path".into()),
+        },
+    };
+    let path = PathBuf::from(raw);
+    let candidate = if path.is_absolute() {
+        path
+    } else {
+        default_cwd.join(path)
+    };
+    if !candidate.is_dir() {
+        return Err(format!(
+            "`cwd` directory does not exist: {}",
+            candidate.display()
+        ));
+    }
+    Ok(std::fs::canonicalize(&candidate).unwrap_or(candidate))
 }
 
 fn project_name_for(path: &Path) -> String {

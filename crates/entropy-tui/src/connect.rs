@@ -46,7 +46,18 @@ impl ConnectionSpec {
         if let Some(raw_url) = cli_url.filter(|s| !s.trim().is_empty()) {
             let base_url = models::normalize_base_url(&raw_url);
             let preset = find_provider_by_url(&base_url);
-            let api_key_env = preset.and_then(|p| p.api_key_env.map(str::to_string));
+            let same_configured_host = config
+                .base_url
+                .as_deref()
+                .map(models::normalize_base_url)
+                .is_some_and(|u| u == base_url);
+            let api_key_env = preset
+                .and_then(|p| p.api_key_env.map(str::to_string))
+                .or_else(|| {
+                    same_configured_host
+                        .then(|| config.api_key_env.clone())
+                        .flatten()
+                });
             let lower_url = raw_url.trim().trim_end_matches('/').to_ascii_lowercase();
             let path_url = lower_url.split('?').next().unwrap_or(&lower_url);
             let wire = if path_url.ends_with("/messages") {
@@ -62,18 +73,12 @@ impl ConnectionSpec {
             } else {
                 preset.map(|p| p.wire).or(config.wire)
             };
-            let is_local = is_local_url(&base_url);
-            let allow_openai_env = !is_local
-                && preset.is_none()
+            let allow_openai_env = (preset.is_some_and(|p| p.id == "openai")
+                || is_openai_cloud_host(&base_url))
                 && !matches!(
                     wire,
                     Some(WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi)
                 );
-            let same_configured_host = config
-                .base_url
-                .as_deref()
-                .map(models::normalize_base_url)
-                .is_some_and(|u| u == base_url);
             let api_key = cli_api_key
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| {
@@ -83,12 +88,17 @@ impl ConnectionSpec {
                         .filter(|s| !s.trim().is_empty())
                 })
                 .or_else(|| {
+                    same_configured_host
+                        .then(|| config.api_key.clone())
+                        .flatten()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
                     allow_openai_env
                         .then(|| std::env::var("OPENAI_API_KEY").ok())
                         .flatten()
                         .filter(|s| !s.trim().is_empty())
-                })
-                .or_else(|| same_configured_host.then(|| config.api_key.clone()).flatten());
+                });
             let model = cli_model
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| same_configured_host.then(|| config.model.clone()).flatten());
@@ -134,9 +144,10 @@ impl ConnectionSpec {
                     .filter(|s| !s.trim().is_empty())
             })
             .or_else(|| {
-                // Only fall back to OPENAI_API_KEY for non-local, non-Anthropic/Gemini configured URLs
-                // so we never leak OPENAI_API_KEY to local servers (or shadow Agent Superviser auth).
-                let allow_openai_env = url.as_deref().is_some_and(|u| !is_local_url(u))
+                // Only fall back to OPENAI_API_KEY for actual OpenAI cloud hosts so we never
+                // leak OPENAI_API_KEY to arbitrary custom URLs, LAN IPs, or local servers.
+                let allow_openai_env = (preset_from_url.is_some_and(|p| p.id == "openai")
+                    || url.as_deref().is_some_and(is_openai_cloud_host))
                     && api_key_env.is_none()
                     && !matches!(
                         wire,
@@ -667,6 +678,27 @@ async fn finalize_connection(
 
 fn is_local_url(base_url: &str) -> bool {
     entropy::is_local_url(base_url)
+}
+
+/// Returns `true` only for HTTPS requests targeting `api.openai.com` without URL userinfo.
+pub(crate) fn is_openai_cloud_host(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let Some(after_scheme) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    host.eq_ignore_ascii_case("api.openai.com")
 }
 
 fn label_for_url(base_url: &str) -> String {

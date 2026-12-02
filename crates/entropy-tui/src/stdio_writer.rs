@@ -8,8 +8,7 @@ use std::io::{BufWriter, Write};
 use std::time::Duration;
 
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Bounded frame queue capacity (prevents unbounded memory growth if peer stops reading stdout).
 pub(crate) const DEFAULT_WRITER_QUEUE_CAPACITY: usize = 1024;
@@ -24,44 +23,57 @@ pub(crate) struct AsyncFrameWriter {
 }
 
 impl AsyncFrameWriter {
-    /// Spawns a dedicated buffered writer task owning `writer`, returning the cloneable handle,
+    /// Spawns a dedicated buffered writer thread owning `writer`, returning the cloneable handle,
     /// a `writer_closed` watch receiver (which flips to `true` on `BrokenPipe` / write error /
-    /// write stall), and the join handle for graceful drain/flush on shutdown.
+    /// write stall), and a completion receiver for graceful drain/flush on shutdown.
     ///
+    /// Uses a detached OS thread rather than `tokio::task::spawn_blocking` so a stalled stdout
+    /// pipe never hangs Tokio runtime teardown on shutdown.
     /// Also signals `transport_closed_tx` on write error so any in-flight reverse RPCs abort immediately.
     pub(crate) fn spawn(
         writer: Box<dyn Write + Send>,
         capacity: usize,
         transport_closed_tx: watch::Sender<bool>,
-    ) -> (Self, watch::Receiver<bool>, JoinHandle<()>) {
+    ) -> (Self, watch::Receiver<bool>, oneshot::Receiver<()>) {
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(capacity.max(1));
         let (writer_closed_tx, writer_closed_rx) = watch::channel(false);
+        let (done_tx, done_rx) = oneshot::channel::<()>();
         let closed_for_task = writer_closed_tx.clone();
         let transport_for_task = transport_closed_tx.clone();
-        let handle = tokio::task::spawn_blocking(move || {
-            let mut bw = BufWriter::with_capacity(64 * 1024, writer);
-            while let Some(frame) = rx.blocking_recv() {
-                if bw.write_all(&frame).is_err() {
-                    let _ = closed_for_task.send(true);
-                    let _ = transport_for_task.send(true);
-                    return;
-                }
-                // Drain any already-queued frames before flushing so bursts coalesce cleanly.
-                while let Ok(next) = rx.try_recv() {
-                    if bw.write_all(&next).is_err() {
+        let spawned = std::thread::Builder::new()
+            .name("entropy-stdio-writer".into())
+            .spawn(move || {
+                let mut bw = BufWriter::with_capacity(64 * 1024, writer);
+                while let Some(frame) = rx.blocking_recv() {
+                    if bw.write_all(&frame).is_err() {
                         let _ = closed_for_task.send(true);
                         let _ = transport_for_task.send(true);
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                    // Drain any already-queued frames before flushing so bursts coalesce cleanly.
+                    while let Ok(next) = rx.try_recv() {
+                        if bw.write_all(&next).is_err() {
+                            let _ = closed_for_task.send(true);
+                            let _ = transport_for_task.send(true);
+                            let _ = done_tx.send(());
+                            return;
+                        }
+                    }
+                    if bw.flush().is_err() {
+                        let _ = closed_for_task.send(true);
+                        let _ = transport_for_task.send(true);
+                        let _ = done_tx.send(());
                         return;
                     }
                 }
-                if bw.flush().is_err() {
-                    let _ = closed_for_task.send(true);
-                    let _ = transport_for_task.send(true);
-                    return;
-                }
-            }
-            let _ = bw.flush();
-        });
+                let _ = bw.flush();
+                let _ = done_tx.send(());
+            });
+        if spawned.is_err() {
+            let _ = writer_closed_tx.send(true);
+            let _ = transport_closed_tx.send(true);
+        }
         (
             Self {
                 tx,
@@ -69,7 +81,7 @@ impl AsyncFrameWriter {
                 transport_closed_tx,
             },
             writer_closed_rx,
-            handle,
+            done_rx,
         )
     }
 
@@ -115,7 +127,8 @@ impl AsyncFrameWriter {
     }
 
     /// Non-blocking enqueue for synchronous callers (e.g., `EventSink::emit`).
-    /// Signals `transport_closed` if the writer task exited or the bounded queue saturated.
+    /// Sheds the frame on `TrySendError::Full` without tearing down the transport;
+    /// signals `transport_closed` only if the writer thread has exited (`Closed`).
     pub(crate) fn try_send_json<T: serde::Serialize + ?Sized>(&self, val: &T) -> bool {
         let Some(buf) = encode_json_line(val) else {
             return true;
@@ -125,7 +138,8 @@ impl AsyncFrameWriter {
         }
         match self.tx.try_send(buf) {
             Ok(()) => true,
-            Err(TrySendError::Closed(_) | TrySendError::Full(_)) => {
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Closed(_)) => {
                 self.mark_broken();
                 false
             }
@@ -217,5 +231,68 @@ mod tests {
         assert_eq!(lines.len(), 25);
         assert_eq!(lines[0], r#"{"i":0}"#);
         assert_eq!(lines[24], r#"{"i":24}"#);
+    }
+
+    #[tokio::test]
+    async fn try_send_full_sheds_frame_without_marking_transport_closed() {
+        struct GatedWriter {
+            entered_tx: Option<std::sync::mpsc::Sender<()>>,
+            release_rx: Option<std::sync::mpsc::Receiver<()>>,
+            captured: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for GatedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.take() {
+                    let _ = rx.recv();
+                }
+                self.captured.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let (writer, writer_closed_rx, done_rx) = AsyncFrameWriter::spawn(
+            Box::new(GatedWriter {
+                entered_tx: Some(entered_tx),
+                release_rx: Some(release_rx),
+                captured: captured.clone(),
+            }),
+            1,
+            closed_tx,
+        );
+
+        // Frame 1 is popped by the writer thread and blocks inside `flush()` -> `write()`.
+        assert!(writer.try_send_json(&serde_json::json!({"n": 1})));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer thread should enter gated write");
+
+        // Frame 2 fills the 1-slot bounded queue; frame 3 hits `TrySendError::Full` and is shed.
+        assert!(writer.try_send_json(&serde_json::json!({"n": 2})));
+        assert!(!writer.try_send_json(&serde_json::json!({"n": 3})));
+        assert!(!*closed_rx.borrow(), "Full queue must not flip transport_closed");
+        assert!(!*writer_closed_rx.borrow(), "Full queue must not flip writer_closed");
+
+        let _ = release_tx.send(());
+        drop(writer);
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("writer thread should drain cleanly")
+            .unwrap();
+        assert!(!*closed_rx.borrow());
+        assert!(!*writer_closed_rx.borrow());
+
+        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, vec![r#"{"n":1}"#, r#"{"n":2}"#]);
     }
 }

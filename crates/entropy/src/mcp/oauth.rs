@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
@@ -26,6 +26,18 @@ use crate::config::{EntropyConfig, McpOAuthConfig, McpServerConfig};
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_TOKEN_SKEW_SECS: u64 = 30;
+const MAX_OAUTH_REDIRECT_HOPS: usize = 5;
+const MAX_CONCURRENT_CALLBACK_CONNS: usize = 8;
+const RESERVED_OAUTH_QUERY_PARAMS: &[&str] = &[
+    "redirect_uri",
+    "client_id",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+    "response_type",
+    "scope",
+    "resource",
+];
 
 // ---------------------------------------------------------------------------
 // Pure-Rust FIPS 180-4 SHA-256 + PKCE S256 (RFC 7636)
@@ -219,6 +231,73 @@ fn token_store_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+struct TokenStoreFileLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for TokenStoreFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: `_file` owns a valid open file descriptor until it is dropped after `Drop::drop`.
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn acquire_token_store_file_lock(path: &Path) -> anyhow::Result<TokenStoreFileLock> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        use std::os::unix::io::AsRawFd as _;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        let lock_path = lock_path_for(path);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .with_context(|| format!("opening token store lock {}", lock_path.display()))?;
+        loop {
+            // SAFETY: `file` owns a valid open file descriptor.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err)
+                .with_context(|| format!("locking token store {}", lock_path.display()));
+        }
+        Ok(TokenStoreFileLock { _file: file })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(TokenStoreFileLock {})
+    }
+}
+
 static TOKEN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl McpTokenStore {
@@ -229,7 +308,15 @@ impl McpTokenStore {
     }
 
     pub fn canonical_key(server_url: &str) -> String {
-        server_url.trim().trim_end_matches('/').to_string()
+        let trimmed = server_url.trim();
+        if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+            if parsed.query().is_none() && parsed.fragment().is_none() {
+                let path = parsed.path().trim_end_matches('/').to_string();
+                parsed.set_path(&path);
+            }
+            return parsed.as_str().trim_end_matches('/').to_string();
+        }
+        trimmed.trim_end_matches('/').to_string()
     }
 
     /// Loads the token store from `path` (returning an empty store if the file does not exist).
@@ -250,11 +337,14 @@ impl McpTokenStore {
     /// Saves the token store with restrictive owner-only permissions (`0o600` on Unix).
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let _guard = token_store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _file_lock = acquire_token_store_file_lock(path)?;
         self.save_unlocked(path)
     }
 
     fn save_unlocked(&self, path: &Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
             #[cfg(unix)]
@@ -274,17 +364,35 @@ impl McpTokenStore {
         Ok(())
     }
 
-    /// Atomically updates one server entry under the in-process store lock without losing
-    /// concurrent updates from other servers or wiping the file on parse errors.
+    /// Atomically updates one server entry under both the in-process store mutex and a
+    /// cross-process advisory file lock without losing concurrent updates from other servers
+    /// or other `entropy` processes.
     pub fn upsert_and_save(
         path: &Path,
         server_url: &str,
         record: McpOAuthTokenRecord,
     ) -> anyhow::Result<()> {
         let _guard = token_store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _file_lock = acquire_token_store_file_lock(path)?;
         let mut store = Self::load_unlocked(path)?;
         store.insert(server_url, record);
         store.save_unlocked(path)
+    }
+
+    /// Atomically removes one server entry under both the in-process store mutex and a
+    /// cross-process advisory file lock.
+    pub fn remove_and_save(
+        path: &Path,
+        server_url: &str,
+    ) -> anyhow::Result<Option<McpOAuthTokenRecord>> {
+        let _guard = token_store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _file_lock = acquire_token_store_file_lock(path)?;
+        let mut store = Self::load_unlocked(path)?;
+        let removed = store.remove(server_url);
+        if removed.is_some() {
+            store.save_unlocked(path)?;
+        }
+        Ok(removed)
     }
 
     pub fn get(&self, server_url: &str) -> Option<&McpOAuthTokenRecord> {
@@ -356,6 +464,15 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let lower = host
         .trim()
@@ -367,12 +484,7 @@ fn is_loopback_host(host: &str) -> bool {
     }
     lower
         .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback(),
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-            }
-        })
+        .is_ok_and(is_loopback_ip)
 }
 
 pub(crate) fn url_is_loopback(raw: &str) -> bool {
@@ -384,7 +496,8 @@ pub(crate) fn url_is_loopback(raw: &str) -> bool {
 
 /// Validates an OAuth endpoint/metadata URL: requires `https://`, permitting `http://` only for
 /// loopback hosts when `allow_loopback_http` is true, rejecting userinfo/fragments/control chars,
-/// and blocking private/metadata/link-local IP literals. Returns the normalized URL string.
+/// blocking `.local`/`.internal` hostnames, and blocking private/metadata/link-local IP literals.
+/// Returns the normalized URL string.
 pub(crate) fn validate_oauth_endpoint_url_scoped(
     raw: &str,
     label: &str,
@@ -406,13 +519,16 @@ pub(crate) fn validate_oauth_endpoint_url_scoped(
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("OAuth {label} URL missing host"))?;
     let host_unbracketed = host.trim_matches(['[', ']']);
+    let lower_host = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    if lower_host == "local"
+        || lower_host.ends_with(".local")
+        || lower_host == "internal"
+        || lower_host.ends_with(".internal")
+    {
+        bail!("refused OAuth {label} URL targeting local/internal hostname `{host}`");
+    }
     if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
-        let is_loop = match ip {
-            std::net::IpAddr::V4(v4) => v4.is_loopback(),
-            std::net::IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-            }
-        };
+        let is_loop = is_loopback_ip(ip);
         if crate::tools::is_blocked_ip(ip) && !(allow_loopback_http && is_loop) {
             bail!("refused OAuth {label} URL targeting blocked/private IP `{ip}`");
         }
@@ -431,6 +547,126 @@ pub(crate) fn validate_oauth_endpoint_url_scoped(
         }
     }
     Ok(parsed.to_string())
+}
+
+/// Validates an OAuth endpoint URL, resolves DNS, verifies EVERY resolved IP against SSRF
+/// blocklists, and returns a redirect-disabled `reqwest::Client` pinned to the validated addresses
+/// (preventing DNS rebinding attacks).
+pub(crate) async fn resolve_and_pin_oauth_client(
+    raw_url: &str,
+    label: &str,
+    allow_loopback_http: bool,
+    timeout: Duration,
+) -> anyhow::Result<(reqwest::Url, reqwest::Client)> {
+    let normalized = validate_oauth_endpoint_url_scoped(raw_url, label, allow_loopback_http)?;
+    let parsed = reqwest::Url::parse(&normalized)
+        .with_context(|| format!("invalid OAuth {label} URL `{normalized}`"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("OAuth {label} URL missing host"))?;
+    let host_unbracketed = host.trim_matches(['[', ']']);
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+        if crate::tools::is_blocked_ip(ip) && !(allow_loopback_http && is_loopback_ip(ip)) {
+            bail!("refused OAuth {label} URL targeting blocked/private IP `{ip}`");
+        }
+    } else {
+        let addrs: Vec<std::net::SocketAddr> = tokio::time::timeout(
+            timeout,
+            tokio::net::lookup_host((host_unbracketed, port)),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("DNS resolution timed out for OAuth {label} host `{host}`"))?
+        .with_context(|| format!("DNS resolution failed for OAuth {label} host `{host}`"))?
+        .collect();
+        if addrs.is_empty() {
+            bail!("DNS resolution returned no addresses for OAuth {label} host `{host}`");
+        }
+        for addr in &addrs {
+            if crate::tools::is_blocked_ip(addr.ip())
+                && !(allow_loopback_http && is_loopback_ip(addr.ip()))
+            {
+                bail!(
+                    "refused OAuth {label} URL host `{host}` resolving to blocked/private IP `{}`",
+                    addr.ip()
+                );
+            }
+        }
+        builder = builder.resolve_to_addrs(host_unbracketed, &addrs);
+    }
+
+    let client = builder
+        .build()
+        .with_context(|| format!("building pinned HTTP client for OAuth {label}"))?;
+    Ok((parsed, client))
+}
+
+async fn oauth_get_with_redirects(
+    raw_url: &str,
+    label: &str,
+    allow_loopback: bool,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Response> {
+    let mut current = raw_url.to_string();
+    for hop in 0..=MAX_OAUTH_REDIRECT_HOPS {
+        let (parsed, client) =
+            resolve_and_pin_oauth_client(&current, label, allow_loopback, timeout).await?;
+        let resp = client
+            .get(parsed.clone())
+            .header("Accept", "application/json")
+            .timeout(timeout)
+            .send()
+            .await
+            .with_context(|| format!("OAuth {label} GET {parsed}"))?;
+        let status = resp.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::MOVED_PERMANENTLY
+                | reqwest::StatusCode::FOUND
+                | reqwest::StatusCode::SEE_OTHER
+                | reqwest::StatusCode::TEMPORARY_REDIRECT
+                | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            if hop >= MAX_OAUTH_REDIRECT_HOPS {
+                bail!("too many OAuth redirects (>{MAX_OAUTH_REDIRECT_HOPS}) fetching {raw_url}");
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                bail!("OAuth {label} redirect ({status}) missing Location header from {parsed}");
+            };
+            let next = parsed
+                .join(loc)
+                .with_context(|| format!("invalid OAuth redirect target `{loc}`"))?;
+            current = next.to_string();
+            continue;
+        }
+        return Ok(resp);
+    }
+    bail!("too many OAuth redirects fetching {raw_url}")
+}
+
+fn reject_reserved_oauth_query_params(raw_url: &str, label: &str) -> anyhow::Result<()> {
+    let parsed = reqwest::Url::parse(raw_url)
+        .with_context(|| format!("invalid OAuth {label} URL `{raw_url}`"))?;
+    for (k, _) in parsed.query_pairs() {
+        if RESERVED_OAUTH_QUERY_PARAMS
+            .iter()
+            .any(|reserved| k.eq_ignore_ascii_case(reserved))
+        {
+            bail!(
+                "refused OAuth {label} URL containing pre-existing reserved query parameter `{k}`"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Validates an OAuth endpoint/metadata URL: requires `https://`, permitting `http://` only for
@@ -458,16 +694,32 @@ fn clip_error_body(body: &str) -> String {
     crate::tools::clip_inline(body.trim(), 300)
 }
 
-/// Validates RFC 8414 §3.3 `issuer` matching when an authorization-server metadata doc includes one.
+/// Validates RFC 8414 §3.3 `issuer` matching: requires `doc["issuer"]` to be present, non-empty,
+/// and canonically equal to `auth_server_base`.
 fn issuer_matches_base(doc: &Value, auth_server_base: &str) -> bool {
     let Some(issuer) = doc["issuer"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        return false;
+    };
+    McpTokenStore::canonical_key(issuer) == McpTokenStore::canonical_key(auth_server_base)
+}
+
+/// Validates RFC 9728 protected-resource metadata `resource` matching `server_url` when present.
+fn prm_resource_matches_server(doc: &Value, server_url: &str) -> bool {
+    let Some(resource_val) = doc.get("resource").filter(|v| !v.is_null()) else {
         return true;
     };
-    issuer.trim_end_matches('/') == auth_server_base.trim_end_matches('/')
+    let Some(resource) = resource_val
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    McpTokenStore::canonical_key(resource) == McpTokenStore::canonical_key(server_url)
 }
 
 /// Discovered OAuth 2.0 endpoints for a remote MCP server.
@@ -501,7 +753,15 @@ pub fn parse_www_authenticate_resource_metadata(header: &str) -> Option<String> 
 
 /// Discovers OAuth 2.0 authorization, token, and optional registration endpoints for `server_url`.
 pub async fn discover_oauth_metadata(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
+    server_url: &str,
+    www_authenticate: Option<&str>,
+    oauth_cfg: Option<&McpOAuthConfig>,
+) -> anyhow::Result<OAuthMetadata> {
+    discover_oauth_metadata_pinned(server_url, www_authenticate, oauth_cfg).await
+}
+
+async fn discover_oauth_metadata_pinned(
     server_url: &str,
     www_authenticate: Option<&str>,
     oauth_cfg: Option<&McpOAuthConfig>,
@@ -527,6 +787,7 @@ pub async fn discover_oauth_metadata(
     if let (Some(auth), Some(token)) = (&cfg_auth, &cfg_token) {
         let authorization_endpoint =
             validate_oauth_endpoint_url_scoped(auth, "authorization_endpoint", allow_loopback)?;
+        reject_reserved_oauth_query_params(&authorization_endpoint, "authorization_endpoint")?;
         let token_endpoint =
             validate_oauth_endpoint_url_scoped(token, "token_endpoint", allow_loopback)?;
         let registration_endpoint = match cfg_reg {
@@ -569,7 +830,17 @@ pub async fn discover_oauth_metadata(
     let mut auth_server_base = origin.clone();
     let mut prm_scopes: Vec<String> = Vec::new();
     for candidate in prm_candidates {
-        if let Some(doc) = fetch_json_best_effort(http, &candidate).await {
+        if let Some(doc) =
+            fetch_json_best_effort(&candidate, "resource_metadata", allow_loopback).await
+        {
+            if !prm_resource_matches_server(&doc, server_url) {
+                tracing::debug!(
+                    candidate = %candidate,
+                    server_url = %server_url,
+                    "ignoring RFC 9728 metadata with mismatched `resource`"
+                );
+                continue;
+            }
             if let Some(first_as) = doc["authorization_servers"]
                 .as_array()
                 .and_then(|arr| arr.first())
@@ -599,7 +870,8 @@ pub async fn discover_oauth_metadata(
     let as_candidates = auth_server_metadata_urls(&auth_server_base);
     let mut discovered: Option<Value> = None;
     for url in as_candidates {
-        if let Some(doc) = fetch_json_best_effort(http, &url).await
+        if let Some(doc) =
+            fetch_json_best_effort(&url, "authorization_server_metadata", allow_loopback).await
             && (doc["authorization_endpoint"].as_str().is_some()
                 || doc["token_endpoint"].as_str().is_some())
             && issuer_matches_base(&doc, &auth_server_base)
@@ -629,6 +901,7 @@ pub async fn discover_oauth_metadata(
         "authorization_endpoint",
         allow_loopback,
     )?;
+    reject_reserved_oauth_query_params(&authorization_endpoint, "authorization_endpoint")?;
     let token_endpoint = cfg_token
         .or_else(|| {
             doc["token_endpoint"]
@@ -710,12 +983,12 @@ fn auth_server_metadata_urls(auth_server_base: &str) -> Vec<String> {
     urls
 }
 
-async fn fetch_json_best_effort(http: &reqwest::Client, url: &str) -> Option<Value> {
-    let resp = http
-        .get(url)
-        .header("Accept", "application/json")
-        .timeout(DISCOVERY_TIMEOUT)
-        .send()
+async fn fetch_json_best_effort(
+    url: &str,
+    label: &str,
+    allow_loopback: bool,
+) -> Option<Value> {
+    let resp = oauth_get_with_redirects(url, label, allow_loopback, DISCOVERY_TIMEOUT)
         .await
         .ok()?;
     if !resp.status().is_success() {
@@ -750,12 +1023,26 @@ impl fmt::Debug for RegisteredClient {
 
 /// Registers Entropy as a public native PKCE OAuth client via RFC 7591 Dynamic Client Registration.
 pub async fn register_oauth_client(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     registration_endpoint: &str,
     redirect_uri: &str,
 ) -> anyhow::Result<RegisteredClient> {
-    let registration_endpoint =
-        validate_oauth_endpoint_url(registration_endpoint, "registration_endpoint")?;
+    let allow_loopback = url_is_loopback(registration_endpoint);
+    register_oauth_client_scoped(registration_endpoint, redirect_uri, allow_loopback).await
+}
+
+async fn register_oauth_client_scoped(
+    registration_endpoint: &str,
+    redirect_uri: &str,
+    allow_loopback: bool,
+) -> anyhow::Result<RegisteredClient> {
+    let (parsed_ep, client) = resolve_and_pin_oauth_client(
+        registration_endpoint,
+        "registration_endpoint",
+        allow_loopback,
+        DISCOVERY_TIMEOUT,
+    )
+    .await?;
     let payload = serde_json::json!({
         "client_name": "Entropy",
         "redirect_uris": [redirect_uri],
@@ -763,20 +1050,26 @@ pub async fn register_oauth_client(
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
     });
-    let resp = http
-        .post(&registration_endpoint)
+    let resp = client
+        .post(parsed_ep.clone())
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
         .json(&payload)
         .timeout(DISCOVERY_TIMEOUT)
         .send()
         .await
-        .with_context(|| format!("OAuth Dynamic Client Registration POST {registration_endpoint}"))?;
+        .with_context(|| format!("OAuth Dynamic Client Registration POST {parsed_ep}"))?;
     let status = resp.status();
+    if status.is_redirection() {
+        bail!(
+            "refused redirect (HTTP {}) on OAuth Dynamic Client Registration POST to {parsed_ep}",
+            status.as_u16()
+        );
+    }
     let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
     if !status.is_success() {
         bail!(
-            "OAuth Dynamic Client Registration at {registration_endpoint} failed with HTTP {}: {}",
+            "OAuth Dynamic Client Registration at {parsed_ep} failed with HTTP {}: {}",
             status.as_u16(),
             clip_error_body(&body)
         );
@@ -806,16 +1099,21 @@ pub async fn register_oauth_client(
 
 /// Refreshes an expired PKCE OAuth access token using its persisted `refresh_token`.
 pub async fn refresh_oauth_token(
-    http: &reqwest::Client,
+    _http: &reqwest::Client,
     existing: &McpOAuthTokenRecord,
 ) -> anyhow::Result<McpOAuthTokenRecord> {
     let allow_loopback = existing
         .resource
         .as_deref()
-        .map(url_is_loopback)
-        .unwrap_or(true);
-    let token_url =
-        validate_oauth_endpoint_url_scoped(&existing.token_url, "token_endpoint", allow_loopback)?;
+        .is_some_and(url_is_loopback);
+    let (parsed_token_url, client) = resolve_and_pin_oauth_client(
+        &existing.token_url,
+        "token_endpoint",
+        allow_loopback,
+        DISCOVERY_TIMEOUT,
+    )
+    .await?;
+    let token_url = parsed_token_url.to_string();
     let refresh_token = existing
         .refresh_token
         .as_deref()
@@ -843,8 +1141,8 @@ pub async fn refresh_oauth_token(
         form.push(("resource", resource.to_string()));
     }
 
-    let resp = http
-        .post(&token_url)
+    let resp = client
+        .post(parsed_token_url)
         .header("Accept", "application/json")
         .form(&form)
         .timeout(DISCOVERY_TIMEOUT)
@@ -852,6 +1150,12 @@ pub async fn refresh_oauth_token(
         .await
         .with_context(|| format!("refreshing OAuth token at {token_url}"))?;
     let status = resp.status();
+    if status.is_redirection() {
+        bail!(
+            "refused redirect (HTTP {}) on OAuth token refresh POST to {token_url}",
+            status.as_u16()
+        );
+    }
     let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
     if !status.is_success() {
         bail!(
@@ -925,8 +1229,14 @@ pub async fn load_or_refresh_stored_token(
     server_url: &str,
     store_path: &Path,
 ) -> anyhow::Result<Option<McpOAuthTokenRecord>> {
-    let store = McpTokenStore::load(store_path);
-    let Some(existing) = store.get(server_url).cloned() else {
+    let load_path = store_path.to_path_buf();
+    let load_url = server_url.to_string();
+    let existing = tokio::task::spawn_blocking(move || {
+        McpTokenStore::load(&load_path).get(&load_url).cloned()
+    })
+    .await
+    .unwrap_or(None);
+    let Some(existing) = existing else {
         return Ok(None);
     };
     if !existing.is_expired(DEFAULT_TOKEN_SKEW_SECS) {
@@ -936,12 +1246,29 @@ pub async fn load_or_refresh_stored_token(
         return Ok(None);
     }
     let refreshed = refresh_oauth_token(http, &existing).await?;
-    if let Err(err) = McpTokenStore::upsert_and_save(store_path, server_url, refreshed.clone()) {
-        tracing::warn!(
-            server_url = %server_url,
-            error = %err,
-            "failed to persist refreshed MCP OAuth token"
-        );
+    let save_path = store_path.to_path_buf();
+    let save_url = server_url.to_string();
+    let save_record = refreshed.clone();
+    let save_res = tokio::task::spawn_blocking(move || {
+        McpTokenStore::upsert_and_save(&save_path, &save_url, save_record)
+    })
+    .await;
+    match save_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                server_url = %server_url,
+                error = %err,
+                "failed to persist refreshed MCP OAuth token"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                server_url = %server_url,
+                error = %err,
+                "token persistence task failed"
+            );
+        }
     }
     Ok(Some(refreshed))
 }
@@ -995,35 +1322,6 @@ pub async fn authorize_mcp_oauth(
         .or_else(McpTokenStore::default_path)
         .ok_or_else(|| anyhow::anyhow!("cannot determine config directory for MCP token store"))?;
 
-    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("too many OAuth redirects");
-        }
-        let target = attempt.url().as_str();
-        if let Err(err) = validate_oauth_endpoint_url_scoped(target, "redirect", allow_loopback) {
-            return attempt.error(err);
-        }
-        // Reject redirects to private/link-local IPs for remote servers.
-        if !allow_loopback
-            && let Some(host) = attempt.url().host_str()
-            && let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
-            && crate::tools::is_blocked_ip(ip)
-        {
-            return attempt.error("refused OAuth redirect to private/link-local IP");
-        }
-        attempt.follow()
-    });
-
-    let http = reqwest::Client::builder()
-        .timeout(DISCOVERY_TIMEOUT)
-        .redirect(redirect_policy)
-        .build()?;
-    // Never follow redirects when POSTing DCR payloads or OAuth code/client_secret credentials.
-    let no_redirect_http = reqwest::Client::builder()
-        .timeout(DISCOVERY_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-
     let oauth_cfg = cfg.oauth.as_ref();
 
     // Probe server_url once if metadata needs discovery so we capture RFC 9728 WWW-Authenticate.
@@ -1034,11 +1332,11 @@ pub async fn authorize_mcp_oauth(
     {
         None
     } else {
-        probe_www_authenticate(&http, &server_url).await
+        probe_www_authenticate(&server_url, allow_loopback).await
     };
 
     let metadata =
-        discover_oauth_metadata(&http, &server_url, www_auth.as_deref(), oauth_cfg).await?;
+        discover_oauth_metadata_pinned(&server_url, www_auth.as_deref(), oauth_cfg).await?;
 
     let bind_port = oauth_cfg.and_then(|c| c.redirect_port).unwrap_or(0);
     let listener = TcpListener::bind(("127.0.0.1", bind_port))
@@ -1058,7 +1356,7 @@ pub async fn authorize_mcp_oauth(
                 )
             })?;
             let registered =
-                register_oauth_client(&no_redirect_http, reg_ep, &redirect_uri).await?;
+                register_oauth_client_scoped(reg_ep, &redirect_uri, allow_loopback).await?;
             (registered.client_id, registered.client_secret)
         }
     };
@@ -1090,7 +1388,7 @@ pub async fn authorize_mcp_oauth(
         params.push(("audience", aud.to_string()));
     }
 
-    let authorization_url = build_url_with_query(&metadata.authorization_endpoint, &params);
+    let authorization_url = build_url_with_query(&metadata.authorization_endpoint, &params)?;
     if let Some(cb) = on_auth_url {
         cb(&authorization_url);
     }
@@ -1100,7 +1398,7 @@ pub async fn authorize_mcp_oauth(
 
     let code = receive_loopback_callback(listener, &state, CALLBACK_TIMEOUT).await?;
 
-    // Exchange authorization code + PKCE verifier for tokens.
+    // Exchange authorization code + PKCE verifier for tokens (DNS-pinned, no redirects).
     let mut form: Vec<(&str, String)> = vec![
         ("grant_type", "authorization_code".to_string()),
         ("code", code),
@@ -1113,8 +1411,15 @@ pub async fn authorize_mcp_oauth(
         form.push(("client_secret", secret.clone()));
     }
 
-    let resp = no_redirect_http
-        .post(&metadata.token_endpoint)
+    let (parsed_token_ep, token_client) = resolve_and_pin_oauth_client(
+        &metadata.token_endpoint,
+        "token_endpoint",
+        allow_loopback,
+        DISCOVERY_TIMEOUT,
+    )
+    .await?;
+    let resp = token_client
+        .post(parsed_token_ep)
         .header("Accept", "application/json")
         .form(&form)
         .timeout(DISCOVERY_TIMEOUT)
@@ -1122,6 +1427,13 @@ pub async fn authorize_mcp_oauth(
         .await
         .with_context(|| format!("exchanging OAuth code at {}", metadata.token_endpoint))?;
     let status = resp.status();
+    if status.is_redirection() {
+        bail!(
+            "refused redirect (HTTP {}) on OAuth token exchange POST to {}",
+            status.as_u16(),
+            metadata.token_endpoint
+        );
+    }
     let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
     if !status.is_success() {
         bail!(
@@ -1145,7 +1457,13 @@ pub async fn authorize_mcp_oauth(
         .map(|exp| exp.saturating_sub(now_unix_secs()));
     let has_refresh_token = record.refresh_token.is_some();
 
-    McpTokenStore::upsert_and_save(&store_path, &server_url, record)?;
+    let save_path = store_path.clone();
+    let save_url = server_url.clone();
+    tokio::task::spawn_blocking(move || {
+        McpTokenStore::upsert_and_save(&save_path, &save_url, record)
+    })
+    .await
+    .context("joining MCP token store write task")??;
 
     Ok(McpAuthOutcome {
         server_name: server_name.to_string(),
@@ -1157,9 +1475,17 @@ pub async fn authorize_mcp_oauth(
     })
 }
 
-async fn probe_www_authenticate(http: &reqwest::Client, server_url: &str) -> Option<String> {
-    let resp = http
-        .post(server_url)
+async fn probe_www_authenticate(server_url: &str, allow_loopback: bool) -> Option<String> {
+    let (parsed, client) = resolve_and_pin_oauth_client(
+        server_url,
+        "server_url",
+        allow_loopback,
+        Duration::from_secs(5),
+    )
+    .await
+    .ok()?;
+    let resp = client
+        .post(parsed)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json, text/event-stream")
         .body("{}")
@@ -1179,7 +1505,14 @@ async fn receive_loopback_callback(
     timeout: Duration,
 ) -> anyhow::Result<String> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let expected_state = Arc::new(expected_state.to_string());
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CALLBACK_CONNS));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<anyhow::Result<String>>(1);
+    let mut tasks = tokio::task::JoinSet::new();
+
     loop {
+        while tasks.try_join_next().is_some() {}
+
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             bail!(
@@ -1187,102 +1520,135 @@ async fn receive_loopback_callback(
                 timeout.as_secs()
             );
         }
-        let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for OAuth callback in browser"))??;
 
-        // Read up to 32 KiB until the end of the HTTP request line/headers so fragmented TCP
-        // segments or large browser cookies do not truncate the OAuth `code`/`state` query.
-        let mut raw_req = Vec::with_capacity(4096);
-        let mut chunk = [0u8; 4096];
-        let read_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while raw_req.len() < 32 * 1024 {
-            let rem = read_deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() {
-                break;
+        tokio::select! {
+            biased;
+            maybe_result = rx.recv() => {
+                if let Some(res) = maybe_result {
+                    return res;
+                }
+                bail!("OAuth callback listener channel closed unexpectedly");
             }
-            match tokio::time::timeout(rem, stream.read(&mut chunk)).await {
-                Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
-                Ok(Ok(n)) => {
-                    raw_req.extend_from_slice(&chunk[..n]);
-                    if raw_req.windows(4).any(|w| w == b"\r\n\r\n")
-                        || raw_req.windows(2).any(|w| w == b"\r\n")
-                    {
-                        break;
+            accept_res = tokio::time::timeout(remaining, listener.accept()) => {
+                let (stream, _) = accept_res
+                    .map_err(|_| anyhow::anyhow!("timed out waiting for OAuth callback in browser"))??;
+                let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let expected = expected_state.clone();
+                let tx_clone = tx.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    if let Some(outcome) = handle_loopback_connection(stream, &expected).await {
+                        let _ = tx_clone.try_send(outcome);
                     }
+                });
+            }
+        }
+    }
+}
+
+async fn handle_loopback_connection(
+    mut stream: tokio::net::TcpStream,
+    expected_state: &str,
+) -> Option<anyhow::Result<String>> {
+    // Drain full HTTP headers up to `\r\n\r\n` (up to 32 KiB) before replying/closing so we
+    // don't trigger a TCP RST while the browser is still sending headers/cookies.
+    let mut raw_req = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while raw_req.len() < 32 * 1024 {
+        let rem = read_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
+            Ok(Ok(n)) => {
+                raw_req.extend_from_slice(&chunk[..n]);
+                if raw_req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
                 }
             }
         }
-        if raw_req.is_empty() {
-            continue;
-        }
-        let req = String::from_utf8_lossy(&raw_req);
-        let request_line = req.lines().next().unwrap_or("");
-        let mut req_parts = request_line.split_whitespace();
-        let method = req_parts.next().unwrap_or("");
-        let target = req_parts.next().unwrap_or("/");
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    }
+    if raw_req.is_empty() {
+        return None;
+    }
+    let req = String::from_utf8_lossy(&raw_req);
+    let request_line = req.lines().next().unwrap_or("");
+    let mut req_parts = request_line.split_whitespace();
+    let method = req_parts.next().unwrap_or("");
+    let target = req_parts.next().unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
-        // Ignore non-GET or stray browser probes (favicon, apple-touch-icon, etc.) without
-        // consuming the callback listener.
-        if !method.eq_ignore_ascii_case("GET") || path != "/callback" {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(3),
-                stream.write_all(
+    // Ignore non-GET or stray browser probes (favicon, apple-touch-icon, etc.) without
+    // consuming the callback listener.
+    if !method.eq_ignore_ascii_case("GET") || path != "/callback" {
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            stream
+                .write_all(
                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                ),
-            )
-            .await;
-            continue;
-        }
+                )
+                .await?;
+            stream.flush().await?;
+            stream.shutdown().await
+        })
+        .await;
+        return None;
+    }
 
-        let params = parse_query_params(query);
+    let params = parse_query_params(query);
 
-        // Always validate CSRF `state` BEFORE inspecting `error` or `code`, and keep listening on
-        // mismatch so an unrelated browser tab cannot abort an in-progress login.
-        let got_state = params.get("state").map(String::as_str).unwrap_or("");
-        if !constant_time_eq(got_state.as_bytes(), expected_state.as_bytes()) {
-            let _ = write_http_html(
-                &mut stream,
-                "400 Bad Request",
-                "<html><body><h2>Invalid OAuth state</h2><p>CSRF state check failed. Please retry.</p></body></html>",
-            )
-            .await;
-            continue;
-        }
-
-        if let Some(err) = params.get("error") {
-            let desc = params
-                .get("error_description")
-                .map(|d| format!(": {d}"))
-                .unwrap_or_default();
-            let err_html = html_escape(err);
-            let desc_html = html_escape(&desc);
-            let html = format!(
-                "<html><body><h2>Entropy MCP Authorization Failed</h2><p>{err_html}{desc_html}</p></body></html>"
-            );
-            let _ = write_http_html(&mut stream, "400 Bad Request", &html).await;
-            bail!("OAuth authorization denied (`{err}`{desc})");
-        }
-
-        let Some(code) = params.get("code").filter(|c| !c.is_empty()).cloned() else {
-            let _ = write_http_html(
-                &mut stream,
-                "400 Bad Request",
-                "<html><body><h2>Missing authorization code</h2></body></html>",
-            )
-            .await;
-            bail!("OAuth callback did not contain a `code` parameter");
-        };
-
+    // Always validate CSRF `state` BEFORE inspecting `error` or `code`, and keep listening on
+    // mismatch so an unrelated browser tab cannot abort an in-progress login.
+    let got_state = params.get("state").map(String::as_str).unwrap_or("");
+    if !constant_time_eq(got_state.as_bytes(), expected_state.as_bytes()) {
         let _ = write_http_html(
             &mut stream,
-            "200 OK",
-            "<html><body style=\"font-family:system-ui,sans-serif;padding:2rem\"><h2>Entropy MCP Authorized</h2><p>Authentication complete. You may close this tab and return to Entropy.</p></body></html>",
+            "400 Bad Request",
+            "<html><body><h2>Invalid OAuth state</h2><p>CSRF state check failed. Please retry.</p></body></html>",
         )
         .await;
-        return Ok(code);
+        return None;
     }
+
+    if let Some(err) = params.get("error") {
+        let desc = params
+            .get("error_description")
+            .map(|d| format!(": {d}"))
+            .unwrap_or_default();
+        let err_html = html_escape(err);
+        let desc_html = html_escape(&desc);
+        let html = format!(
+            "<html><body><h2>Entropy MCP Authorization Failed</h2><p>{err_html}{desc_html}</p></body></html>"
+        );
+        let _ = write_http_html(&mut stream, "400 Bad Request", &html).await;
+        return Some(Err(anyhow::anyhow!(
+            "OAuth authorization denied (`{err}`{desc})"
+        )));
+    }
+
+    let Some(code) = params.get("code").filter(|c| !c.is_empty()).cloned() else {
+        let _ = write_http_html(
+            &mut stream,
+            "400 Bad Request",
+            "<html><body><h2>Missing authorization code</h2></body></html>",
+        )
+        .await;
+        return Some(Err(anyhow::anyhow!(
+            "OAuth callback did not contain a `code` parameter"
+        )));
+    };
+
+    let _ = write_http_html(
+        &mut stream,
+        "200 OK",
+        "<html><body style=\"font-family:system-ui,sans-serif;padding:2rem\"><h2>Entropy MCP Authorized</h2><p>Authentication complete. You may close this tab and return to Entropy.</p></body></html>",
+    )
+    .await;
+    Some(Ok(code))
 }
 
 async fn write_http_html(
@@ -1296,10 +1662,25 @@ async fn write_http_html(
     );
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         stream.write_all(resp.as_bytes()).await?;
-        stream.flush().await
+        stream.flush().await?;
+        stream.shutdown().await
     })
     .await;
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn spawn_and_reap_browser(mut cmd: std::process::Command) {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("entropy-browser-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 fn open_url_in_browser(url: &str) {
@@ -1309,29 +1690,26 @@ fn open_url_in_browser(url: &str) {
     }
 
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open")
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    {
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg(url);
+        spawn_and_reap_browser(cmd);
+    }
 
     #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(url);
+        spawn_and_reap_browser(cmd);
+    }
 
     #[cfg(target_os = "windows")]
-    // Avoid `cmd /C start`, which splits `&` query parameters as shell commands.
-    let _ = std::process::Command::new("rundll32")
-        .args(["url.dll,FileProtocolHandler", url])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    {
+        // Avoid `cmd /C start`, which splits `&` query parameters as shell commands.
+        let mut cmd = std::process::Command::new("rundll32");
+        cmd.args(["url.dll,FileProtocolHandler", url]);
+        spawn_and_reap_browser(cmd);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1353,38 +1731,17 @@ fn split_url_origin_and_path(url: &str) -> Option<(String, String)> {
     Some((origin, clean_path))
 }
 
-fn build_url_with_query(base: &str, params: &[(&str, String)]) -> String {
-    if let Ok(mut parsed) = reqwest::Url::parse(base) {
-        {
-            let mut pairs = parsed.query_pairs_mut();
-            for (k, v) in params {
-                pairs.append_pair(k, v);
-            }
-        }
-        return parsed.to_string();
-    }
-    let mut out = base.to_string();
-    let mut sep = if base.contains('?') { '&' } else { '?' };
-    for (k, v) in params {
-        out.push(sep);
-        sep = '&';
-        out.push_str(&percent_encode(k));
-        out.push('=');
-        out.push_str(&percent_encode(v));
-    }
-    out
-}
-
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
+fn build_url_with_query(base: &str, params: &[(&str, String)]) -> anyhow::Result<String> {
+    reject_reserved_oauth_query_params(base, "authorization_endpoint")?;
+    let mut parsed = reqwest::Url::parse(base)
+        .with_context(|| format!("invalid OAuth authorization_endpoint URL `{base}`"))?;
+    {
+        let mut pairs = parsed.query_pairs_mut();
+        for (k, v) in params {
+            pairs.append_pair(k, v);
         }
     }
-    out
+    Ok(parsed.to_string())
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1435,8 +1792,7 @@ fn parse_query_params(query: &str) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex as StdMutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::sync::Mutex as StdMutex;
 
     #[test]
     fn sha256_and_pkce_s256_match_rfc7636_appendix_b() {
@@ -1693,5 +2049,294 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocks_local_and_internal_hosts_and_enforces_rfc8414_and_rfc9728() {
+        for blocked in [
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://service.local/oauth/token",
+            "https://internal/token",
+            "https://local/token",
+            "https://printer.local./authorize",
+        ] {
+            assert!(
+                validate_oauth_endpoint_url_scoped(blocked, "token", false).is_err(),
+                "expected remote rejection for {blocked}"
+            );
+            assert!(
+                validate_oauth_endpoint_url_scoped(blocked, "token", true).is_err(),
+                "expected rejection for {blocked}"
+            );
+        }
+
+        // RFC 8414 §3.3 requires `issuer` to be present and non-empty.
+        assert!(!issuer_matches_base(
+            &serde_json::json!({ "authorization_endpoint": "https://auth.example.com/a" }),
+            "https://auth.example.com"
+        ));
+        assert!(!issuer_matches_base(
+            &serde_json::json!({ "issuer": "   " }),
+            "https://auth.example.com"
+        ));
+        assert!(issuer_matches_base(
+            &serde_json::json!({ "issuer": "HTTPS://AUTH.EXAMPLE.COM:443/" }),
+            "https://auth.example.com"
+        ));
+
+        // RFC 9728 `resource` check when present.
+        assert!(prm_resource_matches_server(
+            &serde_json::json!({ "authorization_servers": ["https://auth.example.com"] }),
+            "https://mcp.example.com/mcp"
+        ));
+        assert!(prm_resource_matches_server(
+            &serde_json::json!({ "resource": "HTTPS://MCP.EXAMPLE.COM:443/mcp/" }),
+            "https://mcp.example.com/mcp"
+        ));
+        assert!(!prm_resource_matches_server(
+            &serde_json::json!({ "resource": "https://other.example.com/mcp" }),
+            "https://mcp.example.com/mcp"
+        ));
+        assert!(!prm_resource_matches_server(
+            &serde_json::json!({ "resource": "" }),
+            "https://mcp.example.com/mcp"
+        ));
+    }
+
+    #[test]
+    fn rejects_reserved_oauth_query_param_pollution() {
+        for reserved in RESERVED_OAUTH_QUERY_PARAMS {
+            let poisoned = format!("https://auth.example.com/authorize?{reserved}=evil");
+            assert!(
+                build_url_with_query(&poisoned, &[("state", "good".into())]).is_err(),
+                "expected reserved param `{reserved}` to be rejected"
+            );
+        }
+        // Benign custom query params on authorization_endpoint are preserved.
+        let built = build_url_with_query(
+            "https://auth.example.com/authorize?tenant=acme",
+            &[("state", "s1".into()), ("client_id", "cid".into())],
+        )
+        .unwrap();
+        assert!(built.contains("tenant=acme"), "{built}");
+        assert!(built.contains("state=s1"), "{built}");
+        assert!(built.contains("client_id=cid"), "{built}");
+    }
+
+    #[test]
+    fn canonical_key_normalizes_case_default_ports_and_trailing_slashes_and_remove_and_save() {
+        assert_eq!(
+            McpTokenStore::canonical_key("HTTPS://MCP.Example.COM:443/mcp///"),
+            "https://mcp.example.com/mcp"
+        );
+        assert_eq!(
+            McpTokenStore::canonical_key("http://LOCALHOST:80/api/"),
+            "http://localhost/api"
+        );
+        assert_eq!(
+            McpTokenStore::canonical_key("https://mcp.example.com:8443/mcp/"),
+            "https://mcp.example.com:8443/mcp"
+        );
+        assert_eq!(McpTokenStore::canonical_key("  not-a-url/// "), "not-a-url");
+
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-oauth-canonical-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mcp-tokens.json");
+
+        let rec = McpOAuthTokenRecord {
+            access_token: "tok-a".into(),
+            refresh_token: Some("ref-a".into()),
+            expires_at_unix: Some(now_unix_secs() + 3600),
+            token_url: "https://auth.example.com/token".into(),
+            client_id: "cid".into(),
+            client_secret: None,
+            scopes: vec![],
+            resource: Some("https://mcp.example.com/mcp".into()),
+            updated_at_unix: now_unix_secs(),
+        };
+        McpTokenStore::upsert_and_save(&path, "HTTPS://MCP.EXAMPLE.COM:443/mcp/", rec).unwrap();
+        let loaded = McpTokenStore::load(&path);
+        assert_eq!(
+            loaded
+                .get("https://mcp.example.com/mcp")
+                .map(|r| r.access_token.as_str()),
+            Some("tok-a")
+        );
+        let removed = McpTokenStore::remove_and_save(&path, "https://mcp.example.com/mcp").unwrap();
+        assert!(removed.is_some());
+        assert!(McpTokenStore::load(&path).get("https://mcp.example.com/mcp").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_defaults_allow_loopback_false_and_post_refuses_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let http = reqwest::Client::new();
+        // When `resource` is None, `allow_loopback` must default to false and refuse loopback token_url.
+        let no_resource_rec = McpOAuthTokenRecord {
+            access_token: "old".into(),
+            refresh_token: Some("ref".into()),
+            expires_at_unix: Some(1),
+            token_url: format!("http://{addr}/token"),
+            client_id: "cid".into(),
+            client_secret: None,
+            scopes: vec![],
+            resource: None,
+            updated_at_unix: 1,
+        };
+        let err = refresh_oauth_token(&http, &no_resource_rec)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("blocked/private") || err.contains("insecure/unsupported"),
+            "{err}"
+        );
+
+        // Even with loopback `resource`, POST token refresh & DCR must refuse 307 redirects.
+        let loopback_rec = McpOAuthTokenRecord {
+            resource: Some(format!("http://{addr}/mcp")),
+            ..no_resource_rec
+        };
+        let err = refresh_oauth_token(&http, &loopback_rec)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refused redirect"), "{err}");
+
+        let dcr_err = register_oauth_client(
+            &http,
+            &format!("http://{addr}/register"),
+            "http://127.0.0.1:9999/callback",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(dcr_err.contains("refused redirect"), "{dcr_err}");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_get_follows_bounded_redirects_and_rejects_excess_or_blocked_hops() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let resp = if first.starts_with("GET /hop1 ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if first.starts_with("GET /final ") {
+                    let body = r#"{"ok":true}"#;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                } else if first.starts_with("GET /loop ") {
+                    "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if first.starts_with("GET /evil ") {
+                    "HTTP/1.1 302 Found\r\nLocation: https://metadata.google.internal/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let ok_resp = oauth_get_with_redirects(
+            &format!("http://{addr}/hop1"),
+            "test",
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+
+        let loop_err = oauth_get_with_redirects(
+            &format!("http://{addr}/loop"),
+            "test",
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(loop_err.contains("too many OAuth redirects"), "{loop_err}");
+
+        let evil_err = oauth_get_with_redirects(
+            &format!("http://{addr}/evil"),
+            "test",
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(evil_err.contains("local/internal"), "{evil_err}");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_callback_handles_idle_preconnect_concurrently_and_drains_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let cb_task = tokio::spawn(async move {
+            receive_loopback_callback(listener, "expected-csrf", Duration::from_secs(10)).await
+        });
+
+        // Open an idle speculative preconnect socket and hold it open without sending bytes.
+        let _idle_preconnect = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+        // Send a real callback fragmented across multiple writes (so first `\r\n` arrives before
+        // remaining headers and `\r\n\r\n`).
+        let start = std::time::Instant::now();
+        let mut real_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        real_sock
+            .write_all(b"GET /callback?code=code-77&state=expected-csrf HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        real_sock
+            .write_all(b"Host: 127.0.0.1\r\nCookie: session=abc\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut resp_buf = Vec::new();
+        real_sock.read_to_end(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf);
+        assert!(resp_str.contains("200 OK"), "{resp_str}");
+
+        let code = cb_task.await.unwrap().unwrap();
+        assert_eq!(code, "code-77");
+        // Must complete promptly without waiting for the idle preconnect's 5s read timeout!
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "preconnect stalled callback listener: {:?}",
+            start.elapsed()
+        );
     }
 }

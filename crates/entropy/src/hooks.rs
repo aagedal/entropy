@@ -357,52 +357,13 @@ fn render_hook_command(hook: &HookConfig, tool_name: Option<&str>, path: Option<
     }
 }
 
-/// Single-pass `{{tool}}` / `{{path}}` substitution so a value containing `{{path}}` or `{{tool}}`
-/// is never re-scanned and cannot break out of shell quoting. Strips redundant surrounding
-/// `'...'` or `"..."` around `{{key}}` so pre-quoted templates cannot cancel shell quoting.
+/// Single-pass shell-quote-aware `{{tool}}` / `{{path}}` substitution.
 fn interpolate_hook_template(template: &str, tool: &str, path: &str) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(open) = rest.find("{{") {
-        let after_open = &rest[open + 2..];
-        if let Some(close) = after_open.find("}}") {
-            let key = &after_open[..close];
-            let replacement = match key {
-                "tool" => Some(crate::tools::shell_single_quote(tool)),
-                "path" => Some(crate::tools::shell_single_quote(path)),
-                _ => None,
-            };
-            let after_close = &after_open[close + 2..];
-            if let Some(quoted) = replacement {
-                let prefix = &rest[..open];
-                // Strip matching `'{{key}}'` or `"{{key}}"` quotes so `shell_single_quote` isn't
-                // nested inside quotes (which cancels single-quoting or leaves `$(...)` active).
-                let wrapped = (prefix.ends_with('\'') && after_close.starts_with('\''))
-                    || (prefix.ends_with('"') && after_close.starts_with('"'));
-                if wrapped {
-                    out.push_str(&prefix[..prefix.len() - 1]);
-                    out.push_str(&quoted);
-                    rest = &after_close[1..];
-                } else {
-                    out.push_str(prefix);
-                    out.push_str(&quoted);
-                    rest = after_close;
-                }
-            } else {
-                out.push_str(&rest[..open]);
-                out.push_str("{{");
-                out.push_str(key);
-                out.push_str("}}");
-                rest = after_close;
-            }
-        } else {
-            out.push_str(&rest[..open]);
-            out.push_str(&rest[open..]);
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
+    crate::tools::interpolate_shell_template(template, |key| match key {
+        "tool" => Some(tool.to_string()),
+        "path" => Some(path.to_string()),
+        _ => None,
+    })
 }
 
 fn hook_tail(output: &str) -> String {
@@ -505,5 +466,58 @@ mod tests {
         assert_eq!(lines.lines().count(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interpolates_shell_templates_safely_across_quote_contexts() {
+        #[cfg(not(windows))]
+        let evil = "a'$(id)`id`\"b";
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                interpolate_hook_template("eslint \"{{path}}\"", "edit", evil),
+                "eslint 'a'\\''$(id)`id`\"b'"
+            );
+            assert_eq!(
+                interpolate_hook_template("echo \"Edited {{path}}\"", "edit", evil),
+                "echo \"Edited \"'a'\\''$(id)`id`\"b'\"\""
+            );
+            assert_eq!(
+                interpolate_hook_template("notify-send 'Changed {{path}}'", "edit", evil),
+                "notify-send 'Changed a'\\''$(id)`id`\"b'"
+            );
+            assert_eq!(
+                interpolate_hook_template("tool \"--file={{path}}\"", "edit", evil),
+                "tool \"--file=\"'a'\\''$(id)`id`\"b'\"\""
+            );
+            // Second-order substitution must not re-scan substituted values for `{{tool}}`.
+            assert_eq!(
+                interpolate_hook_template("echo {{path}}", "edit", "{{tool}}"),
+                "echo '{{tool}}'"
+            );
+        }
+
+        // Verify actual POSIX `/bin/sh` execution outputs the literal payload without running `id`.
+        #[cfg(unix)]
+        {
+            for (tmpl, expected) in [
+                ("printf '%s' \"{{path}}\"", evil.to_string()),
+                ("printf '%s' \"Edited {{path}}\"", format!("Edited {evil}")),
+                ("printf '%s' 'Changed {{path}}'", format!("Changed {evil}")),
+                ("printf '%s' \"--file={{path}}\"", format!("--file={evil}")),
+            ] {
+                let cmd = interpolate_hook_template(tmpl, "edit", evil);
+                let out = std::process::Command::new("/bin/sh")
+                    .args(["-c", &cmd])
+                    .output()
+                    .expect("run /bin/sh");
+                assert!(out.status.success(), "cmd failed: {cmd}");
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    expected,
+                    "unexpected shell expansion for template `{tmpl}` -> `{cmd}`"
+                );
+            }
+        }
     }
 }

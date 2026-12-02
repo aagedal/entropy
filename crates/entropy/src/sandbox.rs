@@ -123,6 +123,8 @@ pub struct SandboxedShellRunner {
     cwd: PathBuf,
     mode: SandboxMode,
     extra_writable_paths: Vec<PathBuf>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    session_temp_dir: PathBuf,
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     shell_program: String,
     shell_label: String,
@@ -185,13 +187,65 @@ impl SandboxedShellRunner {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let (shell_program, shell_label) = ("sh".to_string(), "unsupported sandbox".to_string());
 
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let session_temp_dir = {
+            let mut rand_bytes = [0u8; 8];
+            if getrandom::fill(&mut rand_bytes).is_err() {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0u64, |d| d.as_nanos() as u64);
+                rand_bytes = nanos.to_le_bytes();
+            }
+            std::env::temp_dir().join(format!(
+                "entropy-sb-{}-{}",
+                std::process::id(),
+                hex::encode(rand_bytes)
+            ))
+        };
+
         Self {
             cwd,
             mode,
             extra_writable_paths: Vec::new(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            session_temp_dir,
             shell_program,
             shell_label,
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn ensure_session_temp_dir(&self) -> Result<PathBuf, String> {
+        match std::fs::symlink_metadata(&self.session_temp_dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "sandbox temp path `{}` is not a regular directory",
+                    self.session_temp_dir.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt as _;
+                    builder.mode(0o700);
+                }
+                builder
+                    .create(&self.session_temp_dir)
+                    .or_else(|err| {
+                        if err.kind() == std::io::ErrorKind::AlreadyExists {
+                            Ok(())
+                        } else {
+                            Err(err)
+                        }
+                    })
+                    .map_err(|err| format!("failed to create sandbox temp dir: {err}"))?;
+            }
+            Err(e) => return Err(format!("failed to inspect sandbox temp dir: {e}")),
+        }
+        Ok(std::fs::canonicalize(&self.session_temp_dir)
+            .unwrap_or_else(|_| self.session_temp_dir.clone()))
     }
 
     /// Grants write access to additional cache/build paths (e.g. `~/.cargo`, `~/.npm`) inside
@@ -253,6 +307,13 @@ impl SandboxedShellRunner {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Drop for SandboxedShellRunner {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.session_temp_dir);
+    }
+}
+
 impl CommandRunner for SandboxedShellRunner {
     fn shell_description(&self) -> &str {
         &self.shell_label
@@ -291,7 +352,7 @@ impl CommandRunner for SandboxedShellRunner {
         #[cfg(target_os = "macos")]
         {
             let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-            let tmpdir = std::env::temp_dir();
+            let tmpdir = self.ensure_session_temp_dir()?;
             let profile = build_macos_seatbelt_profile_with_extras(
                 &self.cwd,
                 home.as_deref(),
@@ -302,6 +363,7 @@ impl CommandRunner for SandboxedShellRunner {
             let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
             c.args(["-p", &profile, &self.shell_program, "-c", command]);
             c.current_dir(&self.cwd);
+            c.env("TMPDIR", &tmpdir);
             scrub_sandbox_ipc_env(&mut c);
             Ok(c)
         }
@@ -331,7 +393,7 @@ impl CommandRunner for SandboxedShellRunner {
                             "Linux Landlock ABI v{abi_version} (kernel < 6.7) cannot block outbound network for `--sandbox workspace`; install `bubblewrap` (`bwrap`) or use `--sandbox workspace-net`."
                         ));
                     }
-                    let tmpdir = std::env::temp_dir();
+                    let tmpdir = self.ensure_session_temp_dir()?;
                     let policy = build_linux_landlock_policy(
                         &self.cwd,
                         home.as_deref(),
@@ -343,6 +405,7 @@ impl CommandRunner for SandboxedShellRunner {
                     let mut c = std::process::Command::new(&self.shell_program);
                     c.args(["-c", command]);
                     c.current_dir(&self.cwd);
+                    c.env("TMPDIR", &tmpdir);
                     scrub_sandbox_ipc_env(&mut c);
                     use std::os::unix::process::CommandExt as _;
                     // SAFETY: `apply_in_child` only executes async-signal-safe raw syscalls
@@ -422,9 +485,21 @@ fn scrub_sandbox_ipc_env(cmd: &mut std::process::Command) {
         "DOCKER_HOST",
         "GPG_AGENT_INFO",
         "DBUS_SESSION_BUS_ADDRESS",
+        "TMUX",
     ] {
         cmd.env_remove(var);
     }
+}
+
+fn is_shared_system_temp_dir(path: &Path) -> bool {
+    let canon = resolve_best_effort(path);
+    matches!(
+        path.to_str(),
+        Some("/tmp" | "/private/tmp" | "/var/tmp" | "/private/var/tmp")
+    ) || matches!(
+        canon.to_str(),
+        Some("/tmp" | "/private/tmp" | "/var/tmp" | "/private/var/tmp")
+    )
 }
 
 fn is_safe_sandbox_temp_dir(temp_dir: &Path, home_dir: Option<&Path>) -> bool {
@@ -588,18 +663,20 @@ pub fn build_macos_seatbelt_profile_with_extras(
 ) -> String {
     let ws = sbpl_escape(&resolve_best_effort(workspace_root));
     let mut tmp_rules = String::new();
-    let mut unix_sock_subpaths = format!(
-        "  (subpath \"{ws}\")\n  (subpath \"/tmp\")\n  (subpath \"/private/tmp\")\n"
-    );
+    let mut unix_sock_subpaths = format!("  (subpath \"{ws}\")\n");
     if is_safe_sandbox_temp_dir(temp_dir, home_dir) {
         let tmp_raw = sbpl_escape(temp_dir);
         let tmp_canon = resolve_best_effort(temp_dir);
         let tmp_canon_esc = sbpl_escape(&tmp_canon);
         tmp_rules.push_str(&format!("  (subpath \"{tmp_raw}\")\n"));
-        unix_sock_subpaths.push_str(&format!("  (subpath \"{tmp_raw}\")\n"));
         if tmp_canon_esc != tmp_raw {
             tmp_rules.push_str(&format!("  (subpath \"{tmp_canon_esc}\")\n"));
-            unix_sock_subpaths.push_str(&format!("  (subpath \"{tmp_canon_esc}\")\n"));
+        }
+        if !is_shared_system_temp_dir(temp_dir) {
+            unix_sock_subpaths.push_str(&format!("  (subpath \"{tmp_raw}\")\n"));
+            if tmp_canon_esc != tmp_raw {
+                unix_sock_subpaths.push_str(&format!("  (subpath \"{tmp_canon_esc}\")\n"));
+            }
         }
     }
 
@@ -666,17 +743,19 @@ pub fn build_macos_seatbelt_profile_with_extras(
              \x20 (global-name \"com.apple.dnssd.service\")\n\
              \x20 (global-name \"com.apple.mDNSResponder\")\n\
              \x20 (global-name \"com.apple.trustd.agent\"))\n\
-             (allow network*)\n",
+             (allow network-outbound (remote ip))\n\
+             (allow network-inbound (local ip))\n\
+             (allow network-bind (local ip))\n",
         );
-    } else {
-        // Confine local UNIX domain sockets to workspace & temp directories so sandboxed commands
-        // cannot connect to host SSH/GPG/Docker sockets while blocking outbound IP network.
-        rules.push_str(&format!(
-            "(allow network-outbound (remote unix-socket\n{unix_sock_subpaths}))\n\
-             (allow network-inbound (local unix-socket\n{unix_sock_subpaths}))\n\
-             (allow network-bind (local unix-socket\n{unix_sock_subpaths}))\n"
-        ));
     }
+    // Confine local UNIX domain sockets to workspace & dedicated temp directories in BOTH
+    // offline and network-enabled modes so sandboxed commands cannot connect to host
+    // SSH/GPG/Docker/tmux sockets.
+    rules.push_str(&format!(
+        "(allow network-outbound (remote unix-socket\n{unix_sock_subpaths}))\n\
+         (allow network-inbound (local unix-socket\n{unix_sock_subpaths}))\n\
+         (allow network-bind (local unix-socket\n{unix_sock_subpaths}))\n"
+    ));
 
     rules
 }
@@ -828,7 +907,7 @@ pub fn build_linux_landlock_policy(
     // sensitive containers like `~/.config` so `~/.config/git` remains readable while
     // `~/.config/gh`, `~/.config/gcloud`, and `~/.config/entropy` stay completely withheld).
     if let Some(home) = home_dir {
-        collect_nonsensitive_home_entries(home, home, &mut read_only_paths);
+        collect_nonsensitive_home_entries(home, home, &mut read_only_paths, true);
     }
 
     // Workspace root gets read-write access. If the user launched directly inside `$HOME` or an
@@ -837,19 +916,19 @@ pub fn build_linux_landlock_policy(
     let ws = resolve_best_effort(workspace_root);
     if is_sensitive_path(&ws, home_dir) {
         if let Some(home) = home_dir {
-            collect_nonsensitive_home_entries(&ws, home, &mut read_write_paths);
+            collect_nonsensitive_home_entries(&ws, home, &mut read_write_paths, false);
         }
     } else {
         push_unique(&mut read_write_paths, ws);
     }
 
-    // Temp directories and writable pseudo-devices.
-    if is_safe_sandbox_temp_dir(temp_dir, home_dir) {
+    // Dedicated per-session temp directory and writable pseudo-devices.
+    // Omit blanket `/tmp` and `/var/tmp` so sandboxed processes cannot reach host UNIX sockets
+    // (e.g. tmux, ssh-agent) living in shared system temp directories.
+    if is_safe_sandbox_temp_dir(temp_dir, home_dir) && !is_shared_system_temp_dir(temp_dir) {
         push_unique(&mut read_write_paths, resolve_best_effort(temp_dir));
     }
     for rw in [
-        PathBuf::from("/tmp"),
-        PathBuf::from("/var/tmp"),
         PathBuf::from("/dev/null"),
         PathBuf::from("/dev/zero"),
         PathBuf::from("/dev/full"),
@@ -869,7 +948,7 @@ pub fn build_linux_landlock_policy(
             if let Some(home) = home_dir
                 && has_existing_cache_credentials_under(&resolved, home)
             {
-                collect_nonsensitive_home_entries(&resolved, home, &mut read_write_paths);
+                collect_nonsensitive_home_entries(&resolved, home, &mut read_write_paths, false);
             } else {
                 push_unique(&mut read_write_paths, resolved);
             }
@@ -943,17 +1022,33 @@ fn is_sensitive_parent_dir(path: &Path, home: &Path) -> bool {
     has_existing_cache_credentials_under(path, home)
 }
 
-fn collect_nonsensitive_home_entries(dir: &Path, home: &Path, out: &mut Vec<PathBuf>) {
+fn collect_nonsensitive_home_entries(
+    dir: &Path,
+    home: &Path,
+    out: &mut Vec<PathBuf>,
+    allow_external_symlinks: bool,
+) {
+    let root_canon = resolve_best_effort(dir);
     let mut visited = std::collections::HashSet::new();
-    collect_nonsensitive_home_entries_inner(dir, home, out, &mut visited, 0);
+    collect_nonsensitive_home_entries_inner(
+        dir,
+        &root_canon,
+        home,
+        out,
+        &mut visited,
+        0,
+        allow_external_symlinks,
+    );
 }
 
 fn collect_nonsensitive_home_entries_inner(
     dir: &Path,
+    root_dir: &Path,
     home: &Path,
     out: &mut Vec<PathBuf>,
     visited: &mut std::collections::HashSet<PathBuf>,
     depth: usize,
+    allow_external_symlinks: bool,
 ) {
     if depth > 8 || !visited.insert(resolve_best_effort(dir)) {
         return;
@@ -969,17 +1064,34 @@ fn collect_nonsensitive_home_entries_inner(
         };
         if meta.file_type().is_symlink() {
             // Never recurse through symlinks (prevents symlink loops/escapes out of `$HOME`);
-            // only allow the symlink target when it is strictly non-sensitive.
-            if !is_sensitive_path(&child, Some(home)) && !is_cache_credential_path(&child, home) {
-                let resolved = resolve_best_effort(&child);
-                if !out.contains(&resolved) {
-                    out.push(resolved);
-                }
+            // reject targets escaping `root_dir` when populating read-write paths, and reject
+            // any target that is sensitive, a sensitive parent dir, or holds cache credentials.
+            let resolved = resolve_best_effort(&child);
+            if !allow_external_symlinks && !path_starts_with_fs(&resolved, root_dir) {
+                continue;
+            }
+            if !is_sensitive_path(&child, Some(home))
+                && !is_sensitive_path(&resolved, Some(home))
+                && !is_cache_credential_path(&child, home)
+                && !is_cache_credential_path(&resolved, home)
+                && !is_sensitive_parent_dir(&resolved, home)
+                && !has_existing_cache_credentials_under(&resolved, home)
+                && !out.contains(&resolved)
+            {
+                out.push(resolved);
             }
             continue;
         }
         if meta.file_type().is_dir() && is_sensitive_parent_dir(&child, home) {
-            collect_nonsensitive_home_entries_inner(&child, home, out, visited, depth + 1);
+            collect_nonsensitive_home_entries_inner(
+                &child,
+                root_dir,
+                home,
+                out,
+                visited,
+                depth + 1,
+                allow_external_symlinks,
+            );
         } else if !is_sensitive_path(&child, Some(home)) && !is_cache_credential_path(&child, home) {
             let resolved = resolve_best_effort(&child);
             if !out.contains(&resolved) {
@@ -1353,7 +1465,11 @@ mod tests {
         assert!(!offline.contains("(allow network*)"));
 
         let online = build_macos_seatbelt_profile(ws, Some(home), tmp, true);
-        assert!(online.contains("(allow network*)"));
+        assert!(!online.contains("(allow network*)"), "WorkspaceNet must not emit blanket network*:\n{online}");
+        assert!(online.contains("(allow network-outbound (remote ip))"), "{online}");
+        assert!(online.contains("(allow network-inbound (local ip))"), "{online}");
+        assert!(online.contains("(allow network-bind (local ip))"), "{online}");
+        assert!(online.contains("(allow network-outbound (remote unix-socket"), "{online}");
     }
 
     #[test]
@@ -1645,6 +1761,107 @@ mod tests {
             assert!(!s.contains(".config/entropy"), "leaked .config/entropy: {s}");
             assert!(!s.contains("credentials.toml"), "leaked .cargo/credentials.toml: {s}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seatbelt_scopes_unix_sockets_and_scrubs_tmux() {
+        let ws = Path::new("/Users/dev/project");
+        let home = Path::new("/Users/dev");
+        let dedicated_tmp = Path::new("/var/folders/entropy-sb-dedicated");
+
+        for allow_net in [false, true] {
+            let sbpl = build_macos_seatbelt_profile(ws, Some(home), dedicated_tmp, allow_net);
+            assert!(!sbpl.contains("(allow network*)"), "{sbpl}");
+            let sock_section = sbpl
+                .split("(allow network-outbound (remote unix-socket")
+                .nth(1)
+                .expect("expected scoped unix-socket section");
+            assert!(
+                !sock_section.contains("(subpath \"/tmp\")"),
+                "blanket /tmp leaked into unix_sock_subpaths:\n{sock_section}"
+            );
+            assert!(
+                !sock_section.contains("(subpath \"/private/tmp\")"),
+                "blanket /private/tmp leaked into unix_sock_subpaths:\n{sock_section}"
+            );
+            assert!(
+                sock_section.contains("(subpath \"/var/folders/entropy-sb-dedicated\")"),
+                "dedicated temp_dir missing from unix_sock_subpaths:\n{sock_section}"
+            );
+
+            // Passing `/tmp` or `/private/tmp` directly must also NOT expose it in unix_sock_subpaths.
+            let sbpl_shared_tmp = build_macos_seatbelt_profile(ws, Some(home), Path::new("/private/tmp"), allow_net);
+            let sock_shared = sbpl_shared_tmp
+                .split("(allow network-outbound (remote unix-socket")
+                .nth(1)
+                .expect("expected scoped unix-socket section");
+            assert!(
+                !sock_shared.contains("(subpath \"/private/tmp\")"),
+                "shared /private/tmp must not appear in unix_sock_subpaths:\n{sock_shared}"
+            );
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            scrub_sandbox_ipc_env(&mut cmd);
+            let removed: Vec<&std::ffi::OsStr> = cmd
+                .get_envs()
+                .filter_map(|(k, v)| v.is_none().then_some(k))
+                .collect();
+            assert!(removed.contains(&std::ffi::OsStr::new("TMUX")), "{removed:?}");
+            assert!(removed.contains(&std::ffi::OsStr::new("SSH_AUTH_SOCK")), "{removed:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn landlock_rejects_external_rw_symlinks_and_cache_credential_dir_symlinks() {
+        let dir = std::env::temp_dir().join(format!("entropy-ll-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cargo_dir = dir.join(".cargo");
+        let dedicated_tmp = dir.join("sb-tmp");
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        std::fs::create_dir_all(&dedicated_tmp).unwrap();
+        std::fs::write(cargo_dir.join("credentials.toml"), "token = \"secret\"\n").unwrap();
+
+        // Symlink inside `$HOME` pointing outside to `/etc` and symlink pointing to `~/.cargo`.
+        let link_etc = dir.join("etc_link");
+        let link_cargo = dir.join("cargo_link");
+        std::os::unix::fs::symlink("/etc", &link_etc).unwrap();
+        std::os::unix::fs::symlink(&cargo_dir, &link_cargo).unwrap();
+
+        // Opening `$HOME` as workspace populates `read_write_paths` via `collect_nonsensitive_home_entries`.
+        let policy = build_linux_landlock_policy(&dir, Some(&dir), &dedicated_tmp, false, &[]);
+        let canon_etc = resolve_best_effort(Path::new("/etc"));
+        let canon_cargo = resolve_best_effort(&cargo_dir);
+        let canon_tmp = resolve_best_effort(&dedicated_tmp);
+
+        assert!(
+            !policy.read_write_paths.contains(&canon_etc)
+                && !policy.read_write_paths.contains(&PathBuf::from("/etc")),
+            "external symlink ~/etc_link -> /etc must not elevate /etc into read_write_paths: {:?}",
+            policy.read_write_paths
+        );
+        assert!(
+            !policy.read_only_paths.contains(&canon_cargo)
+                && !policy.read_write_paths.contains(&canon_cargo),
+            "symlink ~/cargo_link -> ~/.cargo (with credentials.toml) must not leak ~/.cargo: {policy:?}"
+        );
+        assert!(
+            policy.read_write_paths.contains(&canon_tmp),
+            "dedicated temp dir should be writable: {:?}",
+            policy.read_write_paths
+        );
+        assert!(
+            !policy.read_write_paths.contains(&PathBuf::from("/tmp"))
+                && !policy.read_write_paths.contains(&PathBuf::from("/var/tmp")),
+            "blanket /tmp and /var/tmp should not be exposed in Landlock read_write_paths: {:?}",
+            policy.read_write_paths
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -222,3 +222,106 @@ async fn limited_line_reader_is_cancel_safe_across_select_interruptions() {
     ));
     assert_eq!(lr.next_line().await.unwrap().as_deref(), Some("ok"));
 }
+
+#[test]
+fn connect_spec_uses_same_host_config_key_and_restricts_openai_host_fallback() {
+    assert!(crate::connect::is_openai_cloud_host("https://api.openai.com/v1"));
+    assert!(crate::connect::is_openai_cloud_host("https://api.openai.com:443/v1/responses"));
+    assert!(!crate::connect::is_openai_cloud_host("http://api.openai.com/v1"));
+    assert!(!crate::connect::is_openai_cloud_host("https://api.openai.com@evil.example/v1"));
+    assert!(!crate::connect::is_openai_cloud_host("http://192.168.1.50:8080/v1"));
+    assert!(!crate::connect::is_openai_cloud_host("http://127.0.0.2:8080/v1"));
+    assert!(!crate::connect::is_openai_cloud_host("https://proxy.example.com/v1"));
+
+    // Same configured host prefers `config.api_key` without falling back to unrelated env keys.
+    let cfg = EntropyConfig {
+        base_url: Some("https://proxy.example.com/v1".into()),
+        api_key: Some("sk-same-host".into()),
+        ..Default::default()
+    };
+    let spec = ConnectionSpec::from_cli_and_config(
+        &cfg,
+        None,
+        None,
+        Some("https://proxy.example.com/v1".into()),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(spec.api_key.as_deref(), Some("sk-same-host"));
+
+    // Different non-OpenAI custom host does NOT inherit `config.api_key` or `OPENAI_API_KEY`.
+    let other_spec = ConnectionSpec::from_cli_and_config(
+        &cfg,
+        None,
+        None,
+        Some("https://other.example.com/v1".into()),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(other_spec.api_key.is_none());
+}
+
+#[tokio::test]
+async fn headless_jsonl_emits_terminal_summary_on_early_config_error() {
+    let dir = std::env::temp_dir().join(format!("entropy-headless-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let sink = Arc::new(JsonlSink::with_writer(Box::new(SharedBuf(buf.clone()))));
+    let conn = Connection {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        api_key: String::new(),
+        model: "mock-model".into(),
+        context_window: 32_768,
+        available_models: Vec::new(),
+        source_label: "mock".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        startup_warning: None,
+    };
+    // Pass a nonexistent workspace root so `build_turn_config` -> `Workspace::new` fails early.
+    let missing_ws = dir.join("does_not_exist");
+    let store = ChatStore::at(dir.join("chats"));
+    let chat = Chat::new("p_err");
+    let res = run_headless_with_jsonl_sink(
+        missing_ws,
+        store,
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        chat,
+        "hello".into(),
+        Vec::new(),
+        Some(sink),
+        4,
+    )
+    .await;
+    assert!(res.is_err());
+
+    let raw = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["type"], "summary");
+    assert_eq!(lines[0]["ok"], false);
+    assert!(lines[0]["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

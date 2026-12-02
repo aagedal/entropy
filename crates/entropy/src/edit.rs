@@ -426,6 +426,19 @@ fn apply_indented_spans(
     let eol = if file_uses_crlf { "\r\n" } else { "\n" };
     let old_indent = common_indent(old_norm.lines());
     let new_lines: Vec<&str> = new_norm.lines().collect();
+    let new_indent = common_indent(new_lines.iter().copied());
+    // Strip `old_indent` when every non-blank replacement line shares it (preserving deliberate
+    // relative indentation increases); otherwise strip `new_indent` so replacements with smaller
+    // or different indentation are never double-indented when re-indented to `file_indent`.
+    let base_indent = if new_lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .all(|l| l.starts_with(old_indent))
+    {
+        old_indent
+    } else {
+        new_indent
+    };
     let new_has_trailing_nl = new_norm.ends_with('\n');
     let old_has_trailing_nl = old_norm.ends_with('\n');
 
@@ -433,14 +446,14 @@ fn apply_indented_spans(
     let mut cursor = 0usize;
     for m in matches {
         out.push_str(&text[cursor..m.byte_start]);
-        // Re-indent `new_norm` from `old_indent` to the file's matched common indent.
+        // Re-indent `new_norm` from `base_indent` to the file's matched common indent.
         let file_indent = m.file_indent.as_str();
         let mut rendered = Vec::with_capacity(new_lines.len());
         for line in &new_lines {
             if line.trim().is_empty() {
                 rendered.push(String::new());
             } else {
-                let dedented = strip_indent(line, old_indent);
+                let dedented = strip_indent(line, base_indent);
                 rendered.push(format!("{file_indent}{dedented}"));
             }
         }
@@ -790,5 +803,29 @@ mod tests {
         let new_u = "\nlet a = 2;";
         let out_u = apply_edit("src/lib.rs", src_u, old_u, new_u, false).unwrap();
         assert_eq!(out_u.updated, "\n  let a = 2;\n");
+    }
+
+    #[test]
+    fn indented_replacement_with_smaller_or_different_indent_is_not_double_indented() {
+        let src = "mod inner {\n    fn hello() {\n        println!(\"hi\");\n    }\n}\n";
+        // `old_string` has 8 spaces indent while `new_string` has 2 spaces indent.
+        let old = "        fn hello() {\n            println!(\"hi\");\n        }";
+        let new = "  fn hello() {\n      println!(\"bye\");\n  }";
+        let out = apply_edit("src/lib.rs", src, old, new, false).unwrap();
+        assert_eq!(out.strategy, MatchStrategy::IndentationNormalized);
+        assert_eq!(
+            out.updated,
+            "mod inner {\n    fn hello() {\n        println!(\"bye\");\n    }\n}\n"
+        );
+
+        // Tab-indented `old_string` with space-indented `new_string` against a 2-space file.
+        let src_sp = "fn outer() {\n  if cond {\n    work();\n  }\n}\n";
+        let old_tab = "\tif cond {\n\t  work();\n\t}";
+        let new_sp = "    if cond {\n      better();\n    }";
+        let out_sp = apply_edit("src/lib.rs", src_sp, old_tab, new_sp, false).unwrap();
+        assert_eq!(
+            out_sp.updated,
+            "fn outer() {\n  if cond {\n    better();\n  }\n}\n"
+        );
     }
 }

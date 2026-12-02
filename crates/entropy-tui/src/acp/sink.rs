@@ -259,7 +259,8 @@ impl EventSink for AcpEventSink {
                         req_id,
                         PendingClientRequest {
                             session_id: self.session_id.clone(),
-                            tx,
+                            tx: Some(tx),
+                            on_cancelled_result: None,
                         },
                     );
 
@@ -300,6 +301,19 @@ impl EventSink for AcpEventSink {
                 let sessions = self.sessions.clone();
                 let cancelled = self.cancelled.clone();
                 tokio::spawn(async move {
+                    let still_active = !cancelled.load(Ordering::SeqCst)
+                        && pending_client_reqs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&req_id)
+                            .is_some_and(|r| r.tx.is_some());
+                    if !still_active {
+                        pending_client_reqs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&req_id);
+                        return;
+                    }
                     if !write_json_line(&writer, &perm_req).await {
                         pending_client_reqs
                             .lock()

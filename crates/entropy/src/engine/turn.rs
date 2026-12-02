@@ -222,7 +222,14 @@ pub async fn run_turn(
         }
     }
 
-    for step in 0..cfg.max_steps {
+    const MAX_FOLLOW_UP_STEP_EXTENSIONS: usize = 8;
+    let mut next_step = 0usize;
+    let mut effective_max_steps = cfg.max_steps;
+    let mut follow_up_extensions = 0usize;
+
+    while next_step < effective_max_steps {
+        let step = next_step;
+        next_step += 1;
         if *stopped.borrow() {
             return Ok(());
         }
@@ -568,10 +575,16 @@ pub async fn run_turn(
             // Drain any steering message first, then handle single-shot mid-text truncation
             // recovery, then queued follow-ups (only when model finished tool calls).
             if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
+                if next_step >= effective_max_steps
+                    && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
+                {
+                    effective_max_steps = effective_max_steps.saturating_add(1);
+                    follow_up_extensions += 1;
+                }
                 continue;
             }
             if reply.is_truncated() && !*stopped.borrow() {
-                if !truncation_recovered && step + 1 < cfg.max_steps {
+                if !truncation_recovered && step + 1 < effective_max_steps {
                     truncation_recovered = true;
                     let mut post_active = context::active_messages_for_wire(chat, wire);
                     let mut post_est = calibrator.adjust(context::estimate_request_tokens(
@@ -670,6 +683,12 @@ pub async fn run_turn(
             }
             if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)? > 0 {
                 truncation_recovered = false;
+                if next_step >= effective_max_steps
+                    && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
+                {
+                    effective_max_steps = effective_max_steps.saturating_add(1);
+                    follow_up_extensions += 1;
+                }
                 continue;
             }
             if let Some(hooks) = &cfg.hooks
@@ -690,6 +709,12 @@ pub async fn run_turn(
             if !late_messages.is_empty() {
                 append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)?;
                 truncation_recovered = false;
+                if next_step >= effective_max_steps
+                    && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
+                {
+                    effective_max_steps = effective_max_steps.saturating_add(1);
+                    follow_up_extensions += 1;
+                }
                 continue;
             }
             let elapsed_ms = turn_started.elapsed().as_millis() as u64;
@@ -753,7 +778,9 @@ pub async fn run_turn(
                         let _ = hooks
                             .run_post_edit("edit", &pending_edited_paths, stopped.clone())
                             .await;
-                        cfg.workspace.refresh_tracked_paths(&pending_edited_paths);
+                        cfg.workspace
+                            .refresh_tracked_paths_async(&pending_edited_paths)
+                            .await;
                     }
                     let _ = cfg
                         .workspace
@@ -1051,7 +1078,9 @@ pub async fn run_turn(
                         result.push_str(&diag);
                     }
                     // Refresh tracked file stamps in case a `post-edit` auto-formatter modified disk.
-                    cfg.workspace.refresh_tracked_paths(&pending_edited_paths);
+                    cfg.workspace
+                        .refresh_tracked_paths_async(&pending_edited_paths)
+                        .await;
                 }
                 if let Some(diag) = cfg
                     .workspace
@@ -1138,7 +1167,10 @@ pub async fn run_turn(
         });
     }
 
-    bail!("The agent took {} steps without finishing; send a message to let it continue.", cfg.max_steps)
+    bail!(
+        "The agent took {} steps without finishing; send a message to let it continue.",
+        effective_max_steps
+    )
 }
 
 fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolicy {

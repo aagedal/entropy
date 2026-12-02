@@ -87,6 +87,8 @@ pub struct SubagentMeta {
     pub role: String,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<u64>,
@@ -261,6 +263,12 @@ impl ChatStore {
             return Vec::new();
         }
 
+        let prefilter_terms: Vec<&str> = terms
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !t.chars().any(|c| c == '"' || c == '\\' || c.is_control()))
+            .collect();
+
         let mut ranked: Vec<(u8, usize, u64, ChatSearchHit)> = Vec::new();
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -271,9 +279,13 @@ impl ChatStore {
                 continue;
             };
             // Fast pre-filter on raw JSON bytes before paying full `Chat` deserialization cost.
-            let raw_lower = raw.to_ascii_lowercase();
-            if !terms.iter().all(|t| raw_lower.contains(t.as_str())) {
-                continue;
+            // Skip terms containing characters that JSON escapes (`"`, `\`, or control chars) so
+            // queries like `"error"` or `src\main.rs` are never falsely dropped.
+            if !prefilter_terms.is_empty() {
+                let raw_lower = raw.to_ascii_lowercase();
+                if !prefilter_terms.iter().all(|t| raw_lower.contains(t)) {
+                    continue;
+                }
             }
             let Ok(chat) = serde_json::from_str::<Chat>(&raw) else {
                 continue;
@@ -370,7 +382,13 @@ impl ChatStore {
     }
 
     /// Lists all persisted sub-agent child transcripts belonging to `parent_chat`, oldest first.
+    ///
+    /// Streams only a lightweight header per file first (skipping `messages` without allocating
+    /// `serde_json::Value` trees or whole-file strings) so large unrelated top-level chats never
+    /// stall turn startup.
     pub fn list_children(&self, project: &str, parent_chat: &str) -> Vec<Chat> {
+        use std::io::{Seek as _, SeekFrom};
+
         let Ok(dir) = self.folder(project) else {
             return Vec::new();
         };
@@ -380,13 +398,18 @@ impl ChatStore {
             .flatten()
             .filter(|e| is_chat_json_path(&e.path()))
             .filter_map(|e| {
-                let raw = std::fs::read_to_string(e.path()).ok()?;
-                // Fast pre-filter: skip full JSON deserialization for unrelated top-level chats
-                // (which may contain multi-MB transcripts/images).
-                if !raw.contains("\"subagent\"") || !raw.contains(parent_chat) {
+                let file = std::fs::File::open(e.path()).ok()?;
+                let mut reader = std::io::BufReader::new(file);
+                let header = serde_json::from_reader::<_, ChildParentHeader>(&mut reader).ok()?;
+                let matches = header
+                    .subagent
+                    .as_ref()
+                    .is_some_and(|m| m.parent_chat == parent_chat);
+                if !matches {
                     return None;
                 }
-                serde_json::from_str::<Chat>(&raw).ok()
+                reader.seek(SeekFrom::Start(0)).ok()?;
+                serde_json::from_reader::<_, Chat>(reader).ok()
             })
             .filter(|c| {
                 c.subagent
@@ -562,6 +585,7 @@ impl Chat {
             call_id: call_id.to_string(),
             role: role.to_string(),
             model: model.to_string(),
+            mode: None,
             status: Some("running".to_string()),
             prompt_tokens: None,
             completion_tokens: None,
@@ -792,6 +816,19 @@ pub(crate) fn extract_tool_calls_from_message(msg: &Value) -> Vec<ToolCall> {
             })
         })
         .collect()
+}
+
+/// Lightweight streaming header used by [`ChatStore::list_children`] to check
+/// `subagent.parent_chat` while skipping `messages` without allocating JSON trees.
+#[derive(Deserialize)]
+struct ChildParentHeader {
+    #[serde(default)]
+    subagent: Option<SubagentParentOnly>,
+}
+
+#[derive(Deserialize)]
+struct SubagentParentOnly {
+    parent_chat: String,
 }
 
 /// Lightweight header representation used by [`ChatStore::list`] to avoid allocating full
@@ -1316,6 +1353,34 @@ mod tests {
             Some("interrupted")
         );
         assert!(reloaded.dangling_tool_calls().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn search_matches_queries_containing_json_escaped_quotes_and_backslashes() {
+        let root = std::env::temp_dir().join(format!("entropy-search-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ChatStore::in_data_dir(&root);
+
+        let mut c1 = Chat::new("proj");
+        c1.messages.push(json!({
+            "role": "user",
+            "content": r#"Inspect "error" handling in src\main.rs with regex \d+."#
+        }));
+        store.save(&mut c1).unwrap();
+
+        let quote_hits = store.search("proj", r#""error""#, 10);
+        assert_eq!(quote_hits.len(), 1);
+        assert_eq!(quote_hits[0].chat_id, c1.id);
+
+        let backslash_hits = store.search("proj", r"src\main.rs", 10);
+        assert_eq!(backslash_hits.len(), 1);
+        assert_eq!(backslash_hits[0].chat_id, c1.id);
+
+        let regex_hits = store.search("proj", r"regex \d+", 10);
+        assert_eq!(regex_hits.len(), 1);
+        assert_eq!(regex_hits[0].chat_id, c1.id);
 
         let _ = std::fs::remove_dir_all(&root);
     }

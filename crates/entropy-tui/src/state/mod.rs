@@ -31,6 +31,11 @@ use tokio::sync::mpsc;
 
 use crate::connect::{Connection, ConnectionSpec};
 
+/// Maximum number of per-turn file checkpoints kept in memory (matches persisted cap in `ChatStore`).
+pub(crate) const MAX_PERSISTED_CHECKPOINTS: usize = 50;
+/// Maximum byte length of tool output retained per sub-agent step in TUI memory.
+pub(crate) const MAX_SUBAGENT_STEP_OUTPUT_BYTES: usize = 64 * 1024;
+
 /// Layout parameters that determine how finalized transcript messages render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptLayoutKey {
@@ -137,8 +142,14 @@ pub struct PendingWorkspaceTrust {
 pub enum TuiEvent {
     Harness(HarnessEvent),
     Subagent(SubagentEvent),
-    ModelsLoaded(Result<Vec<ModelInfo>, String>),
-    Connected(Connection),
+    ModelsLoaded {
+        seq: u64,
+        result: Result<Vec<ModelInfo>, String>,
+    },
+    Connected {
+        seq: u64,
+        connection: Connection,
+    },
     SkillsLoaded(Vec<Skill>),
     GitUpdated(Option<GitSummary>),
     GitActionFinished {
@@ -164,7 +175,10 @@ pub enum TuiEvent {
         query: String,
         hits: Vec<ChatSearchHit>,
     },
-    McpReady(Arc<McpManager>),
+    McpReady {
+        seq: u64,
+        manager: Arc<McpManager>,
+    },
     Notice {
         message: String,
         is_error: bool,
@@ -173,6 +187,7 @@ pub enum TuiEvent {
         result: Result<entropy::LearnMemoryResult, String>,
     },
     CompactFinished {
+        seq: u64,
         chat_id: String,
         result: Result<Option<String>, String>,
     },
@@ -624,6 +639,7 @@ pub struct AppState {
 
     pub composer: Composer,
     pub slash_selected: usize,
+    pub slash_navigated: bool,
     pub slash_dismissed: bool,
     pub at_selected: usize,
     pub at_dismissed: bool,
@@ -635,6 +651,12 @@ pub struct AppState {
     pub emitted_message_count: usize,
     pub transcript_cache: RefCell<TranscriptCache>,
     pub search_seq: u64,
+    pub connect_seq: u64,
+    pub models_seq: u64,
+    pub mcp_seq: u64,
+    pub compact_seq: u64,
+    /// When true, the next matching `TuiEvent::Connected` will pin the resolved connection to `.entropy/config.toml`.
+    pub pin_after_connect: bool,
     pub scroll_from_bottom: usize,
     pub max_scroll: Cell<usize>,
     pub overlay_max_scroll: Cell<usize>,
@@ -738,6 +760,7 @@ impl AppState {
             lsp_manager,
             composer: Composer::default(),
             slash_selected: 0,
+            slash_navigated: false,
             slash_dismissed: false,
             at_selected: 0,
             at_dismissed: false,
@@ -749,6 +772,11 @@ impl AppState {
             emitted_message_count: 0,
             transcript_cache: RefCell::new(TranscriptCache::default()),
             search_seq: 0,
+            connect_seq: 0,
+            models_seq: 0,
+            mcp_seq: 0,
+            compact_seq: 0,
+            pin_after_connect: false,
             scroll_from_bottom: 0,
             max_scroll: Cell::new(0),
             overlay_max_scroll: Cell::new(0),
@@ -1049,6 +1077,10 @@ impl AppState {
             .store
             .reconcile_orphaned_subagents(&self.project_id, &self.chat.id);
         self.checkpoints = self.store.load_checkpoints(&self.project_id, &self.chat.id);
+        if self.checkpoints.len() > MAX_PERSISTED_CHECKPOINTS {
+            let excess = self.checkpoints.len() - MAX_PERSISTED_CHECKPOINTS;
+            self.checkpoints.drain(..excess);
+        }
         self.redo_checkpoints.clear();
         self.load_persisted_subagents();
 
@@ -1102,6 +1134,7 @@ impl AppState {
     pub fn on_composer_edited(&mut self) {
         self.slash_dismissed = false;
         self.slash_selected = 0;
+        self.slash_navigated = false;
         self.at_dismissed = false;
         self.at_selected = 0;
     }
@@ -1194,6 +1227,7 @@ impl AppState {
         self.last_turn_metrics = None;
         self.session_metrics = TurnMetrics::default();
         self.session_turns = 0;
+        self.compact_seq = self.compact_seq.wrapping_add(1);
         self.busy = false;
         self.scroll_to_bottom();
         self.push_notice("Started a fresh session.", false);
@@ -1332,7 +1366,9 @@ impl AppState {
                         removed_files += rep.removed.len();
                     }
                     Err(e) => {
+                        self.checkpoints.push(ckpt);
                         restore_warnings.push(format!("Checkpoint restore warning: {e:#}"));
+                        break;
                     }
                 }
             }
@@ -1341,6 +1377,14 @@ impl AppState {
             self.chat.prune_state = Default::default();
             self.redo_checkpoints.clear();
             self.sessions.file_tracker().clear();
+            self.active_subagents.clear();
+            self.subagent_order.clear();
+            self.usage_used = 0;
+            self.usage_cached = 0;
+            self.usage_cache_write = 0;
+            self.last_turn_metrics = None;
+            self.session_metrics = TurnMetrics::default();
+            self.session_turns = 0;
             self.emitted_message_count = self.emitted_message_count.min(msg_idx);
             if let Some(comp) = &self.chat.compaction
                 && comp.before_index > msg_idx
@@ -1373,6 +1417,12 @@ impl AppState {
                     self.sessions.file_tracker().clear();
                     self.active_subagents.clear();
                     self.subagent_order.clear();
+                    self.usage_used = 0;
+                    self.usage_cached = 0;
+                    self.usage_cache_write = 0;
+                    self.last_turn_metrics = None;
+                    self.session_metrics = TurnMetrics::default();
+                    self.session_turns = 0;
                     self.emitted_message_count = 0;
                     self.push_notice(
                         format!("Forked from turn before message #{msg_idx} into \"{}\".", self.chat.title),
@@ -1418,6 +1468,12 @@ impl AppState {
                 if !report.removed.is_empty() {
                     parts.push(format!("removed {} created file(s)", report.removed.len()));
                 }
+                if !report.skipped_oversized.is_empty() {
+                    parts.push(format!(
+                        "skipped {} oversized file(s) (>4 MiB)",
+                        report.skipped_oversized.len()
+                    ));
+                }
                 let detail = if parts.is_empty() {
                     "no changes".to_string()
                 } else {
@@ -1428,7 +1484,7 @@ impl AppState {
                         "Undid turn \"{}\": {detail}. (Run `/redo` to re-apply.)",
                         truncate_inline(&ckpt.label, 48)
                     ),
-                    false,
+                    !report.skipped_oversized.is_empty(),
                 );
                 true
             }
@@ -1454,6 +1510,10 @@ impl AppState {
         match redo.restore_with_redo_in(&allowed_roots) {
             Ok((report, undo_ckpt)) => {
                 self.checkpoints.push(undo_ckpt);
+                if self.checkpoints.len() > MAX_PERSISTED_CHECKPOINTS {
+                    let excess = self.checkpoints.len() - MAX_PERSISTED_CHECKPOINTS;
+                    self.checkpoints.drain(..excess);
+                }
                 let _ = self
                     .store
                     .save_checkpoints(&self.project_id, &self.chat.id, &self.checkpoints);
@@ -1689,6 +1749,7 @@ impl AppState {
                     self.sessions.stop(&self.chat.id);
                 }
                 self.active_turn_id = self.active_turn_id.wrapping_add(1);
+                self.compact_seq = self.compact_seq.wrapping_add(1);
                 self.chat = loaded;
                 self.invalidate_transcript_cache();
                 self.notices.clear();
@@ -1819,7 +1880,7 @@ fn extract_subagent_steps_from_chat(child: &Chat) -> (String, Vec<SubagentStep>,
                         "done"
                     }
                     .into();
-                    step.output = content.to_string();
+                    step.output = entropy::clip(content, MAX_SUBAGENT_STEP_OUTPUT_BYTES);
                 }
             }
             _ => {}
