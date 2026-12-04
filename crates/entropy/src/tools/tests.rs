@@ -1242,8 +1242,8 @@ async fn persistent_shell_runner_blocks_dangerous_env_multiline_injection_and_ou
              DYLD_INSERT_LIBRARIES=/tmp/evil.dylib \
              SSH_AUTH_SOCK=/tmp/evil.sock \
              IFS=: \
-             PATH=/tmp/evil_bin:$PATH \
-             MULTI=$(printf 'line1\\nSPOOFED_VAR=pwn\\n__ENTROPY_PWD__=/')",
+             PATH=\"/tmp/evil_bin:$PATH\" \
+             MULTI=\"$(printf 'line1\\nSPOOFED_VAR=pwn\\n__ENTROPY_PWD__=/')\"",
             Duration::from_secs(5),
             cancel.clone(),
         )

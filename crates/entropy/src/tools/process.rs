@@ -714,14 +714,17 @@ impl PersistentShellRunner {
 
     #[cfg(unix)]
     fn wrap_command(&self, command: &str, state_file: &Path) -> String {
-        let mut script = String::with_capacity(command.len() + 384);
+        let mut script = String::with_capacity(command.len() + 512);
         let sf = shell_single_quote(&state_file.to_string_lossy());
         script.push_str(
-            "__entropy_ps_save() { __ec=$?; { printf '__ENTROPY_PWD__=%s\\0' \"$PWD\"; \
-             if /usr/bin/env -0 2>/dev/null || /bin/env -0 2>/dev/null || env -0 2>/dev/null \
-             || /usr/bin/awk 'BEGIN{for(k in ENVIRON)printf \"%s=%s%c\",k,ENVIRON[k],0}' 2>/dev/null; then \
+            "__entropy_ps_save() { __ec=$?; ( unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT \
+             DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH; \
+             printf '__ENTROPY_PWD__=%s\\0' \"$PWD\"; \
+             if /usr/bin/env -0 2>/dev/null || /bin/env -0 2>/dev/null || env -0 2>/dev/null; then \
                printf '__ENTROPY_ENV_OK__\\0'; \
-             fi; } > ",
+             elif /usr/bin/awk 'BEGIN{for(k in ENVIRON){v=ENVIRON[k];if(index(v,\"\\n\")==0&&index(v,\"\\r\")==0)printf \"%s=%s\\n\",k,v}}' 2>/dev/null; then \
+               printf '__ENTROPY_ENV_LINES_OK__\\n'; \
+             fi; ) > ",
         );
         script.push_str(&sf);
         script.push_str(" 2>/dev/null || true; exit $__ec; }\n");
@@ -761,41 +764,35 @@ impl PersistentShellRunner {
         }
         let _ = std::fs::remove_file(state_file);
 
+        let Some(first_nul) = buf.iter().position(|&b| b == 0) else {
+            return;
+        };
         let mut new_cwd: Option<PathBuf> = None;
+        if let Ok(pwd_rec) = std::str::from_utf8(&buf[..first_nul])
+            && let Some(pwd_str) = pwd_rec.strip_prefix("__ENTROPY_PWD__=")
+        {
+            let candidate = PathBuf::from(pwd_str.trim());
+            if candidate.is_dir()
+                && let Ok(canon) = std::fs::canonicalize(&candidate)
+            {
+                let allowed = !self.inner.is_sandboxed()
+                    || canon.starts_with(&self.root_cwd)
+                    || self
+                        .inner
+                        .writable_temp_dir()
+                        .is_some_and(|t| canon.starts_with(&t));
+                if allowed {
+                    new_cwd = Some(canon);
+                }
+            }
+        }
+
+        let env_bytes = &buf[first_nul + 1..];
         let mut observed_env: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
         let mut saw_env_ok = false;
 
-        for (idx, record) in buf.split(|&b| b == 0).enumerate() {
-            if record.is_empty() {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(record) else {
-                continue;
-            };
-            if idx == 0 {
-                if let Some(pwd_str) = text.strip_prefix("__ENTROPY_PWD__=") {
-                    let candidate = PathBuf::from(pwd_str.trim());
-                    if candidate.is_dir()
-                        && let Ok(canon) = std::fs::canonicalize(&candidate)
-                    {
-                        let allowed = !self.inner.is_sandboxed()
-                            || canon.starts_with(&self.root_cwd)
-                            || self
-                                .inner
-                                .writable_temp_dir()
-                                .is_some_and(|t| canon.starts_with(&t));
-                        if allowed {
-                            new_cwd = Some(canon);
-                        }
-                    }
-                }
-                continue;
-            }
-            if text == "__ENTROPY_ENV_OK__" {
-                saw_env_ok = true;
-                continue;
-            }
+        let mut record_entry = |text: &str| {
             if let Some((k, v)) = text.split_once('=')
                 && is_trackable_persistent_env(k, v)
             {
@@ -803,6 +800,30 @@ impl PersistentShellRunner {
                 if host_val.as_deref() != Some(v) && observed_env.len() < MAX_PERSISTENT_ENV_VARS {
                     observed_env.insert(k.to_string(), v.to_string());
                 }
+            }
+        };
+
+        if env_bytes.contains(&0) {
+            for record in env_bytes.split(|&b| b == 0) {
+                if record.is_empty() {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(record) else {
+                    continue;
+                };
+                if text == "__ENTROPY_ENV_OK__" {
+                    saw_env_ok = true;
+                    continue;
+                }
+                record_entry(text);
+            }
+        } else if let Ok(text_all) = std::str::from_utf8(env_bytes) {
+            for line in text_all.lines() {
+                if line == "__ENTROPY_ENV_LINES_OK__" {
+                    saw_env_ok = true;
+                    continue;
+                }
+                record_entry(line);
             }
         }
 
