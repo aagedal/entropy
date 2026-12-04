@@ -1131,3 +1131,380 @@ fn gemini_sse_preserves_first_function_call_thought_signature_across_multiple_ca
         "first functionCall thoughtSignature must not be overwritten by later functionCalls"
     );
 }
+
+#[test]
+fn repetition_detector_catches_repeated_lines_and_cycles_without_false_positives() {
+    // 1. Consecutive identical lines preserve non-degenerate prefix + first copy.
+    let mut det = RepetitionDetector::new(RepetitionChannel::Content);
+    let prefix = "Here is the analysis of the parser bug:\nThe offset is off by one.\n";
+    let loop_line = "Wait, let me double check the parser implementation again.\n";
+    let mut buf = String::from(prefix);
+    let mut hit = None;
+    for _ in 0..8 {
+        buf.push_str(loop_line);
+        if let Some(abort) = det.check(&buf) {
+            hit = Some(abort);
+            break;
+        }
+    }
+    let abort = hit.expect("expected consecutive repeated-line abort");
+    assert_eq!(abort.channel, RepetitionChannel::Content);
+    assert_eq!(abort.kind, RepetitionKind::RepeatedLines);
+    let preserved = buf[..abort.truncate_at_byte].trim_end();
+    assert!(preserved.starts_with("Here is the analysis"));
+    assert_eq!(
+        preserved.matches("double check the parser implementation").count(),
+        1,
+        "expected exactly 1 clean copy preserved, got: {preserved:?}"
+    );
+
+    // 2. Two-line alternating cycle (A/B/A/B...) is caught cleanly.
+    let mut cyc = RepetitionDetector::new(RepetitionChannel::Reasoning);
+    let mut cbuf = String::from("Starting plan:\n");
+    let mut cyc_hit = None;
+    for _ in 0..10 {
+        cbuf.push_str("Step A: inspect src/engine/turn.rs for edge cases.\n");
+        cbuf.push_str("Step B: verify the context budget invariants carefully.\n");
+        if let Some(abort) = cyc.check(&cbuf) {
+            cyc_hit = Some(abort);
+            break;
+        }
+    }
+    let cyc_abort = cyc_hit.expect("expected cyclic repeated-line abort");
+    assert_eq!(cyc_abort.channel, RepetitionChannel::Reasoning);
+    assert_eq!(cyc_abort.kind, RepetitionKind::RepeatedLines);
+
+    // 3. Benign code with repeated short lines, code fences, markdown tables, and repeated
+    //    `#[derive(...)]` attributes across distinct structs must NEVER trigger.
+    let mut safe = RepetitionDetector::new(RepetitionChannel::Content);
+    let mut benign = String::from("```rust\n");
+    for i in 0..7 {
+        benign.push_str("#[derive(Debug, Clone, PartialEq, Eq)]\n");
+        benign.push_str(&format!("pub struct ConfigSection{i} {{\n"));
+        benign.push_str(&format!("    pub field_alpha_{i}: String,\n"));
+        benign.push_str(&format!("    pub field_beta_{i}: usize,\n"));
+        benign.push_str(&format!("    pub field_gamma_{i}: bool,\n"));
+        benign.push_str("}\n\n");
+        assert!(safe.check(&benign).is_none(), "false positive on struct {i}");
+    }
+    benign.push_str("```\n\n| Name | Status | Value |\n| --- | --- | --- |\n");
+    for _ in 0..10 {
+        benign.push_str("| identical_table_cell | passing_check | 100 |\n");
+        assert!(safe.check(&benign).is_none(), "false positive on markdown table");
+    }
+    for _ in 0..10 {
+        benign.push_str("    return Ok(());\n");
+        benign.push_str("}\n");
+        assert!(safe.check(&benign).is_none(), "false positive on short code lines");
+    }
+}
+
+#[test]
+fn repetition_detector_catches_single_line_sliding_window_dominance_with_utf8() {
+    let mut det = RepetitionDetector::new(RepetitionChannel::Content);
+    let prefix = "Summary — café analysis complete. ";
+    // 47-char phrase (not a divisor of 60!) with multi-byte UTF-8 em-dash, repeated with no newlines.
+    let phrase = "Let me re-verify the résumé token offset — ok! ";
+    let mut buf = String::from(prefix);
+    let mut hit = None;
+    for _ in 0..30 {
+        buf.push_str(phrase);
+        if let Some(abort) = det.check(&buf) {
+            hit = Some(abort);
+            break;
+        }
+    }
+    let abort = hit.expect("expected sliding-window dominance abort");
+    assert_eq!(abort.kind, RepetitionKind::SlidingWindow);
+
+    let mut reply = StreamReply {
+        content: buf,
+        ..Default::default()
+    };
+    let mut calls = vec![ToolCall {
+        id: "partial_1".into(),
+        name: "edit".into(),
+        arguments: "{\"path\":\"a.rs\"".into(),
+    }];
+    apply_repetition_abort(&mut reply, &mut calls, abort);
+    assert!(reply.is_repetition_aborted());
+    assert_eq!(reply.stop_reason, Some(StopReason::RepetitionLoop));
+    assert!(calls.is_empty() && reply.calls.is_empty());
+    assert!(reply.content.starts_with("Summary — café analysis complete."));
+    assert!(reply.content.len() < 300, "degenerate tail must be truncated: {}", reply.content);
+
+    // Diverse single-paragraph prose (~2,000 chars) must NOT false-positive.
+    let mut prose_det = RepetitionDetector::new(RepetitionChannel::Content);
+    let mut prose = String::new();
+    for i in 0..40 {
+        prose.push_str(&format!(
+            "Sentence number {i} discusses subsystem module_{i} with unique metric {} and invariant_{i}. ",
+            i * 17 + 3
+        ));
+        assert!(prose_det.check(&prose).is_none(), "false positive on diverse prose at {i}");
+    }
+}
+
+#[tokio::test]
+async fn stream_chat_aborts_degenerate_loop_early_and_drops_partial_tool_calls() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let chunks_sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let chunks_sent_srv = chunks_sent.clone();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = sock
+                .write_all(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"Initial clean answer.\\n\",\"tool_calls\":[{\"index\":0,\"id\":\"bad_1\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"\"}}]}}]}\n\n",
+                )
+                .await;
+            for _ in 0..200 {
+                let ev = "data: {\"choices\":[{\"delta\":{\"content\":\"Looping endlessly on the exact same degenerate sentence over and over.\\n\"}}]}\n\n";
+                if sock.write_all(ev.as_bytes()).await.is_err() {
+                    break;
+                }
+                chunks_sent_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    });
+
+    let client = http_client();
+    let endpoint = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "local-moe",
+        32_768,
+    );
+    let reply = stream_chat_with_options(
+        &client,
+        &endpoint,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Duration::from_millis(20),
+        StreamOptions {
+            max_retries: 0,
+            base_backoff: Duration::from_millis(10),
+            idle_timeout: Duration::from_secs(5),
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(reply.is_repetition_aborted());
+    assert_eq!(reply.stop_reason, Some(StopReason::RepetitionLoop));
+    assert!(reply.calls.is_empty(), "partial tool calls must be dropped on abort");
+    assert!(reply.content.starts_with("Initial clean answer."));
+    assert!(
+        chunks_sent.load(std::sync::atomic::Ordering::SeqCst) < 50,
+        "stream should have been aborted well before 200 chunks"
+    );
+}
+
+#[test]
+fn window_aware_thinking_budget_reserves_answer_headroom() {
+    // Headroom rule: >= max(25%, 1,024).
+    assert_eq!(answer_headroom_tokens(2_048), 1_024);
+    assert_eq!(answer_headroom_tokens(4_096), 1_024);
+    assert_eq!(answer_headroom_tokens(8_192), 2_048);
+    assert_eq!(answer_headroom_tokens(16_384), 4_096);
+
+    // Tight max_tokens clamps High budget so >= 25% / 1,024 stays for answer.
+    assert_eq!(
+        compute_thinking_budget(ReasoningEffort::High, 4_096, None, 1_024, 16_384),
+        Some(3_072)
+    );
+    // Too small to fit min_budget (1,024) + headroom (1,024) -> None.
+    assert_eq!(
+        compute_thinking_budget(ReasoningEffort::High, 1_500, None, 1_024, 16_384),
+        None
+    );
+
+    // Anthropic window-aware clamping when remaining context is tight (12,000 tokens left):
+    let anth = build_anthropic_request_for_window(
+        "claude-sonnet-4-5",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        true,
+        8_192,
+        ReasoningEffort::High,
+        Some(12_000),
+    );
+    let max_tok = anth["max_tokens"].as_u64().unwrap();
+    let think_budget = anth["thinking"]["budget_tokens"].as_u64().unwrap();
+    assert!(max_tok <= 12_000);
+    assert!(
+        max_tok - think_budget >= (max_tok / 4).max(1_024),
+        "expected >=25% headroom, got max={max_tok}, budget={think_budget}"
+    );
+
+    // Gemini clamps thinkingBudget below maxOutputTokens with >= max(25%, 1,024) headroom.
+    let gem = build_gemini_request_with_effort(
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Some(4_096),
+        None,
+        ReasoningEffort::High,
+    );
+    let gem_budget = gem["generationConfig"]["thinkingConfig"]["thinkingBudget"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(gem_budget, 3_072);
+
+    // OpenAI Completions tempers High -> Low when remaining window is small, and Off when critical.
+    let oai_low = build_stream_request_for_window(
+        WireProtocol::OpenAiCompletions,
+        "qwen4-35b",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        ReasoningEffort::High,
+        Some(2_048),
+    );
+    assert_eq!(oai_low["reasoning_effort"], "low");
+
+    let oai_off = build_stream_request_for_window(
+        WireProtocol::OpenAiCompletions,
+        "qwen4-35b",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        ReasoningEffort::High,
+        Some(1_200),
+    );
+    assert_eq!(oai_off["reasoning_effort"], "none");
+    assert_eq!(oai_off["chat_template_kwargs"]["enable_thinking"], false);
+}
+
+#[test]
+fn inline_think_normalization_handles_closed_and_unclosed_thoughts() {
+    let mut closed = StreamReply {
+        content: "<think>Check <tool_call>{\"name\":\"read\"}</tool_call> first.</think>\nAll good.".into(),
+        ..Default::default()
+    };
+    crate::engine::normalize_inline_thinking(&mut closed);
+    assert_eq!(closed.content, "All good.");
+    assert!(closed.reasoning.contains("Check <tool_call>"));
+    assert!(!closed.cut_mid_thought);
+    assert!(!closed.is_cut_mid_thought());
+
+    let mut unclosed = StreamReply {
+        content: "<think>\nAnalyzing the root cause in src/main.rs...".into(),
+        stop_reason: Some(StopReason::Length),
+        ..Default::default()
+    };
+    crate::engine::normalize_inline_thinking(&mut unclosed);
+    assert!(unclosed.content.is_empty());
+    assert!(unclosed.reasoning.contains("Analyzing the root cause"));
+    assert!(unclosed.cut_mid_thought);
+    assert!(unclosed.is_cut_mid_thought());
+}
+
+#[test]
+fn schema_aware_tool_argument_repair_handles_delimiters_primitives_and_bare_strings() {
+    let read_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "offset": { "type": "integer" },
+            "limit": { "type": "integer" },
+            "outline": { "type": "boolean" },
+            "ratio": { "type": "number" }
+        },
+        "required": ["path"]
+    });
+    let edit_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" },
+                        "replace_all": { "type": "boolean" }
+                    },
+                    "required": ["old_string", "new_string"]
+                }
+            }
+        },
+        "required": ["path"]
+    });
+    let write_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "content": { "type": "string" }
+        },
+        "required": ["path", "content"]
+    });
+    let bash_schema = json!({
+        "type": "object",
+        "properties": {
+            "command": { "type": "string" },
+            "timeout": { "type": "integer" },
+            "background": { "type": "boolean" }
+        },
+        "required": []
+    });
+
+    // 1. Nested unclosed brackets/braces + trailing comma + nested boolean coercion.
+    let nested_raw = r#"{"path":"src/lib.rs","edits":[{"old_string":"a","new_string":"b","replace_all":"true",}"#;
+    let repaired = repair_tool_arguments_with_schema(nested_raw, Some(&edit_schema));
+    let parsed: Value = serde_json::from_str(&repaired).unwrap();
+    assert_eq!(parsed["path"], "src/lib.rs");
+    assert_eq!(parsed["edits"][0]["replace_all"], true);
+
+    // 2. Double-encoded JSON string + stringified int/float/bool coercion.
+    let double_raw = r#""{\"path\":\"42\",\"offset\":\"10\",\"limit\":\"250\",\"outline\":\"FALSE\",\"ratio\":\"0.75\"}""#;
+    let repaired = repair_tool_arguments_with_schema(double_raw, Some(&read_schema));
+    let parsed: Value = serde_json::from_str(&repaired).unwrap();
+    // `path` expects string -> MUST stay string "42", NOT number!
+    assert_eq!(parsed["path"], "42");
+    assert_eq!(parsed["offset"], 10);
+    assert_eq!(parsed["limit"], 250);
+    assert_eq!(parsed["outline"], false);
+    assert_eq!(parsed["ratio"], 0.75);
+
+    // 3. Invalid stringified primitive is NOT coerced into bogus values.
+    let bad_prim = r#"{"path":"a.rs","offset":"3.5","outline":"maybe"}"#;
+    let repaired = repair_tool_arguments_with_schema(bad_prim, Some(&read_schema));
+    let parsed: Value = serde_json::from_str(&repaired).unwrap();
+    assert_eq!(parsed["offset"], "3.5");
+    assert_eq!(parsed["outline"], "maybe");
+
+    // 4. Bare JSON string coerced ONLY for single-required-string-parameter tools.
+    let bare_read = repair_tool_arguments_with_schema(r#""src/main.rs""#, Some(&read_schema));
+    let parsed: Value = serde_json::from_str(&bare_read).unwrap();
+    assert_eq!(parsed, json!({ "path": "src/main.rs" }));
+
+    // Multi-required (`write`) and zero-required (`bash`) MUST NOT coerce bare strings.
+    assert_eq!(
+        repair_tool_arguments_with_schema(r#""src/main.rs""#, Some(&write_schema)),
+        r#""src/main.rs""#
+    );
+    assert_eq!(
+        repair_tool_arguments_with_schema(r#""ls -la""#, Some(&bash_schema)),
+        r#""ls -la""#
+    );
+    // Broken JSON object inside a JSON string MUST NOT be coerced as a literal path.
+    let broken_wrapped = r#""{\"path\":\"unterminated""#;
+    assert_eq!(
+        repair_tool_arguments_with_schema(broken_wrapped, Some(&read_schema)),
+        broken_wrapped
+    );
+}

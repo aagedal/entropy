@@ -34,6 +34,30 @@ pub fn build_gemini_request_with_effort(
     temperature: Option<f32>,
     reasoning_effort: ReasoningEffort,
 ) -> Value {
+    build_gemini_request_for_window(
+        system_prompt,
+        messages,
+        tools,
+        max_output_tokens,
+        temperature,
+        reasoning_effort,
+        None,
+    )
+}
+
+/// Window-aware variant of [`build_gemini_request_with_effort`] that dynamically clamps
+/// `thinkingBudget` against `max_output_tokens` and `remaining_window` so at least
+/// `max(25%, 1,024)` tokens remain reserved for the final answer / tool call.
+#[allow(clippy::too_many_arguments)]
+pub fn build_gemini_request_for_window(
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_output_tokens: Option<u32>,
+    temperature: Option<f32>,
+    reasoning_effort: ReasoningEffort,
+    remaining_window: Option<u64>,
+) -> Value {
     // Track `tool_call_id -> tool_name` incrementally as we walk turns so even legacy transcripts
     // with reused call IDs (e.g. `gemini_call_0` in multiple turns) match their own preceding
     // assistant turn's tool name.
@@ -211,23 +235,30 @@ pub fn build_gemini_request_with_effort(
         ReasoningEffort::Off => {
             gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingBudget": 0 }));
         }
-        ReasoningEffort::Low => {
-            gen_cfg.insert(
-                "thinkingConfig".into(),
-                json!({ "thinkingBudget": 2_048, "includeThoughts": true }),
-            );
-        }
-        ReasoningEffort::Medium => {
-            gen_cfg.insert(
-                "thinkingConfig".into(),
-                json!({ "thinkingBudget": 8_192, "includeThoughts": true }),
-            );
-        }
-        ReasoningEffort::High => {
-            gen_cfg.insert(
-                "thinkingConfig".into(),
-                json!({ "thinkingBudget": 24_576, "includeThoughts": true }),
-            );
+        ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
+            let budget = if max_output_tokens.is_some() || remaining_window.is_some() {
+                let output_cap = max_output_tokens.unwrap_or(32_768);
+                super::compute_thinking_budget(
+                    reasoning_effort,
+                    output_cap,
+                    remaining_window,
+                    512,
+                    24_576,
+                )
+            } else {
+                Some(match reasoning_effort {
+                    ReasoningEffort::Low => 2_048,
+                    ReasoningEffort::Medium => 8_192,
+                    ReasoningEffort::High => 24_576,
+                    _ => unreachable!(),
+                })
+            };
+            if let Some(thinking_budget) = budget {
+                gen_cfg.insert(
+                    "thinkingConfig".into(),
+                    json!({ "thinkingBudget": thinking_budget, "includeThoughts": true }),
+                );
+            }
         }
     }
     if !gen_cfg.is_empty() {

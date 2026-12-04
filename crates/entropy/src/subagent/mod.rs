@@ -712,7 +712,24 @@ pub async fn run_subagent_loop_with_capabilities(
 
             if reply.calls.is_empty() {
                 let trimmed = reply.content.trim();
-                if reply.is_truncated() && trimmed.is_empty() {
+                if let Some(abort) = &reply.repetition_abort {
+                    let base = if trimmed.is_empty() {
+                        format!(
+                            "Sub-agent stopped early after a degenerate repetition loop ({}).",
+                            abort.summary()
+                        )
+                    } else {
+                        format!(
+                            "{trimmed}\n\n[Note: sub-agent stopped early after a degenerate repetition loop ({}).]",
+                            abort.summary()
+                        )
+                    };
+                    let (final_text, patch) =
+                        finalize_worktree_summary(base, worktree.as_ref(), &req.id).await;
+                    saved_patch_path = patch;
+                    return Ok(SubagentOutcome::Completed(final_text));
+                }
+                if (reply.is_truncated() || reply.is_cut_mid_thought()) && trimmed.is_empty() {
                     if !truncation_retried
                         && step + 1 < max_steps
                         && !*parent_cancel.borrow()

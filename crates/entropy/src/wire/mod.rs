@@ -18,16 +18,27 @@
 mod anthropic;
 mod gemini;
 mod repair;
+mod repetition;
 mod responses;
 #[cfg(test)]
 mod tests;
 
 pub use anthropic::{
-    AnthropicStreamState, build_anthropic_request, build_anthropic_request_with_effort,
-    consume_anthropic_sse,
+    AnthropicStreamState, build_anthropic_request, build_anthropic_request_for_window,
+    build_anthropic_request_with_effort, consume_anthropic_sse,
 };
-pub use gemini::{build_gemini_request, build_gemini_request_with_effort, consume_gemini_sse};
-pub use repair::{extract_text_tool_calls, repair_tool_arguments};
+pub use gemini::{
+    build_gemini_request, build_gemini_request_for_window, build_gemini_request_with_effort,
+    consume_gemini_sse,
+};
+pub use repair::{
+    extract_text_tool_calls, find_tool_parameters_schema, repair_tool_arguments,
+    repair_tool_arguments_with_schema,
+};
+pub use repetition::{
+    RepetitionAbort, RepetitionChannel, RepetitionDetector, RepetitionKind, StreamRepetitionGuard,
+    apply_repetition_abort,
+};
 pub use responses::{
     ResponsesStreamState, build_responses_request, build_responses_request_with_effort,
     consume_responses_sse,
@@ -47,7 +58,48 @@ use crate::models::{ReasoningEffort, WireProtocol, is_local_url};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 8_192;
+/// Minimum tokens reserved for the final answer / tool call when passing explicit thinking budgets.
+pub const MIN_ANSWER_HEADROOM_TOKENS: u32 = 1_024;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Returns the minimum output tokens reserved for the final answer/tool call given `max_tokens`:
+/// at least 25% of `max_tokens` or [`MIN_ANSWER_HEADROOM_TOKENS`] (1,024), whichever is larger
+/// (capped at `max_tokens`).
+pub fn answer_headroom_tokens(max_tokens: u32) -> u32 {
+    (max_tokens / 4)
+        .max(MIN_ANSWER_HEADROOM_TOKENS)
+        .min(max_tokens)
+}
+
+/// Computes a window-aware thinking token budget for `effort`, `max_tokens`, and optional
+/// `remaining_window` (remaining tokens in the model's context window after the prompt).
+///
+/// Always reserves at least `max(25%, 1,024)` tokens of the effective output budget for the
+/// final answer/tool call. Returns `None` when `effort` is `Auto`/`Off` or when the remaining
+/// budget after answer headroom falls below `min_budget`.
+pub fn compute_thinking_budget(
+    effort: ReasoningEffort,
+    max_tokens: u32,
+    remaining_window: Option<u64>,
+    min_budget: u32,
+    high_cap: u32,
+) -> Option<u32> {
+    let desired = match effort {
+        ReasoningEffort::Auto | ReasoningEffort::Off => return None,
+        ReasoningEffort::Low => 2_048,
+        ReasoningEffort::Medium => 8_192,
+        ReasoningEffort::High => high_cap,
+    };
+    let effective_out = remaining_window.map_or(max_tokens, |rem| {
+        max_tokens.min(rem.min(u32::MAX as u64) as u32)
+    });
+    let headroom = answer_headroom_tokens(effective_out);
+    let max_thinking = effective_out.saturating_sub(headroom);
+    if max_thinking < min_budget {
+        return None;
+    }
+    Some(desired.min(max_thinking))
+}
 const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 /// Default maximum time to wait for the next SSE chunk before treating a stream as stalled.
 /// Generous enough for slow local prompt prefill (32k+ tokens on CPU/GPU) while preventing infinite hangs.
@@ -321,13 +373,21 @@ pub async fn stream_chat_with_cache(
     on_retry: Option<RetryCallback<'_>>,
 ) -> anyhow::Result<StreamReply> {
     let wire = endpoint.wire_protocol();
-    let mut body = build_stream_request_with_effort(
+    let remaining_window = if endpoint.context_window > 0 {
+        let sys_val = json!({ "role": "system", "content": system_prompt });
+        let est_prompt = crate::context::estimate_request_tokens(&sys_val, messages, tools);
+        Some(endpoint.context_window.saturating_sub(est_prompt))
+    } else {
+        None
+    };
+    let mut body = build_stream_request_for_window(
         wire,
         &endpoint.model,
         system_prompt,
         messages,
         tools,
         endpoint.reasoning_effort,
+        remaining_window,
     );
     // `chat_template_kwargs` is a local-server extension (llama.cpp / vLLM / SGLang); strict cloud
     // OpenAI-compatible APIs reject unknown top-level parameters (and `"reasoning_effort": "none"`)
@@ -350,6 +410,7 @@ pub async fn stream_chat_with_cache(
     let mut openai_state = crate::engine::sse::OpenAiStreamState::default();
     let mut anthropic_state = AnthropicStreamState::default();
     let mut responses_state = ResponsesStreamState::default();
+    let mut repetition_guard = StreamRepetitionGuard::new();
     let mut buffer: Vec<u8> = Vec::new();
     let mut saw_sse_event = false;
     let mut raw_non_sse: Vec<u8> = Vec::new();
@@ -357,7 +418,7 @@ pub async fn stream_chat_with_cache(
     let mut last = Instant::now();
     let mut stream = response.bytes_stream();
 
-    loop {
+    'stream_loop: loop {
         let next = tokio::time::timeout(options.idle_timeout, stream.next())
             .await
             .map_err(|_| {
@@ -418,6 +479,13 @@ pub async fn stream_chat_with_cache(
             }
             consumed = end;
             scan_from = end;
+            if let Some(abort) = repetition_guard.check(&reply.content, &reply.reasoning) {
+                apply_repetition_abort(&mut reply, &mut calls, abort);
+                if let Some(cb) = on_delta.as_deref_mut() {
+                    cb(&reply.content, &reply.reasoning);
+                }
+                break 'stream_loop;
+            }
         }
         if consumed > 0 {
             buffer.drain(..consumed);
@@ -429,7 +497,7 @@ pub async fn stream_chat_with_cache(
             last = Instant::now();
         }
     }
-    if !buffer.is_empty() {
+    if !reply.is_repetition_aborted() && !buffer.is_empty() {
         if !saw_sse_event {
             if has_sse_field_line(&buffer) {
                 saw_sse_event = true;
@@ -457,6 +525,12 @@ pub async fn stream_chat_with_cache(
                 consume_gemini_sse(&buffer, &mut reply, &mut calls)?;
             }
         }
+        if let Some(abort) = repetition_guard.check(&reply.content, &reply.reasoning) {
+            apply_repetition_abort(&mut reply, &mut calls, abort);
+            if let Some(cb) = on_delta {
+                cb(&reply.content, &reply.reasoning);
+            }
+        }
     }
     // Surface HTTP 200 non-SSE JSON error bodies (e.g. gateways returning `{"error": ...}` or
     // `{"error": ...}\n\n` without `data:`/`event:` prefixes) instead of silently succeeding with
@@ -475,6 +549,16 @@ pub async fn stream_chat_with_cache(
             .unwrap_or_else(|| err.to_string());
         bail!("the model server said: {msg}");
     }
+    if reply.is_repetition_aborted() {
+        // Normalize any partial `<think>` tag in the preserved prefix, keep `calls` empty.
+        crate::engine::sse::normalize_inline_thinking(&mut reply);
+        return Ok(reply);
+    }
+
+    // Separate inline `<think>...</think>` blocks (and detect unclosed `<think>` cut mid-thought)
+    // before extracting fallback text `<tool_call>` blocks so thoughts never trigger tool calls.
+    crate::engine::sse::normalize_inline_thinking(&mut reply);
+
     let truncated = reply.is_truncated();
     // Drop unnamed placeholder slots BEFORE computing `last_call_idx` and deduplicate call IDs.
     calls.retain(|c| !c.name.is_empty());
@@ -495,7 +579,8 @@ pub async fn stream_chat_with_cache(
         } else if !(truncated && i == last_call_idx) {
             // Do not synthesize closing braces onto a truncated final tool call; leave invalid
             // truncated JSON intact so `is_truncated_tool_call` asks the model to retry cleanly.
-            call.arguments = repair_tool_arguments(&call.arguments);
+            let schema = find_tool_parameters_schema(tools, &call.name);
+            call.arguments = repair_tool_arguments_with_schema(&call.arguments, schema);
         }
     }
     reply.calls = calls;
@@ -779,6 +864,29 @@ pub fn build_stream_request_with_effort(
     tools: &[Value],
     reasoning_effort: ReasoningEffort,
 ) -> Value {
+    build_stream_request_for_window(
+        wire,
+        model,
+        system_prompt,
+        messages,
+        tools,
+        reasoning_effort,
+        None,
+    )
+}
+
+/// Window-aware variant of [`build_stream_request_with_effort`] that scales or clamps thinking
+/// budgets against `remaining_window` so at least `max(25%, 1,024)` output tokens remain reserved
+/// for the final answer / tool call.
+pub fn build_stream_request_for_window(
+    wire: WireProtocol,
+    model: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    reasoning_effort: ReasoningEffort,
+    remaining_window: Option<u64>,
+) -> Value {
     match wire {
         WireProtocol::OpenAiCompletions => {
             let mut full = Vec::with_capacity(1 + messages.len());
@@ -841,20 +949,35 @@ pub fn build_stream_request_with_effort(
             if !tools.is_empty() {
                 body["tools"] = json!(tools);
             }
-            match reasoning_effort {
+            // Dynamically temper explicit reasoning effort when the remaining context window
+            // leaves barely enough headroom for the final answer / tool call.
+            let effective_effort = match (reasoning_effort, remaining_window) {
+                (ReasoningEffort::Medium | ReasoningEffort::High, Some(rem))
+                    if rem < u64::from(MIN_ANSWER_HEADROOM_TOKENS) + 512 =>
+                {
+                    ReasoningEffort::Off
+                }
+                (ReasoningEffort::Medium | ReasoningEffort::High, Some(rem))
+                    if rem < u64::from(MIN_ANSWER_HEADROOM_TOKENS) * 3 =>
+                {
+                    ReasoningEffort::Low
+                }
+                (other, _) => other,
+            };
+            match effective_effort {
                 ReasoningEffort::Auto => {}
                 ReasoningEffort::Off => {
                     body["reasoning_effort"] = json!("none");
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
                 }
                 ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
-                    body["reasoning_effort"] = json!(reasoning_effort.config_value());
+                    body["reasoning_effort"] = json!(effective_effort.config_value());
                     body["chat_template_kwargs"] = json!({ "enable_thinking": true });
                 }
             }
             body
         }
-        WireProtocol::AnthropicMessages => build_anthropic_request_with_effort(
+        WireProtocol::AnthropicMessages => build_anthropic_request_for_window(
             model,
             system_prompt,
             messages,
@@ -862,6 +985,7 @@ pub fn build_stream_request_with_effort(
             true,
             ANTHROPIC_DEFAULT_MAX_TOKENS,
             reasoning_effort,
+            remaining_window,
         ),
         WireProtocol::OpenAiResponses => build_responses_request_with_effort(
             model,
@@ -872,13 +996,14 @@ pub fn build_stream_request_with_effort(
             None,
             reasoning_effort,
         ),
-        WireProtocol::GoogleGenAi => build_gemini_request_with_effort(
+        WireProtocol::GoogleGenAi => build_gemini_request_for_window(
             system_prompt,
             messages,
             tools,
             None,
             None,
             reasoning_effort,
+            remaining_window,
         ),
     }
 }

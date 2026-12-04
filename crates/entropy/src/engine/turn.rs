@@ -17,9 +17,10 @@ use crate::tools::{OutputCallback, ReplayPolicy, inline_output_cap, offload_if_l
 use super::compact::run_compaction_summary_with_plan;
 use super::sse::is_truncated_tool_call;
 use super::{
-    ApprovalPolicy, CONTINUE_TRUNCATED, CONTINUE_TRUNCATED_EMPTY, DECLINED, DELTA_EVERY,
-    DoomLoopGuard, EventSink, HEADLESS_DECLINED, HarnessEvent, NOT_RUN, SKIPPED_STEERED,
-    SessionManager, ToolCall, TurnConfig, TurnMetrics,
+    ApprovalPolicy, CONTINUE_CUT_THOUGHT, CONTINUE_TRUNCATED, CONTINUE_TRUNCATED_EMPTY, DECLINED,
+    DELTA_EVERY, DoomLoopGuard, EventSink, HEADLESS_DECLINED, HarnessEvent,
+    INTENT_WITHOUT_ACTION_NUDGE, NOT_RUN, SKIPPED_STEERED, SessionManager, ToolCall, TurnConfig,
+    TurnMetrics, is_short_intent_without_action,
 };
 
 /// Returns true when a tool call is purely read-only and never requires interactive approval,
@@ -94,6 +95,9 @@ pub async fn run_turn(
     let mut calibrator = TokenCalibrator::default();
     let mut doom_guard = DoomLoopGuard::default();
     let mut truncation_recovered = false;
+    const MAX_INTENT_NUDGES: usize = 1;
+    let mut intent_nudges: usize = 0;
+    let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
     let turn_started = Instant::now();
     let mut total_llm_ms: u64 = 0;
     let mut total_tool_ms: u64 = 0;
@@ -271,7 +275,14 @@ pub async fn run_turn(
         let effective_used = last_reported_prompt_tokens.map_or(est_now, |r| r.max(est_now));
 
         if effective_used >= budget.compact_threshold()
-            && let Some(plan) = context::plan_compaction(chat, budget.keep_recent_tokens, 2)
+            && let Some(plan) = context::plan_compaction_for_budget(
+                chat,
+                &system,
+                &tools,
+                &budget,
+                Some(&calibrator),
+                2,
+            )
         {
             let compact_res = tokio::select! {
                 r = run_compaction_summary_with_plan(&client, &cfg.endpoint, chat, &plan, None) => r,
@@ -330,6 +341,15 @@ pub async fn run_turn(
             estimated: true,
         });
 
+        let step_endpoint = match next_step_effort_override.take() {
+            Some(effort) => {
+                let mut ep = cfg.endpoint.clone();
+                ep.reasoning_effort = effort;
+                std::borrow::Cow::Owned(ep)
+            }
+            None => std::borrow::Cow::Borrowed(&cfg.endpoint),
+        };
+
         let llm_started = Instant::now();
         let reply = {
             let mut overflow_pruned = false;
@@ -359,7 +379,7 @@ pub async fn run_turn(
                 let result = tokio::select! {
                     r = crate::wire::stream_chat_with_cache(
                         &client,
-                        &cfg.endpoint,
+                        step_endpoint.as_ref(),
                         &cfg.system_prompt,
                         &active,
                         &tools,
@@ -416,7 +436,13 @@ pub async fn run_turn(
                         // 2. Otherwise escalate to emergency Stage 2 compaction (with deterministic fallback).
                         if !overflow_compacted {
                             overflow_compacted = true;
-                            let emergency_keep = (budget.keep_recent_tokens / 2).max(1_500);
+                            let fixed_overhead =
+                                context::estimate_request_tokens(&system, &[], &tools);
+                            let emergency_keep = (budget
+                                .compact_tail_budget(fixed_overhead, Some(&calibrator))
+                                / 2)
+                                .min(budget.keep_recent_tokens / 2)
+                                .max(1_024);
                             if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
                                 let summary = tokio::select! {
                                     r = run_compaction_summary_with_plan(
@@ -571,9 +597,25 @@ pub async fn run_turn(
         }
         append_and_save(sessions, sink.as_ref(), &cfg.store, chat, message)?;
 
+        if let Some(abort) = &reply.repetition_abort {
+            tracing::warn!(
+                chat = %chat.id,
+                channel = abort.channel.label(),
+                detail = %abort.detail,
+                "aborted degenerate repetition loop during streaming"
+            );
+            sink.emit(HarnessEvent::Notice {
+                chat: chat.id.clone(),
+                text: format!(
+                    "Stopped degenerate repetition loop ({}); preserved non-degenerate prefix.",
+                    abort.summary()
+                ),
+            });
+        }
+
         if reply.calls.is_empty() {
-            // Drain any steering message first, then handle single-shot mid-text truncation
-            // recovery, then queued follow-ups (only when model finished tool calls).
+            // Drain any steering message first, then handle single-shot mid-text/cut-thought
+            // truncation recovery, short-intent-without-action nudge, then queued follow-ups.
             if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
                 if next_step >= effective_max_steps
                     && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
@@ -583,7 +625,8 @@ pub async fn run_turn(
                 }
                 continue;
             }
-            if reply.is_truncated() && !*stopped.borrow() {
+            let cut_thought = reply.is_cut_mid_thought();
+            if (reply.is_truncated() || cut_thought) && !*stopped.borrow() {
                 if !truncation_recovered && step + 1 < effective_max_steps {
                     truncation_recovered = true;
                     let mut post_active = context::active_messages_for_wire(chat, wire);
@@ -617,7 +660,13 @@ pub async fn run_turn(
                             ));
                         }
                         if post_est >= budget.compact_threshold() {
-                            let emergency_keep = (budget.keep_recent_tokens / 2).max(1_500);
+                            let fixed_overhead =
+                                context::estimate_request_tokens(&system, &[], &tools);
+                            let emergency_keep = (budget
+                                .compact_tail_budget(fixed_overhead, Some(&calibrator))
+                                / 2)
+                                .min(budget.keep_recent_tokens / 2)
+                                .max(1_024);
                             if let Some(plan) = context::plan_compaction(chat, emergency_keep, 2) {
                                 let summary = tokio::select! {
                                     r = run_compaction_summary_with_plan(
@@ -650,20 +699,37 @@ pub async fn run_turn(
                         }
                     }
 
-                    let notice = match freed_note {
-                        Some(note) => format!(
+                    let notice = match (cut_thought, freed_note) {
+                        (true, Some(note)) => format!(
+                            "Response hit token limit mid-thought; {note} and continuing directly…"
+                        ),
+                        (true, None) => {
+                            "Response hit token limit mid-thought; closing thought and continuing directly…"
+                                .to_string()
+                        }
+                        (false, Some(note)) => format!(
                             "Response hit token limit; {note} and continuing automatically…"
                         ),
-                        None => "Response hit token limit; continuing automatically…".to_string(),
+                        (false, None) => {
+                            "Response hit token limit; continuing automatically…".to_string()
+                        }
                     };
                     sink.emit(HarnessEvent::Notice {
                         chat: chat.id.clone(),
                         text: notice,
                     });
-                    let prompt = if reply.content.trim().is_empty() {
-                        CONTINUE_TRUNCATED_EMPTY
+                    let prompt = if cut_thought {
+                        // Temper reasoning on the single recovery step so the model does not
+                        // exhaust the next token budget inside thinking again.
+                        next_step_effort_override = Some(match wire {
+                            crate::WireProtocol::GoogleGenAi => crate::models::ReasoningEffort::Low,
+                            _ => crate::models::ReasoningEffort::Off,
+                        });
+                        build_cut_thought_recovery_prompt(&reply.reasoning)
+                    } else if reply.content.trim().is_empty() {
+                        CONTINUE_TRUNCATED_EMPTY.to_string()
                     } else {
-                        CONTINUE_TRUNCATED
+                        CONTINUE_TRUNCATED.to_string()
                     };
                     append_and_save(
                         sessions,
@@ -681,8 +747,34 @@ pub async fn run_turn(
                     });
                 }
             }
+            if intent_nudges < MAX_INTENT_NUDGES
+                && !tools.is_empty()
+                && cfg.workspace.allows_actions()
+                && !*stopped.borrow()
+                && !reply.is_truncated()
+                && !reply.is_repetition_aborted()
+                && !cut_thought
+                && step + 1 < effective_max_steps
+                && is_short_intent_without_action(&reply.content)
+            {
+                intent_nudges += 1;
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: "Model narrated intent without calling a tool; nudging it to act…"
+                        .to_string(),
+                });
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({ "role": "user", "content": INTENT_WITHOUT_ACTION_NUDGE }),
+                )?;
+                continue;
+            }
             if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)? > 0 {
                 truncation_recovered = false;
+                intent_nudges = 0;
                 if next_step >= effective_max_steps
                     && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
@@ -709,6 +801,7 @@ pub async fn run_turn(
             if !late_messages.is_empty() {
                 append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)?;
                 truncation_recovered = false;
+                intent_nudges = 0;
                 if next_step >= effective_max_steps
                     && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
@@ -1171,6 +1264,25 @@ pub async fn run_turn(
         "The agent took {} steps without finishing; send a message to let it continue.",
         effective_max_steps
     )
+}
+
+fn build_cut_thought_recovery_prompt(reasoning: &str) -> String {
+    let trimmed = reasoning.trim();
+    if trimmed.is_empty() {
+        return CONTINUE_CUT_THOUGHT.to_string();
+    }
+    const MAX_EXCERPT_CHARS: usize = 600;
+    let total_chars = trimmed.chars().count();
+    let excerpt: String = if total_chars <= MAX_EXCERPT_CHARS {
+        trimmed.to_string()
+    } else {
+        let tail: String = trimmed
+            .chars()
+            .skip(total_chars.saturating_sub(MAX_EXCERPT_CHARS))
+            .collect();
+        format!("…{tail}")
+    };
+    format!("[Previous reasoning ended here before reaching a final answer]\n{excerpt}\n\n{CONTINUE_CUT_THOUGHT}")
 }
 
 fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolicy {

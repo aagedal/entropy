@@ -37,6 +37,32 @@ pub fn build_anthropic_request_with_effort(
     max_tokens: u32,
     reasoning_effort: ReasoningEffort,
 ) -> Value {
+    build_anthropic_request_for_window(
+        model,
+        system_prompt,
+        messages,
+        tools,
+        stream,
+        max_tokens,
+        reasoning_effort,
+        None,
+    )
+}
+
+/// Window-aware variant of [`build_anthropic_request_with_effort`] that dynamically clamps
+/// `max_tokens` and `thinking.budget_tokens` against `remaining_window` while always reserving
+/// at least `max(25% of max_tokens, 1,024)` tokens of headroom for the final answer / tool call.
+#[allow(clippy::too_many_arguments)]
+pub fn build_anthropic_request_for_window(
+    model: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    stream: bool,
+    max_tokens: u32,
+    reasoning_effort: ReasoningEffort,
+    remaining_window: Option<u64>,
+) -> Value {
     let mut anthropic_messages = translate_messages_to_anthropic(messages);
 
     // Attach an ephemeral prompt-cache breakpoint on the last user message block so multi-step
@@ -52,15 +78,41 @@ pub fn build_anthropic_request_with_effort(
         obj.insert("cache_control".into(), json!({ "type": "ephemeral" }));
     }
 
-    let thinking_budget: Option<u32> = match reasoning_effort {
+    let desired_budget: Option<u32> = match reasoning_effort {
         ReasoningEffort::Auto | ReasoningEffort::Off => None,
         ReasoningEffort::Low => Some(2_048),
         ReasoningEffort::Medium => Some(8_192),
         ReasoningEffort::High => Some(16_384),
     };
-    let effective_max_tokens = match thinking_budget {
-        Some(budget) => max_tokens.max(budget + 4_096),
-        None => max_tokens,
+    let (effective_max_tokens, thinking_budget) = match desired_budget {
+        Some(desired) => {
+            // Expand `max_tokens` so both the thinking budget and >=25% (min 4,096) answer
+            // headroom fit when the remaining context window allows it.
+            let min_for_25pct = desired.saturating_mul(4).div_ceil(3);
+            let expanded = max_tokens
+                .max(desired.saturating_add(4_096))
+                .max(min_for_25pct);
+            if let Some(rem) = remaining_window {
+                let capped_max = expanded.min(rem.min(u32::MAX as u64) as u32).max(1_024);
+                let budget = super::compute_thinking_budget(
+                    reasoning_effort,
+                    capped_max,
+                    Some(rem),
+                    1_024,
+                    16_384,
+                );
+                (capped_max, budget)
+            } else {
+                (expanded, Some(desired))
+            }
+        }
+        None => {
+            let capped_max = remaining_window
+                .map_or(max_tokens, |rem| {
+                    max_tokens.min(rem.min(u32::MAX as u64) as u32).max(1_024)
+                });
+            (capped_max, None)
+        }
     };
 
     let mut body = json!({

@@ -476,6 +476,12 @@ impl Workspace {
         self.resolver.main()
     }
 
+    /// Returns `true` when this workspace enables mutating or command-execution tools
+    /// (`edit`/`write` or `bash`), and `false` in strictly read-only / Plan mode.
+    pub fn allows_actions(&self) -> bool {
+        self.edits || self.runner.is_some()
+    }
+
     /// The tools to offer the model, in OpenAI function-calling format.
     pub fn definitions(&self) -> Vec<Value> {
         let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
@@ -651,10 +657,10 @@ impl Workspace {
         on_output: Option<OutputCallback>,
     ) -> String {
         let raw_args = if arguments.trim().is_empty() { "{}" } else { arguments };
-        let parsed = serde_json::from_str::<Value>(raw_args).or_else(|_| {
-            let repaired = crate::wire::repair_tool_arguments(raw_args);
-            serde_json::from_str::<Value>(&repaired)
-        });
+        let defs = self.definitions();
+        let schema = crate::wire::find_tool_parameters_schema(&defs, name);
+        let repaired = crate::wire::repair_tool_arguments_with_schema(raw_args, schema);
+        let parsed = serde_json::from_str::<Value>(&repaired);
         let args: Value = match parsed {
             Ok(Value::Object(map)) => Value::Object(map),
             _ => return format!("Error: the arguments aren't a JSON object: {}", clip(arguments, 200)),

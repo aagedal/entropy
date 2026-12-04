@@ -97,16 +97,14 @@ impl ToolProvider for WebFetchProvider {
         let raw_args = arguments.to_string();
         let default_cap = self.default_max_chars;
         let allow_private = self.allow_private_hosts;
+        let defs = self.definitions();
         Box::pin(async move {
-            let parsed = serde_json::from_str::<Value>(if raw_args.trim().is_empty() {
-                "{}"
-            } else {
-                &raw_args
-            })
-            .or_else(|_| {
-                let repaired = crate::wire::repair_tool_arguments(&raw_args);
-                serde_json::from_str::<Value>(&repaired)
-            });
+            let schema = crate::wire::find_tool_parameters_schema(&defs, "web_fetch");
+            let repaired = crate::wire::repair_tool_arguments_with_schema(
+                if raw_args.trim().is_empty() { "{}" } else { &raw_args },
+                schema,
+            );
+            let parsed = serde_json::from_str::<Value>(&repaired);
             let Ok(Value::Object(map)) = parsed else {
                 return format!(
                     "Error: web_fetch arguments must be a JSON object: {}",

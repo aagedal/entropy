@@ -26,9 +26,10 @@ pub async fn compact_chat_with_focus(
     focus_instructions: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     let budget = ContextBudget::for_window_and_wire(endpoint.context_window, endpoint.wire_protocol());
+    let tail_budget = budget.compact_tail_budget(1_000, None);
     let Some(plan) = context::plan_compaction(
         chat,
-        budget.keep_recent_tokens,
+        tail_budget,
         keep_recent_messages.max(2),
     ) else {
         return Ok(None);
