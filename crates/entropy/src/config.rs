@@ -16,8 +16,8 @@ use crate::engine::{ApprovalPolicy, ModelEndpoint};
 use crate::hooks::HookConfig;
 use crate::lsp::LspServerConfig;
 use crate::models::{
-    ReasoningEffort, WireProtocol, endpoint_url, find_provider_preset, infer_context_window,
-    normalize_base_url,
+    CacheWarmingMode, ReasoningEffort, ReasoningSummary, WireProtocol, endpoint_url,
+    find_provider_preset, infer_context_window, normalize_base_url,
 };
 use crate::sandbox::SandboxMode;
 
@@ -62,6 +62,15 @@ pub struct ProfileConfig {
     /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Reasoning summary verbosity for OpenAI Responses API (`"auto"`, `"concise"`, `"detailed"`, `"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_summary: Option<ReasoningSummary>,
+    /// Optional idle prompt-cache warming mode for cloud profiles (`"off"` or `"idle"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_warming: Option<CacheWarmingMode>,
+    /// Optional SSE idle timeout override in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_idle_timeout_secs: Option<u64>,
 }
 
 /// Effective endpoint settings resolved from config, active profile, and provider preset.
@@ -77,6 +86,41 @@ pub struct ResolvedEndpointConfig {
     pub model: Option<String>,
     pub context_window: Option<u64>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub reasoning_summary: Option<ReasoningSummary>,
+    pub cache_warming: Option<CacheWarmingMode>,
+    pub stream_idle_timeout_secs: Option<u64>,
+}
+
+/// Context compaction settings (`[compaction]` in `config.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionConfig {
+    /// Reserved headroom buffer before automatic compaction (e.g. `"20%"`, `"15%"`, `"32k"`, `"16384"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer: Option<String>,
+    /// When `true` (default), proactively pre-computes compaction summaries asynchronously in the
+    /// background before hitting the hard compaction threshold so turns don't stall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<bool>,
+}
+
+impl CompactionConfig {
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_none() && self.background.is_none()
+    }
+
+    /// Returns `true` when background pre-compaction is enabled (defaults to `true`).
+    pub fn background_enabled(&self) -> bool {
+        self.background.unwrap_or(true)
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        if let Some(buf) = other.buffer.filter(|s| !s.trim().is_empty()) {
+            self.buffer = Some(buf);
+        }
+        if other.background.is_some() {
+            self.background = other.background;
+        }
+    }
 }
 
 impl std::fmt::Debug for ProfileConfig {
@@ -90,6 +134,9 @@ impl std::fmt::Debug for ProfileConfig {
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("reasoning_summary", &self.reasoning_summary)
+            .field("cache_warming", &self.cache_warming)
+            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
             .finish()
     }
 }
@@ -107,6 +154,9 @@ impl std::fmt::Debug for ResolvedEndpointConfig {
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("reasoning_summary", &self.reasoning_summary)
+            .field("cache_warming", &self.cache_warming)
+            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
             .finish()
     }
 }
@@ -331,6 +381,9 @@ pub struct McpServerConfig {
     /// Environment variable holding a bearer token for Streamable HTTP MCP servers (safe to commit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer_token_env: Option<String>,
+    /// Optional MCP protocol revision (e.g. `"2025-03-26"` default or `"2026-07-28"` stateless).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
     /// Optional OAuth 2.0 client-credentials flow for remote Streamable HTTP MCP servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<McpOAuthConfig>,
@@ -419,6 +472,21 @@ pub struct EntropyConfig {
     /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Reasoning summary verbosity for OpenAI Responses API (`"auto"`, `"concise"`, `"detailed"`, `"none"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_summary: Option<ReasoningSummary>,
+    /// Optional idle prompt-cache warming mode for cloud profiles (`"off"` default, or `"idle"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_warming: Option<CacheWarmingMode>,
+    /// Optional SSE idle timeout override in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_idle_timeout_secs: Option<u64>,
+    /// Opt-in session-scoped `cwd` and exported env persistence across `bash` tool calls (`false` by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_shell: Option<bool>,
+    /// Context compaction settings (`[compaction]`: `buffer` and `background`).
+    #[serde(default, skip_serializing_if = "CompactionConfig::is_empty")]
+    pub compaction: CompactionConfig,
     /// `"commands"`, `"everything"`, or `"never"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<String>,
@@ -513,6 +581,7 @@ impl std::fmt::Debug for McpServerConfig {
             .field("header_keys", &header_keys)
             .field("bearer_token", &redacted_opt(&self.bearer_token))
             .field("bearer_token_env", &self.bearer_token_env)
+            .field("protocol", &self.protocol)
             .field("oauth", &self.oauth)
             .field("enabled", &self.enabled)
             .finish()
@@ -531,6 +600,11 @@ impl std::fmt::Debug for EntropyConfig {
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("reasoning_summary", &self.reasoning_summary)
+            .field("cache_warming", &self.cache_warming)
+            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
+            .field("persistent_shell", &self.persistent_shell)
+            .field("compaction", &self.compaction)
             .field("approvals", &self.approvals)
             .field("permissions", &self.permissions)
             .field("sandbox", &self.sandbox)
@@ -805,9 +879,27 @@ impl EntropyConfig {
         let mut safe = EntropyConfig::default();
         let mut sensitive = Vec::new();
 
-        // Always-safe UI preferences.
+        // Always-safe UI & compaction preferences.
         safe.show_thinking = self.show_thinking;
         safe.expand_tools = self.expand_tools;
+        safe.compaction = self.compaction.clone();
+        safe.stream_idle_timeout_secs = self.stream_idle_timeout_secs;
+
+        // Disabling `cache_warming` / `persistent_shell` is safe; enabling them requires trust.
+        match self.cache_warming {
+            Some(CacheWarmingMode::Idle) => {
+                sensitive.push("cache_warming = \"idle\" (sends background cloud keepalive pings)".into());
+            }
+            Some(CacheWarmingMode::Off) => safe.cache_warming = Some(CacheWarmingMode::Off),
+            None => {}
+        }
+        match self.persistent_shell {
+            Some(true) => {
+                sensitive.push("persistent_shell = true (persists shell cwd/env across calls)".into());
+            }
+            Some(false) => safe.persistent_shell = Some(false),
+            None => {}
+        }
 
         // Disabling `web_fetch` is safe; enabling it grants outbound HTTP access.
         match self.web_fetch {
@@ -865,6 +957,7 @@ impl EntropyConfig {
             safe.model = self.model.clone();
             safe.context_window = self.context_window;
             safe.reasoning_effort = self.reasoning_effort;
+            safe.reasoning_summary = self.reasoning_summary;
         }
 
         // Approvals, sandbox, and permission weakening checks.
@@ -1331,6 +1424,19 @@ impl EntropyConfig {
         if other.reasoning_effort.is_some() {
             self.reasoning_effort = other.reasoning_effort;
         }
+        if other.reasoning_summary.is_some() {
+            self.reasoning_summary = other.reasoning_summary;
+        }
+        if other.cache_warming.is_some() {
+            self.cache_warming = other.cache_warming;
+        }
+        if other.stream_idle_timeout_secs.is_some() {
+            self.stream_idle_timeout_secs = other.stream_idle_timeout_secs;
+        }
+        if other.persistent_shell.is_some() {
+            self.persistent_shell = other.persistent_shell;
+        }
+        self.compaction.merge(other.compaction);
         if other_approvals.is_some() {
             self.approvals = other_approvals;
         }
@@ -1425,6 +1531,15 @@ impl EntropyConfig {
                     if let Some(effort) = self.reasoning_effort {
                         out.reasoning_effort = Some(effort);
                     }
+                    if let Some(summary) = self.reasoning_summary {
+                        out.reasoning_summary = Some(summary);
+                    }
+                    if let Some(warming) = self.cache_warming {
+                        out.cache_warming = Some(warming);
+                    }
+                    if let Some(timeout) = self.stream_idle_timeout_secs {
+                        out.stream_idle_timeout_secs = Some(timeout);
+                    }
                 }
                 return out;
             }
@@ -1441,6 +1556,15 @@ impl EntropyConfig {
                     }
                     if let Some(effort) = self.reasoning_effort {
                         out.reasoning_effort = Some(effort);
+                    }
+                    if let Some(summary) = self.reasoning_summary {
+                        out.reasoning_summary = Some(summary);
+                    }
+                    if let Some(warming) = self.cache_warming {
+                        out.cache_warming = Some(warming);
+                    }
+                    if let Some(timeout) = self.stream_idle_timeout_secs {
+                        out.stream_idle_timeout_secs = Some(timeout);
                     }
                 }
                 return out;
@@ -1479,6 +1603,15 @@ impl EntropyConfig {
         }
         if let Some(effort) = self.reasoning_effort {
             out.reasoning_effort = Some(effort);
+        }
+        if let Some(summary) = self.reasoning_summary {
+            out.reasoning_summary = Some(summary);
+        }
+        if let Some(warming) = self.cache_warming {
+            out.cache_warming = Some(warming);
+        }
+        if let Some(timeout) = self.stream_idle_timeout_secs {
+            out.stream_idle_timeout_secs = Some(timeout);
         }
         out
     }
@@ -1594,7 +1727,11 @@ impl EntropyConfig {
             model,
             context_window,
             reasoning_effort,
+            reasoning_summary: resolved.reasoning_summary.unwrap_or(parent.reasoning_summary),
             wire: resolved.wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
+            stream_idle_timeout_secs: resolved
+                .stream_idle_timeout_secs
+                .or(parent.stream_idle_timeout_secs),
         })
     }
 }
@@ -1651,6 +1788,15 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
     }
     if let Some(effort) = prof.reasoning_effort {
         out.reasoning_effort = Some(effort);
+    }
+    if let Some(summary) = prof.reasoning_summary {
+        out.reasoning_summary = Some(summary);
+    }
+    if let Some(warming) = prof.cache_warming {
+        out.cache_warming = Some(warming);
+    }
+    if let Some(timeout) = prof.stream_idle_timeout_secs {
+        out.stream_idle_timeout_secs = Some(timeout);
     }
     out.label = Some(match &out.label {
         Some(provider_label) => format!("{name} ({provider_label})"),
@@ -1772,14 +1918,13 @@ command = "rustfmt {{path}}"
                 ..Default::default()
             },
         );
-        let parent = ModelEndpoint {
-            completions_url: "https://api.anthropic.com/v1/messages".into(),
-            api_key: "sk-ant-parent".into(),
-            model: "claude-sonnet-4-5".into(),
-            context_window: 200_000,
-            reasoning_effort: ReasoningEffort::High,
-            wire: None,
-        };
+        let parent = ModelEndpoint::new(
+            "https://api.anthropic.com/v1/messages",
+            "sk-ant-parent",
+            "claude-sonnet-4-5",
+            200_000,
+        )
+        .with_reasoning_effort(ReasoningEffort::High);
 
         // Default empty `[subagent]` returns None (inherit parent).
         assert!(cfg.resolve_subagent_endpoint(&parent).is_none());

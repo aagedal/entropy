@@ -4,10 +4,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use entropy::{
-    ApprovalPolicy, ContextBudget, EntropyConfig, LspManager, MAX_MEMORY_CHARS, ModelInfo,
-    PROJECT_MEMORY_FILE, ReasoningEffort, SandboxMode, SandboxedShellRunner, WireProtocol,
-    WorkspaceTrustStatus, WorkspaceTrustStore, append_project_memory, clear_project_memory,
-    config_sha256_hex, context, format_usd, load_project_memory, project_memory_path, skills,
+    ApprovalPolicy, ContextBudget, EntropyConfig, ImportSource, LspManager, MAX_MEMORY_CHARS,
+    ModelInfo, PROJECT_MEMORY_FILE, ReasoningEffort, ReasoningSummary, SandboxMode,
+    SandboxedShellRunner, WireProtocol, WorkspaceTrustStatus, WorkspaceTrustStore,
+    append_project_memory, apply_imports_to_config, clear_project_memory, config_sha256_hex,
+    context, discover_imports, format_usd, load_project_memory, project_memory_path, skills,
 };
 use serde_json::json;
 
@@ -145,7 +146,8 @@ impl AppState {
         let budget = ContextBudget::for_window_and_wire(
             self.connection.context_window,
             self.connection.wire,
-        );
+        )
+        .with_compaction_buffer(self.config.compaction.buffer.as_deref());
         let active = context::active_messages(&self.chat);
         let mut prompt_cfg = entropy::PromptConfig::local(
             &self.project_name,
@@ -274,17 +276,27 @@ impl AppState {
                 fmt_duration_ms(last.elapsed_ms),
                 parts.join(" · ")
             );
-            if self.session_turns > 1 {
+            if self.session_turns > 1 || self.subagent_usage.total_tokens > 0 {
                 let mut sess_parts = vec![
-                    format!("{} turns", self.session_turns),
+                    format!("{} turn{}", self.session_turns, if self.session_turns == 1 { "" } else { "s" }),
                     format!("LLM {}", fmt_duration_ms(self.session_metrics.llm_ms)),
                     format!("tools {}", fmt_duration_ms(self.session_metrics.tool_ms)),
                 ];
                 if let Some(hit) = self.session_metrics.cache_hit_percent() {
                     sess_parts.push(format!("{hit}% cached"));
                 }
-                if let Some(usd) = self.session_metrics.estimated_cost_usd {
-                    sess_parts.push(format!("~{}", format_usd(usd)));
+                if self.subagent_usage.total_tokens > 0 {
+                    let sub_cost = self
+                        .subagent_cost_usd
+                        .map(|u| format!(" / ~{}", format_usd(u)))
+                        .unwrap_or_default();
+                    sess_parts.push(format!(
+                        "subagents {} tok{sub_cost}",
+                        self.subagent_usage.total_tokens
+                    ));
+                }
+                if let Some(usd) = self.total_session_cost_usd() {
+                    sess_parts.push(format!("total ~{}", format_usd(usd)));
                 }
                 line.push_str(&format!(
                     "\nSession: {} ({})",
@@ -293,6 +305,20 @@ impl AppState {
                 ));
             }
             line
+        } else if self.subagent_usage.total_tokens > 0 {
+            let sub_cost = self
+                .subagent_cost_usd
+                .map(|u| format!(" · ~{}", format_usd(u)))
+                .unwrap_or_default();
+            format!(
+                "\nSubagent usage: {} tok{sub_cost}",
+                self.subagent_usage.total_tokens
+            )
+        } else {
+            String::new()
+        };
+        let bg_compact_note = if self.config.compaction.background_enabled() {
+            format!(" · bg @ {}", budget.background_compact_threshold())
         } else {
             String::new()
         };
@@ -300,7 +326,7 @@ impl AppState {
             "Context: ~{used}/{} tok ({pct}%) · mode: {mode} · think: {} · sandbox: {}{profile_note}\n\
              Endpoint: {} ({} · {}) · model: {}{subagent_line}\n\
              Breakdown: system ~{sys_toks}{mem_note} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}{cache_line}{telemetry_line}\n\
-             Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%) · history: {compacted}{prune_note}",
+             Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%){bg_compact_note} · history: {compacted}{prune_note}",
             budget.context_window,
             self.connection.reasoning_effort.config_value(),
             self.sandbox.config_value(),
@@ -332,6 +358,153 @@ impl AppState {
             "help" => {
                 self.overlay = Some(Overlay::Help);
                 CommandAction::None
+            }
+            "status" => {
+                self.overlay = Some(Overlay::Status { tab: 0, scroll: 0 });
+                CommandAction::None
+            }
+            "import" => {
+                let tokens: Vec<&str> = rest.split_whitespace().collect();
+                let mut source = ImportSource::All;
+                let mut apply = false;
+                let mut overwrite = false;
+                for tok in &tokens {
+                    match tok.to_ascii_lowercase().as_str() {
+                        "--apply" | "apply" => apply = true,
+                        "--overwrite" | "overwrite" => {
+                            apply = true;
+                            overwrite = true;
+                        }
+                        other => {
+                            if let Some(parsed) = ImportSource::parse(other) {
+                                source = parsed;
+                            } else {
+                                self.push_notice(
+                                    format!("Unknown `/import` option `{tok}`. Usage: `/import [claude|codex|pi|opencode] [--apply] [--overwrite]`."),
+                                    true,
+                                );
+                                return CommandAction::None;
+                            }
+                        }
+                    }
+                }
+                let home_dir = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+                let report = discover_imports(
+                    Some(&self.workspace_root),
+                    home_dir.as_deref(),
+                    source,
+                );
+                if report.servers.is_empty() {
+                    let mut msg = format!(
+                        "No importable MCP servers found from {} ({} config file{} scanned).",
+                        source.label(),
+                        report.scanned_files.len(),
+                        if report.scanned_files.len() == 1 { "" } else { "s" }
+                    );
+                    for w in &report.warnings {
+                        msg.push_str(&format!("\n  Warning: {w}"));
+                    }
+                    self.push_notice(msg, false);
+                    return CommandAction::None;
+                }
+                if !apply {
+                    let mut lines = vec![format!(
+                        "Found {} MCP server(s) from {} (dry run — run `/import {} --apply` to save to global config.toml):",
+                        report.servers.len(),
+                        source.label(),
+                        if source == ImportSource::All { "" } else { tokens.first().copied().unwrap_or("") }.trim()
+                    )];
+                    for srv in &report.servers {
+                        let exists = if self.config.mcp.contains_key(&srv.name) {
+                            " [already configured]"
+                        } else {
+                            ""
+                        };
+                        let secret_note = if srv.contains_inline_secret {
+                            " [contains inline secret]"
+                        } else {
+                            ""
+                        };
+                        let proto_note = srv
+                            .config
+                            .protocol
+                            .as_deref()
+                            .map(|p| format!(" · proto {p}"))
+                            .unwrap_or_default();
+                        lines.push(format!(
+                            "  • {} ({}{proto_note}) — {}{exists}{secret_note}",
+                            srv.name,
+                            srv.source,
+                            srv.config.target_display()
+                        ));
+                    }
+                    for w in &report.warnings {
+                        lines.push(format!("  Warning: {w}"));
+                    }
+                    self.push_notice(lines.join("\n"), false);
+                    return CommandAction::None;
+                }
+                let Some(global_path) = EntropyConfig::global_path() else {
+                    self.push_notice("Could not locate ~/.config/entropy/config.toml.", true);
+                    return CommandAction::None;
+                };
+                let mut global_cfg = if global_path.exists() {
+                    match EntropyConfig::load_file(&global_path) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.push_notice(
+                                format!("Could not read {}: {e:#}", global_path.display()),
+                                true,
+                            );
+                            return CommandAction::None;
+                        }
+                    }
+                } else {
+                    EntropyConfig::default()
+                };
+                let res = apply_imports_to_config(&mut global_cfg, &report, overwrite);
+                if res.added.is_empty() && res.updated.is_empty() {
+                    self.push_notice(
+                        format!(
+                            "All {} discovered MCP server(s) already exist in config.toml ({}). Pass `--overwrite` to replace.",
+                            res.skipped.len(),
+                            res.skipped.join(", ")
+                        ),
+                        false,
+                    );
+                    return CommandAction::None;
+                }
+                if let Err(e) = global_cfg.save_file(&global_path) {
+                    self.push_notice(
+                        format!("Failed saving {}: {e:#}", global_path.display()),
+                        true,
+                    );
+                    return CommandAction::None;
+                }
+                for (name, cfg) in &global_cfg.mcp {
+                    if res.added.contains(name) || res.updated.contains(name) {
+                        self.config.mcp.insert(name.clone(), cfg.clone());
+                    }
+                }
+                let mut summary = Vec::new();
+                if !res.added.is_empty() {
+                    summary.push(format!("added {}", res.added.join(", ")));
+                }
+                if !res.updated.is_empty() {
+                    summary.push(format!("updated {}", res.updated.join(", ")));
+                }
+                if !res.skipped.is_empty() {
+                    summary.push(format!("skipped {}", res.skipped.join(", ")));
+                }
+                self.push_notice(
+                    format!(
+                        "Imported MCP servers into {}: {}. Reconnecting MCP…",
+                        global_path.display(),
+                        summary.join(" · ")
+                    ),
+                    false,
+                );
+                CommandAction::McpReconnect
             }
             "keys" | "shortcuts" | "keybindings" | "?" => {
                 self.overlay = Some(Overlay::Shortcuts { scroll: 0 });
@@ -627,9 +800,7 @@ impl AppState {
                         self.usage_used = 0;
                         self.usage_cached = 0;
                         self.usage_cache_write = 0;
-                        self.last_turn_metrics = None;
-                        self.session_metrics = entropy::TurnMetrics::default();
-                        self.session_turns = 0;
+                        self.reset_session_telemetry();
                         self.emitted_message_count = 0;
                         self.push_notice(
                             format!("Forked into new branch \"{}\" ({count} messages).", self.chat.title),
@@ -657,7 +828,7 @@ impl AppState {
                 }
                 CommandAction::Compact { focus }
             }
-            "git" | "status" => {
+            "git" => {
                 self.push_notice("Checking Git status…", false);
                 CommandAction::GitStatus
             }
@@ -725,10 +896,7 @@ impl AppState {
                         .iter()
                         .find(|m| m.id == rest)
                         .cloned()
-                        .unwrap_or(ModelInfo {
-                            id: rest.to_string(),
-                            context_window: None,
-                        });
+                        .unwrap_or_else(|| ModelInfo::new(rest, None));
                     self.select_model(info);
                     CommandAction::None
                 } else {
@@ -838,11 +1006,36 @@ impl AppState {
                 if rest.is_empty() {
                     self.push_notice(
                         format!(
-                            "Reasoning budget: `{}`. Use `/think auto|off|low|medium|high`.",
-                            self.connection.reasoning_effort.config_value()
+                            "Reasoning budget: `{}` · Responses summary: `{}`. Use `/think auto|off|low|medium|high` or `/think summary auto|concise|detailed|none`.",
+                            self.connection.reasoning_effort.config_value(),
+                            self.connection.reasoning_summary.config_value()
                         ),
                         false,
                     );
+                } else if let Some(sum_arg) = rest
+                    .strip_prefix("summary")
+                    .map(str::trim)
+                {
+                    if sum_arg.is_empty() {
+                        self.push_notice(
+                            format!(
+                                "Responses reasoning summary: `{}`. Use `/think summary auto|concise|detailed|none`.",
+                                self.connection.reasoning_summary.config_value()
+                            ),
+                            false,
+                        );
+                    } else if let Some(summary) = ReasoningSummary::parse(sum_arg) {
+                        self.connection.reasoning_summary = summary;
+                        self.push_notice(
+                            format!("Responses reasoning summary set to `{}`.", summary.config_value()),
+                            false,
+                        );
+                    } else {
+                        self.push_notice(
+                            "Usage: `/think summary auto|concise|detailed|none`.",
+                            true,
+                        );
+                    }
                 } else if let Some(effort) = ReasoningEffort::parse(rest) {
                     self.connection.reasoning_effort = effort;
                     self.push_notice(
@@ -851,7 +1044,7 @@ impl AppState {
                     );
                 } else {
                     self.push_notice(
-                        "Usage: `/think auto|off|low|medium|high`.",
+                        "Usage: `/think auto|off|low|medium|high` or `/think summary auto|concise|detailed|none`.",
                         true,
                     );
                 }

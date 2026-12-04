@@ -19,8 +19,8 @@ pub(crate) use process::interpolate_shell_template;
 pub(crate) use process::shell_single_quote;
 pub use process::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_TIMEOUT,
-    LocalShellRunner, MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback, ToolProvider,
-    run_process, run_process_streaming,
+    LocalShellRunner, MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback, PersistentShellRunner,
+    ToolProvider, run_process, run_process_streaming,
 };
 pub use web::{
     DEFAULT_WEB_FETCH_MAX_CHARS, HARD_WEB_FETCH_MAX_CHARS, WebFetchProvider, html_to_markdown,

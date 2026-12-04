@@ -27,7 +27,21 @@ use super::transcript::render_markdown_rows;
 
 pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overlay) {
     let popup = match overlay {
-        Overlay::Agents { .. } | Overlay::Diff { .. } => centered_rect(88, 82, area),
+        Overlay::Diff { split_pane: true, .. } if area.width >= 110 => {
+            // Side-by-side split-pane diff docked on the right half so the live chat remains visible.
+            let body_top = 1u16.min(area.height.saturating_sub(1));
+            let body_h = area.height.saturating_sub(body_top + 1).max(6);
+            let split_w = (area.width / 2).max(52).min(area.width);
+            Rect {
+                x: area.x + area.width.saturating_sub(split_w),
+                y: area.y + body_top,
+                width: split_w,
+                height: body_h,
+            }
+        }
+        Overlay::Agents { .. } | Overlay::Diff { .. } | Overlay::Status { .. } => {
+            centered_rect(88, 82, area)
+        }
         Overlay::Providers { .. } | Overlay::Shortcuts { .. } | Overlay::Search { .. } => {
             centered_rect(82, 76, area)
         }
@@ -43,8 +57,11 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 draw_agents_list_overlay(frame, popup, state, *selected);
             }
         }
-        Overlay::Diff { title, lines, scroll, .. } => {
-            draw_diff_overlay(frame, popup, state, title, lines, *scroll);
+        Overlay::Diff { title, lines, scroll, split_pane, .. } => {
+            draw_diff_overlay(frame, popup, state, title, lines, *scroll, *split_pane && area.width >= 110);
+        }
+        Overlay::Status { tab, scroll } => {
+            draw_status_overlay(frame, popup, state, *tab, *scroll);
         }
         Overlay::Rewind { turns, selected } => {
             let block = Block::default()
@@ -345,14 +362,28 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                         .context_window
                         .map(|c| format!("  {}", fmt_tokens(c)))
                         .unwrap_or_default();
-                    ListItem::new(Line::from(vec![
+                    let mut spans = vec![
                         Span::styled(active, Style::default().fg(if is_active { OK } else { MUTED })),
                         Span::styled(
                             m.id.clone(),
                             Style::default().fg(if is_active { ACCENT } else { BOT_FG }),
                         ),
-                        Span::styled(ctx, Style::default().fg(MUTED)),
-                    ]))
+                    ];
+                    if let Some(status) = m.load_status {
+                        let badge_col = match status {
+                            entropy::ModelLoadStatus::Loaded => OK,
+                            entropy::ModelLoadStatus::Loading => WARN,
+                            entropy::ModelLoadStatus::Unloaded => MUTED,
+                        };
+                        spans.push(Span::styled(
+                            format!(" [{}]", status.label()),
+                            Style::default().fg(badge_col),
+                        ));
+                    }
+                    if !ctx.is_empty() {
+                        spans.push(Span::styled(ctx, Style::default().fg(MUTED)));
+                    }
+                    ListItem::new(Line::from(spans))
                 })
                 .collect();
             let list = List::new(list_items).highlight_style(
@@ -493,6 +524,11 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                         }
                         if st.prompts > 0 {
                             parts.push(format!("{} prompt(s)", st.prompts));
+                        }
+                        if let Some(proto) = st.protocol.as_deref()
+                            && proto == entropy::MCP_STATELESS_PROTOCOL_VERSION
+                        {
+                            parts.push(format!("stateless {proto}"));
                         }
                         if st.tools.is_empty() {
                             parts.join(" · ")
@@ -1119,12 +1155,22 @@ fn draw_diff_overlay(
     title: &str,
     diff_lines: &[String],
     scroll: usize,
+    is_split: bool,
 ) {
+    let layout_hint = if is_split { "s modal" } else { "s split" };
     let block = Block::default()
-        .title(format!(" {title} (↑↓/j/k/PgUp/PgDn scroll · g/G top/bottom · Esc close) "))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            format!(" ↑↓/j/k/PgUp/PgDn scroll · g/G top/end · {layout_hint} · c copy · Esc/q close "),
+            Style::default().fg(MUTED),
+        ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT));
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(BOT_BG));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -1163,6 +1209,399 @@ fn draw_diff_overlay(
             .thumb_symbol("┃")
             .thumb_style(Style::default().fg(BORDER_SUBTLE));
         frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+    }
+}
+
+fn draw_status_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    active_tab: usize,
+    scroll: usize,
+) {
+    const TABS: [&str; 4] = [
+        "1 Overview",
+        "2 Context & Cost",
+        "3 Security & Sandbox",
+        "4 Tools & MCP/LSP",
+    ];
+    let tab = active_tab % TABS.len();
+    let block = Block::default()
+        .title(Span::styled(
+            " Status ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " Tab/←→/1-4 switch tab · ↑↓/j/k scroll · Esc/q close ",
+            Style::default().fg(MUTED),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(BORDER_FOCUS))
+        .style(Style::default().bg(BOT_BG));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(1)])
+        .split(inner);
+
+    let mut tab_spans: Vec<Span<'static>> = Vec::new();
+    for (i, label) in TABS.iter().enumerate() {
+        if i > 0 {
+            tab_spans.push(Span::styled("  ", Style::default().fg(BORDER_SUBTLE)));
+        }
+        let style = if i == tab {
+            Style::default()
+                .fg(USER_FG)
+                .bg(SEL_BG)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED)
+        };
+        tab_spans.push(Span::styled(format!(" {label} "), style));
+    }
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(tab_spans),
+            Line::from(Span::styled(
+                "─".repeat(chunks[0].width as usize),
+                Style::default().fg(BORDER_SUBTLE),
+            )),
+        ]),
+        chunks[0],
+    );
+
+    let kv = |k: &str, v: String, col: Color| -> Line<'static> {
+        Line::from(vec![
+            Span::styled(format!("  {k:<22}"), Style::default().fg(MUTED)),
+            Span::styled(v, Style::default().fg(col)),
+        ])
+    };
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match tab {
+        0 => {
+            let ep = state.connection.endpoint();
+            let mode = if state.plan_mode { "Plan (read-only)" } else { "Build" };
+            lines.push(Line::from(Span::styled(
+                "Endpoint & Model",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(kv("Provider / Source", state.connection.source_label.clone(), BOT_FG));
+            lines.push(kv(
+                "Model",
+                if state.connection.model.is_empty() {
+                    "(none)".into()
+                } else {
+                    state.connection.model.clone()
+                },
+                ACCENT_ALT,
+            ));
+            lines.push(kv("Wire protocol", state.connection.wire.label().into(), BOT_FG));
+            lines.push(kv("Base URL", state.connection.base_url.clone(), MUTED));
+            lines.push(kv(
+                "Reasoning",
+                format!(
+                    "effort={} · summary={}",
+                    state.connection.reasoning_effort.config_value(),
+                    state.connection.reasoning_summary.config_value()
+                ),
+                BOT_FG,
+            ));
+            lines.push(kv(
+                "Idle timeout",
+                format!("{}s", ep.effective_idle_timeout().as_secs()),
+                BOT_FG,
+            ));
+            lines.push(kv(
+                "Cache warming",
+                state.connection.cache_warming.config_value().into(),
+                if state.connection.cache_warming == entropy::CacheWarmingMode::Idle {
+                    OK
+                } else {
+                    MUTED
+                },
+            ));
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "Session & Workspace",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(kv("Session ID", state.chat.id.clone(), BOT_FG));
+            lines.push(kv("Mode", mode.into(), if state.plan_mode { WARN } else { OK }));
+            lines.push(kv("Workspace", state.workspace_root.display().to_string(), BOT_FG));
+            if let Some(wt) = &state.worktree_info {
+                lines.push(kv(
+                    "Session worktree",
+                    format!("{} ({})", wt.branch, wt.path.display()),
+                    BRANCH,
+                ));
+            }
+            if let Some(g) = &state.git {
+                lines.push(kv("Git", g.badge(), BRANCH));
+            }
+            lines.push(kv(
+                "Persistent shell",
+                if state.persistent_shell { "enabled (cwd/env)" } else { "off (ephemeral)" }.into(),
+                if state.persistent_shell { OK } else { MUTED },
+            ));
+        }
+        1 => {
+            let budget = entropy::ContextBudget::for_window_and_wire(
+                state.connection.context_window,
+                state.connection.wire,
+            )
+            .with_compaction_buffer(state.config.compaction.buffer.as_deref());
+            let used = state.usage_used;
+            let size = budget.context_window.max(1);
+            let pct = ((used as f64 / size as f64) * 100.0).min(100.0);
+            let bar_w = 24usize;
+            let filled = ((pct / 100.0) * bar_w as f64).round() as usize;
+            let bar = format!(
+                "[{}{}] {:.0}%",
+                "█".repeat(filled.min(bar_w)),
+                "░".repeat(bar_w.saturating_sub(filled)),
+                pct
+            );
+            lines.push(Line::from(Span::styled(
+                "Context Window & Compaction",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(kv("Usage meter", format!("{bar} ({} / {})", fmt_tokens(used), fmt_tokens(size)), if pct >= 80.0 { WARN } else { OK }));
+            lines.push(kv(
+                "Stage 1 prune",
+                format!(
+                    "{} ({:.0}% → {:.0}%) · pruned {} (epoch {})",
+                    fmt_tokens(budget.prune_threshold()),
+                    budget.prune_ratio * 100.0,
+                    budget.prune_target_ratio * 100.0,
+                    state.chat.prune_state.pruned_count(),
+                    state.chat.prune_state.epoch,
+                ),
+                BOT_FG,
+            ));
+            lines.push(kv(
+                "Stage 2 compact",
+                format!(
+                    "{} ({:.0}%) · bg={} ({}) · buffer={}",
+                    fmt_tokens(budget.compact_threshold()),
+                    budget.compact_ratio * 100.0,
+                    if state.config.compaction.background_enabled() { "on" } else { "off" },
+                    fmt_tokens(budget.background_compact_threshold()),
+                    state.config.compaction.buffer.as_deref().unwrap_or("default"),
+                ),
+                BOT_FG,
+            ));
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "Session Token & Cost Telemetry",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(kv("Completed turns", state.session_turns.to_string(), BOT_FG));
+            lines.push(kv(
+                "Main tokens",
+                format!(
+                    "in {} · out {} · cached {}",
+                    fmt_tokens(state.session_metrics.prompt_tokens),
+                    fmt_tokens(state.session_metrics.completion_tokens),
+                    fmt_tokens(state.session_metrics.cached_tokens),
+                ),
+                BOT_FG,
+            ));
+            if let Some(hit) = state.session_metrics.cache_hit_percent() {
+                lines.push(kv("Prompt cache hit", format!("{hit}%"), OK));
+            }
+            if state.subagent_usage.total_tokens > 0 {
+                lines.push(kv(
+                    "Subagent tokens",
+                    format!(
+                        "in {} · out {} · total {}",
+                        fmt_tokens(state.subagent_usage.prompt_tokens),
+                        fmt_tokens(state.subagent_usage.completion_tokens),
+                        fmt_tokens(state.subagent_usage.total_tokens),
+                    ),
+                    ACCENT_ALT,
+                ));
+            }
+            if let Some(total_usd) = state.total_session_cost_usd() {
+                let main_usd = state
+                    .session_metrics
+                    .estimated_cost_usd
+                    .map(entropy::format_usd)
+                    .unwrap_or_else(|| "$0".into());
+                let sub_note = state
+                    .subagent_cost_usd
+                    .map(|u| format!(" (main {main_usd} + subagents {})", entropy::format_usd(u)))
+                    .unwrap_or_default();
+                lines.push(kv(
+                    "Est. session cost",
+                    format!("{}{sub_note}", entropy::format_usd(total_usd)),
+                    OK,
+                ));
+            } else {
+                lines.push(kv("Est. session cost", "local / unpriced".into(), MUTED));
+            }
+        }
+        2 => {
+            let approval_str = match state.approvals {
+                entropy::ApprovalPolicy::Commands => "commands (ask shell; auto-allow safe reads)",
+                entropy::ApprovalPolicy::Everything => "everything (ask edits + shell)",
+                entropy::ApprovalPolicy::Never => "never (auto-run; denylist active)",
+            };
+            let trust_str = match &state.workspace_trust {
+                entropy::WorkspaceTrustStatus::NoProjectConfig => "no project .entropy/config.toml",
+                entropy::WorkspaceTrustStatus::SafeOnly => "safe-only settings",
+                entropy::WorkspaceTrustStatus::Trusted { .. } => "trusted (SHA-256 pinned)",
+                entropy::WorkspaceTrustStatus::Untrusted { .. } => "untrusted (sensitive settings withheld)",
+            };
+            lines.push(Line::from(Span::styled(
+                "Approvals, Sandbox & Workspace Trust",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(kv("Approval policy", approval_str.into(), BOT_FG));
+            lines.push(kv(
+                "OS sandbox",
+                state.sandbox.config_value().into(),
+                if state.sandbox.is_enabled() { OK } else { WARN },
+            ));
+            if !state.config.sandbox_writable_paths.is_empty() {
+                lines.push(kv(
+                    "Writable paths",
+                    state.config.sandbox_writable_paths.join(", "),
+                    BOT_FG,
+                ));
+            }
+            lines.push(kv(
+                "Workspace trust",
+                trust_str.into(),
+                if state.workspace_trust.is_untrusted() { WARN } else { OK },
+            ));
+            lines.push(kv(
+                "Safe-read auto",
+                if state.config.permissions.default_allow_safe { "on" } else { "off" }.into(),
+                BOT_FG,
+            ));
+            lines.push(kv(
+                "Danger denylist",
+                if state.config.permissions.default_deny_dangerous { "on" } else { "off" }.into(),
+                if state.config.permissions.default_deny_dangerous { OK } else { ERR },
+            ));
+            if !state.config.permissions.allow_commands.is_empty() {
+                lines.push(kv(
+                    "Allow rules",
+                    state.config.permissions.allow_commands.join(", "),
+                    OK,
+                ));
+            }
+            if !state.config.permissions.deny_commands.is_empty() {
+                lines.push(kv(
+                    "Deny rules",
+                    state.config.permissions.deny_commands.join(", "),
+                    ERR,
+                ));
+            }
+            let sess_prefixes = state.sessions.session_allowed_prefixes();
+            if !sess_prefixes.is_empty() {
+                lines.push(kv("Session prefixes", sess_prefixes.join(", "), ACCENT_ALT));
+            }
+        }
+        _ => {
+            lines.push(Line::from(Span::styled(
+                "Built-in Capabilities & Extensions",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            let mut caps = vec!["read", "glob", "grep"];
+            if state.capabilities.edits {
+                caps.extend(["write", "edit"]);
+            }
+            if state.capabilities.bash {
+                caps.push("bash");
+            }
+            if state.capabilities.subagents {
+                caps.push("subagent");
+            }
+            if state.config.web_fetch.unwrap_or(false) && state.sandbox.allows_network() {
+                caps.push("web_fetch");
+            }
+            lines.push(kv("Active tools", caps.join(", "), BOT_FG));
+            lines.push(kv(
+                "Post-edit check",
+                state
+                    .post_edit_check
+                    .clone()
+                    .unwrap_or_else(|| "off".into()),
+                BOT_FG,
+            ));
+            lines.push(kv(
+                "LSP servers",
+                if state.lsp_manager.is_some() {
+                    format!("active ({} configured)", state.config.lsp.len())
+                } else {
+                    "inactive".into()
+                },
+                if state.lsp_manager.is_some() { OK } else { MUTED },
+            ));
+            lines.push(kv("Custom tools", state.config.tools.len().to_string(), BOT_FG));
+            lines.push(kv("Lifecycle hooks", state.config.hooks.len().to_string(), BOT_FG));
+            lines.push(kv("Discovered skills", state.skills.len().to_string(), BOT_FG));
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "MCP Servers",
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            if state.mcp_statuses.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  None configured (run `/import` to migrate from Claude Code, Codex, Pi, or OpenCode).",
+                    Style::default().fg(MUTED),
+                )));
+            } else {
+                for st in &state.mcp_statuses {
+                    let (mark, col) = if st.connected { ("●", OK) } else { ("✖", ERR) };
+                    let proto = st
+                        .protocol
+                        .as_deref()
+                        .map(|p| format!(" [{p}]"))
+                        .unwrap_or_default();
+                    let detail = if st.connected {
+                        format!(
+                            "{} tools · {} res · {} prompts",
+                            st.tools.len(),
+                            st.resources,
+                            st.prompts
+                        )
+                    } else {
+                        st.error.clone().unwrap_or_else(|| "disconnected".into())
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {mark} "), Style::default().fg(col)),
+                        Span::styled(st.name.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(format!("{proto} — {detail}"), Style::default().fg(MUTED)),
+                    ]));
+                }
+            }
+        }
+    }
+
+    let max_scroll = lines.len().saturating_sub(chunks[1].height as usize);
+    state.overlay_max_scroll.set(max_scroll);
+    let scroll_top = scroll.min(max_scroll);
+    let visible_end = (scroll_top + chunks[1].height as usize).min(lines.len());
+    let visible: Vec<Line<'static>> = lines
+        .into_iter()
+        .skip(scroll_top)
+        .take(visible_end - scroll_top)
+        .collect();
+    frame.render_widget(Paragraph::new(visible), chunks[1]);
+    if max_scroll > 0 && chunks[1].width > 2 {
+        let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .thumb_symbol("┃")
+            .thumb_style(Style::default().fg(BORDER_SUBTLE));
+        frame.render_stateful_widget(scrollbar, chunks[1], &mut sb_state);
     }
 }
 

@@ -40,6 +40,7 @@ fn fake_manager(count: usize) -> McpManager {
             tools: Vec::new(),
             resources: 0,
             prompts: 0,
+            protocol: Some("2025-03-26".into()),
             error: None,
         }],
     }
@@ -914,4 +915,23 @@ async fn read_bounded_stdio_line_reports_frame_too_large() {
     let mut reader = BufReader::new(&data[..]);
     let err = read_bounded_stdio_line(&mut reader, 8).await.unwrap_err();
     assert!(matches!(err, StdioReadError::FrameTooLarge(_)));
+}
+
+#[test]
+fn detects_jsonrpc_stateless_initialize_rejection() {
+    assert!(is_jsonrpc_stateless_init_reject(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": { "code": -32601, "message": "Method not found" }
+    })));
+    assert!(is_jsonrpc_stateless_init_reject(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": { "code": -32600, "message": "Stateless MCP 2026-07-28 does not support initialize" }
+    })));
+    assert!(!is_jsonrpc_stateless_init_reject(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": { "code": -32000, "message": "Internal server error" }
+    })));
 }

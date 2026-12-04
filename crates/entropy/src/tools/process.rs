@@ -82,6 +82,12 @@ pub trait CommandRunner: Send + Sync {
     fn build_command(&self, _command: &str) -> Result<std::process::Command, String> {
         Err("background processes are not supported by this command runner".into())
     }
+
+    /// Optional host-visible writable temporary directory permitted by this runner (used by
+    /// [`PersistentShellRunner`] to persist session `cwd`/env cleanly inside OS sandboxes).
+    fn writable_temp_dir(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Pluggable provider for additional tools (e.g. MCP servers or user-defined custom tools).
@@ -510,6 +516,259 @@ impl CommandRunner for LocalShellRunner {
             cmd.args(["/S", "/C"]).raw_arg(format!("\"{command}\""));
         }
         cmd.current_dir(&self.cwd);
+        // Strip terminal Program Resume Protocol token (OSC 7577) so child tools cannot forge it.
+        cmd.env_remove("OSC7577_TOKEN");
+        Ok(cmd)
+    }
+}
+
+/// Session-scoped persistent shell wrapper over any [`CommandRunner`] (including OS sandboxes).
+///
+/// Preserves working directory (`cd`) and exported environment variables (`export FOO=bar`)
+/// across sequential `bash` invocations without maintaining a fragile interactive PTY, keeping
+/// per-command timeouts, streaming output, process-group cleanup, and OS sandboxing intact.
+pub struct PersistentShellRunner {
+    inner: Arc<dyn CommandRunner>,
+    root_cwd: PathBuf,
+    state: Arc<Mutex<PersistentShellState>>,
+    shell_label: String,
+    #[cfg(unix)]
+    seq: AtomicU64,
+}
+
+#[derive(Debug, Clone)]
+struct PersistentShellState {
+    cwd: PathBuf,
+    env: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(unix)]
+const MAX_PERSISTENT_ENV_VARS: usize = 64;
+#[cfg(unix)]
+const MAX_PERSISTENT_ENV_VALUE_BYTES: usize = 4_096;
+
+impl PersistentShellRunner {
+    pub fn new(inner: Arc<dyn CommandRunner>, root_cwd: impl Into<PathBuf>) -> Self {
+        let raw_root = root_cwd.into();
+        let root = std::fs::canonicalize(&raw_root).unwrap_or(raw_root);
+        let base_desc = inner.shell_description();
+        let shell_label = if let Some(stripped) = base_desc.strip_suffix(')') {
+            format!("{stripped}, persistent cwd/env)")
+        } else {
+            format!("{base_desc} (persistent cwd/env)")
+        };
+        Self {
+            inner,
+            root_cwd: root.clone(),
+            state: Arc::new(Mutex::new(PersistentShellState {
+                cwd: root,
+                env: std::collections::BTreeMap::new(),
+            })),
+            shell_label,
+            #[cfg(unix)]
+            seq: AtomicU64::new(1),
+        }
+    }
+
+    pub fn current_cwd(&self) -> PathBuf {
+        self.state
+            .lock()
+            .map(|g| g.cwd.clone())
+            .unwrap_or_else(|_| self.root_cwd.clone())
+    }
+
+    pub fn reset(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            g.cwd = self.root_cwd.clone();
+            g.env.clear();
+        }
+    }
+
+    #[cfg(unix)]
+    fn state_file_path(&self) -> PathBuf {
+        let base = self
+            .inner
+            .writable_temp_dir()
+            .unwrap_or_else(std::env::temp_dir);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        base.join(format!(
+            ".entropy-pshell-{}-{seq}.state",
+            std::process::id()
+        ))
+    }
+
+    #[cfg(unix)]
+    fn wrap_command(&self, command: &str, state_file: &Path) -> String {
+        let (cwd, env_vars) = {
+            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (g.cwd.clone(), g.env.clone())
+        };
+        let mut script = String::with_capacity(command.len() + 256);
+        let sf = shell_single_quote(&state_file.to_string_lossy());
+        script.push_str("__entropy_ps_save() { __ec=$?; { printf '__ENTROPY_PWD__=%s\\n' \"$PWD\"; env 2>/dev/null; } > ");
+        script.push_str(&sf);
+        script.push_str(" 2>/dev/null || true; exit $__ec; }\n");
+        script.push_str("trap __entropy_ps_save EXIT\n");
+        script.push_str("cd ");
+        script.push_str(&shell_single_quote(&cwd.to_string_lossy()));
+        script.push_str(" 2>/dev/null || true\n");
+        for (k, v) in &env_vars {
+            if is_valid_posix_env_name(k) {
+                script.push_str("export ");
+                script.push_str(k);
+                script.push('=');
+                script.push_str(&shell_single_quote(v));
+                script.push('\n');
+            }
+        }
+        script.push_str(command);
+        script
+    }
+
+    #[cfg(unix)]
+    fn absorb_state_file(&self, state_file: &Path) {
+        let raw = match std::fs::read_to_string(state_file) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let _ = std::fs::remove_file(state_file);
+
+        let mut new_cwd: Option<PathBuf> = None;
+        let mut observed_env: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+
+        for line in raw.lines() {
+            if let Some(pwd_str) = line.strip_prefix("__ENTROPY_PWD__=") {
+                let candidate = PathBuf::from(pwd_str.trim());
+                if candidate.is_dir() {
+                    let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                    let allowed = !self.inner.is_sandboxed()
+                        || canon.starts_with(&self.root_cwd)
+                        || self
+                            .inner
+                            .writable_temp_dir()
+                            .is_some_and(|t| canon.starts_with(&t));
+                    if allowed {
+                        new_cwd = Some(canon);
+                    }
+                }
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=')
+                && is_trackable_persistent_env(k, v)
+            {
+                let host_val = std::env::var(k).ok();
+                if host_val.as_deref() != Some(v) && observed_env.len() < MAX_PERSISTENT_ENV_VARS {
+                    observed_env.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+
+        if let Ok(mut g) = self.state.lock() {
+            if let Some(dir) = new_cwd {
+                g.cwd = dir;
+            }
+            g.env = observed_env;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_valid_posix_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(unix)]
+fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
+    if !is_valid_posix_env_name(key) || val.len() > MAX_PERSISTENT_ENV_VALUE_BYTES {
+        return false;
+    }
+    if val.contains('\0') || val.contains('\n') || val.contains('\r') {
+        return false;
+    }
+    !matches!(
+        key,
+        "PWD"
+            | "OLDPWD"
+            | "SHLVL"
+            | "_"
+            | "TMPDIR"
+            | "TERM"
+            | "OSC7577_TOKEN"
+            | "RANDOM"
+            | "SECONDS"
+            | "LINENO"
+            | "HOME"
+            | "USER"
+            | "LOGNAME"
+            | "SHELL"
+    ) && !key.starts_with("BASH_")
+        && !key.starts_with("ZSH_")
+        && !key.starts_with("__")
+}
+
+impl CommandRunner for PersistentShellRunner {
+    fn shell_description(&self) -> &str {
+        &self.shell_label
+    }
+
+    fn is_sandboxed(&self) -> bool {
+        self.inner.is_sandboxed()
+    }
+
+    fn writable_temp_dir(&self) -> Option<PathBuf> {
+        self.inner.writable_temp_dir()
+    }
+
+    fn run(
+        &self,
+        command: &str,
+        timeout: Duration,
+        cancel: watch::Receiver<bool>,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
+        self.run_streaming(command, timeout, cancel, None)
+    }
+
+    fn run_streaming(
+        &self,
+        command: &str,
+        timeout: Duration,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
+        #[cfg(unix)]
+        {
+            let state_file = self.state_file_path();
+            let wrapped = self.wrap_command(command, &state_file);
+            Box::pin(async move {
+                let res = self
+                    .inner
+                    .run_streaming(&wrapped, timeout, cancel, on_output)
+                    .await;
+                self.absorb_state_file(&state_file);
+                let _ = std::fs::remove_file(&state_file);
+                res
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            self.inner.run_streaming(command, timeout, cancel, on_output)
+        }
+    }
+
+    fn build_command(&self, command: &str) -> Result<std::process::Command, String> {
+        let mut cmd = self.inner.build_command(command)?;
+        if let Ok(g) = self.state.lock() {
+            cmd.current_dir(&g.cwd);
+            for (k, v) in &g.env {
+                cmd.env(k, v);
+            }
+        }
         Ok(cmd)
     }
 }

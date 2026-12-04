@@ -1508,3 +1508,57 @@ fn schema_aware_tool_argument_repair_handles_delimiters_primitives_and_bare_stri
         broken_wrapped
     );
 }
+
+#[test]
+fn responses_request_honors_reasoning_summary_and_provider_idle_timeouts() {
+    let msgs = vec![json!({"role": "user", "content": "hi"})];
+
+    let concise = build_responses_request_with_options(
+        "gpt-5",
+        "sys",
+        &msgs,
+        &[],
+        true,
+        None,
+        ReasoningEffort::High,
+        crate::models::ReasoningSummary::Concise,
+    );
+    assert_eq!(concise["reasoning"]["effort"], "high");
+    assert_eq!(concise["reasoning"]["summary"], "concise");
+
+    let suppressed = build_responses_request_with_options(
+        "gpt-5",
+        "sys",
+        &msgs,
+        &[],
+        true,
+        None,
+        ReasoningEffort::Medium,
+        crate::models::ReasoningSummary::None,
+    );
+    assert_eq!(suppressed["reasoning"]["effort"], "medium");
+    assert!(suppressed["reasoning"].get("summary").is_none());
+
+    let auto_detailed = build_responses_request_with_options(
+        "gpt-5",
+        "sys",
+        &msgs,
+        &[],
+        true,
+        None,
+        ReasoningEffort::Auto,
+        crate::models::ReasoningSummary::Detailed,
+    );
+    assert_eq!(auto_detailed["reasoning"]["summary"], "detailed");
+    assert!(auto_detailed["reasoning"].get("effort").is_none());
+
+    // Provider-aware idle timeout: 600s for cloud DeepSeek/Gemini, 180s default elsewhere.
+    let ds = ModelEndpoint::new("https://api.deepseek.com/v1/chat/completions", "k", "deepseek-v4-pro", 128_000);
+    assert_eq!(ds.effective_idle_timeout(), Duration::from_secs(600));
+    let gem = ModelEndpoint::new("https://generativelanguage.googleapis.com/v1beta", "k", "gemini-2.5-pro", 1_048_576);
+    assert_eq!(gem.effective_idle_timeout(), Duration::from_secs(600));
+    let local = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "deepseek-v4-flash", 65_536);
+    assert_eq!(local.effective_idle_timeout(), DEFAULT_STREAM_IDLE_TIMEOUT);
+    let custom = ds.with_stream_idle_timeout_secs(90);
+    assert_eq!(custom.effective_idle_timeout(), Duration::from_secs(90));
+}

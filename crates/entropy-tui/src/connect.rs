@@ -8,8 +8,9 @@
 use std::time::Duration;
 
 use entropy::{
-    EntropyConfig, ModelEndpoint, ModelInfo, ReasoningEffort, WireProtocol, endpoint_url,
-    find_provider_by_url, find_provider_preset, infer_context_window, models,
+    CacheWarmingMode, EntropyConfig, ModelEndpoint, ModelInfo, ModelLoadStatus, ReasoningEffort,
+    ReasoningSummary, WireProtocol, endpoint_url, find_provider_by_url, find_provider_preset,
+    infer_context_window, models,
 };
 
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 65_536;
@@ -27,6 +28,9 @@ pub struct ConnectionSpec {
     pub model: Option<String>,
     pub context_window: Option<u64>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub reasoning_summary: Option<ReasoningSummary>,
+    pub cache_warming: Option<CacheWarmingMode>,
+    pub stream_idle_timeout_secs: Option<u64>,
 }
 
 impl ConnectionSpec {
@@ -113,6 +117,9 @@ impl ConnectionSpec {
                 model,
                 context_window: cli_context.or(config.context_window),
                 reasoning_effort: cli_think.or(config.reasoning_effort),
+                reasoning_summary: config.reasoning_summary,
+                cache_warming: config.cache_warming,
+                stream_idle_timeout_secs: config.stream_idle_timeout_secs,
             };
         }
 
@@ -182,6 +189,9 @@ impl ConnectionSpec {
             model,
             context_window,
             reasoning_effort: cli_think.or(resolved.reasoning_effort),
+            reasoning_summary: resolved.reasoning_summary,
+            cache_warming: resolved.cache_warming,
+            stream_idle_timeout_secs: resolved.stream_idle_timeout_secs,
         }
     }
 
@@ -248,6 +258,9 @@ impl ConnectionSpec {
                 model: preset.default_model.map(str::to_string),
                 context_window: None,
                 reasoning_effort: None,
+                reasoning_summary: config.reasoning_summary,
+                cache_warming: config.cache_warming,
+                stream_idle_timeout_secs: config.stream_idle_timeout_secs,
             };
         }
 
@@ -286,6 +299,9 @@ impl ConnectionSpec {
             model: preset.and_then(|p| p.default_model.map(str::to_string)),
             context_window: None,
             reasoning_effort: None,
+            reasoning_summary: config.reasoning_summary,
+            cache_warming: config.cache_warming,
+            stream_idle_timeout_secs: config.stream_idle_timeout_secs,
         }
     }
 }
@@ -308,6 +324,12 @@ pub struct Connection {
     pub wire: WireProtocol,
     /// Reasoning/thinking budget override (`Auto` leaves model/server defaults untouched).
     pub reasoning_effort: ReasoningEffort,
+    /// Reasoning summary verbosity for OpenAI Responses API (`Auto`, `Concise`, `Detailed`, `None`).
+    pub reasoning_summary: ReasoningSummary,
+    /// Optional idle prompt-cache warming mode for cloud profiles (`Off` or `Idle`).
+    pub cache_warming: CacheWarmingMode,
+    /// Optional SSE idle timeout override in seconds.
+    pub stream_idle_timeout_secs: Option<u64>,
     /// Environment variable name used for auth (kept so `/config save-project` never writes raw keys).
     pub api_key_env: Option<String>,
     /// Whether the last `/v1/models` probe reached this server.
@@ -347,6 +369,9 @@ impl Connection {
             provider: spec.provider.clone(),
             wire: spec.wire.unwrap_or_default(),
             reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
+            reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
+            cache_warming: spec.cache_warming.unwrap_or_default(),
+            stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
             api_key_env: spec.api_key_env.clone(),
             reachable: false,
             connecting: true,
@@ -361,7 +386,9 @@ impl Connection {
             model: self.model.clone(),
             context_window: self.context_window,
             reasoning_effort: self.reasoning_effort,
+            reasoning_summary: self.reasoning_summary,
             wire: Some(self.wire),
+            stream_idle_timeout_secs: self.stream_idle_timeout_secs,
         }
     }
 
@@ -406,6 +433,9 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             .or_else(|| preset.map(|p| p.wire))
             .unwrap_or_default();
         let reasoning_effort = spec.reasoning_effort.unwrap_or_default();
+        let reasoning_summary = spec.reasoning_summary.unwrap_or_default();
+        let cache_warming = spec.cache_warming.unwrap_or_default();
+        let stream_idle_timeout_secs = spec.stream_idle_timeout_secs;
 
         // If a cloud provider preset needs an API key and none is set, return fast with a clear hint.
         if !is_local && api_key.trim().is_empty() && let Some(env_name) = &spec.api_key_env {
@@ -425,6 +455,9 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 provider: spec.provider,
                 wire,
                 reasoning_effort,
+                reasoning_summary,
+                cache_warming,
+                stream_idle_timeout_secs,
                 api_key_env: spec.api_key_env.clone(),
                 reachable: false,
                 connecting: false,
@@ -450,6 +483,9 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             spec.provider.or_else(|| preset.map(|p| p.id.to_string())),
             wire,
             reasoning_effort,
+            reasoning_summary,
+            cache_warming,
+            stream_idle_timeout_secs,
             spec.api_key_env,
             timeout,
         )
@@ -534,6 +570,9 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 provider: Some((*prov_id).to_string()),
                 wire: WireProtocol::OpenAiCompletions,
                 reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
+                reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
+                cache_warming: spec.cache_warming.unwrap_or_default(),
+                stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
@@ -557,6 +596,9 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 provider: Some((*prov_id).to_string()),
                 wire: WireProtocol::OpenAiCompletions,
                 reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
+                reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
+                cache_warming: spec.cache_warming.unwrap_or_default(),
+                stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
@@ -580,6 +622,9 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         provider: None,
         wire: WireProtocol::OpenAiCompletions,
         reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
+        reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
+        cache_warming: spec.cache_warming.unwrap_or_default(),
+        stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
         api_key_env: None,
         reachable: false,
         connecting: false,
@@ -601,6 +646,9 @@ async fn finalize_connection(
     provider: Option<String>,
     wire: WireProtocol,
     reasoning_effort: ReasoningEffort,
+    reasoning_summary: ReasoningSummary,
+    cache_warming: CacheWarmingMode,
+    stream_idle_timeout_secs: Option<u64>,
     api_key_env: Option<String>,
     timeout: Duration,
 ) -> Connection {
@@ -634,6 +682,9 @@ async fn finalize_connection(
                 provider,
                 wire,
                 reasoning_effort,
+                reasoning_summary,
+                cache_warming,
+                stream_idle_timeout_secs,
                 api_key_env,
                 reachable: true,
                 connecting: false,
@@ -667,6 +718,9 @@ async fn finalize_connection(
                 provider,
                 wire,
                 reasoning_effort,
+                reasoning_summary,
+                cache_warming,
+                stream_idle_timeout_secs,
                 api_key_env,
                 reachable: false,
                 connecting: false,
@@ -725,7 +779,9 @@ fn pick_model(requested: Option<&str>, available: &[ModelInfo]) -> String {
         return req.to_string();
     }
     available
-        .first()
+        .iter()
+        .find(|m| m.load_status == Some(ModelLoadStatus::Loaded))
+        .or_else(|| available.first())
         .map(|m| m.id.clone())
         .unwrap_or_default()
 }

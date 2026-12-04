@@ -27,8 +27,9 @@ use tokio::sync::watch;
 
 use crate::approval::ApprovalRules;
 use crate::chat::ChatStore;
+use crate::config::CompactionConfig;
 use crate::hooks::HookRunner;
-use crate::models::ReasoningEffort;
+use crate::models::{ReasoningEffort, ReasoningSummary};
 use crate::tools::{Kind, ToolProvider, Workspace, kind};
 
 /// Model replies in one turn before the agent pauses and hands back to the user.
@@ -228,13 +229,17 @@ pub struct ModelEndpoint {
     pub context_window: u64,
     /// Optional reasoning/thinking effort override (`Auto` leaves server defaults untouched).
     pub reasoning_effort: ReasoningEffort,
+    /// Optional reasoning summary verbosity for OpenAI Responses API (`Auto`, `Concise`, `Detailed`, `None`).
+    pub reasoning_summary: ReasoningSummary,
     /// Optional explicit wire protocol override (prevents proxied/custom URLs from falling back
     /// to URL-heuristic misclassification, e.g. proxied `GoogleGenAi` endpoints).
     pub wire: Option<crate::models::WireProtocol>,
+    /// Optional SSE idle timeout override in seconds (defaults to provider-aware 180s or 600s for DeepSeek/Gemini).
+    pub stream_idle_timeout_secs: Option<u64>,
 }
 
 impl ModelEndpoint {
-    /// Creates an endpoint with default (`Auto`) reasoning effort.
+    /// Creates an endpoint with default (`Auto`) reasoning effort and summary.
     pub fn new(
         completions_url: impl Into<String>,
         api_key: impl Into<String>,
@@ -247,7 +252,9 @@ impl ModelEndpoint {
             model: model.into(),
             context_window,
             reasoning_effort: ReasoningEffort::Auto,
+            reasoning_summary: ReasoningSummary::Auto,
             wire: None,
+            stream_idle_timeout_secs: None,
         }
     }
 
@@ -267,6 +274,26 @@ impl ModelEndpoint {
     pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning_effort = effort;
         self
+    }
+
+    /// Sets an explicit reasoning summary verbosity for OpenAI Responses API.
+    pub fn with_reasoning_summary(mut self, summary: ReasoningSummary) -> Self {
+        self.reasoning_summary = summary;
+        self
+    }
+
+    /// Sets an explicit SSE idle timeout override in seconds.
+    pub fn with_stream_idle_timeout_secs(mut self, secs: u64) -> Self {
+        self.stream_idle_timeout_secs = Some(secs.max(10));
+        self
+    }
+
+    /// Returns the effective SSE idle timeout for this endpoint.
+    pub fn effective_idle_timeout(&self) -> Duration {
+        if let Some(secs) = self.stream_idle_timeout_secs {
+            return Duration::from_secs(secs.max(10));
+        }
+        crate::models::default_stream_idle_timeout(&self.completions_url, &self.model)
     }
 }
 
@@ -289,6 +316,8 @@ pub struct TurnConfig {
     pub extra_tools: Vec<Arc<dyn ToolProvider>>,
     /// Optional lifecycle hooks (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `post-turn`).
     pub hooks: Option<HookRunner>,
+    /// Context compaction buffer and background pre-compaction settings.
+    pub compaction: CompactionConfig,
     pub max_steps: usize,
 }
 
@@ -313,6 +342,7 @@ impl TurnConfig {
             subagents: None,
             extra_tools: Vec::new(),
             hooks: None,
+            compaction: CompactionConfig::default(),
             max_steps: MAX_STEPS,
         }
     }
@@ -349,6 +379,11 @@ impl TurnConfig {
 
     pub fn with_hooks(mut self, hooks: HookRunner) -> Self {
         self.hooks = Some(hooks);
+        self
+    }
+
+    pub fn with_compaction(mut self, compaction: CompactionConfig) -> Self {
+        self.compaction = compaction;
         self
     }
 

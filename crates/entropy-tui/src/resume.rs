@@ -1,0 +1,152 @@
+//! Terminal Program Resume Protocol (OSC 7577) integration.
+//!
+//! When launched inside a terminal emulator that sets `OSC7577_TOKEN`, Entropy emits OSC 7577
+//! sequences so the terminal can automatically reopen the active session after a restart or crash,
+//! preserving workspace path, session ID, profile, mode, and sandbox flags.
+//!
+//! `OSC7577_TOKEN` is stripped from child tool processes (`LocalShellRunner` / `SandboxedShellRunner`)
+//! so untrusted commands cannot forge terminal resume commands.
+
+use std::io::{self, IsTerminal as _, Write as _};
+use std::path::Path;
+
+use entropy::SandboxMode;
+
+/// Tracks the active terminal OSC 7577 resume token and last emitted command.
+#[derive(Debug, Default)]
+pub struct Osc7577Resume {
+    token: Option<String>,
+    last_command: Option<String>,
+}
+
+impl Osc7577Resume {
+    /// Captures `OSC7577_TOKEN` from the environment if present and stdout is a TTY.
+    pub fn from_env() -> Self {
+        if !io::stdout().is_terminal() {
+            return Self::default();
+        }
+        let token = std::env::var("OSC7577_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control() || c == ';'));
+        Self {
+            token,
+            last_command: None,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.token.is_some()
+    }
+
+    /// Emits an OSC 7577 update if the resume command changed since the last emission.
+    pub fn update(&mut self, command: String) {
+        let Some(ref token) = self.token else {
+            return;
+        };
+        if self.last_command.as_deref() == Some(command.as_str()) {
+            return;
+        }
+        let seq = format_osc7577(token, &command);
+        let mut out = io::stdout();
+        let _ = out.write_all(seq.as_bytes());
+        let _ = out.flush();
+        self.last_command = Some(command);
+    }
+
+    /// Clears the terminal's resume state on clean exit so a deliberate quit is not auto-reopened.
+    pub fn clear(&mut self) {
+        let Some(ref token) = self.token else {
+            return;
+        };
+        if self.last_command.take().is_none() {
+            return;
+        }
+        let seq = format_osc7577(token, "");
+        let mut out = io::stdout();
+        let _ = out.write_all(seq.as_bytes());
+        let _ = out.flush();
+    }
+}
+
+/// Formats an OSC 7577 Program Resume Protocol escape sequence (`ESC ] 7577 ; <token> ; <cmd> BEL`).
+pub fn format_osc7577(token: &str, command: &str) -> String {
+    let clean_cmd: String = command
+        .chars()
+        .filter(|&c| !c.is_control())
+        .collect();
+    format!("\x1b]7577;{token};{clean_cmd}\x07")
+}
+
+/// Builds a shell-safe `entropy --session ...` resume command for the active TUI session.
+pub fn build_resume_command(
+    session_id: &str,
+    workspace_root: &Path,
+    profile: Option<&str>,
+    plan_mode: bool,
+    sandbox: SandboxMode,
+    persistent_shell: bool,
+) -> String {
+    let mut parts: Vec<String> = vec!["entropy".into()];
+    if !session_id.trim().is_empty() {
+        parts.push("--session".into());
+        parts.push(shell_quote(session_id));
+    }
+    if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push("--profile".into());
+        parts.push(shell_quote(p));
+    }
+    if plan_mode {
+        parts.push("--plan".into());
+    }
+    if sandbox.is_enabled() {
+        parts.push("--sandbox".into());
+        parts.push(sandbox.config_value().into());
+    }
+    if persistent_shell {
+        parts.push("--persistent-shell".into());
+    }
+    parts.push(shell_quote(&workspace_root.to_string_lossy()));
+    parts.join(" ")
+}
+
+fn shell_quote(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':'))
+    {
+        raw.to_string()
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_osc7577_sequence_and_strips_controls() {
+        let seq = format_osc7577("tok123", "entropy --session abc\x1b[31m /tmp/repo");
+        assert_eq!(seq, "\x1b]7577;tok123;entropy --session abc[31m /tmp/repo\x07");
+        let clear = format_osc7577("tok123", "");
+        assert_eq!(clear, "\x1b]7577;tok123;\x07");
+    }
+
+    #[test]
+    fn builds_resume_command_preserving_session_and_flags() {
+        let cmd = build_resume_command(
+            "chat-42",
+            Path::new("/Users/dev/my repo"),
+            Some("claude"),
+            true,
+            SandboxMode::Workspace,
+            true,
+        );
+        assert_eq!(
+            cmd,
+            "entropy --session chat-42 --profile claude --plan --sandbox workspace --persistent-shell '/Users/dev/my repo'"
+        );
+    }
+}

@@ -1173,3 +1173,51 @@ fn interpolate_shell_template_handles_all_quote_contexts() {
         assert!(rendered.contains("^\""), "{rendered}");
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persistent_shell_runner_preserves_cwd_and_exported_env_across_calls() {
+    let dir = std::env::temp_dir().join(format!("entropy-pshell-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("nested_sub");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let inner = Arc::new(LocalShellRunner::new(&dir));
+    let runner = PersistentShellRunner::new(inner, &dir);
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+
+    // 1. Change directory and export an env variable; verify exit code preserved.
+    let out1 = runner
+        .run("cd nested_sub && export ENTROPY_PERSIST_CHECK=alive_42 && pwd", Duration::from_secs(5), cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(out1.exit_summary, "exit code 0");
+    assert!(out1.output.contains("nested_sub"), "{}", out1.output);
+
+    // 2. Subsequent command starts in `nested_sub` and sees `ENTROPY_PERSIST_CHECK`.
+    let out2 = runner
+        .run("printf '%s|%s' \"$PWD\" \"$ENTROPY_PERSIST_CHECK\"", Duration::from_secs(5), cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(out2.exit_summary, "exit code 0");
+    assert!(out2.output.contains("nested_sub"), "cwd not persisted: {}", out2.output);
+    assert!(out2.output.contains("|alive_42"), "env not persisted: {}", out2.output);
+
+    // 3. Non-zero exit code is preserved faithfully.
+    let out3 = runner
+        .run("exit 7", Duration::from_secs(5), cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(out3.exit_summary, "exit code 7");
+
+    // 4. `reset()` restores root cwd and clears exported env.
+    runner.reset();
+    let out4 = runner
+        .run("printf '%s|%s' \"$PWD\" \"${ENTROPY_PERSIST_CHECK:-unset}\"", Duration::from_secs(5), cancel)
+        .await
+        .unwrap();
+    assert!(!out4.output.contains("nested_sub"), "cwd not reset: {}", out4.output);
+    assert!(out4.output.contains("|unset"), "env not reset: {}", out4.output);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -16,7 +16,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -45,6 +45,8 @@ const MCP_MAX_TOOL_OUTPUT_CHARS: usize = 128_000;
 const MCP_MAX_TOOL_DESC_CHARS: usize = 1_024;
 const MCP_MAX_TOOL_SCHEMA_BYTES: usize = 16 * 1024;
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+/// Stateless MCP Streamable HTTP revision (no `initialize` handshake or `Mcp-Session-Id`).
+pub const MCP_STATELESS_PROTOCOL_VERSION: &str = "2026-07-28";
 const MAX_LIST_PAGES: usize = 20;
 const OAUTH_EXPIRY_SKEW: Duration = Duration::from_secs(30);
 /// When more than this many MCP tools are configured, expose deferred `mcp_discover` + `mcp_call`
@@ -112,6 +114,8 @@ pub struct McpServerStatus {
     pub tools: Vec<String>,
     pub resources: usize,
     pub prompts: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
     pub error: Option<String>,
 }
 
@@ -513,6 +517,9 @@ struct HttpMcpClient {
     oauth_token: Mutex<Option<CachedOAuthToken>>,
     pkce_refresh_available: Mutex<Option<bool>>,
     capabilities: Mutex<ServerCapabilities>,
+    /// Active MCP protocol revision (`"2025-03-26"` stateful or `"2026-07-28"` stateless).
+    protocol_version: Mutex<String>,
+    stateless: AtomicBool,
     next_id: AtomicU64,
 }
 
@@ -535,6 +542,24 @@ impl HttpMcpClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("building OAuth HTTP client for MCP server")?;
+        let configured_proto = cfg
+            .protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let is_stateless = configured_proto == Some(MCP_STATELESS_PROTOCOL_VERSION);
+        let initial_proto = configured_proto
+            .unwrap_or(MCP_PROTOCOL_VERSION)
+            .to_string();
+        let initial_caps = if is_stateless {
+            // Stateless `2026-07-28` servers skip `initialize`; probe resources/prompts gracefully.
+            ServerCapabilities {
+                resources: true,
+                prompts: true,
+            }
+        } else {
+            ServerCapabilities::default()
+        };
         let client = Self {
             name: name.to_string(),
             url,
@@ -545,11 +570,29 @@ impl HttpMcpClient {
             reinit_lock: Mutex::new(()),
             oauth_token: Mutex::new(None),
             pkce_refresh_available: Mutex::new(None),
-            capabilities: Mutex::new(ServerCapabilities::default()),
+            capabilities: Mutex::new(initial_caps),
+            protocol_version: Mutex::new(initial_proto),
+            stateless: AtomicBool::new(is_stateless),
             next_id: AtomicU64::new(1),
         };
-        client.initialize().await?;
+        if !is_stateless {
+            client.initialize().await?;
+        }
         Ok(client)
+    }
+
+    async fn protocol_version(&self) -> String {
+        self.protocol_version.lock().await.clone()
+    }
+
+    async fn switch_to_stateless(&self) {
+        self.stateless.store(true, Ordering::SeqCst);
+        *self.protocol_version.lock().await = MCP_STATELESS_PROTOCOL_VERSION.to_string();
+        *self.session_id.lock().await = None;
+        *self.capabilities.lock().await = ServerCapabilities {
+            resources: true,
+            prompts: true,
+        };
     }
 
     async fn capabilities(&self) -> ServerCapabilities {
@@ -714,25 +757,55 @@ impl HttpMcpClient {
             .await
         {
             Ok(v) => v,
-            Err(HttpMcpError::Unauthorized(failed_tok)) if self.can_refresh_auth().await => self
-                .post_jsonrpc(
-                    "initialize",
-                    initialize_params(),
-                    true,
-                    true,
-                    failed_tok.as_deref(),
-                )
-                .await
-                .map_err(HttpMcpError::into_anyhow)
-                .with_context(|| {
-                    format!("initializing Streamable HTTP MCP server `{}`", self.name)
-                })?,
+            Err(HttpMcpError::StatelessFallback) => {
+                tracing::debug!(
+                    server = %self.name,
+                    "MCP server rejected `initialize`; falling back to stateless {MCP_STATELESS_PROTOCOL_VERSION}"
+                );
+                self.switch_to_stateless().await;
+                return Ok(());
+            }
+            Err(HttpMcpError::Unauthorized(failed_tok)) if self.can_refresh_auth().await => {
+                match self
+                    .post_jsonrpc(
+                        "initialize",
+                        initialize_params(),
+                        true,
+                        true,
+                        failed_tok.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(HttpMcpError::StatelessFallback) => {
+                        tracing::debug!(
+                            server = %self.name,
+                            "MCP server rejected `initialize` after auth refresh; falling back to stateless {MCP_STATELESS_PROTOCOL_VERSION}"
+                        );
+                        self.switch_to_stateless().await;
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        return Err(err.into_anyhow()).with_context(|| {
+                            format!("initializing Streamable HTTP MCP server `{}`", self.name)
+                        });
+                    }
+                }
+            }
             Err(err) => {
                 return Err(err.into_anyhow()).with_context(|| {
                     format!("initializing Streamable HTTP MCP server `{}`", self.name)
                 });
             }
         };
+        if let Some(negotiated) = init_res
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self.protocol_version.lock().await = negotiated.to_string();
+        }
         *self.capabilities.lock().await = ServerCapabilities::from_init_result(&init_res);
         // Notification — remote servers typically respond `202 Accepted` with empty body.
         let _ = self
@@ -768,7 +841,9 @@ impl HttpMcpClient {
                     force_refresh_next = true;
                     failed_token = tok;
                 }
-                Err(HttpMcpError::SessionExpired(sent_sid)) if !reinitialized => {
+                Err(HttpMcpError::SessionExpired(sent_sid))
+                    if !reinitialized && !self.stateless.load(Ordering::SeqCst) =>
+                {
                     tracing::debug!(server = %self.name, "MCP HTTP session expired (404); re-initializing");
                     reinitialized = true;
                     // Serialize re-init so concurrent 404s don't wipe a newly established session ID.
@@ -790,15 +865,20 @@ impl HttpMcpClient {
         force_refresh_auth: bool,
         failed_token: Option<&str>,
     ) -> anyhow::Result<(reqwest::RequestBuilder, Option<String>, Option<String>)> {
+        let proto = self.protocol_version.lock().await.clone();
         let mut req = self
             .http
             .post(&self.url)
             .timeout(MCP_REQUEST_TIMEOUT)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", MCP_PROTOCOL_VERSION)
+            .header("MCP-Protocol-Version", proto)
             .json(payload);
-        let sid = self.session_id.lock().await.clone();
+        let sid = if self.stateless.load(Ordering::SeqCst) {
+            None
+        } else {
+            self.session_id.lock().await.clone()
+        };
         if let Some(ref sid_val) = sid {
             req = req.header("Mcp-Session-Id", sid_val);
         }
@@ -890,6 +970,26 @@ impl HttpMcpClient {
                 .await
                 .unwrap_or_default();
             let text = String::from_utf8_lossy(&bytes);
+            if is_init
+                && self.cfg.protocol.is_none()
+                && matches!(
+                    status,
+                    reqwest::StatusCode::BAD_REQUEST
+                        | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                        | reqwest::StatusCode::NOT_IMPLEMENTED
+                )
+            {
+                let lower = text.to_ascii_lowercase();
+                let is_stateless_reject = lower.contains("stateless")
+                    || lower.contains("2026-07-28")
+                    || lower.contains("method not found")
+                    || lower.contains("initialize")
+                    || lower.contains("-32601")
+                    || status == reqwest::StatusCode::NOT_IMPLEMENTED;
+                if is_stateless_reject {
+                    return Err(HttpMcpError::StatelessFallback);
+                }
+            }
             return Err(HttpMcpError::Other(anyhow::anyhow!(
                 "MCP server `{}` returned {status}: {}",
                 self.name,
@@ -921,6 +1021,12 @@ impl HttpMcpClient {
             let val: Value = serde_json::from_str(trimmed)
                 .with_context(|| format!("invalid JSON from MCP server `{}`", self.name))
                 .map_err(HttpMcpError::Other)?;
+            if is_init
+                && self.cfg.protocol.is_none()
+                && is_jsonrpc_stateless_init_reject(&val)
+            {
+                return Err(HttpMcpError::StatelessFallback);
+            }
             if let Some(res) = extract_jsonrpc_response(&val, id) {
                 return res.map_err(HttpMcpError::Other);
             }
@@ -932,9 +1038,28 @@ impl HttpMcpClient {
     }
 }
 
+fn is_jsonrpc_stateless_init_reject(val: &Value) -> bool {
+    let Some(err) = val.get("error").filter(|v| !v.is_null()) else {
+        return false;
+    };
+    if err.get("code").and_then(Value::as_i64) == Some(-32601) {
+        return true;
+    }
+    let msg = err["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    msg.contains("stateless")
+        || msg.contains("2026-07-28")
+        || msg.contains("method not found")
+        || msg.contains("does not support initialize")
+        || msg.contains("initialize is not supported")
+}
+
 enum HttpMcpError {
     SessionExpired(Option<String>),
     Unauthorized(Option<String>),
+    StatelessFallback,
     Other(anyhow::Error),
 }
 
@@ -943,6 +1068,7 @@ impl HttpMcpError {
         match self {
             Self::SessionExpired(_) => anyhow::anyhow!("MCP HTTP session expired"),
             Self::Unauthorized(_) => anyhow::anyhow!("MCP HTTP 401 Unauthorized"),
+            Self::StatelessFallback => anyhow::anyhow!("MCP server requires stateless protocol"),
             Self::Other(e) => e,
         }
     }
@@ -1201,6 +1327,13 @@ impl McpTransportClient {
         }
     }
 
+    async fn protocol_version(&self) -> String {
+        match self {
+            Self::Stdio(_) => MCP_PROTOCOL_VERSION.to_string(),
+            Self::Http(c) => c.protocol_version().await,
+        }
+    }
+
     async fn list_tools(&self, server_name: &str) -> anyhow::Result<Vec<McpToolInfo>> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
@@ -1451,6 +1584,7 @@ impl McpManager {
                         tools: Vec::new(),
                         resources: 0,
                         prompts: 0,
+                        protocol: cfg.protocol.clone(),
                         error: Some("disabled".into()),
                     },
                 );
@@ -1459,6 +1593,7 @@ impl McpManager {
                 Ok(client) => match client.list_tools(&name).await {
                     Ok(server_tools) => {
                         let caps = client.capabilities().await;
+                        let proto = client.protocol_version().await;
                         let server_resources = if caps.resources {
                             client.list_resources(&name).await.unwrap_or_default()
                         } else {
@@ -1480,6 +1615,7 @@ impl McpManager {
                             tools: names,
                             resources: server_resources.len(),
                             prompts: server_prompts.len(),
+                            protocol: Some(proto),
                             error: None,
                         };
                         (
@@ -1499,6 +1635,7 @@ impl McpManager {
                             tools: Vec::new(),
                             resources: 0,
                             prompts: 0,
+                            protocol: cfg.protocol.clone(),
                             error: Some(format!("{e:#}")),
                         };
                         (name, None, Vec::new(), Vec::new(), Vec::new(), status)
@@ -1512,6 +1649,7 @@ impl McpManager {
                         tools: Vec::new(),
                         resources: 0,
                         prompts: 0,
+                        protocol: cfg.protocol.clone(),
                         error: Some(format!("{e:#}")),
                     };
                     (name, None, Vec::new(), Vec::new(), Vec::new(), status)

@@ -323,6 +323,17 @@ impl CommandRunner for SandboxedShellRunner {
         true
     }
 
+    fn writable_temp_dir(&self) -> Option<PathBuf> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            self.ensure_session_temp_dir().ok()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            None
+        }
+    }
+
     fn run(
         &self,
         command: &str,
@@ -486,6 +497,7 @@ fn scrub_sandbox_ipc_env(cmd: &mut std::process::Command) {
         "GPG_AGENT_INFO",
         "DBUS_SESSION_BUS_ADDRESS",
         "TMUX",
+        "OSC7577_TOKEN",
     ] {
         cmd.env_remove(var);
     }

@@ -23,6 +23,7 @@ pub mod events;
 pub mod files;
 pub mod git;
 pub mod hooks;
+pub mod import;
 pub mod lsp;
 pub mod mcp;
 pub mod models;
@@ -47,13 +48,13 @@ pub use chat::{
 };
 pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
 pub use config::{
-    CustomToolConfig, EntropyConfig, LoadedConfig, McpOAuthConfig, McpServerConfig, ProfileConfig,
-    ProjectConfigSplit, ResolvedEndpointConfig, SubagentConfig, TrustedWorkspaceEntry,
-    WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
+    CompactionConfig, CustomToolConfig, EntropyConfig, LoadedConfig, McpOAuthConfig,
+    McpServerConfig, ProfileConfig, ProjectConfigSplit, ResolvedEndpointConfig, SubagentConfig,
+    TrustedWorkspaceEntry, WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
 };
 pub use context::{
     COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget, PruneReport, PruneState,
-    TokenCalibrator, plan_compaction_for_budget,
+    TokenCalibrator, parse_compaction_buffer, plan_compaction_for_budget,
 };
 pub use edit::{EditOutcome, EditSpec, MatchStrategy, apply_edit, apply_multi_edit, unified_diff};
 pub use engine::{
@@ -65,11 +66,15 @@ pub use engine::{
 pub use events::{DEFAULT_EVENT_LOG_CAPACITY, EventLog, SequencedEvent};
 pub use git::{
     CommitResult, EphemeralWorktree, GitSummary, PrDraft, PullRequestInfo, PushResult, ReviewDiff,
-    ReviewTarget, WorktreeChanges,
+    ReviewTarget, SessionWorktreeInfo, WorktreeChanges, create_or_attach_session_worktree,
 };
 pub use hooks::{
     HookConfig, HookEvent, HookRunner, PreToolHookOutcome, detect_post_edit_check,
     is_lsp_post_edit_mode, resolve_post_edit_check,
+};
+pub use import::{
+    ImportApplyResult, ImportReport, ImportSource, ImportedMcpServer, apply_imports_to_config,
+    discover_imports,
 };
 pub use lsp::{
     DEFAULT_LSP_DIAGNOSTIC_WAIT, DEFAULT_LSP_QUERY_TIMEOUT, LspDiagnostic, LspLocation, LspManager,
@@ -77,16 +82,17 @@ pub use lsp::{
     format_lsp_symbols, path_to_file_uri, resolve_symbol_position,
 };
 pub use mcp::{
-    LAZY_MCP_THRESHOLD, McpAuthOutcome, McpManager, McpOAuthTokenRecord, McpPromptArgument,
-    McpPromptInfo, McpPromptMessage, McpResourceInfo, McpServerStatus, McpTokenStore, McpToolInfo,
-    OAuthMetadata, PkcePair, RegisteredClient, authorize_mcp_oauth, discover_oauth_metadata,
-    generate_pkce_pair, load_or_refresh_stored_token, refresh_oauth_token, register_oauth_client,
+    LAZY_MCP_THRESHOLD, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpManager,
+    McpOAuthTokenRecord, McpPromptArgument, McpPromptInfo, McpPromptMessage, McpResourceInfo,
+    McpServerStatus, McpTokenStore, McpToolInfo, OAuthMetadata, PkcePair, RegisteredClient,
+    authorize_mcp_oauth, discover_oauth_metadata, generate_pkce_pair, load_or_refresh_stored_token,
+    refresh_oauth_token, register_oauth_client,
 };
 pub use models::{
-    BUILTIN_PROVIDERS, ModelInfo, ModelPricing, ProviderPreset, ReasoningEffort, WireProtocol,
-    completions_url, endpoint_url, estimate_cost_usd, estimate_model_pricing, fetch_models,
-    find_provider_by_url, find_provider_preset, format_usd, infer_context_window, is_local_url,
-    normalize_base_url,
+    BUILTIN_PROVIDERS, CacheWarmingMode, ModelInfo, ModelLoadStatus, ModelPricing, ProviderPreset,
+    ReasoningEffort, ReasoningSummary, WireProtocol, completions_url, default_stream_idle_timeout,
+    endpoint_url, estimate_cost_usd, estimate_model_pricing, fetch_models, find_provider_by_url,
+    find_provider_preset, format_usd, infer_context_window, is_local_url, normalize_base_url,
 };
 pub use prompt::{
     LearnMemoryResult, MAX_MEMORY_CHARS, PROJECT_MEMORY_FILE, PromptConfig, append_project_memory,
@@ -113,13 +119,14 @@ pub use wire::{
     StreamOptions, StreamRepetitionGuard, answer_headroom_tokens, apply_cache_hints,
     compute_thinking_budget, find_tool_parameters_schema, http_client, is_context_overflow_error,
     repair_tool_arguments, repair_tool_arguments_with_schema, stream_chat_with_cache,
+    warm_prompt_cache,
 };
 pub use tools::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry,
     DEFAULT_WEB_FETCH_MAX_CHARS, FileReadTracker, HARD_WEB_FETCH_MAX_CHARS, HostFileSystem, Kind,
-    LocalShellRunner, OutputCallback, PathMapper, PostEditChecker, ReplayPolicy, ToolProvider,
-    WebFetchProvider, Workspace, WorkspaceFolder, clean_ansi_and_cr, clip, clip_inline,
-    compact_command_output, html_to_markdown, inline_output_cap, is_blocked_ip, kind,
-    offload_if_large, replay_policy, run_process, run_process_streaming,
+    LocalShellRunner, OutputCallback, PathMapper, PersistentShellRunner, PostEditChecker,
+    ReplayPolicy, ToolProvider, WebFetchProvider, Workspace, WorkspaceFolder, clean_ansi_and_cr,
+    clip, clip_inline, compact_command_output, html_to_markdown, inline_output_cap, is_blocked_ip,
+    kind, offload_if_large, replay_policy, run_process, run_process_streaming,
     subagent_inline_output_cap,
 };
