@@ -532,6 +532,7 @@ pub struct PersistentShellRunner {
     root_cwd: PathBuf,
     state: Arc<Mutex<PersistentShellState>>,
     shell_label: String,
+    #[cfg(unix)]
     seq: AtomicU64,
 }
 
@@ -541,7 +542,9 @@ struct PersistentShellState {
     env: std::collections::BTreeMap<String, String>,
 }
 
+#[cfg(unix)]
 const MAX_PERSISTENT_ENV_VARS: usize = 64;
+#[cfg(unix)]
 const MAX_PERSISTENT_ENV_VALUE_BYTES: usize = 4_096;
 
 impl PersistentShellRunner {
@@ -562,6 +565,7 @@ impl PersistentShellRunner {
                 env: std::collections::BTreeMap::new(),
             })),
             shell_label,
+            #[cfg(unix)]
             seq: AtomicU64::new(1),
         }
     }
@@ -580,6 +584,7 @@ impl PersistentShellRunner {
         }
     }
 
+    #[cfg(unix)]
     fn state_file_path(&self) -> PathBuf {
         let base = self
             .inner
