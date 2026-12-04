@@ -23,6 +23,7 @@ pub(crate) enum LoopEffect {
     EditMemory,
     RawScrollback,
     CopyLastResponse,
+    CopyText { label: String, text: String },
 }
 
 
@@ -99,6 +100,16 @@ pub(crate) fn handle_key_event(
 
     // Overlay navigation takes precedence.
     if state.overlay.is_some() {
+        if key.code == KeyCode::Char('c')
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && let Some(Overlay::Diff { title, lines, .. }) = &state.overlay
+        {
+            return LoopEffect::CopyText {
+                label: title.clone(),
+                text: lines.join("\n"),
+            };
+        }
         handle_overlay_key(state, key, tx);
         return LoopEffect::None;
     }
@@ -655,6 +666,7 @@ fn handle_overlay_key(
                                             title,
                                             lines,
                                             scroll: 0,
+                                            split_pane: false,
                                             return_to: Some(Box::new(overlay)),
                                         });
                                         return;
@@ -782,7 +794,7 @@ fn handle_overlay_key(
                 }
             }
         }
-        Overlay::Diff { lines, scroll, return_to, .. } => {
+        Overlay::Diff { lines, scroll, split_pane, return_to, .. } => {
             let max_scroll = state.overlay_max_scroll.get().min(lines.len());
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -803,10 +815,59 @@ fn handle_overlay_key(
                 KeyCode::Char('G') => {
                     *scroll = max_scroll;
                 }
+                KeyCode::Char('s') => {
+                    *split_pane = !*split_pane;
+                }
                 KeyCode::Char('q') => {
                     if let Some(prev) = return_to.take() {
                         state.overlay = Some(*prev);
                     }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        Overlay::Status { tab, scroll } => {
+            const STATUS_TABS: usize = 4;
+            let max_scroll = state.overlay_max_scroll.get();
+            match key.code {
+                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                    *tab = (*tab + 1) % STATUS_TABS;
+                    *scroll = 0;
+                }
+                KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                    *tab = (*tab + STATUS_TABS - 1) % STATUS_TABS;
+                    *scroll = 0;
+                }
+                KeyCode::Char('1') => {
+                    *tab = 0;
+                    *scroll = 0;
+                }
+                KeyCode::Char('2') => {
+                    *tab = 1;
+                    *scroll = 0;
+                }
+                KeyCode::Char('3') => {
+                    *tab = 2;
+                    *scroll = 0;
+                }
+                KeyCode::Char('4') => {
+                    *tab = 3;
+                    *scroll = 0;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::PageUp => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10).min(max_scroll);
+                }
+                KeyCode::Char('q') | KeyCode::Enter => {
                     return;
                 }
                 _ => {}

@@ -52,6 +52,105 @@ impl ReasoningEffort {
     }
 }
 
+/// Desired reasoning summary verbosity for OpenAI Responses API (`/v1/responses`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReasoningSummary {
+    #[default]
+    Auto,
+    Concise,
+    Detailed,
+    None,
+}
+
+impl ReasoningSummary {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "concise" | "short" | "brief" => Some(Self::Concise),
+            "detailed" | "full" | "verbose" => Some(Self::Detailed),
+            "none" | "off" | "false" | "0" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub fn config_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Concise => "concise",
+            Self::Detailed => "detailed",
+            Self::None => "none",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        self.config_value()
+    }
+}
+
+/// Optional idle prompt-cache warming mode for cloud profiles with ephemeral TTL caches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheWarmingMode {
+    #[default]
+    Off,
+    Idle,
+}
+
+impl CacheWarmingMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "0" | "disabled" => Some(Self::Off),
+            "idle" | "on" | "true" | "1" | "enabled" => Some(Self::Idle),
+            _ => None,
+        }
+    }
+
+    pub fn config_value(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Idle => "idle",
+        }
+    }
+}
+
+/// Load status reported by local model routers (e.g. `llama-server` router mode `/v1/models`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelLoadStatus {
+    Loaded,
+    Loading,
+    Unloaded,
+}
+
+impl ModelLoadStatus {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "loaded" | "ready" => Some(Self::Loaded),
+            "loading" => Some(Self::Loading),
+            "unloaded" | "not_loaded" | "available" => Some(Self::Unloaded),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Loaded => "loaded",
+            Self::Loading => "loading",
+            Self::Unloaded => "unloaded",
+        }
+    }
+
+    /// Sort priority: loaded first, then loading, then unloaded.
+    pub fn sort_rank(self) -> u8 {
+        match self {
+            Self::Loaded => 0,
+            Self::Loading => 1,
+            Self::Unloaded => 2,
+        }
+    }
+}
+
 /// Wire protocol used to talk to a model server or cloud API.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -305,13 +404,13 @@ pub fn infer_context_window(model_id: &str) -> Option<u64> {
     if m.is_empty() {
         return None;
     }
-    if m.contains("gemini-2") || m.contains("gemini-1.5") || m.contains("gemini-3") {
+    if m.contains("gemini-2") || m.contains("gemini-1.5") || m.contains("gemini-3") || m.contains("gemini-4") {
         return Some(1_048_576);
     }
     if m.contains("claude-") {
         return Some(200_000);
     }
-    if m.contains("gpt-5") {
+    if m.contains("gpt-5") || m.contains("gpt-6") {
         return Some(272_000);
     }
     if m.contains("gpt-4.1") {
@@ -349,6 +448,18 @@ pub struct ModelInfo {
     pub id: String,
     /// Optional context window reported by llama.cpp (`meta.n_ctx_train`) or compatible servers.
     pub context_window: Option<u64>,
+    /// Optional router-mode load status (`loaded`, `loading`, `unloaded`) reported by `llama-server`.
+    pub load_status: Option<ModelLoadStatus>,
+}
+
+impl ModelInfo {
+    pub fn new(id: impl Into<String>, context_window: Option<u64>) -> Self {
+        Self {
+            id: id.into(),
+            context_window,
+            load_status: None,
+        }
+    }
 }
 
 /// Normalizes a base URL (`http://host:port`, `http://host:port/v1`, `.../v1beta`, `.../v1beta/openai`,
@@ -515,10 +626,19 @@ pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
             .or_else(|| item["meta"]["n_ctx"].as_u64())
             .or_else(|| item["meta"]["n_ctx_train"].as_u64())
             .or_else(|| infer_context_window(id));
+        let load_status = item["status"]["value"]
+            .as_str()
+            .or_else(|| item["status"].as_str())
+            .and_then(ModelLoadStatus::parse);
         out.push(ModelInfo {
             id: id.to_string(),
             context_window,
+            load_status,
         });
+    }
+    if out.iter().any(|m| m.load_status.is_some()) {
+        // Stable sort so loaded router models surface first while preserving server order within each group.
+        out.sort_by_key(|m| m.load_status.map_or(1, ModelLoadStatus::sort_rank));
     }
     out
 }
@@ -602,6 +722,14 @@ pub fn estimate_model_pricing(model: &str, is_local: bool) -> Option<ModelPricin
             // Sonnet 3.5 / 3.7 / 4 / 4.5 / 4.6
             ModelPricing { input_per_mtok: 3.0, output_per_mtok: 15.0, cache_read_per_mtok: 0.30, cache_write_per_mtok: 3.75 }
         }
+    } else if m.starts_with("gpt-6") || m.contains("gpt-6") {
+        if m.contains("nano") {
+            ModelPricing { input_per_mtok: 0.10, output_per_mtok: 0.60, cache_read_per_mtok: 0.01, cache_write_per_mtok: 0.10 }
+        } else if m.contains("mini") || m.contains("luna") {
+            ModelPricing { input_per_mtok: 0.30, output_per_mtok: 2.40, cache_read_per_mtok: 0.03, cache_write_per_mtok: 0.30 }
+        } else {
+            ModelPricing { input_per_mtok: 1.50, output_per_mtok: 12.0, cache_read_per_mtok: 0.15, cache_write_per_mtok: 1.50 }
+        }
     } else if m.starts_with("gpt-5") || m.contains("gpt-5") {
         if m.contains("nano") {
             ModelPricing { input_per_mtok: 0.05, output_per_mtok: 0.40, cache_read_per_mtok: 0.005, cache_write_per_mtok: 0.05 }
@@ -628,12 +756,22 @@ pub fn estimate_model_pricing(model: &str, is_local: bool) -> Option<ModelPricin
         ModelPricing { input_per_mtok: 1.10, output_per_mtok: 4.40, cache_read_per_mtok: 0.275, cache_write_per_mtok: 1.10 }
     } else if m.starts_with("o3") {
         ModelPricing { input_per_mtok: 2.0, output_per_mtok: 8.0, cache_read_per_mtok: 0.50, cache_write_per_mtok: 2.0 }
+    } else if m.contains("gemini-3") || m.contains("gemini-4") {
+        if m.contains("flash") {
+            ModelPricing { input_per_mtok: 0.30, output_per_mtok: 2.50, cache_read_per_mtok: 0.075, cache_write_per_mtok: 0.30 }
+        } else {
+            ModelPricing { input_per_mtok: 1.25, output_per_mtok: 10.0, cache_read_per_mtok: 0.3125, cache_write_per_mtok: 1.25 }
+        }
     } else if m.contains("gemini-2.5-pro") {
         ModelPricing { input_per_mtok: 1.25, output_per_mtok: 10.0, cache_read_per_mtok: 0.3125, cache_write_per_mtok: 1.25 }
     } else if m.contains("gemini-2.5-flash") {
         ModelPricing { input_per_mtok: 0.30, output_per_mtok: 2.50, cache_read_per_mtok: 0.075, cache_write_per_mtok: 0.30 }
     } else if m.contains("gemini-2.0-flash") {
         ModelPricing { input_per_mtok: 0.10, output_per_mtok: 0.40, cache_read_per_mtok: 0.025, cache_write_per_mtok: 0.10 }
+    } else if m.contains("deepseek-v4-pro") {
+        ModelPricing { input_per_mtok: 0.55, output_per_mtok: 2.19, cache_read_per_mtok: 0.055, cache_write_per_mtok: 0.55 }
+    } else if m.contains("deepseek-v4-flash") || m.contains("deepseek-v4") {
+        ModelPricing { input_per_mtok: 0.27, output_per_mtok: 1.10, cache_read_per_mtok: 0.027, cache_write_per_mtok: 0.27 }
     } else if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
         ModelPricing { input_per_mtok: 0.55, output_per_mtok: 2.19, cache_read_per_mtok: 0.14, cache_write_per_mtok: 0.55 }
     } else if m.contains("deepseek") {
@@ -642,6 +780,26 @@ pub fn estimate_model_pricing(model: &str, is_local: bool) -> Option<ModelPricin
         return None;
     };
     Some(pricing)
+}
+
+/// Returns a provider/model-aware default SSE idle timeout.
+///
+/// DeepSeek and Google Gemini cloud thinking endpoints frequently spend >3 minutes reasoning or
+/// prefilling before emitting the first chunk, so they default to 10 minutes (matching OpenCode
+/// v2.4+); all other endpoints default to `crate::wire::DEFAULT_STREAM_IDLE_TIMEOUT` (180s).
+pub fn default_stream_idle_timeout(endpoint_url: &str, model: &str) -> Duration {
+    if !is_local_url(endpoint_url) {
+        let u = endpoint_url.to_ascii_lowercase();
+        let m = model.to_ascii_lowercase();
+        if u.contains("deepseek.com")
+            || u.contains("generativelanguage.googleapis.com")
+            || m.contains("deepseek")
+            || m.contains("gemini")
+        {
+            return Duration::from_secs(600);
+        }
+    }
+    crate::wire::DEFAULT_STREAM_IDLE_TIMEOUT
 }
 
 /// Estimates USD cost for one usage sample on `(model, completions_url)`.
@@ -722,9 +880,27 @@ mod tests {
         });
         let models = parse_models_response(&payload);
         assert_eq!(models.len(), 3);
-        assert_eq!(models[0], ModelInfo { id: "qwen3-coder".into(), context_window: Some(65536) });
-        assert_eq!(models[1], ModelInfo { id: "gemma-4".into(), context_window: Some(32768) });
-        assert_eq!(models[2], ModelInfo { id: "claude-sonnet-4-5".into(), context_window: Some(200_000) });
+        assert_eq!(models[0], ModelInfo::new("qwen3-coder", Some(65536)));
+        assert_eq!(models[1], ModelInfo::new("gemma-4", Some(32768)));
+        assert_eq!(models[2], ModelInfo::new("claude-sonnet-4-5", Some(200_000)));
+
+        // llama-server router mode reports `status.value` (`loaded` / `unloaded` / `loading`)
+        // and surfaces loaded models ahead of unloaded ones.
+        let router_payload = json!({
+            "data": [
+                { "id": "qwen3-32b", "status": { "value": "unloaded" } },
+                { "id": "gemma-4-12b", "status": { "value": "loaded" }, "meta": { "n_ctx": 65536 } },
+                { "id": "deepseek-v4-flash", "status": "loading" }
+            ]
+        });
+        let router_models = parse_models_response(&router_payload);
+        assert_eq!(router_models.len(), 3);
+        assert_eq!(router_models[0].id, "gemma-4-12b");
+        assert_eq!(router_models[0].load_status, Some(ModelLoadStatus::Loaded));
+        assert_eq!(router_models[1].id, "deepseek-v4-flash");
+        assert_eq!(router_models[1].load_status, Some(ModelLoadStatus::Loading));
+        assert_eq!(router_models[2].id, "qwen3-32b");
+        assert_eq!(router_models[2].load_status, Some(ModelLoadStatus::Unloaded));
 
         // Native Google Gemini `/v1beta/models` format strips `models/`, reads `inputTokenLimit`,
         // and filters out embedding-only models.
@@ -745,10 +921,7 @@ mod tests {
         let gemini_models = parse_models_response(&gemini_payload);
         assert_eq!(
             gemini_models,
-            vec![ModelInfo {
-                id: "gemini-2.5-pro".into(),
-                context_window: Some(1_048_576),
-            }]
+            vec![ModelInfo::new("gemini-2.5-pro", Some(1_048_576))]
         );
         assert_eq!(
             WireProtocol::from_endpoint_url("https://generativelanguage.googleapis.com/v1beta"),

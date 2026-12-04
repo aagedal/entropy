@@ -41,7 +41,7 @@ pub use repetition::{
 };
 pub use responses::{
     ResponsesStreamState, build_responses_request, build_responses_request_with_effort,
-    consume_responses_sse,
+    build_responses_request_with_options, consume_responses_sse,
 };
 
 use std::borrow::Cow;
@@ -54,7 +54,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use crate::engine::{ModelEndpoint, StreamReply, TokenUsage, ToolCall, find_sse_event_end};
-use crate::models::{ReasoningEffort, WireProtocol, is_local_url};
+use crate::models::{ReasoningEffort, ReasoningSummary, WireProtocol, is_local_url};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 8_192;
@@ -272,6 +272,17 @@ impl Default for StreamOptions {
     }
 }
 
+impl StreamOptions {
+    /// Builds [`StreamOptions`] with the endpoint's effective idle timeout (e.g. 600s on
+    /// DeepSeek/Gemini cloud thinking endpoints, or explicit `stream_idle_timeout_secs`).
+    pub fn for_endpoint(endpoint: &ModelEndpoint) -> Self {
+        Self {
+            idle_timeout: endpoint.effective_idle_timeout(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Returns a shared `reqwest::Client` configured with connect timeout and TCP keepalive.
 ///
 /// Reuses a process-wide connection pool and TLS configuration (`reqwest::Client` is `Arc`-backed).
@@ -380,13 +391,14 @@ pub async fn stream_chat_with_cache(
     } else {
         None
     };
-    let mut body = build_stream_request_for_window(
+    let mut body = build_stream_request_for_window_with_summary(
         wire,
         &endpoint.model,
         system_prompt,
         messages,
         tools,
         endpoint.reasoning_effort,
+        endpoint.reasoning_summary,
         remaining_window,
     );
     // `chat_template_kwargs` is a local-server extension (llama.cpp / vLLM / SGLang); strict cloud
@@ -801,6 +813,11 @@ async fn send_request_with_retry(
                             map.remove("prompt_cache_key");
                         }
                         continue;
+                    } else if wire == WireProtocol::OpenAiCompletions
+                        && message.to_ascii_lowercase().contains("reasoning_content")
+                        && strip_reasoning_content_from_body(outgoing.to_mut())
+                    {
+                        continue;
                     }
                 }
                 if is_transient_status(status) && attempt < options.max_retries {
@@ -885,6 +902,29 @@ pub fn build_stream_request_for_window(
     messages: &[Value],
     tools: &[Value],
     reasoning_effort: ReasoningEffort,
+    remaining_window: Option<u64>,
+) -> Value {
+    build_stream_request_for_window_with_summary(
+        wire,
+        model,
+        system_prompt,
+        messages,
+        tools,
+        reasoning_effort,
+        ReasoningSummary::Auto,
+        remaining_window,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_stream_request_for_window_with_summary(
+    wire: WireProtocol,
+    model: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    reasoning_effort: ReasoningEffort,
+    reasoning_summary: ReasoningSummary,
     remaining_window: Option<u64>,
 ) -> Value {
     match wire {
@@ -987,7 +1027,7 @@ pub fn build_stream_request_for_window(
             reasoning_effort,
             remaining_window,
         ),
-        WireProtocol::OpenAiResponses => build_responses_request_with_effort(
+        WireProtocol::OpenAiResponses => build_responses_request_with_options(
             model,
             system_prompt,
             messages,
@@ -995,6 +1035,7 @@ pub fn build_stream_request_for_window(
             true,
             None,
             reasoning_effort,
+            reasoning_summary,
         ),
         WireProtocol::GoogleGenAi => build_gemini_request_for_window(
             system_prompt,
@@ -1309,6 +1350,78 @@ fn is_plain_text_part(part: &Value) -> bool {
             && obj.get("type").and_then(Value::as_str) == Some("text")
             && obj.get("text").is_some_and(Value::is_string)
     })
+}
+
+fn strip_reasoning_content_from_body(body: &mut Value) -> bool {
+    let mut removed = false;
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in messages {
+            if let Some(obj) = msg.as_object_mut()
+                && obj.remove("reasoning_content").is_some()
+            {
+                removed = true;
+            }
+        }
+    }
+    removed
+}
+
+/// Sends a minimal non-streaming cache-warming ping (`max_tokens: 1`) on Anthropic Messages
+/// endpoints to keep the 5-minute ephemeral prompt cache alive while the user is idle.
+///
+/// No-op (`Ok(None)`) for local endpoints or non-Anthropic wire protocols.
+pub async fn warm_prompt_cache(
+    client: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+) -> anyhow::Result<Option<TokenUsage>> {
+    let wire = endpoint.wire_protocol();
+    if wire != WireProtocol::AnthropicMessages
+        || is_local_url(&endpoint.completions_url)
+        || messages.is_empty()
+    {
+        return Ok(None);
+    }
+    // Keep the exact cached prefix (system + tools + messages up to last user turn) and emit a
+    // 1-token response with thinking disabled so cost is minimal (~cache-read rate + 1 output tok).
+    let body = build_anthropic_request_with_effort(
+        &endpoint.model,
+        system_prompt,
+        messages,
+        tools,
+        false,
+        1,
+        ReasoningEffort::Off,
+    );
+    let opts = StreamOptions {
+        max_retries: 0,
+        base_backoff: Duration::from_millis(500),
+        idle_timeout: Duration::from_secs(30),
+    };
+    let resp = send_request_with_retry(client, endpoint, wire, &body, false, opts, None).await?;
+    let val: Value = resp.json().await.context("parsing cache-warm response JSON")?;
+    let u = &val["usage"];
+    let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let cache_write = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let base_in = u["input_tokens"].as_u64().unwrap_or(0);
+    let prompt_tokens = base_in
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    let completion_tokens = u["output_tokens"].as_u64().unwrap_or(0);
+    let total_tokens = prompt_tokens.saturating_add(completion_tokens);
+    if total_tokens > 0 {
+        Ok(Some(TokenUsage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cached_tokens: cache_read,
+            cache_write_tokens: cache_write,
+        }))
+    } else {
+        Ok(None)
+    }
 }
 
 pub(super) fn update_usage_with_cache(

@@ -6,7 +6,7 @@ use anyhow::bail;
 use serde_json::{Value, json};
 
 use crate::engine::{StopReason, StreamReply, TokenUsage, ToolCall};
-use crate::models::ReasoningEffort;
+use crate::models::{ReasoningEffort, ReasoningSummary};
 
 pub fn build_responses_request(
     model: &str,
@@ -16,7 +16,7 @@ pub fn build_responses_request(
     stream: bool,
     max_output_tokens: Option<u32>,
 ) -> Value {
-    build_responses_request_with_effort(
+    build_responses_request_with_options(
         model,
         system_prompt,
         messages,
@@ -24,6 +24,7 @@ pub fn build_responses_request(
         stream,
         max_output_tokens,
         ReasoningEffort::Auto,
+        ReasoningSummary::Auto,
     )
 }
 
@@ -35,6 +36,29 @@ pub fn build_responses_request_with_effort(
     stream: bool,
     max_output_tokens: Option<u32>,
     reasoning_effort: ReasoningEffort,
+) -> Value {
+    build_responses_request_with_options(
+        model,
+        system_prompt,
+        messages,
+        tools,
+        stream,
+        max_output_tokens,
+        reasoning_effort,
+        ReasoningSummary::Auto,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_responses_request_with_options(
+    model: &str,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    stream: bool,
+    max_output_tokens: Option<u32>,
+    reasoning_effort: ReasoningEffort,
+    reasoning_summary: ReasoningSummary,
 ) -> Value {
     let input = translate_messages_to_responses_input(messages);
     let mut body = json!({
@@ -51,12 +75,24 @@ pub fn build_responses_request_with_effort(
     }
     match reasoning_effort {
         ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
-            body["reasoning"] = json!({
-                "effort": reasoning_effort.config_value(),
-                "summary": "auto",
-            });
+            let mut reasoning_obj = serde_json::Map::new();
+            reasoning_obj.insert("effort".into(), json!(reasoning_effort.config_value()));
+            if reasoning_summary != ReasoningSummary::None {
+                reasoning_obj.insert("summary".into(), json!(reasoning_summary.config_value()));
+            }
+            body["reasoning"] = Value::Object(reasoning_obj);
         }
-        ReasoningEffort::Auto | ReasoningEffort::Off => {}
+        ReasoningEffort::Auto => {
+            if matches!(
+                reasoning_summary,
+                ReasoningSummary::Concise | ReasoningSummary::Detailed
+            ) {
+                body["reasoning"] = json!({
+                    "summary": reasoning_summary.config_value(),
+                });
+            }
+        }
+        ReasoningEffort::Off => {}
     }
     let resp_tools: Vec<Value> = tools
         .iter()

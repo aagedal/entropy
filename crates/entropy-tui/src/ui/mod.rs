@@ -872,7 +872,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         } else {
             crate::state::fmt_duration_ms(last.elapsed_ms)
         };
-        if let Some(usd) = state.session_metrics.estimated_cost_usd {
+        if let Some(usd) = state.total_session_cost_usd() {
             chip.push_str(&format!(" · {}", entropy::format_usd(usd)));
         }
         Some(chip)
@@ -884,7 +884,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         && let Some(last) = &state.last_turn_metrics
     {
         let mut chip = crate::state::fmt_duration_ms(last.elapsed_ms);
-        if let Some(usd) = state.session_metrics.estimated_cost_usd {
+        if let Some(usd) = state.total_session_cost_usd() {
             chip.push_str(&format!(" · {}", entropy::format_usd(usd)));
         }
         Some(chip)

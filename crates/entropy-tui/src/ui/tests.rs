@@ -37,15 +37,15 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
         api_key: String::new(),
         model: "qwen3-coder".into(),
         context_window: 65_536,
-        available_models: vec![ModelInfo {
-            id: "qwen3-coder".into(),
-            context_window: Some(65_536),
-        }],
+        available_models: vec![ModelInfo::new("qwen3-coder", Some(65_536))],
         source_label: "Agent Superviser".into(),
         profile: None,
         provider: Some("superviser".into()),
         wire: entropy::WireProtocol::OpenAiCompletions,
         reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
         api_key_env: None,
         reachable: true,
         connecting: false,
@@ -94,6 +94,7 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
             started_at: None,
             elapsed_ms: 1_200,
             tokens: 1_500,
+            last_usage: entropy::TokenUsage::default(),
             steps: vec![crate::state::SubagentStep {
                 step_id: "s1".into(),
                 verb: "Search".into(),
@@ -374,6 +375,7 @@ fn agents_overlay_displays_worktree_patch_and_roundtrips_diff_and_discard() {
             started_at: None,
             elapsed_ms: 850,
             tokens: 1_200,
+            last_usage: entropy::TokenUsage::default(),
             steps: Vec::new(),
             live_text: None,
             result: Some(summary),
@@ -632,6 +634,7 @@ fn trust_workspace_overlay_and_cached_patch_badge_render_cleanly() {
             started_at: None,
             elapsed_ms: 100,
             tokens: 100,
+            last_usage: entropy::TokenUsage::default(),
             steps: Vec::new(),
             live_text: None,
             result: None,
@@ -742,4 +745,114 @@ fn inline_scrollback_renders_images_tools_notices_and_waits_for_pending_calls() 
         .collect::<Vec<_>>()
         .join("\n");
     assert!(asst_rendered.contains("read") && asst_rendered.contains("Cargo.toml"), "{asst_rendered}");
+}
+
+#[test]
+fn renders_status_overlay_split_diff_and_router_model_badges() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-ui-new-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p1");
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        api_key: String::new(),
+        model: "gemma-4-12b".into(),
+        context_window: 65_536,
+        available_models: vec![
+            ModelInfo {
+                id: "gemma-4-12b".into(),
+                context_window: Some(65_536),
+                load_status: Some(entropy::ModelLoadStatus::Loaded),
+            },
+            ModelInfo {
+                id: "qwen3-32b".into(),
+                context_window: Some(65_536),
+                load_status: Some(entropy::ModelLoadStatus::Unloaded),
+            },
+        ],
+        source_label: "llama-server".into(),
+        profile: None,
+        provider: Some("llama-server".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+
+    let render = |st: &AppState, w: u16, h: u16| -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, st)).unwrap();
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    };
+
+    // 1. Model picker shows `[loaded]` and `[unloaded]` badges for llama-server router models.
+    state.overlay = Some(Overlay::Models {
+        items: state.connection.available_models.clone(),
+        filter: String::new(),
+        selected: 0,
+        loading: false,
+        error: None,
+    });
+    let models_frame = render(&state, 100, 28);
+    assert!(models_frame.contains("[loaded]"), "{models_frame}");
+    assert!(models_frame.contains("[unloaded]"), "{models_frame}");
+
+    // 2. All 4 tabs of `/status` overlay render cleanly.
+    for (tab, expected) in [
+        (0, "Endpoint & Model"),
+        (1, "Context Window & Compaction"),
+        (2, "Approvals, Sandbox & Workspace Trust"),
+        (3, "Built-in Capabilities & Extensions"),
+    ] {
+        state.overlay = Some(Overlay::Status { tab, scroll: 0 });
+        let status_frame = render(&state, 110, 30);
+        assert!(status_frame.contains(expected), "tab {tab} missing `{expected}`:\n{status_frame}");
+    }
+
+    // 3. Split-pane `/diff` renders side-by-side on wide terminals (130x30) with toggle hint.
+    state.overlay = Some(Overlay::Diff {
+        title: "git diff HEAD".into(),
+        lines: vec![
+            "diff --git a/src/lib.rs b/src/lib.rs".into(),
+            "@@ -1,1 +1,1 @@".into(),
+            "-old_fn()".into(),
+            "+new_fn()".into(),
+        ],
+        scroll: 0,
+        split_pane: true,
+        return_to: None,
+    });
+    let split_frame = render(&state, 130, 30);
+    assert!(split_frame.contains("git diff HEAD"), "{split_frame}");
+    assert!(split_frame.contains("s modal"), "{split_frame}");
+    assert!(split_frame.contains("+new_fn()"), "{split_frame}");
+
+    let _ = std::fs::remove_dir_all(&root);
 }

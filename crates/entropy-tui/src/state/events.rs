@@ -77,6 +77,8 @@ impl AppState {
                     self.session_metrics.accumulate(&metrics);
                     self.session_turns = self.session_turns.saturating_add(1);
                     self.last_turn_metrics = Some(metrics);
+                    self.last_llm_activity = Some(Instant::now());
+                    self.idle_warm_count = 0;
                 }
                 HarnessEvent::Notice { chat, text } if chat == self.chat.id => {
                     self.push_notice(text, false);
@@ -124,6 +126,7 @@ impl AppState {
                             started_at: Some(Instant::now()),
                             elapsed_ms: 0,
                             tokens: 0,
+                            last_usage: entropy::TokenUsage::default(),
                             steps: Vec::new(),
                             live_text: None,
                             result: None,
@@ -159,9 +162,7 @@ impl AppState {
                     }
                 }
                 SubagentEvent::Usage { id, usage } => {
-                    if let Some(sub) = self.active_subagents.get_mut(&id) {
-                        sub.tokens = usage.total_tokens;
-                    }
+                    self.record_subagent_usage(&id, usage);
                 }
                 SubagentEvent::LiveText { id, text } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
@@ -183,12 +184,12 @@ impl AppState {
                             .filter(|p| entropy::is_worktree_patch_file(p));
                         sub.refresh_patch_exists();
                         sub.result = Some(result);
-                        if let Some(u) = usage {
-                            sub.tokens = u.total_tokens;
-                        }
                         if child_chat.is_some() {
                             sub.child_chat_id = child_chat;
                         }
+                    }
+                    if let Some(u) = usage {
+                        self.record_subagent_usage(&id, u);
                     }
                 }
                 SubagentEvent::Cancelled {
@@ -203,12 +204,12 @@ impl AppState {
                         sub.status = "cancelled".into();
                         sub.live_text = None;
                         sub.result = Some(reason);
-                        if let Some(u) = usage {
-                            sub.tokens = u.total_tokens;
-                        }
                         if child_chat.is_some() {
                             sub.child_chat_id = child_chat;
                         }
+                    }
+                    if let Some(u) = usage {
+                        self.record_subagent_usage(&id, u);
                     }
                 }
                 SubagentEvent::Failed {
@@ -223,12 +224,12 @@ impl AppState {
                         sub.status = format!("failed: {error}");
                         sub.live_text = None;
                         sub.result = Some(error);
-                        if let Some(u) = usage {
-                            sub.tokens = u.total_tokens;
-                        }
                         if child_chat.is_some() {
                             sub.child_chat_id = child_chat;
                         }
+                    }
+                    if let Some(u) = usage {
+                        self.record_subagent_usage(&id, u);
                     }
                 }
             },
@@ -268,6 +269,7 @@ impl AppState {
                             title,
                             lines,
                             scroll: 0,
+                            split_pane: true,
                             return_to: None,
                         });
                     }
@@ -302,6 +304,30 @@ impl AppState {
             }
             TuiEvent::Notice { message, is_error } => {
                 self.push_notice(message, is_error);
+            }
+            TuiEvent::CacheWarmed { result } => {
+                self.cache_warm_in_flight = false;
+                self.last_llm_activity = Some(Instant::now());
+                if let Ok(Some(u)) = result {
+                    let ep = self.connection.endpoint();
+                    let cost = entropy::estimate_cost_usd(
+                        &ep.model,
+                        &ep.completions_url,
+                        u.prompt_tokens,
+                        u.completion_tokens,
+                        u.cached_tokens,
+                        u.cache_write_tokens,
+                    );
+                    let metrics = entropy::TurnMetrics {
+                        prompt_tokens: u.prompt_tokens,
+                        completion_tokens: u.completion_tokens,
+                        cached_tokens: u.cached_tokens,
+                        cache_write_tokens: u.cache_write_tokens,
+                        estimated_cost_usd: cost,
+                        ..Default::default()
+                    };
+                    self.session_metrics.accumulate(&metrics);
+                }
             }
             TuiEvent::LearnMemoryFinished { result } => match result {
                 Ok(res) => {
@@ -575,6 +601,53 @@ impl AppState {
                 }
             }
             self.sessions.answer(&pending.chat, &pending.call, true);
+        }
+    }
+
+    /// Rolls incremental sub-agent token usage and cloud USD cost into the main session totals.
+    pub fn record_subagent_usage(&mut self, id: &str, usage: entropy::TokenUsage) {
+        let Some(sub) = self.active_subagents.get_mut(id) else {
+            return;
+        };
+        let prev = sub.last_usage;
+        let dp = usage.prompt_tokens.saturating_sub(prev.prompt_tokens);
+        let dc = usage.completion_tokens.saturating_sub(prev.completion_tokens);
+        let dt = usage.total_tokens.saturating_sub(prev.total_tokens);
+        let dcached = usage.cached_tokens.saturating_sub(prev.cached_tokens);
+        let dcw = usage
+            .cache_write_tokens
+            .saturating_sub(prev.cache_write_tokens);
+        sub.last_usage = usage;
+        sub.tokens = usage.total_tokens;
+
+        if dp == 0 && dc == 0 && dt == 0 {
+            return;
+        }
+        self.subagent_usage.prompt_tokens = self.subagent_usage.prompt_tokens.saturating_add(dp);
+        self.subagent_usage.completion_tokens =
+            self.subagent_usage.completion_tokens.saturating_add(dc);
+        self.subagent_usage.total_tokens = self.subagent_usage.total_tokens.saturating_add(dt);
+        self.subagent_usage.cached_tokens =
+            self.subagent_usage.cached_tokens.saturating_add(dcached);
+        self.subagent_usage.cache_write_tokens = self
+            .subagent_usage
+            .cache_write_tokens
+            .saturating_add(dcw);
+
+        let parent_ep = self.connection.endpoint();
+        let sub_ep = self
+            .config
+            .resolve_subagent_endpoint(&parent_ep)
+            .unwrap_or(parent_ep);
+        if let Some(delta_usd) = entropy::estimate_cost_usd(
+            &sub_ep.model,
+            &sub_ep.completions_url,
+            dp,
+            dc,
+            dcached,
+            dcw,
+        ) {
+            self.subagent_cost_usd = Some(self.subagent_cost_usd.unwrap_or(0.0) + delta_usd);
         }
     }
 

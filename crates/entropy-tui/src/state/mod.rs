@@ -21,9 +21,10 @@ use std::time::Instant;
 use entropy::{
     ApprovalPolicy, BUILTIN_PROVIDERS, Chat, ChatSearchHit, ChatStore, ChatSummary, EntropyConfig,
     EventSink, GitSummary, HarnessEvent, ImageAttachment, LspManager, MAX_IMAGES_PER_MESSAGE,
-    McpManager, McpServerStatus, ModelInfo, ReasoningEffort, SandboxMode, SessionManager, Skill,
-    SubagentEvent, SubagentObserver, TurnCheckpoint, TurnMetrics, WireProtocol,
-    WorkspaceTrustStatus, WorkspaceTrustStore, find_provider_preset, skills,
+    McpManager, McpServerStatus, ModelInfo, ReasoningEffort, SandboxMode, SessionManager,
+    SessionWorktreeInfo, Skill, SubagentEvent, SubagentObserver, TokenUsage, TurnCheckpoint,
+    TurnMetrics, WireProtocol, WorkspaceTrustStatus, WorkspaceTrustStore, find_provider_preset,
+    skills,
 };
 use ratatui::text::Line;
 use serde_json::Value;
@@ -182,6 +183,9 @@ pub enum TuiEvent {
     Notice {
         message: String,
         is_error: bool,
+    },
+    CacheWarmed {
+        result: Result<Option<TokenUsage>, String>,
     },
     LearnMemoryFinished {
         result: Result<entropy::LearnMemoryResult, String>,
@@ -372,6 +376,7 @@ pub struct ActiveSubagent {
     pub started_at: Option<Instant>,
     pub elapsed_ms: u64,
     pub tokens: u64,
+    pub last_usage: TokenUsage,
     pub steps: Vec<SubagentStep>,
     pub live_text: Option<String>,
     pub result: Option<String>,
@@ -497,7 +502,12 @@ pub enum Overlay {
         title: String,
         lines: Vec<String>,
         scroll: usize,
+        split_pane: bool,
         return_to: Option<Box<Overlay>>,
+    },
+    Status {
+        tab: usize,
+        scroll: usize,
     },
     Rewind {
         turns: Vec<RewindTurn>,
@@ -628,6 +638,21 @@ pub struct AppState {
     pub last_turn_metrics: Option<TurnMetrics>,
     pub session_metrics: TurnMetrics,
     pub session_turns: usize,
+    /// Cumulative token usage rolled up from all sub-agents in this session.
+    pub subagent_usage: TokenUsage,
+    /// Cumulative estimated cloud USD cost rolled up from sub-agents in this session.
+    pub subagent_cost_usd: Option<f64>,
+    /// Whether session-scoped persistent shell (`cwd`/env persistence) is active.
+    pub persistent_shell: bool,
+    /// Session-scoped persistent shell runner preserving `cwd`/env across turns.
+    pub persistent_runner: Option<(SandboxMode, Arc<entropy::PersistentShellRunner>)>,
+    /// Optional git worktree metadata when launched via `-w` / `--worktree`.
+    pub worktree_info: Option<SessionWorktreeInfo>,
+    /// Timestamp of the last completed LLM response (used for opt-in idle prompt-cache warming).
+    pub last_llm_activity: Option<Instant>,
+    /// Number of idle cache-warm pings sent since the last user turn (capped to avoid runaway AFK cost).
+    pub idle_warm_count: u8,
+    pub cache_warm_in_flight: bool,
     pub pending_approval: Option<PendingApproval>,
     pub pending_images: Vec<ImageAttachment>,
     pub active_subagents: HashMap<String, ActiveSubagent>,
@@ -692,6 +717,7 @@ impl AppState {
             .clone()
             .filter(|s| !s.trim().is_empty());
         let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
+        let persistent_shell = config.persistent_shell.unwrap_or(false);
         let plan_mode = !capabilities.edits && !capabilities.bash;
 
         let mut notices = Vec::new();
@@ -750,6 +776,14 @@ impl AppState {
             last_turn_metrics: None,
             session_metrics: TurnMetrics::default(),
             session_turns: 0,
+            subagent_usage: TokenUsage::default(),
+            subagent_cost_usd: None,
+            persistent_shell,
+            persistent_runner: None,
+            worktree_info: None,
+            last_llm_activity: None,
+            idle_warm_count: 0,
+            cache_warm_in_flight: false,
             pending_approval: None,
             pending_images: Vec::new(),
             active_subagents: HashMap::new(),
@@ -790,6 +824,61 @@ impl AppState {
             state.hydrate_loaded_session();
         }
         state
+    }
+
+    /// Total estimated cloud USD cost across both main turns and sub-agents in this session.
+    pub fn total_session_cost_usd(&self) -> Option<f64> {
+        match (self.session_metrics.estimated_cost_usd, self.subagent_cost_usd) {
+            (Some(a), Some(b)) => Some(a + b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Resets per-session accumulated telemetry and idle cache-warming trackers.
+    pub fn reset_session_telemetry(&mut self) {
+        self.last_turn_metrics = None;
+        self.session_metrics = TurnMetrics::default();
+        self.session_turns = 0;
+        self.subagent_usage = TokenUsage::default();
+        self.subagent_cost_usd = None;
+        self.last_llm_activity = None;
+        self.idle_warm_count = 0;
+        self.cache_warm_in_flight = false;
+        if let Some((_, runner)) = &self.persistent_runner {
+            runner.reset();
+        }
+    }
+
+    /// Returns (creating if needed) a session-scoped [`entropy::PersistentShellRunner`] matching
+    /// the current sandbox mode so `cwd` and exported env persist across multiple turns.
+    pub fn persistent_shell_runner(&mut self) -> Arc<dyn entropy::CommandRunner> {
+        if let Some((mode, runner)) = &self.persistent_runner
+            && *mode == self.sandbox
+        {
+            return runner.clone();
+        }
+        let inner: Arc<dyn entropy::CommandRunner> = if self.sandbox.is_enabled() {
+            let extra_paths: Vec<PathBuf> = self
+                .config
+                .sandbox_writable_paths
+                .iter()
+                .filter_map(|raw| entropy::expand_sandbox_path(raw, &self.workspace_root))
+                .collect();
+            Arc::new(
+                entropy::SandboxedShellRunner::new(&self.workspace_root, self.sandbox)
+                    .with_extra_writable_paths(extra_paths),
+            )
+        } else {
+            Arc::new(entropy::LocalShellRunner::new(&self.workspace_root))
+        };
+        let wrapped = Arc::new(entropy::PersistentShellRunner::new(
+            inner,
+            &self.workspace_root,
+        ));
+        self.persistent_runner = Some((self.sandbox, wrapped.clone()));
+        wrapped
     }
 
     /// Applies CLI flags (`--plan` and `--max-steps`) while preserving `build_capabilities` so
@@ -1224,9 +1313,7 @@ impl AppState {
         self.usage_used = 0;
         self.usage_cached = 0;
         self.usage_cache_write = 0;
-        self.last_turn_metrics = None;
-        self.session_metrics = TurnMetrics::default();
-        self.session_turns = 0;
+        self.reset_session_telemetry();
         self.compact_seq = self.compact_seq.wrapping_add(1);
         self.busy = false;
         self.scroll_to_bottom();
@@ -1281,6 +1368,13 @@ impl AppState {
                     started_at: None,
                     elapsed_ms: meta.elapsed_ms.unwrap_or(0),
                     tokens: meta.total_tokens.unwrap_or(0),
+                    last_usage: TokenUsage {
+                        prompt_tokens: meta.prompt_tokens.unwrap_or(0),
+                        completion_tokens: meta.completion_tokens.unwrap_or(0),
+                        total_tokens: meta.total_tokens.unwrap_or(0),
+                        cached_tokens: 0,
+                        cache_write_tokens: 0,
+                    },
                     steps,
                     live_text: None,
                     result,
@@ -1382,9 +1476,7 @@ impl AppState {
             self.usage_used = 0;
             self.usage_cached = 0;
             self.usage_cache_write = 0;
-            self.last_turn_metrics = None;
-            self.session_metrics = TurnMetrics::default();
-            self.session_turns = 0;
+            self.reset_session_telemetry();
             self.emitted_message_count = self.emitted_message_count.min(msg_idx);
             if let Some(comp) = &self.chat.compaction
                 && comp.before_index > msg_idx
@@ -1420,9 +1512,7 @@ impl AppState {
                     self.usage_used = 0;
                     self.usage_cached = 0;
                     self.usage_cache_write = 0;
-                    self.last_turn_metrics = None;
-                    self.session_metrics = TurnMetrics::default();
-                    self.session_turns = 0;
+                    self.reset_session_telemetry();
                     self.emitted_message_count = 0;
                     self.push_notice(
                         format!("Forked from turn before message #{msg_idx} into \"{}\".", self.chat.title),
@@ -1768,9 +1858,7 @@ impl AppState {
                 self.usage_used = 0;
                 self.usage_cached = 0;
                 self.usage_cache_write = 0;
-                self.last_turn_metrics = None;
-                self.session_metrics = TurnMetrics::default();
-                self.session_turns = 0;
+                self.reset_session_telemetry();
                 self.hydrate_loaded_session();
                 self.scroll_to_bottom();
                 self.push_notice(format!("Resumed session \"{}\".", self.chat.title), false);

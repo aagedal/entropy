@@ -333,6 +333,197 @@ impl Drop for EphemeralWorktree {
     }
 }
 
+/// Information about a persistent named git worktree created or attached via `--worktree`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionWorktreeInfo {
+    pub repo_root: PathBuf,
+    pub path: PathBuf,
+    /// Subdirectory within `path` matching the caller's original `repo_dir`.
+    pub workspace_path: PathBuf,
+    pub branch: String,
+    pub reused: bool,
+}
+
+/// Creates (or re-attaches to) a persistent named git worktree for an isolated Entropy session
+/// (`entropy -w` / `--worktree [name]`).
+pub async fn create_or_attach_session_worktree(
+    repo_dir: &Path,
+    name: Option<&str>,
+) -> anyhow::Result<SessionWorktreeInfo> {
+    let base_root = directories::BaseDirs::new()
+        .map(|b| b.data_local_dir().join("entropy").join("worktrees"))
+        .unwrap_or_else(|| std::env::temp_dir().join("entropy-worktrees"));
+    create_or_attach_session_worktree_under(repo_dir, &base_root, name).await
+}
+
+pub(crate) async fn create_or_attach_session_worktree_under(
+    repo_dir: &Path,
+    base_root: &Path,
+    name: Option<&str>,
+) -> anyhow::Result<SessionWorktreeInfo> {
+    let top = run_cmd(
+        "git",
+        &["rev-parse", "--show-toplevel"],
+        repo_dir,
+        Duration::from_secs(10),
+    )
+    .await?;
+    if !top.status.success() {
+        bail!("`--worktree` requires a Git repository with at least one commit.");
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let head = run_cmd(
+        "git",
+        &["rev-parse", "--verify", "HEAD"],
+        &repo_root,
+        Duration::from_secs(10),
+    )
+    .await?;
+    if !head.status.success() {
+        bail!("`--worktree` requires a Git repository with at least one commit.");
+    }
+    let base_commit = String::from_utf8_lossy(&head.stdout).trim().to_string();
+
+    let rel_subdir = std::fs::canonicalize(repo_dir)
+        .ok()
+        .and_then(|canon_dir| {
+            let canon_root = std::fs::canonicalize(&repo_root).ok()?;
+            canon_dir.strip_prefix(&canon_root).ok().map(Path::to_path_buf)
+        })
+        .unwrap_or_default();
+
+    let raw_slug = name.map(str::trim).filter(|s| !s.is_empty());
+    let slug = match raw_slug {
+        Some(raw) => sanitize_worktree_slug(raw),
+        None => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("wt-{ts:x}")
+        }
+    };
+    if slug.is_empty() {
+        bail!("invalid worktree name");
+    }
+
+    let branch = format!("entropy/{slug}");
+    let repo_slug = repo_root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(sanitize_worktree_slug)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "repo".into());
+    let project_tag = crate::project_id_for_path(&repo_root);
+    let short_tag = &project_tag[..project_tag.len().min(8)];
+
+    let wt_dir = base_root.join(format!("{repo_slug}-{short_tag}")).join(&slug);
+
+    if wt_dir.join(".git").exists() {
+        let workspace_path = if rel_subdir.as_os_str().is_empty() {
+            wt_dir.clone()
+        } else {
+            let sub = wt_dir.join(&rel_subdir);
+            if sub.is_dir() { sub } else { wt_dir.clone() }
+        };
+        let active_branch = run_cmd(
+            "git",
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            &wt_dir,
+            Duration::from_secs(5),
+        )
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(branch);
+        return Ok(SessionWorktreeInfo {
+            repo_root,
+            path: wt_dir,
+            workspace_path,
+            branch: active_branch,
+            reused: true,
+        });
+    }
+
+    if let Some(parent) = wt_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating worktree directory {}", parent.display()))?;
+    }
+    let path_str = wt_dir.to_string_lossy().into_owned();
+
+    // Check if the branch already exists locally; if so attach it, else create `-b <branch>`.
+    let branch_exists = run_cmd(
+        "git",
+        &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")],
+        &repo_root,
+        Duration::from_secs(5),
+    )
+    .await
+    .is_ok_and(|o| o.status.success());
+
+    let out = if branch_exists {
+        run_cmd(
+            "git",
+            &["worktree", "add", &path_str, &branch],
+            &repo_root,
+            Duration::from_secs(30),
+        )
+        .await?
+    } else {
+        run_cmd(
+            "git",
+            &["worktree", "add", "-b", &branch, &path_str, &base_commit],
+            &repo_root,
+            Duration::from_secs(30),
+        )
+        .await?
+    };
+
+    if !out.status.success() {
+        let _ = std::fs::remove_dir_all(&wt_dir);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!(
+            "git worktree add failed: {}",
+            if stderr.is_empty() { "unknown error".into() } else { stderr }
+        );
+    }
+
+    let workspace_path = if rel_subdir.as_os_str().is_empty() {
+        wt_dir.clone()
+    } else {
+        let sub = wt_dir.join(&rel_subdir);
+        if sub.is_dir() { sub } else { wt_dir.clone() }
+    };
+
+    Ok(SessionWorktreeInfo {
+        repo_root,
+        path: wt_dir,
+        workspace_path,
+        branch,
+        reused: false,
+    })
+}
+
+fn sanitize_worktree_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(48));
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '-' || ch == '/' || ch == '.' || ch.is_whitespace()) && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
 /// Lists all untracked files recursively (unquoted, NUL-delimited) via `git status --porcelain -uall -z`.
 async fn untracked_files(dir: &Path) -> anyhow::Result<Vec<String>> {
     let out = run_cmd(
@@ -1407,6 +1598,42 @@ mod tests {
         assert!(merged.contains("LINE 1 EDITED"), "{merged}");
         assert!(merged.contains("LINE 8 EDITED"), "{merged}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn session_worktree_creates_and_reattaches_named_branch() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-session-wt-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let wt_root = dir.join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_cmd("git", &["init"], &repo, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.name", "Entropy Test"], &repo, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.email", "test@example.com"], &repo, Duration::from_secs(5)).await.unwrap();
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        commit(&repo, "Initial", true).await.unwrap();
+
+        let created = create_or_attach_session_worktree_under(&repo, &wt_root, Some("feat/auth"))
+            .await
+            .unwrap();
+        assert!(!created.reused);
+        assert_eq!(created.branch, "entropy/feat-auth");
+        assert!(created.workspace_path.join("README.md").is_file());
+
+        // Calling again with the same name re-attaches without error.
+        let attached = create_or_attach_session_worktree_under(&repo, &wt_root, Some("feat/auth"))
+            .await
+            .unwrap();
+        assert!(attached.reused);
+        assert_eq!(attached.path, created.path);
+        assert_eq!(attached.branch, created.branch);
+
+        cleanup_worktree_sync(&created.repo_root, &created.path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

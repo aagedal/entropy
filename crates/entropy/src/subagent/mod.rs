@@ -1880,7 +1880,7 @@ async fn stream_subagent_reply(
         messages,
         tools,
         Duration::from_millis(120),
-        crate::wire::StreamOptions::default(),
+        crate::wire::StreamOptions::for_endpoint(endpoint),
         Some(&cache_hint),
         Some(&mut on_delta),
         None,

@@ -67,6 +67,50 @@ fn is_parallel_isolated_subagent_call(call: &ToolCall, cfg: &TurnConfig) -> bool
         )
 }
 
+/// In-flight background compaction task spawned proactively before hitting the hard threshold.
+/// Automatically aborts on drop so cancelled or completed turns never leak background requests.
+struct PendingBackgroundCompaction {
+    plan: Option<context::CompactionPlan>,
+    handle: Option<tokio::task::JoinHandle<anyhow::Result<String>>>,
+}
+
+impl PendingBackgroundCompaction {
+    fn new(
+        plan: context::CompactionPlan,
+        handle: tokio::task::JoinHandle<anyhow::Result<String>>,
+    ) -> Self {
+        Self {
+            plan: Some(plan),
+            handle: Some(handle),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| h.is_finished())
+    }
+
+    fn plan_split_index(&self) -> Option<usize> {
+        self.plan.as_ref().map(|p| p.split_index)
+    }
+
+    fn into_parts(
+        mut self,
+    ) -> Option<(
+        context::CompactionPlan,
+        tokio::task::JoinHandle<anyhow::Result<String>>,
+    )> {
+        Some((self.plan.take()?, self.handle.take()?))
+    }
+}
+
+impl Drop for PendingBackgroundCompaction {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// Runs one full agent turn (streaming replies, concurrent read-only tool batches, mid-batch
 /// steering, separate follow-up queue, KV-cache-friendly pruning epochs, doom-loop detection,
 /// temp-file output offloading, and auto-compacting when approaching the context limit).
@@ -89,7 +133,10 @@ pub async fn run_turn(
     let system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
     let wire = cfg.endpoint.wire_protocol();
-    let budget = ContextBudget::for_window_and_wire(cfg.endpoint.context_window, wire);
+    let budget = ContextBudget::for_window_and_wire(cfg.endpoint.context_window, wire)
+        .with_compaction_buffer(cfg.compaction.buffer.as_deref());
+    let bg_compact_enabled = cfg.compaction.background_enabled();
+    let mut bg_compact: Option<PendingBackgroundCompaction> = None;
     let inline_cap = inline_output_cap(cfg.endpoint.context_window);
     let mut last_reported_prompt_tokens: Option<u64> = None;
     let mut calibrator = TokenCalibrator::default();
@@ -270,35 +317,22 @@ pub async fn run_turn(
             );
         }
 
-        // Stage 2: only auto-compact if context STILL crosses the compaction threshold after Stage 1 pruning.
+        // Stage 2: first splice any completed background pre-compaction summary (zero stall).
         let mut est_now = calibrator.adjust(raw_sent_est);
-        let effective_used = last_reported_prompt_tokens.map_or(est_now, |r| r.max(est_now));
+        let mut effective_used = last_reported_prompt_tokens.map_or(est_now, |r| r.max(est_now));
 
-        if effective_used >= budget.compact_threshold()
-            && let Some(plan) = context::plan_compaction_for_budget(
-                chat,
-                &system,
-                &tools,
-                &budget,
-                Some(&calibrator),
-                2,
-            )
+        if bg_compact
+            .as_ref()
+            .is_some_and(PendingBackgroundCompaction::is_finished)
+            && let Some((plan, handle)) = bg_compact.take().and_then(PendingBackgroundCompaction::into_parts)
+            && let Ok(Ok(summary)) = handle.await
+            && plan.split_index <= chat.messages.len()
+            && chat
+                .compaction
+                .as_ref()
+                .is_none_or(|c| c.before_index < plan.split_index)
         {
-            let compact_res = tokio::select! {
-                r = run_compaction_summary_with_plan(&client, &cfg.endpoint, chat, &plan, None) => r,
-                _ = stopped.wait_for(|s| *s) => return Ok(()),
-            };
-            let summary = match compact_res {
-                Ok(s) => s,
-                Err(err) => {
-                    tracing::warn!(
-                        chat = %chat.id,
-                        error = %err,
-                        "Stage 2 compaction LLM call failed; falling back to extractive summary"
-                    );
-                    context::fallback_extractive_summary(chat, plan.split_index)
-                }
-            };
+            let before_used = effective_used;
             chat.set_compaction_with_files(
                 plan.split_index,
                 summary,
@@ -320,14 +354,150 @@ pub async fn run_turn(
             );
             raw_sent_est = post_compact_raw;
             est_now = calibrator.adjust(raw_sent_est);
+            effective_used = est_now;
             sink.emit(HarnessEvent::Notice {
                 chat: chat.id.clone(),
                 text: format!(
-                    "Compacted earlier turns to keep context lean (~{}k → ~{}k tokens).",
-                    effective_used.div_ceil(1_000),
+                    "Applied background compaction (~{}k → ~{}k tokens).",
+                    before_used.div_ceil(1_000),
                     est_now.div_ceil(1_000)
                 ),
             });
+        }
+
+        // Only block for Stage 2 auto-compaction if context STILL crosses the hard threshold.
+        if effective_used >= budget.compact_threshold() {
+            let mut applied_bg = false;
+            if bg_compact
+                .as_ref()
+                .and_then(PendingBackgroundCompaction::plan_split_index)
+                .is_some_and(|split| {
+                    split <= chat.messages.len()
+                        && chat.compaction.as_ref().is_none_or(|c| c.before_index < split)
+                })
+                && let Some((plan, handle)) =
+                    bg_compact.take().and_then(PendingBackgroundCompaction::into_parts)
+            {
+                let bg_res = tokio::select! {
+                    r = handle => r.ok().and_then(Result::ok),
+                    _ = stopped.wait_for(|s| *s) => return Ok(()),
+                };
+                if let Some(summary) = bg_res {
+                    let before_used = effective_used;
+                    chat.set_compaction_with_files(
+                        plan.split_index,
+                        summary,
+                        plan.read_files,
+                        plan.modified_files,
+                    );
+                    cfg.workspace.clear_read_cache();
+                    if !sessions.is_deleted(&chat.id) {
+                        cfg.store.save(chat)?;
+                    }
+                    active = context::active_messages_for_wire(chat, wire);
+                    let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
+                        &system,
+                        &mut active,
+                        &tools,
+                        &budget,
+                        &mut chat.prune_state,
+                        Some(&calibrator),
+                    );
+                    raw_sent_est = post_compact_raw;
+                    est_now = calibrator.adjust(raw_sent_est);
+                    effective_used = est_now;
+                    applied_bg = true;
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: format!(
+                            "Applied background compaction (~{}k → ~{}k tokens).",
+                            before_used.div_ceil(1_000),
+                            est_now.div_ceil(1_000)
+                        ),
+                    });
+                }
+            }
+            if !applied_bg
+                && effective_used >= budget.compact_threshold()
+                && let Some(plan) = context::plan_compaction_for_budget(
+                    chat,
+                    &system,
+                    &tools,
+                    &budget,
+                    Some(&calibrator),
+                    2,
+                )
+            {
+                let compact_res = tokio::select! {
+                    r = run_compaction_summary_with_plan(&client, &cfg.endpoint, chat, &plan, None) => r,
+                    _ = stopped.wait_for(|s| *s) => return Ok(()),
+                };
+                let summary = match compact_res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        tracing::warn!(
+                            chat = %chat.id,
+                            error = %err,
+                            "Stage 2 compaction LLM call failed; falling back to extractive summary"
+                        );
+                        context::fallback_extractive_summary(chat, plan.split_index)
+                    }
+                };
+                chat.set_compaction_with_files(
+                    plan.split_index,
+                    summary,
+                    plan.read_files,
+                    plan.modified_files,
+                );
+                cfg.workspace.clear_read_cache();
+                if !sessions.is_deleted(&chat.id) {
+                    cfg.store.save(chat)?;
+                }
+                active = context::active_messages_for_wire(chat, wire);
+                let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
+                    &system,
+                    &mut active,
+                    &tools,
+                    &budget,
+                    &mut chat.prune_state,
+                    Some(&calibrator),
+                );
+                raw_sent_est = post_compact_raw;
+                est_now = calibrator.adjust(raw_sent_est);
+                let before_used = effective_used;
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!(
+                        "Compacted earlier turns to keep context lean (~{}k → ~{}k tokens).",
+                        before_used.div_ceil(1_000),
+                        est_now.div_ceil(1_000)
+                    ),
+                });
+            }
+        } else if bg_compact_enabled
+            && bg_compact.is_none()
+            && !crate::models::is_local_url(&cfg.endpoint.completions_url)
+            && effective_used >= budget.background_compact_threshold()
+            && let Some(plan) = context::plan_compaction_for_budget(
+                chat,
+                &system,
+                &tools,
+                &budget,
+                Some(&calibrator),
+                2,
+            )
+        {
+            // Cloud endpoint crossing soft watermark: pre-compute compaction summary asynchronously
+            // while the current step streams & executes tools so the next turn never stalls.
+            let bg_client = client.clone();
+            let bg_endpoint = cfg.endpoint.clone();
+            let bg_chat = chat.clone();
+            let bg_plan = plan.clone();
+            let handle = tokio::spawn(async move {
+                run_compaction_summary_with_plan(&bg_client, &bg_endpoint, &bg_chat, &bg_plan, None)
+                    .await
+            });
+            bg_compact = Some(PendingBackgroundCompaction::new(plan, handle));
         }
 
         sink.emit(HarnessEvent::Usage {
@@ -384,7 +554,7 @@ pub async fn run_turn(
                         &active,
                         &tools,
                         DELTA_EVERY,
-                        crate::wire::StreamOptions::default(),
+                        crate::wire::StreamOptions::for_endpoint(step_endpoint.as_ref()),
                         Some(&cache_hint),
                         Some(&mut emit_delta),
                         Some(&mut emit_retry),
@@ -846,6 +1016,32 @@ pub async fn run_turn(
                 metrics,
             });
             return Ok(());
+        }
+
+        // Proactively spawn background compaction while tools execute (GPU is otherwise idle on
+        // local servers) if context has crossed the soft background watermark.
+        let post_reply_used = last_reported_prompt_tokens.unwrap_or(est_now);
+        if bg_compact_enabled
+            && bg_compact.is_none()
+            && post_reply_used >= budget.background_compact_threshold()
+            && let Some(plan) = context::plan_compaction_for_budget(
+                chat,
+                &system,
+                &tools,
+                &budget,
+                Some(&calibrator),
+                2,
+            )
+        {
+            let bg_client = client.clone();
+            let bg_endpoint = cfg.endpoint.clone();
+            let bg_chat = chat.clone();
+            let bg_plan = plan.clone();
+            let handle = tokio::spawn(async move {
+                run_compaction_summary_with_plan(&bg_client, &bg_endpoint, &bg_chat, &bg_plan, None)
+                    .await
+            });
+            bg_compact = Some(PendingBackgroundCompaction::new(plan, handle));
         }
 
         // Execute tool calls: contiguous runs of purely read-only calls execute concurrently via

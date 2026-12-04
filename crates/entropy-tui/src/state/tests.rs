@@ -15,15 +15,15 @@ fn test_state() -> AppState {
         api_key: String::new(),
         model: "qwen3-coder".into(),
         context_window: 65_536,
-        available_models: vec![ModelInfo {
-            id: "qwen3-coder".into(),
-            context_window: Some(65_536),
-        }],
+        available_models: vec![ModelInfo::new("qwen3-coder", Some(65_536))],
         source_label: "test".into(),
         profile: None,
         provider: Some("llama-server".into()),
         wire: WireProtocol::OpenAiCompletions,
         reasoning_effort: ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
         api_key_env: None,
         reachable: true,
         connecting: false,
@@ -871,10 +871,7 @@ fn async_event_generation_guards_checkpoint_cap_and_subagent_output_cap() {
     // Stale ModelsLoaded (seq 4) is ignored.
     state.apply_event(TuiEvent::ModelsLoaded {
         seq: 4,
-        result: Ok(vec![ModelInfo {
-            id: "old-endpoint-model".into(),
-            context_window: None,
-        }]),
+        result: Ok(vec![ModelInfo::new("old-endpoint-model", None)]),
     });
     assert!(
         !state
@@ -1025,6 +1022,71 @@ async fn slash_enter_alt_enter_provider_ctrl_s_and_rewind_reset_behave_cleanly()
     assert_eq!(state.usage_used, 0);
     assert_eq!(state.session_turns, 0);
     assert!(state.subagent_order.is_empty());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn subagent_usage_rolls_into_session_totals_and_new_slash_commands_work() {
+    let mut state = test_state();
+    // Point at a cloud Anthropic endpoint so USD cost calculation is active.
+    state.connection.base_url = "https://api.anthropic.com/v1".into();
+    state.connection.wire = WireProtocol::AnthropicMessages;
+    state.connection.model = "claude-sonnet-4-5".into();
+
+    let parent_id = state.chat.id.clone();
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::Started {
+        id: "sub_1".into(),
+        parent_chat: parent_id,
+        child_chat: None,
+        role: "Explore".into(),
+        title: "Inspect crate".into(),
+        prompt: "inspect".into(),
+        model_label: "claude-sonnet-4-5".into(),
+    }));
+    // Streaming cumulative usage update #1:
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::Usage {
+        id: "sub_1".into(),
+        usage: entropy::TokenUsage {
+            prompt_tokens: 4_000,
+            completion_tokens: 500,
+            total_tokens: 4_500,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+        },
+    }));
+    // Final cumulative usage (same + 2,000 more prompt, 300 more completion) — must NOT double-count!
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::Completed {
+        id: "sub_1".into(),
+        result: "Found 3 files.".into(),
+        usage: Some(entropy::TokenUsage {
+            prompt_tokens: 6_000,
+            completion_tokens: 800,
+            total_tokens: 6_800,
+            cached_tokens: 2_000,
+            cache_write_tokens: 0,
+        }),
+        child_chat: None,
+    }));
+    assert_eq!(state.subagent_usage.prompt_tokens, 6_000);
+    assert_eq!(state.subagent_usage.completion_tokens, 800);
+    assert_eq!(state.subagent_usage.total_tokens, 6_800);
+    assert!(state.subagent_cost_usd.is_some_and(|c| c > 0.0));
+    assert_eq!(state.total_session_cost_usd(), state.subagent_cost_usd);
+
+    // `/status` opens the tabbed status overlay.
+    let _ = state.handle_slash_command("/status");
+    assert!(matches!(state.overlay, Some(Overlay::Status { tab: 0, scroll: 0 })));
+    state.overlay = None;
+
+    // `/think summary concise` updates Responses reasoning summary verbosity.
+    let _ = state.handle_slash_command("/think summary concise");
+    assert_eq!(state.connection.reasoning_summary, entropy::ReasoningSummary::Concise);
+
+    // `/context` mentions subagent token rollup.
+    let _ = state.handle_slash_command("/context");
+    let ctx_report = &state.notices.last().expect("context notice").text;
+    assert!(ctx_report.contains("6800 tok") || ctx_report.contains("subagents"), "{ctx_report}");
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

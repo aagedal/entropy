@@ -320,6 +320,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("provider", "[name]", PROVIDER_CMD_DESC, false),
     ("model", "[id]", MODEL_CMD_DESC, false),
     ("plan", "", "Toggle read-only Plan mode vs Build mode (Shift+Tab)", false),
+    ("status", "", "Open tabbed live status panel (overview, context/cost, sandbox, tools)", false),
     ("context", "", "Show live context token breakdown & thresholds", false),
     ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),
     ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
@@ -348,6 +349,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("detach", "", "Clear pending image attachments", false),
     ("tools", "", "Toggle expanded vs compact tool output (Ctrl+E)", false),
     ("mcp", "[auth <server>|reconnect]", "Inspect, OAuth-login, or reconnect MCP servers", false),
+    ("import", "[claude|codex|pi|opencode] [--apply]", "Import MCP servers from Claude Code, Codex, Pi, or OpenCode", false),
     ("config", "[save|project|show]", "Save defaults globally or pin provider/model to .entropy/config.toml", false),
     ("trust", "[status|revoke]", "Review, trust, or revoke sensitive .entropy/config.toml settings", false),
     ("skills", "", "Browse discovered SKILL.md skills", false),
@@ -384,6 +386,19 @@ const THINK_OPTIONS: &[(&str, &str)] = &[
     ("low", "Light reasoning budget (Anthropic 2k / OpenAI low)"),
     ("medium", "Balanced reasoning budget (Anthropic 8k / OpenAI medium)"),
     ("high", "Deep reasoning budget (Anthropic 16k / OpenAI high)"),
+    ("summary auto", "Responses API reasoning summary: server default"),
+    ("summary concise", "Responses API reasoning summary: concise"),
+    ("summary detailed", "Responses API reasoning summary: detailed"),
+    ("summary none", "Responses API reasoning summary: disabled"),
+];
+
+const IMPORT_OPTIONS: &[(&str, &str)] = &[
+    ("all", "Scan Claude Code, Codex CLI, Pi, and OpenCode configs (dry run)"),
+    ("claude", "Scan Claude Code (~/.claude.json, .mcp.json)"),
+    ("codex", "Scan Codex CLI (~/.codex/config.toml)"),
+    ("pi", "Scan Pi (~/.pi/agent/mcp.json, .pi/mcp.json)"),
+    ("opencode", "Scan OpenCode (~/.config/opencode/opencode.json)"),
+    ("--apply", "Scan all harnesses and save discovered MCP servers to config.toml"),
 ];
 
 const REVIEW_OPTIONS: &[(&str, &str)] = &[
@@ -512,6 +527,20 @@ impl AppState {
                             arg_hint: String::new(),
                             description: (*desc).to_string(),
                             badge: Some("Config".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "import" => {
+                    return IMPORT_OPTIONS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/import {opt}"),
+                            label: format!("/import {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Import".into()),
                             needs_more_input: false,
                         })
                         .collect();

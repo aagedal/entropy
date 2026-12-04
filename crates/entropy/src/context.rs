@@ -90,6 +90,32 @@ impl ContextBudget {
         Self::for_window(context_window)
     }
 
+    /// Applies an optional user-configured compaction headroom buffer (e.g. `"20%"`, `"15%"`,
+    /// `"16384"`, or `"32k"`), keeping Stage 1 hysteresis pruning cleanly below compaction.
+    pub fn with_compaction_buffer(mut self, buffer_spec: Option<&str>) -> Self {
+        let Some(spec) = buffer_spec else {
+            return self;
+        };
+        let Some(reserve_tokens) = parse_compaction_buffer(spec, self.context_window) else {
+            return self;
+        };
+        let target_compact_tokens = self.context_window.saturating_sub(reserve_tokens);
+        let ratio = ((target_compact_tokens as f64) / (self.context_window as f64))
+            .clamp(0.50, 0.95) as f32;
+        self.compact_ratio = ratio;
+        if self.prune_ratio >= self.compact_ratio - 0.05 {
+            self.prune_ratio = (self.compact_ratio - 0.12).clamp(0.35, 0.85);
+            self.prune_target_ratio = (self.prune_ratio - 0.18).clamp(0.25, self.prune_ratio);
+        }
+        self
+    }
+
+    /// Soft token watermark (~88% of [`Self::compact_threshold`]) where background auto-compaction
+    /// pre-computes a summary asynchronously so the active turn does not stall at the hard limit.
+    pub fn background_compact_threshold(&self) -> u64 {
+        ((self.compact_threshold() as f64) * 0.88) as u64
+    }
+
     /// Tighter budget tuned for isolated sub-agents so multi-file exploration prunes stale
     /// reads earlier on local `<= 64k` windows instead of ballooning to 40k+ peak tokens.
     pub fn for_subagent(context_window: u64) -> Self {
@@ -143,6 +169,38 @@ impl ContextBudget {
         let max_raw_tail = ((remaining_adjusted as f64) / ratio).floor() as u64;
         max_raw_tail.min(self.keep_recent_tokens)
     }
+}
+
+/// Parses a compaction buffer specification (`"20%"`, `"15%"`, `"32k"`, or `"16384"`) into
+/// reserved headroom tokens for `context_window` (clamped to `[5%, 50%]` of the window).
+pub fn parse_compaction_buffer(raw: &str, context_window: u64) -> Option<u64> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || context_window == 0 {
+        return None;
+    }
+    let min_reserve = ((context_window as f64) * 0.05).round() as u64;
+    let max_reserve = ((context_window as f64) * 0.50).round() as u64;
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        let pct: f64 = pct_str.trim().parse().ok()?;
+        if !pct.is_finite() || pct <= 0.0 {
+            return None;
+        }
+        let frac = (pct / 100.0).clamp(0.05, 0.50);
+        return Some(((context_window as f64) * frac).round() as u64);
+    }
+    let tokens = if let Some(k_str) = trimmed.strip_suffix('k') {
+        let k: f64 = k_str.trim().parse().ok()?;
+        if !k.is_finite() || k <= 0.0 {
+            return None;
+        }
+        (k * 1024.0).round() as u64
+    } else {
+        trimmed.parse::<u64>().ok()?
+    };
+    if tokens == 0 {
+        return None;
+    }
+    Some(tokens.clamp(min_reserve.max(1_024), max_reserve.max(1_024)))
 }
 
 /// Rolling tokenizer calibration tracker (`actual_prompt_tokens / estimated_tokens`) so local
@@ -312,6 +370,14 @@ pub fn for_model(message: &Value) -> Value {
 }
 
 pub fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
+    for_model_with_wire_options(message, wire, false)
+}
+
+fn for_model_with_wire_options(
+    message: &Value,
+    wire: WireProtocol,
+    keep_interleaved_reasoning: bool,
+) -> Value {
     let mut message = message.clone();
     if let Some(object) = message.as_object_mut() {
         let sig_wire = object
@@ -359,7 +425,28 @@ pub fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.is_empty()));
         if !keep_signed_thinking {
-            object.remove("reasoning");
+            // DeepSeek Thinking Mode (V3.2/V4, `deepseek-reasoner`) and interleaved-thinking local
+            // templates require `reasoning_content` to be replayed on assistant `tool_calls`
+            // messages within the active user turn (and omitted on earlier completed turns so
+            // context & prefix caches stay clean).
+            let raw_reasoning = object
+                .remove("reasoning")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .filter(|s| !s.is_empty());
+            let has_tool_calls = object
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+            if keep_interleaved_reasoning
+                && wire == WireProtocol::OpenAiCompletions
+                && object.get("role").and_then(Value::as_str) == Some("assistant")
+                && has_tool_calls
+                && let Some(rc) = raw_reasoning
+            {
+                object.insert("reasoning_content".into(), Value::String(rc));
+            } else {
+                object.remove("reasoning_content");
+            }
             object.remove("reasoning_signature");
             object.remove("reasoning_blocks");
         } else if has_reasoning_blocks {
@@ -367,8 +454,10 @@ pub fn for_model_with_wire(message: &Value, wire: WireProtocol) -> Value {
             // so token estimation doesn't double-count thinking text and signatures.
             object.insert("reasoning_blocks".into(), Value::Array(valid_reasoning_blocks));
             object.remove("reasoning");
+            object.remove("reasoning_content");
             object.remove("reasoning_signature");
         } else {
+            object.remove("reasoning_content");
             object.remove("reasoning_blocks");
         }
         if let Some(parts) = object.get_mut("content").and_then(Value::as_array_mut) {
@@ -405,11 +494,11 @@ pub fn active_messages(chat: &Chat) -> Vec<Value> {
     active_messages_for_wire(chat, WireProtocol::OpenAiCompletions)
 }
 
-/// Wire-aware variant of [`active_messages`] that preserves Anthropic signed `thinking` blocks
-/// (`reasoning` + `reasoning_signature`) for [`WireProtocol::AnthropicMessages`] while keeping
-/// OpenAI-compatible and Responses payloads stripped.
+/// Wire-aware variant of [`active_messages`] that preserves Anthropic/Gemini signed `thinking`
+/// blocks and replays DeepSeek/interleaved `reasoning_content` on assistant `tool_calls` within
+/// the active user turn while stripping reasoning from earlier completed turns.
 pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
-    let mut out = match &chat.compaction {
+    let (start, summary_msg) = match &chat.compaction {
         Some(Compaction {
             before_index,
             summary,
@@ -418,7 +507,6 @@ pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
             ..
         }) => {
             let start = (*before_index).min(chat.messages.len());
-            let mut out = Vec::with_capacity(1 + chat.messages.len().saturating_sub(start));
             let mut body = format!(
                 "[Conversation summary of earlier turns — continue from here]\n\n{summary}"
             );
@@ -432,15 +520,30 @@ pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
                 body.push_str(&modified_files.join("\n"));
                 body.push_str("\n</modified_files>");
             }
-            out.push(json!({
-                "role": "user",
-                "content": body
-            }));
-            out.extend(chat.messages[start..].iter().map(|m| for_model_with_wire(m, wire)));
-            out
+            (
+                start,
+                Some(json!({
+                    "role": "user",
+                    "content": body
+                })),
+            )
         }
-        None => chat.messages.iter().map(|m| for_model_with_wire(m, wire)).collect(),
+        None => (0, None),
     };
+    let tail = &chat.messages[start..];
+    // Find the latest real user prompt boundary so interleaved `reasoning_content` is replayed
+    // only for assistant tool-call steps inside the active user turn.
+    let last_user_pos = tail
+        .iter()
+        .rposition(|m| m["role"].as_str() == Some("user"));
+    let mut out = Vec::with_capacity(tail.len() + usize::from(summary_msg.is_some()));
+    if let Some(msg) = summary_msg {
+        out.push(msg);
+    }
+    for (idx, m) in tail.iter().enumerate() {
+        let in_active_turn = last_user_pos.is_some_and(|u| idx > u);
+        out.push(for_model_with_wire_options(m, wire, in_active_turn));
+    }
     repair_dangling_wire_tool_calls(&mut out);
     out
 }
@@ -2033,5 +2136,62 @@ mod tests {
         let plan = plan_compaction(&chat, 1_000, 2).expect("expected plan");
         assert_eq!(plan.split_index, 5);
         assert_ne!(chat.messages[plan.split_index]["role"].as_str(), Some("tool"));
+    }
+
+    #[test]
+    fn replays_deepseek_reasoning_content_only_in_active_turn() {
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "turn 1"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "reasoning": "old turn thinking that must be stripped",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"a.rs"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "fn a() {}"}),
+            json!({"role": "assistant", "content": "done with turn 1", "reasoning": "old summary thought"}),
+            json!({"role": "user", "content": "turn 2"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "reasoning": "active turn thought for DeepSeek tool call",
+                "tool_calls": [
+                    {"id": "c2", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"b.rs"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "fn b() {}"}),
+        ];
+
+        let openai_msgs = active_messages_for_wire(&chat, WireProtocol::OpenAiCompletions);
+        // Prior turn assistant tool_calls: stripped to protect prefix cache and context.
+        assert!(openai_msgs[1].get("reasoning").is_none());
+        assert!(openai_msgs[1].get("reasoning_content").is_none());
+        // Active turn assistant tool_calls: replayed as `reasoning_content` for DeepSeek/interleaved thinking!
+        assert!(openai_msgs[5].get("reasoning").is_none());
+        assert_eq!(
+            openai_msgs[5]["reasoning_content"].as_str(),
+            Some("active turn thought for DeepSeek tool call")
+        );
+
+        // Other wire protocols (Responses / Anthropic without signatures) must not get `reasoning_content`.
+        let resp_msgs = active_messages_for_wire(&chat, WireProtocol::OpenAiResponses);
+        assert!(resp_msgs[5].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn compaction_buffer_adjusts_thresholds_and_preserves_hysteresis() {
+        assert_eq!(parse_compaction_buffer("20%", 100_000), Some(20_000));
+        assert_eq!(parse_compaction_buffer("32k", 200_000), Some(32_768));
+        assert_eq!(parse_compaction_buffer("16384", 65_536), Some(16_384));
+        assert_eq!(parse_compaction_buffer("bad", 65_536), None);
+
+        let b = ContextBudget::for_window(100_000).with_compaction_buffer(Some("25%"));
+        assert!((b.compact_ratio - 0.75).abs() < 0.01, "got {}", b.compact_ratio);
+        assert!(b.prune_threshold() < b.compact_threshold());
+        assert!(b.background_compact_threshold() < b.compact_threshold());
+        assert!(b.background_compact_threshold() > b.compact_threshold() * 80 / 100);
     }
 }
