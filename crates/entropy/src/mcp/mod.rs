@@ -221,12 +221,19 @@ impl StdioMcpClient {
         };
 
         let init_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let init_proto = self
+            .cfg
+            .protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_protocol_version(s))
+            .unwrap_or(MCP_PROTOCOL_VERSION);
         let init_res = send_stdio_request(
             &self.name,
             &mut proc,
             init_id,
             "initialize",
-            initialize_params(),
+            initialize_params(init_proto),
         )
         .await
         .map_err(StdioError::into_anyhow)
@@ -519,8 +526,16 @@ struct HttpMcpClient {
     capabilities: Mutex<ServerCapabilities>,
     /// Active MCP protocol revision (`"2025-03-26"` stateful or `"2026-07-28"` stateless).
     protocol_version: Mutex<String>,
+    has_explicit_protocol: bool,
     stateless: AtomicBool,
     next_id: AtomicU64,
+}
+
+fn is_valid_protocol_version(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 impl HttpMcpClient {
@@ -547,6 +562,12 @@ impl HttpMcpClient {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        if let Some(proto) = configured_proto
+            && !is_valid_protocol_version(proto)
+        {
+            bail!("invalid MCP `protocol` value `{proto}` for server `{name}`");
+        }
+        let has_explicit_protocol = configured_proto.is_some();
         let is_stateless = configured_proto == Some(MCP_STATELESS_PROTOCOL_VERSION);
         let initial_proto = configured_proto
             .unwrap_or(MCP_PROTOCOL_VERSION)
@@ -572,6 +593,7 @@ impl HttpMcpClient {
             pkce_refresh_available: Mutex::new(None),
             capabilities: Mutex::new(initial_caps),
             protocol_version: Mutex::new(initial_proto),
+            has_explicit_protocol,
             stateless: AtomicBool::new(is_stateless),
             next_id: AtomicU64::new(1),
         };
@@ -752,8 +774,9 @@ impl HttpMcpClient {
     }
 
     async fn initialize(&self) -> anyhow::Result<()> {
+        let init_proto = self.protocol_version().await;
         let init_res = match self
-            .post_jsonrpc("initialize", initialize_params(), true, false, None)
+            .post_jsonrpc("initialize", initialize_params(&init_proto), true, false, None)
             .await
         {
             Ok(v) => v,
@@ -769,7 +792,7 @@ impl HttpMcpClient {
                 match self
                     .post_jsonrpc(
                         "initialize",
-                        initialize_params(),
+                        initialize_params(&init_proto),
                         true,
                         true,
                         failed_tok.as_deref(),
@@ -802,8 +825,13 @@ impl HttpMcpClient {
             .get("protocolVersion")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_valid_protocol_version(s))
         {
+            if negotiated == MCP_STATELESS_PROTOCOL_VERSION {
+                self.switch_to_stateless().await;
+                *self.capabilities.lock().await = ServerCapabilities::from_init_result(&init_res);
+                return Ok(());
+            }
             *self.protocol_version.lock().await = negotiated.to_string();
         }
         *self.capabilities.lock().await = ServerCapabilities::from_init_result(&init_res);
@@ -902,7 +930,9 @@ impl HttpMcpClient {
         });
         let (req, _, _) = self.build_post(&payload, false, None).await?;
         let resp = req.send().await?;
-        if let Some(sid) = extract_session_id(resp.headers()) {
+        if !self.stateless.load(Ordering::SeqCst)
+            && let Some(sid) = extract_session_id(resp.headers())
+        {
             *self.session_id.lock().await = Some(sid);
         }
         Ok(())
@@ -933,7 +963,9 @@ impl HttpMcpClient {
             .with_context(|| format!("reaching MCP server `{}` ({})", self.name, self.url))
             .map_err(HttpMcpError::Other)?;
 
-        if let Some(sid) = extract_session_id(resp.headers()) {
+        if !self.stateless.load(Ordering::SeqCst)
+            && let Some(sid) = extract_session_id(resp.headers())
+        {
             *self.session_id.lock().await = Some(sid);
         }
 
@@ -971,7 +1003,7 @@ impl HttpMcpClient {
                 .unwrap_or_default();
             let text = String::from_utf8_lossy(&bytes);
             if is_init
-                && self.cfg.protocol.is_none()
+                && !self.has_explicit_protocol
                 && matches!(
                     status,
                     reqwest::StatusCode::BAD_REQUEST
@@ -983,7 +1015,10 @@ impl HttpMcpClient {
                 let is_stateless_reject = lower.contains("stateless")
                     || lower.contains("2026-07-28")
                     || lower.contains("method not found")
-                    || lower.contains("initialize")
+                    || lower.contains("unknown method")
+                    || lower.contains("unsupported method")
+                    || lower.contains("does not support initialize")
+                    || lower.contains("initialize is not supported")
                     || lower.contains("-32601")
                     || status == reqwest::StatusCode::NOT_IMPLEMENTED;
                 if is_stateless_reject {
@@ -1005,9 +1040,13 @@ impl HttpMcpClient {
             .to_ascii_lowercase();
 
         if content_type.contains("text/event-stream") {
-            read_mcp_sse_stream(resp, id, &self.name)
-                .await
-                .map_err(HttpMcpError::Other)
+            read_mcp_sse_stream(
+                resp,
+                id,
+                &self.name,
+                is_init && !self.has_explicit_protocol,
+            )
+            .await
         } else {
             let body = read_bounded_http_body(resp, MCP_MAX_RESPONSE_BYTES)
                 .await
@@ -1022,7 +1061,7 @@ impl HttpMcpClient {
                 .with_context(|| format!("invalid JSON from MCP server `{}`", self.name))
                 .map_err(HttpMcpError::Other)?;
             if is_init
-                && self.cfg.protocol.is_none()
+                && !self.has_explicit_protocol
                 && is_jsonrpc_stateless_init_reject(&val)
             {
                 return Err(HttpMcpError::StatelessFallback);
@@ -1193,13 +1232,14 @@ async fn read_mcp_sse_stream(
     resp: reqwest::Response,
     expected_id: u64,
     server_name: &str,
-) -> anyhow::Result<Value> {
+    allow_stateless_fallback: bool,
+) -> Result<Value, HttpMcpError> {
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
     let mut total_bytes = 0usize;
     let mut data_lines: Vec<String> = Vec::new();
 
-    let flush = |lines: &mut Vec<String>| -> Option<anyhow::Result<Value>> {
+    let flush = |lines: &mut Vec<String>| -> Option<Result<Value, HttpMcpError>> {
         if lines.is_empty() {
             return None;
         }
@@ -1210,14 +1250,21 @@ async fn read_mcp_sse_stream(
             return None;
         }
         let val: Value = serde_json::from_str(trimmed).ok()?;
-        extract_jsonrpc_response(&val, expected_id)
+        if allow_stateless_fallback && is_jsonrpc_stateless_init_reject(&val) {
+            return Some(Err(HttpMcpError::StatelessFallback));
+        }
+        extract_jsonrpc_response(&val, expected_id).map(|r| r.map_err(HttpMcpError::Other))
     };
 
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.with_context(|| format!("reading MCP SSE stream from `{server_name}`"))?;
+        let chunk = chunk
+            .with_context(|| format!("reading MCP SSE stream from `{server_name}`"))
+            .map_err(HttpMcpError::Other)?;
         total_bytes = total_bytes.saturating_add(chunk.len());
         if total_bytes > MCP_MAX_RESPONSE_BYTES {
-            bail!("MCP SSE stream from `{server_name}` exceeded {MCP_MAX_RESPONSE_BYTES} byte limit");
+            return Err(HttpMcpError::Other(anyhow::anyhow!(
+                "MCP SSE stream from `{server_name}` exceeded {MCP_MAX_RESPONSE_BYTES} byte limit"
+            )));
         }
         buf.extend_from_slice(&chunk);
         let mut consumed = 0usize;
@@ -1248,7 +1295,9 @@ async fn read_mcp_sse_stream(
     if let Some(res) = flush(&mut data_lines) {
         return res;
     }
-    bail!("MCP SSE stream ended without a matching JSON-RPC response for id {expected_id}")
+    Err(HttpMcpError::Other(anyhow::anyhow!(
+        "MCP SSE stream ended without a matching JSON-RPC response for id {expected_id}"
+    )))
 }
 
 fn extract_jsonrpc_response(val: &Value, expected_id: u64) -> Option<anyhow::Result<Value>> {
@@ -1283,9 +1332,9 @@ fn extract_jsonrpc_response(val: &Value, expected_id: u64) -> Option<anyhow::Res
     None
 }
 
-fn initialize_params() -> Value {
+fn initialize_params(protocol_version: &str) -> Value {
     json!({
-        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "protocolVersion": protocol_version,
         "capabilities": {},
         "clientInfo": { "name": "entropy", "version": env!("CARGO_PKG_VERSION") }
     })

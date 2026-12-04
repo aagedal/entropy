@@ -233,8 +233,15 @@ struct Cli {
     #[arg(long)]
     chats_dir: Option<PathBuf>,
 
-    /// Launch or re-attach this session inside an isolated git worktree (`-w` or `--worktree <name>`).
-    #[arg(short = 'w', long, value_name = "NAME", num_args = 0..=1, default_missing_value = "")]
+    /// Launch or re-attach this session inside an isolated git worktree (`-w` or `--worktree=<name>`).
+    #[arg(
+        short = 'w',
+        long,
+        value_name = "NAME",
+        num_args = 0..=1,
+        default_missing_value = "",
+        require_equals = true
+    )]
     worktree: Option<String>,
 
     /// Persist working directory (`cd`) and exported environment variables across `bash` tool calls.
@@ -251,33 +258,21 @@ async fn main() -> anyhow::Result<()> {
             .with_context(|| format!("workspace folder not found: {}", d.display()))?,
         None => std::env::current_dir().context("couldn't determine current working directory")?,
     };
-    let worktree_info = if let Some(ref wt_arg) = cli.worktree {
-        let name = (!wt_arg.trim().is_empty()).then_some(wt_arg.as_str());
-        Some(entropy::create_or_attach_session_worktree(&raw_workspace_root, name).await?)
-    } else {
-        None
-    };
-    let workspace_root = worktree_info
-        .as_ref()
-        .map(|wt| wt.workspace_path.clone())
-        .unwrap_or(raw_workspace_root);
-    let project_id = project_id_for_path(&workspace_root);
-    let store = match cli.chats_dir {
-        Some(dir) => ChatStore::at(dir),
-        None => ChatStore::default_store()?,
-    };
 
     let trust_store_path = WorkspaceTrustStore::default_path();
-    let loaded = EntropyConfig::load_with_trust(
-        Some(&workspace_root),
-        trust_store_path.as_deref(),
-        cli.trust_workspace,
-    );
-    let mut config = loaded.config;
+
+    // Handle `--mcp-auth` and validate `--image` paths against the caller's workspace BEFORE
+    // creating any new git worktree so early exits/errors never leak orphaned worktrees.
     if let Some(server_name) = cli.mcp_auth {
+        let loaded_auth = EntropyConfig::load_with_trust(
+            Some(&raw_workspace_root),
+            trust_store_path.as_deref(),
+            cli.trust_workspace,
+        );
+        let config = loaded_auth.config;
         let Some(srv) = config.mcp.get(&server_name) else {
             let known: Vec<&str> = config.mcp.keys().map(String::as_str).collect();
-            let trust_hint = if loaded.trust.is_untrusted() {
+            let trust_hint = if loaded_auth.trust.is_untrusted() {
                 " Note: untrusted `.entropy/config.toml` MCP entries were withheld — pass `--trust-workspace` or trust this workspace in the TUI first."
             } else {
                 ""
@@ -310,6 +305,40 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+
+    let mut initial_images = Vec::new();
+    for path in &cli.images {
+        let resolved = if path.is_absolute() {
+            path.clone()
+        } else {
+            raw_workspace_root.join(path)
+        };
+        initial_images.push(ImageAttachment::from_path(&resolved)?);
+    }
+
+    let worktree_info = if let Some(ref wt_arg) = cli.worktree {
+        let name = (!wt_arg.trim().is_empty()).then_some(wt_arg.as_str());
+        Some(entropy::create_or_attach_session_worktree(&raw_workspace_root, name).await?)
+    } else {
+        None
+    };
+    let workspace_root = worktree_info
+        .as_ref()
+        .map(|wt| wt.workspace_path.clone())
+        .unwrap_or(raw_workspace_root);
+    let project_id = project_id_for_path(&workspace_root);
+    let custom_chats_dir = cli.chats_dir.clone();
+    let store = match cli.chats_dir {
+        Some(dir) => ChatStore::at(dir),
+        None => ChatStore::default_store()?,
+    };
+
+    let loaded = EntropyConfig::load_with_trust(
+        Some(&workspace_root),
+        trust_store_path.as_deref(),
+        cli.trust_workspace,
+    );
+    let mut config = loaded.config;
     let cli_overrides = CliConfigOverrides {
         profile: cli.profile.clone(),
         provider: cli.provider.clone(),
@@ -322,6 +351,7 @@ async fn main() -> anyhow::Result<()> {
         sandbox: cli.sandbox.map(Into::into),
         check: cli.check.clone(),
         web_fetch: cli.web_fetch,
+        persistent_shell: cli.persistent_shell,
     };
     if let Some(check_cmd) = cli.check {
         config.post_edit_check = Some(check_cmd);
@@ -355,16 +385,6 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or(SandboxMode::Off);
     if cli.sandbox.is_some() || sandbox.is_enabled() {
         config.sandbox = Some(sandbox.config_value().to_string());
-    }
-
-    let mut initial_images = Vec::new();
-    for path in &cli.images {
-        let resolved = if path.is_absolute() {
-            path.clone()
-        } else {
-            workspace_root.join(path)
-        };
-        initial_images.push(ImageAttachment::from_path(&resolved)?);
     }
 
     let base_capabilities = WorkspaceCapabilities {
@@ -452,7 +472,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(prompt_text) = cli.prompt {
         warn_untrusted_non_interactive(&loaded.trust);
         let connection = resolve_connection_spec(spec).await;
-        return run_headless(
+        let res = run_headless(
             workspace_root,
             store,
             connection,
@@ -466,6 +486,16 @@ async fn main() -> anyhow::Result<()> {
             max_steps,
         )
         .await;
+        if let Some(wt) = worktree_info
+            && cli.output == OutputFormat::Text
+        {
+            eprintln!(
+                "Session worktree: branch `{}` at {}",
+                wt.branch,
+                wt.path.display()
+            );
+        }
+        return res;
     }
 
     let pending_trust = match (&loaded.trust, loaded.project) {
@@ -495,6 +525,7 @@ async fn main() -> anyhow::Result<()> {
     let res = Box::pin(run_tui(
         workspace_root,
         store,
+        custom_chats_dir,
         pending_connection,
         spec,
         config,
@@ -784,6 +815,7 @@ pub(crate) fn build_turn_config_with_host(
 async fn run_tui(
     workspace_root: PathBuf,
     store: ChatStore,
+    custom_chats_dir: Option<PathBuf>,
     connection: connect::Connection,
     initial_spec: ConnectionSpec,
     config: EntropyConfig,
@@ -904,7 +936,7 @@ async fn run_tui(
     }
 
     // Ensure terminal is always restored even on error or panic.
-    let result = tui_event_loop(&mut terminal, app_state, initial_spec).await;
+    let result = tui_event_loop(&mut terminal, app_state, initial_spec, custom_chats_dir).await;
 
     // Best-effort restore every terminal mode without short-circuiting so a failure in
     // `disable_raw_mode()` never skips leaving the alternate screen or showing the cursor.
@@ -952,6 +984,7 @@ async fn tui_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     mut state: AppState,
     initial_spec: ConnectionSpec,
+    custom_chats_dir: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel::<TuiEvent>();
     let mut term_events = EventStream::new();
@@ -1010,14 +1043,23 @@ async fn tui_event_loop(
     let mut idle_check = tokio::time::interval(Duration::from_secs(15));
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut warm_handle: Option<tokio::task::JoinHandle<()>> = None;
+    let mut warm_handle_seq: u64 = 0;
     const IDLE_WARM_AFTER: Duration = Duration::from_secs(270);
     const MAX_IDLE_WARMS: u8 = 3;
 
     while !state.should_quit {
         if osc7577.is_active() {
+            // Only emit `--session <id>` once the chat has messages persisted to disk;
+            // otherwise restoring a brand-new empty chat would fail with file-not-found.
+            let session_arg = if state.chat.messages.is_empty() {
+                ""
+            } else {
+                state.chat.id.as_str()
+            };
             let cmd = resume::build_resume_command(
-                &state.chat.id,
+                session_arg,
                 &state.workspace_root,
+                custom_chats_dir.as_deref(),
                 state.connection.profile.as_deref(),
                 state.plan_mode,
                 state.sandbox,
@@ -1025,7 +1067,7 @@ async fn tui_event_loop(
             );
             osc7577.update(cmd);
         }
-        if state.busy
+        if (state.busy || state.warm_seq != warm_handle_seq)
             && let Some(handle) = warm_handle.take()
         {
             handle.abort();
@@ -1178,32 +1220,71 @@ async fn tui_event_loop(
                         .last_llm_activity
                         .is_some_and(|t| t.elapsed() >= IDLE_WARM_AFTER);
                 if can_warm {
-                    state.cache_warm_in_flight = true;
-                    state.idle_warm_count = state.idle_warm_count.saturating_add(1);
-                    let ep = state.connection.endpoint();
-                    let active = entropy::context::active_messages_for_wire(
-                        &state.chat,
-                        entropy::WireProtocol::AnthropicMessages,
-                    );
-                    let prompt_cfg = PromptConfig::local(
+                    let host = if state.persistent_shell {
+                        TurnHostOverrides {
+                            host_fs: None,
+                            runner: Some(state.persistent_shell_runner()),
+                        }
+                    } else {
+                        TurnHostOverrides::default()
+                    };
+                    if let Ok(turn_cfg) = build_turn_config_with_host(
                         &state.project_name,
-                        state.workspace_root.clone(),
-                        "shell",
-                    );
-                    let sys = entropy::prompt::build(&prompt_cfg);
-                    let tools = state
-                        .mcp_manager
-                        .as_ref()
-                        .map(|m| m.definitions())
-                        .unwrap_or_default();
-                    let tx_warm = tx.clone();
-                    warm_handle = Some(tokio::spawn(async move {
-                        let client = entropy::http_client();
-                        let res = entropy::warm_prompt_cache(&client, &ep, &sys, &active, &tools)
-                            .await
-                            .map_err(|e| format!("{e:#}"));
-                        let _ = tx_warm.send(TuiEvent::CacheWarmed { result: res });
-                    }));
+                        &state.project_id,
+                        &state.workspace_root,
+                        state.store.clone(),
+                        &state.connection,
+                        &state.config,
+                        state.post_edit_check.as_deref(),
+                        state.mcp_manager.clone(),
+                        state.lsp_manager.clone(),
+                        &state.skills,
+                        state.approvals,
+                        state.sandbox,
+                        state.capabilities,
+                        Some(state.sessions.clone()),
+                        None,
+                        None,
+                        true,
+                        host,
+                    ) {
+                        state.cache_warm_in_flight = true;
+                        state.idle_warm_count = state.idle_warm_count.saturating_add(1);
+                        state.warm_seq = state.warm_seq.wrapping_add(1);
+                        let seq = state.warm_seq;
+                        warm_handle_seq = seq;
+                        let chat_id = state.chat.id.clone();
+                        let ep = turn_cfg.endpoint;
+                        let model = ep.model.clone();
+                        let completions_url = ep.completions_url.clone();
+                        let active = entropy::context::active_messages_for_wire(
+                            &state.chat,
+                            entropy::WireProtocol::AnthropicMessages,
+                        );
+                        let sys = turn_cfg.system_prompt;
+                        let mut tools = turn_cfg.workspace.definitions();
+                        if let Some(sub) = &turn_cfg.subagents {
+                            tools.push(sub.tool_definition());
+                        }
+                        for provider in &turn_cfg.extra_tools {
+                            tools.extend(provider.definitions());
+                        }
+                        let tx_warm = tx.clone();
+                        warm_handle = Some(tokio::spawn(async move {
+                            let client = entropy::http_client();
+                            let res =
+                                entropy::warm_prompt_cache(&client, &ep, &sys, &active, &tools)
+                                    .await
+                                    .map_err(|e| format!("{e:#}"));
+                            let _ = tx_warm.send(TuiEvent::CacheWarmed {
+                                seq,
+                                chat_id,
+                                model,
+                                completions_url,
+                                result: res,
+                            });
+                        }));
+                    }
                 }
             }
         }
@@ -1212,7 +1293,9 @@ async fn tui_event_loop(
     if let Some(handle) = warm_handle.take() {
         handle.abort();
     }
-    osc7577.clear();
+    if state.should_quit {
+        osc7577.clear();
+    }
     state.sessions.stop_all();
     Ok(())
 }

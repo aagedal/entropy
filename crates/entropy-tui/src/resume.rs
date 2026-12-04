@@ -82,6 +82,7 @@ pub fn format_osc7577(token: &str, command: &str) -> String {
 pub fn build_resume_command(
     session_id: &str,
     workspace_root: &Path,
+    chats_dir: Option<&Path>,
     profile: Option<&str>,
     plan_mode: bool,
     sandbox: SandboxMode,
@@ -91,6 +92,10 @@ pub fn build_resume_command(
     if !session_id.trim().is_empty() {
         parts.push("--session".into());
         parts.push(shell_quote(session_id));
+    }
+    if let Some(dir) = chats_dir {
+        parts.push("--chats-dir".into());
+        parts.push(shell_quote(&dir.to_string_lossy()));
     }
     if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push("--profile".into());
@@ -106,19 +111,38 @@ pub fn build_resume_command(
     if persistent_shell {
         parts.push("--persistent-shell".into());
     }
-    parts.push(shell_quote(&workspace_root.to_string_lossy()));
+    let ws = workspace_root.to_string_lossy();
+    if ws.starts_with('-') {
+        parts.push("--".into());
+    }
+    parts.push(shell_quote(&ws));
     parts.join(" ")
 }
 
 fn shell_quote(raw: &str) -> String {
-    if !raw.is_empty()
-        && raw
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':'))
+    #[cfg(windows)]
     {
-        raw.to_string()
-    } else {
-        format!("'{}'", raw.replace('\'', "'\\''"))
+        if !raw.is_empty()
+            && raw.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '-' | '_' | ':')
+            })
+        {
+            raw.to_string()
+        } else {
+            format!("\"{}\"", raw.replace('"', "\\\""))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if !raw.is_empty()
+            && raw
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_' | ':'))
+        {
+            raw.to_string()
+        } else {
+            format!("'{}'", raw.replace('\'', "'\\''"))
+        }
     }
 }
 
@@ -139,14 +163,21 @@ mod tests {
         let cmd = build_resume_command(
             "chat-42",
             Path::new("/Users/dev/my repo"),
+            None,
             Some("claude"),
             true,
             SandboxMode::Workspace,
             true,
         );
+        #[cfg(not(windows))]
         assert_eq!(
             cmd,
             "entropy --session chat-42 --profile claude --plan --sandbox workspace --persistent-shell '/Users/dev/my repo'"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            cmd,
+            "entropy --session chat-42 --profile claude --plan --sandbox workspace --persistent-shell \"/Users/dev/my repo\""
         );
     }
 }

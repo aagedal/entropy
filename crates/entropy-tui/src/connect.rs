@@ -211,6 +211,9 @@ impl ConnectionSpec {
         let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) else {
             return Self {
                 api_key: key_override,
+                reasoning_summary: config.reasoning_summary,
+                cache_warming: config.cache_warming,
+                stream_idle_timeout_secs: config.stream_idle_timeout_secs,
                 ..Default::default()
             };
         };
@@ -235,6 +238,9 @@ impl ConnectionSpec {
         if matches!(raw.to_ascii_lowercase().as_str(), "local" | "auto" | "discover") {
             return Self {
                 api_key: key_override,
+                reasoning_summary: config.reasoning_summary,
+                cache_warming: config.cache_warming,
+                stream_idle_timeout_secs: config.stream_idle_timeout_secs,
                 ..Default::default()
             };
         }

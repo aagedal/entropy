@@ -478,7 +478,12 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
                             repaired
                         } else {
                             let quoted = Value::String(s.clone()).to_string();
-                            repair_tool_arguments_with_schema(&quoted, schema)
+                            let coerced = repair_tool_arguments_with_schema(&quoted, schema);
+                            if serde_json::from_str::<Value>(&coerced).is_ok_and(|v| v.is_object()) {
+                                coerced
+                            } else {
+                                repaired
+                            }
                         }
                     }
                     _ => "{}".to_string(),

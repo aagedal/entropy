@@ -133,6 +133,7 @@ pub(super) struct AcpSession {
     pub(super) client_caps: AcpClientCapabilities,
     pub(super) transport_closed: watch::Receiver<bool>,
     pub(super) redo_checkpoints: Vec<entropy::TurnCheckpoint>,
+    pub(super) persistent_runner: Option<(SandboxMode, Arc<entropy::PersistentShellRunner>)>,
     pub(super) active_prompt: Option<ActivePrompt>,
 }
 
@@ -1202,19 +1203,46 @@ pub(super) async fn spawn_acp_turn(
                     sess.client_caps.fs_write_text_file,
                 )) as Arc<dyn entropy::HostFileSystem>
             }),
-        runner: (sess.client_caps.terminal
+        runner: if sess.client_caps.terminal
             && sess.sandbox == SandboxMode::Off
-            && sess.capabilities.bash)
-            .then(|| {
-                Arc::new(AcpTerminalRunner::new(
-                    session_id.to_string(),
-                    sess.cwd.clone(),
-                    writer.clone(),
-                    pending_client_reqs.clone(),
-                    next_client_req_id.clone(),
-                    sess.transport_closed.clone(),
-                )) as Arc<dyn entropy::CommandRunner>
-            }),
+            && sess.capabilities.bash
+        {
+            Some(Arc::new(AcpTerminalRunner::new(
+                session_id.to_string(),
+                sess.cwd.clone(),
+                writer.clone(),
+                pending_client_reqs.clone(),
+                next_client_req_id.clone(),
+                sess.transport_closed.clone(),
+            )) as Arc<dyn entropy::CommandRunner>)
+        } else if sess.config.persistent_shell == Some(true) && sess.capabilities.bash {
+            let runner = if let Some((mode, r)) = &sess.persistent_runner
+                && *mode == sess.sandbox
+            {
+                r.clone()
+            } else {
+                let inner: Arc<dyn entropy::CommandRunner> = if sess.sandbox.is_enabled() {
+                    let extra_paths: Vec<PathBuf> = sess
+                        .config
+                        .sandbox_writable_paths
+                        .iter()
+                        .filter_map(|raw| entropy::expand_sandbox_path(raw, &sess.cwd))
+                        .collect();
+                    Arc::new(
+                        entropy::SandboxedShellRunner::new(&sess.cwd, sess.sandbox)
+                            .with_extra_writable_paths(extra_paths),
+                    )
+                } else {
+                    Arc::new(entropy::LocalShellRunner::new(&sess.cwd))
+                };
+                let wrapped = Arc::new(entropy::PersistentShellRunner::new(inner, &sess.cwd));
+                sess.persistent_runner = Some((sess.sandbox, wrapped.clone()));
+                wrapped
+            };
+            Some(runner as Arc<dyn entropy::CommandRunner>)
+        } else {
+            None
+        },
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         &sess.project_name,
@@ -1502,6 +1530,7 @@ fn build_acp_session(
         client_caps,
         transport_closed,
         redo_checkpoints: Vec::new(),
+        persistent_runner: None,
         active_prompt: None,
     }
 }

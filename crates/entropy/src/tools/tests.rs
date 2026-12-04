@@ -1221,3 +1221,95 @@ async fn persistent_shell_runner_preserves_cwd_and_exported_env_across_calls() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persistent_shell_runner_blocks_dangerous_env_multiline_injection_and_outer_env_leak() {
+    let dir = std::env::temp_dir().join(format!("entropy-pshell-sec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let inner = Arc::new(LocalShellRunner::new(&dir));
+    let runner = PersistentShellRunner::new(inner, &dir);
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+
+    // Attempt to persist dangerous loader/IPC/PATH vars plus a multiline injection attempting to
+    // spoof `__ENTROPY_PWD__` and inject `SPOOFED_VAR`.
+    let out1 = runner
+        .run(
+            "export SAFE_PERSIST=ok_123 \
+             LD_PRELOAD=/tmp/evil.so \
+             DYLD_INSERT_LIBRARIES=/tmp/evil.dylib \
+             SSH_AUTH_SOCK=/tmp/evil.sock \
+             IFS=: \
+             PATH=/tmp/evil_bin:$PATH \
+             MULTI=$(printf 'line1\\nSPOOFED_VAR=pwn\\n__ENTROPY_PWD__=/')",
+            Duration::from_secs(5),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1.exit_summary, "exit code 0");
+
+    let out2 = runner
+        .run(
+            "printf 'safe=%s|ld=%s|dyld=%s|ssh=%s|spoof=%s|pwd=%s' \
+             \"${SAFE_PERSIST:-}\" \"${LD_PRELOAD:-}\" \"${DYLD_INSERT_LIBRARIES:-}\" \
+             \"${SSH_AUTH_SOCK:-}\" \"${SPOOFED_VAR:-}\" \"$PWD\"",
+            Duration::from_secs(5),
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert!(out2.output.contains("safe=ok_123"), "{}", out2.output);
+    assert!(out2.output.contains("|ld=|"), "LD_PRELOAD leaked: {}", out2.output);
+    assert!(out2.output.contains("|dyld=|"), "DYLD_INSERT_LIBRARIES leaked: {}", out2.output);
+    assert!(out2.output.contains("|spoof=|"), "multiline var injected SPOOFED_VAR: {}", out2.output);
+    assert!(!out2.output.ends_with("|pwd=/"), "multiline var spoofed PWD: {}", out2.output);
+
+    // `build_command` must NOT attach persisted env vars directly to the outer Command process.
+    let bg_cmd = runner.build_command("echo hi").unwrap();
+    let outer_envs: Vec<_> = bg_cmd.get_envs().collect();
+    assert!(
+        !outer_envs
+            .iter()
+            .any(|(k, _)| k.to_string_lossy() == "SAFE_PERSIST"),
+        "persisted env must be applied inside inner shell script, not outer Command: {outer_envs:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn persistent_shell_runner_works_inside_bwrap_sandbox() {
+    if crate::sandbox::SandboxedShellRunner::linux_backend()
+        != Some(crate::sandbox::LinuxSandboxBackend::Bubblewrap)
+    {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("entropy-pshell-bwrap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+    let sb = Arc::new(crate::sandbox::SandboxedShellRunner::new(
+        &dir,
+        crate::sandbox::SandboxMode::Workspace,
+    ));
+    let runner = PersistentShellRunner::new(sb, &dir);
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+
+    let out1 = runner
+        .run("cd sub && export BWRAP_PERSIST=yes_7", Duration::from_secs(10), cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(out1.exit_summary, "exit code 0", "{}", out1.output);
+
+    let out2 = runner
+        .run("printf '%s|%s' \"$PWD\" \"$BWRAP_PERSIST\"", Duration::from_secs(10), cancel)
+        .await
+        .unwrap();
+    assert!(out2.output.contains("/sub|yes_7"), "bwrap persistence failed: {}", out2.output);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

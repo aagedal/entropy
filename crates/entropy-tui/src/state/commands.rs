@@ -109,6 +109,11 @@ impl AppState {
         } else {
             proj.reasoning_effort = None;
         }
+        if self.connection.reasoning_summary != ReasoningSummary::Auto {
+            proj.reasoning_summary = Some(self.connection.reasoning_summary);
+        } else {
+            proj.reasoning_summary = None;
+        }
 
         match proj.save_file(&path) {
             Ok(()) => {
@@ -368,6 +373,7 @@ impl AppState {
                 let mut source = ImportSource::All;
                 let mut apply = false;
                 let mut overwrite = false;
+                let mut include_project = false;
                 for tok in &tokens {
                     match tok.to_ascii_lowercase().as_str() {
                         "--apply" | "apply" => apply = true,
@@ -375,12 +381,13 @@ impl AppState {
                             apply = true;
                             overwrite = true;
                         }
+                        "--project" | "project" => include_project = true,
                         other => {
                             if let Some(parsed) = ImportSource::parse(other) {
                                 source = parsed;
                             } else {
                                 self.push_notice(
-                                    format!("Unknown `/import` option `{tok}`. Usage: `/import [claude|codex|pi|opencode] [--apply] [--overwrite]`."),
+                                    format!("Unknown `/import` option `{tok}`. Usage: `/import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite]`."),
                                     true,
                                 );
                                 return CommandAction::None;
@@ -388,15 +395,42 @@ impl AppState {
                         }
                     }
                 }
+                if include_project && self.workspace_trust.is_untrusted() {
+                    self.push_notice(
+                        "Refusing to import workspace-local MCP files while workspace trust is pending. Run `/trust` first, or omit `--project` to import only your user-global harness configs.",
+                        true,
+                    );
+                    return CommandAction::None;
+                }
                 let home_dir = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-                let report = discover_imports(
-                    Some(&self.workspace_root),
-                    home_dir.as_deref(),
-                    source,
-                );
+                // By default, scan user-home harness configs only (never untrusted repo files).
+                // Workspace-local files (`.mcp.json`, `.codex/config.toml`, `.pi/mcp.json`,
+                // `opencode.json`) require explicit `--project` and write to `.entropy/config.toml`
+                // rather than global `~/.config/entropy/config.toml`.
+                let mut report = if include_project {
+                    discover_imports(Some(&self.workspace_root), None, source)
+                } else {
+                    let mut r = discover_imports(
+                        Some(&self.workspace_root),
+                        home_dir.as_deref(),
+                        source,
+                    );
+                    let skipped_ws = r.servers.iter().filter(|s| s.workspace_scoped).count();
+                    r.servers.retain(|s| !s.workspace_scoped);
+                    if skipped_ws > 0 {
+                        r.warnings.push(format!(
+                            "Skipped {skipped_ws} workspace-local MCP server(s) for safety; run `/import --project` to inspect and import into .entropy/config.toml."
+                        ));
+                    }
+                    r
+                };
+                if include_project {
+                    report.servers.retain(|s| s.workspace_scoped);
+                }
                 if report.servers.is_empty() {
                     let mut msg = format!(
-                        "No importable MCP servers found from {} ({} config file{} scanned).",
+                        "No importable {}MCP servers found from {} ({} config file{} scanned).",
+                        if include_project { "workspace-local " } else { "" },
                         source.label(),
                         report.scanned_files.len(),
                         if report.scanned_files.len() == 1 { "" } else { "s" }
@@ -407,15 +441,51 @@ impl AppState {
                     self.push_notice(msg, false);
                     return CommandAction::None;
                 }
+                let target_path = if include_project {
+                    EntropyConfig::project_path(&self.workspace_root)
+                } else {
+                    let Some(global_path) = EntropyConfig::global_path() else {
+                        self.push_notice("Could not locate ~/.config/entropy/config.toml.", true);
+                        return CommandAction::None;
+                    };
+                    global_path
+                };
+                let mut target_cfg = if target_path.exists() {
+                    match EntropyConfig::load_file(&target_path) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.push_notice(
+                                format!("Could not read {}: {e:#}", target_path.display()),
+                                true,
+                            );
+                            return CommandAction::None;
+                        }
+                    }
+                } else {
+                    EntropyConfig::default()
+                };
                 if !apply {
+                    let mut apply_cmd = String::from("/import");
+                    if let Some(arg) = source.cli_arg() {
+                        apply_cmd.push(' ');
+                        apply_cmd.push_str(arg);
+                    }
+                    if include_project {
+                        apply_cmd.push_str(" --project");
+                    }
+                    apply_cmd.push_str(" --apply");
+                    let dest_label = if include_project {
+                        ".entropy/config.toml"
+                    } else {
+                        "global config.toml"
+                    };
                     let mut lines = vec![format!(
-                        "Found {} MCP server(s) from {} (dry run — run `/import {} --apply` to save to global config.toml):",
+                        "Found {} MCP server(s) from {} (dry run — run `{apply_cmd}` to save to {dest_label}):",
                         report.servers.len(),
                         source.label(),
-                        if source == ImportSource::All { "" } else { tokens.first().copied().unwrap_or("") }.trim()
                     )];
                     for srv in &report.servers {
-                        let exists = if self.config.mcp.contains_key(&srv.name) {
+                        let exists = if target_cfg.mcp.contains_key(&srv.name) {
                             " [already configured]"
                         } else {
                             ""
@@ -431,11 +501,18 @@ impl AppState {
                             .as_deref()
                             .map(|p| format!(" · proto {p}"))
                             .unwrap_or_default();
+                        let target_detail = if srv.config.is_http() {
+                            srv.config.target_display()
+                        } else if srv.config.args.is_empty() {
+                            srv.config.command.clone()
+                        } else {
+                            format!("{} {}", srv.config.command, srv.config.args.join(" "))
+                        };
                         lines.push(format!(
-                            "  • {} ({}{proto_note}) — {}{exists}{secret_note}",
+                            "  • {} ({}{proto_note}) — {target_detail}{exists}{secret_note} [from {}]",
                             srv.name,
                             srv.source,
-                            srv.config.target_display()
+                            srv.origin_path.display(),
                         ));
                     }
                     for w in &report.warnings {
@@ -444,47 +521,25 @@ impl AppState {
                     self.push_notice(lines.join("\n"), false);
                     return CommandAction::None;
                 }
-                let Some(global_path) = EntropyConfig::global_path() else {
-                    self.push_notice("Could not locate ~/.config/entropy/config.toml.", true);
-                    return CommandAction::None;
-                };
-                let mut global_cfg = if global_path.exists() {
-                    match EntropyConfig::load_file(&global_path) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            self.push_notice(
-                                format!("Could not read {}: {e:#}", global_path.display()),
-                                true,
-                            );
-                            return CommandAction::None;
-                        }
-                    }
-                } else {
-                    EntropyConfig::default()
-                };
-                let res = apply_imports_to_config(&mut global_cfg, &report, overwrite);
+                let res = apply_imports_to_config(&mut target_cfg, &report, overwrite);
                 if res.added.is_empty() && res.updated.is_empty() {
                     self.push_notice(
                         format!(
-                            "All {} discovered MCP server(s) already exist in config.toml ({}). Pass `--overwrite` to replace.",
+                            "All {} discovered MCP server(s) already exist in {} ({}). Pass `--overwrite` to replace.",
                             res.skipped.len(),
+                            target_path.display(),
                             res.skipped.join(", ")
                         ),
                         false,
                     );
                     return CommandAction::None;
                 }
-                if let Err(e) = global_cfg.save_file(&global_path) {
+                if let Err(e) = target_cfg.save_file(&target_path) {
                     self.push_notice(
-                        format!("Failed saving {}: {e:#}", global_path.display()),
+                        format!("Failed saving {}: {e:#}", target_path.display()),
                         true,
                     );
                     return CommandAction::None;
-                }
-                for (name, cfg) in &global_cfg.mcp {
-                    if res.added.contains(name) || res.updated.contains(name) {
-                        self.config.mcp.insert(name.clone(), cfg.clone());
-                    }
                 }
                 let mut summary = Vec::new();
                 if !res.added.is_empty() {
@@ -496,10 +551,59 @@ impl AppState {
                 if !res.skipped.is_empty() {
                     summary.push(format!("skipped {}", res.skipped.join(", ")));
                 }
+                if include_project {
+                    // Project `.entropy/config.toml` changed: refresh pending trust state instead of
+                    // spawning newly written workspace MCP commands before the user trusts them.
+                    let split = target_cfg.split_safe_and_sensitive();
+                    let sha = std::fs::read(&target_path)
+                        .map(|b| entropy::config_sha256_hex(&b))
+                        .unwrap_or_default();
+                    let changed_since_trusted = matches!(
+                        self.workspace_trust,
+                        entropy::WorkspaceTrustStatus::Trusted { .. }
+                    );
+                    let global_cfg = EntropyConfig::global_path()
+                        .and_then(|p| EntropyConfig::load_file(&p).ok())
+                        .unwrap_or_default();
+                    let cli_overrides = self
+                        .pending_trust
+                        .as_ref()
+                        .map(|p| p.cli_overrides.clone())
+                        .unwrap_or_default();
+                    self.pending_trust = Some(Box::new(super::PendingWorkspaceTrust {
+                        config_path: target_path.clone(),
+                        config_sha256: sha.clone(),
+                        sensitive_items: split.sensitive_items.clone(),
+                        changed_since_trusted,
+                        global_config: global_cfg,
+                        project_config: target_cfg,
+                        cli_overrides,
+                    }));
+                    self.workspace_trust = entropy::WorkspaceTrustStatus::Untrusted {
+                        config_path: target_path.clone(),
+                        config_sha256: sha,
+                        sensitive_items: split.sensitive_items,
+                        changed_since_trusted,
+                    };
+                    self.push_notice(
+                        format!(
+                            "Imported workspace MCP servers into {}: {}. Run `/trust` to review and enable them.",
+                            target_path.display(),
+                            summary.join(" · ")
+                        ),
+                        false,
+                    );
+                    return CommandAction::None;
+                }
+                for (name, cfg) in &target_cfg.mcp {
+                    if res.added.contains(name) || res.updated.contains(name) {
+                        self.config.mcp.insert(name.clone(), cfg.clone());
+                    }
+                }
                 self.push_notice(
                     format!(
                         "Imported MCP servers into {}: {}. Reconnecting MCP…",
-                        global_path.display(),
+                        target_path.display(),
                         summary.join(" · ")
                     ),
                     false,
@@ -1014,6 +1118,7 @@ impl AppState {
                     );
                 } else if let Some(sum_arg) = rest
                     .strip_prefix("summary")
+                    .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
                     .map(str::trim)
                 {
                     if sum_arg.is_empty() {
@@ -1226,6 +1331,9 @@ impl AppState {
                     to_save.reasoning_effort =
                         (self.connection.reasoning_effort != ReasoningEffort::Auto)
                             .then_some(self.connection.reasoning_effort);
+                    to_save.reasoning_summary =
+                        (self.connection.reasoning_summary != ReasoningSummary::Auto)
+                            .then_some(self.connection.reasoning_summary);
                     to_save.show_thinking = Some(self.show_thinking);
                     to_save.expand_tools = Some(self.expand_tools);
                     to_save.post_edit_check = self.post_edit_check.clone();

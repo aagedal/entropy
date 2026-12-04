@@ -124,6 +124,7 @@ pub struct CliConfigOverrides {
     pub sandbox: Option<SandboxMode>,
     pub check: Option<String>,
     pub web_fetch: bool,
+    pub persistent_shell: bool,
 }
 
 /// Untrusted `.entropy/config.toml` metadata held while awaiting explicit user trust in TUI.
@@ -185,6 +186,10 @@ pub enum TuiEvent {
         is_error: bool,
     },
     CacheWarmed {
+        seq: u64,
+        chat_id: String,
+        model: String,
+        completions_url: String,
         result: Result<Option<TokenUsage>, String>,
     },
     LearnMemoryFinished {
@@ -653,6 +658,7 @@ pub struct AppState {
     /// Number of idle cache-warm pings sent since the last user turn (capped to avoid runaway AFK cost).
     pub idle_warm_count: u8,
     pub cache_warm_in_flight: bool,
+    pub warm_seq: u64,
     pub pending_approval: Option<PendingApproval>,
     pub pending_images: Vec<ImageAttachment>,
     pub active_subagents: HashMap<String, ActiveSubagent>,
@@ -784,6 +790,7 @@ impl AppState {
             last_llm_activity: None,
             idle_warm_count: 0,
             cache_warm_in_flight: false,
+            warm_seq: 0,
             pending_approval: None,
             pending_images: Vec::new(),
             active_subagents: HashMap::new(),
@@ -846,6 +853,7 @@ impl AppState {
         self.last_llm_activity = None;
         self.idle_warm_count = 0;
         self.cache_warm_in_flight = false;
+        self.warm_seq = self.warm_seq.wrapping_add(1);
         if let Some((_, runner)) = &self.persistent_runner {
             runner.reset();
         }
@@ -955,6 +963,9 @@ impl AppState {
         if pending.cli_overrides.web_fetch {
             merged.web_fetch = Some(true);
         }
+        if pending.cli_overrides.persistent_shell {
+            merged.persistent_shell = Some(true);
+        }
 
         let approvals = pending
             .cli_overrides
@@ -1009,9 +1020,28 @@ impl AppState {
         };
 
         let reconnect_mcp = !merged.mcp.is_empty();
+        let next_persistent_shell = merged.persistent_shell.unwrap_or(false);
+        if connect.is_none() {
+            let resolved = merged.resolve_endpoint(
+                pending.cli_overrides.profile.as_deref(),
+                pending.cli_overrides.provider.as_deref(),
+            );
+            if let Some(cw) = resolved.cache_warming {
+                self.connection.cache_warming = cw;
+            }
+            if let Some(rs) = resolved.reasoning_summary {
+                self.connection.reasoning_summary = rs;
+            }
+            if let Some(secs) = resolved.stream_idle_timeout_secs {
+                self.connection.stream_idle_timeout_secs = Some(secs);
+            }
+        }
         self.config = merged;
         self.approvals = approvals;
         self.sandbox = sandbox;
+        self.persistent_shell = next_persistent_shell;
+        // Rebuild persistent runner on next turn so updated sandbox_writable_paths/mode apply.
+        self.persistent_runner = None;
         self.post_edit_check = post_edit_check;
         self.lsp_manager = lsp_manager;
         self.workspace_trust = WorkspaceTrustStatus::Trusted {
@@ -1142,6 +1172,7 @@ impl AppState {
                 | "pr"
                 | "git-pr"
                 | "mcp"
+                | "import"
                 | "config"
                 | "trust"
                 | "thinking"

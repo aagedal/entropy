@@ -107,10 +107,11 @@ pub fn build_anthropic_request_for_window(
             }
         }
         None => {
-            let capped_max = remaining_window
-                .map_or(max_tokens, |rem| {
-                    max_tokens.min(rem.min(u32::MAX as u64) as u32).max(1_024)
-                });
+            let capped_max = remaining_window.map_or(max_tokens, |rem| {
+                max_tokens
+                    .min(rem.min(u32::MAX as u64) as u32)
+                    .max(max_tokens.min(1_024))
+            });
             (capped_max, None)
         }
     };
