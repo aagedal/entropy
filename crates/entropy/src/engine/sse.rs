@@ -47,6 +47,8 @@ pub enum StopReason {
     ToolCalls,
     /// Output or context token limit reached (`"length"`, `"max_tokens"`, `"max_output_tokens"`).
     Length,
+    /// Stream was aborted early by the harness after detecting a degenerate repetition loop.
+    RepetitionLoop,
     /// Provider-specific or unrecognized stop reason (e.g. `"content_filter"`, `"refusal"`).
     Other(String),
 }
@@ -109,14 +111,91 @@ pub struct StreamReply {
     pub reasoning_blocks: Vec<Value>,
     pub calls: Vec<ToolCall>,
     pub usage: Option<TokenUsage>,
-    /// Normalized stop/finish reason reported by the wire adapter (`Stop`, `ToolCalls`, `Length`, `Other`).
+    /// Normalized stop/finish reason reported by the wire adapter (`Stop`, `ToolCalls`, `Length`,
+    /// `RepetitionLoop`, `Other`).
     pub stop_reason: Option<StopReason>,
+    /// Set to `true` when an inline `<think>...</think>` block was left unclosed at stream end
+    /// (typically because the model hit `max_tokens` mid-thought).
+    pub cut_mid_thought: bool,
+    /// Populated when the streaming repetition guard aborted the generation early.
+    pub repetition_abort: Option<crate::wire::RepetitionAbort>,
 }
 
 impl StreamReply {
     /// Returns true when the server reported output or context truncation (`StopReason::Length`).
     pub fn is_truncated(&self) -> bool {
         self.stop_reason.as_ref().is_some_and(StopReason::is_length)
+    }
+
+    /// Returns true when the streaming repetition guard aborted generation early.
+    pub fn is_repetition_aborted(&self) -> bool {
+        self.repetition_abort.is_some()
+            || matches!(self.stop_reason, Some(StopReason::RepetitionLoop))
+    }
+
+    /// Returns true when the model ran out of tokens mid-thought (`reasoning_content` or unclosed
+    /// `<think>`) and produced neither visible final content nor tool calls.
+    pub fn is_cut_mid_thought(&self) -> bool {
+        if self.is_repetition_aborted() || !self.calls.is_empty() || !self.content.trim().is_empty()
+        {
+            return false;
+        }
+        self.cut_mid_thought || (self.is_truncated() && !self.reasoning.trim().is_empty())
+    }
+}
+
+/// Normalizes leading inline `<think>...</think>` reasoning blocks emitted inside `reply.content`
+/// by local servers that do not split thinking into `reasoning_content`.
+///
+/// - Closed `<think>...</think>` blocks are moved cleanly into `reply.reasoning` and stripped from
+///   `reply.content` so downstream `<tool_call>` extraction and UI rendering never confuse thoughts
+///   with final output.
+/// - An unclosed leading `<think>...` block (e.g. truncated at `max_tokens`) is cleanly closed into
+///   `reply.reasoning`, `reply.content` is cleared, and `reply.cut_mid_thought` is set to `true`.
+pub fn normalize_inline_thinking(reply: &mut StreamReply) {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+
+    let mut rest = reply.content.as_str();
+    let mut extracted_any = false;
+    let mut unclosed = false;
+
+    loop {
+        let trimmed_start = rest.trim_start();
+        let Some(after_open) = trimmed_start.strip_prefix(OPEN) else {
+            break;
+        };
+        extracted_any = true;
+        if let Some(close_pos) = after_open.find(CLOSE) {
+            let thought = after_open[..close_pos].trim();
+            if !thought.is_empty() {
+                if !reply.reasoning.is_empty() && !reply.reasoning.ends_with('\n') {
+                    reply.reasoning.push('\n');
+                }
+                reply.reasoning.push_str(thought);
+            }
+            rest = &after_open[close_pos + CLOSE.len()..];
+        } else {
+            // Unclosed `<think>` at end of stream: move the partial thought into `reasoning`
+            // and flag `cut_mid_thought` so the turn engine can recover cleanly.
+            let thought = after_open.trim();
+            if !thought.is_empty() {
+                if !reply.reasoning.is_empty() && !reply.reasoning.ends_with('\n') {
+                    reply.reasoning.push('\n');
+                }
+                reply.reasoning.push_str(thought);
+            }
+            rest = "";
+            unclosed = true;
+            break;
+        }
+    }
+
+    if extracted_any {
+        reply.content = rest.trim_start().to_string();
+        if unclosed && reply.content.trim().is_empty() {
+            reply.cut_mid_thought = true;
+        }
     }
 }
 

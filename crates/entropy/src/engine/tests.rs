@@ -1648,3 +1648,463 @@ async fn queued_follow_up_on_final_step_completes_without_max_steps_bail() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+struct CollectingSink {
+    events: Mutex<Vec<HarnessEvent>>,
+}
+
+impl CollectingSink {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                HarnessEvent::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+impl EventSink for CollectingSink {
+    fn emit(&self, event: HarnessEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+#[test]
+fn short_intent_without_action_classifier_handles_positive_and_negative_cases() {
+    // Positive: brief narrated intent to act/inspect/run without calling a tool.
+    for intent in [
+        "Let me inspect `src/main.rs` first.",
+        "I'll run the tests now.",
+        "I will check Cargo.toml to verify the dependencies.",
+        "Sure, I'm going to read `src/lib.rs` first.",
+        "First, let me search the codebase for `ContextBudget`.",
+        "Checking `src/engine/turn.rs` now...",
+        "Inspecting the test failures in `crates/entropy`.",
+        "Now I'll edit `src/wire/repair.rs` to fix the bug.",
+        "Let me take a look at the project layout.",
+    ] {
+        assert!(
+            is_short_intent_without_action(intent),
+            "expected intent-without-action match for: {intent:?}"
+        );
+    }
+
+    // Negative: answers, questions, offers, completions, summaries, long prose, code blocks.
+    for non_intent in [
+        "",
+        "   ",
+        "All done.",
+        "Done.",
+        "Patched a.txt.",
+        "Finished cleanly.",
+        "Acknowledged steer.",
+        "Handled follow-up.",
+        "Got it, moving on.",
+        "Would you like me to run the tests?",
+        "Should I inspect `src/main.rs` first?",
+        "Let me know if you want me to run the tests.",
+        "I'll wait for your confirmation before editing.",
+        "Happy to check `src/main.rs` once you confirm.",
+        "I've inspected `src/main.rs` and fixed the bug.",
+        "The bug is on line 42 of `src/main.rs` where the index overflows.",
+        "I cannot run shell commands in this environment.",
+        "Here is the summary:\n- Fixed A\n- Fixed B",
+        "Let me show you:\n```rust\nfn main() {}\n```",
+        &format!("Let me inspect the architecture in detail. {}", "word ".repeat(65)),
+    ] {
+        assert!(
+            !is_short_intent_without_action(non_intent),
+            "unexpected false positive for: {non_intent:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn run_turn_nudges_short_intent_once_recovers_and_skips_readonly_turns() {
+    // Part 1: Tool-enabled Build turn recovers after narrated intent.
+    let dir = std::env::temp_dir().join(format!("entropy-intent-ok-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "alpha-value\n").unwrap();
+
+    let responses = vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Let me inspect `a.txt` first.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}",
+            "]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+        )
+        .to_string(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Found alpha-value in a.txt.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+    ];
+    let (url, captured) = spawn_engine_mock_sse_at("/v1/chat/completions", responses).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "check a.txt"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let sink = Arc::new(CollectingSink::new());
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "qwen4-35b", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_non_interactive(true)
+    .with_max_steps(6);
+
+    run_turn(&sessions, sink.clone(), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    assert_eq!(captured.lock().unwrap().len(), 3);
+    assert!(sink.notices().iter().any(|n| n.contains("narrated intent")));
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Found alpha-value in a.txt.")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Part 2: Strictly capped at 1 nudge per turn (never loops even if model keeps narrating).
+    let dir2 = std::env::temp_dir().join(format!("entropy-intent-cap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir2);
+    std::fs::create_dir_all(&dir2).unwrap();
+    let cap_responses = vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Let me inspect `a.txt` first.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"I'll check `a.txt` now.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Should never be requested.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+    ];
+    let (url2, captured2) = spawn_engine_mock_sse_at("/v1/chat/completions", cap_responses).await;
+    let store2 = ChatStore::at(dir2.join("chats"));
+    let mut chat2 = Chat::new("p1");
+    chat2.messages.push(json!({"role": "user", "content": "check a.txt"}));
+    store2.save(&mut chat2).unwrap();
+    let sessions2 = SessionManager::new();
+    let (stopped2, steer_rx2, follow_up_rx2) = sessions2.begin_turn(&chat2.id, "p1").unwrap();
+    let ws2 = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir2.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let cfg2 = TurnConfig::new(
+        store2,
+        ModelEndpoint::new(url2, "", "qwen4-35b", 32_768),
+        "sys",
+        ws2,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_non_interactive(true)
+    .with_max_steps(6);
+
+    run_turn(&sessions2, Arc::new(NoopSink), cfg2, &mut chat2, stopped2, steer_rx2, follow_up_rx2)
+        .await
+        .unwrap();
+    sessions2.end_turn(&chat2.id);
+    assert_eq!(
+        captured2.lock().unwrap().len(),
+        2,
+        "must stop after at most 1 intent nudge"
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+
+    // Part 3: Read-only / Plan mode (`edits: false, runner: None`) NEVER nudges.
+    let dir3 = std::env::temp_dir().join(format!("entropy-intent-ro-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir3);
+    std::fs::create_dir_all(&dir3).unwrap();
+    let ro_responses = vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Let me inspect `a.txt` first.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Should not be requested.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+    ];
+    let (url3, captured3) = spawn_engine_mock_sse_at("/v1/chat/completions", ro_responses).await;
+    let store3 = ChatStore::at(dir3.join("chats"));
+    let mut chat3 = Chat::new("p1");
+    chat3.messages.push(json!({"role": "user", "content": "plan changes"}));
+    store3.save(&mut chat3).unwrap();
+    let sessions3 = SessionManager::new();
+    let (stopped3, steer_rx3, follow_up_rx3) = sessions3.begin_turn(&chat3.id, "p1").unwrap();
+    let ws3 = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir3.clone(), writable: true }],
+        None,
+        false,
+    )
+    .unwrap();
+    let cfg3 = TurnConfig::new(
+        store3,
+        ModelEndpoint::new(url3, "", "qwen4-35b", 32_768),
+        "sys",
+        ws3,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_non_interactive(true)
+    .with_max_steps(6);
+
+    run_turn(&sessions3, Arc::new(NoopSink), cfg3, &mut chat3, stopped3, steer_rx3, follow_up_rx3)
+        .await
+        .unwrap();
+    sessions3.end_turn(&chat3.id);
+    assert_eq!(
+        captured3.lock().unwrap().len(),
+        1,
+        "read-only turn must never inject an intent nudge"
+    );
+    let _ = std::fs::remove_dir_all(&dir3);
+}
+
+#[tokio::test]
+async fn run_turn_recovers_from_cut_thought_in_reasoning_content_and_unclosed_think() {
+    let cases = [
+        (
+            "reasoning_content",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"The bug is an off-by-one in parse_header.\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        ),
+        (
+            "unclosed_think",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<think>The bug is an off-by-one in parse_header.\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        ),
+    ];
+
+    for (label, step1) in cases {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-cut-thought-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let step2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Fix the off-by-one in parse_header.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (url, captured) = spawn_engine_mock_sse_at(
+            "/v1/chat/completions",
+            vec![step1.to_string(), step2.to_string()],
+        )
+        .await;
+        let store = ChatStore::at(dir.join("chats"));
+        let mut chat = Chat::new("p1");
+        chat.messages.push(json!({"role": "user", "content": "find the bug"}));
+        store.save(&mut chat).unwrap();
+
+        let sessions = SessionManager::new();
+        let sink = Arc::new(CollectingSink::new());
+        let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+        let ws = Workspace::new(
+            &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+            None,
+            true,
+        )
+        .unwrap();
+        let cfg = TurnConfig::new(
+            store,
+            ModelEndpoint::new(url, "", "qwen4-35b", 32_768)
+                .with_reasoning_effort(crate::models::ReasoningEffort::High),
+            "sys",
+            ws,
+        )
+        .with_approvals(ApprovalPolicy::Never)
+        .with_non_interactive(true)
+        .with_max_steps(4);
+
+        run_turn(&sessions, sink.clone(), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+            .await
+            .unwrap();
+        sessions.end_turn(&chat.id);
+
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "{label}: expected 2 LLM requests");
+        // Recovery request carries the interrupted reasoning tail and disables thinking so it
+        // produces the final answer directly.
+        assert!(
+            bodies[1].contains("off-by-one in parse_header"),
+            "{label}: recovery prompt should preserve interrupted reasoning tail"
+        );
+        assert!(
+            bodies[1].contains("\"enable_thinking\":false"),
+            "{label}: recovery step should disable thinking on local endpoint"
+        );
+        assert!(
+            sink.notices().iter().any(|n| n.contains("mid-thought")),
+            "{label}: expected mid-thought recovery notice"
+        );
+        // Unclosed `<think>` must have been cleanly moved into `reasoning`, leaving content empty
+        // on the cut step and delivering the recovered final answer on step 2.
+        assert_eq!(chat.messages[1]["content"].as_str(), Some(""));
+        assert!(
+            chat.messages[1]["reasoning"]
+                .as_str()
+                .unwrap_or("")
+                .contains("off-by-one")
+        );
+        assert_eq!(
+            chat.messages.last().unwrap()["content"].as_str(),
+            Some("Fix the off-by-one in parse_header.")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn run_turn_repairs_schema_typed_tool_arguments_and_keeps_security_validation() {
+    let dir = std::env::temp_dir().join(format!("entropy-schema-turn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("notes.txt"), "line1\nline2\nline3\n").unwrap();
+
+    // Call 1: stringified integers (`offset: "2"`, `limit: "1"`) + trailing comma.
+    // Call 2: bare JSON string argument `"notes.txt"` for single-required-string-param `read`.
+    // Call 3: bare JSON string attempting path traversal `"../outside.txt"` -> MUST still be blocked!
+    let step1 = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"r_num\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\",\\\"offset\\\":\\\"2\\\",\\\"limit\\\":\\\"1\\\",}\"}},",
+        "{\"index\":1,\"id\":\"r_bare\",\"function\":{\"name\":\"read\",\"arguments\":\"\\\"notes.txt\\\"\"}},",
+        "{\"index\":2,\"id\":\"r_escape\",\"function\":{\"name\":\"read\",\"arguments\":\"\\\"../outside.txt\\\"\"}}",
+        "]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let step2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Read complete.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let (url, _captured) =
+        spawn_engine_mock_sse_at("/v1/chat/completions", vec![step1, step2]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "read notes"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "qwen4-35b", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_non_interactive(true)
+    .with_max_steps(4);
+
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let r_num = chat
+        .messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "r_num")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(r_num.contains("line2") && !r_num.contains("line3"), "got: {r_num}");
+
+    let r_bare = chat
+        .messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "r_bare")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(r_bare.contains("line1") && r_bare.contains("line3"), "got: {r_bare}");
+
+    let r_escape = chat
+        .messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "r_escape")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        r_escape.starts_with("Error:"),
+        "path traversal must still be rejected, got: {r_escape}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn run_turn_emits_notice_and_preserves_prefix_on_repetition_abort() {
+    let dir = std::env::temp_dir().join(format!("entropy-rep-turn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut sse = String::from(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"First valid observation.\\n\",\"tool_calls\":[{\"index\":0,\"id\":\"bad_partial\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"x.rs\\\"\"}}]}}]}\n\n",
+    );
+    for _ in 0..10 {
+        sse.push_str(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Repeating the exact same stuck sentence over and over again.\\n\"}}]}\n\n",
+        );
+    }
+    sse.push_str("data: [DONE]\n\n");
+
+    let (url, captured) = spawn_engine_mock_sse_at("/v1/chat/completions", vec![sse]).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "analyze"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let sink = Arc::new(CollectingSink::new());
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "qwen4-35b", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_non_interactive(true)
+    .with_max_steps(4);
+
+    run_turn(&sessions, sink.clone(), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    assert_eq!(captured.lock().unwrap().len(), 1);
+    assert!(
+        sink.notices()
+            .iter()
+            .any(|n| n.contains("degenerate repetition loop")),
+        "expected repetition notice, got: {:?}",
+        sink.notices()
+    );
+    let last = chat.messages.last().unwrap();
+    assert!(last["content"].as_str().unwrap().starts_with("First valid observation."));
+    assert!(
+        last.get("tool_calls").is_none(),
+        "aborted turn must not persist partial tool calls in history"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

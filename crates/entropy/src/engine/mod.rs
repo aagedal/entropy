@@ -11,7 +11,8 @@ mod tests;
 pub use compact::{compact_chat, compact_chat_with_focus};
 pub use session::SessionManager;
 pub use sse::{
-    StopReason, StreamReply, TokenUsage, consume_sse_event, find_sse_event_end, read_delta,
+    StopReason, StreamReply, TokenUsage, consume_sse_event, find_sse_event_end,
+    normalize_inline_thinking, read_delta,
 };
 pub use turn::run_turn;
 
@@ -46,6 +47,10 @@ pub(super) const CONTINUE_TRUNCATED: &str =
     "Your previous response was cut off at the token limit. Continue concisely from where you stopped without repeating earlier text.";
 pub(super) const CONTINUE_TRUNCATED_EMPTY: &str =
     "Your previous response hit the token limit before producing a final answer. Provide your concise final answer or next tool call now.";
+pub(super) const CONTINUE_CUT_THOUGHT: &str =
+    "Your previous response hit the token limit while thinking before producing a final answer or tool call. Do not repeat your reasoning — output your concise final answer or invoke the next tool call directly now.";
+pub(super) const INTENT_WITHOUT_ACTION_NUDGE: &str =
+    "You stated your next action without invoking a tool. Call the needed tool directly now, or provide your final answer if no tool call is required.";
 
 
 /// When the harness asks the user before running a tool call.
@@ -395,5 +400,269 @@ fn canonicalize_args(raw: &str) -> String {
     serde_json::from_str::<Value>(trimmed)
         .map(|v| v.to_string())
         .unwrap_or_else(|_| trimmed.to_string())
+}
+
+/// Returns `true` when a short assistant reply with zero tool calls narrates an immediate
+/// intention to inspect, search, edit, or run a command (e.g. *"Let me inspect `src/main.rs`
+/// first."* or *"I'll run the tests now."*) rather than delivering a final answer, summary, or
+/// asking the user a question.
+pub fn is_short_intent_without_action(content: &str) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.chars().count() > 280
+        || trimmed.lines().filter(|l| !l.trim().is_empty()).count() > 4
+        || trimmed.contains("```")
+    {
+        return false;
+    }
+    if trimmed.ends_with('?') || trimmed.lines().any(|l| l.trim_end().ends_with('?')) {
+        return false;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    const QUESTION_OR_OFFER_PHRASES: &[&str] = &[
+        "let me know",
+        "would you like",
+        "do you want",
+        "should i ",
+        "shall i ",
+        "could you",
+        "can you ",
+        "please confirm",
+        "please clarify",
+        "if you want",
+        "if you'd like",
+        "if you would like",
+        "when you're ready",
+        "once you confirm",
+        "wait for your",
+        "waiting for your",
+        "happy to ",
+        "feel free",
+        "which one",
+        "what would you",
+    ];
+    if QUESTION_OR_OFFER_PHRASES.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+
+    const NON_INTENT_PREFIXES: &[&str] = &[
+        "done",
+        "all done",
+        "completed",
+        "finished",
+        "fixed",
+        "updated",
+        "patched",
+        "created",
+        "removed",
+        "deleted",
+        "summary",
+        "in summary",
+        "here is",
+        "here's",
+        "here are",
+        "the answer",
+        "the issue",
+        "the error",
+        "the bug",
+        "the problem",
+        "yes,",
+        "yes.",
+        "no,",
+        "no.",
+        "sorry",
+        "i cannot",
+        "i can't",
+        "unable to",
+        "nothing to",
+        "no changes",
+        "everything looks",
+        "everything is",
+        "all tests pass",
+        "tests pass",
+        "already ",
+        "i have ",
+        "i've ",
+        "acknowledged",
+        "handled ",
+        "resumed ",
+    ];
+    if NON_INTENT_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+
+    let body = strip_conversational_prefix(&lower);
+
+    const GERUND_ACTION_PREFIXES: &[&str] = &[
+        "checking ",
+        "inspecting ",
+        "reading ",
+        "searching ",
+        "looking at ",
+        "looking into ",
+        "looking for ",
+        "running ",
+        "executing ",
+        "opening ",
+        "exploring ",
+        "scanning ",
+        "editing ",
+        "updating ",
+        "patching ",
+        "grepping ",
+        "finding ",
+        "listing ",
+        "verifying ",
+        "testing ",
+    ];
+    if GERUND_ACTION_PREFIXES.iter().any(|p| body.starts_with(p)) {
+        return true;
+    }
+
+    const PROSPECTIVE_MARKERS: &[&str] = &[
+        "let me ",
+        "let's ",
+        "i'll ",
+        "i will ",
+        "i'm going to ",
+        "i am going to ",
+        "i'm about to ",
+        "i am about to ",
+        "going to ",
+        "starting by ",
+    ];
+    const ACTION_VERBS: &[&str] = &[
+        "inspect",
+        "read",
+        "check",
+        "look",
+        "examine",
+        "review",
+        "open",
+        "view",
+        "list",
+        "find",
+        "search",
+        "grep",
+        "glob",
+        "locate",
+        "scan",
+        "explore",
+        "trace",
+        "investigate",
+        "verify",
+        "test",
+        "run",
+        "execute",
+        "build",
+        "compile",
+        "edit",
+        "update",
+        "modify",
+        "patch",
+        "change",
+        "write",
+        "create",
+        "add",
+        "fix",
+        "refactor",
+        "apply",
+        "implement",
+        "delete",
+        "remove",
+        "fetch",
+        "query",
+        "analyze",
+        "analyse",
+        "audit",
+        "debug",
+        "diagnose",
+        "diff",
+        "compare",
+    ];
+    let has_prospective = PROSPECTIVE_MARKERS
+        .iter()
+        .any(|m| contains_phrase_at_word_start(body, m));
+    has_prospective && ACTION_VERBS.iter().any(|v| contains_ascii_word(body, v))
+}
+
+fn strip_conversational_prefix(lower: &str) -> &str {
+    const FILLERS: &[&str] = &[
+        "sure, ",
+        "sure. ",
+        "sure! ",
+        "ok, ",
+        "ok. ",
+        "okay, ",
+        "okay. ",
+        "alright, ",
+        "alright. ",
+        "got it, ",
+        "got it. ",
+        "first, ",
+        "next, ",
+        "now, ",
+        "now ",
+        "first ",
+        "next ",
+    ];
+    let mut s = lower.trim_start();
+    for _ in 0..2 {
+        let mut stripped = false;
+        for f in FILLERS {
+            if let Some(rest) = s.strip_prefix(f) {
+                s = rest.trim_start();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    s
+}
+
+fn contains_phrase_at_word_start(haystack: &str, phrase: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(phrase) {
+        let pos = start + rel;
+        let prev_ok = pos == 0
+            || !haystack[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if prev_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(word) {
+        let pos = start + rel;
+        let end = pos + word.len();
+        let prev_ok = pos == 0
+            || !haystack[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let next_ok = end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
 }
 

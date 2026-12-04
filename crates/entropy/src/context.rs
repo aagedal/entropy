@@ -22,6 +22,12 @@ use crate::models::WireProtocol;
 const LARGE_WINDOW_THRESHOLD: u64 = 100_000;
 /// Minimum headroom reserved before auto-compaction on large windows (matches Pi's 16k reserve).
 const LARGE_WINDOW_COMPACT_RESERVE: u64 = 16_384;
+/// Target post-compaction fraction of `compact_threshold()` (~72%), leaving ~28% headroom so
+/// local servers retain a valid KV prefix cache across multiple subsequent turns instead of
+/// re-compacting on every turn.
+pub const COMPACT_TARGET_FRACTION: f64 = 0.72;
+/// Estimated token budget reserved for the newly synthesized compaction summary message itself.
+const COMPACTION_SUMMARY_RESERVE_TOKENS: u64 = 800;
 
 /// Thresholds controlling pruning and automatic compaction.
 #[derive(Debug, Clone, Copy)]
@@ -111,6 +117,31 @@ impl ContextBudget {
         } else {
             ratio_cap
         }
+    }
+
+    /// Target token ceiling after Stage 2 compaction (~72% of [`Self::compact_threshold`]).
+    ///
+    /// Compacting down to ~70–75% of the compaction budget rather than ~90–95% leaves generous
+    /// rolling headroom so local servers (`llama-server`, MLX) keep their KV prefix cache hot for
+    /// several subsequent turns instead of re-compacting and invalidating the prefix every turn.
+    pub fn compact_target(&self) -> u64 {
+        ((self.compact_threshold() as f64) * COMPACT_TARGET_FRACTION) as u64
+    }
+
+    /// Computes the maximum raw (uncalibrated) token budget for the retained trailing messages
+    /// during Stage 2 compaction so the post-compaction prompt (`system + tools + summary + tail`)
+    /// lands at or below [`Self::compact_target`].
+    pub fn compact_tail_budget(
+        &self,
+        fixed_overhead_tokens: u64,
+        calibrator: Option<&TokenCalibrator>,
+    ) -> u64 {
+        let fixed_plus_summary = fixed_overhead_tokens.saturating_add(COMPACTION_SUMMARY_RESERVE_TOKENS);
+        let adjusted_fixed = calibrator.map_or(fixed_plus_summary, |c| c.adjust(fixed_plus_summary));
+        let remaining_adjusted = self.compact_target().saturating_sub(adjusted_fixed);
+        let ratio = calibrator.map_or(1.0, |c| c.ratio().max(0.6));
+        let max_raw_tail = ((remaining_adjusted as f64) / ratio).floor() as u64;
+        max_raw_tail.min(self.keep_recent_tokens)
     }
 }
 
@@ -1235,8 +1266,26 @@ pub fn plan_compaction(
     }
 
     // Never start the retained tail on a `tool` message (which would orphan its `tool_call_id`).
+    // If walking backward across a large tool batch would blow past `keep_recent_tokens`, prefer
+    // advancing forward past that tool run when a clean non-tool tail still remains.
+    let orig_split = split;
     while split > start && chat.messages[split]["role"].as_str() == Some("tool") {
         split -= 1;
+    }
+    if split < orig_split {
+        let back_tokens: u64 = chat.messages[split..total]
+            .iter()
+            .map(estimate_value_tokens)
+            .sum();
+        if back_tokens > keep_recent_tokens {
+            let mut fwd = orig_split;
+            while fwd < total && chat.messages[fwd]["role"].as_str() == Some("tool") {
+                fwd += 1;
+            }
+            if fwd > start + 1 && fwd < total {
+                split = fwd;
+            }
+        }
     }
 
     // If the token budget wanted to keep nearly everything (e.g. emergency compaction on a
@@ -1271,6 +1320,23 @@ pub fn plan_compaction(
         read_files,
         modified_files,
     })
+}
+
+/// Budget-aware compaction planner that sizes the retained tail via
+/// [`ContextBudget::compact_tail_budget`] so post-compaction usage (`system + tools + summary + tail`)
+/// lands at or below [`ContextBudget::compact_target`] (~72% of `compact_threshold()`), preserving
+/// local KV prefix cache headroom across multiple subsequent turns.
+pub fn plan_compaction_for_budget(
+    chat: &Chat,
+    system: &Value,
+    tools: &[Value],
+    budget: &ContextBudget,
+    calibrator: Option<&TokenCalibrator>,
+    min_keep_messages: usize,
+) -> Option<CompactionPlan> {
+    let fixed_overhead = estimate_request_tokens(system, &[], tools);
+    let tail_budget = budget.compact_tail_budget(fixed_overhead, calibrator);
+    plan_compaction(chat, tail_budget, min_keep_messages)
 }
 
 /// Chooses a clean compaction cut index in `chat.messages` that keeps at least
@@ -1875,5 +1941,97 @@ mod tests {
         assert!(sub_64k.prune_ratio < main_64k.prune_ratio);
         assert!(sub_64k.prune_target_ratio < main_64k.prune_target_ratio);
         assert!(sub_64k.keep_recent_tools < main_64k.keep_recent_tools);
+    }
+
+    #[test]
+    fn compaction_targets_rolling_headroom_for_kv_prefix_cache_stability() {
+        for window in [16_384u64, 32_768, 65_536, 200_000] {
+            let b = ContextBudget::for_window(window);
+            let target_ratio = (b.compact_target() as f64) / (b.compact_threshold() as f64);
+            assert!(
+                (0.70..=0.75).contains(&target_ratio),
+                "window={window}: expected compact_target within 70-75% of compact_threshold, got {target_ratio:.3}"
+            );
+        }
+
+        // Simulate a 16k local window with heavy system+tools overhead (~4,000 raw tokens) and a
+        // tokenizer calibrator running 1.25× higher than chars/4, plus a long conversation that
+        // crossed compact_threshold (~13,107 tokens).
+        let budget = ContextBudget::for_window(16_384);
+        let system = json!({ "role": "system", "content": "s".repeat(12_000) }); // ~3,000 raw tok
+        let tools = vec![json!({
+            "type": "function",
+            "function": { "name": "read", "description": "d".repeat(4_000), "parameters": {} }
+        })];
+        let mut cal = TokenCalibrator::default();
+        cal.record(1_000, 1_250); // 1.25× actual/est
+
+        let mut chat = Chat::new("p1");
+        for i in 0..10 {
+            chat.messages.push(json!({
+                "role": "user",
+                "content": format!("turn {i}: {}", "u".repeat(1_600))
+            }));
+            chat.messages.push(json!({
+                "role": "assistant",
+                "content": format!("reply {i}: {}", "a".repeat(1_600))
+            }));
+        }
+
+        let pre_est = cal.adjust(estimate_request_tokens(&system, &active_messages(&chat), &tools));
+        assert!(
+            pre_est >= budget.compact_threshold(),
+            "expected pre-compaction prompt ({pre_est}) >= compact_threshold ({})",
+            budget.compact_threshold()
+        );
+
+        let plan = plan_compaction_for_budget(&chat, &system, &tools, &budget, Some(&cal), 2)
+            .expect("expected budget-aware compaction plan");
+        chat.set_compaction_with_files(
+            plan.split_index,
+            "Summary of turns 0..k.".into(),
+            plan.read_files,
+            plan.modified_files,
+        );
+        let post_est = cal.adjust(estimate_request_tokens(&system, &active_messages(&chat), &tools));
+        assert!(
+            post_est <= budget.compact_target(),
+            "post-compaction est ({post_est}) must be <= compact_target ({}) for KV-cache runway",
+            budget.compact_target()
+        );
+
+        // Several subsequent turns (~800 tokens each) should fit WITHOUT immediately re-triggering
+        // compaction, preserving the local server's KV prefix cache.
+        let runway = budget.compact_threshold().saturating_sub(post_est);
+        assert!(
+            runway >= 3_000,
+            "expected >=3,000 tokens of KV-cache runway after compaction, got {runway}"
+        );
+    }
+
+    #[test]
+    fn plan_compaction_skips_giant_trailing_tool_batch_when_backward_walk_blows_budget() {
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "start"}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "t1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"big1.rs"}"#}},
+                    {"id": "t2", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"big2.rs"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "t1", "content": "x".repeat(16_000)}),
+            json!({"role": "tool", "tool_call_id": "t2", "content": "y".repeat(16_000)}),
+            json!({"role": "assistant", "content": "Finished analyzing both files."}),
+        ];
+
+        // Keeping only ~1,000 tokens in tail must NOT walk backward over the 8,000-token tool batch;
+        // it should land cleanly on index 5 ("Finished analyzing both files.").
+        let plan = plan_compaction(&chat, 1_000, 2).expect("expected plan");
+        assert_eq!(plan.split_index, 5);
+        assert_ne!(chat.messages[plan.split_index]["role"].as_str(), Some("tool"));
     }
 }

@@ -51,12 +51,16 @@ pub use config::{
     ProjectConfigSplit, ResolvedEndpointConfig, SubagentConfig, TrustedWorkspaceEntry,
     WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
 };
-pub use context::{CompactionPlan, ContextBudget, PruneReport, PruneState, TokenCalibrator};
+pub use context::{
+    COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget, PruneReport, PruneState,
+    TokenCalibrator, plan_compaction_for_budget,
+};
 pub use edit::{EditOutcome, EditSpec, MatchStrategy, apply_edit, apply_multi_edit, unified_diff};
 pub use engine::{
     ApprovalPolicy, DoomLoopGuard, EventSink, HarnessEvent, MAX_STEPS, ModelEndpoint,
     SessionManager, StopReason, StreamReply, SubagentHandler, TokenUsage, ToolCall, TurnConfig,
-    TurnMetrics, compact_chat, compact_chat_with_focus, run_turn,
+    TurnMetrics, compact_chat, compact_chat_with_focus, is_short_intent_without_action,
+    normalize_inline_thinking, run_turn,
 };
 pub use events::{DEFAULT_EVENT_LOG_CAPACITY, EventLog, SequencedEvent};
 pub use git::{
@@ -104,9 +108,11 @@ pub use subagent::{
     run_subagent_loop_with_options,
 };
 pub use wire::{
-    CacheHint, DEFAULT_STREAM_IDLE_TIMEOUT, MAIN_CACHE_SLOT, SUBAGENT_CACHE_SLOT, StreamOptions,
-    apply_cache_hints, http_client, is_context_overflow_error, repair_tool_arguments,
-    stream_chat_with_cache,
+    CacheHint, DEFAULT_STREAM_IDLE_TIMEOUT, MAIN_CACHE_SLOT, MIN_ANSWER_HEADROOM_TOKENS,
+    RepetitionAbort, RepetitionChannel, RepetitionDetector, RepetitionKind, SUBAGENT_CACHE_SLOT,
+    StreamOptions, StreamRepetitionGuard, answer_headroom_tokens, apply_cache_hints,
+    compute_thinking_budget, find_tool_parameters_schema, http_client, is_context_overflow_error,
+    repair_tool_arguments, repair_tool_arguments_with_schema, stream_chat_with_cache,
 };
 pub use tools::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry,
