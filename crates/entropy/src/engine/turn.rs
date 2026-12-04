@@ -317,7 +317,17 @@ pub async fn run_turn(
             );
         }
 
-        // Stage 2: first splice any completed background pre-compaction summary (zero stall).
+        // Stage 2: first discard any obsolete background compaction, then splice a completed one.
+        if bg_compact
+            .as_ref()
+            .and_then(PendingBackgroundCompaction::plan_split_index)
+            .is_some_and(|split| {
+                split > chat.messages.len()
+                    || chat.compaction.as_ref().is_some_and(|c| c.before_index >= split)
+            })
+        {
+            bg_compact = None;
+        }
         let mut est_now = calibrator.adjust(raw_sent_est);
         let mut effective_used = last_reported_prompt_tokens.map_or(est_now, |r| r.max(est_now));
 
@@ -367,7 +377,6 @@ pub async fn run_turn(
 
         // Only block for Stage 2 auto-compaction if context STILL crosses the hard threshold.
         if effective_used >= budget.compact_threshold() {
-            let mut applied_bg = false;
             if bg_compact
                 .as_ref()
                 .and_then(PendingBackgroundCompaction::plan_split_index)
@@ -375,12 +384,15 @@ pub async fn run_turn(
                     split <= chat.messages.len()
                         && chat.compaction.as_ref().is_none_or(|c| c.before_index < split)
                 })
-                && let Some((plan, handle)) =
+                && let Some((plan, mut handle)) =
                     bg_compact.take().and_then(PendingBackgroundCompaction::into_parts)
             {
                 let bg_res = tokio::select! {
-                    r = handle => r.ok().and_then(Result::ok),
-                    _ = stopped.wait_for(|s| *s) => return Ok(()),
+                    r = &mut handle => r.ok().and_then(Result::ok),
+                    _ = stopped.wait_for(|s| *s) => {
+                        handle.abort();
+                        return Ok(());
+                    }
                 };
                 if let Some(summary) = bg_res {
                     let before_used = effective_used;
@@ -406,7 +418,6 @@ pub async fn run_turn(
                     raw_sent_est = post_compact_raw;
                     est_now = calibrator.adjust(raw_sent_est);
                     effective_used = est_now;
-                    applied_bg = true;
                     sink.emit(HarnessEvent::Notice {
                         chat: chat.id.clone(),
                         text: format!(
@@ -417,8 +428,7 @@ pub async fn run_turn(
                     });
                 }
             }
-            if !applied_bg
-                && effective_used >= budget.compact_threshold()
+            if effective_used >= budget.compact_threshold()
                 && let Some(plan) = context::plan_compaction_for_budget(
                     chat,
                     &system,
@@ -443,6 +453,7 @@ pub async fn run_turn(
                         context::fallback_extractive_summary(chat, plan.split_index)
                     }
                 };
+                bg_compact = None;
                 chat.set_compaction_with_files(
                     plan.split_index,
                     summary,
@@ -627,6 +638,7 @@ pub async fn run_turn(
                                     },
                                     _ = stopped.wait_for(|s| *s) => return Ok(()),
                                 };
+                                bg_compact = None;
                                 chat.set_compaction_with_files(
                                     plan.split_index,
                                     summary,
@@ -698,12 +710,13 @@ pub async fn run_turn(
             calibrator.record(raw_sent_est, usage.prompt_tokens);
             // Exclude stripped reasoning tokens from the carried-forward context estimate so a
             // long thinking block dropped by `for_model_with_wire` never triggers premature compaction.
-            let keeps_signed_thinking = matches!(
+            let keeps_reasoning = (matches!(
                 wire,
                 crate::WireProtocol::AnthropicMessages | crate::WireProtocol::GoogleGenAi
             ) && (reply.reasoning_signature.as_deref().is_some_and(|s| !s.is_empty())
-                || !reply.reasoning_blocks.is_empty());
-            let stripped_reasoning_est = if reply.reasoning.is_empty() || keeps_signed_thinking {
+                || !reply.reasoning_blocks.is_empty()))
+                || (wire == crate::WireProtocol::OpenAiCompletions && !reply.calls.is_empty());
+            let stripped_reasoning_est = if reply.reasoning.is_empty() || keeps_reasoning {
                 0
             } else {
                 (reply.reasoning.len() as u64).div_ceil(4)
@@ -853,6 +866,7 @@ pub async fn run_turn(
                                     },
                                     _ = stopped.wait_for(|s| *s) => return Ok(()),
                                 };
+                                bg_compact = None;
                                 chat.set_compaction_with_files(
                                     plan.split_index,
                                     summary,
@@ -1018,11 +1032,13 @@ pub async fn run_turn(
             return Ok(());
         }
 
-        // Proactively spawn background compaction while tools execute (GPU is otherwise idle on
-        // local servers) if context has crossed the soft background watermark.
+        // Proactively spawn background compaction while tools execute on cloud endpoints if
+        // context has crossed the soft background watermark. Local single-slot servers are skipped
+        // so fast read/glob/grep batches don't collide with an in-flight background generation.
         let post_reply_used = last_reported_prompt_tokens.unwrap_or(est_now);
         if bg_compact_enabled
             && bg_compact.is_none()
+            && !crate::models::is_local_url(&cfg.endpoint.completions_url)
             && post_reply_used >= budget.background_compact_threshold()
             && let Some(plan) = context::plan_compaction_for_budget(
                 chat,

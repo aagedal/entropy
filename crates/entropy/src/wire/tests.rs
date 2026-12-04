@@ -1562,3 +1562,35 @@ fn responses_request_honors_reasoning_summary_and_provider_idle_timeouts() {
     let custom = ds.with_stream_idle_timeout_secs(90);
     assert_eq!(custom.effective_idle_timeout(), Duration::from_secs(90));
 }
+
+#[test]
+fn repetition_detector_allows_repeated_serde_attributes_in_code_blocks_and_handles_unrepairable_args() {
+    let mut det = RepetitionDetector::new(RepetitionChannel::Content);
+    let mut code = String::from("```rust\npub struct ProfileConfig {\n");
+    for i in 0..10 {
+        code.push_str("    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n");
+        code.push_str(&format!("    pub field_{i}: Option<String>,\n"));
+    }
+    code.push_str("}\n```\n");
+    assert!(
+        det.check(&code).is_none(),
+        "valid Rust struct with repeated serde attributes must not false-positive abort"
+    );
+
+    // Unrepairable string arguments inside `<tool_call>` must not be double-quoted.
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }
+        }
+    })];
+    let raw = r#"<tool_call>{"name":"read","arguments":"{\"path\":\"unterminated"}</tool_call>"#;
+    let (_cleaned, calls) = extract_text_tool_calls(raw, &tools);
+    assert_eq!(calls.len(), 1);
+    assert!(
+        !calls[0].arguments.starts_with("\"{\\\""),
+        "unrepairable string args were double-quoted: {}",
+        calls[0].arguments
+    );
+}

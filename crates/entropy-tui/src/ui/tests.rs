@@ -854,5 +854,10 @@ fn renders_status_overlay_split_diff_and_router_model_badges() {
     assert!(split_frame.contains("s modal"), "{split_frame}");
     assert!(split_frame.contains("+new_fn()"), "{split_frame}");
 
+    // 4. Split-pane `/diff` must never panic on short wide terminals (height 1..=7).
+    for h in [1u16, 2, 4, 6, 7] {
+        let _ = render(&state, 120, h);
+    }
+
     let _ = std::fs::remove_dir_all(&root);
 }

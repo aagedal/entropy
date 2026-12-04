@@ -729,22 +729,35 @@ impl Workspace {
         }
 
         if let (Some(checker), Some(runner)) = (self.post_edit_check.as_ref(), self.runner.as_ref()) {
+            let exec_runner = runner
+                .stateless_inner()
+                .unwrap_or_else(|| Arc::clone(runner));
             let shell_diag = if checker.command.contains("{{path}}") {
                 let mut diags = Vec::new();
                 for raw_path in paths {
                     let cmd = interpolate_shell_template(&checker.command, |key| {
                         (key == "path").then(|| raw_path.clone())
                     });
-                    if let Some(d) =
-                        exec_post_edit_cmd(runner.as_ref(), &cmd, checker.timeout, cancel.clone())
-                            .await
+                    if let Some(d) = exec_post_edit_cmd(
+                        exec_runner.as_ref(),
+                        &cmd,
+                        checker.timeout,
+                        cancel.clone(),
+                    )
+                    .await
                     {
                         diags.push(d);
                     }
                 }
                 (!diags.is_empty()).then(|| diags.join("\n"))
             } else {
-                exec_post_edit_cmd(runner.as_ref(), &checker.command, checker.timeout, cancel).await
+                exec_post_edit_cmd(
+                    exec_runner.as_ref(),
+                    &checker.command,
+                    checker.timeout,
+                    cancel,
+                )
+                .await
             };
             if let Some(d) = shell_diag {
                 combined.push_str(&d);

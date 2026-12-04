@@ -789,6 +789,7 @@ async fn send_request_with_retry(
                 // rejects them (e.g. single-slot `llama-server -np 1` rejecting `id_slot: 1` or
                 // strict OpenAI-compatible proxies rejecting unknown fields).
                 if matches!(status.as_u16(), 400 | 422) && !is_context_overflow_message(&message) {
+                    let lower_msg = message.to_ascii_lowercase();
                     if wire == WireProtocol::OpenAiCompletions
                         && is_local_url(&endpoint.completions_url)
                     {
@@ -807,14 +808,16 @@ async fn send_request_with_retry(
                             continue;
                         }
                     } else if outgoing.get("prompt_cache_key").is_some()
-                        && message.to_ascii_lowercase().contains("prompt_cache_key")
+                        && lower_msg.contains("prompt_cache_key")
                     {
                         if let Some(map) = outgoing.to_mut().as_object_mut() {
                             map.remove("prompt_cache_key");
                         }
                         continue;
-                    } else if wire == WireProtocol::OpenAiCompletions
-                        && message.to_ascii_lowercase().contains("reasoning_content")
+                    }
+                    if wire == WireProtocol::OpenAiCompletions
+                        && lower_msg.contains("reasoning_content")
+                        && !lower_msg.contains("missing")
                         && strip_reasoning_content_from_body(outgoing.to_mut())
                     {
                         continue;
@@ -1384,12 +1387,20 @@ pub async fn warm_prompt_cache(
     {
         return Ok(None);
     }
-    // Keep the exact cached prefix (system + tools + messages up to last user turn) and emit a
-    // 1-token response with thinking disabled so cost is minimal (~cache-read rate + 1 output tok).
+    // Trim any trailing assistant reply so Anthropic Messages (especially Claude 4.6+, which
+    // rejects assistant prefill / trailing whitespace) receives the exact user-ended prefix where
+    // the prompt-cache breakpoint sits.
+    let Some(last_user_idx) = messages
+        .iter()
+        .rposition(|m| matches!(m["role"].as_str(), Some("user" | "tool")))
+    else {
+        return Ok(None);
+    };
+    let prefix = &messages[..=last_user_idx];
     let body = build_anthropic_request_with_effort(
         &endpoint.model,
         system_prompt,
-        messages,
+        prefix,
         tools,
         false,
         1,

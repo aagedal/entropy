@@ -883,7 +883,15 @@ impl EntropyConfig {
         safe.show_thinking = self.show_thinking;
         safe.expand_tools = self.expand_tools;
         safe.compaction = self.compaction.clone();
-        safe.stream_idle_timeout_secs = self.stream_idle_timeout_secs;
+        if let Some(secs) = self.stream_idle_timeout_secs {
+            if (30..=600).contains(&secs) {
+                safe.stream_idle_timeout_secs = Some(secs);
+            } else {
+                sensitive.push(format!(
+                    "stream_idle_timeout_secs = {secs} (outside safe 30..=600s range)"
+                ));
+            }
+        }
 
         // Disabling `cache_warming` / `persistent_shell` is safe; enabling them requires trust.
         match self.cache_warming {

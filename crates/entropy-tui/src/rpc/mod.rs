@@ -276,6 +276,7 @@ where
         .await;
     let mut checkpoints = cfg.store.load_checkpoints(&project_id, &chat.id);
     let mut redo_checkpoints: Vec<TurnCheckpoint> = Vec::new();
+    let mut persistent_runner: Option<(SandboxMode, Arc<entropy::PersistentShellRunner>)> = None;
 
     // Forward every sequenced event emitted into `event_log` to stdout (filtering high-frequency
     // deltas only when `include_deltas` is false) while tracking per-turn & session metrics.
@@ -539,6 +540,12 @@ where
                             write_err(&writer, req_id, format!("couldn't save chat: {e:#}")).await;
                             continue;
                         }
+                        let host_runner = rpc_persistent_runner(
+                            &mut persistent_runner,
+                            &cfg.workspace_root,
+                            &cfg.config,
+                            cfg.sandbox,
+                        );
                         match spawn_rpc_turn(
                             &project_name,
                             &project_id,
@@ -552,6 +559,7 @@ where
                             turn_message_index,
                             &text,
                             internal_tx.clone(),
+                            host_runner,
                         ) {
                             Ok(()) => {
                                 active_turn = true;
@@ -611,6 +619,12 @@ where
                             continue;
                         }
                         let turn_message_index = chat.messages.len();
+                        let host_runner = rpc_persistent_runner(
+                            &mut persistent_runner,
+                            &cfg.workspace_root,
+                            &cfg.config,
+                            cfg.sandbox,
+                        );
                         match spawn_rpc_turn(
                             &project_name,
                             &project_id,
@@ -624,6 +638,7 @@ where
                             turn_message_index,
                             "Resumed turn",
                             internal_tx.clone(),
+                            host_runner,
                         ) {
                             Ok(()) => {
                                 active_turn = true;
@@ -709,7 +724,8 @@ where
                         let budget = ContextBudget::for_window_and_wire(
                             cfg.connection.context_window,
                             cfg.connection.wire,
-                        );
+                        )
+                        .with_compaction_buffer(cfg.config.compaction.buffer.as_deref());
                         let active = context::active_messages(&chat);
                         let discovered_skills = entropy::skills::discover_in(
                             Some(&cfg.workspace_root),
@@ -1526,6 +1542,38 @@ fn resolve_rpc_patch<'a>(
     })
 }
 
+fn rpc_persistent_runner(
+    slot: &mut Option<(SandboxMode, Arc<entropy::PersistentShellRunner>)>,
+    workspace_root: &Path,
+    config: &EntropyConfig,
+    sandbox: SandboxMode,
+) -> Option<Arc<dyn entropy::CommandRunner>> {
+    if config.persistent_shell != Some(true) {
+        return None;
+    }
+    if let Some((mode, runner)) = slot
+        && *mode == sandbox
+    {
+        return Some(runner.clone());
+    }
+    let inner: Arc<dyn entropy::CommandRunner> = if sandbox.is_enabled() {
+        let extra_paths: Vec<PathBuf> = config
+            .sandbox_writable_paths
+            .iter()
+            .filter_map(|raw| entropy::expand_sandbox_path(raw, workspace_root))
+            .collect();
+        Arc::new(
+            entropy::SandboxedShellRunner::new(workspace_root, sandbox)
+                .with_extra_writable_paths(extra_paths),
+        )
+    } else {
+        Arc::new(entropy::LocalShellRunner::new(workspace_root))
+    };
+    let wrapped = Arc::new(entropy::PersistentShellRunner::new(inner, workspace_root));
+    *slot = Some((sandbox, wrapped.clone()));
+    Some(wrapped)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_rpc_turn(
     project_name: &str,
@@ -1540,6 +1588,7 @@ fn spawn_rpc_turn(
     turn_message_index: usize,
     checkpoint_label: &str,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
+    host_runner: Option<Arc<dyn entropy::CommandRunner>>,
 ) -> anyhow::Result<()> {
     let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, project_id)?;
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, checkpoint_label));
@@ -1547,7 +1596,11 @@ fn spawn_rpc_turn(
         Some(&cfg.workspace_root),
         &entropy::skills::default_global_dirs(),
     );
-    let mut turn_cfg = match crate::build_turn_config(
+    let host_overrides = crate::TurnHostOverrides {
+        host_fs: None,
+        runner: host_runner,
+    };
+    let mut turn_cfg = match crate::build_turn_config_with_host(
         project_name,
         project_id,
         &cfg.workspace_root,
@@ -1565,6 +1618,7 @@ fn spawn_rpc_turn(
         Some(checkpoint.clone()),
         None,
         false,
+        host_overrides,
     ) {
         Ok(c) => c,
         Err(e) => {

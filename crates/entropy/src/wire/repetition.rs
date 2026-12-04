@@ -89,6 +89,8 @@ impl RepetitionAbort {
 pub struct RepetitionDetector {
     channel: RepetitionChannel,
     scanned_bytes: usize,
+    newline_scan_offset: usize,
+    in_code_fence: bool,
     recent_lines: VecDeque<(String, usize)>,
     recent_counts: HashMap<String, usize>,
     last_norm_line: Option<String>,
@@ -102,6 +104,8 @@ impl RepetitionDetector {
         Self {
             channel,
             scanned_bytes: 0,
+            newline_scan_offset: 0,
+            in_code_fence: false,
             recent_lines: VecDeque::with_capacity(RECENT_LINE_WINDOW + 1),
             recent_counts: HashMap::new(),
             last_norm_line: None,
@@ -127,20 +131,29 @@ impl RepetitionDetector {
     }
 
     fn check_new_lines(&mut self, text: &str) -> Option<RepetitionAbort> {
-        if self.scanned_bytes >= text.len() {
+        if self.newline_scan_offset >= text.len() {
             return None;
         }
         let mut cursor = self.scanned_bytes;
-        while let Some(rel_nl) = text[cursor..].find('\n') {
+        let mut search_from = self.newline_scan_offset.max(cursor);
+        while let Some(rel_nl) = text[search_from..].find('\n') {
             let line_start = cursor;
-            let line_end = cursor + rel_nl;
+            let line_end = search_from + rel_nl;
             let raw_line = &text[line_start..line_end];
             cursor = line_end + 1;
+            search_from = cursor;
             self.scanned_bytes = cursor;
+            self.newline_scan_offset = cursor;
 
             let trimmed = raw_line.trim();
             if trimmed.is_empty() {
                 // Blank lines between repeated paragraphs should not reset a consecutive streak.
+                continue;
+            }
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                self.in_code_fence = !self.in_code_fence;
+                self.last_norm_line = None;
+                self.consecutive_count = 0;
                 continue;
             }
             if is_ignored_line(trimmed) {
@@ -187,9 +200,11 @@ impl RepetitionDetector {
             let count = self.recent_counts.get(&norm).copied().unwrap_or(0);
             let window_len = self.recent_lines.len();
             let unique_len = self.recent_counts.len();
-            if count >= WINDOW_LINE_REPEAT_HARD
-                || (count >= WINDOW_LINE_REPEAT_LOW_DIVERSITY && unique_len * 2 <= window_len)
-            {
+            let low_diversity = unique_len * 2 <= window_len;
+            let hard_outside_code = !self.in_code_fence
+                && count >= WINDOW_LINE_REPEAT_HARD
+                && unique_len * 3 <= window_len * 2;
+            if hard_outside_code || (count >= WINDOW_LINE_REPEAT_LOW_DIVERSITY && low_diversity) {
                 let truncate_at = self
                     .recent_lines
                     .iter()
@@ -206,6 +221,7 @@ impl RepetitionDetector {
                 });
             }
         }
+        self.newline_scan_offset = text.len();
         None
     }
 
@@ -238,6 +254,17 @@ impl RepetitionDetector {
             let dominated = (occ >= SLIDING_MIN_OCCURRENCES && coverage >= SLIDING_DOMINANCE_RATIO)
                 || (occ >= SLIDING_HIGH_OCCURRENCES && coverage >= SLIDING_HIGH_DOMINANCE_RATIO);
             if dominated {
+                // Verify the segments between consecutive occurrences actually repeat (a true loop
+                // has identical or low-diversity periods, whereas repeated code boilerplate like
+                // `#[serde(...)]` attributes precedes distinct field definitions on every period).
+                let total_periods = matches.len().saturating_sub(1);
+                let mut distinct_periods = std::collections::HashSet::with_capacity(total_periods);
+                for w in matches.windows(2) {
+                    distinct_periods.insert(&tail[w[0]..w[1]]);
+                }
+                if total_periods >= 2 && distinct_periods.len() * 2 > total_periods {
+                    continue;
+                }
                 // Keep everything before the repetition plus the first clean period.
                 let truncate_at = tail_start + matches[1];
                 return Some(RepetitionAbort {

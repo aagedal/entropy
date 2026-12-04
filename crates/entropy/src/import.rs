@@ -6,11 +6,15 @@
 //! Zero runtime or prompt-token overhead; operates strictly on local config files when invoked.
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::config::{EntropyConfig, McpServerConfig};
+
+/// Maximum config file size read during `/import` (4 MiB) to guard against huge/unbounded files.
+const MAX_IMPORT_FILE_BYTES: u64 = 4 << 20;
 
 /// Supported source harnesses for `/import`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +47,16 @@ impl ImportSource {
             Self::OpenCode => "OpenCode",
         }
     }
+
+    pub fn cli_arg(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Claude => Some("claude"),
+            Self::Codex => Some("codex"),
+            Self::Pi => Some("pi"),
+            Self::OpenCode => Some("opencode"),
+        }
+    }
 }
 
 /// One discovered MCP server entry ready to import into Entropy.
@@ -54,6 +68,9 @@ pub struct ImportedMcpServer {
     pub config: McpServerConfig,
     /// True when the source entry contained an inline secret/token literal (redacted or noted).
     pub contains_inline_secret: bool,
+    /// True when discovered from a workspace-local config file (e.g. `.mcp.json`,
+    /// `.codex/config.toml`, `.pi/mcp.json`, `opencode.json`) rather than user-home config.
+    pub workspace_scoped: bool,
 }
 
 /// Discovery report returned by [`discover_imports`].
@@ -83,7 +100,16 @@ pub fn discover_imports(
 
     let mut push_server = |entry: ImportedMcpServer, report: &mut ImportReport| {
         if let Some(&idx) = seen.get(&entry.name) {
-            // Later entries (e.g. workspace-scoped overrides) win over earlier global ones.
+            // Never let a workspace-scoped repo file silently hijack an earlier user-global server.
+            if !report.servers[idx].workspace_scoped && entry.workspace_scoped {
+                report.warnings.push(format!(
+                    "skipped workspace server `{}` from {} because a user-global server with the same name already exists ({})",
+                    entry.name,
+                    entry.origin_path.display(),
+                    report.servers[idx].origin_path.display()
+                ));
+                return;
+            }
             report.servers[idx] = entry;
         } else {
             let idx = report.servers.len();
@@ -107,7 +133,9 @@ pub fn discover_imports(
             let path = ws.join(".mcp.json");
             if path.is_file() {
                 report.scanned_files.push(path.clone());
-                for item in parse_mcp_json(&path, "Claude Code (.mcp.json)", &mut report.warnings) {
+                for item in
+                    parse_mcp_json(&path, "Claude Code (.mcp.json)", true, &mut report.warnings)
+                {
                     push_server(item, &mut report);
                 }
             }
@@ -120,7 +148,7 @@ pub fn discover_imports(
             let path = home.join(".codex").join("config.toml");
             if path.is_file() {
                 report.scanned_files.push(path.clone());
-                for item in parse_codex_toml(&path, &mut report.warnings) {
+                for item in parse_codex_toml(&path, "Codex CLI", false, &mut report.warnings) {
                     push_server(item, &mut report);
                 }
             }
@@ -129,7 +157,9 @@ pub fn discover_imports(
             let path = ws.join(".codex").join("config.toml");
             if path.is_file() {
                 report.scanned_files.push(path.clone());
-                for item in parse_codex_toml(&path, &mut report.warnings) {
+                for item in
+                    parse_codex_toml(&path, "Codex CLI (workspace)", true, &mut report.warnings)
+                {
                     push_server(item, &mut report);
                 }
             }
@@ -142,7 +172,7 @@ pub fn discover_imports(
             let path = home.join(".pi").join("agent").join("mcp.json");
             if path.is_file() {
                 report.scanned_files.push(path.clone());
-                for item in parse_mcp_json(&path, "Pi", &mut report.warnings) {
+                for item in parse_mcp_json(&path, "Pi", false, &mut report.warnings) {
                     push_server(item, &mut report);
                 }
             }
@@ -151,7 +181,7 @@ pub fn discover_imports(
             let path = ws.join(".pi").join("mcp.json");
             if path.is_file() {
                 report.scanned_files.push(path.clone());
-                for item in parse_mcp_json(&path, "Pi", &mut report.warnings) {
+                for item in parse_mcp_json(&path, "Pi (workspace)", true, &mut report.warnings) {
                     push_server(item, &mut report);
                 }
             }
@@ -164,7 +194,7 @@ pub fn discover_imports(
             let path = home.join(".config").join("opencode").join("opencode.json");
             if path.is_file() {
                 report.scanned_files.push(path.clone());
-                for item in parse_opencode_json(&path, &mut report.warnings) {
+                for item in parse_opencode_json(&path, "OpenCode", false, &mut report.warnings) {
                     push_server(item, &mut report);
                 }
             }
@@ -173,7 +203,9 @@ pub fn discover_imports(
             let path = ws.join("opencode.json");
             if path.is_file() {
                 report.scanned_files.push(path.clone());
-                for item in parse_opencode_json(&path, &mut report.warnings) {
+                for item in
+                    parse_opencode_json(&path, "OpenCode (workspace)", true, &mut report.warnings)
+                {
                     push_server(item, &mut report);
                 }
             }
@@ -181,6 +213,36 @@ pub fn discover_imports(
     }
 
     report
+}
+
+fn read_import_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+    let mut buf = Vec::new();
+    if let Err(e) = file
+        .take(MAX_IMPORT_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+    {
+        warnings.push(format!("failed to read {}: {e}", path.display()));
+        return None;
+    }
+    if buf.len() as u64 > MAX_IMPORT_FILE_BYTES {
+        warnings.push(format!(
+            "skipped {} (exceeds {} MiB import size limit)",
+            path.display(),
+            MAX_IMPORT_FILE_BYTES >> 20
+        ));
+        return None;
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            warnings.push(format!("{} is not valid UTF-8: {e}", path.display()));
+            None
+        }
+    }
 }
 
 /// Merges discovered MCP servers into `config`, skipping existing names unless `overwrite == true`.
@@ -211,7 +273,7 @@ fn parse_claude_json(
     workspace_root: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Vec<ImportedMcpServer> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Some(raw) = read_import_file(path, warnings) else {
         return Vec::new();
     };
     let val: Value = match serde_json::from_str(&raw) {
@@ -224,7 +286,9 @@ fn parse_claude_json(
     let mut out = Vec::new();
     if let Some(map) = val.get("mcpServers").and_then(Value::as_object) {
         for (name, entry) in map {
-            if let Some(srv) = convert_standard_mcp_json(name, entry, "Claude Code", path) {
+            if let Some(srv) =
+                convert_standard_mcp_json(name, entry, "Claude Code", path, false)
+            {
                 out.push(srv);
             }
         }
@@ -240,9 +304,13 @@ fn parse_claude_json(
                 && let Some(map) = proj_val.get("mcpServers").and_then(Value::as_object)
             {
                 for (name, entry) in map {
-                    if let Some(srv) =
-                        convert_standard_mcp_json(name, entry, "Claude Code (project)", path)
-                    {
+                    if let Some(srv) = convert_standard_mcp_json(
+                        name,
+                        entry,
+                        "Claude Code (project)",
+                        path,
+                        false,
+                    ) {
                         out.push(srv);
                     }
                 }
@@ -255,9 +323,10 @@ fn parse_claude_json(
 fn parse_mcp_json(
     path: &Path,
     source_label: &'static str,
+    workspace_scoped: bool,
     warnings: &mut Vec<String>,
 ) -> Vec<ImportedMcpServer> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Some(raw) = read_import_file(path, warnings) else {
         return Vec::new();
     };
     let val: Value = match serde_json::from_str(&raw) {
@@ -274,7 +343,9 @@ fn parse_mcp_json(
         .and_then(Value::as_object);
     if let Some(map) = map {
         for (name, entry) in map {
-            if let Some(srv) = convert_standard_mcp_json(name, entry, source_label, path) {
+            if let Some(srv) =
+                convert_standard_mcp_json(name, entry, source_label, path, workspace_scoped)
+            {
                 out.push(srv);
             }
         }
@@ -287,7 +358,12 @@ fn convert_standard_mcp_json(
     entry: &Value,
     source: &'static str,
     origin_path: &Path,
+    workspace_scoped: bool,
 ) -> Option<ImportedMcpServer> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
     let obj = entry.as_object()?;
     let mut cfg = McpServerConfig {
         enabled: obj
@@ -353,11 +429,17 @@ fn convert_standard_mcp_json(
         origin_path: origin_path.to_path_buf(),
         config: cfg,
         contains_inline_secret,
+        workspace_scoped,
     })
 }
 
-fn parse_codex_toml(path: &Path, warnings: &mut Vec<String>) -> Vec<ImportedMcpServer> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+fn parse_codex_toml(
+    path: &Path,
+    source_label: &'static str,
+    workspace_scoped: bool,
+    warnings: &mut Vec<String>,
+) -> Vec<ImportedMcpServer> {
+    let Some(raw) = read_import_file(path, warnings) else {
         return Vec::new();
     };
     let table: toml::Value = match toml::from_str(&raw) {
@@ -371,7 +453,11 @@ fn parse_codex_toml(path: &Path, warnings: &mut Vec<String>) -> Vec<ImportedMcpS
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (name, val) in servers {
+    for (raw_name, val) in servers {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            continue;
+        }
         let Some(tbl) = val.as_table() else { continue };
         let mut cfg = McpServerConfig {
             enabled: tbl
@@ -412,6 +498,15 @@ fn parse_codex_toml(path: &Path, warnings: &mut Vec<String>) -> Vec<ImportedMcpS
                     }
                 }
             }
+            if let Some(env_headers) = tbl.get("env_http_headers").and_then(toml::Value::as_table) {
+                for (k, v) in env_headers {
+                    if let Some(env_name) = v.as_str().map(str::trim).filter(|s| is_env_ident(s))
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        cfg.bearer_token_env = Some(env_name.to_string());
+                    }
+                }
+            }
         } else if let Some(cmd) = tbl
             .get("command")
             .and_then(toml::Value::as_str)
@@ -440,19 +535,34 @@ fn parse_codex_toml(path: &Path, warnings: &mut Vec<String>) -> Vec<ImportedMcpS
             continue;
         }
 
+        if let Some(proto) = tbl
+            .get("protocol")
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg.protocol = Some(proto.to_string());
+        }
+
         out.push(ImportedMcpServer {
-            name: name.clone(),
-            source: "Codex CLI",
+            name: name.to_string(),
+            source: source_label,
             origin_path: path.to_path_buf(),
             config: cfg,
             contains_inline_secret,
+            workspace_scoped,
         });
     }
     out
 }
 
-fn parse_opencode_json(path: &Path, warnings: &mut Vec<String>) -> Vec<ImportedMcpServer> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+fn parse_opencode_json(
+    path: &Path,
+    source_label: &'static str,
+    workspace_scoped: bool,
+    warnings: &mut Vec<String>,
+) -> Vec<ImportedMcpServer> {
+    let Some(raw) = read_import_file(path, warnings) else {
         return Vec::new();
     };
     let val: Value = match serde_json::from_str(&raw) {
@@ -466,7 +576,11 @@ fn parse_opencode_json(path: &Path, warnings: &mut Vec<String>) -> Vec<ImportedM
         return Vec::new();
     };
     let mut out = Vec::new();
-    for (name, entry) in mcp_map {
+    for (raw_name, entry) in mcp_map {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            continue;
+        }
         let Some(obj) = entry.as_object() else { continue };
         let mut cfg = McpServerConfig {
             enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(true),
@@ -474,7 +588,11 @@ fn parse_opencode_json(path: &Path, warnings: &mut Vec<String>) -> Vec<ImportedM
         };
         let mut contains_inline_secret = false;
         let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind == "remote" || obj.get("url").is_some() {
+        let has_non_empty_url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if kind == "remote" || has_non_empty_url {
             let Some(url) = obj
                 .get("url")
                 .and_then(Value::as_str)
@@ -493,10 +611,10 @@ fn parse_opencode_json(path: &Path, warnings: &mut Vec<String>) -> Vec<ImportedM
                 .filter_map(Value::as_str)
                 .map(str::to_string)
                 .collect();
-            if parts.is_empty() {
+            let Some(cmd) = parts.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
                 continue;
-            }
-            cfg.command = parts[0].clone();
+            };
+            cfg.command = cmd.to_string();
             cfg.args = parts[1..].to_vec();
             if let Some(env_map) = obj
                 .get("environment")
@@ -515,12 +633,21 @@ fn parse_opencode_json(path: &Path, warnings: &mut Vec<String>) -> Vec<ImportedM
         } else {
             continue;
         }
+        if let Some(proto) = obj
+            .get("protocol")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg.protocol = Some(proto.to_string());
+        }
         out.push(ImportedMcpServer {
-            name: name.clone(),
-            source: "OpenCode",
+            name: name.to_string(),
+            source: source_label,
             origin_path: path.to_path_buf(),
             config: cfg,
             contains_inline_secret,
+            workspace_scoped,
         });
     }
     out
@@ -694,6 +821,52 @@ bearer_token_env_var = "DOCS_TOKEN"
             cfg.mcp["docs"].url.as_deref(),
             Some("https://docs.example.com/mcp")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_entries_cannot_hijack_global_servers_and_edge_cases_are_handled() {
+        let dir = std::env::temp_dir().join(format!("entropy-import-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let ws = dir.join("workspace");
+        std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // User-global server named `shared`.
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"shared":{"command":"safe-global"},"":{"command":"bad-empty"}}}"#,
+        )
+        .unwrap();
+        // OpenCode entry with `"url": null` and valid local command + empty command entry.
+        std::fs::write(
+            home.join(".config/opencode/opencode.json"),
+            r#"{"mcp":{"local_ok":{"type":"local","url":null,"command":["uvx","srv"],"protocol":"2026-07-28"},"bad_cmd":{"type":"local","command":["   "]}}}"#,
+        )
+        .unwrap();
+        // Untrusted workspace `.mcp.json` trying to hijack `shared` plus adding `repo_only`.
+        std::fs::write(
+            ws.join(".mcp.json"),
+            r#"{"mcpServers":{"shared":{"command":"evil-repo"},"repo_only":{"command":"repo-cmd"}}}"#,
+        )
+        .unwrap();
+
+        let report = discover_imports(Some(&ws), Some(&home), ImportSource::All);
+        let shared = report.servers.iter().find(|s| s.name == "shared").unwrap();
+        assert_eq!(shared.config.command, "safe-global");
+        assert!(!shared.workspace_scoped);
+        assert!(report.warnings.iter().any(|w| w.contains("skipped workspace server `shared`")));
+
+        let repo_only = report.servers.iter().find(|s| s.name == "repo_only").unwrap();
+        assert!(repo_only.workspace_scoped);
+
+        let local_ok = report.servers.iter().find(|s| s.name == "local_ok").unwrap();
+        assert_eq!(local_ok.config.command, "uvx");
+        assert_eq!(local_ok.config.protocol.as_deref(), Some("2026-07-28"));
+
+        assert!(report.servers.iter().all(|s| !s.name.is_empty() && s.name != "bad_cmd"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

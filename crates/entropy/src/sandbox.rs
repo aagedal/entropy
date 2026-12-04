@@ -384,9 +384,11 @@ impl CommandRunner for SandboxedShellRunner {
             let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
             match detect_linux_backend() {
                 Some(LinuxSandboxBackend::Bubblewrap) => {
-                    let args = build_linux_bwrap_args_with_extras(
+                    let tmpdir = self.ensure_session_temp_dir()?;
+                    let args = build_linux_bwrap_args_with_temp(
                         &self.cwd,
                         home.as_deref(),
+                        Some(&tmpdir),
                         &self.shell_program,
                         command,
                         self.mode.allows_network(),
@@ -395,6 +397,7 @@ impl CommandRunner for SandboxedShellRunner {
                     let bwrap_bin = find_in_path("bwrap").unwrap_or_else(|| PathBuf::from("bwrap"));
                     let mut c = std::process::Command::new(bwrap_bin);
                     c.args(args);
+                    c.env("TMPDIR", &tmpdir);
                     scrub_sandbox_ipc_env(&mut c);
                     Ok(c)
                 }
@@ -792,6 +795,26 @@ pub fn build_linux_bwrap_args_with_extras(
     allow_network: bool,
     extra_writable: &[PathBuf],
 ) -> Vec<String> {
+    build_linux_bwrap_args_with_temp(
+        workspace_root,
+        home_dir,
+        None,
+        shell_program,
+        command,
+        allow_network,
+        extra_writable,
+    )
+}
+
+fn build_linux_bwrap_args_with_temp(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    session_temp_dir: Option<&Path>,
+    shell_program: &str,
+    command: &str,
+    allow_network: bool,
+    extra_writable: &[PathBuf],
+) -> Vec<String> {
     let ws = resolve_best_effort(workspace_root).display().to_string();
     let mut args: Vec<String> = vec![
         "--die-with-parent".into(),
@@ -814,6 +837,17 @@ pub fn build_linux_bwrap_args_with_extras(
         "--tmpfs".into(),
         "/run".into(),
     ];
+
+    if let Some(tmpdir) = session_temp_dir
+        && tmpdir.exists()
+        && is_safe_sandbox_temp_dir(tmpdir, home_dir)
+        && !is_shared_system_temp_dir(tmpdir)
+    {
+        let s = resolve_best_effort(tmpdir).display().to_string();
+        args.push("--bind".into());
+        args.push(s.clone());
+        args.push(s);
+    }
 
     if allow_network {
         args.push("--ro-bind-try".into());

@@ -26,11 +26,12 @@ use super::format::sanitize_terminal_text;
 use super::transcript::render_markdown_rows;
 
 pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overlay) {
+    let split_active = area.width >= 110 && area.height >= 8;
     let popup = match overlay {
-        Overlay::Diff { split_pane: true, .. } if area.width >= 110 => {
+        Overlay::Diff { split_pane: true, .. } if split_active => {
             // Side-by-side split-pane diff docked on the right half so the live chat remains visible.
             let body_top = 1u16.min(area.height.saturating_sub(1));
-            let body_h = area.height.saturating_sub(body_top + 1).max(6);
+            let body_h = area.height.saturating_sub(body_top + 1).max(1);
             let split_w = (area.width / 2).max(52).min(area.width);
             Rect {
                 x: area.x + area.width.saturating_sub(split_w),
@@ -46,7 +47,11 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             centered_rect(82, 76, area)
         }
         _ => centered_rect(74, 68, area),
-    };
+    }
+    .intersection(area);
+    if popup.width == 0 || popup.height == 0 {
+        return;
+    }
     frame.render_widget(Clear, popup);
 
     match overlay {
@@ -58,7 +63,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             }
         }
         Overlay::Diff { title, lines, scroll, split_pane, .. } => {
-            draw_diff_overlay(frame, popup, state, title, lines, *scroll, *split_pane && area.width >= 110);
+            draw_diff_overlay(frame, popup, state, title, lines, *scroll, *split_pane && split_active);
         }
         Overlay::Status { tab, scroll } => {
             draw_status_overlay(frame, popup, state, *tab, *scroll);

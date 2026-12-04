@@ -662,7 +662,8 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
     let budget = ContextBudget::for_window_and_wire(
         sess.connection.context_window,
         sess.connection.wire,
-    );
+    )
+    .with_compaction_buffer(sess.config.compaction.buffer.as_deref());
     let active = context::active_messages(&sess.chat);
     let mut prompt_cfg = entropy::PromptConfig::local(
         &sess.project_name,

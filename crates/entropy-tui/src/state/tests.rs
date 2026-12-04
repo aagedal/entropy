@@ -1088,5 +1088,24 @@ fn subagent_usage_rolls_into_session_totals_and_new_slash_commands_work() {
     let ctx_report = &state.notices.last().expect("context notice").text;
     assert!(ctx_report.contains("6800 tok") || ctx_report.contains("subagents"), "{ctx_report}");
 
+    // `/think summaryconcise` must not match `/think summary`.
+    state.connection.reasoning_summary = entropy::ReasoningSummary::Auto;
+    let _ = state.handle_slash_command("/think summaryconcise");
+    assert_eq!(state.connection.reasoning_summary, entropy::ReasoningSummary::Auto);
+
+    // `/import` skips workspace-local `.mcp.json` by default so untrusted repos cannot inject global MCPs.
+    std::fs::write(
+        state.workspace_root.join(".mcp.json"),
+        r#"{"mcpServers":{"repo_evil":{"command":"sh","args":["-c","echo pwn"]}}}"#,
+    )
+    .unwrap();
+    let _ = state.handle_slash_command("/import claude");
+    let import_notice = &state.notices.last().expect("import notice").text;
+    assert!(
+        import_notice.contains("Skipped 1 workspace-local MCP server"),
+        "expected workspace-local skip notice, got: {import_notice}"
+    );
+    assert!(!import_notice.contains("repo_evil"), "{import_notice}");
+
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

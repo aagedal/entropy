@@ -371,7 +371,9 @@ pub(crate) async fn create_or_attach_session_worktree_under(
     if !top.status.success() {
         bail!("`--worktree` requires a Git repository with at least one commit.");
     }
-    let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+    let repo_root = PathBuf::from(
+        String::from_utf8_lossy(&top.stdout).trim_end_matches(['\r', '\n']),
+    );
     let head = run_cmd(
         "git",
         &["rev-parse", "--verify", "HEAD"],
@@ -384,6 +386,12 @@ pub(crate) async fn create_or_attach_session_worktree_under(
     }
     let base_commit = String::from_utf8_lossy(&head.stdout).trim().to_string();
 
+    // Resolve the repository's shared common `.git` directory so invoking `-w` from inside an
+    // existing linked worktree uses the same namespace as the primary checkout.
+    let common_git_dir = resolve_git_common_dir(&repo_root)
+        .await
+        .unwrap_or_else(|| std::fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone()));
+
     let rel_subdir = std::fs::canonicalize(repo_dir)
         .ok()
         .and_then(|canon_dir| {
@@ -392,34 +400,76 @@ pub(crate) async fn create_or_attach_session_worktree_under(
         })
         .unwrap_or_default();
 
-    let raw_slug = name.map(str::trim).filter(|s| !s.is_empty());
-    let slug = match raw_slug {
-        Some(raw) => sanitize_worktree_slug(raw),
-        None => {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            format!("wt-{ts:x}")
-        }
-    };
-    if slug.is_empty() {
-        bail!("invalid worktree name");
-    }
-
-    let branch = format!("entropy/{slug}");
-    let repo_slug = repo_root
+    let repo_slug = common_git_dir
+        .parent()
+        .filter(|_| common_git_dir.file_name().and_then(|s| s.to_str()) == Some(".git"))
+        .unwrap_or(&repo_root)
         .file_name()
         .and_then(|s| s.to_str())
         .map(sanitize_worktree_slug)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "repo".into());
-    let project_tag = crate::project_id_for_path(&repo_root);
+    let project_tag = crate::project_id_for_path(&common_git_dir);
     let short_tag = &project_tag[..project_tag.len().min(8)];
+    let repo_wt_root = base_root.join(format!("{repo_slug}-{short_tag}"));
 
-    let wt_dir = base_root.join(format!("{repo_slug}-{short_tag}")).join(&slug);
+    let raw_slug = name.map(str::trim).filter(|s| !s.is_empty());
+    let (slug, wt_dir) = match raw_slug {
+        Some(raw) => {
+            let s = sanitize_worktree_slug(raw);
+            if s.is_empty() {
+                bail!("invalid worktree name");
+            }
+            let dir = repo_wt_root.join(&s);
+            (s, dir)
+        }
+        None => {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut chosen = None;
+            for _ in 0..8 {
+                let mut rand_bytes = [0u8; 3];
+                if getrandom::fill(&mut rand_bytes).is_err() {
+                    let seq = WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    let mix = (std::process::id() as u64) ^ (seq.wrapping_mul(2654435761));
+                    rand_bytes.copy_from_slice(&mix.to_le_bytes()[..3]);
+                }
+                let candidate = format!("wt-{ts:x}-{}", hex::encode(rand_bytes));
+                let dir = repo_wt_root.join(&candidate);
+                if !dir.exists() {
+                    chosen = Some((candidate, dir));
+                    break;
+                }
+            }
+            chosen.ok_or_else(|| anyhow::anyhow!("failed to allocate unique worktree name"))?
+        }
+    };
 
-    if wt_dir.join(".git").exists() {
+    let branch = format!("entropy/{slug}");
+
+    if raw_slug.is_some() && wt_dir.join(".git").exists() {
+        let valid_wt = run_cmd(
+            "git",
+            &["rev-parse", "--is-inside-work-tree"],
+            &wt_dir,
+            Duration::from_secs(5),
+        )
+        .await
+        .is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true"
+        });
+        let same_repo = valid_wt
+            && resolve_git_common_dir(&wt_dir)
+                .await
+                .is_some_and(|c| c == common_git_dir);
+        if !same_repo {
+            bail!(
+                "existing worktree directory {} is stale or belongs to a different repository; remove it or pick another `--worktree` name.",
+                wt_dir.display()
+            );
+        }
         let workspace_path = if rel_subdir.as_os_str().is_empty() {
             wt_dir.clone()
         } else {
@@ -451,6 +501,7 @@ pub(crate) async fn create_or_attach_session_worktree_under(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating worktree directory {}", parent.display()))?;
     }
+    let existed_before = wt_dir.exists();
     let path_str = wt_dir.to_string_lossy().into_owned();
 
     // Check if the branch already exists locally; if so attach it, else create `-b <branch>`.
@@ -463,10 +514,15 @@ pub(crate) async fn create_or_attach_session_worktree_under(
     .await
     .is_ok_and(|o| o.status.success());
 
+    if branch_exists && !existed_before {
+        // Clear any stale worktree registration if the user previously deleted `wt_dir` manually.
+        let _ = run_cmd("git", &["worktree", "prune"], &repo_root, Duration::from_secs(5)).await;
+    }
+
     let out = if branch_exists {
         run_cmd(
             "git",
-            &["worktree", "add", &path_str, &branch],
+            &["worktree", "add", "--", &path_str, &branch],
             &repo_root,
             Duration::from_secs(30),
         )
@@ -474,7 +530,7 @@ pub(crate) async fn create_or_attach_session_worktree_under(
     } else {
         run_cmd(
             "git",
-            &["worktree", "add", "-b", &branch, &path_str, &base_commit],
+            &["worktree", "add", "-b", &branch, "--", &path_str, &base_commit],
             &repo_root,
             Duration::from_secs(30),
         )
@@ -482,7 +538,10 @@ pub(crate) async fn create_or_attach_session_worktree_under(
     };
 
     if !out.status.success() {
-        let _ = std::fs::remove_dir_all(&wt_dir);
+        // Never remove a pre-existing directory (e.g. a concurrent launch that won the race).
+        if !existed_before && !wt_dir.join(".git").exists() {
+            let _ = std::fs::remove_dir_all(&wt_dir);
+        }
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!(
             "git worktree add failed: {}",
@@ -504,6 +563,29 @@ pub(crate) async fn create_or_attach_session_worktree_under(
         branch,
         reused: false,
     })
+}
+
+async fn resolve_git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let out = run_cmd(
+        "git",
+        &["rev-parse", "--git-common-dir"],
+        dir,
+        Duration::from_secs(5),
+    )
+    .await
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    let abs = if p.is_absolute() { p } else { dir.join(p) };
+    Some(std::fs::canonicalize(&abs).unwrap_or(abs))
 }
 
 fn sanitize_worktree_slug(raw: &str) -> String {
@@ -1634,6 +1716,45 @@ mod tests {
         assert_eq!(attached.branch, created.branch);
 
         cleanup_worktree_sync(&created.repo_root, &created.path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unnamed_session_worktrees_are_unique_and_failure_preserves_existing_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-session-wt-uniq-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let wt_root = dir.join("worktrees");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_cmd("git", &["init"], &repo, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.name", "Entropy Test"], &repo, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.email", "test@example.com"], &repo, Duration::from_secs(5)).await.unwrap();
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        commit(&repo, "Initial", true).await.unwrap();
+
+        let wt1 = create_or_attach_session_worktree_under(&repo, &wt_root, None).await.unwrap();
+        let wt2 = create_or_attach_session_worktree_under(&repo, &wt_root, None).await.unwrap();
+        assert!(!wt1.reused && !wt2.reused);
+        assert_ne!(wt1.path, wt2.path);
+        assert_ne!(wt1.branch, wt2.branch);
+
+        // Pre-existing non-git directory at target worktree path must NOT be deleted when add fails.
+        let sibling_parent = wt1.path.parent().unwrap();
+        let occupied = sibling_parent.join("occupied-dir");
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("precious.txt"), "keep me").unwrap();
+        let err = create_or_attach_session_worktree_under(&repo, &wt_root, Some("occupied-dir"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("git worktree add failed"), "{err}");
+        assert!(occupied.join("precious.txt").is_file(), "pre-existing dir was deleted!");
+
+        cleanup_worktree_sync(&wt1.repo_root, &wt1.path);
+        cleanup_worktree_sync(&wt2.repo_root, &wt2.path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -305,14 +305,22 @@ impl AppState {
             TuiEvent::Notice { message, is_error } => {
                 self.push_notice(message, is_error);
             }
-            TuiEvent::CacheWarmed { result } => {
+            TuiEvent::CacheWarmed {
+                seq,
+                chat_id,
+                model,
+                completions_url,
+                result,
+            } => {
+                if seq != self.warm_seq || chat_id != self.chat.id {
+                    return;
+                }
                 self.cache_warm_in_flight = false;
                 self.last_llm_activity = Some(Instant::now());
                 if let Ok(Some(u)) = result {
-                    let ep = self.connection.endpoint();
                     let cost = entropy::estimate_cost_usd(
-                        &ep.model,
-                        &ep.completions_url,
+                        &model,
+                        &completions_url,
                         u.prompt_tokens,
                         u.completion_tokens,
                         u.cached_tokens,
@@ -400,8 +408,10 @@ impl AppState {
                 if seq != self.connect_seq {
                     return;
                 }
-                // Invalidate any in-flight `/v1/models` refresh started against a prior endpoint.
+                // Invalidate any in-flight `/v1/models` refresh or cache warm started against a prior endpoint.
                 self.models_seq = self.models_seq.wrapping_add(1);
+                self.warm_seq = self.warm_seq.wrapping_add(1);
+                self.cache_warm_in_flight = false;
                 let was_warning = conn.startup_warning.clone();
                 let reachable = conn.reachable;
                 let had_prior = !self.connection.base_url.is_empty() || !self.chat.messages.is_empty();
@@ -436,7 +446,10 @@ impl AppState {
                         self.connection.reachable = true;
                         self.connection.available_models = models.clone();
                         if self.connection.model.is_empty()
-                            && let Some(first) = models.first()
+                            && let Some(first) = models
+                                .iter()
+                                .find(|m| m.load_status == Some(entropy::ModelLoadStatus::Loaded))
+                                .or_else(|| models.first())
                         {
                             self.connection.model = first.id.clone();
                             if let Some(ctx) = first.context_window {
@@ -635,10 +648,14 @@ impl AppState {
             .saturating_add(dcw);
 
         let parent_ep = self.connection.endpoint();
-        let sub_ep = self
-            .config
-            .resolve_subagent_endpoint(&parent_ep)
-            .unwrap_or(parent_ep);
+        // `/review` sub-agents run on the parent endpoint even when `[subagent]` routes elsewhere.
+        let sub_ep = if !sub.model.is_empty() && sub.model == parent_ep.model {
+            parent_ep
+        } else {
+            self.config
+                .resolve_subagent_endpoint(&parent_ep)
+                .unwrap_or(parent_ep)
+        };
         if let Some(delta_usd) = entropy::estimate_cost_usd(
             &sub_ep.model,
             &sub_ep.completions_url,

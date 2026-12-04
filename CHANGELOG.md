@@ -2,6 +2,25 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.7.0] - 2026-12-04
+
+### Local-Model Reliability & Context Management
+- **Streaming repetition loop guard**: Added incremental dual-channel (`content` + `reasoning`) `StreamRepetitionGuard` / `RepetitionDetector` to abort degenerate token loops early, preserve the non-degenerate prefix, and discard corrupted partial tool calls without false-positive aborts on repetitive code boilerplate (`#[serde(...)]`, schemas, tables).
+- **Mid-thought truncation recovery & intent nudges**: Added inline `<think>` normalization (`normalize_inline_thinking`), single-shot cut-thought recovery (temporarily lowering reasoning effort so the model emits its answer/tool call), short-intent-without-action nudging, and window-aware thinking budgets across Anthropic and Gemini.
+- **Schema-aware tool-call argument repair**: Expanded `repair_tool_arguments_with_schema` to recover malformed delimiters, coerced primitives, bare-string arguments, and `<tool_call>` text-embedded tool calls on local models.
+- **Rolling compaction headroom & background pre-compaction**: Added configurable `[compaction]` (`buffer` headroom and `background = true` async pre-compaction anchored between Stage 1 pruning and Stage 2 compaction), rolling compaction target headroom (~72% of compact threshold for local KV-cache stability), and DeepSeek / OpenAI-compatible active-turn `reasoning_content` replay (including across split-turn compactions) with automatic 400/422 strip-and-retry fallback.
+
+### Protocols, Sessions & Cross-Harness Ergonomics
+- **MCP `2026-07-28` stateless HTTP support**: Added `protocol` configuration, automatic stateless fallback on `initialize` rejection (JSON & SSE), custom protocol header/body alignment, and negotiated stateless upgrade.
+- **Isolated session worktrees (`-w` / `--worktree[=NAME]`)**: Added persistent named or collision-safe auto-named git worktree sessions (`create_or_attach_session_worktree`) keyed by common git dir, with validation on re-attach and branch/path summaries on exit.
+- **Opt-in persistent shell (`--persistent-shell` / `persistent_shell = true`)**: Added `PersistentShellRunner` preserving `cwd` and exported env vars across `bash` turns in TUI, RPC, and ACP modes (including inside macOS Seatbelt and Linux Bubblewrap/Landlock sandboxes), while isolating `post_edit_check` and `verify` sub-agents on the stateless inner runner.
+- **Cross-harness `/import` command**: Added `/import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite]` to migrate MCP servers from Claude Code, Codex CLI, Pi, and OpenCode with bounded reads, inline-secret detection, and strict workspace-trust isolation (workspace-local configs never auto-import into global `config.toml`).
+- **TUI & provider polish**: Added tabbed `/status` overlay, side-by-side split-pane `/diff` view (with safe small-terminal clamping), OSC 7577 terminal resume protocol support, opt-in Anthropic idle prompt-cache warming (`cache_warming = "idle"`), OpenAI Responses `reasoning_summary` (`/think summary`), provider-aware `stream_idle_timeout_secs`, llama-server router `[loaded]`/`[unloaded]` model badges, and cumulative sub-agent token/USD cost rollup.
+
+### Security & Stability Hardening
+- **Hardened `PersistentShellRunner` & Linux `bwrap` sandbox**: Replaced predictable `/tmp` state files with private `0o700` dirs + pre-created `0o600` files, RAII cleanup on cancellation, `O_NOFOLLOW | O_NONBLOCK` + UID + size-capped NUL-delimited parsing, strict env denylist (`LD_*`, `DYLD_*`, `PATH`, `IFS`, `ENV`, `SSH_AUTH_SOCK`, `DOCKER_HOST`, etc.), inner-script application for `build_command` (preventing host `bwrap`/`sandbox-exec` env injection), and Bubblewrap `session_temp_dir` bind-mounting.
+- **Trust & lifecycle fixes**: Gated untrusted workspace files in `/import` and extreme `stream_idle_timeout_secs` in `.entropy/config.toml`; propagated `persistent_shell`, `cache_warming`, and `sandbox_writable_paths` on workspace trust approval; fixed background compaction cancellation leaks and stale-handle handling; aligned Anthropic `warm_prompt_cache` with the exact real turn prefix and trimmed trailing assistant turns; prevented split-pane `/diff` panics on short wide terminals; and protected pre-existing directories on worktree creation failure.
+
 ## [0.6.0] - 2026-12-02
 
 ### ACP v1 Host Integration

@@ -88,6 +88,13 @@ pub trait CommandRunner: Send + Sync {
     fn writable_temp_dir(&self) -> Option<PathBuf> {
         None
     }
+
+    /// Optional underlying stateless runner when this runner wraps session-scoped mutable state
+    /// (such as [`PersistentShellRunner`]). Used by `post_edit_check` and `verify` sub-agents so
+    /// background/parallel checks run from the workspace root without racing on session `cwd`/`env`.
+    fn stateless_inner(&self) -> Option<Arc<dyn CommandRunner>> {
+        None
+    }
 }
 
 /// Pluggable provider for additional tools (e.g. MCP servers or user-defined custom tools).
@@ -533,6 +540,8 @@ pub struct PersistentShellRunner {
     state: Arc<Mutex<PersistentShellState>>,
     shell_label: String,
     #[cfg(unix)]
+    private_temp_dir: PathBuf,
+    #[cfg(unix)]
     seq: AtomicU64,
 }
 
@@ -546,17 +555,56 @@ struct PersistentShellState {
 const MAX_PERSISTENT_ENV_VARS: usize = 64;
 #[cfg(unix)]
 const MAX_PERSISTENT_ENV_VALUE_BYTES: usize = 4_096;
+#[cfg(unix)]
+const MAX_PERSISTENT_STATE_FILE_BYTES: u64 = 256 << 10;
+
+#[cfg(unix)]
+struct StateFileGuard(PathBuf);
+
+#[cfg(unix)]
+impl Drop for StateFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PersistentShellRunner {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.private_temp_dir);
+    }
+}
 
 impl PersistentShellRunner {
     pub fn new(inner: Arc<dyn CommandRunner>, root_cwd: impl Into<PathBuf>) -> Self {
         let raw_root = root_cwd.into();
         let root = std::fs::canonicalize(&raw_root).unwrap_or(raw_root);
         let base_desc = inner.shell_description();
+        #[cfg(unix)]
         let shell_label = if let Some(stripped) = base_desc.strip_suffix(')') {
             format!("{stripped}, persistent cwd/env)")
         } else {
             format!("{base_desc} (persistent cwd/env)")
         };
+        #[cfg(not(unix))]
+        let shell_label = base_desc.to_string();
+
+        #[cfg(unix)]
+        let private_temp_dir = {
+            let mut rand_bytes = [0u8; 8];
+            if getrandom::fill(&mut rand_bytes).is_err() {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0u64, |d| d.as_nanos() as u64);
+                rand_bytes = nanos.to_le_bytes();
+            }
+            std::env::temp_dir().join(format!(
+                "entropy-pshell-{}-{}",
+                std::process::id(),
+                hex::encode(rand_bytes)
+            ))
+        };
+
         Self {
             inner,
             root_cwd: root.clone(),
@@ -565,6 +613,8 @@ impl PersistentShellRunner {
                 env: std::collections::BTreeMap::new(),
             })),
             shell_label,
+            #[cfg(unix)]
+            private_temp_dir,
             #[cfg(unix)]
             seq: AtomicU64::new(1),
         }
@@ -585,35 +635,73 @@ impl PersistentShellRunner {
     }
 
     #[cfg(unix)]
-    fn state_file_path(&self) -> PathBuf {
-        let base = self
-            .inner
-            .writable_temp_dir()
-            .unwrap_or_else(std::env::temp_dir);
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        base.join(format!(
-            ".entropy-pshell-{}-{seq}.state",
-            std::process::id()
-        ))
+    fn ensure_private_temp_dir(&self) -> Option<PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+        let my_uid = unsafe { libc::geteuid() };
+        match std::fs::symlink_metadata(&self.private_temp_dir) {
+            Ok(meta)
+                if meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && meta.uid() == my_uid => {}
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                if let Err(err) = builder.create(&self.private_temp_dir)
+                    && err.kind() != std::io::ErrorKind::AlreadyExists
+                {
+                    return None;
+                }
+                let meta = std::fs::symlink_metadata(&self.private_temp_dir).ok()?;
+                if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != my_uid {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+        std::fs::canonicalize(&self.private_temp_dir).ok()
     }
 
     #[cfg(unix)]
-    fn wrap_command(&self, command: &str, state_file: &Path) -> String {
+    fn create_state_file(&self) -> Option<StateFileGuard> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let base = self
+            .inner
+            .writable_temp_dir()
+            .or_else(|| self.ensure_private_temp_dir())?;
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let mut rand_bytes = [0u8; 6];
+        if getrandom::fill(&mut rand_bytes).is_err() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_nanos() as u64);
+            rand_bytes.copy_from_slice(&nanos.to_le_bytes()[..6]);
+        }
+        let path = base.join(format!(
+            ".entropy-pshell-{}-{seq}-{}.state",
+            std::process::id(),
+            hex::encode(rand_bytes)
+        ));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .ok()?;
+        Some(StateFileGuard(path))
+    }
+
+    #[cfg(unix)]
+    fn prefix_with_state(&self, command: &str, script: &mut String) {
         let (cwd, env_vars) = {
             let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (g.cwd.clone(), g.env.clone())
         };
-        let mut script = String::with_capacity(command.len() + 256);
-        let sf = shell_single_quote(&state_file.to_string_lossy());
-        script.push_str("__entropy_ps_save() { __ec=$?; { printf '__ENTROPY_PWD__=%s\\n' \"$PWD\"; env 2>/dev/null; } > ");
-        script.push_str(&sf);
-        script.push_str(" 2>/dev/null || true; exit $__ec; }\n");
-        script.push_str("trap __entropy_ps_save EXIT\n");
         script.push_str("cd ");
         script.push_str(&shell_single_quote(&cwd.to_string_lossy()));
         script.push_str(" 2>/dev/null || true\n");
         for (k, v) in &env_vars {
-            if is_valid_posix_env_name(k) {
+            if is_trackable_persistent_env(k, v) {
                 script.push_str("export ");
                 script.push_str(k);
                 script.push('=');
@@ -622,39 +710,90 @@ impl PersistentShellRunner {
             }
         }
         script.push_str(command);
+    }
+
+    #[cfg(unix)]
+    fn wrap_command(&self, command: &str, state_file: &Path) -> String {
+        let mut script = String::with_capacity(command.len() + 512);
+        let sf = shell_single_quote(&state_file.to_string_lossy());
+        script.push_str(
+            "__entropy_ps_save() { __ec=$?; ( unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT \
+             DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH; \
+             printf '__ENTROPY_PWD__=%s\\0' \"$PWD\"; \
+             if /usr/bin/env -0 2>/dev/null || /bin/env -0 2>/dev/null || env -0 2>/dev/null; then \
+               printf '__ENTROPY_ENV_OK__\\0'; \
+             elif /usr/bin/awk 'BEGIN{for(k in ENVIRON){v=ENVIRON[k];if(index(v,\"\\n\")==0&&index(v,\"\\r\")==0)printf \"%s=%s\\n\",k,v}}' 2>/dev/null; then \
+               printf '__ENTROPY_ENV_LINES_OK__\\n'; \
+             fi; ) > ",
+        );
+        script.push_str(&sf);
+        script.push_str(" 2>/dev/null || true; exit $__ec; }\n");
+        script.push_str("trap __entropy_ps_save EXIT\n");
+        self.prefix_with_state(command, &mut script);
         script
     }
 
     #[cfg(unix)]
     fn absorb_state_file(&self, state_file: &Path) {
-        let raw = match std::fs::read_to_string(state_file) {
-            Ok(s) => s,
+        use std::io::Read as _;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(state_file)
+        {
+            Ok(f) => f,
             Err(_) => return,
         };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        let my_uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.uid() != my_uid {
+            return;
+        }
+
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_PERSISTENT_STATE_FILE_BYTES)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return;
+        }
         let _ = std::fs::remove_file(state_file);
 
+        let Some(first_nul) = buf.iter().position(|&b| b == 0) else {
+            return;
+        };
         let mut new_cwd: Option<PathBuf> = None;
+        if let Ok(pwd_rec) = std::str::from_utf8(&buf[..first_nul])
+            && let Some(pwd_str) = pwd_rec.strip_prefix("__ENTROPY_PWD__=")
+        {
+            let candidate = PathBuf::from(pwd_str.trim());
+            if candidate.is_dir()
+                && let Ok(canon) = std::fs::canonicalize(&candidate)
+            {
+                let allowed = !self.inner.is_sandboxed()
+                    || canon.starts_with(&self.root_cwd)
+                    || self
+                        .inner
+                        .writable_temp_dir()
+                        .is_some_and(|t| canon.starts_with(&t));
+                if allowed {
+                    new_cwd = Some(canon);
+                }
+            }
+        }
+
+        let env_bytes = &buf[first_nul + 1..];
         let mut observed_env: std::collections::BTreeMap<String, String> =
             std::collections::BTreeMap::new();
+        let mut saw_env_ok = false;
 
-        for line in raw.lines() {
-            if let Some(pwd_str) = line.strip_prefix("__ENTROPY_PWD__=") {
-                let candidate = PathBuf::from(pwd_str.trim());
-                if candidate.is_dir() {
-                    let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-                    let allowed = !self.inner.is_sandboxed()
-                        || canon.starts_with(&self.root_cwd)
-                        || self
-                            .inner
-                            .writable_temp_dir()
-                            .is_some_and(|t| canon.starts_with(&t));
-                    if allowed {
-                        new_cwd = Some(canon);
-                    }
-                }
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=')
+        let mut record_entry = |text: &str| {
+            if let Some((k, v)) = text.split_once('=')
                 && is_trackable_persistent_env(k, v)
             {
                 let host_val = std::env::var(k).ok();
@@ -662,13 +801,39 @@ impl PersistentShellRunner {
                     observed_env.insert(k.to_string(), v.to_string());
                 }
             }
+        };
+
+        if env_bytes.contains(&0) {
+            for record in env_bytes.split(|&b| b == 0) {
+                if record.is_empty() {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(record) else {
+                    continue;
+                };
+                if text == "__ENTROPY_ENV_OK__" {
+                    saw_env_ok = true;
+                    continue;
+                }
+                record_entry(text);
+            }
+        } else if let Ok(text_all) = std::str::from_utf8(env_bytes) {
+            for line in text_all.lines() {
+                if line == "__ENTROPY_ENV_LINES_OK__" {
+                    saw_env_ok = true;
+                    continue;
+                }
+                record_entry(line);
+            }
         }
 
         if let Ok(mut g) = self.state.lock() {
             if let Some(dir) = new_cwd {
                 g.cwd = dir;
             }
-            g.env = observed_env;
+            if saw_env_ok {
+                g.env = observed_env;
+            }
         }
     }
 }
@@ -691,6 +856,14 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
     if val.contains('\0') || val.contains('\n') || val.contains('\r') {
         return false;
     }
+    if key.starts_with("LD_")
+        || key.starts_with("DYLD_")
+        || key.starts_with("BASH_")
+        || key.starts_with("ZSH_")
+        || key.starts_with("__")
+    {
+        return false;
+    }
     !matches!(
         key,
         "PWD"
@@ -707,9 +880,36 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
             | "USER"
             | "LOGNAME"
             | "SHELL"
-    ) && !key.starts_with("BASH_")
-        && !key.starts_with("ZSH_")
-        && !key.starts_with("__")
+            | "PATH"
+            | "ENV"
+            | "FPATH"
+            | "ZDOTDIR"
+            | "CDPATH"
+            | "IFS"
+            | "PROMPT_COMMAND"
+            | "PS4"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "GLOBIGNORE"
+            | "SSH_AUTH_SOCK"
+            | "DOCKER_HOST"
+            | "GPG_AGENT_INFO"
+            | "DBUS_SESSION_BUS_ADDRESS"
+            | "TMUX"
+            | "GIT_SSH"
+            | "GIT_SSH_COMMAND"
+            | "GIT_EXTERNAL_DIFF"
+            | "GIT_EXEC_PATH"
+            | "GIT_PAGER"
+            | "GIT_ASKPASS"
+            | "SSH_ASKPASS"
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "PYTHONSTARTUP"
+            | "NODE_OPTIONS"
+            | "PERL5OPT"
+            | "RUBYOPT"
+    )
 }
 
 impl CommandRunner for PersistentShellRunner {
@@ -723,6 +923,10 @@ impl CommandRunner for PersistentShellRunner {
 
     fn writable_temp_dir(&self) -> Option<PathBuf> {
         self.inner.writable_temp_dir()
+    }
+
+    fn stateless_inner(&self) -> Option<Arc<dyn CommandRunner>> {
+        Some(Arc::clone(&self.inner))
     }
 
     fn run(
@@ -743,15 +947,24 @@ impl CommandRunner for PersistentShellRunner {
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
         #[cfg(unix)]
         {
-            let state_file = self.state_file_path();
-            let wrapped = self.wrap_command(command, &state_file);
+            let Some(guard) = self.create_state_file() else {
+                // Fail safe: if we cannot create a private 0600 state file, run without state persistence.
+                let mut wrapped = String::with_capacity(command.len() + 128);
+                self.prefix_with_state(command, &mut wrapped);
+                return Box::pin(async move {
+                    self.inner
+                        .run_streaming(&wrapped, timeout, cancel, on_output)
+                        .await
+                });
+            };
+            let wrapped = self.wrap_command(command, &guard.0);
             Box::pin(async move {
                 let res = self
                     .inner
                     .run_streaming(&wrapped, timeout, cancel, on_output)
                     .await;
-                self.absorb_state_file(&state_file);
-                let _ = std::fs::remove_file(&state_file);
+                self.absorb_state_file(&guard.0);
+                drop(guard);
                 res
             })
         }
@@ -762,14 +975,19 @@ impl CommandRunner for PersistentShellRunner {
     }
 
     fn build_command(&self, command: &str) -> Result<std::process::Command, String> {
-        let mut cmd = self.inner.build_command(command)?;
-        if let Ok(g) = self.state.lock() {
-            cmd.current_dir(&g.cwd);
-            for (k, v) in &g.env {
-                cmd.env(k, v);
-            }
+        #[cfg(unix)]
+        {
+            // Apply persisted `cwd`/`env` inside the inner shell script rather than on the outer
+            // `std::process::Command` so OS sandbox wrappers (`bwrap`/`sandbox-exec`) never receive
+            // persisted env vars on the host and `bwrap --chdir` cannot override the persisted cwd.
+            let mut wrapped = String::with_capacity(command.len() + 128);
+            self.prefix_with_state(command, &mut wrapped);
+            self.inner.build_command(&wrapped)
         }
-        Ok(cmd)
+        #[cfg(not(unix))]
+        {
+            self.inner.build_command(command)
+        }
     }
 }
 

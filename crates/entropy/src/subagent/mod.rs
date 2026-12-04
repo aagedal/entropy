@@ -557,7 +557,9 @@ pub async fn run_subagent_loop_with_capabilities(
                         "`verify` sub-agent requires shell commands to be enabled (not available in Plan / `--no-bash` mode)."
                     );
                 };
-                let ws = Workspace::new(folders, Some(runner), false)?;
+                // Avoid sharing mutable session `PersistentShellRunner` state across parallel sub-agents.
+                let verify_runner = runner.stateless_inner().unwrap_or(runner);
+                let ws = Workspace::new(folders, Some(verify_runner), false)?;
                 let prompt = format!(
                     "You are a focused verification sub-agent ({}) helping a parent coding agent on project \"{}\". \
                      You may inspect files (`read`, `glob`, `grep`) and run verification commands (`bash`, e.g. tests, builds, linters) without editing files. Return a concise, structured summary of pass/fail results, exact failing locations, and root causes.",

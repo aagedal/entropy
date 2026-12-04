@@ -110,10 +110,22 @@ impl ContextBudget {
         self
     }
 
-    /// Soft token watermark (~88% of [`Self::compact_threshold`]) where background auto-compaction
-    /// pre-computes a summary asynchronously so the active turn does not stall at the hard limit.
+    /// Soft token watermark where background auto-compaction pre-computes a summary asynchronously
+    /// so the active turn does not stall at the hard limit.
+    ///
+    /// Anchored strictly above [`Self::prune_threshold`] (at least halfway between Stage 1 pruning
+    /// and Stage 2 compaction) so large-window cloud sessions always run zero-cost Stage 1 pruning
+    /// before triggering a Stage 2 compaction LLM call.
     pub fn background_compact_threshold(&self) -> u64 {
-        ((self.compact_threshold() as f64) * 0.88) as u64
+        let compact = self.compact_threshold();
+        let prune = self.prune_threshold();
+        let soft = ((compact as f64) * 0.88) as u64;
+        if compact > prune {
+            let midpoint = prune.saturating_add((compact - prune) / 2);
+            soft.max(midpoint)
+        } else {
+            soft
+        }
     }
 
     /// Tighter budget tuned for isolated sub-agents so multi-file exploration prunes stale
@@ -197,10 +209,11 @@ pub fn parse_compaction_buffer(raw: &str, context_window: u64) -> Option<u64> {
     } else {
         trimmed.parse::<u64>().ok()?
     };
-    if tokens == 0 {
+    if tokens == 0 || max_reserve == 0 {
         return None;
     }
-    Some(tokens.clamp(min_reserve.max(1_024), max_reserve.max(1_024)))
+    let lo = min_reserve.max(1_024).min(max_reserve);
+    Some(tokens.clamp(lo, max_reserve))
 }
 
 /// Rolling tokenizer calibration tracker (`actual_prompt_tokens / estimated_tokens`) so local
@@ -537,11 +550,17 @@ pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
         .iter()
         .rposition(|m| m["role"].as_str() == Some("user"));
     let mut out = Vec::with_capacity(tail.len() + usize::from(summary_msg.is_some()));
+    let has_summary = summary_msg.is_some();
     if let Some(msg) = summary_msg {
         out.push(msg);
     }
     for (idx, m) in tail.iter().enumerate() {
-        let in_active_turn = last_user_pos.is_some_and(|u| idx > u);
+        // After a split-turn compaction, `summary_msg` (role: "user") precedes `tail`, which
+        // begins directly with the active turn's assistant tool calls; treat `tail` as active.
+        let in_active_turn = match last_user_pos {
+            Some(u) => idx > u,
+            None => has_summary,
+        };
         out.push(for_model_with_wire_options(m, wire, in_active_turn));
     }
     repair_dangling_wire_tool_calls(&mut out);
@@ -2193,5 +2212,60 @@ mod tests {
         assert!(b.prune_threshold() < b.compact_threshold());
         assert!(b.background_compact_threshold() < b.compact_threshold());
         assert!(b.background_compact_threshold() > b.compact_threshold() * 80 / 100);
+
+        // Background compaction threshold must stay strictly above Stage 1 prune threshold on all windows.
+        for window in [32_768u64, 100_000, 128_000, 200_000, 1_048_576] {
+            let wb = ContextBudget::for_window(window);
+            assert!(
+                wb.background_compact_threshold() > wb.prune_threshold(),
+                "window {window}: bg={} <= prune={}",
+                wb.background_compact_threshold(),
+                wb.prune_threshold()
+            );
+            assert!(
+                wb.background_compact_threshold() < wb.compact_threshold(),
+                "window {window}: bg={} >= compact={}",
+                wb.background_compact_threshold(),
+                wb.compact_threshold()
+            );
+        }
+        // Tiny windows must never return a reserve larger than context_window.
+        assert!(parse_compaction_buffer("100", 500).is_some_and(|r| r <= 250));
+    }
+
+    #[test]
+    fn replays_deepseek_reasoning_content_after_split_turn_compaction() {
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "big task"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "reasoning": "step 1 thought",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"a.rs"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "fn a() {}"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "reasoning": "active split-turn thought",
+                "tool_calls": [
+                    {"id": "c2", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"b.rs"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "fn b() {}"}),
+        ];
+        // Simulate split-turn compaction cutting at index 3 (inside the active user turn).
+        chat.set_compaction(3, "Summary of earlier tool calls in active turn.".into());
+
+        let wire_msgs = active_messages_for_wire(&chat, WireProtocol::OpenAiCompletions);
+        // wire_msgs[0] is the compaction summary (role: user); wire_msgs[1] is the active assistant tool call.
+        assert_eq!(wire_msgs[0]["role"].as_str(), Some("user"));
+        assert_eq!(
+            wire_msgs[1]["reasoning_content"].as_str(),
+            Some("active split-turn thought")
+        );
     }
 }
