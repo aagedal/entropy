@@ -17,7 +17,7 @@ use crate::hooks::HookConfig;
 use crate::lsp::LspServerConfig;
 use crate::models::{
     CacheWarmingMode, ReasoningEffort, ReasoningSummary, WireProtocol, endpoint_url,
-    find_provider_preset, infer_context_window, normalize_base_url,
+    find_provider_by_url, find_provider_preset, infer_context_window, normalize_base_url,
 };
 use crate::sandbox::SandboxMode;
 
@@ -546,8 +546,9 @@ pub struct WebSearchConfig {
     /// Default number of search results returned per query (default 5, clamped 1..=10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_results: Option<usize>,
-    /// When `true` (or default when `provider = "firecrawl"`), `web_fetch` routes SSRF-verified
-    /// public URLs through Firecrawl's `/v2/scrape` endpoint for JS-rendered markdown.
+    /// When `true`, `web_fetch` routes SSRF-verified public URLs through Firecrawl's `/v2/scrape`
+    /// endpoint for JS-rendered markdown. Explicitly opt-in (`false` / unset by default) because
+    /// headless-browser scrapers perform their own network egress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrape_with_firecrawl: Option<bool>,
 }
@@ -602,37 +603,45 @@ impl WebSearchConfig {
     }
 
     /// Returns `(firecrawl_base_url, optional_api_key)` when Firecrawl `/v2/scrape` acceleration
-    /// should be used by `web_fetch`.
+    /// is explicitly enabled via `scrape_with_firecrawl = true`.
+    ///
+    /// Only reuses `[web_search]` `url`, `api_key`, and `api_key_env` when `provider = "firecrawl"`,
+    /// preventing another search provider's endpoint or API key from leaking to Firecrawl.
     pub fn firecrawl_scrape_target(&self) -> Option<(String, Option<String>)> {
-        let use_fc = match self.scrape_with_firecrawl {
-            Some(true) => true,
-            Some(false) => false,
-            None => self.provider == Some(WebSearchProviderKind::Firecrawl) && self.is_enabled(),
-        };
-        if !use_fc {
+        if self.scrape_with_firecrawl != Some(true) {
             return None;
         }
-        let base_url = self
-            .url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|u| u.trim_end_matches('/').to_string())
-            .unwrap_or_else(|| "http://127.0.0.1:3002".to_string());
-        let env_name = self
-            .api_key_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(Some("FIRECRAWL_API_KEY"));
-        let api_key = resolve_direct_or_env(self.api_key.as_deref(), env_name);
+        let is_firecrawl_provider = self.provider == Some(WebSearchProviderKind::Firecrawl);
+        let base_url = if is_firecrawl_provider {
+            self.url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|u| u.trim_end_matches('/').to_string())
+                .unwrap_or_else(|| "http://127.0.0.1:3002".to_string())
+        } else {
+            "http://127.0.0.1:3002".to_string()
+        };
+        let api_key = if is_firecrawl_provider {
+            let env_name = self
+                .api_key_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(Some("FIRECRAWL_API_KEY"));
+            resolve_direct_or_env(self.api_key.as_deref(), env_name)
+        } else {
+            resolve_direct_or_env(None, Some("FIRECRAWL_API_KEY"))
+        };
         Some((base_url, api_key))
     }
 
     pub fn merge(&mut self, other: WebSearchConfig) {
+        let non_empty = |opt: Option<String>| -> Option<String> {
+            opt.filter(|s| !s.trim().is_empty())
+        };
         let provider_changed = other.provider.is_some()
-            && self.provider.is_some()
-            && other.provider != self.provider;
+            && other.provider != Some(self.effective_provider());
         if provider_changed {
             // Never carry one provider's API key, env var, or custom URL onto a different provider.
             self.api_key = None;
@@ -645,17 +654,17 @@ impl WebSearchConfig {
         if other.provider.is_some() {
             self.provider = other.provider;
         }
-        if other.url.is_some() {
-            self.url = other.url;
+        if let Some(url) = non_empty(other.url) {
+            self.url = Some(url);
         }
-        if other.api_key.is_some() {
-            self.api_key = other.api_key;
-            if other.api_key_env.is_none() {
-                self.api_key_env = None;
-            }
-        }
-        if other.api_key_env.is_some() {
-            self.api_key_env = other.api_key_env;
+        let other_api_key = non_empty(other.api_key);
+        let other_api_key_env = non_empty(other.api_key_env);
+        if let Some(key) = other_api_key {
+            self.api_key = Some(key);
+            self.api_key_env = other_api_key_env;
+        } else if let Some(env_name) = other_api_key_env {
+            self.api_key = None;
+            self.api_key_env = Some(env_name);
         }
         if other.max_results.is_some() {
             self.max_results = other.max_results;
@@ -1689,18 +1698,25 @@ impl EntropyConfig {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
-        let mut file = opts
-            .open(&tmp)
-            .with_context(|| format!("creating temp config {}", tmp.display()))?;
-        file.write_all(content.as_bytes())
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
+        let write_result = (|| -> anyhow::Result<()> {
+            let mut file = opts
+                .open(&tmp)
+                .with_context(|| format!("creating temp config {}", tmp.display()))?;
+            file.write_all(content.as_bytes())
+                .with_context(|| format!("writing {}", tmp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("syncing {}", tmp.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
         }
         if let Err(err) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
@@ -2039,17 +2055,26 @@ impl EntropyConfig {
         }
 
         let switched_base = resolved.base_url.is_some();
-        let completions_url = if let Some(base) = resolved.base_url {
+        let (completions_url, resolved_wire) = if let Some(base) = resolved.base_url {
             let wire = resolved.wire.unwrap_or_else(|| {
-                raw_sub_url
-                    .map(WireProtocol::from_endpoint_url)
-                    .unwrap_or(WireProtocol::OpenAiCompletions)
+                let raw = raw_sub_url.unwrap_or(&base);
+                let from_path = WireProtocol::from_endpoint_url(raw);
+                if from_path != WireProtocol::OpenAiCompletions {
+                    from_path
+                } else {
+                    find_provider_by_url(raw)
+                        .map(|p| p.wire)
+                        .unwrap_or(WireProtocol::OpenAiCompletions)
+                }
             });
-            endpoint_url(&base, wire)
+            (endpoint_url(&base, wire), Some(wire))
         } else if let Some(wire) = resolved.wire {
-            endpoint_url(&normalize_base_url(&parent.completions_url), wire)
+            (
+                endpoint_url(&normalize_base_url(&parent.completions_url), wire),
+                Some(wire),
+            )
         } else {
-            parent.completions_url.clone()
+            (parent.completions_url.clone(), None)
         };
 
         let api_key = if (switched_base && completions_url != parent.completions_url)
@@ -2076,7 +2101,7 @@ impl EntropyConfig {
             context_window,
             reasoning_effort,
             reasoning_summary: resolved.reasoning_summary.unwrap_or(parent.reasoning_summary),
-            wire: resolved.wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
+            wire: resolved_wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
             stream_idle_timeout_secs: resolved
                 .stream_idle_timeout_secs
                 .or(parent.stream_idle_timeout_secs),
@@ -2116,6 +2141,14 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
         out.wire = Some(wire);
     }
     if let Some(url) = prof.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if out.wire.is_none() {
+            let from_path = WireProtocol::from_endpoint_url(url);
+            if from_path != WireProtocol::OpenAiCompletions {
+                out.wire = Some(from_path);
+            } else if let Some(preset) = find_provider_by_url(url) {
+                out.wire = Some(preset.wire);
+            }
+        }
         out.base_url = Some(normalize_base_url(url));
     }
     if let Some(env_name) = prof.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2694,5 +2727,58 @@ command = "id"
         assert_eq!(merged.provider, Some(WebSearchProviderKind::Brave));
         assert!(merged.url.is_none());
         assert!(merged.api_key.is_none());
+
+        // Overriding `api_key` with `api_key_env` clears inherited direct `api_key`.
+        let mut env_override = WebSearchConfig {
+            provider: Some(WebSearchProviderKind::Brave),
+            api_key: Some("global-key".into()),
+            ..Default::default()
+        };
+        env_override.merge(WebSearchConfig {
+            api_key_env: Some("PROJECT_BRAVE_KEY".into()),
+            ..Default::default()
+        });
+        assert!(env_override.api_key.is_none());
+        assert_eq!(env_override.api_key_env.as_deref(), Some("PROJECT_BRAVE_KEY"));
+
+        // `firecrawl_scrape_target` requires explicit opt-in and never leaks another provider's URL/key.
+        let fc_search_only = WebSearchConfig {
+            enabled: Some(true),
+            provider: Some(WebSearchProviderKind::Firecrawl),
+            ..Default::default()
+        };
+        assert!(fc_search_only.firecrawl_scrape_target().is_none());
+
+        let non_fc = WebSearchConfig {
+            enabled: Some(true),
+            provider: Some(WebSearchProviderKind::Brave),
+            url: Some("https://searx.internal".into()),
+            api_key: Some("brave-secret".into()),
+            scrape_with_firecrawl: Some(true),
+            ..Default::default()
+        };
+        let (fc_url, fc_key) = non_fc.firecrawl_scrape_target().unwrap();
+        assert_eq!(fc_url, "http://127.0.0.1:3002");
+        assert_ne!(fc_key.as_deref(), Some("brave-secret"));
+
+        // Subagent named profile with native Gemini/Anthropic `base_url` infers the right wire protocol.
+        let mut cfg = EntropyConfig::default();
+        cfg.profiles.insert(
+            "fast_gemini".into(),
+            ProfileConfig {
+                base_url: Some("https://generativelanguage.googleapis.com/v1beta".into()),
+                model: Some("gemini-2.5-flash".into()),
+                ..Default::default()
+            },
+        );
+        cfg.subagent.profile = Some("fast_gemini".into());
+        let parent = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "qwen", 32_768);
+        let sub_ep = cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(sub_ep.wire_protocol(), WireProtocol::GoogleGenAi);
+        assert!(
+            !sub_ep.completions_url.ends_with("/chat/completions"),
+            "unexpected OpenAI completions URL: {}",
+            sub_ep.completions_url
+        );
     }
 }
