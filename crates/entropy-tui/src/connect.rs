@@ -75,7 +75,9 @@ impl ConnectionSpec {
             {
                 Some(WireProtocol::GoogleGenAi)
             } else {
-                preset.map(|p| p.wire).or(config.wire)
+                preset
+                    .map(|p| p.wire)
+                    .or_else(|| same_configured_host.then_some(config.wire).flatten())
             };
             let allow_openai_env = (preset.is_some_and(|p| p.id == "openai")
                 || is_openai_cloud_host(&base_url))

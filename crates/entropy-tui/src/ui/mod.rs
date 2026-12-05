@@ -379,12 +379,13 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 
     // Only show non-default badges on left to keep normal sessions calm.
-    if state.approvals == entropy::ApprovalPolicy::Never {
+    let eff_approvals = state.effective_approvals();
+    if eff_approvals == entropy::ApprovalPolicy::Never {
         left.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
         left.push(Span::styled("auto", Style::default().fg(WARN)));
-    } else if state.approvals == entropy::ApprovalPolicy::Everything {
+    } else if eff_approvals == entropy::ApprovalPolicy::Everything {
         left.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
-        left.push(Span::styled(approval_label(state.approvals), Style::default().fg(MUTED)));
+        left.push(Span::styled(approval_label(eff_approvals), Style::default().fg(MUTED)));
     }
     if let Some(mgr) = &state.mcp_manager
         && mgr.tool_count() > 0

@@ -1450,9 +1450,12 @@ fn draw_status_overlay(
             }
         }
         2 => {
-            let approval_str = match state.approvals {
+            let approval_str = match state.effective_approvals() {
                 entropy::ApprovalPolicy::Commands => "commands (ask shell; auto-allow safe reads)",
                 entropy::ApprovalPolicy::Everything => "everything (ask edits + shell)",
+                entropy::ApprovalPolicy::Never if state.sessions.is_auto_allow_session() => {
+                    "auto-allow for session (reset with /approvals reset)"
+                }
                 entropy::ApprovalPolicy::Never => "never (auto-run; denylist active)",
             };
             let trust_str = match &state.workspace_trust {

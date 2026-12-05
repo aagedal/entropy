@@ -643,6 +643,8 @@ pub struct AppState {
     pub config: EntropyConfig,
     pub workspace_trust: WorkspaceTrustStatus,
     pub pending_trust: Option<Box<PendingWorkspaceTrust>>,
+    pub cli_overrides: CliConfigOverrides,
+    pub cli_trust_workspace: bool,
     pub capabilities: WorkspaceCapabilities,
     pub build_capabilities: WorkspaceCapabilities,
     pub plan_mode: bool,
@@ -782,6 +784,8 @@ impl AppState {
             config,
             workspace_trust: WorkspaceTrustStatus::NoProjectConfig,
             pending_trust: None,
+            cli_overrides: CliConfigOverrides::default(),
+            cli_trust_workspace: false,
             capabilities,
             build_capabilities: capabilities,
             plan_mode,
@@ -859,6 +863,29 @@ impl AppState {
             state.hydrate_loaded_session();
         }
         state
+    }
+
+    pub fn with_cli_launch_flags(
+        mut self,
+        cli_overrides: CliConfigOverrides,
+        cli_trust_workspace: bool,
+    ) -> Self {
+        self.cli_overrides = cli_overrides;
+        self.cli_trust_workspace = cli_trust_workspace;
+        self
+    }
+
+    pub fn is_workspace_trusted(&self) -> bool {
+        self.cli_trust_workspace
+            || matches!(self.workspace_trust, WorkspaceTrustStatus::Trusted { .. })
+    }
+
+    pub fn effective_approvals(&self) -> ApprovalPolicy {
+        if self.sessions.is_auto_allow_session() {
+            ApprovalPolicy::Never
+        } else {
+            self.approvals
+        }
     }
 
     /// Total estimated cloud USD cost across both main turns and sub-agents in this session.

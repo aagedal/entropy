@@ -162,8 +162,7 @@ impl AppState {
         prompt_cfg.edits = self.capabilities.edits;
         prompt_cfg.commands = self.capabilities.bash;
         prompt_cfg.subagents = self.capabilities.subagents;
-        prompt_cfg.trust_project_prompts =
-            matches!(self.workspace_trust, WorkspaceTrustStatus::Trusted { .. });
+        prompt_cfg.trust_project_prompts = self.is_workspace_trusted();
         prompt_cfg.skills = self.skills.clone();
         let system_val = json!({ "role": "system", "content": entropy::prompt::build(&prompt_cfg) });
         let sys_toks = context::estimate_value_tokens(&system_val);
@@ -576,7 +575,7 @@ impl AppState {
                         .pending_trust
                         .as_ref()
                         .map(|p| p.cli_overrides.clone())
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| self.cli_overrides.clone());
                     self.pending_trust = Some(Box::new(super::PendingWorkspaceTrust {
                         config_path: target_path.clone(),
                         config_sha256: sha.clone(),
@@ -792,9 +791,20 @@ impl AppState {
             "search" | "find" => self.open_search_overlay(rest),
             "tasks" | "todo" => {
                 if matches!(rest.trim().to_ascii_lowercase().as_str(), "clear" | "reset") {
-                    self.chat.tasks.clear();
-                    let _ = self.store.save(&mut self.chat);
-                    self.push_notice("Cleared session task list.", false);
+                    if self.busy {
+                        self.push_notice(
+                            "Wait for the current turn to finish before clearing tasks.",
+                            true,
+                        );
+                    } else if self.chat.tasks.is_empty() {
+                        self.push_notice("Session task list is already empty.", false);
+                    } else {
+                        self.chat.tasks.clear();
+                        if !self.chat.messages.is_empty() {
+                            let _ = self.store.save(&mut self.chat);
+                        }
+                        self.push_notice("Cleared session task list.", false);
+                    }
                 } else {
                     self.push_notice(entropy::format_task_list(&self.chat.tasks), false);
                 }
@@ -825,9 +835,16 @@ impl AppState {
                                 );
                                 return CommandAction::None;
                             };
-                            self.config.web_search.provider = Some(kind);
+                            // Route through `merge` so switching providers always clears stale
+                            // `api_key`, `api_key_env`, and `url` from the previous provider.
+                            self.config.web_search.merge(entropy::WebSearchConfig {
+                                enabled: Some(true),
+                                provider: Some(kind),
+                                ..Default::default()
+                            });
+                        } else {
+                            self.config.web_search.enabled = Some(true);
                         }
-                        self.config.web_search.enabled = Some(true);
                         let prov = self.config.web_search.effective_provider();
                         if prov == entropy::WebSearchProviderKind::DuckDuckGo {
                             self.push_notice(
@@ -1124,7 +1141,7 @@ impl AppState {
                     );
                 } else if let Some(mode) = SandboxMode::parse(rest) {
                     if mode.is_enabled()
-                        && let Err(err) = SandboxedShellRunner::check_available()
+                        && let Err(err) = SandboxedShellRunner::check_available_for_mode(mode)
                     {
                         self.push_notice(err, true);
                     } else {
@@ -1149,22 +1166,25 @@ impl AppState {
                     "" | "show" => {
                         let prefixes = self.sessions.session_allowed_prefixes();
                         let tools = self.sessions.session_allowed_tools();
-                        let sess_note = if prefixes.is_empty() && tools.is_empty() {
+                        let mut parts = Vec::new();
+                        if self.sessions.is_auto_allow_session() {
+                            parts.push("auto-allow-session=on".to_string());
+                        }
+                        if !prefixes.is_empty() {
+                            parts.push(format!("prefixes=[{}]", prefixes.join(", ")));
+                        }
+                        if !tools.is_empty() {
+                            parts.push(format!("tools=[{}]", tools.join(", ")));
+                        }
+                        let sess_note = if parts.is_empty() {
                             "none".to_string()
                         } else {
-                            let mut parts = Vec::new();
-                            if !prefixes.is_empty() {
-                                parts.push(format!("prefixes=[{}]", prefixes.join(", ")));
-                            }
-                            if !tools.is_empty() {
-                                parts.push(format!("tools=[{}]", tools.join(", ")));
-                            }
                             parts.join(", ")
                         };
                         self.push_notice(
                             format!(
                                 "Approvals: {} · safe-read auto={} · danger-deny={} · config allow={} deny={} · session: {sess_note}\nUse `/approvals commands|everything|never|reset`.",
-                                approval_label(self.approvals),
+                                approval_label(self.effective_approvals()),
                                 if self.config.permissions.default_allow_safe { "on" } else { "off" },
                                 if self.config.permissions.default_deny_dangerous { "on" } else { "off" },
                                 self.config.permissions.allow_commands.len(),
