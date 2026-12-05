@@ -156,6 +156,7 @@ fn create_private_worktree_parent(safe_id: &str, seq: u64) -> anyhow::Result<Pat
         std::process::id(),
         hex::encode(rand_bytes)
     ));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

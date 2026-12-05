@@ -312,9 +312,16 @@ where
                             quote_open_out_idx = None;
                             i = end + 1;
                         } else {
-                            out.push('"');
-                            out.push_str(&shell_single_quote(&val));
-                            out.push('"');
+                            #[cfg(windows)]
+                            {
+                                out.push_str(&sanitize_windows_cmd_inner(&val));
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                out.push('"');
+                                out.push_str(&shell_single_quote(&val));
+                                out.push('"');
+                            }
                             quote_open_out_idx = None;
                             i = end;
                         }
@@ -399,6 +406,19 @@ fn interpolate_custom_command(template: &str, args: &Value) -> String {
     })
 }
 
+#[cfg(windows)]
+fn sanitize_windows_cmd_inner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => out.push(' '),
+            '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^' => out.push('_'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub(crate) fn shell_single_quote(s: &str) -> String {
     #[cfg(windows)]
     {
@@ -406,17 +426,7 @@ pub(crate) fn shell_single_quote(s: &str) -> String {
         // token for Win32 binaries, while neutralizing control chars, `%`/`!` env expansion,
         // quotes, and cmd/batch separators (`&`, `|`, `<`, `>`, `^`) that `.cmd`/`.bat` shims
         // re-parse on a second pass.
-        let mut out = String::with_capacity(s.len() + 2);
-        out.push('"');
-        for ch in s.chars() {
-            match ch {
-                '\r' | '\n' | '\0' => out.push(' '),
-                '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^' => out.push('_'),
-                other => out.push(other),
-            }
-        }
-        out.push('"');
-        out
+        format!("\"{}\"", sanitize_windows_cmd_inner(s))
     }
     #[cfg(not(windows))]
     {

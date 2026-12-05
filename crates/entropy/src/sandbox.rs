@@ -534,7 +534,7 @@ fn resolve_best_effort(path: &Path) -> PathBuf {
     resolve_best_effort_depth(path, 0).unwrap_or_else(|| lexical_normalize(path))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn is_sensitive_sandbox_env_var(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     matches!(
