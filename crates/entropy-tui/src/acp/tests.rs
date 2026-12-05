@@ -439,12 +439,20 @@ async fn acp_session_list_fork_resume_config_options_and_slash_commands() {
             && m["params"]["update"]["sessionUpdate"] == "user_message_chunk"
     }));
 
+    let ws_sandbox_available =
+        entropy::SandboxedShellRunner::check_available_for_mode(SandboxMode::Workspace).is_ok();
+    let expected_sandbox = if ws_sandbox_available { "workspace" } else { "off" };
+
     // 3-5. configOptions reflect updated thought_level, sandbox, approvals, and full model list.
+    let sandbox_res = msgs.iter().find(|m| m.get("id") == Some(&json!(4))).unwrap();
+    if !ws_sandbox_available {
+        assert!(sandbox_res.get("error").is_some(), "expected error on host without OS sandbox: {sandbox_res}");
+    }
     let cfg_res = msgs.iter().find(|m| m.get("id") == Some(&json!(5))).unwrap();
     let opts = cfg_res["result"]["configOptions"].as_array().unwrap();
     let find_opt = |id: &str| opts.iter().find(|o| o["id"] == id).unwrap();
     assert_eq!(find_opt("thought_level")["currentValue"], "high");
-    assert_eq!(find_opt("sandbox")["currentValue"], "workspace");
+    assert_eq!(find_opt("sandbox")["currentValue"], expected_sandbox);
     assert_eq!(find_opt("approvals")["currentValue"], "never");
     assert_eq!(find_opt("model")["options"].as_array().unwrap().len(), 2);
 
@@ -459,10 +467,11 @@ async fn acp_session_list_fork_resume_config_options_and_slash_commands() {
                 .flatten()
         })
         .collect();
+    let expected_ctx_sandbox = format!("Sandbox: `{expected_sandbox}`");
     assert!(
         agent_texts
             .iter()
-            .any(|t| t.contains("Thinking: `high`") && t.contains("Sandbox: `workspace`")),
+            .any(|t| t.contains("Thinking: `high`") && t.contains(&expected_ctx_sandbox)),
         "expected /context output: {agent_texts:?}"
     );
     assert!(
@@ -481,7 +490,7 @@ async fn acp_session_list_fork_resume_config_options_and_slash_commands() {
     let fork_opts = fork_res["result"]["configOptions"].as_array().unwrap();
     assert_eq!(
         fork_opts.iter().find(|o| o["id"] == "sandbox").unwrap()["currentValue"],
-        "workspace"
+        expected_sandbox
     );
 
     let _ = std::fs::remove_dir_all(&root);
