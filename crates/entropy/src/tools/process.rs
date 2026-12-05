@@ -283,6 +283,10 @@ where
                 let end = i + 2 + close + 2;
                 match state {
                     QuoteState::Outside => {
+                        #[cfg(not(windows))]
+                        if ends_with_unescaped_dollar(&out) {
+                            out.push_str("\"\"");
+                        }
                         out.push_str(&shell_single_quote(&val));
                         i = end;
                     }
@@ -319,6 +323,10 @@ where
                             // Pop both `'` and `$` and emit a safe literal single-quoted value.
                             out.pop();
                             out.pop();
+                            #[cfg(not(windows))]
+                            if ends_with_unescaped_dollar(&out) {
+                                out.push_str("\"\"");
+                            }
                             out.push_str(&shell_single_quote(&val));
                             state = QuoteState::Outside;
                             quote_open_out_idx = None;
@@ -333,8 +341,13 @@ where
                         }
                     }
                     QuoteState::DoubleQuoted => {
-                        let is_sole_token = quote_open_out_idx
-                            .is_some_and(|idx| idx + 1 == out.len())
+                        #[cfg(not(windows))]
+                        let preceded_by_dollar = quote_open_out_idx
+                            .is_some_and(|idx| ends_with_unescaped_dollar(&out[..idx]));
+                        #[cfg(windows)]
+                        let preceded_by_dollar = false;
+                        let is_sole_token = !preceded_by_dollar
+                            && quote_open_out_idx.is_some_and(|idx| idx + 1 == out.len())
                             && template[end..].starts_with('"');
                         if is_sole_token {
                             out.pop();
@@ -345,7 +358,15 @@ where
                         } else {
                             #[cfg(windows)]
                             {
-                                out.push_str(&sanitize_windows_cmd_inner(&val));
+                                let mut inner = sanitize_windows_cmd_inner(&val);
+                                if template[end..].trim_start_matches('\\').starts_with('"') {
+                                    let trailing_bs =
+                                        inner.bytes().rev().take_while(|&b| b == b'\\').count();
+                                    for _ in 0..trailing_bs {
+                                        inner.push('\\');
+                                    }
+                                }
+                                out.push_str(&inner);
                             }
                             #[cfg(not(windows))]
                             {
@@ -457,6 +478,20 @@ fn interpolate_custom_command(template: &str, args: &Value) -> String {
             other => other.to_string(),
         })
     })
+}
+
+#[cfg(not(windows))]
+fn ends_with_unescaped_dollar(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.last() != Some(&b'$') {
+        return false;
+    }
+    let backslashes = bytes[..bytes.len() - 1]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    backslashes % 2 == 0
 }
 
 #[cfg(windows)]
@@ -1591,8 +1626,6 @@ pub async fn run_process_streaming(
             kill_process_group(self.0);
         }
     }
-    let mut group_guard = GroupGuard(pid);
-
     let collect = async {
         let mut head = Vec::new();
         let mut tail = VecDeque::new();
@@ -1631,6 +1664,9 @@ pub async fn run_process_streaming(
         let status = child.wait().await;
         (head, tail, total, status)
     };
+    // Declare `group_guard` AFTER `collect` so external cancellation/drop runs `GroupGuard::drop`
+    // (signaling `-pgid`) before `collect` drops and queues `child` for reaping.
+    let mut group_guard = GroupGuard(pid);
 
     let (head, mut tail, total, status) = tokio::select! {
         done = collect => {

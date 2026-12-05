@@ -961,11 +961,14 @@ impl Workspace {
             ));
         }
 
-        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-        let limit = args
-            .get("limit")
+        let offset = args
+            .get("offset")
             .and_then(Value::as_u64)
-            .map_or(MAX_READ_LINES, |l| (l as usize).clamp(1, MAX_READ_LINES));
+            .map_or(1, |v| usize::try_from(v).unwrap_or(usize::MAX).max(1));
+        let limit = args.get("limit").and_then(Value::as_u64).map_or(
+            MAX_READ_LINES,
+            |l| usize::try_from(l).unwrap_or(MAX_READ_LINES).clamp(1, MAX_READ_LINES),
+        );
         if offset > total {
             return Err(format!("{shown} has only {total} lines"));
         }
@@ -1440,8 +1443,14 @@ impl Workspace {
         })
         .await
         .map_err(|e| format!("lsp read task failed: {e}"))??;
-        let line = args.get("line").and_then(Value::as_u64).map(|n| n as u32);
-        let col = args.get("col").and_then(Value::as_u64).map(|n| n as u32);
+        let line = args
+            .get("line")
+            .and_then(Value::as_u64)
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        let col = args
+            .get("col")
+            .and_then(Value::as_u64)
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         let symbol = args.get("symbol").and_then(Value::as_str);
         let (resolved_line, resolved_col) =
             crate::lsp::resolve_symbol_position(&text, line, col, symbol)?;
@@ -1800,12 +1809,12 @@ impl Workspace {
                 } else {
                     dir_str.into_owned()
                 };
-                if clean_dir.contains(['"', '%', '\r', '\n', '\0']) {
+                if clean_dir.contains(['"', '%', '!', '\r', '\n', '\0']) {
                     return Err(format!(
                         "`cwd` `{shown}` contains characters that cannot be safely quoted for cmd.exe"
                     ));
                 }
-                format!("(cd /d \"{clean_dir}\" || exit /b 1) && ({raw_command})")
+                format!("(cd /d \"{clean_dir}\" || exit /b 1) & {raw_command}")
             }
             #[cfg(not(windows))]
             {

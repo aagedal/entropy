@@ -781,8 +781,10 @@ pub fn html_to_markdown(html: &str) -> String {
                         continue;
                     }
                     "title" => {
-                        in_title = true;
-                        title_text.clear();
+                        if !is_self_closing {
+                            in_title = true;
+                            title_text.clear();
+                        }
                         continue;
                     }
                     "h1" => {
@@ -818,20 +820,25 @@ pub fn html_to_markdown(html: &str) -> String {
                         out.push_str("- ");
                     }
                     "pre" => {
-                        push_block_break(&mut out);
-                        out.push_str("```\n");
-                        in_pre = true;
+                        if !is_self_closing {
+                            push_block_break(&mut out);
+                            out.push_str("```\n");
+                            in_pre = true;
+                        }
                     }
                     "code" if !in_pre => {
-                        in_code = true;
-                        if active_link_href.is_some() {
-                            active_link_text.push('`');
-                        } else {
-                            out.push('`');
+                        if !is_self_closing {
+                            in_code = true;
+                            if active_link_href.is_some() {
+                                active_link_text.push('`');
+                            } else {
+                                out.push('`');
+                            }
                         }
                     }
                     "a" => {
-                        if let Some(href) = extract_attr(inner, "href")
+                        if !is_self_closing
+                            && let Some(href) = extract_attr(inner, "href")
                             && (href.starts_with("http://")
                                 || href.starts_with("https://")
                                 || href.starts_with('/'))
@@ -1246,5 +1253,15 @@ mod tests {
         assert!(!out.contains('\x1b'), "ANSI escape leaked: {out:?}");
         assert!(!out.contains('\u{202E}'), "bidi override leaked: {out:?}");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn html_to_markdown_ignores_self_closing_title_pre_code_and_anchor() {
+        let md = html_to_markdown(
+            "<html><head><title/></head><body><h2>Docs</h2><pre/><code/><a href=\"https://example.com\"/><p>Hello</p></body></html>",
+        );
+        assert!(md.contains("## Docs"), "heading lost to self-closing <title/>: {md:?}");
+        assert!(md.contains("Hello"), "body lost to self-closing tags: {md:?}");
+        assert!(!md.contains("```"), "self-closing <pre/> opened unclosed fence: {md:?}");
     }
 }

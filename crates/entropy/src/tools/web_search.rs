@@ -383,7 +383,7 @@ async fn search_searxng(
         .unwrap_or("http://127.0.0.1:8080")
         .trim_end_matches('/');
     let mut url = reqwest::Url::parse(&format!("{base}/search"))
-        .map_err(|e| format!("invalid SearXNG URL `{base}`: {e}"))?;
+        .map_err(|e| format!("invalid SearXNG URL: {e}"))?;
     url.query_pairs_mut()
         .append_pair("q", query)
         .append_pair("format", "json");
@@ -396,7 +396,13 @@ async fn search_searxng(
         req = req.bearer_auth(key);
     }
     let resp = tokio::select! {
-        r = req.send() => r.map_err(|e| format!("SearXNG request failed: {e}"))?,
+        r = req.send() => r.map_err(|e| {
+            format!(
+                "SearXNG request failed for {}: {}",
+                redact_url_userinfo(&url),
+                e.without_url()
+            )
+        })?,
         _ = wait_cancelled(cancel) => return Err("cancelled".into()),
     };
     let status = resp.status();
@@ -424,7 +430,7 @@ async fn search_firecrawl(
         .unwrap_or("http://127.0.0.1:3002")
         .trim_end_matches('/');
     let url = reqwest::Url::parse(&format!("{base}/v2/search"))
-        .map_err(|e| format!("invalid Firecrawl URL `{base}`: {e}"))?;
+        .map_err(|e| format!("invalid Firecrawl URL: {e}"))?;
     // Self-hosted local Firecrawl allows configured local/LAN hosts; redirects are disabled.
     let client = build_pinned_client(&url, true, cancel).await?;
     let mut req = client
@@ -438,7 +444,13 @@ async fn search_firecrawl(
         req = req.bearer_auth(key);
     }
     let resp = tokio::select! {
-        r = req.send() => r.map_err(|e| format!("Firecrawl search request failed: {e}"))?,
+        r = req.send() => r.map_err(|e| {
+            format!(
+                "Firecrawl search request failed for {}: {}",
+                redact_url_userinfo(&url),
+                e.without_url()
+            )
+        })?,
         _ = wait_cancelled(cancel) => return Err("cancelled".into()),
     };
     let status = resp.status();
@@ -446,7 +458,12 @@ async fn search_firecrawl(
     if !status.is_success() {
         let detail = serde_json::from_slice::<Value>(&bytes)
             .ok()
-            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(Value::as_str)
+                    .map(|s| sanitize_inline(s, 300))
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
         return Err(format!("Firecrawl search failed ({detail})"));
     }
@@ -641,7 +658,8 @@ async fn search_kagi(
                 v.pointer("/error/0/msg")
                     .or_else(|| v.get("message"))
                     .and_then(Value::as_str)
-                    .map(str::to_string)
+                    .map(|s| sanitize_inline(s, 300))
+                    .filter(|s| !s.is_empty())
             })
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
         return Err(format!("Kagi search failed ({detail})"));
@@ -667,12 +685,24 @@ pub(crate) fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<Searc
         let Some(pos) = rest.find("result__a") else {
             break;
         };
-        let tag_start = rest[..pos].rfind('<').unwrap_or(pos);
+        let Some(tag_start) = rest[..pos].rfind('<') else {
+            rest = &rest[pos + "result__a".len()..];
+            continue;
+        };
         let after_start = &rest[tag_start..];
         let Some(open_end) = after_start.find('>') else {
             break;
         };
         let open_tag = &after_start[..open_end];
+        let is_anchor_open = pos < tag_start + open_end
+            && open_tag.len() >= 3
+            && open_tag.as_bytes()[0] == b'<'
+            && open_tag.as_bytes()[1].eq_ignore_ascii_case(&b'a')
+            && open_tag.as_bytes()[2].is_ascii_whitespace();
+        if !is_anchor_open {
+            rest = &rest[pos + "result__a".len()..];
+            continue;
+        }
         let after_open = &after_start[open_end + 1..];
         let Some(close_a) = after_open.find("</a>") else {
             rest = after_open;
@@ -1196,5 +1226,68 @@ mod tests {
             decode_ddg_redirect("https://evilduckduckgo.com/l/?uddg=https%3A%2F%2Ftarget.example"),
             "https://evilduckduckgo.com/l/?uddg=https%3A%2F%2Ftarget.example"
         );
+
+        // `result__a` inside `<style>` must not swallow the following real `<a class="result__a">` hit.
+        let html_with_style = r#"<style>.result__a { color: blue; }</style>
+<a class="result__a" href="https://example.com/1">First Result</a>
+<a class="result__snippet">Snippet 1</a>"#;
+        let style_hits = parse_duckduckgo_html(html_with_style, 5);
+        assert_eq!(style_hits.len(), 1, "{style_hits:?}");
+        assert_eq!(style_hits[0].title, "First Result");
+        assert_eq!(style_hits[0].url, "https://example.com/1");
+    }
+
+    #[tokio::test]
+    async fn search_error_paths_sanitize_upstream_body_and_redact_userinfo() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "error": format!("\x1b[31mspoof\u{202E}{}", "A".repeat(4000))
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let provider = WebSearchProvider::for_test(
+            WebSearchProviderKind::Firecrawl,
+            format!("http://{addr}"),
+            None,
+        );
+        let out = provider
+            .run("web_search", r#"{"query":"test"}"#, watch::channel(false).1, None)
+            .await;
+        assert!(out.starts_with("Error:"), "{out}");
+        assert!(!out.contains('\x1b'), "ANSI escape leaked in search error: {out:?}");
+        assert!(!out.contains('\u{202E}'), "bidi leaked in search error: {out:?}");
+        assert!(out.len() < 450, "unbounded error body leaked: len={}", out.len());
+        server.await.unwrap();
+
+        // Embedded Basic Auth credentials must never leak on connection error.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let bad_searxng = WebSearchProvider::for_test(
+            WebSearchProviderKind::Searxng,
+            format!("http://admin:supersecret@{closed_addr}"),
+            None,
+        );
+        let err_out = bad_searxng
+            .run("web_search", r#"{"query":"test"}"#, watch::channel(false).1, None)
+            .await;
+        assert!(err_out.starts_with("Error:"), "{err_out}");
+        assert!(!err_out.contains("supersecret"), "credential leaked: {err_out}");
     }
 }
