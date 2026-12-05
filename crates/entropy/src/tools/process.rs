@@ -865,15 +865,18 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
         || key.starts_with("CARGO_")
         || key.starts_with("RUSTC")
         || key.starts_with("RUSTUP_")
+        || key.starts_with("RUST_")
         || key.starts_with("GIT_")
         || key.starts_with("PYTHON")
         || key.starts_with("PYTEST_")
         || key.starts_with("GO")
         || key.starts_with("NPM_CONFIG_")
         || key.starts_with("PERL5")
+        || key.starts_with("PERL_")
         || key.starts_with("RUBY")
         || key.starts_with("NODE_")
         || key.starts_with("SSL_")
+        || key.starts_with("AWS_")
         || key.ends_with("_PROXY")
         || key.ends_with("_proxy")
         || key.ends_with("_CA_BUNDLE")
@@ -921,6 +924,25 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
             | "VISUAL"
             | "CC"
             | "CXX"
+            | "RUSTFLAGS"
+            | "RUSTDOCFLAGS"
+            | "MAKEFLAGS"
+            | "GNUMAKEFLAGS"
+            | "JAVA_TOOL_OPTIONS"
+            | "_JAVA_OPTIONS"
+            | "JDK_JAVA_OPTIONS"
+            | "MAVEN_OPTS"
+            | "GRADLE_OPTS"
+            | "PERLLIB"
+            | "OPENSSL_CONF"
+            | "CURL_HOME"
+            | "WGETRC"
+            | "NETRC"
+            | "LESSOPEN"
+            | "LESSCLOSE"
+            | "MANPAGER"
+            | "BROWSER"
+            | "AWKPATH"
             | "DEBIAN_FRONTEND"
             | "PIP_NO_INPUT"
             | "CI"
