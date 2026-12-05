@@ -219,7 +219,7 @@ fn probe_host_memory_uncached() -> Option<HostMemorySnapshot> {
 
 #[cfg(target_os = "macos")]
 fn probe_host_memory_uncached() -> Option<HostMemorySnapshot> {
-    let total_out = std::process::Command::new("sysctl")
+    let total_out = std::process::Command::new("/usr/sbin/sysctl")
         .args(["-n", "hw.memsize"])
         .output()
         .ok()?;
@@ -227,7 +227,7 @@ fn probe_host_memory_uncached() -> Option<HostMemorySnapshot> {
         .trim()
         .parse()
         .ok()?;
-    let vm_out = std::process::Command::new("vm_stat").output().ok()?;
+    let vm_out = std::process::Command::new("/usr/bin/vm_stat").output().ok()?;
     let vm_text = String::from_utf8_lossy(&vm_out.stdout);
     let available_bytes = parse_macos_vm_stat(&vm_text)?;
     Some(HostMemorySnapshot {

@@ -824,7 +824,9 @@ pub fn build_macos_seatbelt_profile_with_extras(
     let mut rules = String::from(
         "(version 1)\n\
          (deny default)\n\
-         (allow process*)\n\
+         (allow process-fork)\n\
+         (allow process-exec*)\n\
+         (allow process-info* (target same-sandbox))\n\
          (allow signal (target same-sandbox))\n\
          (allow sysctl-read)\n\
          (allow mach-lookup\n\
@@ -1051,7 +1053,10 @@ pub fn build_linux_landlock_policy(
     // Standard system prefixes needed for shells, compilers, shared libraries, and DNS/certs.
     // Omit blanket `/run` (D-Bus/Docker/SSH sockets) and blanket `/proc` (which exposes
     // `/proc/$PPID/environ` and other host processes' environments when running without a PID
-    // namespace), granting only `/proc/self` and read-only system info procfs files instead.
+    // namespace), granting only read-only system info procfs files and the shell's `/proc/self`.
+    // Note: Landlock `PATH_BENEATH` rules bind to the resolved inode at `open()` time, so
+    // `/proc/self` covers only the direct shell PID (not grandchildren); Bubblewrap (`bwrap`)
+    // with `--unshare-pid` is preferred on Linux for full per-process `/proc` support.
     for sys_dir in [
         "/usr",
         "/bin",
@@ -1061,7 +1066,6 @@ pub fn build_linux_landlock_policy(
         "/lib32",
         "/etc",
         "/proc/self",
-        "/proc/thread-self",
         "/proc/cpuinfo",
         "/proc/meminfo",
         "/proc/stat",
@@ -1069,7 +1073,6 @@ pub fn build_linux_landlock_policy(
         "/proc/loadavg",
         "/proc/version",
         "/proc/filesystems",
-        "/proc/mounts",
         "/proc/sys/kernel",
         "/sys",
         "/dev",
@@ -2077,5 +2080,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_seatbelt_scopes_process_info_to_same_sandbox() {
+        let profile = build_macos_seatbelt_profile(
+            Path::new("/tmp/entropy-sb-proc-test"),
+            Some(Path::new("/Users/tester")),
+            Path::new("/tmp/entropy-sb-proc-tmp"),
+            false,
+        );
+        assert!(
+            !profile.contains("(allow process*)"),
+            "seatbelt profile must not emit blanket `(allow process*)`: {profile}"
+        );
+        assert!(profile.contains("(allow process-fork)"));
+        assert!(profile.contains("(allow process-exec*)"));
+        assert!(profile.contains("(allow process-info* (target same-sandbox))"));
     }
 }
