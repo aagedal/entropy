@@ -61,7 +61,7 @@ use commands::{
     try_handle_acp_slash_command,
 };
 use host::{AcpHostFileSystem, AcpTerminalRunner};
-use sink::{AcpEventSink, replay_chat_history};
+use sink::{AcpEventSink, emit_plan_update, replay_chat_history};
 
 const ACP_PROTOCOL_VERSION: u32 = 1;
 
@@ -83,6 +83,7 @@ pub struct AcpConfig {
     pub start_in_plan_mode: bool,
     pub max_steps: usize,
     pub workspace_trusted: bool,
+    pub cli_overrides: crate::state::CliConfigOverrides,
 }
 
 /// Capabilities advertised by the ACP host client during `initialize`.
@@ -129,6 +130,7 @@ pub(super) struct AcpSession {
     /// Per-session `SessionManager` isolating approvals, file tracker, and background processes.
     pub(super) sessions: Arc<SessionManager>,
     pub(super) mcp_manager: Option<Arc<McpManager>>,
+    pub(super) mcp_seq: u64,
     pub(super) lsp_manager: Option<Arc<LspManager>>,
     pub(super) skills: Vec<Skill>,
     pub(super) client_caps: AcpClientCapabilities,
@@ -161,6 +163,7 @@ pub(super) enum InternalEvent {
     },
     McpReady {
         session_id: String,
+        seq: u64,
         manager: Arc<McpManager>,
     },
 }
@@ -275,9 +278,12 @@ where
                     }
                     InternalEvent::McpReady {
                         session_id,
+                        seq,
                         manager,
                     } => {
-                        if let Some(sess) = acp_sessions.get_mut(&session_id) {
+                        if let Some(sess) = acp_sessions.get_mut(&session_id)
+                            && sess.mcp_seq == seq
+                        {
                             sess.mcp_manager = Some(manager);
                         }
                     }
@@ -608,8 +614,11 @@ async fn handle_client_message(
             let config_options = session_config_options(&session);
             let skills = session.skills.clone();
             if method == "session/load" {
-                // Replay persisted transcript chunks (including tool calls) before returning per ACP spec.
+                // Replay persisted transcript chunks (including tool calls and tasks) before returning per ACP spec.
                 replay_chat_history(writer, session_id, &cwd, &session.chat.messages).await;
+                if !session.chat.tasks.is_empty() {
+                    emit_plan_update(writer, session_id, &session.chat.tasks).await;
+                }
             }
             acp_sessions.insert(session_id.to_string(), session);
             emit_available_commands(writer, session_id, &skills).await;
@@ -921,6 +930,13 @@ async fn handle_client_message(
                             .await;
                             return;
                         };
+                        if mode.is_enabled()
+                            && let Err(err) = entropy::SandboxedShellRunner::check_available_for_mode(mode)
+                        {
+                            write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, &err)
+                                .await;
+                            return;
+                        }
                         sess.sandbox = mode;
                     }
                     other => {
@@ -1222,6 +1238,7 @@ pub(super) async fn spawn_acp_turn(
                     pending_client_reqs.clone(),
                     next_client_req_id.clone(),
                     sess.transport_closed.clone(),
+                    stopped.clone(),
                     sess.client_caps.fs_read_text_file,
                     sess.client_caps.fs_write_text_file,
                 )) as Arc<dyn entropy::HostFileSystem>
@@ -1312,7 +1329,7 @@ pub(super) async fn spawn_acp_turn(
         cancel_tx,
     });
 
-    let sink = Arc::new(AcpEventSink::new(
+    let (sink, sink_flusher) = AcpEventSink::new(
         session_id.to_string(),
         sess.cwd.clone(),
         writer.clone(),
@@ -1320,7 +1337,8 @@ pub(super) async fn spawn_acp_turn(
         pending_client_reqs.clone(),
         next_client_req_id.clone(),
         cancelled.clone(),
-    ));
+    );
+    let sink = Arc::new(sink);
 
     let mut chat_clone = sess.chat.clone();
     let sid = session_id.to_string();
@@ -1367,6 +1385,10 @@ pub(super) async fn spawn_acp_turn(
             follow_up_rx,
         )
         .await;
+        // `sink` has been moved into and dropped by `run_turn`; wait for all durable ACP
+        // updates (`tool_call_update`, trailing chunks, `plan`) to flush in FIFO order before
+        // returning `session/prompt`.
+        let _ = sink_flusher.await;
         sessions_for_task.end_turn(&sid);
         if let Some(ckpt) = checkpoint.finish() {
             let mut existing = store.load_checkpoints(&project_id, &sid);
@@ -1423,10 +1445,13 @@ fn acp_mcp_server_allowed(
     bash_enabled: bool,
     sandbox: SandboxMode,
 ) -> bool {
+    if in_plan {
+        return false;
+    }
     if srv.is_http() {
         sandbox.allows_network()
     } else {
-        !in_plan && bash_enabled && !sandbox.is_enabled()
+        bash_enabled && !sandbox.is_enabled()
     }
 }
 
@@ -1463,7 +1488,19 @@ fn build_acp_session(
         let trust_store_path = WorkspaceTrustStore::default_path();
         let loaded =
             EntropyConfig::load_with_trust(Some(&cwd), trust_store_path.as_deref(), false);
-        let eff_cfg = loaded.config;
+        let mut eff_cfg = loaded.config;
+        if let Some(check) = &cfg.cli_overrides.check {
+            eff_cfg.post_edit_check = Some(check.clone());
+        }
+        if cfg.cli_overrides.web_fetch {
+            eff_cfg.web_fetch = Some(true);
+        }
+        if cfg.cli_overrides.web_search {
+            eff_cfg.web_search.enabled = Some(true);
+        }
+        if cfg.cli_overrides.persistent_shell {
+            eff_cfg.persistent_shell = Some(true);
+        }
         let eff_approvals = stricter_approval_policy(
             eff_cfg.approval_policy().unwrap_or(ApprovalPolicy::Commands),
             cfg.approvals,
@@ -1532,6 +1569,8 @@ fn build_acp_session(
             }
         }
     }
+    static ACP_MCP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mcp_seq = ACP_MCP_SEQ.fetch_add(1, Ordering::Relaxed);
     if !mcp_configs.is_empty() {
         let sid = chat.id.clone();
         let mcp_cwd = cwd.clone();
@@ -1545,6 +1584,7 @@ fn build_acp_session(
             {
                 let _ = tx.send(InternalEvent::McpReady {
                     session_id: sid,
+                    seq: mcp_seq,
                     manager: Arc::new(mgr),
                 });
             }
@@ -1575,6 +1615,7 @@ fn build_acp_session(
         capabilities: active_caps,
         sessions: Arc::new(SessionManager::new()),
         mcp_manager: None,
+        mcp_seq,
         lsp_manager,
         skills,
         client_caps,

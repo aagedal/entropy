@@ -459,6 +459,7 @@ async fn main() -> anyhow::Result<()> {
             start_in_plan_mode: cli.plan,
             max_steps,
             workspace_trusted,
+            cli_overrides,
         })
         .await;
     }
