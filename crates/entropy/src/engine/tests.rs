@@ -2121,3 +2121,144 @@ async fn run_turn_emits_notice_and_preserves_prefix_on_repetition_abort() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn contains_unparsed_tool_call_detects_leaked_calls_without_prose_false_positives() {
+    let tools = &["read", "edit", "write", "bash", "grep", "glob"];
+
+    // Unclosed / broken XML or control-token tool call leaks.
+    assert!(contains_unparsed_tool_call(
+        "<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"cargo test\"",
+        tools
+    ));
+    assert!(contains_unparsed_tool_call(
+        "<function=bash>\n<parameter=command>ls</parameter>",
+        tools
+    ));
+    assert!(contains_unparsed_tool_call(
+        "<invoke name=\"read\"><parameter name=\"path\">Cargo.toml</parameter></invoke>",
+        tools
+    ));
+    assert!(contains_unparsed_tool_call(
+        "[TOOL_CALLS] [{\"name\": \"grep\", \"arguments\": {\"pattern\": \"foo\"}}]",
+        tools
+    ));
+    assert!(contains_unparsed_tool_call(
+        "<|tool_call|>{\"name\":\"read\"}",
+        tools
+    ));
+
+    // Bare or fenced JSON tool-call envelope, including truncated JSON missing closing braces.
+    assert!(contains_unparsed_tool_call(
+        "{\"name\": \"bash\", \"arguments\": {\"command\": \"cargo test\"",
+        tools
+    ));
+    assert!(contains_unparsed_tool_call(
+        "```json\n{\"name\": \"read\", \"arguments\": {\"path\": \"src/lib.rs\"}\n```",
+        tools
+    ));
+
+    // Prose / documentation false-positive guards.
+    assert!(!contains_unparsed_tool_call(
+        "The parser extracts `<tool_call>` blocks when local servers don't parse them natively.",
+        tools
+    ));
+    assert!(!contains_unparsed_tool_call(
+        "Done! I updated `src/lib.rs` and all tests pass.",
+        tools
+    ));
+    assert!(!contains_unparsed_tool_call(
+        "{\"name\": \"unknown_tool\", \"arguments\": {\"x\": 1}}",
+        tools
+    ));
+    let long_doc = format!(
+        "{}\n```json\n{{\"name\": \"read\", \"arguments\": {{\"path\": \"a.rs\"}}}}\n```",
+        "Here is a detailed explanation of the wire protocol schema used by coding agents. ".repeat(5)
+    );
+    assert!(
+        !contains_unparsed_tool_call(&long_doc, tools),
+        "long prose tutorial containing an example JSON snippet must not trigger recovery"
+    );
+    assert!(!contains_unparsed_tool_call(
+        "<tool_call>{\"name\":\"read\"}",
+        &[]
+    ));
+}
+
+#[tokio::test]
+async fn run_turn_nudges_and_recovers_from_truncated_plain_text_tool_call() {
+    let dir = std::env::temp_dir().join(format!("entropy-malformed-tc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "hello world\n").unwrap();
+
+    // Step 1: model leaks a truncated JSON tool call (missing closing braces) as plain text.
+    let sse_leaked = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"name\\\": \\\"read\\\", \\\"arguments\\\": {\\\"path\\\": \\\"note.txt\\\"\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    // Step 2: after the corrective nudge, model invokes `read` properly.
+    let sse_call = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    // Step 3: model delivers final answer.
+    let sse_final = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"The file says hello world.\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+
+    let (url, captured) =
+        spawn_engine_mock_sse_at("/v1/chat/completions", vec![sse_leaked, sse_call, sse_final])
+            .await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages
+        .push(json!({"role": "user", "content": "Read note.txt"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let sink = Arc::new(CollectingSink::new());
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "ripple-65b", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_non_interactive(true)
+    .with_max_steps(5);
+
+    run_turn(&sessions, sink.clone(), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    assert_eq!(captured.lock().unwrap().len(), 3);
+    assert!(
+        sink.notices()
+            .iter()
+            .any(|n| n.contains("unparsed/malformed tool call")),
+        "expected malformed tool-call recovery notice, got: {:?}",
+        sink.notices()
+    );
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("The file says hello world.")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

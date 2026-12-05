@@ -1313,3 +1313,67 @@ async fn persistent_shell_runner_works_inside_bwrap_sandbox() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn noninteractive_env_defaults_apply_without_clobbering_explicit_overrides() {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.env("GIT_PAGER", "custom-pager");
+    super::apply_noninteractive_env(&mut cmd);
+
+    let envs: std::collections::HashMap<String, Option<String>> = cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|val| val.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+
+    // Explicit caller override must be preserved untouched.
+    assert_eq!(
+        envs.get("GIT_PAGER").and_then(|v| v.as_deref()),
+        Some("custom-pager")
+    );
+    // Unset host variables receive their non-interactive default.
+    for &(key, expected) in super::process::NONINTERACTIVE_SHELL_ENV_DEFAULTS {
+        if key == "GIT_PAGER" {
+            continue;
+        }
+        if std::env::var_os(key).is_none() {
+            assert_eq!(
+                envs.get(key).and_then(|v| v.as_deref()),
+                Some(expected),
+                "expected default {key}={expected}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_shell_runner_exports_noninteractive_defaults() {
+    let dir = std::env::temp_dir().join(format!("entropy-nonint-env-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let runner = LocalShellRunner::new(&dir);
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+    let out = runner
+        .run(
+            "printf '%s|%s|%s' \"$DEBIAN_FRONTEND\" \"$GIT_TERMINAL_PROMPT\" \"$PAGER\"",
+            Duration::from_secs(5),
+            cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.exit_summary, "exit code 0");
+    if std::env::var_os("DEBIAN_FRONTEND").is_none() {
+        assert!(out.output.starts_with("noninteractive|"), "got: {}", out.output);
+    }
+    if std::env::var_os("GIT_TERMINAL_PROMPT").is_none() {
+        assert!(out.output.contains("|0|"), "got: {}", out.output);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

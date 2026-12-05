@@ -1552,7 +1552,8 @@ fn responses_request_honors_reasoning_summary_and_provider_idle_timeouts() {
     assert_eq!(auto_detailed["reasoning"]["summary"], "detailed");
     assert!(auto_detailed["reasoning"].get("effort").is_none());
 
-    // Provider-aware idle timeout: 600s for cloud DeepSeek/Gemini, 180s default elsewhere.
+    // Provider-aware idle timeout: 600s for cloud DeepSeek/Gemini, 300s default elsewhere.
+    assert_eq!(DEFAULT_STREAM_IDLE_TIMEOUT, Duration::from_secs(300));
     let ds = ModelEndpoint::new("https://api.deepseek.com/v1/chat/completions", "k", "deepseek-v4-pro", 128_000);
     assert_eq!(ds.effective_idle_timeout(), Duration::from_secs(600));
     let gem = ModelEndpoint::new("https://generativelanguage.googleapis.com/v1beta", "k", "gemini-2.5-pro", 1_048_576);
@@ -1593,4 +1594,324 @@ fn repetition_detector_allows_repeated_serde_attributes_in_code_blocks_and_handl
         "unrepairable string args were double-quoted: {}",
         calls[0].arguments
     );
+}
+
+#[test]
+fn transient_status_includes_cloudflare_52x_codes() {
+    for code in [408, 429, 500, 502, 503, 504, 520, 522, 524, 529] {
+        let status = reqwest::StatusCode::from_u16(code).unwrap();
+        assert!(is_transient_status(status), "expected HTTP {code} to be transient");
+    }
+    assert!(!is_transient_status(reqwest::StatusCode::BAD_REQUEST));
+    assert!(!is_transient_status(reqwest::StatusCode::UNAUTHORIZED));
+}
+
+#[test]
+fn strip_images_from_body_works_across_all_four_wire_protocols() {
+    // 1. OpenAI Chat Completions (collapses to plain string).
+    let mut oai = json!({
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "describe this" },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==" } }
+            ]
+        }]
+    });
+    assert!(strip_images_from_body(WireProtocol::OpenAiCompletions, &mut oai));
+    let oai_content = oai["messages"][0]["content"].as_str().unwrap();
+    assert!(oai_content.contains("describe this"));
+    assert!(oai_content.contains("Image omitted"));
+    assert!(!strip_images_from_body(WireProtocol::OpenAiCompletions, &mut oai));
+
+    // 2. OpenAI Responses.
+    let mut resp = json!({
+        "input": [{
+            "role": "user",
+            "content": [{ "type": "input_image", "image_url": "data:image/png;base64,AA==" }]
+        }]
+    });
+    assert!(strip_images_from_body(WireProtocol::OpenAiResponses, &mut resp));
+    assert_eq!(resp["input"][0]["content"][0]["type"], "input_text");
+
+    // 3. Anthropic Messages.
+    let mut anth = json!({
+        "messages": [{
+            "role": "user",
+            "content": [{ "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA==" } }]
+        }]
+    });
+    assert!(strip_images_from_body(WireProtocol::AnthropicMessages, &mut anth));
+    assert_eq!(anth["messages"][0]["content"][0]["type"], "text");
+
+    // 4. Google GenAI.
+    let mut gem = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [{ "inlineData": { "mimeType": "image/png", "data": "AA==" } }]
+        }]
+    });
+    assert!(strip_images_from_body(WireProtocol::GoogleGenAi, &mut gem));
+    assert!(gem["contents"][0]["parts"][0]["text"].as_str().unwrap().contains("Image omitted"));
+}
+
+#[test]
+fn strict_max_tokens_window_clamp_parses_room_and_reconciles_thinking() {
+    let sglang_msg = "This model's maximum context length is 262144 tokens. However, you requested 262500 tokens (200000 in the messages, 62500 in the completion).";
+    assert!(is_max_tokens_window_error(sglang_msg));
+    assert_eq!(parse_strict_window_room(sglang_msg), Some(262_144 - 200_000 - 256));
+
+    let anth_msg = "input length and `max_tokens` exceed context limit: 195000 + 16384 > 200000";
+    assert!(is_max_tokens_window_error(anth_msg));
+    assert_eq!(parse_strict_window_room(anth_msg), Some(200_000 - 195_000 - 256));
+
+    // Anthropic: lowering max_tokens must also shrink thinking.budget_tokens below the new ceiling.
+    let mut anth_body = json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 16384,
+        "thinking": { "type": "enabled", "budget_tokens": 8192 },
+        "messages": []
+    });
+    assert!(clamp_reply_limit_in_body(
+        WireProtocol::AnthropicMessages,
+        &mut anth_body,
+        anth_msg
+    ));
+    let new_max = anth_body["max_tokens"].as_u64().unwrap();
+    assert_eq!(new_max, 4_744);
+    let new_budget = anth_body["thinking"]["budget_tokens"].as_u64().unwrap();
+    assert!(
+        new_budget < new_max,
+        "thinking budget ({new_budget}) must remain strictly below max_tokens ({new_max})"
+    );
+
+    // Pure prompt overflow without a reply-limit mention must not match.
+    assert!(!is_max_tokens_window_error("prompt is too long: 210000 tokens > 200000 maximum"));
+}
+
+#[tokio::test]
+async fn text_only_server_image_rejection_strips_images_and_caches_per_model() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen_clone = seen.clone();
+
+    tokio::spawn(async move {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    let cl: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + cl);
+                }
+                if let Some(tot) = expected_total
+                    && raw.len() >= tot
+                {
+                    break;
+                }
+            }
+            let body_start = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(0, |p| p + 4);
+            let parsed: Value = serde_json::from_slice(&raw[body_start..]).unwrap_or_else(|_| json!({}));
+            let has_image = parsed.to_string().contains("image_url");
+            seen_clone.lock().unwrap().push(parsed);
+
+            if has_image {
+                let err = r#"{"error":{"message":"This model is text-only and does not support image inputs"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err.len(),
+                    err
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else {
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "text-only-local",
+        32_768,
+    );
+    let client = http_client();
+    let msgs = vec![json!({
+        "role": "user",
+        "content": [
+            { "type": "text", "text": "inspect image" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw==" } }
+        ]
+    })];
+
+    // First call hits HTTP 400, strips image_url, retries, and succeeds.
+    let r1 = stream_chat_with_options(
+        &client,
+        &ep,
+        "sys",
+        &msgs,
+        &[],
+        Duration::from_millis(50),
+        StreamOptions::default(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1.content, "ok");
+
+    // Second call proactively strips image_url without an extra 400 round-trip.
+    let r2 = stream_chat_with_options(
+        &client,
+        &ep,
+        "sys",
+        &msgs,
+        &[],
+        Duration::from_millis(50),
+        StreamOptions::default(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r2.content, "ok");
+
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 3, "expected 1 rejected + 1 retried + 1 proactively stripped call");
+    assert!(calls[0].to_string().contains("image_url"));
+    assert!(!calls[1].to_string().contains("image_url"));
+    assert!(!calls[2].to_string().contains("image_url"));
+}
+
+#[tokio::test]
+async fn strict_server_max_tokens_400_clamps_and_retries_and_520_retries() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen_clone = seen.clone();
+
+    tokio::spawn(async move {
+        for idx in 0..3 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    let cl: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + cl);
+                }
+                if let Some(tot) = expected_total
+                    && raw.len() >= tot
+                {
+                    break;
+                }
+            }
+            let body_start = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(0, |p| p + 4);
+            let parsed: Value = serde_json::from_slice(&raw[body_start..]).unwrap_or_else(|_| json!({}));
+            seen_clone.lock().unwrap().push(parsed);
+
+            let resp = match idx {
+                0 => {
+                    let err = r#"{"error":{"message":"cloudflare origin error"}}"#;
+                    format!(
+                        "HTTP/1.1 520 Unknown Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err.len(),
+                        err
+                    )
+                }
+                1 => {
+                    let err = r#"{"error":{"message":"input length and max_tokens exceed context limit: 196000 + 8192 > 200000"}}"#;
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err.len(),
+                        err
+                    )
+                }
+                _ => {
+                    let ok = r#"{"content":[{"type":"text","text":"recovered"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        ok.len(),
+                        ok
+                    )
+                }
+            };
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/messages"),
+        "sk-ant-test",
+        "claude-sonnet-4-5",
+        200_000,
+    )
+    .with_wire_protocol(WireProtocol::AnthropicMessages);
+    let client = http_client();
+
+    let out = complete_text(&client, &ep, "sys", "hello", 8_192, None)
+        .await
+        .unwrap();
+    assert_eq!(out, "recovered");
+
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0]["max_tokens"], 8_192);
+    assert_eq!(calls[1]["max_tokens"], 8_192);
+    assert_eq!(calls[2]["max_tokens"], 200_000 - 196_000 - 256);
 }

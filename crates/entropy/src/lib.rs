@@ -60,8 +60,8 @@ pub use edit::{EditOutcome, EditSpec, MatchStrategy, apply_edit, apply_multi_edi
 pub use engine::{
     ApprovalPolicy, DoomLoopGuard, EventSink, HarnessEvent, MAX_STEPS, ModelEndpoint,
     SessionManager, StopReason, StreamReply, SubagentHandler, TokenUsage, ToolCall, TurnConfig,
-    TurnMetrics, compact_chat, compact_chat_with_focus, is_short_intent_without_action,
-    normalize_inline_thinking, run_turn,
+    TurnMetrics, compact_chat, compact_chat_with_focus, contains_unparsed_tool_call,
+    is_short_intent_without_action, normalize_inline_thinking, run_turn,
 };
 pub use events::{DEFAULT_EVENT_LOG_CAPACITY, EventLog, SequencedEvent};
 pub use git::{

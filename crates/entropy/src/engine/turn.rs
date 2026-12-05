@@ -19,8 +19,9 @@ use super::sse::is_truncated_tool_call;
 use super::{
     ApprovalPolicy, CONTINUE_CUT_THOUGHT, CONTINUE_TRUNCATED, CONTINUE_TRUNCATED_EMPTY, DECLINED,
     DELTA_EVERY, DoomLoopGuard, EventSink, HEADLESS_DECLINED, HarnessEvent,
-    INTENT_WITHOUT_ACTION_NUDGE, NOT_RUN, SKIPPED_STEERED, SessionManager, ToolCall, TurnConfig,
-    TurnMetrics, is_short_intent_without_action,
+    INTENT_WITHOUT_ACTION_NUDGE, MALFORMED_TOOL_CALL_NUDGE, NOT_RUN, SKIPPED_STEERED,
+    SessionManager, ToolCall, TurnConfig, TurnMetrics, contains_unparsed_tool_call,
+    is_short_intent_without_action, offered_tool_names,
 };
 
 /// Returns true when a tool call is purely read-only and never requires interactive approval,
@@ -144,6 +145,8 @@ pub async fn run_turn(
     let mut truncation_recovered = false;
     const MAX_INTENT_NUDGES: usize = 1;
     let mut intent_nudges: usize = 0;
+    const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
+    let mut malformed_tool_nudges: usize = 0;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
     let turn_started = Instant::now();
     let mut total_llm_ms: u64 = 0;
@@ -931,6 +934,31 @@ pub async fn run_turn(
                     });
                 }
             }
+            let tool_names = offered_tool_names(&tools);
+            if malformed_tool_nudges < MAX_MALFORMED_TOOL_NUDGES
+                && !tool_names.is_empty()
+                && !*stopped.borrow()
+                && !reply.is_truncated()
+                && !reply.is_repetition_aborted()
+                && !cut_thought
+                && step + 1 < effective_max_steps
+                && contains_unparsed_tool_call(&reply.content, &tool_names)
+            {
+                malformed_tool_nudges += 1;
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: "Model emitted an unparsed/malformed tool call as plain text; nudging it to invoke the tool properly…"
+                        .to_string(),
+                });
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({ "role": "user", "content": MALFORMED_TOOL_CALL_NUDGE }),
+                )?;
+                continue;
+            }
             if intent_nudges < MAX_INTENT_NUDGES
                 && !tools.is_empty()
                 && cfg.workspace.allows_actions()
@@ -959,6 +987,7 @@ pub async fn run_turn(
             if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)? > 0 {
                 truncation_recovered = false;
                 intent_nudges = 0;
+                malformed_tool_nudges = 0;
                 if next_step >= effective_max_steps
                     && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
@@ -986,6 +1015,7 @@ pub async fn run_turn(
                 append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)?;
                 truncation_recovered = false;
                 intent_nudges = 0;
+                malformed_tool_nudges = 0;
                 if next_step >= effective_max_steps
                     && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
