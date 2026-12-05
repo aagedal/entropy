@@ -2,9 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
