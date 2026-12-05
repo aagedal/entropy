@@ -95,6 +95,39 @@ impl AcpClientBridge {
             );
         }
 
+        // Guard against future cancellation via external `tokio::select!` (e.g. sub-agent
+        // wall-clock deadlines): if dropped mid-await, arm `on_cancelled_result` (by clearing `tx`)
+        // or remove the pending entry so late host responses run cleanup and the map never leaks.
+        struct PendingDropGuard<'a> {
+            bridge: &'a AcpClientBridge,
+            req_id: u64,
+            armed: bool,
+        }
+        impl Drop for PendingDropGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let mut guard = self
+                    .bridge
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get_mut(&self.req_id) {
+                    if entry.on_cancelled_result.is_some() && !self.bridge.is_closed() {
+                        entry.tx = None;
+                    } else {
+                        guard.remove(&self.req_id);
+                    }
+                }
+            }
+        }
+        let mut drop_guard = PendingDropGuard {
+            bridge: self,
+            req_id,
+            armed: true,
+        };
+
         let req = json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -102,6 +135,7 @@ impl AcpClientBridge {
             "params": params,
         });
         if !write_json_line(&self.writer, &req).await {
+            drop_guard.armed = false;
             self.pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -169,18 +203,10 @@ impl AcpClientBridge {
             _ = wait_closed => Err(ClientRpcError::Cancelled),
         };
 
-        if outcome.is_err() {
-            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get_mut(&req_id) {
-                if entry.on_cancelled_result.is_some() && !self.is_closed() {
-                    // Keep the entry armed so a late host response (e.g. `terminal/create`)
-                    // runs its cleanup hook instead of leaking a host resource.
-                    entry.tx = None;
-                } else {
-                    guard.remove(&req_id);
-                }
-            }
+        if outcome.is_ok() {
+            drop_guard.armed = false;
         }
+        // If `outcome.is_err()`, `drop_guard` handles arming `on_cancelled_result` or removal.
         outcome
     }
 }
@@ -528,6 +554,51 @@ impl CommandRunner for AcpTerminalRunner {
                 .ok_or_else(|| "ACP `terminal/create` response missing `terminalId`".to_string())?
                 .to_string();
 
+            // Guard against external future cancellation (e.g. sub-agent `tokio::select!` deadline):
+            // if dropped before explicit release, spawn a best-effort kill + release so the host
+            // terminal does not leak.
+            struct TerminalDropGuard {
+                bridge: AcpClientBridge,
+                terminal_id: Option<String>,
+            }
+            impl Drop for TerminalDropGuard {
+                fn drop(&mut self) {
+                    if let Some(tid) = self.terminal_id.take()
+                        && !self.bridge.is_closed()
+                    {
+                        let bridge = self.bridge.clone();
+                        tokio::spawn(async move {
+                            let _ = bridge
+                                .request(
+                                    "terminal/kill",
+                                    json!({
+                                        "sessionId": bridge.session_id,
+                                        "terminalId": tid,
+                                    }),
+                                    Duration::from_secs(2),
+                                    None,
+                                )
+                                .await;
+                            let _ = bridge
+                                .request(
+                                    "terminal/release",
+                                    json!({
+                                        "sessionId": bridge.session_id,
+                                        "terminalId": tid,
+                                    }),
+                                    Duration::from_secs(2),
+                                    None,
+                                )
+                                .await;
+                        });
+                    }
+                }
+            }
+            let mut term_guard = TerminalDropGuard {
+                bridge: self.bridge.clone(),
+                terminal_id: Some(terminal_id.clone()),
+            };
+
             let wait_res = self
                 .bridge
                 .request(
@@ -554,6 +625,7 @@ impl CommandRunner for AcpTerminalRunner {
                     (out, summary)
                 }
                 Err(ClientRpcError::Cancelled) => {
+                    term_guard.terminal_id = None;
                     if !self.bridge.is_closed() {
                         // Skip the 30s `terminal/output` fetch on cancellation and bound
                         // kill/release tightly so cancellation returns promptly.
@@ -568,6 +640,7 @@ impl CommandRunner for AcpTerminalRunner {
                     });
                 }
                 Err(ClientRpcError::TimedOut(_)) => {
+                    term_guard.terminal_id = None;
                     self.kill_terminal(&terminal_id).await;
                     let out = self.fetch_output(&terminal_id).await;
                     self.release_terminal(&terminal_id).await;
@@ -582,11 +655,13 @@ impl CommandRunner for AcpTerminalRunner {
                     });
                 }
                 Err(e) => {
+                    term_guard.terminal_id = None;
                     self.release_terminal(&terminal_id).await;
                     return Err(e.into_message());
                 }
             };
 
+            term_guard.terminal_id = None;
             self.release_terminal(&terminal_id).await;
             if let Some(cb) = &on_output
                 && !output.is_empty()

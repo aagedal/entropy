@@ -199,7 +199,7 @@ pub fn build_gemini_request_for_window(
         }
     }
 
-    if !contents.is_empty() && contents[0]["role"].as_str() != Some("user") {
+    if contents.first().and_then(|m| m["role"].as_str()) != Some("user") {
         contents.insert(
             0,
             json!({ "role": "user", "parts": [{ "text": "Continue." }] }),

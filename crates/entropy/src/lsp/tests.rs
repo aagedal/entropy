@@ -569,3 +569,15 @@ fn lsp_server_config_debug_redacts_env_values() {
         "//wsl.localhost/Ubuntu/repo/lib.rs"
     );
 }
+
+#[test]
+fn foreign_unc_paths_are_rejected_while_same_unc_share_is_allowed() {
+    let local_root = Path::new("/Users/dev/repo");
+    assert!(is_foreign_unc_path(Path::new(r"\\attacker\share\x.rs"), local_root));
+    assert!(is_foreign_unc_path(Path::new(r"\\?\UNC\attacker\share\x.rs"), local_root));
+    assert!(!is_foreign_unc_path(Path::new("/Users/dev/repo/src/lib.rs"), local_root));
+
+    let unc_root = Path::new(r"\\wsl.localhost\Ubuntu\repo");
+    assert!(!is_foreign_unc_path(Path::new(r"\\wsl.localhost\Ubuntu\repo\src\lib.rs"), unc_root));
+    assert!(is_foreign_unc_path(Path::new(r"\\evil.host\share\src\lib.rs"), unc_root));
+}

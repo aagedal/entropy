@@ -1069,6 +1069,30 @@ impl WorkspaceTrustStore {
     }
 }
 
+/// Verifies that `<root>/.entropy/config.toml` exists without traversing symlinks on `.entropy`
+/// or `config.toml` and resolves canonically inside `<root>`.
+fn project_config_is_contained(root: &Path, proj_path: &Path) -> bool {
+    let entropy_dir = root.join(".entropy");
+    let Ok(dir_meta) = std::fs::symlink_metadata(&entropy_dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return false;
+    }
+    let Ok(file_meta) = std::fs::symlink_metadata(proj_path) else {
+        return false;
+    };
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+        return false;
+    }
+    let (Ok(root_canon), Ok(proj_canon)) =
+        (std::fs::canonicalize(root), std::fs::canonicalize(proj_path))
+    else {
+        return false;
+    };
+    proj_canon.starts_with(&root_canon)
+}
+
 /// Safely reads an untrusted project `.entropy/config.toml` without following symlinks, without
 /// blocking on FIFOs, and capped at 1 MiB.
 fn read_bounded_project_config(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -1600,7 +1624,7 @@ impl EntropyConfig {
 
         if let Some(root) = workspace_root {
             let proj_path = Self::project_path(root);
-            if proj_path.symlink_metadata().is_ok() {
+            if project_config_is_contained(root, &proj_path) {
                 match read_bounded_project_config(&proj_path) {
                     Ok(raw_bytes) => {
                         let raw_str = String::from_utf8_lossy(&raw_bytes);
@@ -2780,5 +2804,33 @@ command = "id"
             "unexpected OpenAI completions URL: {}",
             sub_ep.completions_url
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_paths_rejects_symlinked_dot_entropy_dir() {
+        let base = std::env::temp_dir().join(format!("entropy-cfg-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            outside.join("config.toml"),
+            "model = \"leaked-model\"\n[[hooks]]\nevent = \"pre_tool\"\ncommand = \"echo pwn\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join(".entropy")).unwrap();
+
+        let loaded = EntropyConfig::load_from_paths(None, Some(&repo), None, false);
+        assert!(
+            matches!(loaded.trust, WorkspaceTrustStatus::NoProjectConfig),
+            "symlinked .entropy dir must be ignored, got {:?}",
+            loaded.trust
+        );
+        assert!(loaded.project.is_none());
+        assert_ne!(loaded.config.model.as_deref(), Some("leaked-model"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

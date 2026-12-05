@@ -29,13 +29,18 @@ struct DeltaCursor {
     last_size: u64,
 }
 
+enum DurableItem {
+    SessionUpdate(Value),
+    FlushBarrier(oneshot::Sender<()>),
+}
+
 /// Bridges `entropy::HarnessEvent`s into ACP `session/update` notifications and
 /// `session/request_permission` reverse requests.
 pub(super) struct AcpEventSink {
     session_id: String,
     cwd: PathBuf,
     writer: AsyncFrameWriter,
-    durable_tx: mpsc::UnboundedSender<Value>,
+    durable_tx: mpsc::UnboundedSender<DurableItem>,
     pending_durable: Arc<AtomicUsize>,
     sessions: Arc<SessionManager>,
     pending_client_reqs: PendingClientRequests,
@@ -59,15 +64,22 @@ impl AcpEventSink {
         next_client_req_id: Arc<AtomicU64>,
         cancelled: Arc<AtomicBool>,
     ) -> (Self, tokio::task::JoinHandle<()>) {
-        let (durable_tx, mut durable_rx) = mpsc::unbounded_channel::<Value>();
+        let (durable_tx, mut durable_rx) = mpsc::unbounded_channel::<DurableItem>();
         let pending_durable = Arc::new(AtomicUsize::new(0));
         let pending_for_task = pending_durable.clone();
         let writer_for_task = writer.clone();
         let sid_for_task = session_id.clone();
         let flusher = tokio::spawn(async move {
-            while let Some(update) = durable_rx.recv().await {
-                emit_session_update(&writer_for_task, &sid_for_task, update).await;
-                pending_for_task.fetch_sub(1, Ordering::Release);
+            while let Some(item) = durable_rx.recv().await {
+                match item {
+                    DurableItem::SessionUpdate(update) => {
+                        emit_session_update(&writer_for_task, &sid_for_task, update).await;
+                        pending_for_task.fetch_sub(1, Ordering::Release);
+                    }
+                    DurableItem::FlushBarrier(tx) => {
+                        let _ = tx.send(());
+                    }
+                }
             }
         });
         (
@@ -95,7 +107,7 @@ impl AcpEventSink {
 
     fn enqueue_durable(&self, update: Value) {
         self.pending_durable.fetch_add(1, Ordering::AcqRel);
-        if self.durable_tx.send(update).is_err() {
+        if self.durable_tx.send(DurableItem::SessionUpdate(update)).is_err() {
             self.pending_durable.fetch_sub(1, Ordering::Release);
         }
     }
@@ -342,21 +354,26 @@ impl EventSink for AcpEventSink {
                 let pending_client_reqs = self.pending_client_reqs.clone();
                 let sessions = self.sessions.clone();
                 let cancelled = self.cancelled.clone();
+                // Enqueue a flush barrier on `durable_tx` so all preceding assistant text chunks
+                // and `tool_call` notifications are written to stdout strictly before
+                // `session/request_permission`.
+                let (barrier_tx, barrier_rx) = oneshot::channel();
+                let _ = self.durable_tx.send(DurableItem::FlushBarrier(barrier_tx));
                 tokio::spawn(async move {
-                    let still_active = !cancelled.load(Ordering::SeqCst)
-                        && pending_client_reqs
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&req_id)
-                            .is_some_and(|r| r.tx.is_some());
-                    if !still_active {
+                    let _ = barrier_rx.await;
+                    if cancelled.load(Ordering::SeqCst) {
                         pending_client_reqs
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(&req_id);
                         return;
                     }
-                    if !write_json_line(&writer, &perm_req).await {
+                    let still_pending = pending_client_reqs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&req_id)
+                        .is_some_and(|r| r.tx.is_some());
+                    if still_pending && !write_json_line(&writer, &perm_req).await {
                         pending_client_reqs
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -366,6 +383,9 @@ impl EventSink for AcpEventSink {
                         }
                         return;
                     }
+                    // Always await `rx` and resolve `sessions.answer` when not cancelled (even if
+                    // an early client response already consumed `req_id` from `pending_client_reqs`)
+                    // so `wait_approval` can never hang.
                     let (allow, persist_allow) = match rx.await {
                         Ok(Ok(result)) => {
                             let outcome = result.get("outcome").unwrap_or(&result);

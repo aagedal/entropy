@@ -960,30 +960,73 @@ fn strip_inline_backticks(line: &str) -> String {
 fn split_prose_and_json_candidates(text: &str) -> (usize, Vec<String>) {
     let mut prose_chars = 0usize;
     let mut candidates: Vec<String> = Vec::new();
-    let mut in_fence = false;
+    let mut fence_marker: Option<(char, usize)> = None;
     let mut current_fence = String::new();
     let mut bare_json = String::new();
     let mut capturing_bare = false;
+    let mut bare_depth: isize = 0;
+    let mut bare_in_string = false;
+    let mut bare_escaped = false;
+
+    let update_json_balance = |line: &str, depth: &mut isize, in_str: &mut bool, esc: &mut bool| {
+        for ch in line.chars() {
+            if *esc {
+                *esc = false;
+                continue;
+            }
+            if *in_str {
+                match ch {
+                    '\\' => *esc = true,
+                    '"' => *in_str = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match ch {
+                '"' => *in_str = true,
+                '{' | '[' => *depth += 1,
+                '}' | ']' => *depth -= 1,
+                _ => {}
+            }
+        }
+    };
 
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            if in_fence {
-                in_fence = false;
-                if !current_fence.trim().is_empty() {
-                    candidates.push(std::mem::take(&mut current_fence));
+        let first_ch = trimmed.chars().next();
+        if matches!(first_ch, Some('`' | '~')) {
+            let ch = first_ch.unwrap();
+            let count = trimmed.chars().take_while(|&c| c == ch).count();
+            if count >= 3 {
+                match fence_marker {
+                    None => {
+                        if capturing_bare && !bare_json.trim().is_empty() {
+                            candidates.push(std::mem::take(&mut bare_json));
+                            capturing_bare = false;
+                            bare_depth = 0;
+                            bare_in_string = false;
+                            bare_escaped = false;
+                        }
+                        fence_marker = Some((ch, count));
+                        current_fence.clear();
+                        continue;
+                    }
+                    Some((open_ch, open_count))
+                        if open_ch == ch
+                            && count >= open_count
+                            && trimmed[count..].trim().is_empty() =>
+                    {
+                        fence_marker = None;
+                        if !current_fence.trim().is_empty() {
+                            candidates.push(std::mem::take(&mut current_fence));
+                        }
+                        continue;
+                    }
+                    _ => {}
                 }
-            } else {
-                if capturing_bare && !bare_json.trim().is_empty() {
-                    candidates.push(std::mem::take(&mut bare_json));
-                    capturing_bare = false;
-                }
-                in_fence = true;
-                current_fence.clear();
             }
-            continue;
         }
-        if in_fence {
+        if fence_marker.is_some() {
             current_fence.push_str(line);
             current_fence.push('\n');
             continue;
@@ -991,17 +1034,36 @@ fn split_prose_and_json_candidates(text: &str) -> (usize, Vec<String>) {
         if capturing_bare {
             bare_json.push_str(line);
             bare_json.push('\n');
+            update_json_balance(line, &mut bare_depth, &mut bare_in_string, &mut bare_escaped);
+            if bare_depth <= 0 && !bare_in_string {
+                candidates.push(std::mem::take(&mut bare_json));
+                capturing_bare = false;
+                bare_depth = 0;
+                bare_in_string = false;
+                bare_escaped = false;
+            }
         } else if trimmed.starts_with('{')
             || (trimmed.starts_with('[') && looks_like_json_array_start(trimmed))
         {
             capturing_bare = true;
+            bare_depth = 0;
+            bare_in_string = false;
+            bare_escaped = false;
             bare_json.push_str(line);
             bare_json.push('\n');
+            update_json_balance(line, &mut bare_depth, &mut bare_in_string, &mut bare_escaped);
+            if bare_depth <= 0 && !bare_in_string {
+                candidates.push(std::mem::take(&mut bare_json));
+                capturing_bare = false;
+                bare_depth = 0;
+                bare_in_string = false;
+                bare_escaped = false;
+            }
         } else if !trimmed.is_empty() {
             prose_chars += trimmed.chars().count();
         }
     }
-    if in_fence && !current_fence.trim().is_empty() {
+    if fence_marker.is_some() && !current_fence.trim().is_empty() {
         candidates.push(current_fence);
     }
     if capturing_bare && !bare_json.trim().is_empty() {

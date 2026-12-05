@@ -442,9 +442,11 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
     const CLOSE: &str = "</tool_call>";
 
     let fenced_ranges = find_markdown_fence_ranges(content);
-    let in_fenced_code = |byte_pos: usize| -> bool {
+    let inline_code_ranges = find_inline_code_span_ranges(content, &fenced_ranges);
+    let in_code = |byte_pos: usize| -> bool {
         fenced_ranges
             .iter()
+            .chain(inline_code_ranges.iter())
             .any(|&(s, e)| byte_pos >= s && byte_pos < e)
     };
 
@@ -454,7 +456,7 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
 
     while let Some(rel_start) = content[cursor..].find(OPEN) {
         let start = cursor + rel_start;
-        if in_fenced_code(start) {
+        if in_code(start) {
             let body_start = start + OPEN.len();
             cleaned.push_str(&content[cursor..body_start]);
             cursor = body_start;
@@ -532,6 +534,63 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
     }
     cleaned.push_str(&content[cursor..]);
     (cleaned.trim().to_string(), calls)
+}
+
+/// Finds byte ranges `[start, end)` of CommonMark inline backtick code spans (single and
+/// multi-backtick) outside of `fenced_ranges` so inline examples like
+/// `` `<tool_call>{...}</tool_call>` `` are never parsed as live tool invocations.
+fn find_inline_code_span_ranges(content: &str, fenced_ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+
+    let fence_end_at = |pos: usize| -> Option<usize> {
+        fenced_ranges
+            .iter()
+            .find(|&&(s, e)| pos >= s && pos < e)
+            .map(|&(_, e)| e)
+    };
+
+    while i < len {
+        if let Some(end) = fence_end_at(i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let open_start = i;
+        while i < len && bytes[i] == b'`' {
+            i += 1;
+        }
+        let tick_count = i - open_start;
+        let mut scan = i;
+        let mut closed = None;
+        while scan < len {
+            if fence_end_at(scan).is_some() {
+                break;
+            }
+            if bytes[scan] == b'`' {
+                let close_start = scan;
+                while scan < len && bytes[scan] == b'`' {
+                    scan += 1;
+                }
+                if scan - close_start == tick_count {
+                    closed = Some(scan);
+                    break;
+                }
+            } else {
+                scan += 1;
+            }
+        }
+        if let Some(close_end) = closed {
+            ranges.push((open_start, close_end));
+            i = close_end;
+        }
+    }
+    ranges
 }
 
 /// Returns `(start_byte, end_byte)` spans of fenced markdown code blocks (` ``` ` / `~~~`)

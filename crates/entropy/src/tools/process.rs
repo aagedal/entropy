@@ -2,9 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -93,6 +91,14 @@ pub trait CommandRunner: Send + Sync {
     /// (such as [`PersistentShellRunner`]). Used by `post_edit_check` and `verify` sub-agents so
     /// background/parallel checks run from the workspace root without racing on session `cwd`/`env`.
     fn stateless_inner(&self) -> Option<Arc<dyn CommandRunner>> {
+        None
+    }
+
+    /// Optional factory producing an equivalent runner scoped to an isolated git `worktree_root`.
+    ///
+    /// Defaults to `None` (fail closed) so external VM sandboxes and host-controlled terminal
+    /// runners (e.g. ACP `terminal/*`) are never silently downgraded or bypassed to a local shell.
+    fn for_worktree(&self, _worktree_root: &Path) -> Option<Arc<dyn CommandRunner>> {
         None
     }
 }
@@ -255,6 +261,8 @@ where
         Outside,
         #[cfg_attr(windows, allow(dead_code))]
         SingleQuoted,
+        #[cfg_attr(windows, allow(dead_code))]
+        AnsiCQuoted,
         DoubleQuoted,
     }
 
@@ -297,6 +305,29 @@ where
                             {
                                 out.push_str(&val.replace('\'', "'\\''"));
                             }
+                            quote_open_out_idx = None;
+                            i = end;
+                        }
+                    }
+                    QuoteState::AnsiCQuoted => {
+                        // Inside bash/zsh `$'...'`, backslashes are escape characters, so plain
+                        // `'\''` substitution can break out when `val` contains `\'` or ends with `\`.
+                        let is_sole_token = quote_open_out_idx
+                            .is_some_and(|idx| idx + 2 == out.len())
+                            && template[end..].starts_with('\'');
+                        if is_sole_token {
+                            // Pop both `'` and `$` and emit a safe literal single-quoted value.
+                            out.pop();
+                            out.pop();
+                            out.push_str(&shell_single_quote(&val));
+                            state = QuoteState::Outside;
+                            quote_open_out_idx = None;
+                            i = end + 1;
+                        } else {
+                            // Close `$'...'`, splice a safe single-quoted literal, and reopen `$'`.
+                            out.push('\'');
+                            out.push_str(&shell_single_quote(&val));
+                            out.push_str("$'");
                             quote_open_out_idx = None;
                             i = end;
                         }
@@ -349,6 +380,14 @@ where
                     continue;
                 }
                 #[cfg(not(windows))]
+                if ch == '$' && template[i + ch_len..].starts_with('\'') {
+                    quote_open_out_idx = Some(out.len());
+                    state = QuoteState::AnsiCQuoted;
+                    out.push_str("$'");
+                    i += ch_len + 1;
+                    continue;
+                }
+                #[cfg(not(windows))]
                 if ch == '\'' {
                     quote_open_out_idx = Some(out.len());
                     state = QuoteState::SingleQuoted;
@@ -366,6 +405,20 @@ where
                 out.push(ch);
             }
             QuoteState::SingleQuoted => {
+                if ch == '\'' {
+                    state = QuoteState::Outside;
+                    quote_open_out_idx = None;
+                }
+                out.push(ch);
+            }
+            QuoteState::AnsiCQuoted => {
+                #[cfg(not(windows))]
+                if ch == '\\' {
+                    escaped = true;
+                    out.push(ch);
+                    i += ch_len;
+                    continue;
+                }
                 if ch == '\'' {
                     state = QuoteState::Outside;
                     quote_open_out_idx = None;
@@ -422,11 +475,16 @@ fn sanitize_windows_cmd_inner(s: &str) -> String {
 pub(crate) fn shell_single_quote(s: &str) -> String {
     #[cfg(windows)]
     {
-        // Escape for `cmd.exe /S /C`: wrap in double quotes so spaces stay intact as one argv
-        // token for Win32 binaries, while neutralizing control chars, `%`/`!` env expansion,
-        // quotes, and cmd/batch separators (`&`, `|`, `<`, `>`, `^`) that `.cmd`/`.bat` shims
-        // re-parse on a second pass.
-        format!("\"{}\"", sanitize_windows_cmd_inner(s))
+        // Escape for `cmd.exe /S /C` and Win32 `CommandLineToArgvW`: wrap in double quotes so
+        // spaces stay intact as one argv token, double any trailing backslashes so they do not
+        // escape the closing `"`, and neutralize control chars, `%`/`!` env expansion, quotes,
+        // and cmd/batch separators (`&`, `|`, `<`, `>`, `^`).
+        let mut inner = sanitize_windows_cmd_inner(s);
+        let trailing_bs = inner.bytes().rev().take_while(|&b| b == b'\\').count();
+        for _ in 0..trailing_bs {
+            inner.push('\\');
+        }
+        format!("\"{inner}\"")
     }
     #[cfg(not(windows))]
     {
@@ -497,6 +555,10 @@ impl CommandRunner for LocalShellRunner {
 
     fn is_sandboxed(&self) -> bool {
         false
+    }
+
+    fn for_worktree(&self, worktree_root: &Path) -> Option<Arc<dyn CommandRunner>> {
+        Some(Arc::new(LocalShellRunner::new(worktree_root)))
     }
 
     fn run(
@@ -735,7 +797,7 @@ impl PersistentShellRunner {
                printf '__ENTROPY_ENV_OK__\\0'; \
              elif /usr/bin/awk 'BEGIN{for(k in ENVIRON){v=ENVIRON[k];if(index(v,\"\\n\")==0&&index(v,\"\\r\")==0)printf \"%s=%s\\n\",k,v}}' 2>/dev/null; then \
                printf '__ENTROPY_ENV_LINES_OK__\\n'; \
-             fi; ) > ",
+             fi; ) >| ",
         );
         script.push_str(&sf);
         script.push_str(" 2>/dev/null || true; exit $__ec; }\n");
@@ -878,6 +940,11 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
         || key.starts_with("GIT_")
         || key.starts_with("PYTHON")
         || key.starts_with("PYTEST_")
+        || key.starts_with("PIP_")
+        || key.starts_with("UV_")
+        || key.starts_with("CMAKE_")
+        || key.starts_with("PKG_CONFIG")
+        || key.starts_with("ENTROPY_")
         || key.starts_with("GO")
         || key.starts_with("NPM_CONFIG_")
         || key.starts_with("PERL5")
@@ -914,6 +981,14 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
             | "KSH_ENV"
             | "FPATH"
             | "ZDOTDIR"
+            | "NULLCMD"
+            | "READNULLCMD"
+            | "MODULE_PATH"
+            | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "GCONV_PATH"
+            | "HOSTALIASES"
+            | "LOCPATH"
             | "CDPATH"
             | "IFS"
             | "PROMPT_COMMAND"
@@ -923,16 +998,28 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
             | "GLOBIGNORE"
             | "SSH_AUTH_SOCK"
             | "DOCKER_HOST"
+            | "DOCKER_CONFIG"
+            | "GH_CONFIG_DIR"
+            | "KUBECONFIG"
+            | "GNUPGHOME"
             | "GPG_AGENT_INFO"
             | "DBUS_SESSION_BUS_ADDRESS"
             | "TMUX"
             | "SSH_ASKPASS"
+            | "SUDO_ASKPASS"
             | "RIPGREP_CONFIG_PATH"
             | "PAGER"
             | "EDITOR"
             | "VISUAL"
             | "CC"
             | "CXX"
+            | "AR"
+            | "LD"
+            | "AS"
+            | "CFLAGS"
+            | "CXXFLAGS"
+            | "CPPFLAGS"
+            | "LDFLAGS"
             | "RUSTFLAGS"
             | "RUSTDOCFLAGS"
             | "MAKEFLAGS"
@@ -953,12 +1040,7 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
             | "BROWSER"
             | "AWKPATH"
             | "DEBIAN_FRONTEND"
-            | "PIP_NO_INPUT"
             | "CI"
-            | "ENTROPY_HOOK_EVENT"
-            | "ENTROPY_TOOL_NAME"
-            | "ENTROPY_TOOL_PATH"
-            | "ENTROPY_TOOL_ARGS"
     )
 }
 
@@ -977,6 +1059,10 @@ impl CommandRunner for PersistentShellRunner {
 
     fn stateless_inner(&self) -> Option<Arc<dyn CommandRunner>> {
         Some(Arc::clone(&self.inner))
+    }
+
+    fn for_worktree(&self, worktree_root: &Path) -> Option<Arc<dyn CommandRunner>> {
+        self.inner.for_worktree(worktree_root)
     }
 
     fn run(
@@ -1480,6 +1566,9 @@ pub async fn run_process_streaming(
     mut cancel: watch::Receiver<bool>,
     on_output: Option<OutputCallback>,
 ) -> Result<CommandOutput, String> {
+    if *cancel.borrow() {
+        return Err("the user stopped the command".to_string());
+    }
     apply_noninteractive_env(&mut std_command);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut std_command, 0);

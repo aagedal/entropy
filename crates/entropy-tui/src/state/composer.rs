@@ -23,7 +23,15 @@ impl Composer {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        // Normalize CRLF/CR, expand tabs to spaces, and strip ANSI escape/control sequences so
+        // pasted logs or tabbed code never corrupt composer wrapping or write raw escapes to TTY.
+        let normalized = s
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+            .map(crate::ui::format::sanitize_terminal_text)
+            .collect::<Vec<_>>()
+            .join("\n");
         self.text.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
         self.history_idx = None;

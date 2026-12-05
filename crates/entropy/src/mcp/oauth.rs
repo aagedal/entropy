@@ -232,22 +232,15 @@ fn token_store_lock() -> &'static Mutex<()> {
 }
 
 struct TokenStoreFileLock {
-    #[cfg(unix)]
     _file: std::fs::File,
 }
 
-#[cfg(unix)]
 impl Drop for TokenStoreFileLock {
     fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd as _;
-        // SAFETY: `_file` owns a valid open file descriptor until it is dropped after `Drop::drop`.
-        unsafe {
-            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self._file.unlock();
     }
 }
 
-#[cfg(unix)]
 fn lock_path_for(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".lock");
@@ -255,47 +248,31 @@ fn lock_path_for(path: &Path) -> PathBuf {
 }
 
 fn acquire_token_store_file_lock(path: &Path) -> anyhow::Result<TokenStoreFileLock> {
-    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
     {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        use std::os::unix::io::AsRawFd as _;
-
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        #[cfg(unix)]
         {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            use std::os::unix::fs::PermissionsExt as _;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
-        let lock_path = lock_path_for(path);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .with_context(|| format!("opening token store lock {}", lock_path.display()))?;
-        loop {
-            // SAFETY: `file` owns a valid open file descriptor.
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err)
-                .with_context(|| format!("locking token store {}", lock_path.display()));
-        }
-        Ok(TokenStoreFileLock { _file: file })
     }
-    #[cfg(not(unix))]
+    let lock_path = lock_path_for(path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
     {
-        let _ = path;
-        Ok(TokenStoreFileLock {})
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
     }
+    let file = opts
+        .open(&lock_path)
+        .with_context(|| format!("opening token store lock {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking token store {}", lock_path.display()))?;
+    Ok(TokenStoreFileLock { _file: file })
 }
 
 static TOKEN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -593,6 +570,12 @@ pub(crate) async fn resolve_and_pin_oauth_client(
             bail!("DNS resolution returned no addresses for OAuth {label} host `{host}`");
         }
         for addr in &addrs {
+            if parsed.scheme() == "http" && !is_loopback_ip(addr.ip()) {
+                bail!(
+                    "refused plaintext `http://` OAuth {label} URL host `{host}` resolving to non-loopback IP `{}`",
+                    addr.ip()
+                );
+            }
             if crate::tools::is_blocked_ip(addr.ip())
                 && !(allow_loopback_http && is_loopback_ip(addr.ip()))
             {
@@ -712,13 +695,12 @@ fn issuer_matches_base(doc: &Value, auth_server_base: &str) -> bool {
     McpTokenStore::canonical_key(issuer) == McpTokenStore::canonical_key(auth_server_base)
 }
 
-/// Validates RFC 9728 protected-resource metadata `resource` matching `server_url` when present.
+/// Validates RFC 9728 §2 & §3.3 protected-resource metadata: requires `resource` to be present,
+/// non-empty, and canonically equal to `server_url`.
 fn prm_resource_matches_server(doc: &Value, server_url: &str) -> bool {
-    let Some(resource_val) = doc.get("resource").filter(|v| !v.is_null()) else {
-        return true;
-    };
-    let Some(resource) = resource_val
-        .as_str()
+    let Some(resource) = doc
+        .get("resource")
+        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
@@ -1059,13 +1041,15 @@ impl fmt::Debug for RegisteredClient {
 }
 
 /// Registers Entropy as a public native PKCE OAuth client via RFC 7591 Dynamic Client Registration.
+///
+/// Always fails closed against loopback/private SSRF targets (`allow_loopback = false`);
+/// internal flows for local loopback MCP servers use `register_oauth_client_scoped`.
 pub async fn register_oauth_client(
     _http: &reqwest::Client,
     registration_endpoint: &str,
     redirect_uri: &str,
 ) -> anyhow::Result<RegisteredClient> {
-    let allow_loopback = url_is_loopback(registration_endpoint);
-    register_oauth_client_scoped(registration_endpoint, redirect_uri, allow_loopback).await
+    register_oauth_client_scoped(registration_endpoint, redirect_uri, false).await
 }
 
 async fn register_oauth_client_scoped(
@@ -1239,11 +1223,12 @@ fn parse_token_response(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or(fallback_refresh_token);
+    const MAX_OAUTH_EXPIRES_IN_SECS: u64 = 365 * 86_400;
     let now = now_unix_secs();
     let expires_at_unix = val["expires_in"]
         .as_u64()
         .or_else(|| val["expires_in"].as_str().and_then(|s| s.parse().ok()))
-        .map(|secs| now.saturating_add(secs));
+        .map(|secs| now.saturating_add(secs.min(MAX_OAUTH_EXPIRES_IN_SECS)));
     let scopes = val["scope"]
         .as_str()
         .map(|s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
@@ -1318,67 +1303,80 @@ pub async fn load_or_refresh_stored_token_with_options(
         return Ok(None);
     }
 
-    // Hold both an in-process async mutex and a cross-process advisory lock on `<store>.refresh`
-    // (separate from `<store>.lock` used by `upsert_and_save`) across reload -> refresh -> save.
-    let _in_proc_guard = oauth_refresh_async_lock().lock().await;
-    let mut refresh_lock_base = store_path.as_os_str().to_os_string();
-    refresh_lock_base.push(".refresh");
-    let refresh_lock_path = PathBuf::from(refresh_lock_base);
-    let _file_lock = tokio::task::spawn_blocking(move || {
-        acquire_token_store_file_lock(&refresh_lock_path)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("OAuth refresh lock task failed: {e}"))??;
+    // Run the lock -> reload -> refresh -> save critical section in a detached task so
+    // cancelling an in-flight MCP tool call cannot drop a rotated single-use `refresh_token`
+    // before it is persisted to disk.
+    let http_owned = http.clone();
+    let server_url_owned = server_url.to_string();
+    let store_path_owned = store_path.to_path_buf();
+    let failed_token_owned = failed_token.map(str::to_string);
+    let existing_token = existing.access_token;
+    tokio::spawn(async move {
+        // Hold both an in-process async mutex and a cross-process advisory lock on `<store>.refresh`
+        // (separate from `<store>.lock` used by `upsert_and_save`) across reload -> refresh -> save.
+        let _in_proc_guard = oauth_refresh_async_lock().lock().await;
+        let mut refresh_lock_base = store_path_owned.as_os_str().to_os_string();
+        refresh_lock_base.push(".refresh");
+        let refresh_lock_path = PathBuf::from(refresh_lock_base);
+        let _file_lock = tokio::task::spawn_blocking(move || {
+            acquire_token_store_file_lock(&refresh_lock_path)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("OAuth refresh lock task failed: {e}"))??;
 
-    // Re-load from disk after acquiring the lock: another process/caller may have just rotated it.
-    let reload_path = store_path.to_path_buf();
-    let reload_url = server_url.to_string();
-    let latest = tokio::task::spawn_blocking(move || {
-        McpTokenStore::load(&reload_path).get(&reload_url).cloned()
-    })
-    .await
-    .unwrap_or(None);
-    let Some(latest) = latest else {
-        return Ok(None);
-    };
-    let already_refreshed_by_peer =
-        !latest.is_expired(skew_secs)
+        // Re-load from disk after acquiring the lock: another process/caller may have just rotated it.
+        let reload_path = store_path_owned.clone();
+        let reload_url = server_url_owned.clone();
+        let latest = tokio::task::spawn_blocking(move || {
+            McpTokenStore::load(&reload_path).get(&reload_url).cloned()
+        })
+        .await
+        .unwrap_or(None);
+        let Some(latest) = latest else {
+            return Ok(None);
+        };
+        let already_refreshed_by_peer = !latest.is_expired(skew_secs)
             && (!force_refresh
-                || failed_token.is_some_and(|ft| ft != latest.access_token)
-                || latest.access_token != existing.access_token);
-    if already_refreshed_by_peer {
-        return Ok(Some(latest));
-    }
-    if latest.refresh_token.is_none() {
-        return Ok(None);
-    }
+                || failed_token_owned
+                    .as_deref()
+                    .is_some_and(|ft| ft != latest.access_token)
+                || latest.access_token != existing_token);
+        if already_refreshed_by_peer {
+            return Ok(Some(latest));
+        }
+        if latest.refresh_token.is_none() {
+            return Ok(None);
+        }
 
-    let refreshed = refresh_oauth_token(http, &latest).await?;
-    let save_path = store_path.to_path_buf();
-    let save_url = server_url.to_string();
-    let save_record = refreshed.clone();
-    let save_res = tokio::task::spawn_blocking(move || {
-        McpTokenStore::upsert_and_save(&save_path, &save_url, save_record)
+        let refreshed = refresh_oauth_token(&http_owned, &latest).await?;
+        let save_path = store_path_owned.clone();
+        let save_url = server_url_owned.clone();
+        let save_record = refreshed.clone();
+        let save_res = tokio::task::spawn_blocking(move || {
+            McpTokenStore::upsert_and_save(&save_path, &save_url, save_record)
+        })
+        .await;
+        match save_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    server_url = %server_url_owned,
+                    error = %err,
+                    "failed to persist refreshed MCP OAuth token"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    server_url = %server_url_owned,
+                    error = %err,
+                    "token persistence task failed"
+                );
+            }
+        }
+        Ok(Some(refreshed))
     })
-    .await;
-    match save_res {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            tracing::warn!(
-                server_url = %server_url,
-                error = %err,
-                "failed to persist refreshed MCP OAuth token"
-            );
-        }
-        Err(err) => {
-            tracing::warn!(
-                server_url = %server_url,
-                error = %err,
-                "token persistence task failed"
-            );
-        }
-    }
-    Ok(Some(refreshed))
+    .await
+    .map_err(|e| anyhow::anyhow!("OAuth refresh task failed: {e}"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -2192,9 +2190,13 @@ mod tests {
             "https://auth.example.com"
         ));
 
-        // RFC 9728 `resource` check when present.
-        assert!(prm_resource_matches_server(
+        // RFC 9728 §2 & §3.3 requires `resource` to be present and match `server_url`.
+        assert!(!prm_resource_matches_server(
             &serde_json::json!({ "authorization_servers": ["https://auth.example.com"] }),
+            "https://mcp.example.com/mcp"
+        ));
+        assert!(!prm_resource_matches_server(
+            &serde_json::json!({ "resource": null, "authorization_servers": ["https://auth.example.com"] }),
             "https://mcp.example.com/mcp"
         ));
         assert!(prm_resource_matches_server(
@@ -2329,10 +2331,24 @@ mod tests {
             .to_string();
         assert!(err.contains("refused redirect"), "{err}");
 
-        let dcr_err = register_oauth_client(
+        // Public `register_oauth_client` must reject loopback SSRF endpoints by default.
+        let blocked_dcr = register_oauth_client(
             &http,
             &format!("http://{addr}/register"),
             "http://127.0.0.1:9999/callback",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            blocked_dcr.contains("blocked/private") || blocked_dcr.contains("insecure/unsupported"),
+            "{blocked_dcr}"
+        );
+
+        let dcr_err = register_oauth_client_scoped(
+            &format!("http://{addr}/register"),
+            "http://127.0.0.1:9999/callback",
+            true,
         )
         .await
         .unwrap_err()
@@ -2445,6 +2461,27 @@ mod tests {
             start.elapsed() < Duration::from_secs(2),
             "preconnect stalled callback listener: {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn parse_token_response_clamps_huge_expires_in_to_prevent_instant_overflow() {
+        let body = r#"{"access_token":"tok-1","expires_in":18446744073709551615}"#;
+        let rec = parse_token_response(
+            body,
+            "https://auth.example.com/token",
+            "client-1",
+            None,
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        let now = now_unix_secs();
+        let exp = rec.expires_at_unix.unwrap();
+        assert!(
+            exp <= now.saturating_add(365 * 86_400 + 60),
+            "expires_at_unix was not clamped: exp={exp}, now={now}"
         );
     }
 }

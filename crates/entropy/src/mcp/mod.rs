@@ -745,15 +745,19 @@ impl HttpMcpClient {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        const MAX_OAUTH_TTL_SECS: u64 = 365 * 86_400;
         let ttl_secs = record
             .expires_at_unix
             .map(|exp| exp.saturating_sub(now_unix).saturating_sub(OAUTH_EXPIRY_SKEW.as_secs()))
             .unwrap_or(3_600)
-            .max(1);
+            .clamp(1, MAX_OAUTH_TTL_SECS);
         let token = record.access_token;
+        let expires_at = Instant::now()
+            .checked_add(Duration::from_secs(ttl_secs))
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3_600));
         *guard = Some(CachedOAuthToken {
             access_token: token.clone(),
-            expires_at: Instant::now() + Duration::from_secs(ttl_secs),
+            expires_at,
         });
         Ok(Some(token))
     }
@@ -935,12 +939,16 @@ impl HttpMcpClient {
             "method": method,
             "params": params
         });
-        let (req, _, _) = self.build_post(&payload, false, None).await?;
+        let (req, sent_sid, _) = self.build_post(&payload, false, None).await?;
         let resp = req.send().await?;
-        if !self.stateless.load(Ordering::SeqCst)
+        if resp.status().is_success()
+            && !self.stateless.load(Ordering::SeqCst)
             && let Some(sid) = extract_session_id(resp.headers())
         {
-            *self.session_id.lock().await = Some(sid);
+            let mut guard = self.session_id.lock().await;
+            if *guard == sent_sid {
+                *guard = Some(sid);
+            }
         }
         Ok(())
     }
@@ -970,11 +978,11 @@ impl HttpMcpClient {
             .with_context(|| format!("reaching MCP server `{}` ({})", self.name, self.url))
             .map_err(HttpMcpError::Other)?;
 
-        if !self.stateless.load(Ordering::SeqCst)
-            && let Some(sid) = extract_session_id(resp.headers())
-        {
-            *self.session_id.lock().await = Some(sid);
-        }
+        let resp_sid = if !self.stateless.load(Ordering::SeqCst) {
+            extract_session_id(resp.headers())
+        } else {
+            None
+        };
 
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -1037,6 +1045,15 @@ impl HttpMcpClient {
                 self.name,
                 clip(text.trim(), 400)
             )));
+        }
+
+        // Only update `session_id` after confirming `status.is_success()`, with a CAS check so
+        // stale concurrent responses cannot clobber a freshly re-initialized session ID.
+        if let Some(sid) = resp_sid {
+            let mut guard = self.session_id.lock().await;
+            if is_init || *guard == sent_sid {
+                *guard = Some(sid);
+            }
         }
 
         let content_type = resp
@@ -1205,11 +1222,20 @@ async fn fetch_oauth_client_credentials(
         .filter(|s| !s.is_empty())
         .context("OAuth token response missing `access_token`")?
         .to_string();
-    let expires_in = parsed["expires_in"].as_u64().unwrap_or(3_600);
-    let ttl = Duration::from_secs(expires_in).saturating_sub(OAUTH_EXPIRY_SKEW);
+    const MAX_OAUTH_TTL_SECS: u64 = 365 * 86_400;
+    let expires_in = parsed["expires_in"]
+        .as_u64()
+        .unwrap_or(3_600)
+        .min(MAX_OAUTH_TTL_SECS);
+    let ttl = Duration::from_secs(expires_in)
+        .saturating_sub(OAUTH_EXPIRY_SKEW)
+        .max(Duration::from_secs(1));
+    let expires_at = Instant::now()
+        .checked_add(ttl)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(3_600));
     Ok(CachedOAuthToken {
         access_token,
-        expires_at: Instant::now() + ttl,
+        expires_at,
     })
 }
 

@@ -37,6 +37,8 @@ impl AppState {
             );
             return;
         }
+        let mut prior_sensitive_was_persisted = false;
+        let mut prior_had_sensitive = false;
         let mut proj = if path.exists() {
             let loaded = EntropyConfig::load_from_paths(
                 None,
@@ -54,6 +56,7 @@ impl AppState {
                 );
                 return;
             };
+            prior_had_sensitive = existing.split_safe_and_sensitive().has_sensitive();
             if let WorkspaceTrustStatus::Untrusted { config_sha256, .. } = &loaded.trust {
                 let matches_session_trust = matches!(
                     &self.workspace_trust,
@@ -67,6 +70,8 @@ impl AppState {
                     );
                     return;
                 }
+            } else if prior_had_sensitive {
+                prior_sensitive_was_persisted = true;
             }
             existing
         } else {
@@ -117,16 +122,24 @@ impl AppState {
 
         match proj.save_file(&path) {
             Ok(()) => {
+                let mut stayed_session_scoped = false;
                 if proj.split_safe_and_sensitive().has_sensitive()
                     && let Ok(bytes) = std::fs::read(&path)
                 {
                     let sha = config_sha256_hex(&bytes);
-                    if let Some(trust_path) = trust_store_path {
-                        let _ = WorkspaceTrustStore::trust_and_save(
-                            trust_path,
-                            &self.workspace_root,
-                            &sha,
-                        );
+                    // Only persist trust on disk when prior sensitive settings were already
+                    // persisted-trusted (or none existed before this pin). If the user chose
+                    // session-only trust (`[o]` / `--trust-workspace`), keep trust ephemeral.
+                    if !prior_had_sensitive || prior_sensitive_was_persisted {
+                        if let Some(trust_path) = trust_store_path {
+                            let _ = WorkspaceTrustStore::trust_and_save(
+                                trust_path,
+                                &self.workspace_root,
+                                &sha,
+                            );
+                        }
+                    } else {
+                        stayed_session_scoped = true;
                     }
                     self.workspace_trust = WorkspaceTrustStatus::Trusted {
                         config_path: path.clone(),
@@ -134,9 +147,14 @@ impl AppState {
                     };
                     self.pending_trust = None;
                 }
+                let suffix = if stayed_session_scoped {
+                    " (workspace trust remains session-only; run `/trust` to persist)"
+                } else {
+                    ""
+                };
                 self.push_notice(
                     format!(
-                        "Pinned project config to {} (no raw API keys written).",
+                        "Pinned project config to {} (no raw API keys written){suffix}.",
                         path.display()
                     ),
                     false,
@@ -620,17 +638,14 @@ impl AppState {
                 self.overlay = Some(Overlay::Shortcuts { scroll: 0 });
                 CommandAction::None
             }
-            "plan" => {
-                self.toggle_plan_mode();
-                CommandAction::None
-            }
+            "plan" => self.toggle_plan_mode(),
             "build" => {
                 if self.plan_mode {
-                    self.toggle_plan_mode();
+                    self.toggle_plan_mode()
                 } else {
                     self.push_notice("Already in Build mode.", false);
+                    CommandAction::None
                 }
-                CommandAction::None
             }
             "context" | "ctx" => {
                 let report = self.context_breakdown();
@@ -1020,6 +1035,7 @@ impl AppState {
                         self.sessions.file_tracker().clear();
                         self.sessions.clear_session_approvals();
                         self.notices.clear();
+                        self.queued_prompt = None;
                         self.checkpoints.clear();
                         self.redo_checkpoints.clear();
                         self.active_subagents.clear();
@@ -1145,6 +1161,7 @@ impl AppState {
                     {
                         self.push_notice(err, true);
                     } else {
+                        let changed = self.sandbox != mode;
                         self.sandbox = mode;
                         let desc = match mode {
                             SandboxMode::Off => "off (host shell)",
@@ -1152,6 +1169,9 @@ impl AppState {
                             SandboxMode::WorkspaceNet => "workspace-net (writes confined to workspace+temp, credentials hidden, network allowed)",
                         };
                         self.push_notice(format!("OS shell sandbox set to `{desc}`."), false);
+                        if changed && !self.config.mcp.is_empty() {
+                            return CommandAction::McpReconnect;
+                        }
                     }
                 } else {
                     self.push_notice(

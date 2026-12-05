@@ -143,7 +143,10 @@ pub struct PendingWorkspaceTrust {
 /// Internal events fed from background harness tasks into the TUI loop.
 #[derive(Debug)]
 pub enum TuiEvent {
-    Harness(HarnessEvent),
+    Harness {
+        turn_id: u64,
+        event: HarnessEvent,
+    },
     Subagent(SubagentEvent),
     ModelsLoaded {
         seq: u64,
@@ -217,11 +220,15 @@ pub enum TuiEvent {
 /// Bridges `entropy::EventSink` into the TUI's `mpsc::UnboundedSender<TuiEvent>`.
 pub struct TuiEventSink {
     pub tx: mpsc::UnboundedSender<TuiEvent>,
+    pub turn_id: u64,
 }
 
 impl EventSink for TuiEventSink {
     fn emit(&self, event: HarnessEvent) {
-        let _ = self.tx.send(TuiEvent::Harness(event));
+        let _ = self.tx.send(TuiEvent::Harness {
+            turn_id: self.turn_id,
+            event,
+        });
     }
 }
 
@@ -249,13 +256,14 @@ pub struct PendingApproval {
 
 impl PendingApproval {
     /// Returns a clean session-allow target for `[p]`: a command prefix (e.g. `"cargo fmt"`)
-    /// for simple `bash` calls, or the tool name for non-bash tools.
+    /// for simple `bash` calls, or the scoped tool key (`session_tool_approval_key`) for non-bash tools.
     pub fn suggested_prefix(&self) -> Option<String> {
         if self.name == "bash" {
             let cmd = entropy::extract_bash_command(&self.arguments);
             entropy::suggest_command_prefix(&cmd)
         } else {
-            Some(self.name.clone())
+            let key = entropy::session_tool_approval_key(&self.name, &self.arguments);
+            (!key.is_empty()).then_some(key)
         }
     }
 }
@@ -1059,10 +1067,19 @@ impl AppState {
             || proj.api_key.is_some()
             || proj.api_key_env.is_some()
             || !proj.profiles.is_empty();
+        let cli_targets_project_profile = pending
+            .cli_overrides
+            .profile
+            .as_deref()
+            .is_some_and(|p| proj.profiles.contains_key(p));
         let cli_locked_endpoint = pending.cli_overrides.url.is_some()
             || pending.cli_overrides.provider.is_some()
-            || pending.cli_overrides.profile.is_some();
-        let connect = if project_changes_endpoint && !cli_locked_endpoint {
+            || (pending.cli_overrides.profile.is_some() && !cli_targets_project_profile);
+        let connect = if (project_changes_endpoint && !cli_locked_endpoint)
+            || (cli_targets_project_profile
+                && pending.cli_overrides.url.is_none()
+                && pending.cli_overrides.provider.is_none())
+        {
             Some(ConnectionSpec::from_cli_and_config(
                 &merged,
                 pending.cli_overrides.profile.clone(),
@@ -1397,6 +1414,7 @@ impl AppState {
         self.live_tool_outputs.clear();
         self.turn_started_at = None;
         self.pending_approval = None;
+        self.queued_prompt = None;
         self.active_subagents.clear();
         self.subagent_order.clear();
         self.checkpoints.clear();
@@ -1911,14 +1929,16 @@ impl AppState {
     }
 
     /// Toggles read-only Plan mode (disables `edit`/`write`/`bash` tools and shrinks tool schema tokens).
-    pub fn toggle_plan_mode(&mut self) {
+    /// Returns `CommandAction::McpReconnect` when configured MCP servers should be re-filtered.
+    pub fn toggle_plan_mode(&mut self) -> CommandAction {
         if self.plan_mode && !self.build_capabilities.edits && !self.build_capabilities.bash {
             self.push_notice(
                 "Cannot switch to Build mode when both edits and bash are disabled by CLI flags (`--no-edits --no-bash`).",
                 true,
             );
-            return;
+            return CommandAction::None;
         }
+        let prev_bash = self.capabilities.bash;
         self.plan_mode = !self.plan_mode;
         if self.plan_mode {
             self.capabilities.edits = false;
@@ -1930,6 +1950,11 @@ impl AppState {
         } else {
             self.capabilities = self.build_capabilities;
             self.push_notice("Switched to Build mode (edits & commands enabled).", false);
+        }
+        if !self.config.mcp.is_empty() && prev_bash != self.capabilities.bash {
+            CommandAction::McpReconnect
+        } else {
+            CommandAction::None
         }
     }
 
@@ -1960,6 +1985,7 @@ impl AppState {
                 self.live_tool_outputs.clear();
                 self.turn_started_at = None;
                 self.pending_approval = None;
+                self.queued_prompt = None;
                 self.active_subagents.clear();
                 self.subagent_order.clear();
                 self.checkpoints.clear();

@@ -1097,6 +1097,50 @@ pub(crate) fn apply_pruning_epoch_with_calibrator(
     apply_pruning_epoch_with_observed(system, messages, tools, budget, state, calibrator, None)
 }
 
+/// Deterministically re-applies already-pruned tool output stubs from `state` onto `messages`
+/// without opening a new pruning epoch.
+pub fn reapply_existing_pruning_stubs(
+    messages: &mut [Value],
+    budget: &ContextBudget,
+    state: &PruneState,
+) -> usize {
+    if state.pruned_call_ids.is_empty() {
+        return 0;
+    }
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m["role"].as_str() == Some("tool")).then_some(i))
+        .collect();
+    let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
+    let protected_start_idx = tool_indices.get(cutoff).copied().unwrap_or(usize::MAX);
+    let mut id_counts: HashMap<String, usize> = HashMap::new();
+    for &idx in &tool_indices {
+        if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
+            *id_counts.entry(call_id.to_string()).or_insert(0) += 1;
+        }
+    }
+    let meta_by_idx = build_tool_call_meta_by_index(messages);
+    let mut total_stubbed = 0usize;
+    for &idx in &tool_indices {
+        let Some(call_id) = messages[idx]["tool_call_id"].as_str() else {
+            continue;
+        };
+        if !state.pruned_call_ids.contains(call_id) {
+            continue;
+        }
+        if idx >= protected_start_idx && id_counts.get(call_id).copied().unwrap_or(0) > 1 {
+            continue;
+        }
+        if let Some((content, _)) = tool_content_for_pruning(&messages[idx]["content"]) {
+            let stub = format_pruned_stub(meta_by_idx[idx].as_ref(), &content);
+            messages[idx]["content"] = Value::String(stub);
+            total_stubbed += 1;
+        }
+    }
+    total_stubbed
+}
+
 /// Extended variant accepting the last server-reported prompt token count so Stage 1 pruning
 /// triggers reliably before Stage 2 compaction even when actual server tokens exceed the
 /// `TokenCalibrator`-clamped heuristic.
@@ -1111,7 +1155,6 @@ pub(crate) fn apply_pruning_epoch_with_observed(
 ) -> (PruneReport, u64) {
     let adjust = |raw: u64| calibrator.map_or(raw, |c| c.adjust(raw));
     let mut call_meta: Option<Vec<Option<ToolCallMeta>>> = None;
-    let mut total_stubbed = 0usize;
 
     let tool_indices: Vec<usize> = messages
         .iter()
@@ -1119,36 +1162,9 @@ pub(crate) fn apply_pruning_epoch_with_observed(
         .filter_map(|(i, m)| (m["role"].as_str() == Some("tool")).then_some(i))
         .collect();
     let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
-    let protected_start_idx = tool_indices.get(cutoff).copied().unwrap_or(usize::MAX);
 
     // 1. Deterministically re-apply already-pruned tool outputs so the prefix never drifts.
-    //    Guard against legacy transcripts with reused `tool_call_id`s: if an ID appears more than
-    //    once across turns, never stub a newer occurrence inside the protected recent-tools tail.
-    if !state.pruned_call_ids.is_empty() {
-        let mut id_counts: HashMap<String, usize> = HashMap::new();
-        for &idx in &tool_indices {
-            if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
-                *id_counts.entry(call_id.to_string()).or_insert(0) += 1;
-            }
-        }
-        let meta_by_idx = call_meta.get_or_insert_with(|| build_tool_call_meta_by_index(messages));
-        for &idx in &tool_indices {
-            let Some(call_id) = messages[idx]["tool_call_id"].as_str() else {
-                continue;
-            };
-            if !state.pruned_call_ids.contains(call_id) {
-                continue;
-            }
-            if idx >= protected_start_idx && id_counts.get(call_id).copied().unwrap_or(0) > 1 {
-                continue;
-            }
-            if let Some((content, _)) = tool_content_for_pruning(&messages[idx]["content"]) {
-                let stub = format_pruned_stub(meta_by_idx[idx].as_ref(), &content);
-                messages[idx]["content"] = Value::String(stub);
-                total_stubbed += 1;
-            }
-        }
-    }
+    let mut total_stubbed = reapply_existing_pruning_stubs(messages, budget, state);
 
     // 2. Hysteresis check: only open a new epoch if we crossed the high-water threshold.
     let mut current_raw_tokens = estimate_request_tokens(system, messages, tools);
@@ -1267,6 +1283,10 @@ pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneSta
         let call_id = messages[idx]["tool_call_id"].as_str().map(str::to_string);
         let meta = call_meta[idx].as_ref();
         let stub = format_pruned_stub(meta, &content);
+        // Never inflate a short tool output with a longer stub during emergency pruning.
+        if !has_image && stub.len() >= content.len() {
+            continue;
+        }
         if let Some(id) = call_id {
             state.pruned_call_ids.insert(id);
         }
@@ -2428,5 +2448,38 @@ mod tests {
             receipt.contains("may have partially executed"),
             "expected Unsafe receipt for dangling apply_patch, got: {receipt}"
         );
+    }
+
+    #[test]
+    fn emergency_prune_skips_short_outputs_that_stub_would_inflate() {
+        // 255 bytes of `read` output full of `pub const` lines: `format_pruned_stub` includes
+        // key-fact lines plus wrapper text, producing a >300-byte stub that would inflate it.
+        let short_output = "\
+pub const ALPHA_VALUE: usize = 1001;
+pub const BETA_VALUE: usize = 2002;
+pub const GAMMA_VALUE: usize = 3003;
+pub const DELTA_VALUE: usize = 4004;
+pub const EPSILON_VALUE: usize = 5005;
+pub const ZETA_VALUE: usize = 6006;
+pub const ETA_VALUE: usize = 7007;
+";
+        assert!(short_output.len() >= 240);
+        let mut msgs = vec![
+            json!({"role": "user", "content": "read"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.rs\"}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"b.rs\"}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": short_output}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "recent"}),
+        ];
+        let mut state = PruneState::default();
+        let pruned = emergency_prune_tool_outputs(&mut msgs, &mut state);
+        assert_eq!(pruned, 0, "emergency prune must not inflate output into a longer stub");
+        assert_eq!(msgs[2]["content"].as_str().unwrap(), short_output);
     }
 }

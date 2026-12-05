@@ -172,6 +172,8 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
     let mut skipped_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let mut id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut next_suffix = 0usize;
     let mut sanitize_id = |raw: &str| -> String {
         if let Some(mapped) = id_map.get(raw) {
             return mapped.clone();
@@ -181,10 +183,10 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
             && raw
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        let sanitized = if valid {
+        let sanitized = if valid && used_ids.insert(raw.to_string()) {
             raw.to_string()
         } else {
-            let mut s: String = raw
+            let mut base: String = raw
                 .bytes()
                 .map(|b| {
                     if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
@@ -195,12 +197,16 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                 })
                 .take(48)
                 .collect();
-            if s.is_empty() {
-                s.push_str("tool");
+            if base.is_empty() {
+                base.push_str("tool");
             }
-            let suffix = format!("_{}", id_map.len());
-            s.push_str(&suffix);
-            s
+            loop {
+                let candidate = format!("{base}_{next_suffix}");
+                next_suffix += 1;
+                if used_ids.insert(candidate.clone()) {
+                    break candidate;
+                }
+            }
         };
         id_map.insert(raw.to_string(), sanitized.clone());
         sanitized
@@ -407,6 +413,8 @@ pub struct AnthropicStreamState {
     block_to_call: HashMap<usize, usize>,
     /// Maps Anthropic `content_block` index -> index inside `reply.reasoning_blocks` for `thinking` blocks.
     block_to_thinking: HashMap<usize, usize>,
+    /// Uncached `input_tokens` reported in `message_start` / `message_delta`.
+    base_input_tokens: u64,
     input_tokens: u64,
     output_tokens: u64,
     cached_tokens: u64,
@@ -439,6 +447,7 @@ pub fn consume_anthropic_sse(
                         .get("cache_creation_input_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
+                    state.base_input_tokens = base;
                     state.input_tokens = base.saturating_add(cache_read).saturating_add(cache_create);
                     state.cached_tokens = cache_read;
                     state.cache_write_tokens = cache_create;
@@ -576,21 +585,18 @@ pub fn consume_anthropic_sse(
                         state.output_tokens = out;
                         updated = true;
                     }
-                    let has_input_update = usage.contains_key("input_tokens")
-                        || usage.contains_key("cache_read_input_tokens")
-                        || usage.contains_key("cache_creation_input_tokens");
-                    if has_input_update {
-                        let base = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                        let cache_read = usage
-                            .get("cache_read_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(state.cached_tokens);
-                        let cache_create = usage
-                            .get("cache_creation_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(state.cache_write_tokens);
+                    let base_opt = usage.get("input_tokens").and_then(Value::as_u64);
+                    let cache_read_opt = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
+                    let cache_create_opt = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(Value::as_u64);
+                    if base_opt.is_some() || cache_read_opt.is_some() || cache_create_opt.is_some() {
+                        let base = base_opt.unwrap_or(state.base_input_tokens);
+                        let cache_read = cache_read_opt.unwrap_or(state.cached_tokens);
+                        let cache_create = cache_create_opt.unwrap_or(state.cache_write_tokens);
                         let sum = base.saturating_add(cache_read).saturating_add(cache_create);
                         if sum > 0 {
+                            state.base_input_tokens = base;
                             state.input_tokens = sum;
                             state.cached_tokens = cache_read;
                             state.cache_write_tokens = cache_create;

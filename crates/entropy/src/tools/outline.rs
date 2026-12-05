@@ -81,7 +81,16 @@ pub(super) fn heuristic_outline_after(
     let total_entries = entries.len();
     for (idx, (line_no, indent_level, summary)) in entries.into_iter().enumerate() {
         let indent = "  ".repeat(indent_level.min(3));
-        let line = format!("{indent}L{line_no} {summary}\n");
+        let mut line = format!("{indent}L{line_no} {summary}\n");
+        if out.is_empty() && line.len() > body_budget {
+            let cap = body_budget.saturating_sub(4);
+            let mut end = cap.min(line.len());
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            line.truncate(end);
+            line.push_str("…\n");
+        }
         if !out.is_empty() && out.len() + line.len() > body_budget {
             omitted = total_entries - idx;
             break;
@@ -292,7 +301,7 @@ fn outline_markdown(text: &str) -> Vec<(usize, usize, String)> {
         }
         let hashes = t.bytes().take_while(|b| *b == b'#').count();
         if (1..=3).contains(&hashes) && t.as_bytes().get(hashes) == Some(&b' ') {
-            out.push((idx + 1, hashes - 1, t.to_string()));
+            out.push((idx + 1, hashes - 1, trim_signature(t)));
         }
     }
     out

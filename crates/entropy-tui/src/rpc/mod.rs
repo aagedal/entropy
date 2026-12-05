@@ -284,34 +284,90 @@ where
     // Forward every sequenced event emitted into `event_log` to stdout (filtering high-frequency
     // deltas only when `include_deltas` is false) while tracking per-turn & session metrics.
     let mut event_rx = event_log.subscribe();
-    let event_log_weak = Arc::downgrade(&event_log);
+    let event_log_for_pump = event_log.clone();
+    let (pump_shutdown_tx, mut pump_shutdown_rx) = tokio::sync::watch::channel(false);
     let writer_for_events = writer.clone();
     let deltas_flag = include_deltas.clone();
     let metrics_state: Arc<Mutex<(String, Option<TurnMetrics>, TurnMetrics)>> =
         Arc::new(Mutex::new((chat.id.clone(), None, TurnMetrics::default())));
     let metrics_for_pump = metrics_state.clone();
-    let event_pump = tokio::spawn(async move {
+    let mut event_pump = tokio::spawn(async move {
         let mut last_sent_seq = 0u64;
         loop {
-            match event_rx.recv().await {
-                Ok(ev) => {
-                    if !emit_rpc_event(
-                        &ev,
-                        &mut last_sent_seq,
-                        &metrics_for_pump,
-                        &deltas_flag,
-                        &writer_for_events,
-                    )
-                    .await
-                    {
-                        break;
+            tokio::select! {
+                biased;
+                recv = event_rx.recv() => {
+                    match recv {
+                        Ok(ev) => {
+                            if !emit_rpc_event(
+                                &ev,
+                                &mut last_sent_seq,
+                                &metrics_for_pump,
+                                &deltas_flag,
+                                &writer_for_events,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Recover any missed durable events (Approval, State, Message, Metrics)
+                            // from the ring buffer so RPC clients never deadlock on a dropped event.
+                            for missed in event_log_for_pump.since(last_sent_seq) {
+                                if !emit_rpc_event(
+                                    &missed,
+                                    &mut last_sent_seq,
+                                    &metrics_for_pump,
+                                    &deltas_flag,
+                                    &writer_for_events,
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // Recover any missed durable events (Approval, State, Message, Metrics)
-                    // from the ring buffer so RPC clients never deadlock on a dropped event.
-                    if let Some(log) = event_log_weak.upgrade() {
-                        for missed in log.since(last_sent_seq) {
+                _ = pump_shutdown_rx.changed() => {
+                    if *pump_shutdown_rx.borrow() {
+                        // Drain any remaining buffered/lagged durable events before exiting.
+                        loop {
+                            match event_rx.try_recv() {
+                                Ok(ev) => {
+                                    if !emit_rpc_event(
+                                        &ev,
+                                        &mut last_sent_seq,
+                                        &metrics_for_pump,
+                                        &deltas_flag,
+                                        &writer_for_events,
+                                    )
+                                    .await
+                                    {
+                                        return;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                                    for missed in event_log_for_pump.since(last_sent_seq) {
+                                        if !emit_rpc_event(
+                                            &missed,
+                                            &mut last_sent_seq,
+                                            &metrics_for_pump,
+                                            &deltas_flag,
+                                            &writer_for_events,
+                                        )
+                                        .await
+                                        {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        for missed in event_log_for_pump.since(last_sent_seq) {
                             if !emit_rpc_event(
                                 &missed,
                                 &mut last_sent_seq,
@@ -324,11 +380,9 @@ where
                                 return;
                             }
                         }
-                    } else {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -1513,8 +1567,14 @@ where
         }
     }
 
+    let _ = pump_shutdown_tx.send(true);
+    if tokio::time::timeout(std::time::Duration::from_millis(200), &mut event_pump)
+        .await
+        .is_err()
+    {
+        event_pump.abort();
+    }
     drop(event_log);
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), event_pump).await;
     drop(writer);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_task).await;
     Ok(())

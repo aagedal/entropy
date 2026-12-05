@@ -262,13 +262,20 @@ pub(crate) fn handle_key_event(
                 state.at_dismissed = true;
                 state.last_esc_at = None;
             } else if let Some(queued) = state.queued_prompt.take() {
-                if state.composer.text.is_empty() {
-                    state.composer.text = queued.text;
-                    state.composer.cursor = state.composer.text.len();
+                if !queued.text.is_empty() {
+                    if state.composer.text.is_empty() {
+                        state.composer.insert_str(&queued.text);
+                    } else {
+                        let merged = format!("{}\n{}", queued.text, state.composer.text);
+                        state.composer.clear();
+                        state.composer.insert_str(&merged);
+                    }
                     state.on_composer_edited();
                 }
-                if state.pending_images.is_empty() {
-                    state.pending_images = queued.images;
+                if !queued.images.is_empty() {
+                    let mut merged_images = queued.images;
+                    merged_images.append(&mut state.pending_images);
+                    state.pending_images = merged_images;
                 }
                 state.push_notice("Cancelled queued prompt and restored draft to composer.", false);
                 state.last_esc_at = None;
@@ -308,7 +315,8 @@ pub(crate) fn handle_key_event(
             state.move_at_selection(-1);
         }
         KeyCode::BackTab => {
-            state.toggle_plan_mode();
+            let action = state.toggle_plan_mode();
+            return dispatch_action(state, action, tx);
         }
         KeyCode::PageUp => state.scroll_up(10),
         KeyCode::PageDown => state.scroll_down(10),
@@ -1272,7 +1280,11 @@ pub(crate) fn dispatch_action(
             let store = state.store.clone();
             let endpoint = state.connection.endpoint();
             let sessions = state.sessions.clone();
-            let lsp = state.lsp_manager.clone();
+            let lsp = if state.capabilities.bash && !state.sandbox.is_enabled() {
+                state.lsp_manager.clone()
+            } else {
+                None
+            };
             let profile = entropy::RuntimeProfile::detect(&endpoint);
             let sub_budget =
                 entropy::SubagentBudget::for_profile(&profile, entropy::SubagentMode::ReadOnly)

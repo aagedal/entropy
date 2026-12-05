@@ -1545,14 +1545,19 @@ fn draw_status_overlay(
                     .unwrap_or_else(|| "off".into()),
                 BOT_FG,
             ));
+            let lsp_active = state.lsp_manager.is_some()
+                && state.capabilities.bash
+                && !state.sandbox.is_enabled();
             lines.push(kv(
                 "LSP servers",
-                if state.lsp_manager.is_some() {
+                if lsp_active {
                     format!("active ({} configured)", state.config.lsp.len())
+                } else if state.lsp_manager.is_some() {
+                    "disabled (sandbox / plan / no-bash)".into()
                 } else {
                     "inactive".into()
                 },
-                if state.lsp_manager.is_some() { OK } else { MUTED },
+                if lsp_active { OK } else { MUTED },
             ));
             lines.push(kv("Custom tools", state.config.tools.len().to_string(), BOT_FG));
             lines.push(kv("Lifecycle hooks", state.config.hooks.len().to_string(), BOT_FG));

@@ -90,23 +90,19 @@ pub fn build_resume_command(
 ) -> String {
     let mut parts: Vec<String> = vec!["entropy".into()];
     if !session_id.trim().is_empty() {
-        parts.push("--session".into());
-        parts.push(shell_quote(session_id));
+        parts.push(format!("--session={}", shell_quote(session_id)));
     }
     if let Some(dir) = chats_dir {
-        parts.push("--chats-dir".into());
-        parts.push(shell_quote(&dir.to_string_lossy()));
+        parts.push(format!("--chats-dir={}", shell_quote(&dir.to_string_lossy())));
     }
     if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
-        parts.push("--profile".into());
-        parts.push(shell_quote(p));
+        parts.push(format!("--profile={}", shell_quote(p)));
     }
     if plan_mode {
         parts.push("--plan".into());
     }
     if sandbox.is_enabled() {
-        parts.push("--sandbox".into());
-        parts.push(sandbox.config_value().into());
+        parts.push(format!("--sandbox={}", sandbox.config_value()));
     }
     if persistent_shell {
         parts.push("--persistent-shell".into());
@@ -129,7 +125,39 @@ fn shell_quote(raw: &str) -> String {
         {
             raw.to_string()
         } else {
-            format!("\"{}\"", raw.replace('"', "\\\""))
+            // Escape embedded `"` and double trailing backslashes so Win32 `CommandLineToArgvW`
+            // does not treat `\"` as an escaped closing quote, and neutralize cmd/PowerShell
+            // expansion characters (`%`, `!`, `$`, `` ` ``).
+            let mut out = String::with_capacity(raw.len() + 2);
+            out.push('"');
+            let mut pending_bs = 0usize;
+            for ch in raw.chars() {
+                if ch == '\\' {
+                    pending_bs += 1;
+                    continue;
+                }
+                if ch == '"' {
+                    for _ in 0..(pending_bs * 2 + 1) {
+                        out.push('\\');
+                    }
+                    out.push('"');
+                    pending_bs = 0;
+                    continue;
+                }
+                for _ in 0..pending_bs {
+                    out.push('\\');
+                }
+                pending_bs = 0;
+                match ch {
+                    '%' | '!' | '$' | '`' | '\r' | '\n' | '\0' => out.push('_'),
+                    other => out.push(other),
+                }
+            }
+            for _ in 0..(pending_bs * 2) {
+                out.push('\\');
+            }
+            out.push('"');
+            out
         }
     }
     #[cfg(not(windows))]
@@ -172,12 +200,26 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(
             cmd,
-            "entropy --session chat-42 --profile claude --plan --sandbox workspace --persistent-shell '/Users/dev/my repo'"
+            "entropy --session=chat-42 --profile=claude --plan --sandbox=workspace --persistent-shell '/Users/dev/my repo'"
         );
         #[cfg(windows)]
         assert_eq!(
             cmd,
-            "entropy --session chat-42 --profile claude --plan --sandbox workspace --persistent-shell \"/Users/dev/my repo\""
+            "entropy --session=chat-42 --profile=claude --plan --sandbox=workspace --persistent-shell \"/Users/dev/my repo\""
         );
+
+        // Leading `-` profile and chats-dir values stay bound via `=` so clap never treats them as flags.
+        let dash_cmd = build_resume_command(
+            "chat-1",
+            Path::new("-ws"),
+            Some(Path::new("-chats")),
+            Some("-local"),
+            false,
+            SandboxMode::Off,
+            false,
+        );
+        assert!(dash_cmd.contains("--profile=-local"), "{dash_cmd}");
+        assert!(dash_cmd.contains("--chats-dir=-chats"), "{dash_cmd}");
+        assert!(dash_cmd.ends_with("-- -ws"), "{dash_cmd}");
     }
 }
