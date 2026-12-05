@@ -26,7 +26,7 @@ use crate::lsp::LspManager;
 use crate::models::is_local_url;
 use crate::sandbox::{SandboxMode, SandboxedShellRunner};
 use crate::tools::{
-    CommandRunner, LocalShellRunner, Workspace, WorkspaceFolder, clip,
+    CommandRunner, Workspace, WorkspaceFolder, clip,
     subagent_inline_output_cap,
 };
 
@@ -514,7 +514,7 @@ pub async fn run_subagent_loop_with_capabilities(
     let started_at = Instant::now();
     let max_steps = sub_budget.max_steps.max(1);
     let mut prior_messages: Vec<Value> = Vec::new();
-    let _resume_lock = if let Some(resume_id) = req.resume.as_deref() {
+    let mut _resume_lock = if let Some(resume_id) = req.resume.as_deref() {
         match acquire_subagent_resume_lock(parent_chat_id, resume_id) {
             Some(guard) => Some(guard),
             None => {
@@ -543,9 +543,21 @@ pub async fn run_subagent_loop_with_capabilities(
                 }
                 if let Some(meta) = loaded.subagent.as_mut() {
                     meta.status = Some("running".into());
-                    // Keep `meta.mode` in sync when a resumed sub-agent runs in a new mode
-                    // (e.g. promoted to `worktree`) so saved patches are never hidden.
-                    meta.mode = Some(req.mode.label().to_string());
+                    // Promote to `worktree` when resumed in worktree mode, but never demote an
+                    // existing `worktree` sub-agent (or one with a saved patch) so its patch stays
+                    // visible in `list_worktree_patches`.
+                    let has_worktree_patch = meta
+                        .patch_path
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let was_worktree = meta
+                        .mode
+                        .as_deref()
+                        .is_some_and(|m| SubagentMode::parse(m) == SubagentMode::Worktree);
+                    if req.mode == SubagentMode::Worktree || (!has_worktree_patch && !was_worktree)
+                    {
+                        meta.mode = Some(req.mode.label().to_string());
+                    }
                 }
                 loaded
                     .messages
@@ -578,6 +590,11 @@ pub async fn run_subagent_loop_with_capabilities(
         })
     };
     let child_chat_id = child_chat.as_ref().map(|c| c.id.clone());
+    if _resume_lock.is_none()
+        && let Some(cid) = child_chat_id.as_deref()
+    {
+        _resume_lock = acquire_subagent_resume_lock(parent_chat_id, cid);
+    }
 
     if let Some(obs) = observer {
         obs.on_event(SubagentEvent::Started {
@@ -671,20 +688,23 @@ pub async fn run_subagent_loop_with_capabilities(
                         return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
                     }
                 };
-                let wt_runner: Option<Arc<dyn CommandRunner>> = match caps.runner.as_ref() {
-                    Some(_) if caps.sandbox.is_enabled() => Some(Arc::new(
-                        SandboxedShellRunner::new(&wt.workspace_path, caps.sandbox)
-                            .with_extra_writable_paths(caps.sandbox_writable_paths.clone()),
-                    ) as Arc<dyn CommandRunner>),
-                    // Never downgrade an external/custom sandboxed runner (e.g. Linux VM) to an
-                    // unsandboxed host shell when `caps.sandbox` is Off — fail closed by disabling bash.
-                    Some(runner) if runner.is_sandboxed() => None,
-                    Some(_) => {
-                        Some(Arc::new(LocalShellRunner::new(&wt.workspace_path))
-                            as Arc<dyn CommandRunner>)
-                    }
-                    None => None,
-                };
+                // Delegate worktree runner construction to `caps.runner.for_worktree(...)` so
+                // external VM sandboxes and host-controlled terminal runners (e.g. ACP) fail
+                // closed (`None`) instead of silently downgrading or bypassing to a local shell.
+                let wt_runner: Option<Arc<dyn CommandRunner>> = caps
+                    .runner
+                    .as_ref()
+                    .and_then(|runner| runner.for_worktree(&wt.workspace_path))
+                    .map(|wt_r| {
+                        if caps.sandbox.is_enabled() && !wt_r.is_sandboxed() {
+                            Arc::new(
+                                SandboxedShellRunner::new(&wt.workspace_path, caps.sandbox)
+                                    .with_extra_writable_paths(caps.sandbox_writable_paths.clone()),
+                            ) as Arc<dyn CommandRunner>
+                        } else {
+                            wt_r
+                        }
+                    });
                 let wt_folders = vec![WorkspaceFolder {
                     path: wt.workspace_path.clone(),
                     writable: true,
@@ -1753,10 +1773,14 @@ async fn finalize_worktree_summary(
                 .collect();
             let safe_id = if safe_id.is_empty() { "wt".to_string() } else { safe_id };
             let seq = PATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-            // Named `entropy-out-*.txt` so the parent workspace's `read` tool can inspect it directly,
-            // and also directly applicable via `git apply <path>`.
-            let patch_path = std::env::temp_dir().join(format!(
-                "entropy-out-wt-{}-{seq}-{safe_id}.txt",
+            let patch_dir = ensure_private_worktree_patch_dir().unwrap_or_else(std::env::temp_dir);
+            let mut rand_bytes = [0u8; 8];
+            let _ = getrandom::fill(&mut rand_bytes);
+            let rand_hex = hex::encode(rand_bytes);
+            // Named `entropy-out-*.txt` inside a private `0700` per-user directory so the parent
+            // workspace's `read` tool can inspect it directly and `git apply` can apply it cleanly.
+            let patch_path = patch_dir.join(format!(
+                "entropy-out-wt-{}-{seq}-{rand_hex}-{safe_id}.txt",
                 std::process::id()
             ));
             let written = if !changes.diff.trim().is_empty() {
@@ -1961,22 +1985,94 @@ pub struct WorktreePatchInfo {
     pub exists: bool,
 }
 
+fn private_worktree_patch_dir_path() -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("entropy-patches-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("entropy-patches")
+    }
+}
+
+fn ensure_private_worktree_patch_dir() -> Option<std::path::PathBuf> {
+    let dir = private_worktree_patch_dir_path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        if let Err(e) = builder.create(&dir)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(&dir).ok()?;
+        let uid = unsafe { libc::geteuid() };
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+            return None;
+        }
+        if (meta.mode() & 0o077) != 0 {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&dir).ok()?;
+        let meta = std::fs::symlink_metadata(&dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+    }
+    std::fs::canonicalize(&dir).ok().or(Some(dir))
+}
+
 /// Returns `true` if `path` points to an Entropy-managed temp worktree patch file
-/// (`<temp_dir>/entropy-out-wt-*.txt`) and is not a symlink.
+/// (`entropy-out-wt-*.txt`) owned by the current user and not writable by group/others.
 pub fn is_worktree_patch_file(path: &std::path::Path) -> bool {
     let Ok(tmp_dir) = std::fs::canonicalize(std::env::temp_dir()) else {
         return false;
     };
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid || (meta.mode() & 0o022) != 0 {
+            return false;
+        }
     }
     let Some(parent) = path.parent() else {
         return false;
     };
     let parent_canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-    if parent_canon != tmp_dir {
+    let private_dir = private_worktree_patch_dir_path();
+    let in_private_dir = std::fs::symlink_metadata(&private_dir)
+        .ok()
+        .is_some_and(|dir_meta| {
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let uid = unsafe { libc::geteuid() };
+                if dir_meta.uid() != uid || (dir_meta.mode() & 0o022) != 0 {
+                    return false;
+                }
+            }
+            std::fs::canonicalize(&private_dir)
+                .map(|c| c == parent_canon)
+                .unwrap_or(false)
+        });
+    if parent_canon != tmp_dir && !in_private_dir {
         return false;
     }
     path.file_name()
@@ -1984,8 +2080,11 @@ pub fn is_worktree_patch_file(path: &std::path::Path) -> bool {
         .is_some_and(|name| name.starts_with("entropy-out-wt-") && name.ends_with(".txt"))
 }
 
-/// Lists all saved `worktree` sub-agent patches persisted under `parent_chat_id` (both via
-/// `SubagentMeta.patch_path` and legacy summary markers in child/parent transcripts).
+/// Lists all saved `worktree` sub-agent patches persisted under `parent_chat_id` via
+/// harness-recorded `SubagentMeta.patch_path`.
+///
+/// Deliberately ignores untrusted assistant prose and tool-output text scraping so a
+/// prompt-injected sub-agent cannot spoof a `/tmp/entropy-out-wt-*.txt` path into auto-apply.
 pub fn list_worktree_patches(
     store: &ChatStore,
     project_id: &str,
@@ -2004,18 +2103,7 @@ pub fn list_worktree_patches(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .filter(|_| child_mode.is_none_or(|m| m == SubagentMode::Worktree))
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                if child_mode != Some(SubagentMode::Worktree) {
-                    return None;
-                }
-                child
-                    .messages
-                    .iter()
-                    .rev()
-                    .filter(|m| m["role"] == "assistant")
-                    .find_map(|m| m["content"].as_str().and_then(extract_worktree_patch_path))
-            });
+            .map(std::path::PathBuf::from);
         let Some(patch_path) = patch_path.filter(|p| is_worktree_patch_file(p)) else {
             continue;
         };
@@ -2028,68 +2116,6 @@ pub fn list_worktree_patches(
                 exists: patch_path.is_file(),
                 patch_path,
             });
-        }
-    }
-
-    // Also scan parent chat `role: "tool"` messages ONLY for `subagent` calls whose mode parses as
-    // `SubagentMode::Worktree` (`"worktree"`, `"write"`, `"edit"`, `"implement"`) so legacy runs
-    // without `SubagentMeta.patch_path` work without letting read-only tools spoof a patch.
-    if let Ok(parent) = store.load(project_id, parent_chat_id) {
-        let mut worktree_call_ids = std::collections::HashSet::new();
-        for msg in &parent.messages {
-            if msg["role"] != "assistant" {
-                continue;
-            }
-            for call in msg["tool_calls"].as_array().into_iter().flatten() {
-                if call["function"]["name"].as_str() != Some("subagent") {
-                    continue;
-                }
-                let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
-                let is_worktree = serde_json::from_str::<Value>(raw_args)
-                    .ok()
-                    .and_then(|v| v.get("mode").and_then(Value::as_str).map(SubagentMode::parse))
-                    == Some(SubagentMode::Worktree);
-                if is_worktree
-                    && let Some(id) = call["id"].as_str().filter(|s| !s.is_empty())
-                {
-                    worktree_call_ids.insert(id.to_string());
-                }
-            }
-        }
-        for msg in &parent.messages {
-            if msg["role"] != "tool" {
-                continue;
-            }
-            let call_id = msg["tool_call_id"].as_str().unwrap_or("");
-            if !worktree_call_ids.is_empty() && !worktree_call_ids.contains(call_id) {
-                continue;
-            }
-            if worktree_call_ids.is_empty() {
-                continue;
-            }
-            let Some(content) = msg["content"].as_str() else {
-                continue;
-            };
-            let Some(patch_path) = extract_worktree_patch_path(content)
-                .filter(|p| is_worktree_patch_file(p))
-            else {
-                continue;
-            };
-            if seen_paths.insert(patch_path.clone()) {
-                let call_id = call_id.to_string();
-                patches.push(WorktreePatchInfo {
-                    subagent_id: call_id.clone(),
-                    child_chat_id: String::new(),
-                    title: if call_id.is_empty() {
-                        "Worktree patch".into()
-                    } else {
-                        format!("Worktree patch ({call_id})")
-                    },
-                    status: "done".into(),
-                    exists: patch_path.is_file(),
-                    patch_path,
-                });
-            }
         }
     }
 

@@ -308,6 +308,8 @@ impl LspClient {
                 }
             }
             let _dead_guard = DeadGuard(reader_shared.clone());
+            const MAX_OVERFLOW_REPLY_TASKS: usize = 16;
+            let overflow_sem = Arc::new(tokio::sync::Semaphore::new(MAX_OVERFLOW_REPLY_TASKS));
             let mut reader = BufReader::new(stdout);
             loop {
                 let dead = reader_shared.dead_notify.notified();
@@ -350,11 +352,20 @@ impl LspClient {
                             match reader_writer_tx.try_send(frame) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(frame)) => {
-                                    // Avoid blocking `reader_task` directly while still delivering
-                                    // the reply under a bounded timeout; kill the client if stalled.
+                                    // Bound overflow reply tasks so a wedged server flooding
+                                    // server-to-client requests cannot spawn unbounded tasks.
+                                    let Ok(permit) = overflow_sem.clone().try_acquire_owned()
+                                    else {
+                                        mark_client_dead(
+                                            &reader_shared,
+                                            "LSP server-to-client reply queue saturated",
+                                        );
+                                        break;
+                                    };
                                     let tx = reader_writer_tx.clone();
                                     let shared = reader_shared.clone();
                                     tokio::spawn(async move {
+                                        let _permit = permit;
                                         match tokio::time::timeout(
                                             LSP_WRITE_TIMEOUT,
                                             tx.send(frame),
@@ -729,6 +740,8 @@ impl LspClient {
 }
 
 const LSP_UNAVAILABLE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+const LSP_RAPID_CRASH_WINDOW: Duration = Duration::from_secs(30);
+const LSP_MAX_CRASH_BACKOFF_SECS: u64 = 300;
 
 /// Persistent manager of lazy-started stdio LSP servers for one workspace.
 pub struct LspManager {
@@ -740,6 +753,9 @@ pub struct LspManager {
     clients: Mutex<HashMap<String, Arc<LspClient>>>,
     spawn_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     unavailable: Mutex<HashMap<String, tokio::time::Instant>>,
+    /// Tracks `(last_spawned_at, consecutive_rapid_crashes)` per server to apply exponential
+    /// backoff if a server succeeds `initialize` and repeatedly crashes shortly afterward.
+    spawn_history: Mutex<HashMap<String, (tokio::time::Instant, u32)>>,
     path_lookup_cache: std::sync::Mutex<HashMap<String, Option<PathBuf>>>,
 }
 
@@ -770,6 +786,7 @@ impl LspManager {
             clients: Mutex::new(HashMap::new()),
             spawn_locks: Mutex::new(HashMap::new()),
             unavailable: Mutex::new(HashMap::new()),
+            spawn_history: Mutex::new(HashMap::new()),
             path_lookup_cache: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -863,6 +880,7 @@ impl LspManager {
                 .clone()
         };
         let _spawn_guard = lock.lock().await;
+        let mut evicted_dead = false;
         {
             let mut clients = self.clients.lock().await;
             if let Some(client) = clients.get(server_name).cloned() {
@@ -870,6 +888,30 @@ impl LspManager {
                     return Some(client);
                 }
                 clients.remove(server_name);
+                evicted_dead = true;
+            }
+        }
+        if evicted_dead {
+            let mut hist = self.spawn_history.lock().await;
+            let now = tokio::time::Instant::now();
+            if let Some((spawned_at, crashes)) = hist.get_mut(server_name) {
+                if now.saturating_duration_since(*spawned_at) < LSP_RAPID_CRASH_WINDOW {
+                    *crashes = crashes.saturating_add(1);
+                    let backoff_secs = (5u64 << (*crashes - 1).min(6)).min(LSP_MAX_CRASH_BACKOFF_SECS);
+                    tracing::debug!(
+                        server = server_name,
+                        crashes = *crashes,
+                        backoff_secs,
+                        "LSP server crashed shortly after initialize; backing off respawn"
+                    );
+                    self.unavailable
+                        .lock()
+                        .await
+                        .insert(server_name.to_string(), now + Duration::from_secs(backoff_secs));
+                    return None;
+                } else {
+                    *crashes = 0;
+                }
             }
         }
         if self
@@ -890,7 +932,21 @@ impl LspManager {
         {
             Ok(client) => {
                 let arc = Arc::new(client);
+                let now = tokio::time::Instant::now();
                 self.unavailable.lock().await.remove(server_name);
+                {
+                    let mut hist = self.spawn_history.lock().await;
+                    let crashes = hist
+                        .get(server_name)
+                        .map_or(0, |(prev, c)| {
+                            if now.saturating_duration_since(*prev) < LSP_RAPID_CRASH_WINDOW * 2 {
+                                *c
+                            } else {
+                                0
+                            }
+                        });
+                    hist.insert(server_name.to_string(), (now, crashes));
+                }
                 self.clients
                     .lock()
                     .await
@@ -1235,6 +1291,39 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     out
 }
 
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Returns `(server, share)` (lowercased) when `path` is a Windows UNC path (`\\server\share...`
+/// or `\\?\UNC\server\share...`).
+fn unc_server_share(path: &Path) -> Option<(String, String)> {
+    let raw = path.to_string_lossy();
+    let rest = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\"))?;
+    let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
+    let server = parts.next()?.to_ascii_lowercase();
+    let share = parts.next()?.to_ascii_lowercase();
+    Some((server, share))
+}
+
+/// Returns `true` when `path` targets a Windows UNC share that differs from `workspace_root`'s own
+/// UNC share, so we never issue blocking `canonicalize` (which triggers outbound SMB / NTLM).
+fn is_foreign_unc_path(path: &Path, workspace_root: &Path) -> bool {
+    let Some(path_unc) = unc_server_share(path) else {
+        return false;
+    };
+    unc_server_share(workspace_root).as_ref() != Some(&path_unc)
+}
+
 fn normalize_uri_key_cached(shared: &LspShared, uri: &str) -> String {
     if let Some(cached) = shared
         .uri_key_cache
@@ -1247,10 +1336,23 @@ fn normalize_uri_key_cached(shared: &LspShared, uri: &str) -> String {
     }
     let key = if let Some(p) = file_uri_to_path(uri) {
         let normalized = lexical_normalize_path(&p);
-        if normalized.starts_with(&shared.canon_workspace_root) {
+        let stripped_norm = strip_windows_verbatim_prefix(&normalized);
+        let stripped_canon = strip_windows_verbatim_prefix(&shared.canon_workspace_root);
+        let foreign_unc = is_foreign_unc_path(&normalized, &shared.canon_workspace_root);
+        // Resolve symlinks for existing non-foreign paths (cached per URI) so symlinked
+        // subdirectories inside the workspace map to the exact same canonical key as `sync_file`.
+        if !foreign_unc && let Ok(canon) = std::fs::canonicalize(&normalized) {
+            canon.to_string_lossy().into_owned()
+        } else if normalized.starts_with(&shared.canon_workspace_root) {
             normalized.to_string_lossy().into_owned()
+        } else if let Ok(rel) = stripped_norm.strip_prefix(&stripped_canon) {
+            shared
+                .canon_workspace_root
+                .join(rel)
+                .to_string_lossy()
+                .into_owned()
         } else if let Some(raw_root) = shared.raw_workspace_root.as_ref()
-            && let Ok(rel) = normalized.strip_prefix(raw_root)
+            && let Ok(rel) = stripped_norm.strip_prefix(strip_windows_verbatim_prefix(raw_root))
         {
             shared
                 .canon_workspace_root
@@ -1258,10 +1360,7 @@ fn normalize_uri_key_cached(shared: &LspShared, uri: &str) -> String {
                 .to_string_lossy()
                 .into_owned()
         } else {
-            std::fs::canonicalize(&normalized)
-                .unwrap_or(normalized)
-                .to_string_lossy()
-                .into_owned()
+            normalized.to_string_lossy().into_owned()
         }
     } else {
         uri.to_string()
@@ -1712,15 +1811,53 @@ pub fn path_to_file_uri(path: &Path) -> String {
     encoded
 }
 
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(val);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// Converts a `file://` URI back into a local [`PathBuf`], decoding `%XX` sequences.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     // Strip optional query/fragment suffixes.
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
     // Split authority and path: accept empty authority (`file:///...`), `localhost`, and on
-    // Windows UNC share authorities (`file://server/share/...` emitted by `path_to_file_uri`).
+    // Windows both 2-slash (`file://server/share/...`) and RFC 8089 4-slash
+    // (`file:////server/share/...`) UNC URIs.
     #[allow(unused_variables)]
-    let (unc_host, path_part): (Option<&str>, &str) = if rest.starts_with('/') {
+    let (unc_host, path_part): (Option<&str>, &str) = if let Some(after_two) = rest.strip_prefix("//") {
+        #[cfg(windows)]
+        {
+            let slash = after_two.find('/')?;
+            let host = &after_two[..slash];
+            if host.is_empty() {
+                return None;
+            }
+            (Some(host), &after_two[slash..])
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = after_two;
+            (None, rest)
+        }
+    } else if rest.starts_with('/') {
         (None, rest)
     } else {
         let slash = rest.find('/')?;
@@ -1741,34 +1878,22 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
             }
         }
     };
-    let bytes = path_part.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && bytes[i + 1].is_ascii_hexdigit()
-            && bytes[i + 2].is_ascii_hexdigit()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex, 16)
-        {
-            decoded.push(val);
-            i += 3;
-            continue;
-        }
-        decoded.push(bytes[i]);
-        i += 1;
-    }
-    let path_str = String::from_utf8(decoded).ok()?;
+    let path_str = percent_decode_utf8(path_part)?;
     #[cfg(windows)]
     let path_str = if let Some(host) = unc_host {
-        format!(r"\\{}{}", host, path_str.replace('/', "\\"))
+        let decoded_host = percent_decode_utf8(host)?;
+        format!(r"\\{}{}", decoded_host, path_str.replace('/', "\\"))
     } else if path_str.len() >= 3
         && path_str.as_bytes()[0] == b'/'
         && path_str.as_bytes()[1].is_ascii_alphabetic()
         && path_str.as_bytes()[2] == b':'
     {
-        path_str[1..].to_string()
+        let drive_path = path_str[1..].replace('/', "\\");
+        if drive_path.len() == 2 {
+            format!("{drive_path}\\")
+        } else {
+            drive_path
+        }
     } else {
         path_str
     };
@@ -1828,6 +1953,9 @@ fn parse_workspace_symbols(val: &Value, workspace_root: &Path) -> Vec<LspWorkspa
         let Some(path) = file_uri_to_path(uri) else {
             continue;
         };
+        if is_foreign_unc_path(&path, workspace_root) {
+            continue;
+        }
         let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if !canon.starts_with(workspace_root) {
             continue;
@@ -1985,7 +2113,11 @@ fn normalize_display_path(path: &Path) -> String {
 }
 
 fn display_rel_path_cached(canon_root: &Path, path: &Path) -> String {
-    let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon_path = if is_foreign_unc_path(path, canon_root) {
+        path.to_path_buf()
+    } else {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    };
     normalize_display_path(canon_path.strip_prefix(canon_root).unwrap_or(&canon_path))
 }
 

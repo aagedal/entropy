@@ -95,6 +95,14 @@ pub trait CommandRunner: Send + Sync {
     fn stateless_inner(&self) -> Option<Arc<dyn CommandRunner>> {
         None
     }
+
+    /// Optional factory producing an equivalent runner scoped to an isolated git `worktree_root`.
+    ///
+    /// Defaults to `None` (fail closed) so external VM sandboxes and host-controlled terminal
+    /// runners (e.g. ACP `terminal/*`) are never silently downgraded or bypassed to a local shell.
+    fn for_worktree(&self, _worktree_root: &Path) -> Option<Arc<dyn CommandRunner>> {
+        None
+    }
 }
 
 /// Pluggable provider for additional tools (e.g. MCP servers or user-defined custom tools).
@@ -549,6 +557,10 @@ impl CommandRunner for LocalShellRunner {
 
     fn is_sandboxed(&self) -> bool {
         false
+    }
+
+    fn for_worktree(&self, worktree_root: &Path) -> Option<Arc<dyn CommandRunner>> {
+        Some(Arc::new(LocalShellRunner::new(worktree_root)))
     }
 
     fn run(
@@ -1049,6 +1061,10 @@ impl CommandRunner for PersistentShellRunner {
 
     fn stateless_inner(&self) -> Option<Arc<dyn CommandRunner>> {
         Some(Arc::clone(&self.inner))
+    }
+
+    fn for_worktree(&self, worktree_root: &Path) -> Option<Arc<dyn CommandRunner>> {
+        self.inner.for_worktree(worktree_root)
     }
 
     fn run(

@@ -356,6 +356,13 @@ impl CommandRunner for SandboxedShellRunner {
         true
     }
 
+    fn for_worktree(&self, worktree_root: &Path) -> Option<std::sync::Arc<dyn CommandRunner>> {
+        Some(std::sync::Arc::new(
+            SandboxedShellRunner::new(worktree_root, self.mode)
+                .with_extra_writable_paths(self.extra_writable_paths.clone()),
+        ))
+    }
+
     fn writable_temp_dir(&self) -> Option<PathBuf> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
