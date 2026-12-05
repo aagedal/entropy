@@ -678,23 +678,31 @@ impl ModelPricing {
 }
 
 /// Returns `true` when `url` targets a local / loopback inference server (`localhost`,
-/// `127.0.0.1`, `[::1]`, `0.0.0.0`, `host.docker.internal`).
+/// `127.0.0.1`, `[::1]`, `0.0.0.0`, `host.docker.internal`, or `*.local`).
 pub fn is_local_url(url: &str) -> bool {
-    let trimmed = url.trim().to_ascii_lowercase();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(&trimmed);
-    let host_port = without_scheme.split('/').next().unwrap_or("");
-    let host = if let Some(rest) = host_port.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .or_else(|_| reqwest::Url::parse(&format!("http://{trimmed}")));
+    let Ok(parsed) = parsed else {
+        return false;
     };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
     matches!(
-        host,
-        "" | "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "host.docker.internal"
-    ) || host.ends_with(".local")
+        lower.as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0" | "host.docker.internal"
+    ) || lower.ends_with(".local")
 }
 
 /// Best-effort USD pricing lookup for common cloud API models.

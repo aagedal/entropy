@@ -2073,3 +2073,78 @@ fn anthropic_skips_tool_result_for_empty_name_tool_call_and_clamp_skips_insuffic
     ));
     assert_eq!(body["max_tokens"], 8192);
 }
+
+#[test]
+fn wire_hardening_inline_code_spans_anthropic_usage_ids_gemini_sse_and_reasoning_text_req() {
+    // 1. `extract_text_tool_calls` must ignore `<tool_call>` inside inline backtick code spans.
+    let tools = vec![json!({
+        "type": "function",
+        "function": { "name": "edit", "parameters": { "type": "object" } }
+    })];
+    let prose = r#"The parser accepts `<tool_call>{"name": "edit", "arguments": {"path": "src/main.rs"}}</tool_call>` inline."#;
+    let (cleaned, calls) = extract_text_tool_calls(prose, &tools);
+    assert!(calls.is_empty(), "inline code span should not execute tool call: {calls:?}");
+    assert_eq!(cleaned, prose);
+
+    // 2. `AnthropicStreamState` preserves base `input_tokens` when `message_delta` sends `null`.
+    let mut reply = StreamReply::default();
+    let mut out_calls = Vec::new();
+    let mut state = AnthropicStreamState::default();
+    let start_evt = b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5000,\"cache_read_input_tokens\":10000}}}\n\n";
+    let delta_evt = b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":300,\"input_tokens\":null,\"cache_read_input_tokens\":null}}\n\n";
+    consume_anthropic_sse(start_evt, &mut reply, &mut out_calls, &mut state).unwrap();
+    consume_anthropic_sse(delta_evt, &mut reply, &mut out_calls, &mut state).unwrap();
+    let usage = reply.usage.unwrap();
+    assert_eq!(usage.prompt_tokens, 15_000);
+    assert_eq!(usage.completion_tokens, 300);
+
+    // 3. Anthropic `sanitize_id` avoids colliding with already-mapped valid IDs.
+    let req = build_anthropic_request(
+        "claude-sonnet-4-5",
+        "sys",
+        &[
+            json!({"role": "user", "content": "hi"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_a_0", "type": "function", "function": {"name": "read", "arguments": "{}"}},
+                    {"id": "call.a", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_a_0", "content": "ok1"}),
+            json!({"role": "tool", "tool_call_id": "call.a", "content": "ok2"}),
+        ],
+        &[],
+        true,
+        4096,
+    );
+    let blocks = req["messages"][1]["content"].as_array().unwrap();
+    assert_ne!(blocks[0]["id"], blocks[1]["id"], "sanitized IDs collided: {blocks:?}");
+
+    // 4. `build_text_request` uses `max_completion_tokens` and omits `temperature` for OpenAI reasoning models.
+    let text_req = build_text_request(
+        WireProtocol::OpenAiCompletions,
+        "o3-mini",
+        "sys",
+        "user",
+        512,
+        Some(0.2),
+    );
+    assert!(text_req.get("max_tokens").is_none());
+    assert!(text_req.get("temperature").is_none());
+    assert_eq!(text_req["max_completion_tokens"], 1536);
+
+    // 5. Gemini never emits empty `contents: []`.
+    let gem = build_gemini_request("sys", &[], &[], Some(512), None);
+    assert!(!gem["contents"].as_array().unwrap().is_empty());
+
+    // 6. Bare-`\r` SSE frames are parsed identically to `\n` frames.
+    let cr_vals = extract_sse_json_values(b"event: delta\rdata: {\"ok\":true}\r");
+    assert_eq!(cr_vals, vec![json!({"ok": true})]);
+
+    // 7. `is_local_url` rejects userinfo-spoofed remote URLs.
+    assert!(!crate::models::is_local_url("http://localhost:80@attacker.example/v1"));
+    assert!(!crate::models::is_local_url("http://[::1]@attacker.example/v1"));
+    assert!(crate::models::is_local_url("http://127.0.0.1:8080/v1"));
+}

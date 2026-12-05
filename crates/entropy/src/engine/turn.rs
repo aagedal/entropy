@@ -269,7 +269,7 @@ pub async fn run_turn(
                 });
             }
         } else {
-            let report = chat.reconcile_interrupted_with(|name| replay_policy_for_call(name, &cfg));
+            let report = chat.reconcile_interrupted_with_call(|call| replay_policy_for_tool_call(call, &cfg));
             if report.repaired_calls > 0 {
                 if !sessions.is_deleted(&chat.id) {
                     cfg.store.save(chat)?;
@@ -800,6 +800,9 @@ pub async fn run_turn(
             // Drain any steering message first, then handle single-shot mid-text/cut-thought
             // truncation recovery, short-intent-without-action nudge, then queued follow-ups.
             if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
+                truncation_recovered = false;
+                intent_nudges = 0;
+                malformed_tool_nudges = 0;
                 if next_step >= effective_max_steps
                     && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
@@ -813,6 +816,13 @@ pub async fn run_turn(
                 if !truncation_recovered && step + 1 < effective_max_steps {
                     truncation_recovered = true;
                     let mut post_active = context::active_messages_for_wire(chat, wire);
+                    // Re-apply already-pruned tool stubs before estimating post-step tokens so
+                    // truncation recovery doesn't double-count raw outputs and over-prune.
+                    context::reapply_existing_pruning_stubs(
+                        &mut post_active,
+                        &budget,
+                        &chat.prune_state,
+                    );
                     let mut post_est = calibrator.adjust(context::estimate_request_tokens(
                         &system,
                         &post_active,
@@ -1194,12 +1204,24 @@ pub async fn run_turn(
                 if run_end - idx >= 2 {
                     let slice = &reply.calls[idx..run_end];
                     let chat_id = chat.id.clone();
+                    let sub_sem = cfg
+                        .subagents
+                        .as_ref()
+                        .map(|sub| Arc::new(tokio::sync::Semaphore::new(sub.max_concurrency().max(1))));
                     let futs = slice.iter().map(|call| {
                         let sink = sink.clone();
                         let chat_id = chat_id.clone();
                         let stopped = stopped.clone();
                         let cfg_ref = &cfg;
+                        let sub_sem = sub_sem.clone();
                         async move {
+                            let _permit = if call.name == "subagent"
+                                && let Some(sem) = sub_sem
+                            {
+                                sem.acquire_owned().await.ok()
+                            } else {
+                                None
+                            };
                             execute_readonly_call(cfg_ref, sink, &chat_id, call, inline_cap, stopped)
                                 .await
                         }
@@ -1558,6 +1580,18 @@ pub async fn run_turn(
         );
     }
 
+    // Atomically drain and close steer/follow-up channels before exiting on step-limit exhaustion
+    // so any accepted follow-up message is persisted to the chat instead of silently dropped.
+    let mut saved_queued = 0usize;
+    loop {
+        let more = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
+        if more.is_empty() {
+            break;
+        }
+        saved_queued += more.len();
+        append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, more)?;
+    }
+
     if turn_steps > 0 {
         let elapsed_ms = turn_started.elapsed().as_millis() as u64;
         let estimated_cost_usd = crate::models::estimate_cost_usd(
@@ -1583,6 +1617,20 @@ pub async fn run_turn(
                 estimated_cost_usd,
             },
         });
+    }
+
+    if saved_queued > 0 {
+        sink.emit(HarnessEvent::Notice {
+            chat: chat.id.clone(),
+            text: format!(
+                "Saved {saved_queued} queued message{}, but the step limit ({effective_max_steps}) was reached. Run `/continue` to resume.",
+                if saved_queued == 1 { "" } else { "s" }
+            ),
+        });
+        bail!(
+            "The agent took {} steps without finishing (queued messages were saved); send a message or `/continue` to resume.",
+            effective_max_steps
+        )
     }
 
     bail!(
@@ -1752,12 +1800,13 @@ async fn execute_readonly_call(
         && let Some(sub) = &cfg.subagents
     {
         let raw = sub.run(chat_id.to_string(), call.clone(), stopped).await;
-        return offload_if_large_for_workspace(
-            &raw,
-            &call.id,
+        return offload_if_large_for_workspace_async(
+            raw,
+            call.id.clone(),
             inline_cap,
-            Some(cfg.workspace.main()),
-        );
+            Some(cfg.workspace.main().to_path_buf()),
+        )
+        .await;
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
         let cb_sink = sink.clone();
@@ -1775,12 +1824,13 @@ async fn execute_readonly_call(
         let raw = provider
             .run(&call.name, &call.arguments, stopped, Some(cb))
             .await;
-        return offload_if_large_for_workspace(
-            &raw,
-            &call.id,
+        return offload_if_large_for_workspace_async(
+            raw,
+            call.id.clone(),
             inline_cap,
-            Some(cfg.workspace.main()),
-        );
+            Some(cfg.workspace.main().to_path_buf()),
+        )
+        .await;
     }
     cfg.workspace
         .run_streaming_for_call(&call.id, &call.name, &call.arguments, Some(inline_cap), stopped, None)

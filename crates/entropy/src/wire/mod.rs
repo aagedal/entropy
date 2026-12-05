@@ -1172,17 +1172,26 @@ pub fn build_text_request(
 ) -> Value {
     match wire {
         WireProtocol::OpenAiCompletions => {
+            let lower_model = model.to_ascii_lowercase();
+            let is_reasoning_model = lower_model.starts_with("gpt-5")
+                || lower_model.starts_with("o1")
+                || lower_model.starts_with("o3")
+                || lower_model.starts_with("o4");
             let mut body = json!({
                 "model": model,
                 "messages": [
                     { "role": "system", "content": system_prompt },
                     { "role": "user", "content": user_prompt }
                 ],
-                "stream": false,
-                "max_tokens": max_tokens
+                "stream": false
             });
-            if let Some(t) = temperature {
-                body["temperature"] = json!(t);
+            if is_reasoning_model {
+                body["max_completion_tokens"] = json!(max_tokens.saturating_add(1_024));
+            } else {
+                body["max_tokens"] = json!(max_tokens);
+                if let Some(t) = temperature {
+                    body["temperature"] = json!(t);
+                }
             }
             body
         }
@@ -1313,15 +1322,21 @@ pub fn extract_text_response(wire: WireProtocol, payload: &Value) -> String {
 }
 
 
+/// Splits an SSE text block into lines across `\r\n`, `\n`, and bare `\r` (matching WHATWG SSE
+/// framing in `engine::sse::find_sse_event_end`).
+fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split('\n')
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
+}
+
 /// Decodes JSON payload(s) from one `\n\n`-delimited SSE event block.
 /// Joins multiple `data:` lines with `\n` per the SSE specification first; if that isn't a single
 /// JSON value (e.g. a server packed multiple JSON objects on consecutive `data:` lines), falls
 /// back to parsing each `data:` line individually.
 pub(crate) fn extract_sse_json_values(raw: &[u8]) -> Vec<Value> {
     let event = String::from_utf8_lossy(raw);
-    let data_lines: Vec<&str> = event
-        .lines()
-        .filter_map(|l| l.trim_end_matches('\r').strip_prefix("data:"))
+    let data_lines: Vec<&str> = sse_lines(&event)
+        .filter_map(|l| l.strip_prefix("data:"))
         .map(str::trim)
         .filter(|d| !d.is_empty() && *d != "[DONE]")
         .collect();
@@ -1375,10 +1390,7 @@ pub(super) fn parse_data_image_url(url: &str) -> Option<(&str, &str)> {
 
 fn has_sse_field_line(raw: &[u8]) -> bool {
     let text = String::from_utf8_lossy(raw);
-    text.lines().any(|line| {
-        let l = line.trim_end_matches('\r');
-        l.starts_with("data:") || l.starts_with("event:")
-    })
+    sse_lines(&text).any(|l| l.starts_with("data:") || l.starts_with("event:"))
 }
 
 fn capture_non_sse(dst: &mut Vec<u8>, bytes: &[u8], cap: usize) {

@@ -768,6 +768,15 @@ impl Chat {
     where
         F: Fn(&str) -> ReplayPolicy,
     {
+        self.reconcile_interrupted_with_call(|call| policy_for(&call.name))
+    }
+
+    /// Like [`Chat::reconcile_interrupted_with`], passing the full [`ToolCall`] (name + arguments)
+    /// so argument-dependent policies such as `read_only` sub-agents are classified accurately.
+    pub fn reconcile_interrupted_with_call<F>(&mut self, policy_for: F) -> ReconcileReport
+    where
+        F: Fn(&ToolCall) -> ReplayPolicy,
+    {
         let mut report = ReconcileReport::default();
         let mut rebuilt = Vec::with_capacity(self.messages.len());
         let mut new_before_index = self.compaction.as_ref().map(|c| c.before_index);
@@ -794,7 +803,7 @@ impl Chat {
             }
             for call in calls {
                 if !answered.contains(&call.id) {
-                    let policy = policy_for(&call.name);
+                    let policy = policy_for(&call);
                     if policy == ReplayPolicy::Unsafe {
                         report.interrupted_unsafe_calls += 1;
                     }
