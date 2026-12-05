@@ -26,7 +26,7 @@ use crate::lsp::LspManager;
 use crate::models::is_local_url;
 use crate::sandbox::{SandboxMode, SandboxedShellRunner};
 use crate::tools::{
-    CommandRunner, LocalShellRunner, Workspace, WorkspaceFolder, clip, offload_if_large,
+    CommandRunner, LocalShellRunner, Workspace, WorkspaceFolder, clip,
     subagent_inline_output_cap,
 };
 
@@ -80,6 +80,23 @@ impl SubagentBudget {
             max_steps,
             max_tokens: Some(max_tokens),
             max_duration: Some(Duration::from_secs(max_secs)),
+        }
+    }
+
+    /// Adaptive defaults derived from a [`crate::profile::RuntimeProfile`] and execution [`SubagentMode`].
+    ///
+    /// Automatically tightens limits on memory-constrained local machines and lifts them on
+    /// high-RAM local machines or large-window cloud APIs, while giving `worktree` sub-agents
+    /// extra step headroom for read -> edit -> test -> verify loops.
+    pub fn for_profile(profile: &crate::profile::RuntimeProfile, mode: SubagentMode) -> Self {
+        let max_steps = match mode {
+            SubagentMode::Worktree => profile.subagent_steps_worktree,
+            SubagentMode::ReadOnly | SubagentMode::Verify => profile.subagent_steps_readonly,
+        };
+        Self {
+            max_steps,
+            max_tokens: Some(profile.subagent_max_tokens),
+            max_duration: Some(Duration::from_secs(profile.subagent_duration_secs)),
         }
     }
 
@@ -175,6 +192,10 @@ pub struct SubagentRequest {
     pub title: String,
     pub prompt: String,
     pub mode: SubagentMode,
+    /// Optional prior sub-agent chat ID to resume with its saved conversation history.
+    pub resume: Option<String>,
+    /// Optional per-call step cap override (clamped by [`crate::profile::RuntimeProfile`]).
+    pub max_steps: Option<usize>,
 }
 
 impl SubagentRequest {
@@ -211,12 +232,25 @@ impl SubagentRequest {
         if prompt.is_empty() {
             return Err("Error: subagent requires a non-empty `prompt`.".into());
         }
+        let resume = args
+            .get("resume")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let max_steps = args
+            .get("max_steps")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+            .map(|n| n as usize);
         Ok(Self {
             id: call.id.clone(),
             role,
             title,
             prompt,
             mode,
+            resume,
+            max_steps,
         })
     }
 }
@@ -281,6 +315,8 @@ pub fn build_review_request(
         title: format!("Review {}", review.label),
         prompt,
         mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps: None,
     }
 }
 
@@ -477,22 +513,55 @@ pub async fn run_subagent_loop_with_capabilities(
 ) -> String {
     let started_at = Instant::now();
     let max_steps = sub_budget.max_steps.max(1);
-    let mut child_chat = persistence.map(|p| {
-        let mut chat = Chat::new_subagent(
-            &p.project_id,
-            parent_chat_id,
-            &req.id,
-            &req.role,
-            &req.title,
-            model_label,
-        );
-        if let Some(meta) = chat.subagent.as_mut() {
-            meta.mode = Some(req.mode.label().to_string());
+    let mut prior_messages: Vec<Value> = Vec::new();
+    let mut child_chat = if let Some(resume_id) = req.resume.as_deref() {
+        let Some(p) = persistence else {
+            return "Sub-agent error: `resume` requires sub-agent transcript persistence.".into();
+        };
+        match p.store.load(&p.project_id, resume_id) {
+            Ok(mut loaded) => {
+                let belongs_to_parent = loaded
+                    .subagent
+                    .as_ref()
+                    .is_some_and(|m| m.parent_chat == parent_chat_id);
+                if !belongs_to_parent {
+                    return format!(
+                        "Sub-agent error: `{resume_id}` is not a sub-agent belonging to this chat."
+                    );
+                }
+                if let Some(meta) = loaded.subagent.as_mut() {
+                    meta.status = Some("running".into());
+                }
+                loaded
+                    .messages
+                    .push(json!({ "role": "user", "content": req.prompt }));
+                let _ = p.store.save(&mut loaded);
+                prior_messages = loaded.messages.clone();
+                Some(loaded)
+            }
+            Err(e) => {
+                return format!("Sub-agent error: couldn't load sub-agent `{resume_id}` to resume: {e:#}");
+            }
         }
-        chat.messages.push(json!({ "role": "user", "content": req.prompt }));
-        let _ = p.store.save(&mut chat);
-        chat
-    });
+    } else {
+        persistence.map(|p| {
+            let mut chat = Chat::new_subagent(
+                &p.project_id,
+                parent_chat_id,
+                &req.id,
+                &req.role,
+                &req.title,
+                model_label,
+            );
+            if let Some(meta) = chat.subagent.as_mut() {
+                meta.mode = Some(req.mode.label().to_string());
+            }
+            chat.messages
+                .push(json!({ "role": "user", "content": req.prompt }));
+            let _ = p.store.save(&mut chat);
+            chat
+        })
+    };
     let child_chat_id = child_chat.as_ref().map(|c| c.id.clone());
 
     if let Some(obs) = observer {
@@ -578,7 +647,15 @@ pub async fn run_subagent_loop_with_capabilities(
                     .first()
                     .map(|f| f.path.as_path())
                     .ok_or_else(|| anyhow::anyhow!("workspace has no root folder"))?;
-                let wt = EphemeralWorktree::create(main_folder, &req.id).await?;
+                let wt = tokio::select! {
+                    res = EphemeralWorktree::create(main_folder, &req.id) => res?,
+                    _ = wait_cancelled(&mut parent_cancel) => {
+                        return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
+                    }
+                    _ = wait_cancelled(&mut subagent_cancel) => {
+                        return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
+                    }
+                };
                 let wt_runner: Option<Arc<dyn CommandRunner>> = match caps.runner.as_ref() {
                     Some(_) if caps.sandbox.is_enabled() => Some(Arc::new(
                         SandboxedShellRunner::new(&wt.workspace_path, caps.sandbox)
@@ -620,7 +697,11 @@ pub async fn run_subagent_loop_with_capabilities(
         let mut prune_state = PruneState::default();
         let mut doom_guard = DoomLoopGuard::default();
         let system = json!({ "role": "system", "content": system_text });
-        let mut messages = vec![json!({ "role": "user", "content": req.prompt })];
+        let mut messages = if prior_messages.is_empty() {
+            vec![json!({ "role": "user", "content": req.prompt })]
+        } else {
+            prior_messages
+        };
         let mut stop_reason = BudgetStopReason::StepLimit;
         let mut soft_nudged = false;
         let mut truncation_retried = false;
@@ -1184,8 +1265,10 @@ pub async fn run_subagent_loop_with_capabilities(
                                 &req.id,
                             )
                             .await;
-                            saved_patch_path = patch;
-                            return Ok(SubagentOutcome::Completed(salvaged));
+                            if patch.is_some() {
+                                saved_patch_path = patch;
+                                return Ok(SubagentOutcome::Completed(salvaged));
+                            }
                         }
                         return Err(err);
                     }
@@ -1197,8 +1280,10 @@ pub async fn run_subagent_loop_with_capabilities(
                                 &req.id,
                             )
                             .await;
-                            saved_patch_path = patch;
-                            return Ok(SubagentOutcome::Completed(salvaged));
+                            if patch.is_some() {
+                                saved_patch_path = patch;
+                                return Ok(SubagentOutcome::Completed(salvaged));
+                            }
                         }
                         return Err(err);
                     }
@@ -1242,7 +1327,7 @@ pub async fn run_subagent_loop_with_capabilities(
     let final_usage = has_usage.then_some(cumulative_usage);
 
     match outcome {
-        Ok(SubagentOutcome::Completed(text)) => {
+        Ok(SubagentOutcome::Completed(mut text)) => {
             if let Some(patch) = saved_patch_path
                 && let Some(chat) = child_chat.as_mut()
                 && let Some(meta) = chat.subagent.as_mut()
@@ -1255,10 +1340,18 @@ pub async fn run_subagent_loop_with_capabilities(
                     id: req.id.clone(),
                     result: text.clone(),
                     usage: final_usage,
-                    child_chat: child_chat_id,
+                    child_chat: child_chat_id.clone(),
                 });
             }
-            offload_if_large(&text, &req.id, inline_cap)
+            if let Some(cid) = &child_chat_id
+                && !text.contains("[subagent_id:")
+            {
+                text.push_str(&format!(
+                    "\n\n[subagent_id: {cid} — pass resume=\"{cid}\" to continue with this sub-agent's context]"
+                ));
+            }
+            let return_cap = crate::tools::inline_output_cap(endpoint.context_window);
+            crate::tools::offload_if_large_async(text, req.id.clone(), return_cap).await
         }
         Ok(SubagentOutcome::Cancelled(msg)) => {
             finalize_child_meta(
@@ -1478,6 +1571,14 @@ impl SubagentHandler for DefaultSubagentHandler {
         is_local_url(&self.endpoint.completions_url)
     }
 
+    fn max_concurrency(&self) -> usize {
+        if self.prefers_sequential() {
+            1
+        } else {
+            crate::profile::RuntimeProfile::detect(&self.endpoint).subagent_max_concurrency
+        }
+    }
+
     fn run(
         &self,
         chat_id: String,
@@ -1522,11 +1623,19 @@ impl SubagentHandler for DefaultSubagentHandler {
                 chat_id: chat_id.clone(),
                 id: req.id.clone(),
             };
-            let sub_budget = SubagentBudget::for_endpoint(&self.endpoint).with_overrides(
+            let profile = crate::profile::RuntimeProfile::detect(&self.endpoint);
+            let mut sub_budget = SubagentBudget::for_profile(&profile, req.mode).with_overrides(
                 self.max_steps,
                 self.max_tokens,
                 self.max_duration_secs,
             );
+            if let Some(req_steps) = req.max_steps {
+                let ceiling = self
+                    .max_steps
+                    .unwrap_or(profile.subagent_max_steps_ceiling)
+                    .max(profile.subagent_max_steps_ceiling);
+                sub_budget.max_steps = req_steps.clamp(1, ceiling);
+            }
             run_subagent_loop_with_capabilities(
                 &self.project_name,
                 &chat_id,
@@ -1613,8 +1722,9 @@ async fn finalize_worktree_summary(
             };
             let saved_note = if written {
                 let canon = std::fs::canonicalize(&patch_path).unwrap_or(patch_path);
+                crate::tools::register_offloaded_output_file(canon.clone());
                 let note = format!(
-                    "\nPatch saved to `{}` (apply with `git apply {}` or inspect with `read`).",
+                    "\nPatch saved to `{}` (apply with `subagent(apply_patch=\"{}\")` or inspect with `read`).",
                     canon.display(),
                     canon.display()
                 );
@@ -1654,6 +1764,29 @@ async fn finalize_worktree_summary(
         }
     }
     (summary, saved_patch)
+}
+
+/// Extracts workspace-relative file paths touched by a unified diff (`--- a/...` / `+++ b/...`)
+/// so the parent turn can record pre-apply snapshots for `/undo` before applying a worktree patch.
+pub fn extract_patch_touched_files(diff: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for line in diff.lines() {
+        let candidate = line
+            .strip_prefix("+++ b/")
+            .or_else(|| line.strip_prefix("--- a/"));
+        let Some(raw) = candidate else {
+            continue;
+        };
+        let path = raw.split('\t').next().unwrap_or(raw).trim();
+        if path.is_empty() || path == "/dev/null" {
+            continue;
+        }
+        if seen.insert(path.to_string()) {
+            out.push(path.to_string());
+        }
+    }
+    out
 }
 
 /// Extracts the saved unified-diff patch path from a completed `worktree` sub-agent summary.

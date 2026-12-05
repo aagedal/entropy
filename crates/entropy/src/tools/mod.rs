@@ -9,6 +9,7 @@ mod compact_output;
 mod outline;
 mod process;
 mod web;
+mod web_search;
 mod workspace;
 #[cfg(test)]
 mod tests;
@@ -28,6 +29,7 @@ pub use web::{
     DEFAULT_WEB_FETCH_MAX_CHARS, HARD_WEB_FETCH_MAX_CHARS, WebFetchProvider, html_to_markdown,
     is_blocked_ip,
 };
+pub use web_search::{DEFAULT_WEB_SEARCH_MAX_CHARS, SearchHit, WebSearchProvider};
 pub use workspace::{FileReadTracker, PostEditChecker, Workspace};
 
 use std::future::Future;
@@ -84,7 +86,8 @@ pub enum ReplayPolicy {
 /// `SubagentMode::from_args(args).is_readonly()` to allow replaying `read_only` sub-agents.
 pub fn replay_policy(name: &str) -> ReplayPolicy {
     match name {
-        "read" | "glob" | "grep" | "lsp" | "mcp_discover" | "mcp_resource" | "mcp_prompt" => {
+        "read" | "glob" | "grep" | "lsp" | "tasks" | "web_fetch" | "web_search"
+        | "mcp_discover" | "mcp_resource" | "mcp_prompt" => {
             ReplayPolicy::Safe
         }
         _ => ReplayPolicy::Unsafe,
@@ -221,6 +224,16 @@ pub async fn offload_if_large_async(
     tokio::task::spawn_blocking(move || offload_if_large(&text, &call_id, max_inline_chars))
         .await
         .unwrap_or_default()
+}
+
+/// Registers a harness-created temp file (such as an offloaded tool output or saved worktree patch)
+/// so the parent workspace's `read` tool may inspect it read-only.
+pub(crate) fn register_offloaded_output_file(path: PathBuf) {
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    offloaded_output_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(canonical);
 }
 
 pub(super) fn is_offloaded_output_file(real: &Path) -> bool {

@@ -48,7 +48,7 @@ const MAX_URI_KEY_CACHE_ENTRIES: usize = 2048;
 const MAX_LOCATION_PREVIEW_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Configuration for one stdio Language Server Protocol server (`[lsp.<name>]` in `config.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LspServerConfig {
     pub command: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -60,6 +60,19 @@ pub struct LspServerConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
+}
+
+impl std::fmt::Debug for LspServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env_keys: Vec<&String> = self.env.keys().collect();
+        f.debug_struct("LspServerConfig")
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field("extensions", &self.extensions)
+            .field("env_keys", &env_keys)
+            .field("disabled", &self.disabled)
+            .finish()
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -550,54 +563,80 @@ impl LspClient {
             .unwrap_or_else(|_| path.to_path_buf());
         let uri = path_to_file_uri(&canonical);
 
-        // Enforce file size cap and inspect metadata before acquiring `doc_versions`.
-        let meta = tokio::fs::metadata(&canonical).await?;
-        let meta_len = meta.len();
-        if meta_len > MAX_LSP_SYNC_FILE_BYTES {
-            bail!(
-                "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP ({meta_len} bytes): {}",
-                canonical.display()
-            );
-        }
-        let meta_mtime = meta.modified().ok();
+        // Hold `doc_versions` across metadata/open/read/notify so concurrent callers never
+        // overwrite newer V2 content with a stale V1 snapshot or block on FIFOs.
+        let mut versions = self.doc_versions.lock().await;
+        let prev_rev = self.revision_of(&uri);
 
-        // Fast path for read-only queries (`hover`, `definition`, `references`, `documentSymbol`):
-        // skip re-reading and re-sending full-text `didChange` when `(mtime, len)` is unchanged.
-        if !notify_save {
-            let versions = self.doc_versions.lock().await;
-            let prev_rev = self.revision_of(&uri);
-            if let Some(&existing) = versions.get(&uri)
-                && let (Some(prev_mtime), Some(cur_mtime)) = (existing.mtime, meta_mtime)
-                && prev_mtime == cur_mtime
-                && existing.len == meta_len
-            {
-                return Ok((uri, prev_rev));
-            }
-        }
+        let read_path = canonical.clone();
+        let (meta_len, meta_mtime, raw_bytes_opt) = {
+            let existing = versions.get(&uri).copied();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, Option<std::time::SystemTime>, Option<Vec<u8>>)> {
+                use std::io::Read as _;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    opts.custom_flags(libc::O_NONBLOCK);
+                }
+                let file = opts.open(&read_path)?;
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    bail!("refusing to sync non-regular file to LSP: {}", read_path.display());
+                }
+                let meta_len = meta.len();
+                if meta_len > MAX_LSP_SYNC_FILE_BYTES {
+                    bail!(
+                        "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP ({meta_len} bytes): {}",
+                        read_path.display()
+                    );
+                }
+                let meta_mtime = meta.modified().ok();
+                if !notify_save
+                    && let Some(ex) = existing
+                    && let (Some(prev_mtime), Some(cur_mtime)) = (ex.mtime, meta_mtime)
+                    && prev_mtime == cur_mtime
+                    && ex.len == meta_len
+                {
+                    return Ok((meta_len, meta_mtime, None));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::io::AsRawFd as _;
+                    let fd = file.as_raw_fd();
+                    // SAFETY: `fd` is owned by `file`.
+                    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                    if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+                        // SAFETY: clearing `O_NONBLOCK` after confirming regular file.
+                        unsafe {
+                            let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+                        }
+                    }
+                }
+                let mut raw_bytes = Vec::with_capacity((meta_len as usize).min(64 * 1024));
+                file.take(MAX_LSP_SYNC_FILE_BYTES + 1)
+                    .read_to_end(&mut raw_bytes)?;
+                if raw_bytes.len() as u64 > MAX_LSP_SYNC_FILE_BYTES {
+                    bail!(
+                        "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP: {}",
+                        read_path.display()
+                    );
+                }
+                Ok((meta_len, meta_mtime, Some(raw_bytes)))
+            })
+            .await
+            .context("LSP file read task failed")??
+        };
 
-        // Read bounded file contents BEFORE acquiring `doc_versions` so slow disk I/O never stalls
-        // other files syncing to the same language server.
-        let file = tokio::fs::File::open(&canonical).await?;
-        let mut raw_bytes = Vec::with_capacity((meta_len as usize).min(64 * 1024));
-        file.take(MAX_LSP_SYNC_FILE_BYTES + 1)
-            .read_to_end(&mut raw_bytes)
-            .await?;
-        if raw_bytes.len() as u64 > MAX_LSP_SYNC_FILE_BYTES {
-            bail!(
-                "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP: {}",
-                canonical.display()
-            );
-        }
+        let Some(raw_bytes) = raw_bytes_opt else {
+            return Ok((uri, prev_rev));
+        };
+        let _ = meta_len;
         let text = String::from_utf8(raw_bytes)
             .with_context(|| format!("LSP sync requires UTF-8 text: {}", canonical.display()))?;
         let cur_len = text.len() as u64;
         let cur_hash = fnv1a_64(text.as_bytes());
-
-        // Hold `doc_versions` across notification send so concurrent callers never deliver
-        // `didChange(v2)` before `didOpen(v1)` or out-of-order versions, and snapshot `prev_rev`
-        // under the lock so concurrent diagnostics never race.
-        let mut versions = self.doc_versions.lock().await;
-        let prev_rev = self.revision_of(&uri);
 
         if let Some(existing) = versions.get_mut(&uri) {
             if !notify_save && existing.len == cur_len && existing.content_hash == cur_hash {
@@ -768,6 +807,7 @@ impl LspManager {
         if ext_lower.is_empty() {
             return None;
         }
+        let mut had_disabled_configured = false;
         for (name, cfg) in &self.configured {
             if cfg
                 .extensions
@@ -775,24 +815,20 @@ impl LspManager {
                 .any(|e| e.trim_start_matches('.').eq_ignore_ascii_case(&ext_lower))
             {
                 if cfg.disabled {
-                    return None;
+                    had_disabled_configured = true;
+                    continue;
                 }
                 return Some((name.clone(), cfg.clone()));
             }
         }
-        if !self.auto_detect {
+        if had_disabled_configured || !self.auto_detect {
             return None;
         }
-        let (builtin_name, builtin_cfg) =
-            builtin_lsp_for_extension_with(&ext_lower, |bin| self.resolve_command_in_path(bin))?;
-        if self
-            .configured
-            .get(&builtin_name)
-            .is_some_and(|c| c.disabled)
-        {
-            return None;
-        }
-        Some((builtin_name, builtin_cfg))
+        builtin_lsp_for_extension_filtered(
+            &ext_lower,
+            |bin| self.resolve_command_in_path(bin),
+            |name| self.configured.get(name).is_some_and(|c| c.disabled),
+        )
     }
 
     async fn get_or_spawn(
@@ -918,7 +954,12 @@ impl LspManager {
             if *cancel.borrow() {
                 break;
             }
-            let Some(client) = self.get_or_spawn(&server_name, &cfg).await else {
+            let mut cancel_spawn = cancel.clone();
+            let client = tokio::select! {
+                c = self.get_or_spawn(&server_name, &cfg) => c,
+                _ = wait_cancelled(&mut cancel_spawn) => break,
+            };
+            let Some(client) = client else {
                 continue;
             };
             let mut synced: Vec<(String, String, u64)> = Vec::new();
@@ -1067,6 +1108,93 @@ impl LspManager {
         };
         parse_lsp_hover(&resp)
     }
+
+    /// Queries `workspace/symbol` across active (or project-detected) language servers.
+    ///
+    /// When `hint_path` is supplied, queries the server matching that file; otherwise queries all
+    /// currently running servers (or auto-detects servers from top-level project markers if none
+    /// have started yet).
+    pub async fn workspace_symbols(
+        &self,
+        query: &str,
+        hint_path: Option<&Path>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Option<Vec<LspWorkspaceSymbol>> {
+        if !self.is_active() || *cancel.borrow() {
+            return None;
+        }
+        let mut clients: Vec<Arc<LspClient>> = Vec::new();
+        if let Some(p) = hint_path {
+            if let Some((client, _)) = self.client_and_synced_uri(p, &cancel).await {
+                clients.push(client);
+            }
+        } else {
+            {
+                let guard = self.clients.lock().await;
+                for c in guard.values() {
+                    clients.push(Arc::clone(c));
+                }
+            }
+            if clients.is_empty() {
+                let mut candidates: Vec<(String, LspServerConfig)> = Vec::new();
+                for (name, cfg) in &self.configured {
+                    if !cfg.disabled {
+                        candidates.push((name.clone(), cfg.clone()));
+                    }
+                }
+                if candidates.is_empty() && self.auto_detect {
+                    let marker_exts = [
+                        ("Cargo.toml", "rs"),
+                        ("tsconfig.json", "ts"),
+                        ("package.json", "ts"),
+                        ("pyproject.toml", "py"),
+                        ("requirements.txt", "py"),
+                        ("go.mod", "go"),
+                    ];
+                    let mut seen_names: HashSet<String> = HashSet::new();
+                    for (marker, ext) in marker_exts {
+                        if self.canonical_workspace_root.join(marker).exists()
+                            && let Some((name, cfg)) = self.resolve_server_for_ext(ext)
+                            && seen_names.insert(name.clone())
+                        {
+                            candidates.push((name, cfg));
+                        }
+                    }
+                }
+                for (name, cfg) in candidates.into_iter().take(2) {
+                    if *cancel.borrow() {
+                        break;
+                    }
+                    let mut cancel_spawn = cancel.clone();
+                    let client = tokio::select! {
+                        c = self.get_or_spawn(&name, &cfg) => c,
+                        _ = wait_cancelled(&mut cancel_spawn) => None,
+                    };
+                    if let Some(c) = client {
+                        clients.push(c);
+                    }
+                }
+            }
+        }
+        if clients.is_empty() {
+            return None;
+        }
+        let mut out: Vec<LspWorkspaceSymbol> = Vec::new();
+        for client in clients {
+            if *cancel.borrow() {
+                break;
+            }
+            let params = json!({ "query": query });
+            let resp = tokio::select! {
+                r = client.request("workspace/symbol", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok(),
+                _ = wait_cancelled(&mut cancel) => return None,
+            };
+            if let Some(val) = resp {
+                out.extend(parse_workspace_symbols(&val, &self.canonical_workspace_root));
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
 }
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
@@ -1145,6 +1273,49 @@ fn normalize_uri_key_cached(shared: &LspShared, uri: &str) -> String {
     }
     cache.insert(uri.to_string(), key.clone());
     key
+}
+
+/// One symbol match returned by `workspace/symbol`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspWorkspaceSymbol {
+    pub name: String,
+    pub kind: &'static str,
+    pub container: Option<String>,
+    pub path: PathBuf,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// Formats `workspace/symbol` results compactly relative to `workspace_root`.
+pub fn format_lsp_workspace_symbols(
+    workspace_root: &Path,
+    symbols: &[LspWorkspaceSymbol],
+    max_bytes: usize,
+) -> String {
+    let ws_canon = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut out = String::new();
+    for (idx, sym) in symbols.iter().enumerate() {
+        let rel = sym
+            .path
+            .strip_prefix(&ws_canon)
+            .or_else(|_| sym.path.strip_prefix(workspace_root))
+            .unwrap_or(&sym.path)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let label = match &sym.container {
+            Some(c) if !c.is_empty() => format!("{c}::{}", sym.name),
+            _ => sym.name.clone(),
+        };
+        let line = format!("{rel}:{}:{}  {}  {label}\n", sym.line, sym.col, sym.kind);
+        if !out.is_empty() && out.len() + line.len() > max_bytes {
+            let remaining = symbols.len().saturating_sub(idx);
+            out.push_str(&format!("... ({remaining} more workspace symbols omitted)\n"));
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
 }
 
 /// Formats normalized [`LspSymbol`]s into a compact, token-efficient indented outline capped by
@@ -1313,9 +1484,15 @@ pub fn resolve_symbol_position(
                 }
             }
         }
-        // 3. Full-file scan fallback (whole-word preferred, then substring).
+        // 3. Full-file scan fallback: prefer a whole-word match anywhere in the file before
+        //    falling back to a substring match (so `foo_bar` in line 1 never beats `fn foo()` on line 10).
         for (idx, line_text) in lines.iter().enumerate() {
-            if let Some(c) = find_symbol_utf16_col(line_text, needle) {
+            if let Some(c) = find_symbol_utf16_col_mode(line_text, needle, true) {
+                return Ok(((idx + 1) as u32, c));
+            }
+        }
+        for (idx, line_text) in lines.iter().enumerate() {
+            if let Some(c) = find_symbol_utf16_col_mode(line_text, needle, false) {
                 return Ok(((idx + 1) as u32, c));
             }
         }
@@ -1343,13 +1520,17 @@ fn is_ident_char(c: char) -> bool {
 }
 
 fn find_symbol_utf16_col(line_text: &str, symbol: &str) -> Option<u32> {
+    find_symbol_utf16_col_mode(line_text, symbol, true)
+        .or_else(|| find_symbol_utf16_col_mode(line_text, symbol, false))
+}
+
+fn find_symbol_utf16_col_mode(line_text: &str, symbol: &str, whole_word_only: bool) -> Option<u32> {
     let mut start = 0usize;
-    let mut first_substring: Option<usize> = None;
     while let Some(rel) = line_text[start..].find(symbol) {
         let abs = start + rel;
         let end = abs + symbol.len();
-        if first_substring.is_none() {
-            first_substring = Some(abs);
+        if !whole_word_only {
+            return Some(line_text[..abs].encode_utf16().count() as u32 + 1);
         }
         let left_ok = line_text[..abs]
             .chars()
@@ -1364,7 +1545,7 @@ fn find_symbol_utf16_col(line_text: &str, symbol: &str) -> Option<u32> {
         }
         start = abs + symbol.len().max(1);
     }
-    first_substring.map(|abs| line_text[..abs].encode_utf16().count() as u32 + 1)
+    None
 }
 
 fn parse_lsp_hover(val: &Value) -> Option<String> {
@@ -1410,15 +1591,23 @@ pub fn builtin_lsp_for_extension(ext: &str) -> Option<(String, LspServerConfig)>
 
 fn builtin_lsp_for_extension_with(
     ext: &str,
+    resolve_cmd: impl FnMut(&str) -> Option<PathBuf>,
+) -> Option<(String, LspServerConfig)> {
+    builtin_lsp_for_extension_filtered(ext, resolve_cmd, |_| false)
+}
+
+fn builtin_lsp_for_extension_filtered(
+    ext: &str,
     mut resolve_cmd: impl FnMut(&str) -> Option<PathBuf>,
+    mut is_disabled: impl FnMut(&str) -> bool,
 ) -> Option<(String, LspServerConfig)> {
     let candidates: &[(&str, &str, &[&str], &[&str])] = match ext {
         "rs" => &[("rust-analyzer", "rust-analyzer", &[], &["rs"])],
-        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" => &[(
+        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => &[(
             "typescript-language-server",
             "typescript-language-server",
             &["--stdio"],
-            &["ts", "tsx", "js", "jsx", "mts", "cts"],
+            &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"],
         )],
         "py" | "pyi" => &[
             ("pyright", "pyright-langserver", &["--stdio"], &["py", "pyi"]),
@@ -1429,6 +1618,9 @@ fn builtin_lsp_for_extension_with(
         _ => return None,
     };
     for (name, bin, args, exts) in candidates {
+        if is_disabled(name) {
+            continue;
+        }
         if let Some(resolved) = resolve_cmd(bin) {
             return Some((
                 (*name).to_string(),
@@ -1498,7 +1690,11 @@ pub fn path_to_file_uri(path: &Path) -> String {
     } else {
         (false, raw.as_ref())
     };
-    let normalized = stripped.replace('\\', "/");
+    let normalized = if cfg!(windows) || is_unc || raw.starts_with(r"\\?\") {
+        std::borrow::Cow::Owned(stripped.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(stripped)
+    };
     let mut encoded = String::with_capacity(normalized.len() + 8);
     encoded.push_str("file://");
     if !is_unc && !normalized.starts_with('/') {
@@ -1597,6 +1793,62 @@ fn lsp_symbol_kind_label(kind: u64) -> &'static str {
         26 => "type",
         _ => "sym",
     }
+}
+
+fn parse_workspace_symbols(val: &Value, workspace_root: &Path) -> Vec<LspWorkspaceSymbol> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(200) {
+        let Some(name) = item.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let Some(loc) = item.get("location") else {
+            continue;
+        };
+        let Some(uri) = loc.get("uri").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(path) = file_uri_to_path(uri) else {
+            continue;
+        };
+        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !canon.starts_with(workspace_root) {
+            continue;
+        }
+        let start = loc.get("range").and_then(|r| r.get("start"));
+        let line = start
+            .and_then(|s| s.get("line"))
+            .and_then(Value::as_u64)
+            .map_or(1, |n| (n as u32).saturating_add(1));
+        let col = start
+            .and_then(|s| s.get("character"))
+            .and_then(Value::as_u64)
+            .map_or(1, |n| (n as u32).saturating_add(1));
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_u64)
+            .map_or("sym", lsp_symbol_kind_label);
+        let container = item
+            .get("containerName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        out.push(LspWorkspaceSymbol {
+            name: name.to_string(),
+            kind,
+            container,
+            path: canon,
+            line,
+            col,
+        });
+    }
+    out
 }
 
 fn parse_document_symbols(val: &Value) -> Vec<LspSymbol> {

@@ -62,6 +62,7 @@ pub fn build_gemini_request_for_window(
     // with reused call IDs (e.g. `gemini_call_0` in multiple turns) match their own preceding
     // assistant turn's tool name.
     let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut skipped_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut contents: Vec<Value> = Vec::new();
     for msg in messages {
         let role = msg["role"].as_str().unwrap_or("");
@@ -107,6 +108,9 @@ pub fn build_gemini_request_for_window(
                     for call in calls {
                         let name = call["function"]["name"].as_str().unwrap_or("");
                         if name.is_empty() {
+                            if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
+                                skipped_call_ids.insert(id.to_string());
+                            }
                             continue;
                         }
                         let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
@@ -140,6 +144,9 @@ pub fn build_gemini_request_for_window(
             }
             "tool" => {
                 let call_id = msg["tool_call_id"].as_str().unwrap_or("");
+                if !call_id.is_empty() && skipped_call_ids.contains(call_id) {
+                    continue;
+                }
                 let name = call_names
                     .get(call_id)
                     .map(String::as_str)
@@ -190,6 +197,13 @@ pub fn build_gemini_request_for_window(
             }
             _ => {}
         }
+    }
+
+    if !contents.is_empty() && contents[0]["role"].as_str() != Some("user") {
+        contents.insert(
+            0,
+            json!({ "role": "user", "parts": [{ "text": "Continue." }] }),
+        );
     }
 
     let mut body = json!({ "contents": contents });
@@ -326,10 +340,48 @@ fn push_or_merge_gemini_turn(contents: &mut Vec<Value>, role: &str, mut parts: V
 }
 
 /// Strips JSON Schema keywords that Google's Gemini `functionDeclarations.parameters` validator
-/// rejects (`$schema`, `additionalProperties`, `default`, `$id`, `$defs`, `title`, `const`).
+/// rejects (`$schema`, `additionalProperties`, `default`, `$id`, `$defs`, `title`, `const`),
+/// resolves local `#/$defs/...` and `#/definitions/...` `$ref` pointers, and converts
+/// `type: ["<T>", "null"]` unions into OpenAPI 3.0 `type: "<T>", nullable: true`.
 fn sanitize_gemini_schema(schema: &Value) -> Value {
+    let mut defs = serde_json::Map::new();
+    if let Some(obj) = schema.as_object() {
+        for key in ["$defs", "definitions"] {
+            if let Some(map) = obj.get(key).and_then(Value::as_object) {
+                for (k, v) in map {
+                    defs.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    sanitize_gemini_schema_inner(schema, &defs, 0)
+}
+
+fn sanitize_gemini_schema_inner(
+    schema: &Value,
+    defs: &serde_json::Map<String, Value>,
+    depth: usize,
+) -> Value {
+    const MAX_REF_DEPTH: usize = 16;
     match schema {
         Value::Object(map) => {
+            if depth < MAX_REF_DEPTH
+                && let Some(ref_str) = map.get("$ref").and_then(Value::as_str)
+                && let Some(def_name) = ref_str
+                    .strip_prefix("#/$defs/")
+                    .or_else(|| ref_str.strip_prefix("#/definitions/"))
+                && let Some(target) = defs.get(def_name)
+            {
+                let mut resolved = sanitize_gemini_schema_inner(target, defs, depth + 1);
+                // Preserve sibling annotations like `description` alongside `$ref`.
+                if let Value::Object(ref mut res_map) = resolved
+                    && let Some(desc) = map.get("description")
+                    && !res_map.contains_key("description")
+                {
+                    res_map.insert("description".into(), desc.clone());
+                }
+                return resolved;
+            }
             let mut clean = serde_json::Map::new();
             for (k, v) in map {
                 if k == "properties"
@@ -339,16 +391,33 @@ fn sanitize_gemini_schema(schema: &Value) -> Value {
                     // `title`, `default`, `const`) and must never be stripped as schema keywords.
                     let mut clean_props = serde_json::Map::new();
                     for (prop_name, prop_schema) in props {
-                        clean_props.insert(prop_name.clone(), sanitize_gemini_schema(prop_schema));
+                        clean_props.insert(
+                            prop_name.clone(),
+                            sanitize_gemini_schema_inner(prop_schema, defs, depth),
+                        );
                     }
                     clean.insert(k.clone(), Value::Object(clean_props));
                     continue;
+                }
+                if k == "type"
+                    && let Value::Array(arr) = v
+                {
+                    let types: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                    let has_null = types.contains(&"null");
+                    if let Some(&primary) = types.iter().find(|&&t| t != "null") {
+                        clean.insert("type".into(), Value::String(primary.to_string()));
+                        if has_null {
+                            clean.insert("nullable".into(), Value::Bool(true));
+                        }
+                        continue;
+                    }
                 }
                 if matches!(
                     k.as_str(),
                     "$schema"
                         | "$id"
                         | "$defs"
+                        | "$ref"
                         | "definitions"
                         | "additionalProperties"
                         | "default"
@@ -357,11 +426,15 @@ fn sanitize_gemini_schema(schema: &Value) -> Value {
                 ) {
                     continue;
                 }
-                clean.insert(k.clone(), sanitize_gemini_schema(v));
+                clean.insert(k.clone(), sanitize_gemini_schema_inner(v, defs, depth));
             }
             Value::Object(clean)
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(sanitize_gemini_schema).collect()),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| sanitize_gemini_schema_inner(item, defs, depth))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -379,6 +452,14 @@ pub fn consume_gemini_sse(
                 .map(str::to_string)
                 .unwrap_or_else(|| err.to_string());
             bail!("Gemini stream error: {msg}");
+        }
+
+        if chunk["candidates"].as_array().is_none_or(|c| c.is_empty())
+            && let Some(block_reason) = chunk["promptFeedback"]["blockReason"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+        {
+            bail!("Gemini blocked prompt: {block_reason}");
         }
 
         if let Some(candidate) = chunk["candidates"].as_array().and_then(|c| c.first()) {
@@ -453,6 +534,9 @@ pub fn consume_gemini_sse(
                 total.saturating_sub(prompt)
             };
             let cached = usage["cachedContentTokenCount"].as_u64().unwrap_or(0);
+            if thoughts > 0 {
+                reply.reasoning_tokens = thoughts;
+            }
             update_usage_with_cache(reply, prompt, completion, cached, 0);
         }
     }

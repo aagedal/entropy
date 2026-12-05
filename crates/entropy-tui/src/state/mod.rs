@@ -124,6 +124,7 @@ pub struct CliConfigOverrides {
     pub sandbox: Option<SandboxMode>,
     pub check: Option<String>,
     pub web_fetch: bool,
+    pub web_search: bool,
     pub persistent_shell: bool,
 }
 
@@ -266,6 +267,7 @@ pub fn compute_approval_diff_preview(
     arguments: &str,
 ) -> Vec<String> {
     const MAX_PREVIEW_LINES: usize = 12;
+    const MAX_PREVIEW_FILE_BYTES: u64 = 2 * 1024 * 1024;
     if name != "edit" && name != "write" {
         return Vec::new();
     }
@@ -281,16 +283,42 @@ pub fn compute_approval_diff_preview(
     } else {
         workspace_root.join(candidate)
     };
-    // Only inspect files inside the workspace root so we never leak external paths.
-    if let (Ok(ws_canon), Ok(target_canon)) = (
-        std::fs::canonicalize(workspace_root),
-        std::fs::canonicalize(&full),
-    ) && !target_canon.starts_with(&ws_canon)
-    {
+    // Fail closed: only inspect files provably inside the canonical workspace root.
+    let Ok(ws_canon) = std::fs::canonicalize(workspace_root) else {
         return Vec::new();
-    }
-
-    let existing = std::fs::read_to_string(&full).unwrap_or_default();
+    };
+    let existing = if let Ok(target_canon) = std::fs::canonicalize(&full) {
+        if !target_canon.starts_with(&ws_canon) {
+            return Vec::new();
+        }
+        let Ok(meta) = std::fs::metadata(&target_canon) else {
+            return Vec::new();
+        };
+        if !meta.is_file() || meta.len() > MAX_PREVIEW_FILE_BYTES {
+            return Vec::new();
+        }
+        std::fs::read_to_string(&target_canon).unwrap_or_default()
+    } else {
+        // New file (not yet on disk): verify the deepest existing ancestor is inside workspace
+        // and no `..` component exists in the unresolved tail.
+        let mut ancestor = full.clone();
+        while !ancestor.exists() {
+            if ancestor
+                .components()
+                .next_back()
+                .is_some_and(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Vec::new();
+            }
+            if !ancestor.pop() {
+                return Vec::new();
+            }
+        }
+        if !std::fs::canonicalize(&ancestor).is_ok_and(|c| c.starts_with(&ws_canon)) {
+            return Vec::new();
+        }
+        String::new()
+    };
     let diff = if name == "write" {
         let Some(new_content) = val["content"].as_str() else {
             return Vec::new();
@@ -963,6 +991,9 @@ impl AppState {
         if pending.cli_overrides.web_fetch {
             merged.web_fetch = Some(true);
         }
+        if pending.cli_overrides.web_search {
+            merged.web_search.enabled = Some(true);
+        }
         if pending.cli_overrides.persistent_shell {
             merged.persistent_shell = Some(true);
         }
@@ -1154,6 +1185,11 @@ impl AppState {
                 | "resume"
                 | "search"
                 | "find"
+                | "tasks"
+                | "todo"
+                | "web-search"
+                | "websearch"
+                | "web"
                 | "memory"
                 | "mem"
                 | "learn"
@@ -1339,6 +1375,7 @@ impl AppState {
         self.checkpoints.clear();
         self.redo_checkpoints.clear();
         self.sessions.file_tracker().clear();
+        self.sessions.clear_session_approvals();
         self.emitted_message_count = 0;
         self.invalidate_transcript_cache();
         self.usage_used = 0;
@@ -1497,11 +1534,23 @@ impl AppState {
                     }
                 }
             }
+            if !restore_warnings.is_empty() {
+                // Persist remaining checkpoints so disk matches the partial restore,
+                // and leave `self.chat.messages` intact so checkpoint indices stay aligned.
+                let _ = self
+                    .store
+                    .save_checkpoints(&self.project_id, &self.chat.id, &self.checkpoints);
+                for warn in restore_warnings {
+                    self.push_notice(warn, true);
+                }
+                return false;
+            }
             self.chat.messages.truncate(msg_idx);
             self.invalidate_transcript_cache();
             self.chat.prune_state = Default::default();
             self.redo_checkpoints.clear();
             self.sessions.file_tracker().clear();
+            self.sessions.clear_session_approvals();
             self.active_subagents.clear();
             self.subagent_order.clear();
             self.usage_used = 0;
@@ -1519,9 +1568,6 @@ impl AppState {
                 .store
                 .save_checkpoints(&self.project_id, &self.chat.id, &self.checkpoints);
             self.notices.retain(|n| n.after_message <= msg_idx);
-            for warn in restore_warnings {
-                self.push_notice(warn, true);
-            }
             let file_note = if restored_files + removed_files > 0 {
                 format!(" (reverted {restored_files} modified, {removed_files} created file(s))")
             } else {
@@ -1538,6 +1584,7 @@ impl AppState {
                     self.checkpoints.clear();
                     self.redo_checkpoints.clear();
                     self.sessions.file_tracker().clear();
+                    self.sessions.clear_session_approvals();
                     self.active_subagents.clear();
                     self.subagent_order.clear();
                     self.usage_used = 0;
@@ -1838,6 +1885,13 @@ impl AppState {
 
     /// Toggles read-only Plan mode (disables `edit`/`write`/`bash` tools and shrinks tool schema tokens).
     pub fn toggle_plan_mode(&mut self) {
+        if self.plan_mode && !self.build_capabilities.edits && !self.build_capabilities.bash {
+            self.push_notice(
+                "Cannot switch to Build mode when both edits and bash are disabled by CLI flags (`--no-edits --no-bash`).",
+                true,
+            );
+            return;
+        }
         self.plan_mode = !self.plan_mode;
         if self.plan_mode {
             self.capabilities.edits = false;
@@ -1884,6 +1938,7 @@ impl AppState {
                 self.checkpoints.clear();
                 self.redo_checkpoints.clear();
                 self.sessions.file_tracker().clear();
+                self.sessions.clear_session_approvals();
                 self.emitted_message_count = 0;
                 self.busy = false;
                 self.usage_used = 0;

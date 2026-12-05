@@ -109,7 +109,8 @@ pub struct HookRunner {
 
 impl HookRunner {
     pub fn new(hooks: Vec<HookConfig>, runner: Arc<dyn CommandRunner>) -> Self {
-        Self { hooks, runner }
+        let stateless = runner.stateless_inner().unwrap_or(runner);
+        Self { hooks, runner: stateless }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -168,12 +169,20 @@ impl HookRunner {
     ) -> Option<String> {
         let mut notes = Vec::new();
         for hook in &self.hooks {
+            if *cancel.borrow() {
+                break;
+            }
             if !hook.matches(HookEvent::PostEdit, Some(tool_name)) {
                 continue;
             }
-            if hook.command.contains("{{path}}") {
+            let per_file = hook.command.contains("{{path}}")
+                || hook.command.contains("ENTROPY_TOOL_PATH");
+            if per_file {
                 let mut seen = std::collections::HashSet::new();
                 for p in paths {
+                    if *cancel.borrow() {
+                        break;
+                    }
                     if !seen.insert(p.as_str()) {
                         continue;
                     }
@@ -210,6 +219,9 @@ impl HookRunner {
     ) -> Option<String> {
         let mut notes = Vec::new();
         for hook in &self.hooks {
+            if *cancel.borrow() {
+                break;
+            }
             if !hook.matches(HookEvent::PostTool, Some(tool_name)) {
                 continue;
             }
@@ -232,6 +244,9 @@ impl HookRunner {
     pub async fn run_post_turn(&self, cancel: watch::Receiver<bool>) -> Vec<String> {
         let mut notes = Vec::new();
         for hook in &self.hooks {
+            if *cancel.borrow() {
+                break;
+            }
             if !hook.matches(HookEvent::PostTurn, None) {
                 continue;
             }
@@ -296,14 +311,13 @@ pub fn detect_post_edit_check(workspace_root: &Path) -> Option<String> {
         return Some("ruff check".to_string());
     }
     if workspace_root.join("pyproject.toml").is_file()
-        && std::fs::read_to_string(workspace_root.join("pyproject.toml"))
-            .is_ok_and(|s| s.contains("[tool.ruff]"))
+        && read_bounded_marker_text(&workspace_root.join("pyproject.toml"))
+            .is_some_and(|s| s.contains("[tool.ruff]"))
     {
         return Some("ruff check".to_string());
     }
     if workspace_root.join("package.json").is_file()
-        && std::fs::read_to_string(workspace_root.join("package.json"))
-            .ok()
+        && read_bounded_marker_text(&workspace_root.join("package.json"))
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
             .and_then(|v| v["scripts"]["typecheck"].as_str().map(str::to_string))
             .is_some()
@@ -311,6 +325,19 @@ pub fn detect_post_edit_check(workspace_root: &Path) -> Option<String> {
         return Some("npm run typecheck".to_string());
     }
     None
+}
+
+fn read_bounded_marker_text(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    const MAX_MARKER_BYTES: u64 = 256 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_MARKER_BYTES).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
 }
 
 /// Returns `true` when `post_edit_check` is explicitly set to `"lsp"` (lightweight LSP diagnostics).
@@ -321,6 +348,17 @@ pub fn is_lsp_post_edit_mode(configured: Option<&str>) -> bool {
 /// Resolves a configured `post_edit_check` shell command, expanding `"auto"` via
 /// [`detect_post_edit_check`] and returning `None` for `"off"`, `"none"`, `"false"`, or `"lsp"`.
 pub fn resolve_post_edit_check(configured: Option<&str>, workspace_root: &Path) -> Option<String> {
+    resolve_post_edit_check_with_trust(configured, workspace_root, true)
+}
+
+/// Trust-aware variant of [`resolve_post_edit_check`]: refuses to auto-detect and execute
+/// repo-controlled build/typecheck scripts (`package.json`, `Cargo.toml`, `node_modules/.bin/tsc`)
+/// when `workspace_trusted` is `false`.
+pub fn resolve_post_edit_check_with_trust(
+    configured: Option<&str>,
+    workspace_root: &Path,
+    workspace_trusted: bool,
+) -> Option<String> {
     let raw = configured?.trim();
     if raw.is_empty()
         || raw.eq_ignore_ascii_case("off")
@@ -331,10 +369,12 @@ pub fn resolve_post_edit_check(configured: Option<&str>, workspace_root: &Path) 
         return None;
     }
     if raw.eq_ignore_ascii_case("auto") {
-        detect_post_edit_check(workspace_root)
-    } else {
-        Some(raw.to_string())
+        if !workspace_trusted {
+            return None;
+        }
+        return detect_post_edit_check(workspace_root);
     }
+    Some(raw.to_string())
 }
 
 fn render_hook_command(hook: &HookConfig, tool_name: Option<&str>, path: Option<&str>) -> String {

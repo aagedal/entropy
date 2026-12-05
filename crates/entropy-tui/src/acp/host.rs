@@ -2,11 +2,11 @@
 //! and integrated terminal (`terminal/*`) execution.
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use entropy::{CommandOutput, CommandRunner, HostFileSystem, OutputCallback};
 use serde_json::{Value, json};
@@ -20,10 +20,12 @@ use super::{
 };
 
 const HOST_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCELLED_HOOK_TTL: Duration = Duration::from_secs(60);
 
 enum ClientRpcError {
     MethodNotFound,
     Cancelled,
+    TimedOut(String),
     Message(String),
 }
 
@@ -32,7 +34,7 @@ impl ClientRpcError {
         match self {
             Self::MethodNotFound => "client method not found".into(),
             Self::Cancelled => "cancelled".into(),
-            Self::Message(m) => m,
+            Self::TimedOut(m) | Self::Message(m) => m,
         }
     }
 }
@@ -76,17 +78,22 @@ impl AcpClientBridge {
 
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
+        {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            guard.retain(|_, req| {
+                req.tx.is_some() || now.saturating_duration_since(req.created_at) < CANCELLED_HOOK_TTL
+            });
+            guard.insert(
                 req_id,
                 PendingClientRequest {
                     session_id: self.session_id.clone(),
                     tx: Some(tx),
                     on_cancelled_result,
+                    created_at: now,
                 },
             );
+        }
 
         let req = json!({
             "jsonrpc": "2.0",
@@ -152,7 +159,7 @@ impl AcpClientBridge {
                         }
                     }
                     Ok(Err(_)) => Err(ClientRpcError::Cancelled),
-                    Err(_) => Err(ClientRpcError::Message(format!(
+                    Err(_) => Err(ClientRpcError::TimedOut(format!(
                         "ACP client request `{method}` timed out after {}s",
                         timeout.as_secs()
                     ))),
@@ -217,7 +224,7 @@ impl AcpHostFileSystem {
 
 fn path_is_inside_cwd(cwd: &Path, target: &Path) -> bool {
     let Ok(ws_canon) = std::fs::canonicalize(cwd) else {
-        return true;
+        return false;
     };
     let resolved = if target.is_absolute() {
         target.to_path_buf()
@@ -229,6 +236,13 @@ fn path_is_inside_cwd(cwd: &Path, target: &Path) -> bool {
     }
     let mut ancestor = resolved;
     while !ancestor.exists() {
+        if ancestor
+            .components()
+            .next_back()
+            .is_some_and(|c| matches!(c, Component::ParentDir))
+        {
+            return false;
+        }
         if !ancestor.pop() {
             return false;
         }
@@ -359,7 +373,7 @@ impl AcpTerminalRunner {
         }
     }
 
-    async fn kill_terminal(&self, terminal_id: &str) {
+    async fn kill_terminal_with_timeout(&self, terminal_id: &str, timeout: Duration) {
         let _ = self
             .bridge
             .request(
@@ -368,13 +382,18 @@ impl AcpTerminalRunner {
                     "sessionId": self.bridge.session_id,
                     "terminalId": terminal_id,
                 }),
-                Duration::from_secs(5),
+                timeout,
                 None,
             )
             .await;
     }
 
-    async fn release_terminal(&self, terminal_id: &str) {
+    async fn kill_terminal(&self, terminal_id: &str) {
+        self.kill_terminal_with_timeout(terminal_id, Duration::from_secs(5))
+            .await;
+    }
+
+    async fn release_terminal_with_timeout(&self, terminal_id: &str, timeout: Duration) {
         let _ = self
             .bridge
             .request(
@@ -383,9 +402,14 @@ impl AcpTerminalRunner {
                     "sessionId": self.bridge.session_id,
                     "terminalId": terminal_id,
                 }),
-                Duration::from_secs(5),
+                timeout,
                 None,
             )
+            .await;
+    }
+
+    async fn release_terminal(&self, terminal_id: &str) {
+        self.release_terminal_with_timeout(terminal_id, Duration::from_secs(5))
             .await;
     }
 }
@@ -422,7 +446,13 @@ impl CommandRunner for AcpTerminalRunner {
             #[cfg(not(windows))]
             let (shell, flag) = ("sh", "-c");
 
-            let cleanup_bridge = self.bridge.clone();
+            // Capture a Weak handle to `pending` so the cleanup hook stored inside `pending`
+            // never creates a strong Arc reference cycle.
+            let cleanup_session_id = self.bridge.session_id.clone();
+            let cleanup_writer = self.bridge.writer.clone();
+            let cleanup_pending = Arc::downgrade(&self.bridge.pending);
+            let cleanup_next_id = self.bridge.next_req_id.clone();
+            let cleanup_closed = self.bridge.transport_closed.clone();
             let on_cancelled_create: CancelledResultHook = Box::new(move |val| {
                 if let Some(tid) = val
                     .get("terminalId")
@@ -430,6 +460,16 @@ impl CommandRunner for AcpTerminalRunner {
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string)
                 {
+                    let Some(pending) = cleanup_pending.upgrade() else {
+                        return;
+                    };
+                    let cleanup_bridge = AcpClientBridge {
+                        session_id: cleanup_session_id,
+                        writer: cleanup_writer,
+                        pending,
+                        next_req_id: cleanup_next_id,
+                        transport_closed: cleanup_closed,
+                    };
                     tokio::spawn(async move {
                         if cleanup_bridge.is_closed() {
                             return;
@@ -441,7 +481,7 @@ impl CommandRunner for AcpTerminalRunner {
                                     "sessionId": cleanup_bridge.session_id,
                                     "terminalId": tid,
                                 }),
-                                Duration::from_secs(5),
+                                Duration::from_secs(2),
                                 None,
                             )
                             .await;
@@ -452,7 +492,7 @@ impl CommandRunner for AcpTerminalRunner {
                                     "sessionId": cleanup_bridge.session_id,
                                     "terminalId": tid,
                                 }),
-                                Duration::from_secs(5),
+                                Duration::from_secs(2),
                                 None,
                             )
                             .await;
@@ -511,25 +551,20 @@ impl CommandRunner for AcpTerminalRunner {
                     (out, summary)
                 }
                 Err(ClientRpcError::Cancelled) => {
-                    let out = if self.bridge.is_closed() {
-                        String::new()
-                    } else {
-                        self.kill_terminal(&terminal_id).await;
-                        let out = self.fetch_output(&terminal_id).await;
-                        self.release_terminal(&terminal_id).await;
-                        out
-                    };
-                    if let Some(cb) = &on_output
-                        && !out.is_empty()
-                    {
-                        cb(&out);
+                    if !self.bridge.is_closed() {
+                        // Skip the 30s `terminal/output` fetch on cancellation and bound
+                        // kill/release tightly so cancellation returns promptly.
+                        self.kill_terminal_with_timeout(&terminal_id, Duration::from_secs(2))
+                            .await;
+                        self.release_terminal_with_timeout(&terminal_id, Duration::from_secs(2))
+                            .await;
                     }
                     return Ok(CommandOutput {
-                        output: out,
+                        output: String::new(),
                         exit_summary: "cancelled".into(),
                     });
                 }
-                Err(ClientRpcError::Message(msg)) if msg.contains("timed out") => {
+                Err(ClientRpcError::TimedOut(_)) => {
                     self.kill_terminal(&terminal_id).await;
                     let out = self.fetch_output(&terminal_id).await;
                     self.release_terminal(&terminal_id).await;

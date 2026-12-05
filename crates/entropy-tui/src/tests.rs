@@ -295,10 +295,12 @@ async fn headless_jsonl_emits_terminal_summary_on_early_config_error() {
     // Pass a nonexistent workspace root so `build_turn_config` -> `Workspace::new` fails early.
     let missing_ws = dir.join("does_not_exist");
     let store = ChatStore::at(dir.join("chats"));
-    let chat = Chat::new("p_err");
+    let project_id = entropy::project_id_for_path(&missing_ws);
+    let chat = Chat::new(&project_id);
+    let chat_id = chat.id.clone();
     let res = run_headless_with_jsonl_sink(
         missing_ws,
-        store,
+        store.clone(),
         conn,
         EntropyConfig::default(),
         ApprovalPolicy::Commands,
@@ -312,9 +314,13 @@ async fn headless_jsonl_emits_terminal_summary_on_early_config_error() {
         Vec::new(),
         Some(sink),
         4,
+        false,
     )
     .await;
     assert!(res.is_err());
+    // Early workspace init failure must roll back the persisted user message.
+    let saved = store.load(&project_id, &chat_id).unwrap();
+    assert!(saved.messages.is_empty());
 
     let raw = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
     let lines: Vec<serde_json::Value> = raw

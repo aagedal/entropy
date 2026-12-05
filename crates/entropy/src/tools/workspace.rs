@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ const MAX_SEARCHED_FILE: u64 = 2 << 20;
 /// Minimum delivered slice size before redundant unchanged re-reads collapse into a short stub.
 const DEDUP_MIN_LINES: usize = 25;
 const DEDUP_MIN_BYTES: usize = 1_000;
+const DEFAULT_READ_DEDUP_WINDOW: u64 = 6;
 const MAX_TRACKED_RANGES_PER_FILE: usize = 16;
 const MIN_BUDGET_FOR_TRUNCATED_OUTLINE: usize = 2_400;
 const MAX_TRUNCATED_OUTLINE_BYTES: usize = 1_600;
@@ -63,6 +65,7 @@ struct ReadRange {
     delivered_bytes: usize,
     budget_truncated: bool,
     byte_budget: usize,
+    recorded_at_seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -76,12 +79,25 @@ struct TrackedFile {
 ///
 /// Serves two purposes:
 /// 1. Prevents `edit`/`write` from silently clobbering files modified externally after the last read.
-/// 2. Detects redundant unchanged `read` calls covering a range already visible in context, returning
-///    a compact stub instead of re-injecting thousands of duplicate tokens (with a one-shot escape
-///    hatch so an immediate retry always reads in full).
-#[derive(Debug, Default)]
+/// 2. Detects redundant unchanged `read` calls covering a range recently delivered in context,
+///    returning a compact stub instead of re-injecting thousands of duplicate tokens (with both
+///    `force: true` and a one-shot escape hatch, plus a staleness window so deliberate re-reads
+///    later in a session succeed on the first try).
+#[derive(Debug)]
 pub struct FileReadTracker {
     files: Mutex<HashMap<PathBuf, TrackedFile>>,
+    read_seq: AtomicU64,
+    dedup_window: AtomicU64,
+}
+
+impl Default for FileReadTracker {
+    fn default() -> Self {
+        Self {
+            files: Mutex::new(HashMap::new()),
+            read_seq: AtomicU64::new(0),
+            dedup_window: AtomicU64::new(DEFAULT_READ_DEDUP_WINDOW),
+        }
+    }
 }
 
 impl FileReadTracker {
@@ -89,16 +105,25 @@ impl FileReadTracker {
         Self::default()
     }
 
+    /// Configures how many recent `read` operations remain eligible for unchanged-slice
+    /// deduplication (`0` disables read deduplication while preserving stale-edit detection).
+    pub fn set_dedup_window(&self, window: u64) {
+        self.dedup_window.store(window, Ordering::Relaxed);
+    }
+
     /// Records the latest observed content fingerprint and invalidates cached read ranges for
     /// `canonical_path` (used after `edit`/`write` or empty-file reads).
     pub fn record(&self, canonical_path: &Path, bytes: &[u8]) {
-        self.files.lock().unwrap().insert(
-            canonical_path.to_path_buf(),
-            TrackedFile {
-                stamp: FileStamp::of(bytes),
-                ranges: Vec::new(),
-            },
-        );
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                canonical_path.to_path_buf(),
+                TrackedFile {
+                    stamp: FileStamp::of(bytes),
+                    ranges: Vec::new(),
+                },
+            );
     }
 
     /// Records a delivered `read` slice `(start_line..=end_line)` for `canonical_path` at its
@@ -115,14 +140,16 @@ impl FileReadTracker {
         byte_budget: usize,
     ) {
         let stamp = FileStamp::of(bytes);
+        let seq = self.read_seq.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let range = ReadRange {
             start_line,
             end_line,
             delivered_bytes,
             budget_truncated,
             byte_budget,
+            recorded_at_seq: seq,
         };
-        let mut guard = self.files.lock().unwrap();
+        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard
             .entry(canonical_path.to_path_buf())
             .or_insert_with(|| TrackedFile {
@@ -159,14 +186,22 @@ impl FileReadTracker {
         req_end: usize,
         req_budget: usize,
     ) -> Option<(usize, usize)> {
+        let window = self.dedup_window.load(Ordering::Relaxed);
+        if window == 0 {
+            return None;
+        }
+        let current_seq = self.read_seq.load(Ordering::Relaxed);
         let stamp = FileStamp::of(bytes);
-        let mut guard = self.files.lock().unwrap();
+        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.get_mut(canonical_path)?;
         if entry.stamp != stamp {
             entry.ranges.clear();
             return None;
         }
         let idx = entry.ranges.iter().position(|r| {
+            if current_seq.saturating_sub(r.recorded_at_seq) > window {
+                return false;
+            }
             let nontrivial = r.end_line.saturating_sub(r.start_line) + 1 >= DEDUP_MIN_LINES
                 || r.delivered_bytes >= DEDUP_MIN_BYTES;
             if !nontrivial {
@@ -187,7 +222,7 @@ impl FileReadTracker {
     /// Returns `false` when `canonical_path` was previously observed in this session and its
     /// on-disk contents have changed since then.
     pub fn is_fresh(&self, canonical_path: &Path, current_bytes: &[u8]) -> bool {
-        let guard = self.files.lock().unwrap();
+        let guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tracked) = guard.get(canonical_path) {
             tracked.stamp == FileStamp::of(current_bytes)
         } else {
@@ -198,7 +233,11 @@ impl FileReadTracker {
     /// Updates the recorded stamp from disk if `canonical_path` is already tracked (used after a
     /// `post-edit` auto-formatter like `rustfmt` reformats an edited file), clearing cached ranges.
     pub fn refresh_from_disk(&self, canonical_path: &Path) {
-        let is_tracked = self.files.lock().unwrap().contains_key(canonical_path);
+        let is_tracked = self
+            .files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(canonical_path);
         if !is_tracked {
             return;
         }
@@ -206,7 +245,7 @@ impl FileReadTracker {
             return;
         };
         let stamp = FileStamp::of(&bytes);
-        let mut guard = self.files.lock().unwrap();
+        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tracked) = guard.get_mut(canonical_path) {
             tracked.stamp = stamp;
             tracked.ranges.clear();
@@ -216,13 +255,21 @@ impl FileReadTracker {
     /// Clears cached read ranges across all tracked files while keeping content fingerprints
     /// intact (call after Stage 1 pruning or Stage 2 compaction evicts earlier tool outputs).
     pub fn clear_read_ranges(&self) {
-        for tracked in self.files.lock().unwrap().values_mut() {
+        for tracked in self
+            .files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values_mut()
+        {
             tracked.ranges.clear();
         }
     }
 
     pub fn clear(&self) {
-        self.files.lock().unwrap().clear();
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -336,6 +383,8 @@ pub struct Workspace {
     read_tracker: Arc<FileReadTracker>,
     /// Managed background shell processes started via `bash(background: true)`.
     background_processes: Arc<BackgroundProcessManager>,
+    /// Minimum interior similarity required for `edit`'s `BlockAnchor` fuzzy fallback.
+    block_anchor_threshold: f32,
     edits: bool,
 }
 
@@ -376,8 +425,16 @@ impl Workspace {
             lsp: None,
             read_tracker: Arc::new(FileReadTracker::new()),
             background_processes: Arc::new(BackgroundProcessManager::new()),
+            block_anchor_threshold: edit::DEFAULT_BLOCK_ANCHOR_THRESHOLD,
             edits,
         })
+    }
+
+    /// Configures the `BlockAnchor` fuzzy similarity threshold used by `edit`
+    /// (typically derived from [`crate::profile::RuntimeProfile::block_anchor_threshold`]).
+    pub fn with_block_anchor_threshold(mut self, threshold: f32) -> Self {
+        self.block_anchor_threshold = threshold.clamp(0.5, 0.99);
+        self
     }
 
     /// Attaches a session-scoped [`BackgroundProcessManager`] so background `bash` jobs survive
@@ -476,6 +533,21 @@ impl Workspace {
         self.resolver.main()
     }
 
+    /// Returns `true` when file edits (`write`/`edit`/patch apply) are enabled on this workspace.
+    pub fn allows_edits(&self) -> bool {
+        self.edits
+    }
+
+    /// Records a pre-modification snapshot of `rel_or_abs_path` into the active turn checkpoint
+    /// (if any) when the path resolves inside a writable workspace folder.
+    pub fn record_checkpoint_before_write(&self, raw_path: &str) {
+        if let Some(ckpt) = &self.checkpoint
+            && let Ok((_, resolved, _)) = self.resolver.resolve_writable(raw_path)
+        {
+            ckpt.record_before_write(&resolved);
+        }
+    }
+
     /// Returns `true` when this workspace enables mutating or command-execution tools
     /// (`edit`/`write` or `bash`), and `false` in strictly read-only / Plan mode.
     pub fn allows_actions(&self) -> bool {
@@ -501,33 +573,38 @@ impl Workspace {
         let mut tools = vec![
             tool(
                 "read",
-                "Read a file (text/image), symbol outline, or directory.",
+                "Read file (text/image), symbol outline, or directory.",
                 json!({
                     "path": { "type": "string" },
-                    "offset": { "type": "integer", "description": "1-based start line" },
-                    "limit": { "type": "integer", "description": "Max lines (default 2000)" },
-                    "outline": { "type": "boolean", "description": "Compact symbol outline instead of full text" }
+                    "offset": { "type": "integer" },
+                    "limit": { "type": "integer" },
+                    "outline": { "type": "boolean" },
+                    "force": { "type": "boolean" }
                 }),
                 &["path"],
             ),
             tool(
                 "glob",
-                "Find files by glob pattern (e.g. `**/*.rs`). Respects .gitignore.",
+                "Find files by glob (e.g. `**/*.rs`). Respects .gitignore.",
                 json!({
                     "pattern": { "type": "string" },
-                    "path": { "type": "string", "description": "Base dir (default: main folder)" }
+                    "path": { "type": "string" }
                 }),
                 &["pattern"],
             ),
             tool(
                 "grep",
-                "Regex search across files (`file:line: text`). Respects .gitignore.",
+                "Search files (`file:line: text`). Respects .gitignore.",
                 json!({
-                    "pattern": { "type": "string", "description": "Regex; `(?i)` for case-insensitive" },
+                    "pattern": { "type": "string" },
                     "path": { "type": "string" },
-                    "include": { "type": "string", "description": "File glob filter, e.g. `*.rs`" },
-                    "context": { "type": "integer", "description": "Context lines around matches (0-10)" },
-                    "files_only": { "type": "boolean", "description": "List matching files with counts only" }
+                    "include": { "type": "string" },
+                    "exclude": { "type": "string" },
+                    "fixed_strings": { "type": "boolean" },
+                    "case_insensitive": { "type": "boolean" },
+                    "context": { "type": "integer" },
+                    "files_only": { "type": "boolean" },
+                    "offset": { "type": "integer" }
                 }),
                 &["pattern"],
             ),
@@ -535,15 +612,15 @@ impl Workspace {
         if self.lsp.is_some() {
             tools.push(tool(
                 "lsp",
-                "Semantic LSP lookup: definition, references, hover, or symbols.",
+                "Semantic LSP lookup: definition, references, hover, symbols, workspace_symbol, or diagnostics.",
                 json!({
-                    "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols"] },
-                    "path": { "type": "string" },
+                    "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbol", "diagnostics"] },
+                    "path": { "type": "string", "description": "File path (optional for workspace_symbol)" },
                     "line": { "type": "integer", "description": "1-based line (for definition/references/hover)" },
                     "col": { "type": "integer", "description": "1-based column (optional if `symbol` given)" },
-                    "symbol": { "type": "string", "description": "Symbol name to auto-locate `line`/`col`" }
+                    "symbol": { "type": "string", "description": "Symbol name or workspace_symbol query" }
                 }),
-                &["op", "path"],
+                &["op"],
             ));
         }
         if self.edits {
@@ -591,9 +668,10 @@ impl Workspace {
                 &desc,
                 json!({
                     "command": { "type": "string" },
-                    "timeout": { "type": "integer", "description": "Timeout secs (default 120, max 600)" },
-                    "background": { "type": "boolean", "description": "Run in background and return handle" },
-                    "bg": { "type": "string", "description": "Manage background jobs: `list`, `output:<id>`, or `stop:<id>`" }
+                    "cwd": { "type": "string" },
+                    "timeout": { "type": "integer" },
+                    "background": { "type": "boolean" },
+                    "bg": { "type": "string", "description": "`list`, `output:<id>`, or `stop:<id>`" }
                 }),
                 &[],
             ));
@@ -796,7 +874,7 @@ impl Workspace {
             let path = resolver.resolve(&raw_path, Access::Read)?;
             let shown = resolver.show(&path);
             if path.is_dir() {
-                let listing = list_dir(&resolver, &path)?;
+                let listing = list_dir(&resolver, &path, byte_budget)?;
                 Ok::<_, String>((path, shown, Some(listing)))
             } else {
                 Ok((path, shown, None))
@@ -886,18 +964,20 @@ impl Workspace {
         }
         let max_end = (offset - 1 + limit).min(total);
 
-        if let Some((covered_start, covered_end)) =
-            self.read_tracker
-                .check_duplicate_read(&path, &bytes, offset, max_end, byte_budget)
+        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+        if !force
+            && let Some((covered_start, covered_end)) =
+                self.read_tracker
+                    .check_duplicate_read(&path, &bytes, offset, max_end, byte_budget)
         {
             if covered_end < total {
                 let next = covered_end + 1;
                 return Ok(format!(
-                    "[{shown} — lines {covered_start}–{covered_end} of {total} unchanged since earlier read in this session; refer to the earlier output above, or call read(path={shown:?}, offset={next}) to continue (calling the same range again will re-read it in full).]\n"
+                    "[{shown} — lines {covered_start}–{covered_end} of {total} unchanged since earlier read in this session; refer to the earlier output above, call read(path={shown:?}, offset={next}) to continue, or pass force=true to re-read in full.]\n"
                 ));
             }
             return Ok(format!(
-                "[{shown} — lines {covered_start}–{covered_end} of {total} unchanged since earlier read in this session; refer to the earlier output above (calling the same range again will re-read it in full).]\n"
+                "[{shown} — lines {covered_start}–{covered_end} of {total} unchanged since earlier read in this session; refer to the earlier output above, or pass force=true to re-read in full.]\n"
             ));
         }
 
@@ -996,9 +1076,11 @@ impl Workspace {
         let resolver = Arc::clone(&self.resolver);
         tokio::task::spawn_blocking(move || {
             let root = resolver.resolve(&raw_path, Access::Read)?;
-            let mut found: Vec<String> = walk_files(&root, Some(&pattern))?
-                .map(|p| resolver.show(&p))
-                .collect();
+            let allowed_roots: Vec<PathBuf> = resolver.folders.iter().map(|f| f.path.clone()).collect();
+            let mut found: Vec<String> =
+                walk_files_in_workspace(&root, Some(&pattern), None, &allowed_roots)?
+                    .map(|p| resolver.show(&p))
+                    .collect();
             found.sort();
             if found.is_empty() {
                 return Ok(format!("No files match {pattern}."));
@@ -1021,7 +1103,23 @@ impl Workspace {
         cancel: watch::Receiver<bool>,
     ) -> Result<String, String> {
         let pattern = str_arg(args, "pattern")?.to_string();
-        let regex = regex::Regex::new(&pattern).map_err(|e| format!("bad regular expression: {e}"))?;
+        let fixed_strings = args
+            .get("fixed_strings")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let case_insensitive = args
+            .get("case_insensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let effective_pattern = if fixed_strings {
+            regex::escape(&pattern)
+        } else {
+            pattern.clone()
+        };
+        let regex = regex::RegexBuilder::new(&effective_pattern)
+            .case_insensitive(case_insensitive)
+            .build()
+            .map_err(|e| format!("bad regular expression: {e}"))?;
         let raw_path = args
             .get("path")
             .and_then(Value::as_str)
@@ -1029,6 +1127,10 @@ impl Workspace {
             .to_string();
         let include = args
             .get("include")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let exclude = args
+            .get("exclude")
             .and_then(Value::as_str)
             .map(str::to_string);
         let context = args
@@ -1040,19 +1142,32 @@ impl Workspace {
             .get("files_only")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let match_offset = args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
         let resolver = Arc::clone(&self.resolver);
 
         tokio::task::spawn_blocking(move || {
             let root = resolver.resolve(&raw_path, Access::Read)?;
+            let allowed_roots: Vec<PathBuf> =
+                resolver.folders.iter().map(|f| f.path.clone()).collect();
             let mut files: Vec<PathBuf> = if root.is_file() {
                 vec![root.clone()]
             } else {
-                walk_files(&root, include.as_deref())?.collect()
+                walk_files_in_workspace(
+                    &root,
+                    include.as_deref(),
+                    exclude.as_deref(),
+                    &allowed_roots,
+                )?
+                .collect()
             };
             files.sort();
 
             if files_only {
                 let mut matched_files: Vec<(String, usize)> = Vec::new();
+                let mut seen_files = 0usize;
                 let mut has_more_files = false;
                 for file in files {
                     if *cancel.borrow() {
@@ -1078,11 +1193,20 @@ impl Workspace {
                         .filter(|line| regex.is_match(line))
                         .count();
                     if count > 0 {
+                        if seen_files < match_offset {
+                            seen_files += 1;
+                            continue;
+                        }
+                        seen_files += 1;
                         matched_files.push((resolver.show(&file), count));
                     }
                 }
                 if matched_files.is_empty() {
-                    return Ok(format!("No matches for {pattern}."));
+                    return Ok(if match_offset > 0 && seen_files > 0 {
+                        format!("No more matches for {pattern} after offset {match_offset} ({seen_files} total matching files).")
+                    } else {
+                        format!("No matches for {pattern}.")
+                    });
                 }
                 let mut out = String::new();
                 for (shown, count) in matched_files {
@@ -1092,12 +1216,16 @@ impl Workspace {
                     ));
                 }
                 if has_more_files {
-                    out.push_str("(more matching files; narrow the search)\n");
+                    out.push_str(&format!(
+                        "(more matching files; narrow the search or pass offset={})\n",
+                        match_offset + MAX_MATCHES
+                    ));
                 }
                 return Ok(out);
             }
 
             let mut out = String::new();
+            let mut seen_matches = 0usize;
             let mut matches = 0usize;
             let mut has_more = false;
             'files: for file in files {
@@ -1116,10 +1244,15 @@ impl Workspace {
                     let mut shown: Option<String> = None;
                     for (i, line) in text.lines().enumerate() {
                         if regex.is_match(line) {
+                            if seen_matches < match_offset {
+                                seen_matches += 1;
+                                continue;
+                            }
                             if matches >= MAX_MATCHES {
                                 has_more = true;
                                 break 'files;
                             }
+                            seen_matches += 1;
                             matches += 1;
                             let s = shown.get_or_insert_with(|| resolver.show(&file));
                             out.push_str(&format!(
@@ -1134,10 +1267,15 @@ impl Workspace {
                     let mut hit_indices: Vec<usize> = Vec::new();
                     for (i, line) in text.lines().enumerate() {
                         if regex.is_match(line) {
+                            if seen_matches < match_offset {
+                                seen_matches += 1;
+                                continue;
+                            }
                             if matches >= MAX_MATCHES {
                                 has_more = true;
                                 break;
                             }
+                            seen_matches += 1;
                             matches += 1;
                             hit_indices.push(i);
                         }
@@ -1180,10 +1318,17 @@ impl Workspace {
                 }
             }
             if matches == 0 {
-                return Ok(format!("No matches for {pattern}."));
+                return Ok(if match_offset > 0 && seen_matches > 0 {
+                    format!("No more matches for {pattern} after offset {match_offset} ({seen_matches} total matches).")
+                } else {
+                    format!("No matches for {pattern}.")
+                });
             }
             if has_more {
-                out.push_str("(more matches; narrow the search)\n");
+                out.push_str(&format!(
+                    "(more matches; narrow the search or pass offset={})\n",
+                    match_offset + MAX_MATCHES
+                ));
             }
             Ok(out)
         })
@@ -1202,12 +1347,57 @@ impl Workspace {
             .as_ref()
             .ok_or_else(|| "no LSP server is configured for this workspace".to_string())?;
         let op = str_arg(args, "op")?.trim().to_ascii_lowercase();
+        if matches!(op.as_str(), "workspace_symbol" | "workspace_symbols" | "ws_symbol") {
+            let query = args
+                .get("symbol")
+                .or_else(|| args.get("query"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if query.is_empty() {
+                return Err("`workspace_symbol` requires `symbol` (or `query`)".into());
+            }
+            let hint_path = if let Some(raw_p) = args
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (p, _) = self.resolve_async(raw_p, Access::Read).await?;
+                Some(p)
+            } else {
+                None
+            };
+            return match lsp
+                .workspace_symbols(query, hint_path.as_deref(), cancel)
+                .await
+            {
+                Some(symbols) => {
+                    let count = symbols.len();
+                    let body =
+                        crate::lsp::format_lsp_workspace_symbols(self.main(), &symbols, byte_budget);
+                    Ok(format!(
+                        "[workspace_symbol `{query}` — {count} match{}]\n{body}",
+                        if count == 1 { "" } else { "es" }
+                    ))
+                }
+                None => Ok(format!("No workspace symbols matching `{query}`.")),
+            };
+        }
+
         let (path, shown) = self.resolve_async(str_arg(args, "path")?, Access::Read).await?;
         let is_dir = tokio::fs::metadata(&path)
             .await
             .is_ok_and(|m| m.is_dir());
         if is_dir {
             return Err(format!("{shown} is a directory; pass a source file path"));
+        }
+
+        if matches!(op.as_str(), "diagnostics" | "diag") {
+            return match lsp.diagnostics_for_paths(&[path], cancel).await {
+                Some(diag) => Ok(format!("[{shown} — LSP diagnostics]\n{diag}")),
+                None => Ok(format!("[{shown} — 0 LSP diagnostics]")),
+            };
         }
 
         if matches!(op.as_str(), "symbols" | "outline") {
@@ -1226,7 +1416,7 @@ impl Workspace {
 
         if !matches!(op.as_str(), "definition" | "def" | "references" | "refs" | "hover") {
             return Err(format!(
-                "invalid `op` `{op}` (expected `definition`, `references`, `hover`, or `symbols`)"
+                "invalid `op` `{op}` (expected `definition`, `references`, `hover`, `symbols`, `workspace_symbol`, or `diagnostics`)"
             ));
         }
 
@@ -1430,16 +1620,19 @@ impl Workspace {
             }
         };
 
-        fn apply_op(shown: &str, text: &str, op: &EditOp) -> Result<edit::EditOutcome, String> {
+        let threshold = self.block_anchor_threshold;
+        let apply_op = move |shown: &str, text: &str, op: &EditOp| -> Result<edit::EditOutcome, String> {
             match op {
-                EditOp::Multi(specs) => edit::apply_multi_edit(shown, text, specs),
+                EditOp::Multi(specs) => {
+                    edit::apply_multi_edit_with_threshold(shown, text, specs, threshold)
+                }
                 EditOp::Single {
                     old,
                     new,
                     replace_all,
-                } => edit::apply_edit(shown, text, old, new, *replace_all),
+                } => edit::apply_edit_with_threshold(shown, text, old, new, *replace_all, threshold),
             }
-        }
+        };
 
         let (shown, outcome) = if let Some(host_fs) = &self.host_fs {
             let resolver = Arc::clone(&self.resolver);
@@ -1573,9 +1766,46 @@ impl Workspace {
             };
         }
 
-        let command = str_arg(args, "command")?;
+        let raw_command = str_arg(args, "command")?;
+        let effective_command: String = if let Some(raw_cwd) = args
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (dir, shown) = self.resolve_async(raw_cwd, Access::Read).await?;
+            let is_dir = tokio::fs::metadata(&dir).await.is_ok_and(|m| m.is_dir());
+            if !is_dir {
+                return Err(format!("`cwd` `{shown}` is not a directory"));
+            }
+            let dir_str = dir.to_string_lossy();
+            #[cfg(windows)]
+            {
+                let clean_dir = if let Some(rest) = dir_str.strip_prefix(r"\\?\UNC\") {
+                    format!(r"\\{rest}")
+                } else if let Some(rest) = dir_str.strip_prefix(r"\\?\") {
+                    rest.to_string()
+                } else {
+                    dir_str.into_owned()
+                };
+                let escaped = clean_dir.replace('"', "\"\"");
+                format!("cd /d \"{escaped}\" && {raw_command}")
+            }
+            #[cfg(not(windows))]
+            {
+                let quoted = format!("'{}'", dir_str.replace('\'', "'\\''"));
+                // Subshell-scoped `cd` so persistent shells don't leak `cwd` to later calls,
+                // with newlines around `{ ... }` so trailing `# comments` never swallow `}`.
+                format!("( cd {quoted} && {{\n{raw_command}\n}} )")
+            }
+        } else {
+            raw_command.to_string()
+        };
         if args.get("background").and_then(Value::as_bool).unwrap_or(false) {
-            return self.background_processes.start(runner.as_ref(), command).await;
+            return self
+                .background_processes
+                .start(runner.as_ref(), &effective_command)
+                .await;
         }
         let timeout = args
             .get("timeout")
@@ -1583,7 +1813,12 @@ impl Workspace {
             .unwrap_or(DEFAULT_TIMEOUT)
             .clamp(1, MAX_TIMEOUT);
         let mut output = runner
-            .run_streaming(command, Duration::from_secs(timeout), cancel, on_output)
+            .run_streaming(
+                &effective_command,
+                Duration::from_secs(timeout),
+                cancel,
+                on_output,
+            )
             .await?;
         output.output = super::compact_command_output(&output.output);
         Ok(output.format())
@@ -1912,7 +2147,7 @@ fn write_file_contained(
     std::fs::write(target, bytes)
 }
 
-fn list_dir(resolver: &PathResolver, dir: &Path) -> Result<String, String> {
+fn list_dir(resolver: &PathResolver, dir: &Path, byte_budget: usize) -> Result<String, String> {
     let mut entries: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", resolver.show(dir)))?
         .flatten()
@@ -1927,28 +2162,39 @@ fn list_dir(resolver: &PathResolver, dir: &Path) -> Result<String, String> {
         .collect();
     entries.sort();
     let total = entries.len();
-    entries.truncate(MAX_LISTED);
-    let mut out = format!(
-        "{}/ ({total} entries)\n{}\n",
-        resolver.show(dir),
-        entries.join("\n")
-    );
-    if total > MAX_LISTED {
-        out.push_str(&format!("({} more not shown)\n", total - MAX_LISTED));
+    let cap = byte_budget.max(512);
+    let mut out = format!("{}/ ({total} entries)\n", resolver.show(dir));
+    let mut shown_count = 0usize;
+    for entry in entries.into_iter().take(MAX_LISTED) {
+        let line_len = entry.len() + 1;
+        if shown_count > 0 && out.len() + line_len + 48 > cap {
+            break;
+        }
+        out.push_str(&entry);
+        out.push('\n');
+        shown_count += 1;
+    }
+    if total > shown_count {
+        out.push_str(&format!("({} more not shown)\n", total - shown_count));
     }
     Ok(out)
 }
 
-fn walk_files(root: &Path, include: Option<&str>) -> Result<impl Iterator<Item = PathBuf>, String> {
+fn walk_files_in_workspace(
+    root: &Path,
+    include: Option<&str>,
+    exclude: Option<&str>,
+    allowed_roots: &[PathBuf],
+) -> Result<impl Iterator<Item = PathBuf>, String> {
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
         .require_git(false)
         .filter_entry(|e| e.file_name() != ".git");
-    // Build the include glob matcher separately instead of passing it to `builder.overrides(...)`:
-    // in the `ignore` crate, positive `OverrideBuilder` rules take precedence over `.gitignore`
-    // and would otherwise un-ignore `target/`, `node_modules/`, etc. on patterns like `*`.
-    let matcher = match include {
+    // Build the include/exclude glob matchers separately instead of passing them to
+    // `builder.overrides(...)`: in the `ignore` crate, positive `OverrideBuilder` rules take
+    // precedence over `.gitignore` and would otherwise un-ignore `target/`, `node_modules/`, etc.
+    let include_matcher = match include.map(str::trim).filter(|s| !s.is_empty()) {
         Some(pattern) => {
             let mut overrides = ignore::overrides::OverrideBuilder::new(root);
             overrides
@@ -1958,18 +2204,50 @@ fn walk_files(root: &Path, include: Option<&str>) -> Result<impl Iterator<Item =
         }
         None => None,
     };
+    let exclude_matcher = match exclude.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pattern) => {
+            let mut overrides = ignore::overrides::OverrideBuilder::new(root);
+            overrides
+                .add(pattern)
+                .map_err(|e| format!("bad exclude pattern {pattern}: {e}"))?;
+            Some(overrides.build().map_err(|e| e.to_string())?)
+        }
+        None => None,
+    };
     let root_owned = root.to_path_buf();
+    let allowed = allowed_roots.to_vec();
     Ok(builder
         .build()
         .flatten()
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-        .map(|e| e.into_path())
-        .filter(move |path| match &matcher {
-            Some(m) => {
-                let rel = path.strip_prefix(&root_owned).unwrap_or(path);
-                m.matched(rel, false).is_whitelist()
+        .filter_map(move |e| {
+            let ft = e.file_type()?;
+            if ft.is_file() {
+                return Some(e.into_path());
             }
-            None => true,
+            if ft.is_symlink() {
+                let p = e.into_path();
+                if let Ok(canon) = std::fs::canonicalize(&p)
+                    && canon.is_file()
+                    && allowed.iter().any(|r| canon.starts_with(r))
+                {
+                    return Some(p);
+                }
+            }
+            None
+        })
+        .filter(move |path| {
+            let rel = path.strip_prefix(&root_owned).unwrap_or(path);
+            if let Some(m) = &include_matcher
+                && !m.matched(rel, false).is_whitelist()
+            {
+                return false;
+            }
+            if let Some(m) = &exclude_matcher
+                && m.matched(rel, false).is_whitelist()
+            {
+                return false;
+            }
+            true
         }))
 }
 

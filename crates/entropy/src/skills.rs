@@ -176,10 +176,30 @@ pub fn discover_in_with_trust(
 }
 
 fn read_bounded_utf8(path: &Path, limit: u64) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > limit {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is owned by `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+            // SAFETY: clearing `O_NONBLOCK` after confirming `file` is a regular file.
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
     }
     let mut buf = Vec::new();
     file.take(limit + 1).read_to_end(&mut buf).ok()?;
@@ -328,23 +348,34 @@ fn validate_skill_base_dir(base_dir: &Path, scope: SkillScope) -> anyhow::Result
         None
     };
 
-    // Walk every existing ancestor component of `base_dir` (checking `symlink_metadata`, NOT
-    // `exists()`, so dangling symlinks are detected too). Skip only top-level OS root entries
-    // directly under `/` (such as macOS `/var -> private/var` and `/tmp -> private/tmp`).
+    // Walk existing components of `base_dir` stopping at `project_root` (for project skills) or
+    // checking `base_dir` + its immediate parent (for global skills, so legitimate user-managed
+    // symlinked ancestors like Nix/Stow `~/.config` or `~/work -> /mnt/data/work` are allowed,
+    // while pre-planted `.entropy -> /outside` or `skills -> /outside` symlinks are rejected).
     let mut nearest_existing: Option<PathBuf> = None;
     let mut cur = base_dir.to_path_buf();
+    let stop_at = project_root.as_deref();
+    let mut global_checked = 0usize;
     loop {
         if let Ok(meta) = std::fs::symlink_metadata(&cur) {
             if nearest_existing.is_none() {
                 nearest_existing = Some(cur.clone());
             }
             let is_top_level_root_entry = cur.parent() == Some(Path::new("/"));
-            if meta.file_type().is_symlink() && !is_top_level_root_entry {
+            let should_check = match stop_at {
+                Some(root) => cur != root && cur.starts_with(root),
+                None => global_checked < 2,
+            };
+            if should_check && meta.file_type().is_symlink() && !is_top_level_root_entry {
                 bail!(
                     "Refusing to save skill through symlinked directory `{}`.",
                     cur.display()
                 );
             }
+        }
+        global_checked += 1;
+        if stop_at.is_some_and(|root| cur == root) {
+            break;
         }
         if !cur.pop() {
             break;
@@ -545,11 +576,22 @@ pub fn parse_skill_md(
     let mut description = String::new();
     let body;
 
-    let normalized = raw.replace("\r\n", "\n");
+    let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw).replace("\r\n", "\n");
     if let Some(after_open) = normalized.strip_prefix("---\n") {
-        if let Some(rest) = after_open.strip_prefix("---\n") {
-            body = rest.trim().to_string();
-        } else if let Some((fm, rest)) = after_open.split_once("\n---\n") {
+        // Locate closing `---` line (tolerating trailing spaces or EOF without trailing newline).
+        let mut fm_end = None;
+        let mut rest_start = 0usize;
+        let mut offset = 0usize;
+        for line in after_open.split_inclusive('\n') {
+            if line.trim() == "---" {
+                fm_end = Some(offset);
+                rest_start = offset + line.len();
+                break;
+            }
+            offset += line.len();
+        }
+        if let Some(end) = fm_end {
+            let fm = &after_open[..end];
             for line in fm.lines() {
                 if let Some((k, v)) = line.split_once(':') {
                     let key = k.trim();
@@ -566,7 +608,7 @@ pub fn parse_skill_md(
                     }
                 }
             }
-            body = rest.trim().to_string();
+            body = after_open[rest_start..].trim().to_string();
         } else {
             body = normalized.trim().to_string();
         }
@@ -730,5 +772,20 @@ mod tests {
             "escaped symlink skill must be ignored: {found:?}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_skill_md_handles_utf8_bom_and_trailing_space_fence() {
+        let raw = "\u{feff}---\nname: bom-skill\ndescription: Handles BOM\n---   \nDo the work.\n";
+        let skill = parse_skill_md(
+            raw,
+            "bom-skill",
+            SkillScope::Project,
+            PathBuf::from("/tmp/bom-skill/SKILL.md"),
+        )
+        .expect("should parse skill with BOM");
+        assert_eq!(skill.name, "bom-skill");
+        assert_eq!(skill.description, "Handles BOM");
+        assert_eq!(skill.instructions, "Do the work.");
     }
 }

@@ -1915,3 +1915,125 @@ async fn strict_server_max_tokens_400_clamps_and_retries_and_520_retries() {
     assert_eq!(calls[1]["max_tokens"], 8_192);
     assert_eq!(calls[2]["max_tokens"], 200_000 - 196_000 - 256);
 }
+
+#[test]
+fn strip_images_from_body_strips_tool_result_images_on_responses_and_anthropic() {
+    let mut resp_body = json!({
+        "input": [{
+            "type": "function_call_output",
+            "call_id": "c1",
+            "output": [
+                {"type": "input_text", "text": "preview"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+            ]
+        }]
+    });
+    assert!(strip_images_from_body(WireProtocol::OpenAiResponses, &mut resp_body));
+    assert_eq!(resp_body["input"][0]["output"][1]["type"], "input_text");
+
+    let mut ant_body = json!({
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "c1",
+                "content": [
+                    {"type": "text", "text": "preview"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+                ]
+            }]
+        }]
+    });
+    assert!(strip_images_from_body(WireProtocol::AnthropicMessages, &mut ant_body));
+    assert_eq!(ant_body["messages"][0]["content"][0]["content"][1]["type"], "text");
+}
+
+#[test]
+fn gemini_schema_resolves_defs_refs_and_nullable_type_arrays() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "mcp_demo",
+            "description": "demo",
+            "parameters": {
+                "type": "object",
+                "$defs": {
+                    "Filter": {
+                        "type": "object",
+                        "properties": {
+                            "tag": { "type": ["string", "null"] }
+                        }
+                    }
+                },
+                "properties": {
+                    "filter": { "$ref": "#/$defs/Filter", "description": "optional filter" }
+                }
+            }
+        }
+    })];
+    let req = build_gemini_request(
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &tools,
+        None,
+        None,
+    );
+    let params = &req["tools"][0]["functionDeclarations"][0]["parameters"];
+    assert!(params.get("$defs").is_none());
+    let filter = &params["properties"]["filter"];
+    assert!(filter.get("$ref").is_none());
+    assert_eq!(filter["type"], "object");
+    assert_eq!(filter["description"], "optional filter");
+    assert_eq!(filter["properties"]["tag"]["type"], "string");
+    assert_eq!(filter["properties"]["tag"]["nullable"], true);
+}
+
+#[test]
+fn extract_text_tool_calls_ignores_fenced_markdown_examples() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }
+        }
+    })];
+    let md = "Example syntax:\n```xml\n<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"Cargo.toml\"}}</tool_call>\n```\n";
+    let (cleaned, calls) = extract_text_tool_calls(md, &tools);
+    assert!(calls.is_empty(), "fenced example must not execute: {calls:?}");
+    assert_eq!(cleaned, md);
+    assert!(!crate::engine::contains_unparsed_tool_call(md, &["read"]));
+}
+
+#[test]
+fn anthropic_merged_assistant_turns_keep_thinking_blocks_before_text() {
+    let req = build_anthropic_request(
+        "claude-sonnet-4-5",
+        "sys",
+        &[
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "first text"}),
+            json!({"role": "assistant", "content": "second text", "reasoning": "thought", "reasoning_signature": "sig1"}),
+        ],
+        &[],
+        true,
+        4096,
+    );
+    let blocks = req["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(blocks[0]["type"], "thinking");
+    assert_eq!(blocks[1]["type"], "text");
+    assert_eq!(blocks[2]["type"], "text");
+}
+
+#[test]
+fn resolve_request_url_preserves_gemini_query_params() {
+    let ep = ModelEndpoint::new(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?key=secret&alt=sse",
+        "",
+        "gemini-2.5-pro",
+        1_000_000,
+    );
+    let non_stream = resolve_request_url(&ep, WireProtocol::GoogleGenAi, false);
+    assert!(non_stream.ends_with(":generateContent?key=secret"), "{non_stream}");
+    let stream = resolve_request_url(&ep, WireProtocol::GoogleGenAi, true);
+    assert!(stream.contains("key=secret") && stream.contains("alt=sse"), "{stream}");
+}

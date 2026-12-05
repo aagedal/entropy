@@ -119,6 +119,9 @@ pub struct StreamReply {
     pub cut_mid_thought: bool,
     /// Populated when the streaming repetition guard aborted the generation early.
     pub repetition_abort: Option<crate::wire::RepetitionAbort>,
+    /// Provider-reported reasoning/thinking token count included in `usage.completion_tokens`
+    /// (e.g. OpenAI `output_tokens_details.reasoning_tokens`, Gemini `thoughtsTokenCount`).
+    pub reasoning_tokens: u64,
 }
 
 impl StreamReply {
@@ -208,16 +211,28 @@ pub(crate) fn is_truncated_tool_call(reply: &StreamReply, call: &ToolCall) -> bo
     reply.is_truncated() && !is_valid_json_object(&call.arguments)
 }
 
-/// Finds the first `\n\n` or `\r\n\r\n` boundary in a raw byte buffer so multi-byte UTF-8
-/// characters split across HTTP chunks are never decoded mid-sequence.
+/// Finds the first SSE event boundary (`\n\n`, `\r\n\r\n`, `\n\r\n`, `\r\n\n`, or `\r\r`)
+/// in a raw byte buffer so multi-byte UTF-8 characters split across HTTP chunks are never decoded mid-sequence.
 pub fn find_sse_event_end(buf: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0;
     while i + 1 < buf.len() {
-        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
-            return Some((i, i + 2));
-        }
-        if i + 3 < buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
-            return Some((i, i + 4));
+        if buf[i] == b'\n' {
+            if buf[i + 1] == b'\n' {
+                return Some((i, i + 2));
+            }
+            if i + 2 < buf.len() && buf[i + 1] == b'\r' && buf[i + 2] == b'\n' {
+                return Some((i, i + 3));
+            }
+        } else if buf[i] == b'\r' {
+            if i + 3 < buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+                return Some((i, i + 4));
+            }
+            if i + 2 < buf.len() && buf[i + 1] == b'\n' && buf[i + 2] == b'\n' {
+                return Some((i, i + 3));
+            }
+            if buf[i + 1] == b'\r' {
+                return Some((i, i + 2));
+            }
         }
         i += 1;
     }
@@ -256,6 +271,7 @@ pub(crate) fn consume_sse_event_with_state(
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(Value::as_u64)
+                .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
                 .or_else(|| {
                     value
                         .get("timings")
@@ -263,6 +279,14 @@ pub(crate) fn consume_sse_event_with_state(
                         .and_then(Value::as_u64)
                 })
                 .unwrap_or_else(|| reply.usage.map_or(0, |u| u.cached_tokens));
+            if let Some(rt) = usage
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(Value::as_u64)
+                && rt > 0
+            {
+                reply.reasoning_tokens = rt;
+            }
             let total_tokens = usage
                 .get("total_tokens")
                 .and_then(Value::as_u64)

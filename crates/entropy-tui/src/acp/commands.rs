@@ -270,7 +270,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 .await;
                 return true;
             }
-            spawn_acp_turn(
+            let _ = spawn_acp_turn(
                 sess,
                 session_id,
                 req_id,

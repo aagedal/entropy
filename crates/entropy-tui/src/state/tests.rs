@@ -1109,3 +1109,36 @@ fn subagent_usage_rolls_into_session_totals_and_new_slash_commands_work() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn web_search_slash_command_blocks_offline_sandbox_and_shows_provider_config_note() {
+    let mut state = test_state();
+    assert!(!state.config.web_search.is_enabled());
+
+    // Offline sandbox MUST refuse enabling web search.
+    state.sandbox = entropy::SandboxMode::Workspace;
+    let _ = state.handle_slash_command("/web-search on");
+    assert!(!state.config.web_search.is_enabled());
+    let offline_notice = &state.notices.last().expect("offline notice").text;
+    assert!(offline_notice.contains("offline sandbox"), "{offline_notice}");
+
+    // With network allowed, `/web-search on` enables zero-key duckduckgo default with config.toml note.
+    state.sandbox = entropy::SandboxMode::WorkspaceNet;
+    let _ = state.handle_slash_command("/web-search on");
+    assert!(state.config.web_search.is_enabled());
+    assert_eq!(
+        state.config.web_search.effective_provider(),
+        entropy::WebSearchProviderKind::DuckDuckGo
+    );
+    let enabled_notice = &state.notices.last().expect("enabled notice").text;
+    assert!(enabled_notice.contains("duckduckgo"), "{enabled_notice}");
+    assert!(enabled_notice.contains("config.toml"), "{enabled_notice}");
+    assert!(enabled_notice.contains("searxng"), "{enabled_notice}");
+    assert!(enabled_notice.contains("firecrawl"), "{enabled_notice}");
+
+    // `/web-search off` disables cleanly.
+    let _ = state.handle_slash_command("/web-search off");
+    assert!(!state.config.web_search.is_enabled());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

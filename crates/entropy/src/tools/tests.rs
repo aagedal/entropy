@@ -1377,3 +1377,81 @@ async fn local_shell_runner_exports_noninteractive_defaults() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn read_force_and_dedup_window_and_grep_ergonomics_and_bash_cwd() {
+    let dir = std::env::temp_dir().join(format!("entropy-ergo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+    // 40-line file so read deduplication triggers.
+    let big: String = (1..=40).map(|i| format!("line_{i:02}: Hello [World]\n")).collect();
+    std::fs::write(dir.join("big.txt"), &big).unwrap();
+    std::fs::write(dir.join("sub/keep.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+    std::fs::write(dir.join("sub/skip.log"), "fn alpha() {}\n").unwrap();
+
+    let runner = Arc::new(LocalShellRunner::new(&dir));
+    let tracker = Arc::new(FileReadTracker::new());
+    tracker.set_dedup_window(2);
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_read_tracker(tracker);
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+
+    // 1. Initial read delivers full text; immediate repeat returns dedup stub; `force: true` bypasses.
+    let r1 = ws.run("read", r#"{"path":"big.txt"}"#, cancel.clone()).await;
+    assert!(r1.contains("line_01: Hello [World]"), "{r1}");
+    let r2 = ws.run("read", r#"{"path":"big.txt"}"#, cancel.clone()).await;
+    assert!(r2.contains("unchanged since earlier read"), "{r2}");
+    // Re-seed read cache, then force re-read immediately.
+    let r3 = ws.run("read", r#"{"path":"big.txt"}"#, cancel.clone()).await;
+    assert!(r3.contains("line_01: Hello [World]"), "{r3}");
+    let r4 = ws
+        .run("read", r#"{"path":"big.txt","force":true}"#, cancel.clone())
+        .await;
+    assert!(r4.contains("line_01: Hello [World]"), "force=true must bypass dedup: {r4}");
+
+    // 2. Grep fixed_strings + case_insensitive + exclude + offset.
+    let g1 = ws
+        .run(
+            "grep",
+            r#"{"pattern":"hello [world]","fixed_strings":true,"case_insensitive":true,"offset":38}"#,
+            cancel.clone(),
+        )
+        .await;
+    assert!(g1.contains("line_39:"), "{g1}");
+    assert!(g1.contains("line_40:"), "{g1}");
+    assert!(!g1.contains("line_01:"), "offset=38 should skip earlier matches: {g1}");
+
+    let g2 = ws
+        .run(
+            "grep",
+            r#"{"pattern":"alpha","exclude":"*.log"}"#,
+            cancel.clone(),
+        )
+        .await;
+    assert!(g2.contains("sub/keep.rs"), "{g2}");
+    assert!(!g2.contains("skip.log"), "exclude must filter out .log files: {g2}");
+
+    // 3. `bash(cwd="sub")` runs inside `sub` without escaping workspace.
+    #[cfg(unix)]
+    {
+        let b1 = ws
+            .run("bash", r#"{"command":"pwd","cwd":"sub"}"#, cancel.clone())
+            .await;
+        assert!(b1.contains("/sub"), "expected sub cwd: {b1}");
+    }
+    let b_escape = ws
+        .run("bash", r#"{"command":"echo hi","cwd":".."}"#, cancel)
+        .await;
+    assert!(b_escape.starts_with("Error:"), "cwd escape must fail: {b_escape}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

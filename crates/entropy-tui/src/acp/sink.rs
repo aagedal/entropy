@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use entropy::{
     EditSpec, EventSink, HarnessEvent, SessionManager, apply_edit, apply_multi_edit,
@@ -77,7 +78,7 @@ impl EventSink for AcpEventSink {
             HarnessEvent::Delta {
                 content, reasoning, ..
             } => {
-                let mut cur = self.cursor.lock().unwrap();
+                let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
                 if reasoning.len() < cur.sent_reasoning
                     || !reasoning.is_char_boundary(cur.sent_reasoning)
                 {
@@ -85,22 +86,24 @@ impl EventSink for AcpEventSink {
                 }
                 if reasoning.len() > cur.sent_reasoning {
                     let chunk = &reasoning[cur.sent_reasoning..];
-                    cur.sent_reasoning = reasoning.len();
-                    try_emit_text_chunk(&self.writer, &self.session_id, "agent_thought_chunk", chunk);
+                    if try_emit_text_chunk(&self.writer, &self.session_id, "agent_thought_chunk", chunk) {
+                        cur.sent_reasoning = reasoning.len();
+                    }
                 }
                 if content.len() < cur.sent_content || !content.is_char_boundary(cur.sent_content) {
                     cur.sent_content = 0;
                 }
                 if content.len() > cur.sent_content {
                     let chunk = &content[cur.sent_content..];
-                    cur.sent_content = content.len();
-                    try_emit_text_chunk(&self.writer, &self.session_id, "agent_message_chunk", chunk);
+                    if try_emit_text_chunk(&self.writer, &self.session_id, "agent_message_chunk", chunk) {
+                        cur.sent_content = content.len();
+                    }
                 }
             }
             HarnessEvent::Message { message, .. } => {
                 match message.get("role").and_then(Value::as_str) {
                     Some("assistant") => {
-                        let mut cur = self.cursor.lock().unwrap();
+                        let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(reasoning) = message.get("reasoning").and_then(Value::as_str) {
                             if reasoning.len() < cur.sent_reasoning
                                 || !reasoning.is_char_boundary(cur.sent_reasoning)
@@ -108,12 +111,20 @@ impl EventSink for AcpEventSink {
                                 cur.sent_reasoning = 0;
                             }
                             if reasoning.len() > cur.sent_reasoning {
-                                try_emit_text_chunk(
+                                let tail = &reasoning[cur.sent_reasoning..];
+                                if !try_emit_text_chunk(
                                     &self.writer,
                                     &self.session_id,
                                     "agent_thought_chunk",
-                                    &reasoning[cur.sent_reasoning..],
-                                );
+                                    tail,
+                                ) {
+                                    let writer = self.writer.clone();
+                                    let sid = self.session_id.clone();
+                                    let owned = tail.to_string();
+                                    tokio::spawn(async move {
+                                        emit_text_chunk(&writer, &sid, "agent_thought_chunk", &owned).await;
+                                    });
+                                }
                             }
                         }
                         if let Some(content) = message.get("content").and_then(Value::as_str) {
@@ -123,12 +134,20 @@ impl EventSink for AcpEventSink {
                                 cur.sent_content = 0;
                             }
                             if content.len() > cur.sent_content {
-                                try_emit_text_chunk(
+                                let tail = &content[cur.sent_content..];
+                                if !try_emit_text_chunk(
                                     &self.writer,
                                     &self.session_id,
                                     "agent_message_chunk",
-                                    &content[cur.sent_content..],
-                                );
+                                    tail,
+                                ) {
+                                    let writer = self.writer.clone();
+                                    let sid = self.session_id.clone();
+                                    let owned = tail.to_string();
+                                    tokio::spawn(async move {
+                                        emit_text_chunk(&writer, &sid, "agent_message_chunk", &owned).await;
+                                    });
+                                }
                             }
                         }
                         cur.sent_content = 0;
@@ -208,7 +227,7 @@ impl EventSink for AcpEventSink {
                 estimated,
                 ..
             } => {
-                let mut cur = self.cursor.lock().unwrap();
+                let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
                 cur.last_used = used;
                 cur.last_size = size;
                 drop(cur);
@@ -226,7 +245,7 @@ impl EventSink for AcpEventSink {
             }
             HarnessEvent::Metrics { metrics, .. } => {
                 let (used, size) = {
-                    let cur = self.cursor.lock().unwrap();
+                    let cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
                     (cur.last_used, cur.last_size)
                 };
                 if size > 0 || metrics.estimated_cost_usd.is_some() {
@@ -261,6 +280,7 @@ impl EventSink for AcpEventSink {
                             session_id: self.session_id.clone(),
                             tx: Some(tx),
                             on_cancelled_result: None,
+                            created_at: Instant::now(),
                         },
                     );
 
@@ -362,6 +382,29 @@ impl EventSink for AcpEventSink {
                     }
                 });
             }
+            HarnessEvent::Tasks { tasks, .. } => {
+                let entries: Vec<Value> = tasks
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "content": t.title,
+                            "priority": "medium",
+                            "status": t.status.acp_status()
+                        })
+                    })
+                    .collect();
+                let update = json!({
+                    "sessionUpdate": "plan",
+                    "entries": entries
+                });
+                if !try_emit_session_update(&self.writer, &self.session_id, update.clone()) {
+                    let writer = self.writer.clone();
+                    let sid = self.session_id.clone();
+                    tokio::spawn(async move {
+                        emit_session_update(&writer, &sid, update).await;
+                    });
+                }
+            }
             HarnessEvent::Notice { .. } | HarnessEvent::State { .. } => {}
         }
     }
@@ -400,7 +443,13 @@ fn try_emit_tool_call_start_parsed(
     status: &str,
 ) {
     let update = build_tool_call_start_update(cwd, call_id, name, parsed_input, status);
-    try_emit_session_update(writer, session_id, update);
+    if !try_emit_session_update(writer, session_id, update.clone()) {
+        let writer = writer.clone();
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            emit_session_update(&writer, &sid, update).await;
+        });
+    }
 }
 
 async fn emit_tool_call_start(
@@ -456,7 +505,13 @@ fn try_emit_tool_call_result(
     diff_block: Option<Value>,
 ) {
     let update = build_tool_call_result_update(message, diff_block);
-    try_emit_session_update(writer, session_id, update);
+    if !try_emit_session_update(writer, session_id, update.clone()) {
+        let writer = writer.clone();
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            emit_session_update(&writer, &sid, update).await;
+        });
+    }
 }
 
 async fn emit_tool_call_result(
@@ -659,7 +714,7 @@ pub(super) fn acp_tool_kind(name: &str) -> &'static str {
     match name {
         "read" => "read",
         "edit" | "write" => "edit",
-        "glob" | "grep" | "lsp" => "search",
+        "glob" | "grep" | "lsp" | "web_search" => "search",
         "bash" => "execute",
         "subagent" => "think",
         "web_fetch" => "fetch",
@@ -688,7 +743,10 @@ fn format_tool_title_value(name: &str, args: &Value) -> String {
         "glob" => format!("Glob {}", args["pattern"].as_str().unwrap_or("")),
         "grep" => format!("Search {}", args["pattern"].as_str().unwrap_or("")),
         "lsp" => {
-            let action = args["action"].as_str().unwrap_or("query");
+            let action = args["op"]
+                .as_str()
+                .or_else(|| args["action"].as_str())
+                .unwrap_or("query");
             let path = args["path"].as_str().unwrap_or("");
             if let Some(line) = args["line"].as_u64() {
                 format!("LSP {action} {path}:{line}")
@@ -719,6 +777,7 @@ fn format_tool_title_value(name: &str, args: &Value) -> String {
             }
         }
         "web_fetch" => format!("Fetch {}", args["url"].as_str().unwrap_or("")),
+        "web_search" => format!("Web search {}", args["query"].as_str().unwrap_or("")),
         other => other.to_string(),
     }
 }

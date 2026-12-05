@@ -83,6 +83,9 @@ impl AppState {
                 HarnessEvent::Notice { chat, text } if chat == self.chat.id => {
                     self.push_notice(text, false);
                 }
+                HarnessEvent::Tasks { chat, tasks } if chat == self.chat.id => {
+                    self.chat.tasks = tasks;
+                }
                 HarnessEvent::State { chat, busy, error } if chat == self.chat.id => {
                     self.busy = busy;
                     if !busy {
@@ -434,7 +437,9 @@ impl AppState {
                 }
                 if self.pin_after_connect {
                     self.pin_after_connect = false;
-                    self.save_project_config();
+                    if self.connection.reachable && !self.connection.model.is_empty() {
+                        self.save_project_config();
+                    }
                 }
             }
             TuiEvent::ModelsLoaded { seq, result: res } => {
@@ -510,12 +515,13 @@ impl AppState {
                 label,
                 result,
             } => {
-                if chat_id == self.chat.id {
-                    self.load_persisted_subagents();
+                if chat_id != self.chat.id {
+                    return;
                 }
+                self.load_persisted_subagents();
                 match result {
                     Ok(report) => {
-                        if chat_id == self.chat.id && !self.busy {
+                        if !self.busy {
                             self.chat.messages.push(json!({
                                 "role": "user",
                                 "content": format!("/review ({label})")
@@ -572,6 +578,18 @@ impl AppState {
                     if let Some(err) = error {
                         self.push_notice(err, true);
                     }
+                } else if let Some(ckpt) = checkpoint {
+                    // User switched away from `chat_id` while its turn was finishing; persist
+                    // its checkpoint against the originating chat so `/undo` isn't lost.
+                    let mut existing = self.store.load_checkpoints(&self.project_id, &chat_id);
+                    existing.push(ckpt);
+                    if existing.len() > MAX_PERSISTED_CHECKPOINTS {
+                        let excess = existing.len() - MAX_PERSISTED_CHECKPOINTS;
+                        existing.drain(..excess);
+                    }
+                    let _ = self
+                        .store
+                        .save_checkpoints(&self.project_id, &chat_id, &existing);
                 }
             }
         }

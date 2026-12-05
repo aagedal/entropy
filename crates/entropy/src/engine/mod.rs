@@ -165,8 +165,109 @@ pub enum HarnessEvent {
     Metrics { chat: String, metrics: TurnMetrics },
     /// Informational status notice (e.g. automatic compaction or mid-turn steering applied).
     Notice { chat: String, text: String },
+    /// Shared task checklist updated by the `tasks` tool.
+    Tasks { chat: String, tasks: Vec<crate::chat::TaskItem> },
     /// Turn started or ended.
     State { chat: String, busy: bool, error: Option<String> },
+}
+
+/// Built-in schema for the lightweight `tasks` checklist tool (~55 tokens).
+pub fn tasks_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "tasks",
+            "description": "Track a concise multi-step checklist visible to the user (survives compaction). Omit `items` to view.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "done", "blocked"] }
+                            },
+                            "required": ["title", "status"]
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Executes the built-in `tasks` checklist tool against `chat` and emits [`HarnessEvent::Tasks`].
+pub(crate) fn run_tasks_tool(
+    chat: &mut crate::chat::Chat,
+    arguments: &str,
+    sink: &dyn EventSink,
+) -> String {
+    const MAX_TASKS: usize = 32;
+    const MAX_TITLE_CHARS: usize = 160;
+
+    let parsed: Value = match serde_json::from_str(arguments) {
+        Ok(v) => v,
+        Err(_) if arguments.trim().is_empty() => json!({}),
+        Err(e) => return format!("Error: invalid `tasks` arguments: {e}"),
+    };
+
+    if parsed.get("clear").and_then(Value::as_bool) == Some(true) {
+        chat.tasks.clear();
+        sink.emit(HarnessEvent::Tasks {
+            chat: chat.id.clone(),
+            tasks: Vec::new(),
+        });
+        return "Cleared task list.".into();
+    }
+
+    let Some(items_val) = parsed.get("items") else {
+        return crate::chat::format_task_list(&chat.tasks);
+    };
+    let Some(arr) = items_val.as_array() else {
+        return "Error: `items` must be an array of `{title, status}` objects.".into();
+    };
+
+    let mut next_tasks = Vec::with_capacity(arr.len().min(MAX_TASKS));
+    for (idx, item) in arr.iter().take(MAX_TASKS).enumerate() {
+        let Some(raw_title) = item.get("title").and_then(Value::as_str) else {
+            continue;
+        };
+        let clean_title: String = raw_title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(MAX_TITLE_CHARS)
+            .collect();
+        if clean_title.is_empty() {
+            continue;
+        }
+        let status: crate::chat::TaskStatus = item
+            .get("status")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or(crate::chat::TaskStatus::Pending);
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| (idx + 1).to_string());
+        next_tasks.push(crate::chat::TaskItem {
+            id,
+            title: clean_title,
+            status,
+        });
+    }
+
+    chat.tasks = next_tasks;
+    sink.emit(HarnessEvent::Tasks {
+        chat: chat.id.clone(),
+        tasks: chat.tasks.clone(),
+    });
+    crate::chat::format_task_list(&chat.tasks)
 }
 
 /// Receives [`HarnessEvent`]s from the engine.
@@ -190,16 +291,19 @@ pub trait SubagentHandler: Send + Sync {
             "type": "function",
             "function": {
                 "name": "subagent",
-                "description": "Delegate a self-contained task to an isolated sub-agent and receive a concise summary.",
+                "description": "Delegate a task to an isolated sub-agent, resume one, or apply a worktree patch.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "role": { "type": "string", "description": "Explore, Research, Review, Verify, or Implement" },
-                        "description": { "type": "string", "description": "Short task label" },
-                        "prompt": { "type": "string", "description": "Self-contained task prompt" },
-                        "mode": { "type": "string", "enum": ["read_only", "verify", "worktree"], "description": "Default read_only; verify adds bash; worktree edits in isolated git worktree" }
+                        "role": { "type": "string" },
+                        "description": { "type": "string" },
+                        "prompt": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["read_only", "verify", "worktree"] },
+                        "resume": { "type": "string" },
+                        "max_steps": { "type": "integer" },
+                        "apply_patch": { "type": "string" }
                     },
-                    "required": ["description", "prompt"]
+                    "required": []
                 }
             }
         })
@@ -210,6 +314,11 @@ pub trait SubagentHandler: Send + Sync {
     /// share `SUBAGENT_CACHE_SLOT` and would otherwise thrash each other's KV cache).
     fn prefers_sequential(&self) -> bool {
         false
+    }
+
+    /// Maximum number of sub-agents allowed to run concurrently in a single parent step.
+    fn max_concurrency(&self) -> usize {
+        if self.prefers_sequential() { 1 } else { 4 }
     }
 
     fn run(
@@ -729,9 +838,33 @@ pub fn contains_unparsed_tool_call(content: &str, tool_names: &[&str]) -> bool {
         return false;
     }
 
-    // 1. Check explicit tool-call markup/control tokens on non-inline-backticked lines.
+    // 1. Check explicit tool-call markup/control tokens on non-fenced, non-inline-backticked lines.
     let lower = trimmed.to_ascii_lowercase();
+    let mut in_code_fence = false;
+    let mut fence_char = '`';
+    let mut fence_len = 0usize;
     for line in lower.lines() {
+        let raw_trimmed = line.trim();
+        if let Some(ch) = raw_trimmed.chars().next().filter(|&c| c == '`' || c == '~') {
+            let count = raw_trimmed.chars().take_while(|&c| c == ch).count();
+            if count >= 3 {
+                if !in_code_fence {
+                    in_code_fence = true;
+                    fence_char = ch;
+                    fence_len = count;
+                    continue;
+                } else if ch == fence_char
+                    && count >= fence_len
+                    && raw_trimmed[count..].trim().is_empty()
+                {
+                    in_code_fence = false;
+                    continue;
+                }
+            }
+        }
+        if in_code_fence {
+            continue;
+        }
         let stripped = strip_inline_backticks(line);
         let l = stripped.trim();
         if l.is_empty() {
@@ -858,7 +991,9 @@ fn split_prose_and_json_candidates(text: &str) -> (usize, Vec<String>) {
         if capturing_bare {
             bare_json.push_str(line);
             bare_json.push('\n');
-        } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        } else if trimmed.starts_with('{')
+            || (trimmed.starts_with('[') && looks_like_json_array_start(trimmed))
+        {
             capturing_bare = true;
             bare_json.push_str(line);
             bare_json.push('\n');
@@ -873,6 +1008,13 @@ fn split_prose_and_json_candidates(text: &str) -> (usize, Vec<String>) {
         candidates.push(bare_json);
     }
     (prose_chars, candidates)
+}
+
+/// Distinguishes bare JSON arrays (`[{...`, `[`, `["...`) from markdown links (`[foo](bar)`) or
+/// prose bracket tags (`[Note] ...`) so prose lines aren't swallowed into bare JSON candidates.
+fn looks_like_json_array_start(trimmed: &str) -> bool {
+    let rest = trimmed.strip_prefix('[').unwrap_or("").trim_start();
+    rest.is_empty() || rest.starts_with('{') || rest.starts_with('[') || rest.starts_with('"')
 }
 
 /// Returns `true` when `raw` looks like a JSON tool-call object (complete or truncated) naming

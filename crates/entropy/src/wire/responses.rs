@@ -128,11 +128,12 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
                     Value::Array(arr) => arr
                         .iter()
                         .filter_map(|p| match p["type"].as_str().unwrap_or("") {
-                            "text" => p["text"]
+                            "text" | "input_text" => p["text"]
                                 .as_str()
                                 .map(|t| json!({ "type": "input_text", "text": t })),
-                            "image_url" => p["image_url"]["url"]
+                            "image_url" | "input_image" => p["image_url"]["url"]
                                 .as_str()
+                                .or_else(|| p["image_url"].as_str())
                                 .map(|u| json!({ "type": "input_image", "image_url": u })),
                             _ => None,
                         })
@@ -244,6 +245,11 @@ pub fn consume_responses_sse(
                     reply.content.push_str(d);
                 }
             }
+            "response.reasoning_summary_part.added" => {
+                if !reply.reasoning.is_empty() && !reply.reasoning.ends_with('\n') {
+                    reply.reasoning.push_str("\n\n");
+                }
+            }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if let Some(d) = value["delta"].as_str() {
                     reply.reasoning.push_str(d);
@@ -264,6 +270,41 @@ pub fn consume_responses_sse(
                     let arguments = item["arguments"].as_str().unwrap_or("").to_string();
                     calls.push(ToolCall { id, name, arguments });
                     state.output_to_call.insert(out_idx, call_idx);
+                }
+            }
+            "response.output_item.done" => {
+                let out_idx = value["output_index"].as_u64().unwrap_or(0) as usize;
+                let item = &value["item"];
+                if item["type"].as_str() == Some("function_call") {
+                    if let Some(&call_idx) = state.output_to_call.get(&out_idx)
+                        && let Some(call) = calls.get_mut(call_idx)
+                    {
+                        if let Some(cid) = item["call_id"].as_str().filter(|s| !s.is_empty()) {
+                            call.id = cid.to_string();
+                        }
+                        if call.name.is_empty()
+                            && let Some(name) = item["name"].as_str().filter(|s| !s.is_empty())
+                        {
+                            call.name = name.to_string();
+                        }
+                        if call.arguments.is_empty()
+                            && let Some(args) = item["arguments"].as_str().filter(|s| !s.is_empty())
+                        {
+                            call.arguments = args.to_string();
+                        }
+                    } else {
+                        let call_idx = calls.len();
+                        let id = item["call_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| item["id"].as_str().filter(|s| !s.is_empty()))
+                            .unwrap_or("")
+                            .to_string();
+                        let name = item["name"].as_str().unwrap_or("").to_string();
+                        let arguments = item["arguments"].as_str().unwrap_or("").to_string();
+                        calls.push(ToolCall { id, name, arguments });
+                        state.output_to_call.insert(out_idx, call_idx);
+                    }
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -308,6 +349,14 @@ pub fn consume_responses_sse(
                         .and_then(|d| d.get("cached_tokens"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
+                    let reasoning_tok = usage
+                        .get("output_tokens_details")
+                        .and_then(|d| d.get("reasoning_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if reasoning_tok > 0 {
+                        reply.reasoning_tokens = reasoning_tok;
+                    }
                     let total = usage
                         .get("total_tokens")
                         .and_then(Value::as_u64)

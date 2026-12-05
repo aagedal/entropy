@@ -313,8 +313,9 @@ impl McpTokenStore {
             if parsed.query().is_none() && parsed.fragment().is_none() {
                 let path = parsed.path().trim_end_matches('/').to_string();
                 parsed.set_path(&path);
+                return parsed.as_str().trim_end_matches('/').to_string();
             }
-            return parsed.as_str().trim_end_matches('/').to_string();
+            return parsed.as_str().to_string();
         }
         trimmed.trim_end_matches('/').to_string()
     }
@@ -356,7 +357,10 @@ impl McpTokenStore {
         let body = serde_json::to_string_pretty(self)?;
         let seq = TOKEN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-        write_private_file(&tmp, body.as_bytes())?;
+        if let Err(err) = write_private_file(&tmp, body.as_bytes()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
         if let Err(err) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err).with_context(|| format!("saving {}", path.display()));
@@ -732,23 +736,55 @@ pub struct OAuthMetadata {
     pub scopes_supported: Vec<String>,
 }
 
-/// Extracts `resource_metadata="..."` from an HTTP `WWW-Authenticate` header (RFC 9728 §5.1).
+/// Extracts `resource_metadata="..."` from an HTTP `WWW-Authenticate` header (RFC 9728 §5.1),
+/// respecting quoted parameter values and parameter name boundaries.
 pub fn parse_www_authenticate_resource_metadata(header: &str) -> Option<String> {
-    let lower = header.to_ascii_lowercase();
-    let idx = lower.find("resource_metadata=")?;
-    let rest = header[idx + "resource_metadata=".len()..].trim_start();
-    if let Some(quoted) = rest.strip_prefix('"') {
-        let end = quoted.find('"')?;
-        let val = quoted[..end].trim();
-        (!val.is_empty()).then(|| val.to_string())
-    } else {
-        let val = rest
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .next()
-            .unwrap_or("")
-            .trim();
-        (!val.is_empty()).then(|| val.to_string())
+    const PARAM: &str = "resource_metadata=";
+    let bytes = header.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    while i < len {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        let at_boundary = i == 0 || bytes[i - 1] == b',' || bytes[i - 1].is_ascii_whitespace();
+        if at_boundary
+            && i + PARAM.len() <= len
+            && header[i..i + PARAM.len()].eq_ignore_ascii_case(PARAM)
+        {
+            let rest = header[i + PARAM.len()..].trim_start();
+            if let Some(quoted) = rest.strip_prefix('"') {
+                let end = quoted.find('"')?;
+                let val = quoted[..end].trim();
+                return (!val.is_empty()).then(|| val.to_string());
+            } else {
+                let val = rest
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                return (!val.is_empty()).then(|| val.to_string());
+            }
+        }
+        i += 1;
     }
+    None
 }
 
 /// Discovers OAuth 2.0 authorization, token, and optional registration endpoints for `server_url`.
@@ -1066,14 +1102,17 @@ async fn register_oauth_client_scoped(
             status.as_u16()
         );
     }
-    let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
     if !status.is_success() {
+        let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
         bail!(
             "OAuth Dynamic Client Registration at {parsed_ep} failed with HTTP {}: {}",
             status.as_u16(),
             clip_error_body(&body)
         );
     }
+    let body = read_bounded_oauth_text(resp)
+        .await
+        .with_context(|| format!("reading OAuth Dynamic Client Registration body from {parsed_ep}"))?;
     let val: Value = serde_json::from_str(&body)
         .with_context(|| "parsing OAuth Dynamic Client Registration response")?;
     let client_id = val["client_id"]

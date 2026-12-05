@@ -122,6 +122,7 @@ async fn rpc_handles_prompt_interactive_approval_replay_and_state() {
         initial_chat: chat,
         max_steps: 4,
         include_deltas: false,
+        workspace_trusted: false,
     };
 
     let server = tokio::spawn(async move {
@@ -263,6 +264,7 @@ async fn rpc_continue_resumes_interrupted_turn_and_undo_restores_checkpoint() {
         initial_chat: chat,
         max_steps: 4,
         include_deltas: false,
+        workspace_trusted: false,
     };
 
     let server = tokio::spawn(async move {
@@ -368,6 +370,7 @@ async fn rpc_parity_commands_cover_mode_model_fork_rewind_context_and_mcp() {
         initial_chat: chat,
         max_steps: 4,
         include_deltas: false,
+        workspace_trusted: false,
     };
 
     let server = tokio::spawn(async move {
@@ -524,6 +527,7 @@ async fn rpc_worktree_patches_list_apply_and_discard() {
         initial_chat: chat,
         max_steps: 4,
         include_deltas: false,
+        workspace_trusted: false,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -624,6 +628,7 @@ async fn rpc_exits_cleanly_on_stdout_broken_pipe() {
         initial_chat: chat,
         max_steps: 4,
         include_deltas: false,
+        workspace_trusted: false,
     };
 
     // Keep `client_tx` alive (no stdin EOF); the initial `ready` frame hits BrokenPipe and must
@@ -703,6 +708,7 @@ async fn rpc_compact_does_not_block_stop_and_tightening_approvals_clears_overrid
         initial_chat: chat,
         max_steps: 4,
         include_deltas: false,
+        workspace_trusted: false,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
