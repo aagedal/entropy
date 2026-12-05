@@ -404,11 +404,14 @@ pub(super) async fn try_handle_acp_slash_command(
             let endpoint = sess.connection.endpoint();
             let store = cfg.store.clone();
             let lsp = sess.lsp_manager.clone();
-            let sub_budget = SubagentBudget::for_endpoint(&endpoint).with_overrides(
-                sess.config.subagent.max_steps,
-                sess.config.subagent.max_tokens,
-                sess.config.subagent.max_duration_secs,
-            );
+            let profile = entropy::RuntimeProfile::detect(&endpoint);
+            let sub_budget =
+                SubagentBudget::for_profile(&profile, entropy::SubagentMode::ReadOnly)
+                    .with_overrides(
+                        sess.config.subagent.max_steps,
+                        sess.config.subagent.max_tokens,
+                        sess.config.subagent.max_duration_secs,
+                    );
             let args = rest.to_string();
             let sid = session_id.to_string();
             let writer = writer.clone();

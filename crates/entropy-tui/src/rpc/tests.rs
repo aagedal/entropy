@@ -409,7 +409,11 @@ async fn rpc_parity_commands_cover_mode_model_fork_rewind_context_and_mcp() {
 
     send(&mut client_tx, r#"{"id":"s1","cmd":"set_sandbox","mode":"workspace"}"#).await;
     let r = wait_for_event(&out_buf, |v| v["id"] == "s1").await;
-    assert_eq!(r["sandbox"], "workspace");
+    if entropy::SandboxedShellRunner::check_available_for_mode(SandboxMode::Workspace).is_ok() {
+        assert_eq!(r["sandbox"], "workspace");
+    } else {
+        assert_eq!(r["ok"], false, "expected error on host without OS sandbox: {r}");
+    }
 
     // `context`, `messages`, `skills`, `mcp_status`
     send(&mut client_tx, r#"{"id":"ctx","cmd":"context"}"#).await;

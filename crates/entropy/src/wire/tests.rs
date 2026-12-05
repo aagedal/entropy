@@ -2037,3 +2037,39 @@ fn resolve_request_url_preserves_gemini_query_params() {
     let stream = resolve_request_url(&ep, WireProtocol::GoogleGenAi, true);
     assert!(stream.contains("key=secret") && stream.contains("alt=sse"), "{stream}");
 }
+
+#[test]
+fn anthropic_skips_tool_result_for_empty_name_tool_call_and_clamp_skips_insufficient_room() {
+    let req = build_anthropic_request(
+        "claude-sonnet-4-5",
+        "sys",
+        &[
+            json!({"role": "user", "content": "hi"}),
+            json!({
+                "role": "assistant",
+                "content": "trying",
+                "tool_calls": [{
+                    "id": "call_bad",
+                    "type": "function",
+                    "function": { "name": "", "arguments": "{}" }
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_bad", "content": "error"}),
+        ],
+        &[],
+        true,
+        4096,
+    );
+    // No orphan `tool_result` referencing skipped `call_bad`.
+    let serialized = req.to_string();
+    assert!(!serialized.contains("call_bad"), "orphan tool_result leaked: {serialized}");
+
+    // When parsed room is < 1024 tokens, `clamp_reply_limit_in_body` must immediately return false.
+    let mut body = json!({ "max_tokens": 8192 });
+    assert!(!clamp_reply_limit_in_body(
+        WireProtocol::OpenAiCompletions,
+        &mut body,
+        "input length and max_tokens exceed context limit: 199500 + 8192 > 200000"
+    ));
+    assert_eq!(body["max_tokens"], 8192);
+}

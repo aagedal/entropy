@@ -191,6 +191,7 @@ impl AcpClientBridge {
 pub(super) struct AcpHostFileSystem {
     bridge: AcpClientBridge,
     cwd: PathBuf,
+    cancel: watch::Receiver<bool>,
     read_enabled: bool,
     write_enabled: bool,
 }
@@ -204,6 +205,7 @@ impl AcpHostFileSystem {
         pending: PendingClientRequests,
         next_req_id: Arc<AtomicU64>,
         transport_closed: watch::Receiver<bool>,
+        cancel: watch::Receiver<bool>,
         read_enabled: bool,
         write_enabled: bool,
     ) -> Self {
@@ -216,6 +218,7 @@ impl AcpHostFileSystem {
                 transport_closed,
             },
             cwd,
+            cancel,
             read_enabled,
             write_enabled,
         }
@@ -271,7 +274,7 @@ impl HostFileSystem for AcpHostFileSystem {
                         "path": path_str,
                     }),
                     HOST_RPC_TIMEOUT,
-                    None,
+                    Some(self.cancel.clone()),
                 )
                 .await;
             match res {
@@ -309,7 +312,7 @@ impl HostFileSystem for AcpHostFileSystem {
                         "content": body,
                     }),
                     HOST_RPC_TIMEOUT,
-                    None,
+                    Some(self.cancel.clone()),
                 )
                 .await;
             match res {

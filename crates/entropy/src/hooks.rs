@@ -393,7 +393,22 @@ fn render_hook_command(hook: &HookConfig, tool_name: Option<&str>, path: Option<
     }
     #[cfg(not(unix))]
     {
-        body
+        let sanitize_cmd_env = |val: &str| -> String {
+            val.chars()
+                .map(|c| match c {
+                    '\r' | '\n' | '\0' => ' ',
+                    '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^' => '_',
+                    other => other,
+                })
+                .collect()
+        };
+        format!(
+            "set \"ENTROPY_HOOK_EVENT={}\" & set \"ENTROPY_TOOL_NAME={}\" & set \"ENTROPY_TOOL_PATH={}\" & ({})",
+            sanitize_cmd_env(hook.event.label()),
+            sanitize_cmd_env(tool),
+            sanitize_cmd_env(path_str),
+            body
+        )
     }
 }
 

@@ -189,12 +189,16 @@ async fn fetch_url(
         return Err("cancelled".into());
     }
     let mut current = reqwest::Url::parse(raw_url)
-        .map_err(|e| format!("invalid URL `{raw_url}`: {e}"))?;
+        .map_err(|e| format!("invalid URL: {e}"))?;
 
     for hop in 0..=MAX_REDIRECT_HOPS {
+        if !current.username().is_empty() || current.password().is_some() {
+            return Err("refused URL containing embedded credentials".into());
+        }
+        let safe_display = redact_url_userinfo(&current);
         let pinned = tokio::select! {
             r = tokio::time::timeout(WEB_FETCH_TIMEOUT, validate_url_target(&current, allow_private)) => {
-                r.map_err(|_| format!("DNS resolution timed out for {}", current))??
+                r.map_err(|_| format!("DNS resolution timed out for {safe_display}"))??
             }
             _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
         };
@@ -220,34 +224,33 @@ async fn fetch_url(
             .send();
 
         let resp = tokio::select! {
-            r = req_fut => r.map_err(|e| format!("fetching {}: {e}", current))?,
+            r = req_fut => r.map_err(|e| format!("fetching {safe_display}: {e}"))?,
             _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
         };
 
         let status = resp.status();
         if status.is_redirection() {
             if hop >= MAX_REDIRECT_HOPS {
-                return Err(format!("too many redirects (>{MAX_REDIRECT_HOPS}) fetching {raw_url}"));
+                return Err(format!("too many redirects (>{MAX_REDIRECT_HOPS}) fetching {safe_display}"));
             }
             let Some(loc) = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
             else {
-                return Err(format!("redirect ({status}) without Location header from {current}"));
+                return Err(format!("redirect ({status}) without Location header from {safe_display}"));
             };
             current = current
                 .join(loc)
-                .map_err(|e| format!("invalid redirect target `{loc}`: {e}"))?;
+                .map_err(|e| format!("invalid redirect target: {e}"))?;
             continue;
         }
 
         if !status.is_success() {
             return Err(format!(
-                "HTTP {} {} from {}",
+                "HTTP {} {} from {safe_display}",
                 status.as_u16(),
                 status.canonical_reason().unwrap_or(""),
-                current
             ));
         }
 
@@ -266,7 +269,7 @@ async fn fetch_url(
 
         if is_binary_mime(&mime) {
             return Err(format!(
-                "unsupported binary content type `{mime}` from {current} (web_fetch supports text, HTML, Markdown, and JSON)"
+                "unsupported binary content type `{mime}` from {safe_display} (web_fetch supports text, HTML, Markdown, and JSON)"
             ));
         }
 
@@ -275,7 +278,7 @@ async fn fetch_url(
         let mut truncated_download = false;
         loop {
             let chunk = tokio::select! {
-                c = resp.chunk() => c.map_err(|e| format!("reading body from {current}: {e}"))?,
+                c = resp.chunk() => c.map_err(|e| format!("reading body from {safe_display}: {e}"))?,
                 _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
             };
             let Some(chunk) = chunk else { break };
@@ -290,7 +293,7 @@ async fn fetch_url(
 
         if bytes[..bytes.len().min(4096)].contains(&0) {
             return Err(format!(
-                "response from {current} appears to be binary ({} bytes)",
+                "response from {safe_display} appears to be binary ({} bytes)",
                 bytes.len()
             ));
         }
@@ -303,15 +306,14 @@ async fn fetch_url(
             || raw_text.trim_start().starts_with("<html");
 
         let rendered = if is_html {
-            html_to_markdown(&raw_text)
+            sanitize_untrusted_text(&html_to_markdown(&raw_text))
         } else {
-            raw_text.trim().to_string()
+            sanitize_untrusted_text(raw_text.trim())
         };
 
-        let display_url = redact_url_userinfo(&current);
         let header = format!(
             "[web_fetch {} — HTTP {} · {}{}]\n",
-            display_url,
+            safe_display,
             status.as_u16(),
             if mime.is_empty() { "text" } else { &mime },
             if truncated_download { " · download capped at 2 MiB" } else { "" }
@@ -327,7 +329,7 @@ async fn fetch_url(
         return Ok(format!("{header}{body}"));
     }
 
-    Err(format!("too many redirects fetching {raw_url}"))
+    Err(format!("too many redirects fetching {}", redact_url_userinfo(&current)))
 }
 
 enum FirecrawlScrapeError {
@@ -346,25 +348,72 @@ async fn fetch_via_firecrawl(
     if *cancel.borrow() {
         return Err(FirecrawlScrapeError::Cancelled);
     }
-    let target = reqwest::Url::parse(raw_url)
-        .map_err(|e| FirecrawlScrapeError::Blocked(format!("invalid URL `{raw_url}`: {e}")))?;
-    if !target.username().is_empty() || target.password().is_some() {
-        return Err(FirecrawlScrapeError::Blocked(
-            "refused URL containing embedded credentials".into(),
-        ));
-    }
-    // CRITICAL SSRF DEFENSE: validate the target URL against the public-IP blocklist BEFORE
-    // forwarding it to a local Firecrawl server so the model cannot abuse Firecrawl as an
-    // internal network proxy (e.g. `127.0.0.1`, LAN, `169.254.169.254`).
-    tokio::select! {
-        r = tokio::time::timeout(WEB_FETCH_TIMEOUT, validate_url_target(&target, allow_private)) => {
-            match r {
-                Ok(Ok(_)) => {}
-                Ok(Err(msg)) => return Err(FirecrawlScrapeError::Blocked(msg)),
-                Err(_) => return Err(FirecrawlScrapeError::Blocked(format!("DNS resolution timed out for {target}"))),
+    let mut target = reqwest::Url::parse(raw_url)
+        .map_err(|e| FirecrawlScrapeError::Blocked(format!("invalid URL: {e}")))?;
+    // CRITICAL SSRF DEFENSE: validate the initial URL AND pre-follow any HTTP redirects with
+    // DNS pinning + public-IP checks BEFORE forwarding the final URL to Firecrawl so a public
+    // URL redirecting to `127.0.0.1` / `169.254.169.254` / LAN cannot abuse Firecrawl as an
+    // internal network proxy.
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        if !target.username().is_empty() || target.password().is_some() {
+            return Err(FirecrawlScrapeError::Blocked(
+                "refused URL containing embedded credentials".into(),
+            ));
+        }
+        let safe_display = redact_url_userinfo(&target);
+        let pinned = tokio::select! {
+            r = tokio::time::timeout(WEB_FETCH_TIMEOUT, validate_url_target(&target, allow_private)) => {
+                match r {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(msg)) => return Err(FirecrawlScrapeError::Blocked(msg)),
+                    Err(_) => return Err(FirecrawlScrapeError::Blocked(format!("DNS resolution timed out for {safe_display}"))),
+                }
+            }
+            _ = wait_cancelled(&mut cancel) => return Err(FirecrawlScrapeError::Cancelled),
+        };
+        let mut probe_builder = reqwest::Client::builder()
+            .timeout(WEB_FETCH_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")));
+        if let Some((ref host, ref addrs)) = pinned {
+            probe_builder = probe_builder.resolve_to_addrs(host, addrs);
+        }
+        let Ok(probe_client) = probe_builder.build() else {
+            break;
+        };
+        let probe_resp = tokio::select! {
+            r = probe_client.get(target.clone()).send() => r,
+            _ = wait_cancelled(&mut cancel) => return Err(FirecrawlScrapeError::Cancelled),
+        };
+        match probe_resp {
+            Ok(resp) if resp.status().is_redirection() => {
+                if hop >= MAX_REDIRECT_HOPS {
+                    return Err(FirecrawlScrapeError::Blocked(format!(
+                        "too many redirects (>{MAX_REDIRECT_HOPS}) fetching {safe_display}"
+                    )));
+                }
+                let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Err(FirecrawlScrapeError::Blocked(format!(
+                        "redirect ({}) without Location header from {safe_display}",
+                        resp.status()
+                    )));
+                };
+                target = target.join(loc).map_err(|e| {
+                    FirecrawlScrapeError::Blocked(format!("invalid redirect target: {e}"))
+                })?;
+                continue;
+            }
+            Ok(_) | Err(_) => {
+                // Non-redirect response (or transient probe error on an already SSRF-verified
+                // target): pass the validated final `target` to Firecrawl.
+                break;
             }
         }
-        _ = wait_cancelled(&mut cancel) => return Err(FirecrawlScrapeError::Cancelled),
     }
 
     let endpoint = reqwest::Url::parse(&format!("{}/v2/scrape", fc.base_url))
@@ -956,7 +1005,7 @@ fn find_closing_tag_end(html: &str, from: usize, tag: &str) -> Option<usize> {
     None
 }
 
-fn extract_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
+pub(super) fn extract_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
     let lower = tag_inner.to_ascii_lowercase();
     let needle = format!("{attr_name}=");
     let mut search_from = 0usize;
@@ -1147,5 +1196,47 @@ mod tests {
             md.contains("Visible after script."),
             "missing body after script: {md}"
         );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_rejects_embedded_credentials_and_sanitizes_direct_output() {
+        let provider = WebFetchProvider::allowing_private_hosts(8_000);
+        let rejected = provider
+            .run(
+                "web_fetch",
+                r#"{"url":"https://user:supersecret@example.com/path"}"#,
+                watch::channel(false).1,
+                None,
+            )
+            .await;
+        assert!(rejected.contains("embedded credentials"), "{rejected}");
+        assert!(!rejected.contains("supersecret"), "{rejected}");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = "hello \x1b[31mred\x1b[0m \u{202E}bidi";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let out = provider
+            .run(
+                "web_fetch",
+                &json!({ "url": format!("http://{addr}/plain") }).to_string(),
+                watch::channel(false).1,
+                None,
+            )
+            .await;
+        assert!(!out.contains('\x1b'), "ANSI escape leaked: {out:?}");
+        assert!(!out.contains('\u{202E}'), "bidi override leaked: {out:?}");
+        server.await.unwrap();
     }
 }

@@ -145,15 +145,61 @@ pub fn subagent_inline_output_cap(context_window: u64) -> usize {
     (inline_output_cap(context_window).saturating_mul(2) / 3).clamp(4_000, 12_000)
 }
 
-fn offloaded_output_registry() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
-    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+const MAX_OFFLOADED_REGISTRY_ENTRIES: usize = 256;
+
+#[derive(Default)]
+struct OffloadedRegistry {
+    order: std::collections::VecDeque<PathBuf>,
+    scopes: std::collections::HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl OffloadedRegistry {
+    fn insert(&mut self, canonical_file: PathBuf, workspace_scope: Option<PathBuf>) {
+        let canon_scope = workspace_scope.map(|w| std::fs::canonicalize(&w).unwrap_or(w));
+        if self.scopes.insert(canonical_file.clone(), canon_scope).is_none() {
+            self.order.push_back(canonical_file);
+            while self.order.len() > MAX_OFFLOADED_REGISTRY_ENTRIES {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.scopes.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn matches(&self, canonical_file: &Path, workspace_scope: Option<&Path>) -> bool {
+        let Some(registered_scope) = self.scopes.get(canonical_file) else {
+            return false;
+        };
+        match (registered_scope, workspace_scope) {
+            (None, _) | (_, None) => true,
+            (Some(reg), Some(ws)) => {
+                let canon_ws = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+                reg == &canon_ws
+            }
+        }
+    }
+}
+
+fn offloaded_output_registry() -> &'static std::sync::Mutex<OffloadedRegistry> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<OffloadedRegistry>> =
         std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(OffloadedRegistry::default()))
 }
 
 /// If `text` exceeds `max_inline_chars`, writes the full output to `<tmp>/entropy-out-<call_id>.txt`
 /// and returns a bounded head/tail snippet pointing to the file for on-demand `read(offset, limit)` / `grep`.
 pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> String {
+    offload_if_large_for_workspace(text, call_id, max_inline_chars, None)
+}
+
+/// Workspace-scoped variant of [`offload_if_large`] so multi-session hosts (ACP/RPC/TUI) do not
+/// allow one workspace to read another workspace's offloaded outputs.
+pub(crate) fn offload_if_large_for_workspace(
+    text: &str,
+    call_id: &str,
+    max_inline_chars: usize,
+    workspace_root: Option<&Path>,
+) -> String {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -200,7 +246,7 @@ pub fn offload_if_large(text: &str, call_id: &str, max_inline_chars: usize) -> S
         offloaded_output_registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(canonical.clone());
+            .insert(canonical.clone(), workspace_root.map(Path::to_path_buf));
         format!(
             "{head}\n… [{omitted} chars omitted; full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",
             text.len(),
@@ -217,31 +263,45 @@ pub async fn offload_if_large_async(
     call_id: String,
     max_inline_chars: usize,
 ) -> String {
+    offload_if_large_for_workspace_async(text, call_id, max_inline_chars, None).await
+}
+
+pub(crate) async fn offload_if_large_for_workspace_async(
+    text: String,
+    call_id: String,
+    max_inline_chars: usize,
+    workspace_root: Option<PathBuf>,
+) -> String {
     if crate::attachments::is_encoded_tool_image(&text) || text.chars().count() <= max_inline_chars
     {
         return text;
     }
-    tokio::task::spawn_blocking(move || offload_if_large(&text, &call_id, max_inline_chars))
-        .await
-        .unwrap_or_default()
+    tokio::task::spawn_blocking(move || {
+        offload_if_large_for_workspace(&text, &call_id, max_inline_chars, workspace_root.as_deref())
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Registers a harness-created temp file (such as an offloaded tool output or saved worktree patch)
-/// so the parent workspace's `read` tool may inspect it read-only.
-pub(crate) fn register_offloaded_output_file(path: PathBuf) {
+/// scoped to `workspace_root` so that workspace's `read` / `apply_patch` may inspect it.
+pub(crate) fn register_offloaded_output_file_for_workspace(
+    path: PathBuf,
+    workspace_root: Option<PathBuf>,
+) {
     let canonical = std::fs::canonicalize(&path).unwrap_or(path);
     offloaded_output_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(canonical);
+        .insert(canonical, workspace_root);
 }
 
-pub(super) fn is_offloaded_output_file(real: &Path) -> bool {
+pub(crate) fn is_offloaded_output_file_for_workspace(real: &Path, workspace_root: &Path) -> bool {
     let canonical = std::fs::canonicalize(real).unwrap_or_else(|_| real.to_path_buf());
     let registered = offloaded_output_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(&canonical);
+        .matches(&canonical, Some(workspace_root));
     if !registered {
         return false;
     }

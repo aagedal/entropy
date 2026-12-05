@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use entropy::{ApprovalPolicy, HarnessEvent, SubagentEvent};
+use entropy::{HarnessEvent, SubagentEvent};
 use serde_json::json;
 
 use super::{
@@ -598,10 +598,11 @@ impl AppState {
     pub fn answer_approval(&mut self, allow: bool, auto_allow_rest: bool) {
         if let Some(pending) = self.pending_approval.take() {
             if auto_allow_rest {
-                self.approvals = ApprovalPolicy::Never;
+                // Keep base `self.approvals` intact so `/new`, `/sessions`, `/fork`, `/rewind`,
+                // and `/approvals reset` cleanly restore the original policy.
                 self.sessions.set_auto_allow_session(true);
                 self.push_notice(
-                    "Auto-allowing remaining tool calls for this session (destructive safety rules remain active).",
+                    "Auto-allowing remaining tool calls for this session (destructive safety rules remain active; `/approvals reset` to restore).",
                     false,
                 );
             }

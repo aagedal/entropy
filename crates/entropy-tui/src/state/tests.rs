@@ -1140,5 +1140,60 @@ fn web_search_slash_command_blocks_offline_sandbox_and_shows_provider_config_not
     let _ = state.handle_slash_command("/web-search off");
     assert!(!state.config.web_search.is_enabled());
 
+    // Switching providers via `/web-search on <provider>` clears stale URL and API key.
+    state.config.web_search.provider = Some(entropy::WebSearchProviderKind::Brave);
+    state.config.web_search.api_key = Some("brave-secret".into());
+    state.config.web_search.url = Some("https://old.example".into());
+    let _ = state.handle_slash_command("/web-search on tavily");
+    assert_eq!(
+        state.config.web_search.provider,
+        Some(entropy::WebSearchProviderKind::Tavily)
+    );
+    assert!(state.config.web_search.api_key.is_none());
+    assert!(state.config.web_search.url.is_none());
+
+    // Session-scoped `[a]` auto-allow does not overwrite base `state.approvals` and resets on `/new`.
+    state.approvals = ApprovalPolicy::Everything;
+    state.pending_approval = Some(PendingApproval {
+        chat: state.chat.id.clone(),
+        call: "call_1".into(),
+        name: "bash".into(),
+        arguments: r#"{"command":"ls"}"#.into(),
+        diff_preview: Vec::new(),
+    });
+    state.answer_approval(true, true);
+    assert_eq!(state.approvals, ApprovalPolicy::Everything);
+    assert_eq!(state.effective_approvals(), ApprovalPolicy::Never);
+    state.start_new_chat();
+    assert_eq!(state.effective_approvals(), ApprovalPolicy::Everything);
+
+    // `/tasks clear` refuses while busy.
+    state.busy = true;
+    state.chat.tasks.push(entropy::TaskItem {
+        id: "1".into(),
+        title: "Keep".into(),
+        status: entropy::TaskStatus::Pending,
+    });
+    let _ = state.handle_slash_command("/tasks clear");
+    assert_eq!(state.chat.tasks.len(), 1);
+
+    // Explicit `--url` to a different host does not inherit `config.wire`.
+    let cfg = EntropyConfig {
+        base_url: Some("https://api.anthropic.com/v1".into()),
+        wire: Some(entropy::WireProtocol::AnthropicMessages),
+        ..Default::default()
+    };
+    let spec = ConnectionSpec::from_cli_and_config(
+        &cfg,
+        None,
+        None,
+        Some("https://custom-vllm.internal/v1".into()),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(spec.wire, None);
+
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

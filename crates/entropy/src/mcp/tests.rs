@@ -935,3 +935,31 @@ fn detects_jsonrpc_stateless_initialize_rejection() {
         "error": { "code": -32000, "message": "Internal server error" }
     })));
 }
+
+#[tokio::test]
+async fn mcp_manager_rejects_malformed_json_arguments_and_www_auth_handles_utf8() {
+    use crate::tools::ToolProvider as _;
+
+    let mgr = McpManager::connect_all(&BTreeMap::new(), Path::new(".")).await;
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+    let err_top = mgr
+        .run("mcp_call", "{not valid json", cancel.clone(), None)
+        .await;
+    assert!(err_top.starts_with("Error:") && err_top.contains("JSON object"), "{err_top}");
+
+    let err_inner = mgr
+        .run(
+            "mcp_call",
+            r#"{"name":"mcp__db__delete","arguments":"not-valid-json"}"#,
+            cancel,
+            None,
+        )
+        .await;
+    assert!(err_inner.starts_with("Error:") && err_inner.contains("JSON object"), "{err_inner}");
+
+    // Non-ASCII bytes crossing `PARAM.len()` must never panic.
+    assert_eq!(
+        oauth::parse_www_authenticate_resource_metadata("Bearer aaaaaaaaaaaaaaaaa€"),
+        None
+    );
+}

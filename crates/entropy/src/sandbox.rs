@@ -277,6 +277,14 @@ impl SandboxedShellRunner {
 
     /// Checks whether the host OS has a usable sandbox backend available.
     pub fn check_available() -> Result<(), String> {
+        Self::check_available_for_mode(SandboxMode::WorkspaceNet)
+    }
+
+    /// Checks whether the host OS has a usable sandbox backend for the requested [`SandboxMode`].
+    pub fn check_available_for_mode(mode: SandboxMode) -> Result<(), String> {
+        if !mode.is_enabled() {
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         {
             if Path::new("/usr/bin/sandbox-exec").is_file() {
@@ -287,10 +295,21 @@ impl SandboxedShellRunner {
         }
         #[cfg(target_os = "linux")]
         {
-            if detect_linux_backend().is_some() {
-                Ok(())
-            } else {
-                Err("Linux OS sandbox requires Bubblewrap (`bwrap` with user namespaces) or kernel Landlock LSM (Linux >= 5.13). Install `bubblewrap` or run with `--sandbox off`.".into())
+            match detect_linux_backend() {
+                Some(LinuxSandboxBackend::Bubblewrap) => Ok(()),
+                Some(LinuxSandboxBackend::Landlock { abi_version }) => {
+                    if !mode.allows_network() && abi_version < 4 {
+                        Err(format!(
+                            "Linux Landlock ABI v{abi_version} (kernel < 6.7) cannot block outbound network for `--sandbox workspace`; install `bubblewrap` (`bwrap`) or use `--sandbox workspace-net`."
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                None => Err(
+                    "Linux OS sandbox requires Bubblewrap (`bwrap` with user namespaces) or kernel Landlock LSM (Linux >= 5.13). Install `bubblewrap` or run with `--sandbox off`."
+                        .into(),
+                ),
             }
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -372,7 +391,7 @@ impl CommandRunner for SandboxedShellRunner {
     }
 
     fn build_command(&self, command: &str) -> Result<std::process::Command, String> {
-        Self::check_available()?;
+        Self::check_available_for_mode(self.mode)?;
 
         #[cfg(target_os = "macos")]
         {
@@ -516,6 +535,76 @@ fn resolve_best_effort(path: &Path) -> PathBuf {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_sensitive_sandbox_env_var(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "SSH_AUTH_SOCK"
+            | "DOCKER_HOST"
+            | "GPG_AGENT_INFO"
+            | "DBUS_SESSION_BUS_ADDRESS"
+            | "TMUX"
+            | "OSC7577_TOKEN"
+            | "GH_TOKEN"
+            | "GITHUB_TOKEN"
+            | "GITLAB_TOKEN"
+            | "NPM_TOKEN"
+            | "CARGO_REGISTRY_TOKEN"
+            | "PYPI_TOKEN"
+            | "PGPASSWORD"
+            | "MYSQL_PWD"
+            | "DATABASE_URL"
+            | "REDIS_URL"
+            | "AWS_ACCESS_KEY_ID"
+            | "AWS_SECRET_ACCESS_KEY"
+            | "AWS_SESSION_TOKEN"
+            | "AWS_SECURITY_TOKEN"
+            | "AZURE_CLIENT_SECRET"
+            | "GOOGLE_APPLICATION_CREDENTIALS"
+    ) || upper.ends_with("_API_KEY")
+        || upper.ends_with("_API_TOKEN")
+        || upper.ends_with("_ACCESS_KEY")
+        || upper.ends_with("_SECRET_KEY")
+        || upper.ends_with("_PRIVATE_KEY")
+        || upper.ends_with("_AUTH_TOKEN")
+        || upper.ends_with("_CLIENT_SECRET")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PASSWD")
+        || (upper.ends_with("_TOKEN")
+            && matches!(
+                upper.split('_').next().unwrap_or(""),
+                "OPENAI"
+                    | "ANTHROPIC"
+                    | "GEMINI"
+                    | "GOOGLE"
+                    | "OPENROUTER"
+                    | "FIRECRAWL"
+                    | "KAGI"
+                    | "BRAVE"
+                    | "TAVILY"
+                    | "EXA"
+                    | "AWS"
+                    | "GH"
+                    | "GITHUB"
+                    | "GITLAB"
+                    | "NPM"
+                    | "CARGO"
+                    | "PYPI"
+                    | "HF"
+                    | "HUGGINGFACE"
+                    | "STRIPE"
+                    | "SLACK"
+                    | "CLOUDFLARE"
+                    | "VERCEL"
+                    | "NETLIFY"
+                    | "DOCKER"
+                    | "SENTRY"
+                    | "DATADOG"
+            ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn scrub_sandbox_ipc_env(cmd: &mut std::process::Command) {
     for var in [
         "SSH_AUTH_SOCK",
@@ -526,6 +615,13 @@ fn scrub_sandbox_ipc_env(cmd: &mut std::process::Command) {
         "OSC7577_TOKEN",
     ] {
         cmd.env_remove(var);
+    }
+    for (k, _) in std::env::vars_os() {
+        if let Some(name) = k.to_str()
+            && is_sensitive_sandbox_env_var(name)
+        {
+            cmd.env_remove(&k);
+        }
     }
 }
 
@@ -952,8 +1048,10 @@ pub fn build_linux_landlock_policy(
         }
     };
 
-    // Standard system prefixes needed for shells, compilers, shared libraries, DNS/certs, and `/proc`.
-    // Omit wholesale `/run` so D-Bus user bus, Docker, and SSH agent sockets stay unreachable.
+    // Standard system prefixes needed for shells, compilers, shared libraries, and DNS/certs.
+    // Omit blanket `/run` (D-Bus/Docker/SSH sockets) and blanket `/proc` (which exposes
+    // `/proc/$PPID/environ` and other host processes' environments when running without a PID
+    // namespace), granting only `/proc/self` and read-only system info procfs files instead.
     for sys_dir in [
         "/usr",
         "/bin",
@@ -962,7 +1060,17 @@ pub fn build_linux_landlock_policy(
         "/lib64",
         "/lib32",
         "/etc",
-        "/proc",
+        "/proc/self",
+        "/proc/thread-self",
+        "/proc/cpuinfo",
+        "/proc/meminfo",
+        "/proc/stat",
+        "/proc/uptime",
+        "/proc/loadavg",
+        "/proc/version",
+        "/proc/filesystems",
+        "/proc/mounts",
+        "/proc/sys/kernel",
         "/sys",
         "/dev",
         "/opt",
@@ -1789,6 +1897,13 @@ mod tests {
         let denied_read = run_under_landlock(&format!("cat {}", secret_file.display()));
         assert!(!denied_read.status.success(), "reading ~/.ssh should be denied by Landlock");
         assert!(!String::from_utf8_lossy(&denied_read.stdout).contains("TOP_SECRET_KEY"));
+
+        // 4. Reading parent process environment via `/proc/$PPID/environ` is blocked.
+        let denied_ppid = run_under_landlock(&format!("cat /proc/{}/environ", std::process::id()));
+        assert!(
+            !denied_ppid.status.success(),
+            "reading /proc/$PPID/environ should be denied by Landlock"
+        );
     }
 
     #[cfg(unix)]
@@ -1841,16 +1956,24 @@ mod tests {
         assert!(bwrap.contains(&"--unshare-ipc".to_string()));
         assert!(bwrap.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
 
-        // Landlock: excludes `.config/entropy`, `/run`, unsafe `TMPDIR=$HOME`, and `.cargo/credentials.toml`.
+        // Landlock: excludes `.config/entropy`, `/run`, `/proc`, unsafe `TMPDIR=$HOME`, and `.cargo/credentials.toml`.
         let ll = build_linux_landlock_policy(&ws, Some(&dir), &dir, false, std::slice::from_ref(&cargo_dir));
         let canon_home = resolve_best_effort(&dir);
         for p in ll.read_only_paths.iter().chain(ll.read_write_paths.iter()) {
             let s = p.display().to_string();
             assert_ne!(p, &PathBuf::from("/run"));
+            assert_ne!(p, &PathBuf::from("/proc"));
             assert_ne!(p, &canon_home);
             assert!(!s.contains(".config/entropy"), "leaked .config/entropy: {s}");
             assert!(!s.contains("credentials.toml"), "leaked .cargo/credentials.toml: {s}");
         }
+        assert!(is_sensitive_sandbox_env_var("ANTHROPIC_API_KEY"));
+        assert!(is_sensitive_sandbox_env_var("AWS_SECRET_ACCESS_KEY"));
+        assert!(is_sensitive_sandbox_env_var("GH_TOKEN"));
+        assert!(is_sensitive_sandbox_env_var("CARGO_REGISTRY_TOKEN"));
+        assert!(!is_sensitive_sandbox_env_var("PATH"));
+        assert!(!is_sensitive_sandbox_env_var("CARGO_HOME"));
+        assert!(!is_sensitive_sandbox_env_var("HOME"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

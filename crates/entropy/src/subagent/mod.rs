@@ -514,6 +514,18 @@ pub async fn run_subagent_loop_with_capabilities(
     let started_at = Instant::now();
     let max_steps = sub_budget.max_steps.max(1);
     let mut prior_messages: Vec<Value> = Vec::new();
+    let _resume_lock = if let Some(resume_id) = req.resume.as_deref() {
+        match acquire_subagent_resume_lock(parent_chat_id, resume_id) {
+            Some(guard) => Some(guard),
+            None => {
+                return format!(
+                    "Sub-agent error: `{resume_id}` is already running concurrently and cannot be resumed in parallel."
+                );
+            }
+        }
+    } else {
+        None
+    };
     let mut child_chat = if let Some(resume_id) = req.resume.as_deref() {
         let Some(p) = persistence else {
             return "Sub-agent error: `resume` requires sub-agent transcript persistence.".into();
@@ -531,6 +543,9 @@ pub async fn run_subagent_loop_with_capabilities(
                 }
                 if let Some(meta) = loaded.subagent.as_mut() {
                     meta.status = Some("running".into());
+                    // Keep `meta.mode` in sync when a resumed sub-agent runs in a new mode
+                    // (e.g. promoted to `worktree`) so saved patches are never hidden.
+                    meta.mode = Some(req.mode.label().to_string());
                 }
                 loaded
                     .messages
@@ -690,6 +705,7 @@ pub async fn run_subagent_loop_with_capabilities(
         {
             workspace = workspace.with_lsp(lsp_mgr);
         }
+        let main_ws_root = folders.first().map(|f| f.path.as_path());
         let tools = workspace.definitions();
         let client = crate::wire::http_client();
         let wire = endpoint.wire_protocol();
@@ -809,7 +825,7 @@ pub async fn run_subagent_loop_with_capabilities(
                         )
                     };
                     let (final_text, patch) =
-                        finalize_worktree_summary(base, worktree.as_ref(), &req.id).await;
+                        finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                     saved_patch_path = patch;
                     return Ok(SubagentOutcome::Completed(final_text));
                 }
@@ -837,7 +853,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     }
                     let base = "Sub-agent response was truncated at the token limit before producing a final summary.".to_string();
                     let (final_text, patch) =
-                        finalize_worktree_summary(base, worktree.as_ref(), &req.id).await;
+                        finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                     saved_patch_path = patch;
                     return Ok(SubagentOutcome::Completed(final_text));
                 }
@@ -875,7 +891,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     trimmed.to_string()
                 };
                 let (final_text, patch) =
-                    finalize_worktree_summary(base, worktree.as_ref(), &req.id).await;
+                    finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                 saved_patch_path = patch;
                 return Ok(SubagentOutcome::Completed(final_text));
             }
@@ -1031,8 +1047,21 @@ pub async fn run_subagent_loop_with_capabilities(
                         seq_out.push(truncated_tool_call_error(&sub_call.name));
                         continue;
                     }
+                    let mut effective_args = sub_call.arguments.clone();
                     if sub_call.name == "bash" {
-                        let cmd = extract_bash_command(&sub_call.arguments);
+                        // Repair bash arguments against the schema BEFORE evaluating policy gates
+                        // so stringified booleans (`"background": "true"`) or trailing-comma JSON
+                        // cannot bypass `Verify` mode's background-daemon prohibition.
+                        let bash_schema = crate::wire::find_tool_parameters_schema(&tools, "bash");
+                        effective_args = crate::wire::repair_tool_arguments_with_schema(
+                            if effective_args.trim().is_empty() {
+                                "{}"
+                            } else {
+                                &effective_args
+                            },
+                            bash_schema,
+                        );
+                        let cmd = extract_bash_command(&effective_args);
                         if let Some(reason) = caps.rules.check_denied_command(&cmd) {
                             seq_out.push(format!("Error: Blocked by safety rule ({reason})."));
                             continue;
@@ -1041,10 +1070,24 @@ pub async fn run_subagent_loop_with_capabilities(
                         // safe verification commands (built-in safe commands + user `allow_commands`,
                         // without shell metacharacters) and disallow background daemons.
                         if req.mode == SubagentMode::Verify {
-                            let is_bg = serde_json::from_str::<Value>(&sub_call.arguments)
+                            let parsed_obj = serde_json::from_str::<Value>(&effective_args)
                                 .ok()
-                                .and_then(|v| v.get("background").and_then(Value::as_bool))
-                                .unwrap_or(false);
+                                .filter(Value::is_object);
+                            let Some(obj) = parsed_obj else {
+                                seq_out.push(
+                                    "Error: `bash` arguments must be a valid JSON object in `verify` mode."
+                                        .to_string(),
+                                );
+                                continue;
+                            };
+                            let is_bg = match obj.get("background") {
+                                Some(Value::Bool(b)) => *b,
+                                Some(Value::String(s)) => {
+                                    !s.trim().is_empty() && !s.eq_ignore_ascii_case("false")
+                                }
+                                Some(Value::Null) | None => false,
+                                Some(_) => true,
+                            };
                             if is_bg {
                                 seq_out.push(
                                     "Error: `verify` sub-agent cannot launch background processes."
@@ -1054,7 +1097,7 @@ pub async fn run_subagent_loop_with_capabilities(
                             }
                             match caps.rules.evaluate(
                                 "bash",
-                                &sub_call.arguments,
+                                &effective_args,
                                 crate::engine::ApprovalPolicy::Commands,
                                 None,
                                 &[],
@@ -1082,7 +1125,7 @@ pub async fn run_subagent_loop_with_capabilities(
                         r = workspace.run_streaming_for_call(
                             &sub_call.id,
                             &sub_call.name,
-                            &sub_call.arguments,
+                            &effective_args,
                             Some(inline_cap),
                             tool_cancel_rx.clone(),
                             None,
@@ -1263,6 +1306,7 @@ pub async fn run_subagent_loop_with_capabilities(
                                 format!("Sub-agent synthesis failed ({err}), but worktree edits were saved:"),
                                 worktree.as_ref(),
                                 &req.id,
+                                main_ws_root,
                             )
                             .await;
                             if patch.is_some() {
@@ -1278,6 +1322,7 @@ pub async fn run_subagent_loop_with_capabilities(
                                 format!("Sub-agent synthesis failed ({err}), but worktree edits were saved:"),
                                 worktree.as_ref(),
                                 &req.id,
+                                main_ws_root,
                             )
                             .await;
                             if patch.is_some() {
@@ -1313,8 +1358,9 @@ pub async fn run_subagent_loop_with_capabilities(
         } else {
             summary
         };
+        let main_ws_root = folders.first().map(|f| f.path.as_path());
         let (final_text, patch) =
-            finalize_worktree_summary(base_summary, worktree.as_ref(), &req.id).await;
+            finalize_worktree_summary(base_summary, worktree.as_ref(), &req.id, main_ws_root).await;
         saved_patch_path = patch;
         Ok(SubagentOutcome::Completed(final_text))
     }
@@ -1351,7 +1397,13 @@ pub async fn run_subagent_loop_with_capabilities(
                 ));
             }
             let return_cap = crate::tools::inline_output_cap(endpoint.context_window);
-            crate::tools::offload_if_large_async(text, req.id.clone(), return_cap).await
+            crate::tools::offload_if_large_for_workspace_async(
+                text,
+                req.id.clone(),
+                return_cap,
+                folders.first().map(|f| f.path.clone()),
+            )
+            .await
         }
         Ok(SubagentOutcome::Cancelled(msg)) => {
             finalize_child_meta(
@@ -1633,7 +1685,7 @@ impl SubagentHandler for DefaultSubagentHandler {
                 let ceiling = self
                     .max_steps
                     .unwrap_or(profile.subagent_max_steps_ceiling)
-                    .max(profile.subagent_max_steps_ceiling);
+                    .max(1);
                 sub_budget.max_steps = req_steps.clamp(1, ceiling);
             }
             run_subagent_loop_with_capabilities(
@@ -1681,6 +1733,7 @@ async fn finalize_worktree_summary(
     mut summary: String,
     worktree: Option<&EphemeralWorktree>,
     call_id: &str,
+    workspace_root: Option<&std::path::Path>,
 ) -> (String, Option<std::path::PathBuf>) {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1722,7 +1775,10 @@ async fn finalize_worktree_summary(
             };
             let saved_note = if written {
                 let canon = std::fs::canonicalize(&patch_path).unwrap_or(patch_path);
-                crate::tools::register_offloaded_output_file(canon.clone());
+                crate::tools::register_offloaded_output_file_for_workspace(
+                    canon.clone(),
+                    workspace_root.map(std::path::Path::to_path_buf),
+                );
                 let note = format!(
                     "\nPatch saved to `{}` (apply with `subagent(apply_patch=\"{}\")` or inspect with `read`).",
                     canon.display(),
@@ -1766,19 +1822,110 @@ async fn finalize_worktree_summary(
     (summary, saved_patch)
 }
 
-/// Extracts workspace-relative file paths touched by a unified diff (`--- a/...` / `+++ b/...`)
+struct SubagentResumeLockGuard {
+    key: String,
+}
+
+impl Drop for SubagentResumeLockGuard {
+    fn drop(&mut self) {
+        active_subagent_resumes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+fn active_subagent_resumes() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn acquire_subagent_resume_lock(
+    parent_chat_id: &str,
+    resume_id: &str,
+) -> Option<SubagentResumeLockGuard> {
+    let key = format!("{parent_chat_id}\0{resume_id}");
+    let inserted = active_subagent_resumes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone());
+    inserted.then_some(SubagentResumeLockGuard { key })
+}
+
+fn unescape_git_diff_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return trimmed.to_string();
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let raw_bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'\\' && i + 1 < raw_bytes.len() {
+            match raw_bytes[i + 1] {
+                b'\\' => {
+                    bytes.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    bytes.push(b'"');
+                    i += 2;
+                }
+                b't' => {
+                    bytes.push(b'\t');
+                    i += 2;
+                }
+                b'n' => {
+                    bytes.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    bytes.push(b'\r');
+                    i += 2;
+                }
+                b'0'..=b'7' if i + 3 < raw_bytes.len() => {
+                    if let Ok(oct) = std::str::from_utf8(&raw_bytes[i + 1..i + 4])
+                        && let Ok(val) = u8::from_str_radix(oct, 8)
+                    {
+                        bytes.push(val);
+                        i += 4;
+                        continue;
+                    }
+                    bytes.push(raw_bytes[i]);
+                    i += 1;
+                }
+                other => {
+                    bytes.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            bytes.push(raw_bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Extracts repo-relative file paths touched by a unified diff (`--- a/...` / `+++ b/...`)
 /// so the parent turn can record pre-apply snapshots for `/undo` before applying a worktree patch.
 pub fn extract_patch_touched_files(diff: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for line in diff.lines() {
         let candidate = line
-            .strip_prefix("+++ b/")
-            .or_else(|| line.strip_prefix("--- a/"));
+            .strip_prefix("+++ ")
+            .or_else(|| line.strip_prefix("--- "));
         let Some(raw) = candidate else {
             continue;
         };
-        let path = raw.split('\t').next().unwrap_or(raw).trim();
+        let path_part = raw.split('\t').next().unwrap_or(raw).trim();
+        let unescaped = unescape_git_diff_path(path_part);
+        let path = unescaped
+            .strip_prefix("b/")
+            .or_else(|| unescaped.strip_prefix("a/"))
+            .unwrap_or(&unescaped);
         if path.is_empty() || path == "/dev/null" {
             continue;
         }

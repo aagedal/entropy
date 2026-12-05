@@ -114,22 +114,26 @@ pub(crate) fn handle_key_event(
         return LoopEffect::None;
     }
 
-    // Pending approval prompt takes precedence over typing.
+    // Pending approval prompt takes precedence over typing, but ignore modified chords
+    // (e.g. `Ctrl+A` for Agents overlay or `Alt+P` for Providers) so they never accidentally
+    // trigger `[a]` Auto-Allow All or `[p]` Allow Prefix.
     if state.pending_approval.is_some() {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                state.answer_approval(true, false);
+        if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    state.answer_approval(true, false);
+                }
+                KeyCode::Char('p') | KeyCode::Char('P') => {
+                    state.answer_approval_allow_prefix();
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    state.answer_approval(true, true);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    state.answer_approval(false, false);
+                }
+                _ => {}
             }
-            KeyCode::Char('p') | KeyCode::Char('P') => {
-                state.answer_approval_allow_prefix();
-            }
-            KeyCode::Char('a') | KeyCode::Char('A') => {
-                state.answer_approval(true, true);
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                state.answer_approval(false, false);
-            }
-            _ => {}
         }
         return LoopEffect::None;
     }
@@ -530,23 +534,27 @@ fn handle_overlay_key(
                 return;
             }
         }
-        Overlay::TrustWorkspace => match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let action = state.approve_workspace_trust(true);
-                let _ = dispatch_action(state, action, tx);
-                return;
+        Overlay::TrustWorkspace => {
+            if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        let action = state.approve_workspace_trust(true);
+                        let _ = dispatch_action(state, action, tx);
+                        return;
+                    }
+                    KeyCode::Char('o') | KeyCode::Char('O') => {
+                        let action = state.approve_workspace_trust(false);
+                        let _ = dispatch_action(state, action, tx);
+                        return;
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                        state.decline_workspace_trust();
+                        return;
+                    }
+                    _ => {}
+                }
             }
-            KeyCode::Char('o') | KeyCode::Char('O') => {
-                let action = state.approve_workspace_trust(false);
-                let _ = dispatch_action(state, action, tx);
-                return;
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
-                state.decline_workspace_trust();
-                return;
-            }
-            _ => {}
-        },
+        }
         Overlay::Shortcuts { scroll } => {
             let max_scroll = state.overlay_max_scroll.get();
             match key.code {
@@ -1265,11 +1273,14 @@ pub(crate) fn dispatch_action(
             let endpoint = state.connection.endpoint();
             let sessions = state.sessions.clone();
             let lsp = state.lsp_manager.clone();
-            let sub_budget = entropy::SubagentBudget::for_endpoint(&endpoint).with_overrides(
-                state.config.subagent.max_steps,
-                state.config.subagent.max_tokens,
-                state.config.subagent.max_duration_secs,
-            );
+            let profile = entropy::RuntimeProfile::detect(&endpoint);
+            let sub_budget =
+                entropy::SubagentBudget::for_profile(&profile, entropy::SubagentMode::ReadOnly)
+                    .with_overrides(
+                        state.config.subagent.max_steps,
+                        state.config.subagent.max_tokens,
+                        state.config.subagent.max_duration_secs,
+                    );
             let tx = tx.clone();
             tokio::spawn(async move {
                 let (review_diff, focus) = match git::collect_review_diff(&root, &args).await {

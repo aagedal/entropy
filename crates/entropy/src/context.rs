@@ -515,6 +515,7 @@ pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
             summary,
             read_files,
             modified_files,
+            tasks,
             ..
         }) => {
             let start = (*before_index).min(chat.messages.len());
@@ -531,9 +532,9 @@ pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
                 body.push_str(&modified_files.join("\n"));
                 body.push_str("\n</modified_files>");
             }
-            if !chat.tasks.is_empty() && !summary.contains("<tasks>") {
+            if !tasks.is_empty() && !summary.contains("<tasks>") {
                 body.push_str("\n\n<tasks>\n");
-                body.push_str(&crate::chat::format_task_list(&chat.tasks));
+                body.push_str(&crate::chat::format_task_list(tasks));
                 body.push_str("\n</tasks>");
             }
             (
@@ -622,7 +623,19 @@ fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
         for call in calls {
             if !answered.contains(&call.id) {
                 let policy = if call.name == "subagent" {
-                    if crate::subagent::SubagentMode::from_args(&call.arguments).is_readonly() {
+                    let is_apply_patch = serde_json::from_str::<Value>(&call.arguments)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("apply_patch")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|_| ())
+                        })
+                        .is_some();
+                    if !is_apply_patch
+                        && crate::subagent::SubagentMode::from_args(&call.arguments).is_readonly()
+                    {
                         crate::tools::ReplayPolicy::Safe
                     } else {
                         crate::tools::ReplayPolicy::Unsafe
@@ -2386,5 +2399,34 @@ mod tests {
         assert!(summary.contains("<tasks>"), "expected <tasks> section in compaction summary: {summary}");
         assert!(summary.contains("[x] Refactor parser"), "{summary}");
         assert!(summary.contains("[>] Add regression tests"), "{summary}");
+
+        // Updating `chat.tasks` after compaction must NOT mutate `active[0]` (preserves KV/prompt caches).
+        chat.tasks[1].status = crate::chat::TaskStatus::Done;
+        let active_after = active_messages(&chat);
+        assert_eq!(
+            active_after[0]["content"],
+            active[0]["content"],
+            "post-compaction task edits must not mutate active[0]"
+        );
+
+        // Dangling `subagent(apply_patch=...)` must be classified as Unsafe (mutating), not Safe.
+        chat.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_patch_1",
+                "type": "function",
+                "function": {
+                    "name": "subagent",
+                    "arguments": "{\"apply_patch\":\"/tmp/wt.patch\"}"
+                }
+            }]
+        }));
+        let repaired = active_messages(&chat);
+        let receipt = repaired.last().unwrap()["content"].as_str().unwrap();
+        assert!(
+            receipt.contains("may have partially executed"),
+            "expected Unsafe receipt for dangling apply_patch, got: {receipt}"
+        );
     }
 }

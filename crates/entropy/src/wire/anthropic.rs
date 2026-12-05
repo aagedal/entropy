@@ -169,6 +169,7 @@ pub fn build_anthropic_request_for_window(
 
 fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
+    let mut skipped_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let mut id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut sanitize_id = |raw: &str| -> String {
@@ -265,11 +266,12 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                 }
                 if let Some(calls) = msg["tool_calls"].as_array() {
                     for call in calls {
+                        let id = sanitize_id(call["id"].as_str().unwrap_or("call_0"));
                         let name = call["function"]["name"].as_str().unwrap_or("").trim();
                         if name.is_empty() {
+                            skipped_call_ids.insert(id);
                             continue;
                         }
-                        let id = sanitize_id(call["id"].as_str().unwrap_or("call_0"));
                         let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
                         let input: Value = serde_json::from_str(raw_args)
                             .ok()
@@ -289,6 +291,9 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
             }
             "tool" => {
                 let tool_use_id = sanitize_id(msg["tool_call_id"].as_str().unwrap_or("call_0"));
+                if skipped_call_ids.contains(&tool_use_id) {
+                    continue;
+                }
                 let (content_val, is_error) = if msg["content"].is_array() {
                     let blocks = content_to_anthropic_user_blocks(&msg["content"]);
                     let has_err = blocks.iter().any(|b| {

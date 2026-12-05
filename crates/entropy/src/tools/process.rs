@@ -312,9 +312,16 @@ where
                             quote_open_out_idx = None;
                             i = end + 1;
                         } else {
-                            out.push('"');
-                            out.push_str(&shell_single_quote(&val));
-                            out.push('"');
+                            #[cfg(windows)]
+                            {
+                                out.push_str(&sanitize_windows_cmd_inner(&val));
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                out.push('"');
+                                out.push_str(&shell_single_quote(&val));
+                                out.push('"');
+                            }
                             quote_open_out_idx = None;
                             i = end;
                         }
@@ -399,25 +406,27 @@ fn interpolate_custom_command(template: &str, args: &Value) -> String {
     })
 }
 
+#[cfg(windows)]
+fn sanitize_windows_cmd_inner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => out.push(' '),
+            '"' | '%' | '!' | '&' | '|' | '<' | '>' | '^' => out.push('_'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub(crate) fn shell_single_quote(s: &str) -> String {
     #[cfg(windows)]
     {
-        // Escape for `cmd.exe /S /C`: strip control chars (`\r`/`\n`/`\0`) that terminate commands,
-        // neutralize `%` (expanded by `cmd.exe` Phase 1 before caret/quote parsing), and
-        // caret-escape cmd metacharacters/quotes/spaces outside quotes.
-        let mut out = String::with_capacity(s.len() + 8);
-        for ch in s.chars() {
-            match ch {
-                '\r' | '\n' | '\0' => out.push(' '),
-                '%' => out.push('_'),
-                '^' | '&' | '|' | '<' | '>' | '(' | ')' | '"' | '!' | ' ' | '\t' => {
-                    out.push('^');
-                    out.push(ch);
-                }
-                other => out.push(other),
-            }
-        }
-        out
+        // Escape for `cmd.exe /S /C`: wrap in double quotes so spaces stay intact as one argv
+        // token for Win32 binaries, while neutralizing control chars, `%`/`!` env expansion,
+        // quotes, and cmd/batch separators (`&`, `|`, `<`, `>`, `^`) that `.cmd`/`.bat` shims
+        // re-parse on a second pass.
+        format!("\"{}\"", sanitize_windows_cmd_inner(s))
     }
     #[cfg(not(windows))]
     {
@@ -865,15 +874,18 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
         || key.starts_with("CARGO_")
         || key.starts_with("RUSTC")
         || key.starts_with("RUSTUP_")
+        || key.starts_with("RUST_")
         || key.starts_with("GIT_")
         || key.starts_with("PYTHON")
         || key.starts_with("PYTEST_")
         || key.starts_with("GO")
         || key.starts_with("NPM_CONFIG_")
         || key.starts_with("PERL5")
+        || key.starts_with("PERL_")
         || key.starts_with("RUBY")
         || key.starts_with("NODE_")
         || key.starts_with("SSL_")
+        || key.starts_with("AWS_")
         || key.ends_with("_PROXY")
         || key.ends_with("_proxy")
         || key.ends_with("_CA_BUNDLE")
@@ -921,6 +933,25 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
             | "VISUAL"
             | "CC"
             | "CXX"
+            | "RUSTFLAGS"
+            | "RUSTDOCFLAGS"
+            | "MAKEFLAGS"
+            | "GNUMAKEFLAGS"
+            | "JAVA_TOOL_OPTIONS"
+            | "_JAVA_OPTIONS"
+            | "JDK_JAVA_OPTIONS"
+            | "MAVEN_OPTS"
+            | "GRADLE_OPTS"
+            | "PERLLIB"
+            | "OPENSSL_CONF"
+            | "CURL_HOME"
+            | "WGETRC"
+            | "NETRC"
+            | "LESSOPEN"
+            | "LESSCLOSE"
+            | "MANPAGER"
+            | "BROWSER"
+            | "AWKPATH"
             | "DEBIAN_FRONTEND"
             | "PIP_NO_INPUT"
             | "CI"
@@ -1158,20 +1189,42 @@ impl BackgroundProcessManager {
             let summary = if stopped_early {
                 "stopped".to_string()
             } else {
-                tokio::select! {
-                    status = child.wait() => {
-                        match status {
-                            Ok(status) => status
-                                .code()
-                                .map_or("killed by a signal".into(), |c| format!("exit code {c}")),
-                            Err(e) => format!("unknown exit ({e})"),
+                // Synchronize `try_wait()` with `state_task.lock()` so `g.pid` is cleared in the
+                // exact same critical section that reaps the child — preventing `stop()` /
+                // `stop_all()` from ever signaling a recycled PID.
+                loop {
+                    {
+                        let mut g = state_task.lock().unwrap_or_else(|e| e.into_inner());
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                g.pid = None;
+                                break status
+                                    .code()
+                                    .map_or("killed by a signal".into(), |c| format!("exit code {c}"));
+                            }
+                            Err(e) => {
+                                g.pid = None;
+                                break format!("unknown exit ({e})");
+                            }
+                            Ok(None) => {}
                         }
                     }
-                    _ = wait_cancelled(&mut kill_rx) => {
-                        let live_pid = state_task.lock().unwrap_or_else(|e| e.into_inner()).pid.take();
-                        kill_process_group(live_pid);
-                        let _ = child.kill().await;
-                        "stopped".to_string()
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                        _ = wait_cancelled(&mut kill_rx) => {
+                            let live_pid = {
+                                let mut g = state_task.lock().unwrap_or_else(|e| e.into_inner());
+                                let pid = g.pid.take();
+                                #[cfg(unix)]
+                                kill_process_group(pid);
+                                pid
+                            };
+                            #[cfg(not(unix))]
+                            kill_process_group(live_pid);
+                            let _ = live_pid;
+                            let _ = child.kill().await;
+                            break "stopped".to_string();
+                        }
                     }
                 }
             };
@@ -1270,12 +1323,17 @@ impl BackgroundProcessManager {
             } else {
                 None
             };
+            // On Unix, signal the process group WHILE holding `st` so the reaper task cannot
+            // call `try_wait()` and release the PID before `kill(-pgid, SIGKILL)` runs.
+            #[cfg(unix)]
+            kill_process_group(pid);
             drop(st);
             (entry.state.clone(), entry.kill_tx.clone(), pid)
         };
 
-        // Signal the process group BEFORE waking the reaper task so `pid` cannot be recycled first.
+        #[cfg(not(unix))]
         kill_process_group(pid);
+        let _ = pid;
         let _ = kill_tx.send(true);
         tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -1325,15 +1383,16 @@ impl BackgroundProcessManager {
         let mut to_stop = Vec::new();
         if let Ok(guard) = self.entries.lock() {
             for entry in guard.values() {
-                let pid = entry
-                    .state
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.exit_summary.is_none().then(|| g.pid.take()).flatten());
+                let pid = entry.state.lock().ok().and_then(|mut g| {
+                    let p = g.exit_summary.is_none().then(|| g.pid.take()).flatten();
+                    #[cfg(unix)]
+                    kill_process_group(p);
+                    p
+                });
                 to_stop.push((entry.kill_tx.clone(), pid));
             }
         }
-        // Signal process groups BEFORE waking background reaper tasks so PIDs aren't recycled.
+        #[cfg(not(unix))]
         for (_, pid) in &to_stop {
             kill_process_group(*pid);
         }
@@ -1361,7 +1420,19 @@ fn kill_process_group(pid: Option<u32>) {
             let _ = libc::kill(-pgid, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(pid) = pid
+        && pid > 0
+    {
+        // Terminate the entire `cmd.exe` process tree on Windows so grandchild daemons don't leak.
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
 }
 

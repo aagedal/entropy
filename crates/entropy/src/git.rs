@@ -107,8 +107,8 @@ impl WorktreeChanges {
 
 static WORKTREE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Ephemeral detached `git worktree` isolated in the system temp directory for writable sub-agents.
-/// Automatically removes the worktree and temp directory on [`Drop`].
+/// Ephemeral detached `git worktree` isolated in a private temp directory for writable sub-agents.
+/// Automatically removes the worktree and private parent directory on [`Drop`].
 pub struct EphemeralWorktree {
     pub repo_root: PathBuf,
     pub path: PathBuf,
@@ -116,7 +116,97 @@ pub struct EphemeralWorktree {
     pub workspace_path: PathBuf,
     /// Commit SHA captured when the worktree was created so even sub-agent commits are diffed.
     pub base_commit: String,
+    parent_temp_dir: PathBuf,
     cleaned_up: bool,
+}
+
+struct WorktreeCreateGuard {
+    repo_root: PathBuf,
+    path: PathBuf,
+    parent_temp_dir: PathBuf,
+    armed: bool,
+}
+
+impl Drop for WorktreeCreateGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let repo_root = self.repo_root.clone();
+        let path = self.path.clone();
+        let parent = self.parent_temp_dir.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || cleanup_worktree_sync(&repo_root, &path, Some(&parent)));
+        } else {
+            cleanup_worktree_sync(&repo_root, &path, Some(&parent));
+        }
+    }
+}
+
+fn create_private_worktree_parent(safe_id: &str, seq: u64) -> anyhow::Result<PathBuf> {
+    let mut rand_bytes = [0u8; 8];
+    if getrandom::fill(&mut rand_bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        rand_bytes = nanos.to_le_bytes();
+    }
+    let parent = std::env::temp_dir().join(format!(
+        "entropy-wt-{safe_id}-{}-{seq}-{}",
+        std::process::id(),
+        hex::encode(rand_bytes)
+    ));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&parent)
+        .map_err(|e| anyhow::anyhow!("failed to create private worktree temp dir: {e}"))?;
+    let meta = std::fs::symlink_metadata(&parent)
+        .map_err(|e| anyhow::anyhow!("failed to inspect private worktree temp dir: {e}"))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        bail!("worktree temp dir `{}` is not a regular directory", parent.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: `geteuid()` has no preconditions and always succeeds.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            bail!(
+                "worktree temp dir `{}` is not owned by the current user",
+                parent.display()
+            );
+        }
+    }
+    Ok(parent)
+}
+
+/// Returns the canonical Git repository toplevel directory for `dir`, if `dir` is inside a Git repo.
+pub async fn repo_root_for(dir: &Path) -> Option<PathBuf> {
+    let out = run_cmd(
+        "git",
+        &["rev-parse", "--show-toplevel"],
+        dir,
+        Duration::from_secs(5),
+    )
+    .await
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    Some(std::fs::canonicalize(&path).unwrap_or(path))
 }
 
 impl EphemeralWorktree {
@@ -161,12 +251,18 @@ impl EphemeralWorktree {
             .collect();
         let safe_id = if safe_id.is_empty() { "wt".to_string() } else { safe_id };
         let seq = WORKTREE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "entropy-wt-{safe_id}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
+        let parent_temp_dir = create_private_worktree_parent(&safe_id, seq)?;
+        let path = parent_temp_dir.join("wt");
         let path_str = path.to_string_lossy().into_owned();
+
+        // Arm a cancellation-safe cleanup guard BEFORE invoking `git worktree add` so dropping
+        // this future mid-creation (e.g. via `tokio::select!` cancel) never leaks the worktree.
+        let mut create_guard = WorktreeCreateGuard {
+            repo_root: repo_root.clone(),
+            path: path.clone(),
+            parent_temp_dir: parent_temp_dir.clone(),
+            armed: true,
+        };
 
         let out = run_cmd(
             "git",
@@ -178,20 +274,31 @@ impl EphemeralWorktree {
         let out = match out {
             Ok(o) if o.status.success() => o,
             Ok(o) => {
+                create_guard.armed = false;
                 let rr = repo_root.clone();
                 let p = path.clone();
-                let _ = tokio::task::spawn_blocking(move || cleanup_worktree_sync(&rr, &p)).await;
+                let parent = parent_temp_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_worktree_sync(&rr, &p, Some(&parent))
+                })
+                .await;
                 let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
                 bail!("failed to create isolated git worktree: {stderr}");
             }
             Err(e) => {
+                create_guard.armed = false;
                 let rr = repo_root.clone();
                 let p = path.clone();
-                let _ = tokio::task::spawn_blocking(move || cleanup_worktree_sync(&rr, &p)).await;
+                let parent = parent_temp_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    cleanup_worktree_sync(&rr, &p, Some(&parent))
+                })
+                .await;
                 return Err(e);
             }
         };
         let _ = out;
+        create_guard.armed = false;
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
         let workspace_path = if rel_subdir.as_os_str().is_empty() {
             canonical.clone()
@@ -204,6 +311,7 @@ impl EphemeralWorktree {
             path: canonical,
             workspace_path,
             base_commit,
+            parent_temp_dir,
             cleaned_up: false,
         })
     }
@@ -295,11 +403,15 @@ impl EphemeralWorktree {
         self.cleaned_up = true;
         let repo_root = self.repo_root.clone();
         let path = self.path.clone();
-        let _ = tokio::task::spawn_blocking(move || cleanup_worktree_sync(&repo_root, &path)).await;
+        let parent = self.parent_temp_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            cleanup_worktree_sync(&repo_root, &path, Some(&parent))
+        })
+        .await;
     }
 }
 
-fn cleanup_worktree_sync(repo_root: &Path, path: &Path) {
+fn cleanup_worktree_sync(repo_root: &Path, path: &Path, parent_temp_dir: Option<&Path>) {
     let path_str = path.to_string_lossy().into_owned();
     let removed = std::process::Command::new("git")
         .args(["worktree", "remove", "--force", &path_str])
@@ -311,6 +423,9 @@ fn cleanup_worktree_sync(repo_root: &Path, path: &Path) {
         .status()
         .is_ok_and(|s| s.success());
     let _ = std::fs::remove_dir_all(path);
+    if let Some(parent) = parent_temp_dir {
+        let _ = std::fs::remove_dir_all(parent);
+    }
     if !removed {
         let _ = std::process::Command::new("git")
             .args(["worktree", "prune"])
@@ -331,10 +446,11 @@ impl Drop for EphemeralWorktree {
         self.cleaned_up = true;
         let repo_root = self.repo_root.clone();
         let path = self.path.clone();
+        let parent = self.parent_temp_dir.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(move || cleanup_worktree_sync(&repo_root, &path));
+            handle.spawn_blocking(move || cleanup_worktree_sync(&repo_root, &path, Some(&parent)));
         } else {
-            cleanup_worktree_sync(&repo_root, &path);
+            cleanup_worktree_sync(&repo_root, &path, Some(&parent));
         }
     }
 }
@@ -1807,7 +1923,7 @@ mod tests {
         assert_eq!(attached.path, created.path);
         assert_eq!(attached.branch, created.branch);
 
-        cleanup_worktree_sync(&created.repo_root, &created.path);
+        cleanup_worktree_sync(&created.repo_root, &created.path, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1845,8 +1961,8 @@ mod tests {
         assert!(err.to_string().contains("git worktree add failed"), "{err}");
         assert!(occupied.join("precious.txt").is_file(), "pre-existing dir was deleted!");
 
-        cleanup_worktree_sync(&wt1.repo_root, &wt1.path);
-        cleanup_worktree_sync(&wt2.repo_root, &wt2.path);
+        cleanup_worktree_sync(&wt1.repo_root, &wt1.path, None);
+        cleanup_worktree_sync(&wt2.repo_root, &wt2.path, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

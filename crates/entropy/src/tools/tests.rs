@@ -1170,7 +1170,13 @@ fn interpolate_shell_template_handles_all_quote_contexts() {
             (k == "path").then(|| "a\" & calc %PATH%".into())
         });
         assert!(!rendered.contains("%PATH%"), "{rendered}");
-        assert!(rendered.contains("^\""), "{rendered}");
+        assert!(!rendered.contains('&'), "{rendered}");
+        assert_eq!(rendered, "echo \"Edited a_ _ calc _PATH_\"");
+
+        let sole = interpolate_shell_template("tool \"{{path}}\"", |k| {
+            (k == "path").then(|| "my dir/lib.rs".into())
+        });
+        assert_eq!(sole, "tool \"my dir/lib.rs\"");
     }
 }
 

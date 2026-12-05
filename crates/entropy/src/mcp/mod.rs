@@ -545,6 +545,7 @@ struct HttpMcpClient {
     protocol_version: Mutex<String>,
     has_explicit_protocol: bool,
     stateless: AtomicBool,
+    needs_reinit: AtomicBool,
     next_id: AtomicU64,
 }
 
@@ -613,6 +614,7 @@ impl HttpMcpClient {
             protocol_version: Mutex::new(initial_proto),
             has_explicit_protocol,
             stateless: AtomicBool::new(is_stateless),
+            needs_reinit: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
         };
         if !is_stateless {
@@ -627,6 +629,7 @@ impl HttpMcpClient {
 
     async fn switch_to_stateless(&self) {
         self.stateless.store(true, Ordering::SeqCst);
+        self.needs_reinit.store(false, Ordering::SeqCst);
         *self.protocol_version.lock().await = MCP_STATELESS_PROTOCOL_VERSION.to_string();
         *self.session_id.lock().await = None;
         *self.capabilities.lock().await = ServerCapabilities {
@@ -718,61 +721,20 @@ impl HttpMcpClient {
             return Ok(None);
         };
 
-        let load_path = store_path.clone();
-        let load_url = self.url.clone();
-        let existing_opt = tokio::task::spawn_blocking(move || {
-            McpTokenStore::load(&load_path).get(&load_url).cloned()
-        })
-        .await
-        .unwrap_or(None);
-
+        let record_opt = oauth::load_or_refresh_stored_token_with_options(
+            &self.oauth_http,
+            &self.url,
+            &store_path,
+            force_refresh,
+            failed_token,
+            OAUTH_EXPIRY_SKEW.as_secs(),
+        )
+        .await?;
         *self.pkce_refresh_available.lock().await = Some(
-            existing_opt
+            record_opt
                 .as_ref()
                 .is_some_and(|rec| rec.refresh_token.is_some()),
         );
-
-        let record_opt = if let Some(existing) = existing_opt {
-            let skew = OAUTH_EXPIRY_SKEW.as_secs();
-            let disk_already_refreshed = force_refresh
-                && failed_token.is_some_and(|ft| ft != existing.access_token)
-                && !existing.is_expired(skew);
-            if (!force_refresh && !existing.is_expired(skew)) || disk_already_refreshed {
-                Some(existing)
-            } else if existing.refresh_token.is_some() {
-                let refreshed = oauth::refresh_oauth_token(&self.oauth_http, &existing).await?;
-                *self.pkce_refresh_available.lock().await = Some(refreshed.refresh_token.is_some());
-                let save_path = store_path.clone();
-                let save_url = self.url.clone();
-                let save_rec = refreshed.clone();
-                let save_res = tokio::task::spawn_blocking(move || {
-                    McpTokenStore::upsert_and_save(&save_path, &save_url, save_rec)
-                })
-                .await;
-                match save_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        tracing::warn!(
-                            server = %self.name,
-                            error = %err,
-                            "failed to persist refreshed MCP OAuth token"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            server = %self.name,
-                            error = %err,
-                            "token persistence task failed"
-                        );
-                    }
-                }
-                Some(refreshed)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
 
         let Some(record) = record_opt else {
             if force_refresh {
@@ -858,6 +820,7 @@ impl HttpMcpClient {
             *self.protocol_version.lock().await = negotiated.to_string();
         }
         *self.capabilities.lock().await = ServerCapabilities::from_init_result(&init_res);
+        self.needs_reinit.store(false, Ordering::SeqCst);
         // Notification — remote servers typically respond `202 Accepted` with empty body.
         let _ = self
             .post_notification("notifications/initialized", json!({}))
@@ -871,6 +834,15 @@ impl HttpMcpClient {
         let mut force_refresh_next = false;
         let mut failed_token: Option<String> = None;
         loop {
+            if !self.stateless.load(Ordering::SeqCst) && self.needs_reinit.load(Ordering::SeqCst) {
+                let _reinit_guard = self.reinit_lock.lock().await;
+                if !self.stateless.load(Ordering::SeqCst)
+                    && self.needs_reinit.load(Ordering::SeqCst)
+                {
+                    *self.session_id.lock().await = None;
+                    self.initialize().await?;
+                }
+            }
             let force_refresh = std::mem::take(&mut force_refresh_next);
             let failed_tok = failed_token.take();
             match self
@@ -898,9 +870,12 @@ impl HttpMcpClient {
                     tracing::debug!(server = %self.name, "MCP HTTP session expired (404); re-initializing");
                     reinitialized = true;
                     // Serialize re-init so concurrent 404s don't wipe a newly established session ID.
+                    // Mark `needs_reinit` before clearing `session_id` so a transient `initialize()`
+                    // failure recovers cleanly on the next request instead of wedging the client.
                     let _reinit_guard = self.reinit_lock.lock().await;
                     let current_sid = self.session_id.lock().await.clone();
                     if current_sid == sent_sid {
+                        self.needs_reinit.store(true, Ordering::SeqCst);
                         *self.session_id.lock().await = None;
                         self.initialize().await?;
                     }
@@ -2212,12 +2187,20 @@ impl ToolProvider for McpManager {
         let name = name.to_string();
         let args_str = arguments.to_string();
         Box::pin(async move {
-            let parsed_args: Value = serde_json::from_str(if args_str.trim().is_empty() {
+            let repaired = crate::wire::repair_tool_arguments(if args_str.trim().is_empty() {
                 "{}"
             } else {
                 &args_str
-            })
-            .unwrap_or_else(|_| json!({}));
+            });
+            let parsed_args: Value = match serde_json::from_str::<Value>(&repaired) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return format!(
+                        "Error: MCP tool `{name}` arguments must be a valid JSON object: {}",
+                        clip(&args_str, 200)
+                    );
+                }
+            };
 
             if name == "mcp_discover" {
                 return self.discover_tools(&parsed_args);
@@ -2298,10 +2281,26 @@ impl ToolProvider for McpManager {
                 };
                 let inner_args = match parsed_args.get("arguments") {
                     Some(Value::String(s)) => {
-                        serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                        let inner_repaired = crate::wire::repair_tool_arguments(if s.trim().is_empty() {
+                            "{}"
+                        } else {
+                            s
+                        });
+                        match serde_json::from_str::<Value>(&inner_repaired) {
+                            Ok(v) if v.is_object() => v,
+                            _ => {
+                                return format!(
+                                    "Error: `mcp_call` `arguments` string must be a valid JSON object: {}",
+                                    clip(s, 200)
+                                );
+                            }
+                        }
                     }
                     Some(v) if v.is_object() => v.clone(),
-                    _ => json!({}),
+                    Some(Value::Null) | None => json!({}),
+                    Some(_) => {
+                        return "Error: `mcp_call` `arguments` must be a JSON object.".into();
+                    }
                 };
                 (tname.to_string(), inner_args)
             } else {

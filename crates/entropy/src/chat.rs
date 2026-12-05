@@ -77,6 +77,10 @@ pub struct Compaction {
     /// Cumulative sorted list of files written or edited across compacted turns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modified_files: Vec<String>,
+    /// Snapshot of [`Chat::tasks`] captured when this compaction ran so `active[0]` remains
+    /// byte-for-byte immutable across subsequent task updates (preserving prompt/KV caches).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<TaskItem>,
 }
 
 /// Status of one item in a session's shared task checklist.
@@ -705,6 +709,7 @@ impl Chat {
             created: now(),
             read_files,
             modified_files,
+            tasks: self.tasks.clone(),
         });
         // Preserve already-pruned call IDs still present in the retained tail so compaction never
         // un-prunes large tool outputs; reset cleanly when no pruned calls remain in the tail.
@@ -1359,6 +1364,7 @@ mod tests {
             created: 1,
             read_files: Vec::new(),
             modified_files: Vec::new(),
+            tasks: Vec::new(),
         });
         store.save(&mut c3).unwrap();
 

@@ -950,4 +950,35 @@ diff --git a/src/new.rs b/src/new.rs
 ";
     let touched = extract_patch_touched_files(diff);
     assert_eq!(touched, vec!["src/a.rs".to_string(), "src/new.rs".to_string()]);
+
+    // Quoted git diff paths with spaces/escapes are unescaped cleanly.
+    let quoted_diff = "\
+--- \"a/src/my dir/file.rs\"
++++ \"b/src/my dir/file.rs\"
+";
+    assert_eq!(
+        extract_patch_touched_files(quoted_diff),
+        vec!["src/my dir/file.rs".to_string()]
+    );
+
+    // Parallel resumes of the same sub-agent chat ID are prevented by the resume lock.
+    let guard = acquire_subagent_resume_lock("chat_1", "sub_1");
+    assert!(guard.is_some());
+    assert!(acquire_subagent_resume_lock("chat_1", "sub_1").is_none());
+    drop(guard);
+    assert!(acquire_subagent_resume_lock("chat_1", "sub_1").is_some());
+
+    // Workspace-scoped offloaded outputs cannot be read from another workspace.
+    let base = std::env::temp_dir().join(format!("entropy-ws-scope-{}", std::process::id()));
+    let ws_a = base.join("a");
+    let ws_b = base.join("b");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let f = base.join("entropy-out-scoped.txt");
+    std::fs::write(&f, "secret output from workspace A").unwrap();
+    crate::tools::register_offloaded_output_file_for_workspace(f.clone(), Some(ws_a.clone()));
+    assert!(crate::tools::is_offloaded_output_file_for_workspace(&f, &ws_a));
+    assert!(!crate::tools::is_offloaded_output_file_for_workspace(&f, &ws_b));
+    let _ = std::fs::remove_dir_all(&base);
 }

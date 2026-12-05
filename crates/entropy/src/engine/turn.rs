@@ -13,7 +13,10 @@ use crate::chat::{Chat, ChatStore, interrupted_tool_receipt};
 use crate::context::{self, ContextBudget, TokenCalibrator};
 use crate::hooks::{HookEvent, PreToolHookOutcome};
 use crate::subagent::SubagentMode;
-use crate::tools::{OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large, replay_policy};
+use crate::tools::{
+    OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large_for_workspace,
+    offload_if_large_for_workspace_async, replay_policy,
+};
 use super::compact::run_compaction_summary_with_plan;
 use super::sse::is_truncated_tool_call;
 use super::{
@@ -203,6 +206,9 @@ pub async fn run_turn(
                     {
                         interrupted_other += 1;
                         format!("Error: Blocked by hook ({reason})")
+                    } else if item.call.name == "tasks" {
+                        replayed += 1;
+                        super::run_tasks_tool(chat, &item.call.arguments, sink.as_ref())
                     } else {
                         replayed += 1;
                         let t0 = Instant::now();
@@ -1006,23 +1012,37 @@ pub async fn run_turn(
             // Atomically check for steer/follow-up messages that arrived during PostTurn or right
             // before exit; if none arrived, close both channels under the session lock so no
             // concurrent `steer()` / `follow_up()` can return `true` and be silently dropped.
-            let late_messages = if next_step < effective_max_steps
-                || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
-            {
-                sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx)
-            } else {
-                Vec::new()
-            };
+            let late_messages = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
             if !late_messages.is_empty() {
                 append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)?;
-                truncation_recovered = false;
-                intent_nudges = 0;
-                malformed_tool_nudges = 0;
-                if next_step >= effective_max_steps {
-                    effective_max_steps = effective_max_steps.saturating_add(1);
-                    follow_up_extensions += 1;
+                if next_step < effective_max_steps
+                    || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
+                {
+                    truncation_recovered = false;
+                    intent_nudges = 0;
+                    malformed_tool_nudges = 0;
+                    if next_step >= effective_max_steps {
+                        effective_max_steps = effective_max_steps.saturating_add(1);
+                        follow_up_extensions += 1;
+                    }
+                    continue;
                 }
-                continue;
+                // Follow-up step extensions are exhausted: keep draining until both channels
+                // close atomically under the session lock so no accepted message is lost.
+                loop {
+                    let more = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
+                    if more.is_empty() {
+                        break;
+                    }
+                    append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, more)?;
+                }
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: "Queued follow-up message saved, but maximum follow-up step extensions were reached. Run `/continue` to resume.".into(),
+                });
+                return Err(anyhow::anyhow!(
+                    "step limit reached ({effective_max_steps}) with queued follow-up message saved"
+                ));
             }
             let elapsed_ms = turn_started.elapsed().as_millis() as u64;
             let estimated_cost_usd = crate::models::estimate_cost_usd(
@@ -1252,6 +1272,7 @@ pub async fn run_turn(
                         let stopped = stopped.clone();
                         let sub = sub.clone();
                         let sem = sem.clone();
+                        let ws_main = cfg.workspace.main().to_path_buf();
                         async move {
                             match auth {
                                 Ok(()) => {
@@ -1260,7 +1281,13 @@ pub async fn run_turn(
                                         NOT_RUN.to_string()
                                     } else {
                                         let raw = sub.run(chat_id, call.clone(), stopped).await;
-                                        crate::tools::offload_if_large_async(raw, call.id.clone(), inline_cap).await
+                                        offload_if_large_for_workspace_async(
+                                            raw,
+                                            call.id.clone(),
+                                            inline_cap,
+                                            Some(ws_main),
+                                        )
+                                        .await
                                     }
                                 }
                                 Err(msg) => msg,
@@ -1384,7 +1411,12 @@ pub async fn run_turn(
                     Ok(()) => {
                         executed = true;
                         let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
-                        offload_if_large(&raw, &call.id, inline_cap)
+                        offload_if_large_for_workspace(
+                            &raw,
+                            &call.id,
+                            inline_cap,
+                            Some(cfg.workspace.main()),
+                        )
                     }
                     Err(msg) => msg,
                 }
@@ -1405,7 +1437,12 @@ pub async fn run_turn(
                         let raw = provider
                             .run(&call.name, &call.arguments, stopped.clone(), Some(make_output_cb()))
                             .await;
-                        offload_if_large(&raw, &call.id, inline_cap)
+                        offload_if_large_for_workspace(
+                            &raw,
+                            &call.id,
+                            inline_cap,
+                            Some(cfg.workspace.main()),
+                        )
                     }
                     Err(msg) => msg,
                 }
@@ -1607,6 +1644,9 @@ fn build_cut_thought_recovery_prompt(reasoning: &str) -> String {
 
 fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolicy {
     if call.name == "subagent" && cfg.subagents.is_some() {
+        if extract_subagent_apply_patch_path(&call.arguments).is_some() {
+            return ReplayPolicy::Unsafe;
+        }
         return if SubagentMode::from_args(&call.arguments).is_readonly() {
             ReplayPolicy::Safe
         } else {
@@ -1625,6 +1665,9 @@ fn replay_policy_for_call(name: &str, cfg: &TurnConfig) -> ReplayPolicy {
 
 fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {
     if call.name == "subagent" && cfg.subagents.is_some() {
+        if extract_subagent_apply_patch_path(&call.arguments).is_some() {
+            return cfg.approvals == ApprovalPolicy::Everything;
+        }
         return !SubagentMode::from_args(&call.arguments).is_readonly()
             && cfg.approvals != ApprovalPolicy::Never;
     }
@@ -1709,7 +1752,12 @@ async fn execute_readonly_call(
         && let Some(sub) = &cfg.subagents
     {
         let raw = sub.run(chat_id.to_string(), call.clone(), stopped).await;
-        return offload_if_large(&raw, &call.id, inline_cap);
+        return offload_if_large_for_workspace(
+            &raw,
+            &call.id,
+            inline_cap,
+            Some(cfg.workspace.main()),
+        );
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
         let cb_sink = sink.clone();
@@ -1727,7 +1775,12 @@ async fn execute_readonly_call(
         let raw = provider
             .run(&call.name, &call.arguments, stopped, Some(cb))
             .await;
-        return offload_if_large(&raw, &call.id, inline_cap);
+        return offload_if_large_for_workspace(
+            &raw,
+            &call.id,
+            inline_cap,
+            Some(cfg.workspace.main()),
+        );
     }
     cfg.workspace
         .run_streaming_for_call(&call.id, &call.name, &call.arguments, Some(inline_cap), stopped, None)
@@ -1762,7 +1815,7 @@ async fn apply_subagent_worktree_patch(
     let candidate = std::path::PathBuf::from(raw_patch);
     let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
     let is_session_patch = crate::subagent::is_worktree_patch_file(&canon)
-        && (crate::tools::is_offloaded_output_file(&canon)
+        && (crate::tools::is_offloaded_output_file_for_workspace(&canon, cfg.workspace.main())
             || crate::subagent::list_worktree_patches(&cfg.store, &chat.project, &chat.id)
                 .iter()
                 .any(|p| {
@@ -1778,7 +1831,29 @@ async fn apply_subagent_worktree_patch(
         Ok(s) => s,
         Err(e) => return format!("Error: couldn't read patch `{raw_patch}`: {e}"),
     };
-    let touched = crate::subagent::extract_patch_touched_files(&patch_text);
+    let raw_touched = crate::subagent::extract_patch_touched_files(&patch_text);
+    // Diff paths from `EphemeralWorktree::collect_changes` are relative to the Git repo toplevel.
+    // Convert them to workspace-relative paths when Entropy is opened in a repo subdirectory so
+    // `/undo` checkpoints, `FileReadTracker` refresh, and post-edit checks target the right files.
+    let ws_canon = std::fs::canonicalize(cfg.workspace.main())
+        .unwrap_or_else(|_| cfg.workspace.main().to_path_buf());
+    let ws_prefix = crate::git::repo_root_for(cfg.workspace.main())
+        .await
+        .and_then(|root| ws_canon.strip_prefix(&root).ok().map(std::path::Path::to_path_buf))
+        .filter(|p| !p.as_os_str().is_empty());
+    let touched: Vec<String> = raw_touched
+        .into_iter()
+        .filter_map(|rel| {
+            if let Some(prefix) = &ws_prefix {
+                std::path::Path::new(&rel)
+                    .strip_prefix(prefix)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+            } else {
+                Some(rel)
+            }
+        })
+        .collect();
     for rel in &touched {
         cfg.workspace.record_checkpoint_before_write(rel);
     }

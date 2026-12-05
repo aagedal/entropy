@@ -459,6 +459,7 @@ async fn main() -> anyhow::Result<()> {
             start_in_plan_mode: cli.plan,
             max_steps,
             workspace_trusted,
+            cli_overrides,
         })
         .await;
     }
@@ -529,7 +530,7 @@ async fn main() -> anyhow::Result<()> {
             changed_since_trusted: *changed_since_trusted,
             global_config: loaded.global,
             project_config,
-            cli_overrides,
+            cli_overrides: cli_overrides.clone(),
         })),
         _ => None,
     };
@@ -546,6 +547,8 @@ async fn main() -> anyhow::Result<()> {
         config,
         loaded.trust,
         pending_trust,
+        cli_overrides,
+        cli.trust_workspace,
         approvals,
         base_capabilities,
         cli.plan,
@@ -844,6 +847,8 @@ async fn run_tui(
     config: EntropyConfig,
     workspace_trust: WorkspaceTrustStatus,
     pending_trust: Option<Box<PendingWorkspaceTrust>>,
+    cli_overrides: state::CliConfigOverrides,
+    cli_trust_workspace: bool,
     approvals: ApprovalPolicy,
     capabilities: WorkspaceCapabilities,
     start_in_plan_mode: bool,
@@ -942,6 +947,7 @@ async fn run_tui(
         initial_chat,
     )
     .with_cli_options(start_in_plan_mode, max_steps)
+    .with_cli_launch_flags(cli_overrides, cli_trust_workspace)
     .with_workspace_trust(workspace_trust, pending_trust);
     app_state.pending_images = initial_images;
     app_state.inline_mode = inline_mode;
@@ -1258,8 +1264,7 @@ async fn tui_event_loop(
                         .last_llm_activity
                         .is_some_and(|t| t.elapsed() >= IDLE_WARM_AFTER);
                 if can_warm {
-                    let workspace_trusted =
-                        matches!(state.workspace_trust, WorkspaceTrustStatus::Trusted { .. });
+                    let workspace_trusted = state.is_workspace_trusted();
                     let host = TurnHostOverrides {
                         host_fs: None,
                         runner: state
@@ -1934,8 +1939,7 @@ fn launch_turn_task(
     checkpoint: Arc<CheckpointRecorder>,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) -> bool {
-    let workspace_trusted =
-        matches!(state.workspace_trust, WorkspaceTrustStatus::Trusted { .. });
+    let workspace_trusted = state.is_workspace_trusted();
     let host = TurnHostOverrides {
         host_fs: None,
         runner: state

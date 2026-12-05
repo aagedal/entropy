@@ -346,7 +346,7 @@ where
             "wire": cfg.connection.wire.label(),
             "context_window": cfg.connection.context_window,
             "mode": if plan_mode { "plan" } else { "build" },
-            "approvals": approval_policy_label(cfg.approvals),
+            "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
             "sandbox": cfg.sandbox.config_value(),
             "think": cfg.connection.reasoning_effort.config_value(),
             "mcp_servers": mcp_manager.as_ref().map_or(0, |m| m.statuses().len()),
@@ -670,9 +670,6 @@ where
                             allow_tool,
                             auto_allow_session,
                         );
-                        if answered && allow && auto_allow_session {
-                            cfg.approvals = ApprovalPolicy::Never;
-                        }
                         write_ok(&writer, req_id, json!({"answered": answered, "call": call, "allow": allow})).await;
                     }
 
@@ -714,7 +711,7 @@ where
                                 "wire": cfg.connection.wire.label(),
                                 "context_window": cfg.connection.context_window,
                                 "mode": if plan_mode { "plan" } else { "build" },
-                                "approvals": approval_policy_label(cfg.approvals),
+                                "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
                                 "sandbox": cfg.sandbox.config_value(),
                                 "think": cfg.connection.reasoning_effort.config_value(),
                                 "mcp_servers": mcp_manager.as_ref().map_or(0, |m| m.statuses().len()),
@@ -782,7 +779,7 @@ where
                                 "prune_epoch": chat.prune_state.epoch,
                                 "compacted_before_index": chat.compaction.as_ref().map(|c| c.before_index),
                                 "mode": if plan_mode { "plan" } else { "build" },
-                                "approvals": approval_policy_label(cfg.approvals),
+                                "approvals": approval_policy_label(if sessions.is_auto_allow_session() { ApprovalPolicy::Never } else { cfg.approvals }),
                                 "sandbox": cfg.sandbox.config_value(),
                             }),
                         )
@@ -1281,6 +1278,12 @@ where
                             .await;
                             continue;
                         };
+                        if parsed.is_enabled()
+                            && let Err(err) = entropy::SandboxedShellRunner::check_available_for_mode(parsed)
+                        {
+                            write_err(&writer, req_id, err).await;
+                            continue;
+                        }
                         cfg.sandbox = parsed;
                         write_ok(
                             &writer,

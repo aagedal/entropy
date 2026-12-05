@@ -573,7 +573,8 @@ pub(crate) async fn resolve_and_pin_oauth_client(
 
     let mut builder = reqwest::Client::builder()
         .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
 
     if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
         if crate::tools::is_blocked_ip(ip) && !(allow_loopback_http && is_loopback_ip(ip)) {
@@ -766,7 +767,7 @@ pub fn parse_www_authenticate_resource_metadata(header: &str) -> Option<String> 
         let at_boundary = i == 0 || bytes[i - 1] == b',' || bytes[i - 1].is_ascii_whitespace();
         if at_boundary
             && i + PARAM.len() <= len
-            && header[i..i + PARAM.len()].eq_ignore_ascii_case(PARAM)
+            && bytes[i..i + PARAM.len()].eq_ignore_ascii_case(PARAM.as_bytes())
         {
             let rest = header[i + PARAM.len()..].trim_start();
             if let Some(quoted) = rest.strip_prefix('"') {
@@ -1262,29 +1263,97 @@ fn parse_token_response(
     })
 }
 
+fn oauth_refresh_async_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// Loads a valid token from `store_path` for `server_url`, transparently refreshing it if expired.
 pub async fn load_or_refresh_stored_token(
     http: &reqwest::Client,
     server_url: &str,
     store_path: &Path,
 ) -> anyhow::Result<Option<McpOAuthTokenRecord>> {
+    load_or_refresh_stored_token_with_options(
+        http,
+        server_url,
+        store_path,
+        false,
+        None,
+        DEFAULT_TOKEN_SKEW_SECS,
+    )
+    .await
+}
+
+/// Shared, race-safe OAuth token loader/refresher.
+///
+/// Serializes rotating `refresh_token` exchanges across both in-process callers and concurrent
+/// `entropy` processes using a dedicated `.refresh` advisory file lock, re-checking the token
+/// store after acquiring the lock so a concurrent refresh never replays a spent rotating token.
+pub async fn load_or_refresh_stored_token_with_options(
+    http: &reqwest::Client,
+    server_url: &str,
+    store_path: &Path,
+    force_refresh: bool,
+    failed_token: Option<&str>,
+    skew_secs: u64,
+) -> anyhow::Result<Option<McpOAuthTokenRecord>> {
     let load_path = store_path.to_path_buf();
     let load_url = server_url.to_string();
-    let existing = tokio::task::spawn_blocking(move || {
+    let initial = tokio::task::spawn_blocking(move || {
         McpTokenStore::load(&load_path).get(&load_url).cloned()
     })
     .await
     .unwrap_or(None);
-    let Some(existing) = existing else {
+    let Some(existing) = initial else {
         return Ok(None);
     };
-    if !existing.is_expired(DEFAULT_TOKEN_SKEW_SECS) {
+    let fast_disk_refreshed = force_refresh
+        && failed_token.is_some_and(|ft| ft != existing.access_token)
+        && !existing.is_expired(skew_secs);
+    if (!force_refresh && !existing.is_expired(skew_secs)) || fast_disk_refreshed {
         return Ok(Some(existing));
     }
     if existing.refresh_token.is_none() {
         return Ok(None);
     }
-    let refreshed = refresh_oauth_token(http, &existing).await?;
+
+    // Hold both an in-process async mutex and a cross-process advisory lock on `<store>.refresh`
+    // (separate from `<store>.lock` used by `upsert_and_save`) across reload -> refresh -> save.
+    let _in_proc_guard = oauth_refresh_async_lock().lock().await;
+    let mut refresh_lock_base = store_path.as_os_str().to_os_string();
+    refresh_lock_base.push(".refresh");
+    let refresh_lock_path = PathBuf::from(refresh_lock_base);
+    let _file_lock = tokio::task::spawn_blocking(move || {
+        acquire_token_store_file_lock(&refresh_lock_path)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("OAuth refresh lock task failed: {e}"))??;
+
+    // Re-load from disk after acquiring the lock: another process/caller may have just rotated it.
+    let reload_path = store_path.to_path_buf();
+    let reload_url = server_url.to_string();
+    let latest = tokio::task::spawn_blocking(move || {
+        McpTokenStore::load(&reload_path).get(&reload_url).cloned()
+    })
+    .await
+    .unwrap_or(None);
+    let Some(latest) = latest else {
+        return Ok(None);
+    };
+    let already_refreshed_by_peer =
+        !latest.is_expired(skew_secs)
+            && (!force_refresh
+                || failed_token.is_some_and(|ft| ft != latest.access_token)
+                || latest.access_token != existing.access_token);
+    if already_refreshed_by_peer {
+        return Ok(Some(latest));
+    }
+    if latest.refresh_token.is_none() {
+        return Ok(None);
+    }
+
+    let refreshed = refresh_oauth_token(http, &latest).await?;
     let save_path = store_path.to_path_buf();
     let save_url = server_url.to_string();
     let save_record = refreshed.clone();

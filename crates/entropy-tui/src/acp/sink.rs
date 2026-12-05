@@ -2,16 +2,16 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use entropy::{
-    EditSpec, EventSink, HarnessEvent, SessionManager, apply_edit, apply_multi_edit,
+    EditSpec, EventSink, HarnessEvent, SessionManager, TaskItem, apply_edit, apply_multi_edit,
     extract_bash_command, suggest_command_prefix,
 };
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::stdio_writer::AsyncFrameWriter;
 
@@ -35,6 +35,8 @@ pub(super) struct AcpEventSink {
     session_id: String,
     cwd: PathBuf,
     writer: AsyncFrameWriter,
+    durable_tx: mpsc::UnboundedSender<Value>,
+    pending_durable: Arc<AtomicUsize>,
     sessions: Arc<SessionManager>,
     pending_client_reqs: PendingClientRequests,
     next_client_req_id: Arc<AtomicU64>,
@@ -44,6 +46,10 @@ pub(super) struct AcpEventSink {
 }
 
 impl AcpEventSink {
+    /// Creates an [`AcpEventSink`] paired with a single ordered per-turn forwarder task handle.
+    /// Drop the sink and `.await` the handle after `run_turn` completes so every durable update
+    /// (`tool_call`, `tool_call_update`, trailing text chunks, `plan`) is flushed in strict FIFO
+    /// order before `session/prompt` returns.
     pub(super) fn new(
         session_id: String,
         cwd: PathBuf,
@@ -52,23 +58,63 @@ impl AcpEventSink {
         pending_client_reqs: PendingClientRequests,
         next_client_req_id: Arc<AtomicU64>,
         cancelled: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            session_id,
-            cwd,
-            writer,
-            sessions,
-            pending_client_reqs,
-            next_client_req_id,
-            cancelled,
-            cursor: Mutex::new(DeltaCursor {
-                sent_content: 0,
-                sent_reasoning: 0,
-                last_used: 0,
-                last_size: 0,
-            }),
-            pending_diffs: Mutex::new(HashMap::new()),
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (durable_tx, mut durable_rx) = mpsc::unbounded_channel::<Value>();
+        let pending_durable = Arc::new(AtomicUsize::new(0));
+        let pending_for_task = pending_durable.clone();
+        let writer_for_task = writer.clone();
+        let sid_for_task = session_id.clone();
+        let flusher = tokio::spawn(async move {
+            while let Some(update) = durable_rx.recv().await {
+                emit_session_update(&writer_for_task, &sid_for_task, update).await;
+                pending_for_task.fetch_sub(1, Ordering::Release);
+            }
+        });
+        (
+            Self {
+                session_id,
+                cwd,
+                writer,
+                durable_tx,
+                pending_durable,
+                sessions,
+                pending_client_reqs,
+                next_client_req_id,
+                cancelled,
+                cursor: Mutex::new(DeltaCursor {
+                    sent_content: 0,
+                    sent_reasoning: 0,
+                    last_used: 0,
+                    last_size: 0,
+                }),
+                pending_diffs: Mutex::new(HashMap::new()),
+            },
+            flusher,
+        )
+    }
+
+    fn enqueue_durable(&self, update: Value) {
+        self.pending_durable.fetch_add(1, Ordering::AcqRel);
+        if self.durable_tx.send(update).is_err() {
+            self.pending_durable.fetch_sub(1, Ordering::Release);
         }
+    }
+
+    fn enqueue_durable_text(&self, kind: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.enqueue_durable(json!({
+            "sessionUpdate": kind,
+            "content": {
+                "type": "text",
+                "text": text
+            }
+        }));
+    }
+
+    fn has_pending_durable(&self) -> bool {
+        self.pending_durable.load(Ordering::Acquire) > 0
     }
 }
 
@@ -78,6 +124,11 @@ impl EventSink for AcpEventSink {
             HarnessEvent::Delta {
                 content, reasoning, ..
             } => {
+                // Never jump ahead of queued durable updates; the finalized `Message` event will
+                // emit any remaining tail in strict FIFO order.
+                if self.has_pending_durable() {
+                    return;
+                }
                 let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
                 if reasoning.len() < cur.sent_reasoning
                     || !reasoning.is_char_boundary(cur.sent_reasoning)
@@ -112,19 +163,7 @@ impl EventSink for AcpEventSink {
                             }
                             if reasoning.len() > cur.sent_reasoning {
                                 let tail = &reasoning[cur.sent_reasoning..];
-                                if !try_emit_text_chunk(
-                                    &self.writer,
-                                    &self.session_id,
-                                    "agent_thought_chunk",
-                                    tail,
-                                ) {
-                                    let writer = self.writer.clone();
-                                    let sid = self.session_id.clone();
-                                    let owned = tail.to_string();
-                                    tokio::spawn(async move {
-                                        emit_text_chunk(&writer, &sid, "agent_thought_chunk", &owned).await;
-                                    });
-                                }
+                                self.enqueue_durable_text("agent_thought_chunk", tail);
                             }
                         }
                         if let Some(content) = message.get("content").and_then(Value::as_str) {
@@ -135,19 +174,7 @@ impl EventSink for AcpEventSink {
                             }
                             if content.len() > cur.sent_content {
                                 let tail = &content[cur.sent_content..];
-                                if !try_emit_text_chunk(
-                                    &self.writer,
-                                    &self.session_id,
-                                    "agent_message_chunk",
-                                    tail,
-                                ) {
-                                    let writer = self.writer.clone();
-                                    let sid = self.session_id.clone();
-                                    let owned = tail.to_string();
-                                    tokio::spawn(async move {
-                                        emit_text_chunk(&writer, &sid, "agent_message_chunk", &owned).await;
-                                    });
-                                }
+                                self.enqueue_durable_text("agent_message_chunk", tail);
                             }
                         }
                         cur.sent_content = 0;
@@ -172,15 +199,14 @@ impl EventSink for AcpEventSink {
                                         .unwrap_or_else(|e| e.into_inner())
                                         .insert(call_id.to_string(), diff_block);
                                 }
-                                try_emit_tool_call_start_parsed(
-                                    &self.writer,
-                                    &self.session_id,
+                                let update = build_tool_call_start_update(
                                     &self.cwd,
                                     call_id,
                                     name,
                                     parsed_input,
                                     "in_progress",
                                 );
+                                self.enqueue_durable(update);
                             }
                         }
                     }
@@ -191,18 +217,14 @@ impl EventSink for AcpEventSink {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .remove(call_id);
-                        try_emit_tool_call_result(
-                            &self.writer,
-                            &self.session_id,
-                            &message,
-                            diff_block,
-                        );
+                        let update = build_tool_call_result_update(&message, diff_block);
+                        self.enqueue_durable(update);
                     }
                     _ => {}
                 }
             }
             HarnessEvent::ToolOutput { call, chunk, .. } => {
-                if !chunk.is_empty() {
+                if !chunk.is_empty() && !self.has_pending_durable() {
                     try_emit_session_update(
                         &self.writer,
                         &self.session_id,
@@ -383,31 +405,36 @@ impl EventSink for AcpEventSink {
                 });
             }
             HarnessEvent::Tasks { tasks, .. } => {
-                let entries: Vec<Value> = tasks
-                    .iter()
-                    .map(|t| {
-                        json!({
-                            "content": t.title,
-                            "priority": "medium",
-                            "status": t.status.acp_status()
-                        })
-                    })
-                    .collect();
-                let update = json!({
-                    "sessionUpdate": "plan",
-                    "entries": entries
-                });
-                if !try_emit_session_update(&self.writer, &self.session_id, update.clone()) {
-                    let writer = self.writer.clone();
-                    let sid = self.session_id.clone();
-                    tokio::spawn(async move {
-                        emit_session_update(&writer, &sid, update).await;
-                    });
-                }
+                self.enqueue_durable(build_plan_update(&tasks));
             }
             HarnessEvent::Notice { .. } | HarnessEvent::State { .. } => {}
         }
     }
+}
+
+pub(super) fn build_plan_update(tasks: &[TaskItem]) -> Value {
+    let entries: Vec<Value> = tasks
+        .iter()
+        .map(|t| {
+            json!({
+                "content": t.title,
+                "priority": "medium",
+                "status": t.status.acp_status()
+            })
+        })
+        .collect();
+    json!({
+        "sessionUpdate": "plan",
+        "entries": entries
+    })
+}
+
+pub(super) async fn emit_plan_update(
+    writer: &AsyncFrameWriter,
+    session_id: &str,
+    tasks: &[TaskItem],
+) {
+    emit_session_update(writer, session_id, build_plan_update(tasks)).await;
 }
 
 fn build_tool_call_start_update(
@@ -433,25 +460,6 @@ fn build_tool_call_start_update(
     update
 }
 
-fn try_emit_tool_call_start_parsed(
-    writer: &AsyncFrameWriter,
-    session_id: &str,
-    cwd: &Path,
-    call_id: &str,
-    name: &str,
-    parsed_input: Value,
-    status: &str,
-) {
-    let update = build_tool_call_start_update(cwd, call_id, name, parsed_input, status);
-    if !try_emit_session_update(writer, session_id, update.clone()) {
-        let writer = writer.clone();
-        let sid = session_id.to_string();
-        tokio::spawn(async move {
-            emit_session_update(&writer, &sid, update).await;
-        });
-    }
-}
-
 async fn emit_tool_call_start(
     writer: &AsyncFrameWriter,
     session_id: &str,
@@ -468,10 +476,14 @@ async fn emit_tool_call_start(
     emit_session_update(writer, session_id, update).await;
 }
 
-fn build_tool_call_result_update(message: &Value, diff_block: Option<Value>) -> Value {
+pub(super) fn build_tool_call_result_update(message: &Value, diff_block: Option<Value>) -> Value {
     let call_id = message["tool_call_id"].as_str().unwrap_or("");
     let out = extract_message_text(&message["content"]);
-    let status = if out.starts_with("Error:") {
+    let status = if out.starts_with("Error:")
+        || out.starts_with("Not run:")
+        || out.starts_with("The user declined")
+        || out.starts_with("Skipped:")
+    {
         "failed"
     } else {
         "completed"
@@ -496,22 +508,6 @@ fn build_tool_call_result_update(message: &Value, diff_block: Option<Value>) -> 
         "content": content,
         "rawOutput": out
     })
-}
-
-fn try_emit_tool_call_result(
-    writer: &AsyncFrameWriter,
-    session_id: &str,
-    message: &Value,
-    diff_block: Option<Value>,
-) {
-    let update = build_tool_call_result_update(message, diff_block);
-    if !try_emit_session_update(writer, session_id, update.clone()) {
-        let writer = writer.clone();
-        let sid = session_id.to_string();
-        tokio::spawn(async move {
-            emit_session_update(&writer, &sid, update).await;
-        });
-    }
 }
 
 async fn emit_tool_call_result(

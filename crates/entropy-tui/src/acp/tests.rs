@@ -140,6 +140,7 @@ async fn acp_lifecycle_streams_updates_permissions_mode_switch_and_load() {
         start_in_plan_mode: false,
         max_steps: 4,
         workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -348,6 +349,7 @@ async fn acp_session_list_fork_resume_config_options_and_slash_commands() {
         start_in_plan_mode: false,
         max_steps: 4,
         workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -437,12 +439,20 @@ async fn acp_session_list_fork_resume_config_options_and_slash_commands() {
             && m["params"]["update"]["sessionUpdate"] == "user_message_chunk"
     }));
 
+    let ws_sandbox_available =
+        entropy::SandboxedShellRunner::check_available_for_mode(SandboxMode::Workspace).is_ok();
+    let expected_sandbox = if ws_sandbox_available { "workspace" } else { "off" };
+
     // 3-5. configOptions reflect updated thought_level, sandbox, approvals, and full model list.
+    let sandbox_res = msgs.iter().find(|m| m.get("id") == Some(&json!(4))).unwrap();
+    if !ws_sandbox_available {
+        assert!(sandbox_res.get("error").is_some(), "expected error on host without OS sandbox: {sandbox_res}");
+    }
     let cfg_res = msgs.iter().find(|m| m.get("id") == Some(&json!(5))).unwrap();
     let opts = cfg_res["result"]["configOptions"].as_array().unwrap();
     let find_opt = |id: &str| opts.iter().find(|o| o["id"] == id).unwrap();
     assert_eq!(find_opt("thought_level")["currentValue"], "high");
-    assert_eq!(find_opt("sandbox")["currentValue"], "workspace");
+    assert_eq!(find_opt("sandbox")["currentValue"], expected_sandbox);
     assert_eq!(find_opt("approvals")["currentValue"], "never");
     assert_eq!(find_opt("model")["options"].as_array().unwrap().len(), 2);
 
@@ -457,10 +467,11 @@ async fn acp_session_list_fork_resume_config_options_and_slash_commands() {
                 .flatten()
         })
         .collect();
+    let expected_ctx_sandbox = format!("Sandbox: `{expected_sandbox}`");
     assert!(
         agent_texts
             .iter()
-            .any(|t| t.contains("Thinking: `high`") && t.contains("Sandbox: `workspace`")),
+            .any(|t| t.contains("Thinking: `high`") && t.contains(&expected_ctx_sandbox)),
         "expected /context output: {agent_texts:?}"
     );
     assert!(
@@ -479,7 +490,7 @@ async fn acp_session_list_fork_resume_config_options_and_slash_commands() {
     let fork_opts = fork_res["result"]["configOptions"].as_array().unwrap();
     assert_eq!(
         fork_opts.iter().find(|o| o["id"] == "sandbox").unwrap()["currentValue"],
-        "workspace"
+        expected_sandbox
     );
 
     let _ = std::fs::remove_dir_all(&root);
@@ -567,6 +578,7 @@ async fn acp_session_cancel_aborts_inflight_turn_with_cancelled_stop_reason() {
         start_in_plan_mode: false,
         max_steps: 4,
         workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -696,6 +708,7 @@ async fn acp_host_fs_terminal_and_diff_permission_preview() {
         start_in_plan_mode: false,
         max_steps: 6,
         workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -890,6 +903,7 @@ async fn acp_worktree_patches_list_apply_and_discard() {
         start_in_plan_mode: false,
         max_steps: 4,
         workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -1031,6 +1045,7 @@ async fn acp_exits_cleanly_on_stdout_broken_pipe() {
         start_in_plan_mode: false,
         max_steps: 4,
         workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(16_384);
@@ -1092,8 +1107,27 @@ async fn acp_cwd_validation_trust_isolation_and_mcp_policy_gating() {
         enabled: true,
         ..Default::default()
     };
+    assert!(!acp_mcp_server_allowed(&http_srv, true, true, SandboxMode::WorkspaceNet));
     assert!(!acp_mcp_server_allowed(&http_srv, false, true, SandboxMode::Workspace));
     assert!(acp_mcp_server_allowed(&http_srv, false, true, SandboxMode::WorkspaceNet));
+
+    // Declined, cancelled, and steer-skipped tool receipts must be reported as `failed` without unapplied diffs.
+    for receipt in [
+        "The user declined this call. Ask what to do instead.",
+        "Not run: the user stopped the agent.",
+        "Skipped: the user sent a new steering message.",
+    ] {
+        let update = sink::build_tool_call_result_update(
+            &json!({ "role": "tool", "tool_call_id": "c1", "content": receipt }),
+            Some(json!({ "type": "diff", "path": "a.rs", "oldText": "a", "newText": "b" })),
+        );
+        assert_eq!(update["status"], "failed", "receipt: {receipt}");
+        let content_arr = update["content"].as_array().unwrap();
+        assert!(
+            !content_arr.iter().any(|b| b["type"] == "diff"),
+            "unapplied diff leaked for failed receipt: {update}"
+        );
+    }
     assert!(!acp_mcp_server_allowed(&stdio_srv, true, true, SandboxMode::Off));
     assert!(!acp_mcp_server_allowed(&stdio_srv, false, false, SandboxMode::Off));
     assert!(!acp_mcp_server_allowed(&stdio_srv, false, true, SandboxMode::WorkspaceNet));
@@ -1116,6 +1150,7 @@ async fn acp_cwd_validation_trust_isolation_and_mcp_policy_gating() {
         start_in_plan_mode: false,
         max_steps: 4,
         workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -1186,6 +1221,7 @@ async fn acp_host_fs_falls_back_outside_cwd_and_cancelled_terminal_create_cleans
     let next_id = Arc::new(AtomicU64::new(1));
 
     // 1. `AcpHostFileSystem::read_text_file` returns `Ok(None)` immediately for paths outside `cwd`.
+    let (fs_cancel_tx, fs_cancel_rx) = watch::channel(false);
     let host_fs = AcpHostFileSystem::new(
         "sess_1".into(),
         ws.clone(),
@@ -1193,11 +1229,15 @@ async fn acp_host_fs_falls_back_outside_cwd_and_cancelled_terminal_create_cleans
         pending.clone(),
         next_id.clone(),
         closed_rx.clone(),
+        fs_cancel_rx,
         true,
         true,
     );
     assert_eq!(host_fs.read_text_file(&outside).await.unwrap(), None);
     assert!(pending.lock().unwrap().is_empty());
+    let _ = fs_cancel_tx.send(true);
+    let cancelled_write = host_fs.write_text_file(&ws.join("cancelled.txt"), "nope").await;
+    assert!(cancelled_write.is_err(), "cancelled host write must fail fast: {cancelled_write:?}");
 
     // 2. Cancelling `terminal/create` while in flight arms cleanup so a late host response triggers
     //    `terminal/kill` + `terminal/release`.
