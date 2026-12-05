@@ -13,7 +13,10 @@ use crate::chat::{Chat, ChatStore, interrupted_tool_receipt};
 use crate::context::{self, ContextBudget, TokenCalibrator};
 use crate::hooks::{HookEvent, PreToolHookOutcome};
 use crate::subagent::SubagentMode;
-use crate::tools::{OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large, replay_policy};
+use crate::tools::{
+    OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large_for_workspace,
+    offload_if_large_for_workspace_async, replay_policy,
+};
 use super::compact::run_compaction_summary_with_plan;
 use super::sse::is_truncated_tool_call;
 use super::{
@@ -1269,6 +1272,7 @@ pub async fn run_turn(
                         let stopped = stopped.clone();
                         let sub = sub.clone();
                         let sem = sem.clone();
+                        let ws_main = cfg.workspace.main().to_path_buf();
                         async move {
                             match auth {
                                 Ok(()) => {
@@ -1277,7 +1281,13 @@ pub async fn run_turn(
                                         NOT_RUN.to_string()
                                     } else {
                                         let raw = sub.run(chat_id, call.clone(), stopped).await;
-                                        crate::tools::offload_if_large_async(raw, call.id.clone(), inline_cap).await
+                                        offload_if_large_for_workspace_async(
+                                            raw,
+                                            call.id.clone(),
+                                            inline_cap,
+                                            Some(ws_main),
+                                        )
+                                        .await
                                     }
                                 }
                                 Err(msg) => msg,
@@ -1401,7 +1411,12 @@ pub async fn run_turn(
                     Ok(()) => {
                         executed = true;
                         let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
-                        offload_if_large(&raw, &call.id, inline_cap)
+                        offload_if_large_for_workspace(
+                            &raw,
+                            &call.id,
+                            inline_cap,
+                            Some(cfg.workspace.main()),
+                        )
                     }
                     Err(msg) => msg,
                 }
@@ -1422,7 +1437,12 @@ pub async fn run_turn(
                         let raw = provider
                             .run(&call.name, &call.arguments, stopped.clone(), Some(make_output_cb()))
                             .await;
-                        offload_if_large(&raw, &call.id, inline_cap)
+                        offload_if_large_for_workspace(
+                            &raw,
+                            &call.id,
+                            inline_cap,
+                            Some(cfg.workspace.main()),
+                        )
                     }
                     Err(msg) => msg,
                 }
@@ -1732,7 +1752,12 @@ async fn execute_readonly_call(
         && let Some(sub) = &cfg.subagents
     {
         let raw = sub.run(chat_id.to_string(), call.clone(), stopped).await;
-        return offload_if_large(&raw, &call.id, inline_cap);
+        return offload_if_large_for_workspace(
+            &raw,
+            &call.id,
+            inline_cap,
+            Some(cfg.workspace.main()),
+        );
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
         let cb_sink = sink.clone();
@@ -1750,7 +1775,12 @@ async fn execute_readonly_call(
         let raw = provider
             .run(&call.name, &call.arguments, stopped, Some(cb))
             .await;
-        return offload_if_large(&raw, &call.id, inline_cap);
+        return offload_if_large_for_workspace(
+            &raw,
+            &call.id,
+            inline_cap,
+            Some(cfg.workspace.main()),
+        );
     }
     cfg.workspace
         .run_streaming_for_call(&call.id, &call.name, &call.arguments, Some(inline_cap), stopped, None)
@@ -1785,7 +1815,7 @@ async fn apply_subagent_worktree_patch(
     let candidate = std::path::PathBuf::from(raw_patch);
     let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
     let is_session_patch = crate::subagent::is_worktree_patch_file(&canon)
-        && (crate::tools::is_offloaded_output_file(&canon)
+        && (crate::tools::is_offloaded_output_file_for_workspace(&canon, cfg.workspace.main())
             || crate::subagent::list_worktree_patches(&cfg.store, &chat.project, &chat.id)
                 .iter()
                 .any(|p| {
@@ -1801,7 +1831,29 @@ async fn apply_subagent_worktree_patch(
         Ok(s) => s,
         Err(e) => return format!("Error: couldn't read patch `{raw_patch}`: {e}"),
     };
-    let touched = crate::subagent::extract_patch_touched_files(&patch_text);
+    let raw_touched = crate::subagent::extract_patch_touched_files(&patch_text);
+    // Diff paths from `EphemeralWorktree::collect_changes` are relative to the Git repo toplevel.
+    // Convert them to workspace-relative paths when Entropy is opened in a repo subdirectory so
+    // `/undo` checkpoints, `FileReadTracker` refresh, and post-edit checks target the right files.
+    let ws_canon = std::fs::canonicalize(cfg.workspace.main())
+        .unwrap_or_else(|_| cfg.workspace.main().to_path_buf());
+    let ws_prefix = crate::git::repo_root_for(cfg.workspace.main())
+        .await
+        .and_then(|root| ws_canon.strip_prefix(&root).ok().map(std::path::Path::to_path_buf))
+        .filter(|p| !p.as_os_str().is_empty());
+    let touched: Vec<String> = raw_touched
+        .into_iter()
+        .filter_map(|rel| {
+            if let Some(prefix) = &ws_prefix {
+                std::path::Path::new(&rel)
+                    .strip_prefix(prefix)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+            } else {
+                Some(rel)
+            }
+        })
+        .collect();
     for rel in &touched {
         cfg.workspace.record_checkpoint_before_write(rel);
     }

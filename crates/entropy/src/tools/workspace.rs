@@ -18,7 +18,7 @@ use super::process::{
 };
 use super::{
     HostFileSystem, MAX_RESULT, PathMapper, WorkspaceFolder, clip, clip_inline,
-    is_offloaded_output_file, offload_if_large_async, tail_diagnostic,
+    is_offloaded_output_file_for_workspace, offload_if_large_for_workspace_async, tail_diagnostic,
 };
 
 const POST_EDIT_TAIL_LINES: usize = 30;
@@ -326,7 +326,8 @@ impl PathResolver {
         let real =
             real_path(&joined).ok_or_else(|| format!("{}: can't resolve it", joined.display()))?;
         if access == Access::Read
-            && (is_offloaded_output_file(&real) || self.allowed_read_files.contains(&real))
+            && (is_offloaded_output_file_for_workspace(&real, self.main())
+                || self.allowed_read_files.contains(&real))
         {
             return Ok(real);
         }
@@ -769,7 +770,13 @@ impl Workspace {
                 }
                 if let Some(cap) = max_inline_chars {
                     if !call_id.is_empty() {
-                        offload_if_large_async(text, call_id.to_string(), cap).await
+                        offload_if_large_for_workspace_async(
+                            text,
+                            call_id.to_string(),
+                            cap,
+                            Some(self.main().to_path_buf()),
+                        )
+                        .await
                     } else {
                         clip(&text, cap)
                     }
@@ -887,7 +894,7 @@ impl Workspace {
         }
         let bytes = if let Some(host_fs) = &self.host_fs
             && !is_likely_image_path(&path)
-            && !is_offloaded_output_file(&path)
+            && !is_offloaded_output_file_for_workspace(&path, self.main())
             && let Some(text) = host_fs
                 .read_text_file(&path)
                 .await
@@ -1788,8 +1795,12 @@ impl Workspace {
                 } else {
                     dir_str.into_owned()
                 };
-                let escaped = clean_dir.replace('"', "\"\"");
-                format!("cd /d \"{escaped}\" && {raw_command}")
+                if clean_dir.contains(['"', '%', '\r', '\n', '\0']) {
+                    return Err(format!(
+                        "`cwd` `{shown}` contains characters that cannot be safely quoted for cmd.exe"
+                    ));
+                }
+                format!("(cd /d \"{clean_dir}\" || exit /b 1) && ({raw_command})")
             }
             #[cfg(not(windows))]
             {
