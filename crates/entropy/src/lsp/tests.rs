@@ -559,4 +559,13 @@ fn lsp_server_config_debug_redacts_env_values() {
     let dbg = format!("{cfg:?}");
     assert!(dbg.contains("SECRET_TOKEN"), "{dbg}");
     assert!(!dbg.contains("super_secret_value"), "{dbg}");
+
+    assert_eq!(
+        normalize_display_path(Path::new(r"\\?\C:\Users\dev\repo\src\lib.rs")),
+        "C:/Users/dev/repo/src/lib.rs"
+    );
+    assert_eq!(
+        normalize_display_path(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\repo\lib.rs")),
+        "//wsl.localhost/Ubuntu/repo/lib.rs"
+    );
 }

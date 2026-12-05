@@ -1132,7 +1132,9 @@ impl LspManager {
             {
                 let guard = self.clients.lock().await;
                 for c in guard.values() {
-                    clients.push(Arc::clone(c));
+                    if c.is_alive() {
+                        clients.push(Arc::clone(c));
+                    }
                 }
             }
             if clients.is_empty() {
@@ -1295,14 +1297,12 @@ pub fn format_lsp_workspace_symbols(
     let ws_canon = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let mut out = String::new();
     for (idx, sym) in symbols.iter().enumerate() {
-        let rel = sym
-            .path
-            .strip_prefix(&ws_canon)
-            .or_else(|_| sym.path.strip_prefix(workspace_root))
-            .unwrap_or(&sym.path)
-            .display()
-            .to_string()
-            .replace('\\', "/");
+        let rel = normalize_display_path(
+            sym.path
+                .strip_prefix(&ws_canon)
+                .or_else(|_| sym.path.strip_prefix(workspace_root))
+                .unwrap_or(&sym.path),
+        );
         let label = match &sym.container {
             Some(c) if !c.is_empty() => format!("{c}::{}", sym.name),
             _ => sym.name.clone(),
@@ -1717,17 +1717,28 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     // Strip optional query/fragment suffixes.
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-    // Split authority and path: accept only empty authority (`file:///...`) or case-insensitive
-    // `localhost` (`file://localhost/...`).
-    let path_part = if rest.starts_with('/') {
-        rest
+    // Split authority and path: accept empty authority (`file:///...`), `localhost`, and on
+    // Windows UNC share authorities (`file://server/share/...` emitted by `path_to_file_uri`).
+    #[allow(unused_variables)]
+    let (unc_host, path_part): (Option<&str>, &str) = if rest.starts_with('/') {
+        (None, rest)
     } else {
         let slash = rest.find('/')?;
         let authority = &rest[..slash];
         if authority.eq_ignore_ascii_case("localhost") {
-            &rest[slash..]
+            (None, &rest[slash..])
         } else {
-            return None;
+            #[cfg(windows)]
+            {
+                if authority.is_empty() {
+                    return None;
+                }
+                (Some(authority), &rest[slash..])
+            }
+            #[cfg(not(windows))]
+            {
+                return None;
+            }
         }
     };
     let bytes = path_part.as_bytes();
@@ -1749,9 +1760,10 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
         i += 1;
     }
     let path_str = String::from_utf8(decoded).ok()?;
-    // On Windows, `file:///C:/...` has a leading slash before the drive letter.
     #[cfg(windows)]
-    let path_str = if path_str.len() >= 3
+    let path_str = if let Some(host) = unc_host {
+        format!(r"\\{}{}", host, path_str.replace('/', "\\"))
+    } else if path_str.len() >= 3
         && path_str.as_bytes()[0] == b'/'
         && path_str.as_bytes()[1].is_ascii_alphabetic()
         && path_str.as_bytes()[2] == b':'
@@ -1960,13 +1972,21 @@ fn language_id_for_path(path: &Path) -> &'static str {
     }
 }
 
+fn normalize_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    stripped.replace('\\', "/")
+}
+
 fn display_rel_path_cached(canon_root: &Path, path: &Path) -> String {
     let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canon_path
-        .strip_prefix(canon_root)
-        .unwrap_or(&canon_path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    normalize_display_path(canon_path.strip_prefix(canon_root).unwrap_or(&canon_path))
 }
 
 fn parse_lsp_diagnostics(val: &Value) -> Vec<LspDiagnostic> {
