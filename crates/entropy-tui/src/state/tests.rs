@@ -247,18 +247,46 @@ fn slash_autosuggest_filters_commands_and_subargs() {
 
     // Pressing `[p]` on a pending `bash` approval records its prefix in SessionManager,
     // and `/approvals reset` clears it.
-    state.pending_approval = Some(PendingApproval {
-        chat: state.chat.id.clone(),
-        call: "c1".into(),
-        name: "bash".into(),
-        arguments: r#"{"command":"cargo fmt --all"}"#.into(),
-        diff_preview: Vec::new(),
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        struct NoopSink;
+        impl entropy::EventSink for NoopSink {
+            fn emit(&self, _: HarnessEvent) {}
+        }
+        let sessions = state.sessions.clone();
+        let cid = state.chat.id.clone();
+        let (_stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let call = entropy::ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"cargo fmt --all"}"#.into(),
+        };
+        let waiter = tokio::spawn(async move {
+            sessions.wait_approval(&NoopSink, &cid, &call, &mut stop_rx).await
+        });
+        tokio::task::yield_now().await;
+
+        state.pending_approval = Some(PendingApproval {
+            chat: state.chat.id.clone(),
+            call: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"cargo fmt --all"}"#.into(),
+            diff_preview: Vec::new(),
+        });
+        assert_eq!(
+            state
+                .pending_approval
+                .as_ref()
+                .and_then(PendingApproval::suggested_prefix)
+                .as_deref(),
+            Some("cargo fmt")
+        );
+        state.answer_approval_allow_prefix();
+        assert!(waiter.await.unwrap());
     });
-    assert_eq!(
-        state.pending_approval.as_ref().and_then(PendingApproval::suggested_prefix).as_deref(),
-        Some("cargo fmt")
-    );
-    state.answer_approval_allow_prefix();
     assert_eq!(state.sessions.session_allowed_prefixes(), vec!["cargo fmt"]);
     assert!(matches!(state.handle_slash_command("/approvals reset"), CommandAction::None));
     assert!(state.sessions.session_allowed_prefixes().is_empty());
@@ -407,21 +435,24 @@ fn persisted_checkpoints_survive_session_reload_and_continue_command_works() {
 fn context_breakdown_surfaces_turn_and_session_latency_and_cost() {
     let mut state = test_state();
     let chat_id = state.chat.id.clone();
-    state.apply_event(TuiEvent::Harness(HarnessEvent::Metrics {
-        chat: chat_id.clone(),
-        metrics: TurnMetrics {
-            steps: 2,
-            tool_calls: 1,
-            elapsed_ms: 4_200,
-            llm_ms: 3_500,
-            tool_ms: 700,
-            prompt_tokens: 10_000,
-            completion_tokens: 175,
-            cached_tokens: 8_000,
-            cache_write_tokens: 0,
-            estimated_cost_usd: Some(0.0042),
+    state.apply_event(TuiEvent::Harness {
+        turn_id: 0,
+        event: HarnessEvent::Metrics {
+            chat: chat_id.clone(),
+            metrics: TurnMetrics {
+                steps: 2,
+                tool_calls: 1,
+                elapsed_ms: 4_200,
+                llm_ms: 3_500,
+                tool_ms: 700,
+                prompt_tokens: 10_000,
+                completion_tokens: 175,
+                cached_tokens: 8_000,
+                cache_write_tokens: 0,
+                estimated_cost_usd: Some(0.0042),
+            },
         },
-    }));
+    });
     let single = state.context_breakdown();
     assert!(single.contains("Last turn: 4.2s"), "missing last turn line:\n{single}");
     assert!(single.contains("LLM 3.5s"), "missing LLM ms:\n{single}");
@@ -431,21 +462,24 @@ fn context_breakdown_surfaces_turn_and_session_latency_and_cost() {
     assert!(!single.contains("\nSession:"));
 
     // Second turn surfaces cumulative Session summary too.
-    state.apply_event(TuiEvent::Harness(HarnessEvent::Metrics {
-        chat: chat_id,
-        metrics: TurnMetrics {
-            steps: 1,
-            tool_calls: 0,
-            elapsed_ms: 1_800,
-            llm_ms: 1_800,
-            tool_ms: 0,
-            prompt_tokens: 10_000,
-            completion_tokens: 100,
-            cached_tokens: 9_000,
-            cache_write_tokens: 0,
-            estimated_cost_usd: Some(0.0038),
+    state.apply_event(TuiEvent::Harness {
+        turn_id: 0,
+        event: HarnessEvent::Metrics {
+            chat: chat_id,
+            metrics: TurnMetrics {
+                steps: 1,
+                tool_calls: 0,
+                elapsed_ms: 1_800,
+                llm_ms: 1_800,
+                tool_ms: 0,
+                prompt_tokens: 10_000,
+                completion_tokens: 100,
+                cached_tokens: 9_000,
+                cache_write_tokens: 0,
+                estimated_cost_usd: Some(0.0038),
+            },
         },
-    }));
+    });
     let multi = state.context_breakdown();
     assert!(multi.contains("\nSession: 6.0s (2 turns"), "missing session line:\n{multi}");
     assert!(multi.contains("85% cached"), "missing session cache pct:\n{multi}");
@@ -1154,14 +1188,38 @@ fn web_search_slash_command_blocks_offline_sandbox_and_shows_provider_config_not
 
     // Session-scoped `[a]` auto-allow does not overwrite base `state.approvals` and resets on `/new`.
     state.approvals = ApprovalPolicy::Everything;
-    state.pending_approval = Some(PendingApproval {
-        chat: state.chat.id.clone(),
-        call: "call_1".into(),
-        name: "bash".into(),
-        arguments: r#"{"command":"ls"}"#.into(),
-        diff_preview: Vec::new(),
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        struct NoopSink;
+        impl entropy::EventSink for NoopSink {
+            fn emit(&self, _: HarnessEvent) {}
+        }
+        let sessions = state.sessions.clone();
+        let cid = state.chat.id.clone();
+        let (_stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let call = entropy::ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"ls"}"#.into(),
+        };
+        let waiter = tokio::spawn(async move {
+            sessions.wait_approval(&NoopSink, &cid, &call, &mut stop_rx).await
+        });
+        tokio::task::yield_now().await;
+
+        state.pending_approval = Some(PendingApproval {
+            chat: state.chat.id.clone(),
+            call: "call_1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"ls"}"#.into(),
+            diff_preview: Vec::new(),
+        });
+        state.answer_approval(true, true);
+        assert!(waiter.await.unwrap());
     });
-    state.answer_approval(true, true);
     assert_eq!(state.approvals, ApprovalPolicy::Everything);
     assert_eq!(state.effective_approvals(), ApprovalPolicy::Never);
     state.start_new_chat();
@@ -1194,6 +1252,73 @@ fn web_search_slash_command_blocks_offline_sandbox_and_shows_provider_config_not
         None,
     );
     assert_eq!(spec.wire, None);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn approval_prefix_noop_on_blocked_commands_and_scoped_subagent_key_and_composer_sanitization() {
+    let mut state = test_state();
+
+    // 1. `[p]` must NOT approve a chained command where `suggested_prefix` is `None`.
+    state.pending_approval = Some(PendingApproval {
+        chat: state.chat.id.clone(),
+        call: "c_chain".into(),
+        name: "bash".into(),
+        arguments: r#"{"command":"echo a && echo b"}"#.into(),
+        diff_preview: Vec::new(),
+    });
+    assert!(state.pending_approval.as_ref().unwrap().suggested_prefix().is_none());
+    state.answer_approval_allow_prefix();
+    assert!(
+        state.pending_approval.is_some(),
+        "[p] on unprefixable command must be a no-op and preserve the prompt"
+    );
+
+    // 2. Non-bash `suggested_prefix` matches `session_tool_approval_key` (e.g. `subagent:verify`).
+    let sub_pending = PendingApproval {
+        chat: state.chat.id.clone(),
+        call: "c_sub".into(),
+        name: "subagent".into(),
+        arguments: r#"{"mode":"verify","prompt":"run tests"}"#.into(),
+        diff_preview: Vec::new(),
+    };
+    assert_eq!(sub_pending.suggested_prefix().as_deref(), Some("subagent:verify"));
+
+    // 3. Composer sanitizes tabs and ANSI escapes on paste.
+    state.composer.clear();
+    state.composer.insert_str("line1\x1b[31mred\x1b[0m\tcol\r\nline2");
+    assert_eq!(state.composer.text, "line1red  col\nline2");
+
+    // 4. Stale `TuiEvent::Harness` from an older `turn_id` is ignored.
+    state.active_turn_id = 3;
+    state.apply_event(TuiEvent::Harness {
+        turn_id: 1,
+        event: HarnessEvent::Delta {
+            chat: state.chat.id.clone(),
+            content: "stale delta".into(),
+            reasoning: String::new(),
+        },
+    });
+    assert!(state.streaming_content.is_empty());
+
+    // 5. Session-only trust is NOT escalated to permanent disk trust by `/config project`.
+    let trust_path = state.workspace_root.join("trust-store.json");
+    let proj_dir = state.workspace_root.join(".entropy");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj_cfg = proj_dir.join("config.toml");
+    let initial_bytes = b"[[hooks]]\nevent = \"pre_tool\"\ncommand = \"echo ok\"\n";
+    std::fs::write(&proj_cfg, initial_bytes).unwrap();
+    state.workspace_trust = entropy::WorkspaceTrustStatus::Trusted {
+        config_path: proj_cfg.clone(),
+        config_sha256: entropy::config_sha256_hex(initial_bytes),
+    };
+    state.connection.model = "qwen3-coder".into();
+    state.save_project_config_with_store(Some(&trust_path));
+    assert!(
+        !trust_path.exists(),
+        "saving project config under session-only trust must not persist permanent trust on disk"
+    );
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

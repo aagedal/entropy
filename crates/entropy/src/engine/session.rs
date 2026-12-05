@@ -433,7 +433,10 @@ impl SessionManager {
         self.background_processes.clone()
     }
 
-    pub(super) async fn wait_approval(
+    /// Registers a pending interactive tool approval request, emits [`HarnessEvent::Approval`],
+    /// and waits until answered via [`SessionManager::answer`] / [`SessionManager::answer_checked_with_overrides`]
+    /// or cancelled via `stopped`.
+    pub async fn wait_approval(
         &self,
         sink: &dyn EventSink,
         chat: &str,

@@ -724,7 +724,14 @@ pub(crate) fn build_turn_config_with_host(
         let timeout = Duration::from_secs(config.post_edit_check_timeout_secs.unwrap_or(15));
         workspace = workspace.with_post_edit_check(cmd, timeout);
     }
-    if let Some(lsp_mgr) = &lsp {
+    // Gate unsandboxed host LSP subprocesses identically to stdio MCP servers so `--sandbox`,
+    // `--plan`, and `--no-bash` never launch host language servers outside the sandbox.
+    let effective_lsp = if capabilities.bash && !sandbox.is_enabled() {
+        lsp
+    } else {
+        None
+    };
+    if let Some(lsp_mgr) = &effective_lsp {
         workspace = workspace.with_lsp(lsp_mgr.clone());
     }
 
@@ -747,7 +754,7 @@ pub(crate) fn build_turn_config_with_host(
             max_steps: config.subagent.max_steps,
             max_tokens: config.subagent.max_tokens,
             max_duration_secs: config.subagent.max_duration_secs,
-            lsp,
+            lsp: effective_lsp,
             capabilities: entropy::SubagentCapabilities {
                 runner,
                 sandbox,
@@ -1148,12 +1155,16 @@ async fn tui_event_loop(
                             LoopEffect::None => {}
                             LoopEffect::OpenEditor => {
                                 drop(term_events);
-                                open_external_editor(terminal, &mut state)?;
+                                if let Err(err) = open_external_editor(terminal, &mut state) {
+                                    state.push_notice(format!("External editor error: {err:#}"), true);
+                                }
                                 term_events = EventStream::new();
                             }
                             LoopEffect::EditMemory => {
                                 drop(term_events);
-                                open_memory_editor(terminal, &mut state)?;
+                                if let Err(err) = open_memory_editor(terminal, &mut state) {
+                                    state.push_notice(format!("Memory editor error: {err:#}"), true);
+                                }
                                 term_events = EventStream::new();
                             }
                             LoopEffect::RawScrollback => {
@@ -1536,23 +1547,54 @@ fn open_external_editor(
     state: &mut AppState,
 ) -> anyhow::Result<()> {
     let tmp_path = {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher as _, Hasher as _};
         use std::io::Write as _;
         use std::sync::atomic::{AtomicU64, Ordering};
         static EDITOR_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = EDITOR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!(
-            "entropy-prompt-{}-{seq}.md",
-            std::process::id()
-        ));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
+        let mut created: Option<(std::path::PathBuf, std::fs::File)> = None;
+        let mut last_err: Option<std::io::Error> = None;
+        for _ in 0..16 {
+            let seq = EDITOR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_u64(seq);
+            hasher.write_u32(std::process::id());
+            let rand_hex = format!("{:016x}", hasher.finish());
+            let p = std::env::temp_dir().join(format!(
+                "entropy-prompt-{}-{seq}-{rand_hex}.md",
+                std::process::id()
+            ));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            match opts.open(&p) {
+                Ok(f) => {
+                    created = Some((p, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
-        let mut f = opts.open(&p)?;
-        f.write_all(state.composer.text.as_bytes())?;
+        let (p, mut f) = created.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "couldn't create unique temporary editor file",
+                )
+            })
+        })?;
+        if let Err(e) = f.write_all(state.composer.text.as_bytes()) {
+            drop(f);
+            let _ = std::fs::remove_file(&p);
+            return Err(e.into());
+        }
         p
     };
 
@@ -1567,9 +1609,13 @@ fn open_external_editor(
     match status {
         Ok(st) if st.success() => {
             if let Ok(edited) = std::fs::read_to_string(&tmp_path) {
-                let cleaned = edited.trim_end_matches('\n').to_string();
-                state.composer.text = cleaned;
-                state.composer.cursor = state.composer.text.len();
+                let cleaned = edited
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n")
+                    .trim_end_matches('\n')
+                    .to_string();
+                state.composer.clear();
+                state.composer.insert_str(&cleaned);
                 state.on_composer_edited();
             }
         }
@@ -2016,7 +2062,10 @@ fn launch_turn_task(
             turn_id,
             tx: Some(tx.clone()),
         };
-        let sink: Arc<dyn EventSink> = Arc::new(TuiEventSink { tx: tx.clone() });
+        let sink: Arc<dyn EventSink> = Arc::new(TuiEventSink {
+            tx: tx.clone(),
+            turn_id,
+        });
         let res = run_turn(
             &sessions,
             sink,

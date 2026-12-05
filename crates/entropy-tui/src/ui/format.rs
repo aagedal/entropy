@@ -187,27 +187,83 @@ pub(super) fn sanitize_terminal_multiline(s: &str) -> String {
         .join("\n")
 }
 
-/// Truncates `s` to fit within `max_width` terminal display columns.
+/// Truncates `s` to fit within `max_width` terminal display columns in a single streaming pass
+/// (stripping ANSI escapes, expanding tabs, and stopping immediately once `max_width` is exceeded
+/// so multi-megabyte single lines never stall rendering).
 pub(super) fn truncate_display(s: &str, max_width: usize) -> String {
-    let clean = sanitize_terminal_text(s);
     if max_width == 0 {
         return String::new();
     }
-    if clean.width() <= max_width {
-        return clean;
-    }
     let limit = max_width.saturating_sub(1);
-    let mut out = String::new();
+    let mut out = String::with_capacity(max_width.min(s.len()).saturating_add(4));
     let mut used = 0usize;
-    for ch in clean.chars() {
+    // Track the byte offset in `out` where `used <= limit` so we can append `'…'` cleanly only if
+    // the sanitized string actually exceeds `max_width`.
+    let mut limit_byte_len = 0usize;
+    let mut overflowed = false;
+
+    let mut push_clean = |ch: char| -> bool {
         let w = ch.width().unwrap_or(0);
-        if used + w > limit {
-            break;
+        if used + w > max_width {
+            overflowed = true;
+            return false;
         }
         out.push(ch);
         used += w;
+        if used <= limit {
+            limit_byte_len = out.len();
+        }
+        true
+    };
+
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\t' => {
+                if !push_clean(' ') || !push_clean(' ') {
+                    break;
+                }
+            }
+            '\r' | '\n' => {}
+            c if c.is_control() => {}
+            c => {
+                if !push_clean(c) {
+                    break;
+                }
+            }
+        }
     }
-    out.push('…');
+
+    if overflowed {
+        out.truncate(limit_byte_len);
+        out.push('…');
+    }
     out
 }
 

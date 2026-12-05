@@ -15,7 +15,13 @@ impl AppState {
     /// Applies a `TuiEvent` from background tasks.
     pub fn apply_event(&mut self, event: TuiEvent) {
         match event {
-            TuiEvent::Harness(he) => match he {
+            TuiEvent::Harness { turn_id, event: he } => {
+                // Drop dying events emitted by a stopped prior turn after switching away and back
+                // to the same chat (`turn_id == 0` is reserved for synthetic/test events).
+                if turn_id != 0 && turn_id != self.active_turn_id {
+                    return;
+                }
+                match he {
                 HarnessEvent::Message { chat, message } if chat == self.chat.id => {
                     self.streaming_content.clear();
                     self.streaming_reasoning.clear();
@@ -98,7 +104,8 @@ impl AppState {
                     }
                 }
                 _ => {}
-            },
+                }
+            }
             TuiEvent::Subagent(se) => match se {
                 SubagentEvent::Started {
                     id,
@@ -578,18 +585,34 @@ impl AppState {
                     if let Some(err) = error {
                         self.push_notice(err, true);
                     }
-                } else if let Some(ckpt) = checkpoint {
-                    // User switched away from `chat_id` while its turn was finishing; persist
-                    // its checkpoint against the originating chat so `/undo` isn't lost.
-                    let mut existing = self.store.load_checkpoints(&self.project_id, &chat_id);
-                    existing.push(ckpt);
-                    if existing.len() > MAX_PERSISTED_CHECKPOINTS {
-                        let excess = existing.len() - MAX_PERSISTED_CHECKPOINTS;
-                        existing.drain(..excess);
+                } else {
+                    let deleted = self.sessions.is_deleted(&chat_id);
+                    if let Some(ckpt) = checkpoint
+                        && !deleted
+                    {
+                        // User switched away from `chat_id` while its turn was finishing; persist
+                        // its checkpoint against the originating chat so `/undo` isn't lost.
+                        let mut existing = self.store.load_checkpoints(&self.project_id, &chat_id);
+                        existing.push(ckpt);
+                        if existing.len() > MAX_PERSISTED_CHECKPOINTS {
+                            let excess = existing.len() - MAX_PERSISTED_CHECKPOINTS;
+                            existing.drain(..excess);
+                        }
+                        let _ = self
+                            .store
+                            .save_checkpoints(&self.project_id, &chat_id, &existing);
                     }
-                    let _ = self
-                        .store
-                        .save_checkpoints(&self.project_id, &chat_id, &existing);
+                    // If the user switched away and immediately back to this same chat before the
+                    // stopping turn finished, reload persisted chat + checkpoints once idle so the
+                    // next turn doesn't overwrite disk with a stale in-memory snapshot.
+                    if chat_id == self.chat.id && !self.busy && !deleted {
+                        if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
+                            self.chat = reloaded;
+                            self.invalidate_transcript_cache();
+                        }
+                        self.checkpoints = self.store.load_checkpoints(&self.project_id, &chat_id);
+                        self.load_persisted_subagents();
+                    }
                 }
             }
         }
@@ -597,42 +620,53 @@ impl AppState {
 
     pub fn answer_approval(&mut self, allow: bool, auto_allow_rest: bool) {
         if let Some(pending) = self.pending_approval.take() {
-            if auto_allow_rest {
-                // Keep base `self.approvals` intact so `/new`, `/sessions`, `/fork`, `/rewind`,
-                // and `/approvals reset` cleanly restore the original policy.
-                self.sessions.set_auto_allow_session(true);
+            let applied = self.sessions.answer_checked_with_overrides(
+                &pending.chat,
+                &pending.call,
+                allow,
+                None,
+                None,
+                allow && auto_allow_rest,
+            );
+            if applied && allow && auto_allow_rest {
                 self.push_notice(
                     "Auto-allowing remaining tool calls for this session (destructive safety rules remain active; `/approvals reset` to restore).",
                     false,
                 );
             }
-            self.sessions.answer(&pending.chat, &pending.call, allow);
         }
     }
 
     /// Approves the pending call AND grants a session-scoped prefix/tool override (`[p]`).
+    /// No-ops (preserving the pending prompt) when no safe prefix/tool scope is available.
     pub fn answer_approval_allow_prefix(&mut self) {
+        let Some(target) = self.pending_approval.as_ref().and_then(PendingApproval::suggested_prefix) else {
+            return;
+        };
         if let Some(pending) = self.pending_approval.take() {
-            if pending.name == "bash" {
-                let cmd = entropy::extract_bash_command(&pending.arguments);
-                if let Some(prefix) = entropy::suggest_command_prefix(&cmd) {
-                    self.sessions.allow_command_prefix(prefix.clone());
-                    self.push_notice(
-                        format!("Allowed `{prefix} …` for this session (`/approvals reset` to clear)."),
-                        false,
-                    );
-                }
+            let (allow_prefix, allow_tool, notice) = if pending.name == "bash" {
+                (
+                    Some(target.clone()),
+                    None,
+                    format!("Allowed `{target} …` for this session (`/approvals reset` to clear)."),
+                )
             } else {
-                let key = entropy::session_tool_approval_key(&pending.name, &pending.arguments);
-                if !key.is_empty() {
-                    self.sessions.allow_tool(key.clone());
-                    self.push_notice(
-                        format!("Allowed tool `{key}` for this session (`/approvals reset` to clear)."),
-                        false,
-                    );
-                }
+                (
+                    None,
+                    Some(target.clone()),
+                    format!("Allowed tool `{target}` for this session (`/approvals reset` to clear)."),
+                )
+            };
+            if self.sessions.answer_checked_with_overrides(
+                &pending.chat,
+                &pending.call,
+                true,
+                allow_prefix,
+                allow_tool,
+                false,
+            ) {
+                self.push_notice(notice, false);
             }
-            self.sessions.answer(&pending.chat, &pending.call, true);
         }
     }
 
