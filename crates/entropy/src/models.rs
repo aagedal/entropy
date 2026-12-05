@@ -786,7 +786,7 @@ pub fn estimate_model_pricing(model: &str, is_local: bool) -> Option<ModelPricin
 ///
 /// DeepSeek and Google Gemini cloud thinking endpoints frequently spend >3 minutes reasoning or
 /// prefilling before emitting the first chunk, so they default to 10 minutes (matching OpenCode
-/// v2.4+); all other endpoints default to `crate::wire::DEFAULT_STREAM_IDLE_TIMEOUT` (180s).
+/// v2.4+); all other endpoints default to `crate::wire::DEFAULT_STREAM_IDLE_TIMEOUT` (300s).
 pub fn default_stream_idle_timeout(endpoint_url: &str, model: &str) -> Duration {
     if !is_local_url(endpoint_url) {
         let u = endpoint_url.to_ascii_lowercase();

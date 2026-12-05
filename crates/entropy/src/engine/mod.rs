@@ -52,6 +52,8 @@ pub(super) const CONTINUE_CUT_THOUGHT: &str =
     "Your previous response hit the token limit while thinking before producing a final answer or tool call. Do not repeat your reasoning — output your concise final answer or invoke the next tool call directly now.";
 pub(super) const INTENT_WITHOUT_ACTION_NUDGE: &str =
     "You stated your next action without invoking a tool. Call the needed tool directly now, or provide your final answer if no tool call is required.";
+pub(crate) const MALFORMED_TOOL_CALL_NUDGE: &str =
+    "Your previous message wrote a tool call as plain text (or with malformed syntax) instead of invoking it. Call the tool directly using structured tool calling with valid JSON arguments now.";
 
 
 /// When the harness asks the user before running a tool call.
@@ -697,6 +699,223 @@ fn contains_ascii_word(haystack: &str, word: &str) -> bool {
             return true;
         }
         start = pos + 1;
+    }
+    false
+}
+
+/// Extracts offered tool names from OpenAI/Anthropic/Responses tool definition JSON values.
+pub(crate) fn offered_tool_names(tools: &[Value]) -> Vec<&str> {
+    tools
+        .iter()
+        .filter_map(|t| {
+            t.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| t.get("name").and_then(Value::as_str))
+        })
+        .collect()
+}
+
+/// Returns `true` when an assistant reply with zero parsed tool calls appears to contain a leaked,
+/// unparsed, or malformed plain-text tool invocation (e.g. unclosed `<tool_call>`, `<function=bash>`,
+/// `<|tool_call|>`, `[TOOL_CALLS]`, or a bare/fenced JSON tool-call envelope missing closing braces).
+///
+/// Designed to avoid false positives on prose explaining tool syntax: inline backticked mentions
+/// like `` `<tool_call>` `` are ignored, and JSON envelopes only match when surrounding prose is
+/// brief and the JSON names one of the offered `tool_names`.
+pub fn contains_unparsed_tool_call(content: &str, tool_names: &[&str]) -> bool {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || tool_names.is_empty() {
+        return false;
+    }
+
+    // 1. Check explicit tool-call markup/control tokens on non-inline-backticked lines.
+    let lower = trimmed.to_ascii_lowercase();
+    for line in lower.lines() {
+        let stripped = strip_inline_backticks(line);
+        let l = stripped.trim();
+        if l.is_empty() {
+            continue;
+        }
+        // Leading markup/control tags emitted by Qwen, DeepSeek, Llama, Mistral, Hermes, or vLLM/SGLang parsers.
+        const MARKUP_PREFIXES: &[&str] = &[
+            "<tool_call>",
+            "<tool_call ",
+            "<function_call>",
+            "<function_call ",
+            "<|tool_call|>",
+            "<|tool_calls_section_begin|>",
+            "<|call|>",
+            "[tool_calls]",
+        ];
+        if MARKUP_PREFIXES.iter().any(|p| l.starts_with(p)) {
+            return true;
+        }
+        // Unclosed `<tool_call>{...` or `<tool_call>` followed by JSON / parameter markup anywhere on the line.
+        if let Some(idx) = l.find("<tool_call>") {
+            let after = l[idx + "<tool_call>".len()..].trim_start();
+            if after.is_empty() || after.starts_with('{') || after.starts_with('<') || after.starts_with('[') {
+                return true;
+            }
+        }
+        if let Some(idx) = l.find("<function_call>") {
+            let after = l[idx + "<function_call>".len()..].trim_start();
+            if after.is_empty() || after.starts_with('{') || after.starts_with('<') {
+                return true;
+            }
+        }
+        // `<function=tool_name>` or `<invoke name="tool_name">` matching an offered tool.
+        for name in tool_names {
+            let name_lower = name.to_ascii_lowercase();
+            let fn_tag = format!("<function={name_lower}");
+            if let Some(idx) = l.find(&fn_tag) {
+                let after = &l[idx + fn_tag.len()..];
+                if after.is_empty() || after.starts_with('>') || after.starts_with(' ') {
+                    return true;
+                }
+            }
+            let invoke_dq = format!("<invoke name=\"{name_lower}\"");
+            let invoke_sq = format!("<invoke name='{name_lower}'");
+            if l.contains(&invoke_dq) || l.contains(&invoke_sq) {
+                return true;
+            }
+        }
+    }
+
+    // 2. Check bare or fenced JSON tool-call envelope (including truncated JSON missing closing braces)
+    //    when surrounding non-code prose is short (so documentation/tutorial replies never misfire).
+    let (prose_chars, json_candidates) = split_prose_and_json_candidates(trimmed);
+    if prose_chars > 240 {
+        return false;
+    }
+    for candidate in json_candidates {
+        let cand_trimmed = candidate.trim();
+        if !(cand_trimmed.starts_with('{') || cand_trimmed.starts_with('[')) {
+            continue;
+        }
+        if looks_like_tool_call_json(cand_trimmed, tool_names) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Removes inline single-backtick code spans (e.g. `` `<tool_call>` ``) from a single line
+/// so prose discussing tag names does not trigger leaked-markup detection.
+fn strip_inline_backticks(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_tick = false;
+    for ch in line.chars() {
+        if ch == '`' {
+            in_tick = !in_tick;
+            continue;
+        }
+        if !in_tick {
+            out.push(ch);
+        }
+    }
+    // If an odd/unclosed backtick appeared, return the original line untouched.
+    if in_tick {
+        line.to_string()
+    } else {
+        out
+    }
+}
+
+/// Splits a reply into `(non_code_prose_char_count, json_block_candidates)`.
+fn split_prose_and_json_candidates(text: &str) -> (usize, Vec<String>) {
+    let mut prose_chars = 0usize;
+    let mut candidates: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut current_fence = String::new();
+    let mut bare_json = String::new();
+    let mut capturing_bare = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            if in_fence {
+                in_fence = false;
+                if !current_fence.trim().is_empty() {
+                    candidates.push(std::mem::take(&mut current_fence));
+                }
+            } else {
+                if capturing_bare && !bare_json.trim().is_empty() {
+                    candidates.push(std::mem::take(&mut bare_json));
+                    capturing_bare = false;
+                }
+                in_fence = true;
+                current_fence.clear();
+            }
+            continue;
+        }
+        if in_fence {
+            current_fence.push_str(line);
+            current_fence.push('\n');
+            continue;
+        }
+        if capturing_bare {
+            bare_json.push_str(line);
+            bare_json.push('\n');
+        } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            capturing_bare = true;
+            bare_json.push_str(line);
+            bare_json.push('\n');
+        } else if !trimmed.is_empty() {
+            prose_chars += trimmed.chars().count();
+        }
+    }
+    if in_fence && !current_fence.trim().is_empty() {
+        candidates.push(current_fence);
+    }
+    if capturing_bare && !bare_json.trim().is_empty() {
+        candidates.push(bare_json);
+    }
+    (prose_chars, candidates)
+}
+
+/// Returns `true` when `raw` looks like a JSON tool-call object (complete or truncated) naming
+/// one of `tool_names` and carrying an argument-like field.
+fn looks_like_tool_call_json(raw: &str, tool_names: &[&str]) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let has_args_key = [
+        "\"arguments\"",
+        "\"parameters\"",
+        "\"args\"",
+        "\"input\"",
+        "\"command\"",
+        "\"old_string\"",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    if !has_args_key {
+        return false;
+    }
+
+    // Check `"name" : "<tool>"`, `"tool" : "<tool>"`, or `"function" : "<tool>"`
+    // (tolerant of truncated JSON that fails `serde_json::from_str`).
+    for key in ["\"name\"", "\"tool\"", "\"function\""] {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(key) {
+            let after_key = &lower[search_from + rel + key.len()..];
+            let after_ws = after_key.trim_start();
+            if let Some(after_colon) = after_ws.strip_prefix(':') {
+                let after_colon_ws = after_colon.trim_start();
+                if let Some(after_quote) = after_colon_ws.strip_prefix('"') {
+                    for name in tool_names {
+                        let name_lower = name.to_ascii_lowercase();
+                        if after_quote
+                            .strip_prefix(&name_lower)
+                            .is_some_and(|rest| rest.starts_with('"'))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            search_from += rel + key.len();
+        }
     }
     false
 }

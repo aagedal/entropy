@@ -624,6 +624,7 @@ pub async fn run_subagent_loop_with_capabilities(
         let mut stop_reason = BudgetStopReason::StepLimit;
         let mut soft_nudged = false;
         let mut truncation_retried = false;
+        let mut malformed_tool_retried = false;
 
         for step in 0..max_steps {
             if *parent_cancel.borrow() || *subagent_cancel.borrow() {
@@ -758,6 +759,32 @@ pub async fn run_subagent_loop_with_capabilities(
                         finalize_worktree_summary(base, worktree.as_ref(), &req.id).await;
                     saved_patch_path = patch;
                     return Ok(SubagentOutcome::Completed(final_text));
+                }
+                let sub_tool_names = crate::engine::offered_tool_names(&tools);
+                if !malformed_tool_retried
+                    && !sub_tool_names.is_empty()
+                    && !reply.is_truncated()
+                    && !reply.is_cut_mid_thought()
+                    && step + 1 < max_steps
+                    && !*parent_cancel.borrow()
+                    && !*subagent_cancel.borrow()
+                    && crate::engine::contains_unparsed_tool_call(&reply.content, &sub_tool_names)
+                {
+                    malformed_tool_retried = true;
+                    let retry_prompt = json!({
+                        "role": "user",
+                        "content": crate::engine::MALFORMED_TOOL_CALL_NUDGE
+                    });
+                    messages.push(retry_prompt.clone());
+                    save_child_message(
+                        persistence,
+                        &mut child_chat,
+                        retry_prompt,
+                        "running",
+                        has_usage.then_some(cumulative_usage),
+                        started_at,
+                    );
+                    continue;
                 }
                 let base = if reply.is_truncated() {
                     format!(

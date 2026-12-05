@@ -376,6 +376,7 @@ impl CommandRunner for SandboxedShellRunner {
             c.current_dir(&self.cwd);
             c.env("TMPDIR", &tmpdir);
             scrub_sandbox_ipc_env(&mut c);
+            crate::tools::apply_noninteractive_env(&mut c);
             Ok(c)
         }
 
@@ -399,6 +400,7 @@ impl CommandRunner for SandboxedShellRunner {
                     c.args(args);
                     c.env("TMPDIR", &tmpdir);
                     scrub_sandbox_ipc_env(&mut c);
+                    crate::tools::apply_noninteractive_env(&mut c);
                     Ok(c)
                 }
                 Some(LinuxSandboxBackend::Landlock { abi_version }) => {
@@ -421,6 +423,7 @@ impl CommandRunner for SandboxedShellRunner {
                     c.current_dir(&self.cwd);
                     c.env("TMPDIR", &tmpdir);
                     scrub_sandbox_ipc_env(&mut c);
+                    crate::tools::apply_noninteractive_env(&mut c);
                     use std::os::unix::process::CommandExt as _;
                     // SAFETY: `apply_in_child` only executes async-signal-safe raw syscalls
                     // (`open`, `syscall(landlock_*)`, `close`, `prctl`) on pre-allocated buffers.

@@ -102,8 +102,9 @@ pub fn compute_thinking_budget(
 }
 const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 /// Default maximum time to wait for the next SSE chunk before treating a stream as stalled.
-/// Generous enough for slow local prompt prefill (32k+ tokens on CPU/GPU) while preventing infinite hangs.
-pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Generous enough for slow local prompt prefill (32k+ tokens on CPU/GPU) and servers (vLLM/SGLang)
+/// that buffer long tool-call JSON payloads before streaming deltas.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(15);
 /// Default `llama-server` KV-cache slot reserved for main-session turns.
 pub const MAIN_CACHE_SLOT: i32 = 0;
@@ -187,6 +188,29 @@ fn set_local_cache_support(url: &str, support: LocalCacheSupport) {
         .lock()
         .unwrap()
         .insert(url.to_string(), support);
+}
+
+fn text_only_endpoints() -> &'static Mutex<std::collections::HashSet<String>> {
+    static TABLE: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn endpoint_model_key(url: &str, model: &str) -> String {
+    format!("{url}\0{model}")
+}
+
+fn is_endpoint_text_only(url: &str, model: &str) -> bool {
+    text_only_endpoints()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&endpoint_model_key(url, model))
+}
+
+fn mark_endpoint_text_only(url: &str, model: &str) {
+    text_only_endpoints()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(endpoint_model_key(url, model));
 }
 
 fn is_openai_api_url(url: &str) -> bool {
@@ -640,7 +664,7 @@ pub async fn complete_text(
 fn is_transient_status(status: reqwest::StatusCode) -> bool {
     matches!(
         status.as_u16(),
-        408 | 429 | 500 | 502 | 503 | 504 | 529
+        408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524 | 529
     )
 }
 
@@ -743,6 +767,14 @@ async fn send_request_with_retry(
     let url = resolve_request_url(endpoint, wire, streaming);
     let mut outgoing: Cow<'_, Value> = Cow::Borrowed(body);
     let mut pending_downgrade: Option<LocalCacheSupport> = None;
+    let mut images_stripped = false;
+    let mut pending_mark_text_only = false;
+    let mut max_tokens_clamped = false;
+    if is_endpoint_text_only(&endpoint.completions_url, &endpoint.model)
+        && strip_images_from_body(wire, outgoing.to_mut())
+    {
+        images_stripped = true;
+    }
     let mut attempt = 0usize;
     loop {
         let mut req = client.post(&url).json(outgoing.as_ref());
@@ -770,6 +802,9 @@ async fn send_request_with_retry(
                 if let Some(level) = pending_downgrade {
                     set_local_cache_support(&endpoint.completions_url, level);
                 }
+                if pending_mark_text_only {
+                    mark_endpoint_text_only(&endpoint.completions_url, &endpoint.model);
+                }
                 return Ok(response);
             }
             Ok(response) => {
@@ -785,6 +820,29 @@ async fn send_request_with_retry(
                             .map(str::to_string)
                     })
                     .unwrap_or(text);
+                // Gracefully strip image payloads if a text-only model/server rejects multimodal
+                // parts (HTTP 400/422) or an oversized image request hits HTTP 413.
+                if !images_stripped
+                    && is_image_unsupported_error(status, &message)
+                    && strip_images_from_body(wire, outgoing.to_mut())
+                {
+                    images_stripped = true;
+                    if status.as_u16() != 413 {
+                        pending_mark_text_only = true;
+                    }
+                    continue;
+                }
+                // Strict servers (SGLang, vLLM, Anthropic/Gemini proxies) refuse requests whose
+                // `input_tokens + max_tokens > context_window`. Lower the explicit reply limit
+                // once before surfacing a true prompt-side context overflow to compaction.
+                if matches!(status.as_u16(), 400 | 422)
+                    && !max_tokens_clamped
+                    && is_max_tokens_window_error(&message)
+                    && clamp_reply_limit_in_body(wire, outgoing.to_mut(), &message)
+                {
+                    max_tokens_clamped = true;
+                    continue;
+                }
                 // Gracefully downgrade optional KV-cache / prompt-cache hint fields if a server
                 // rejects them (e.g. single-slot `llama-server -np 1` rejecting `id_slot: 1` or
                 // strict OpenAI-compatible proxies rejecting unknown fields).
@@ -1367,6 +1425,330 @@ fn strip_reasoning_content_from_body(body: &mut Value) -> bool {
         }
     }
     removed
+}
+
+const IMAGE_OMITTED_NOTE: &str =
+    "[Image omitted: active model/server does not accept image inputs]";
+
+/// Returns `true` when an HTTP error indicates the server rejected multimodal image content
+/// (text-only model/server rejecting image parts with 400/422, or oversized image payload 413).
+pub(crate) fn is_image_unsupported_error(status: reqwest::StatusCode, msg: &str) -> bool {
+    match status.as_u16() {
+        413 => true,
+        400 | 422 => {
+            let lower = msg.to_ascii_lowercase();
+            let mentions_media = [
+                "image",
+                "vision",
+                "multimodal",
+                "mmproj",
+                "inline_data",
+                "inlinedata",
+            ]
+            .iter()
+            .any(|k| lower.contains(k));
+            let mentions_rejection = [
+                "not supported",
+                "unsupported",
+                "does not support",
+                "doesn't support",
+                "do not support",
+                "not enabled",
+                "text only",
+                "text-only",
+                "no mmproj",
+                "cannot read",
+                "can't read",
+                "cannot process",
+                "invalid",
+                "unknown variant",
+                "expected a string",
+                "expected string",
+                "must be a string",
+                "not a multimodal",
+            ]
+            .iter()
+            .any(|k| lower.contains(k));
+            mentions_media && mentions_rejection
+        }
+        _ => false,
+    }
+}
+
+/// Replaces multimodal image parts in an outgoing request payload with a plain-text omission note
+/// across all four wire protocols. Returns `true` when at least one image part was stripped.
+pub(crate) fn strip_images_from_body(wire: WireProtocol, body: &mut Value) -> bool {
+    let mut stripped = false;
+    match wire {
+        WireProtocol::OpenAiCompletions => {
+            if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+                for msg in messages {
+                    if let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                        let mut changed = false;
+                        for part in parts.iter_mut() {
+                            if matches!(
+                                part.get("type").and_then(Value::as_str),
+                                Some("image_url" | "input_image" | "image")
+                            ) {
+                                *part = json!({ "type": "text", "text": IMAGE_OMITTED_NOTE });
+                                changed = true;
+                                stripped = true;
+                            }
+                        }
+                        if changed {
+                            // Collapse text-only content arrays back to a plain string for maximal
+                            // compatibility with strict text-only OpenAI-compatible servers.
+                            let all_text = parts.iter().all(|p| {
+                                p.get("type").and_then(Value::as_str) == Some("text")
+                                    && p.get("text").and_then(Value::as_str).is_some()
+                            });
+                            if all_text {
+                                let joined = parts
+                                    .iter()
+                                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                msg["content"] = Value::String(joined);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        WireProtocol::OpenAiResponses => {
+            if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+                for item in input {
+                    if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
+                        for part in parts.iter_mut() {
+                            if matches!(
+                                part.get("type").and_then(Value::as_str),
+                                Some("input_image" | "image_url" | "image")
+                            ) {
+                                *part = json!({ "type": "input_text", "text": IMAGE_OMITTED_NOTE });
+                                stripped = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        WireProtocol::AnthropicMessages => {
+            if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+                for msg in messages {
+                    if let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                        for part in parts.iter_mut() {
+                            if part.get("type").and_then(Value::as_str) == Some("image") {
+                                *part = json!({ "type": "text", "text": IMAGE_OMITTED_NOTE });
+                                stripped = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        WireProtocol::GoogleGenAi => {
+            if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
+                for content in contents {
+                    if let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) {
+                        for part in parts.iter_mut() {
+                            if part.get("inlineData").is_some() || part.get("inline_data").is_some()
+                            {
+                                *part = json!({ "text": IMAGE_OMITTED_NOTE });
+                                stripped = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    stripped
+}
+
+/// Returns `true` when an HTTP 400/422 message indicates the combined `input + max_tokens`
+/// exceeded the server's context window (so clamping the reply limit can recover without
+/// discarding conversation history).
+pub(crate) fn is_max_tokens_window_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    let mentions_limit = [
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "maxoutputtokens",
+        "in the completion",
+        "completion tokens",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    if !mentions_limit {
+        return false;
+    }
+    is_context_overflow_message(&lower)
+        || [
+            "exceed",
+            "exceeds",
+            "too large",
+            "must be <=",
+            "must be less",
+            "at most",
+            "maximum",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+}
+
+/// Parses exact remaining output-token room (`window - input - 256`) from common strict-server
+/// overflow errors (SGLang, vLLM, OpenAI, Anthropic). Returns `None` if no counts can be parsed
+/// or if fewer than `1,024` tokens of room remain (meaning the prompt itself fills the window).
+pub(crate) fn parse_strict_window_room(msg: &str) -> Option<u64> {
+    let lower = msg.to_ascii_lowercase();
+    let extract_first_num = |slice: &str| -> Option<u64> {
+        let mut digits = String::new();
+        for ch in slice.chars() {
+            if ch.is_ascii_digit() {
+                digits.push(ch);
+            } else if ch == ',' && !digits.is_empty() {
+                continue;
+            } else if !digits.is_empty() {
+                break;
+            }
+        }
+        digits.parse::<u64>().ok()
+    };
+    let extract_last_num = |slice: &str| -> Option<u64> {
+        let mut digits_rev = String::new();
+        for ch in slice.chars().rev() {
+            if ch.is_ascii_digit() {
+                digits_rev.push(ch);
+            } else if ch == ',' && !digits_rev.is_empty() {
+                continue;
+            } else if !digits_rev.is_empty() {
+                break;
+            }
+        }
+        let digits: String = digits_rev.chars().rev().collect();
+        digits.parse::<u64>().ok()
+    };
+
+    // Pattern A (SGLang / vLLM / OpenAI):
+    // "... maximum context length is 262144 tokens. However, you requested 262500 tokens (200000 in the messages, 62500 in the completion)"
+    if let Some(win_pos) = lower.find("maximum context length is ")
+        && let Some(window) = extract_first_num(&lower[win_pos + "maximum context length is ".len()..])
+        && let Some(msg_pos) = lower.find(" in the messages")
+        && let Some(input) = extract_last_num(&lower[..msg_pos])
+    {
+        let room = window.saturating_sub(input).saturating_sub(256);
+        return (room >= 1_024).then_some(room);
+    }
+
+    // Pattern B (Anthropic / strict gateways):
+    // "input length and `max_tokens` exceed context limit: 195000 + 16384 > 200000"
+    if let Some(gt_pos) = lower.find(" > ")
+        && let Some(plus_pos) = lower[..gt_pos].rfind(" + ")
+        && let Some(input) = extract_last_num(&lower[..plus_pos])
+        && let Some(window) = extract_first_num(&lower[gt_pos + 3..])
+        && window > 0
+    {
+        let room = window.saturating_sub(input).saturating_sub(256);
+        return (room >= 1_024).then_some(room);
+    }
+
+    None
+}
+
+/// Lowers an explicit reply-token limit in `body` after a strict-server HTTP 400/422 window
+/// rejection, keeping Anthropic/Gemini thinking budgets strictly below the new ceiling.
+/// Returns `true` if a reply limit was present and strictly reduced.
+pub(crate) fn clamp_reply_limit_in_body(
+    wire: WireProtocol,
+    body: &mut Value,
+    server_msg: &str,
+) -> bool {
+    const MIN_CLAMPED_MAX: u64 = 1_024;
+    let parsed_room = parse_strict_window_room(server_msg);
+    let compute_new = |current: u64| -> Option<u64> {
+        if current <= MIN_CLAMPED_MAX {
+            return None;
+        }
+        let target = match parsed_room {
+            Some(room) => room.clamp(MIN_CLAMPED_MAX, current.saturating_sub(1)),
+            None => (current / 2).max(MIN_CLAMPED_MAX),
+        };
+        (target < current).then_some(target)
+    };
+
+    match wire {
+        WireProtocol::OpenAiCompletions => {
+            for field in ["max_completion_tokens", "max_tokens"] {
+                if let Some(cur) = body.get(field).and_then(Value::as_u64)
+                    && let Some(next) = compute_new(cur)
+                {
+                    body[field] = json!(next);
+                    return true;
+                }
+            }
+            false
+        }
+        WireProtocol::OpenAiResponses => {
+            if let Some(cur) = body.get("max_output_tokens").and_then(Value::as_u64)
+                && let Some(next) = compute_new(cur)
+            {
+                body["max_output_tokens"] = json!(next);
+                return true;
+            }
+            false
+        }
+        WireProtocol::AnthropicMessages => {
+            if let Some(cur) = body.get("max_tokens").and_then(Value::as_u64)
+                && let Some(next) = compute_new(cur)
+            {
+                body["max_tokens"] = json!(next);
+                // Keep Anthropic's `thinking.budget_tokens < max_tokens` invariant valid.
+                if let Some(budget) = body
+                    .get("thinking")
+                    .and_then(|t| t.get("budget_tokens"))
+                    .and_then(Value::as_u64)
+                {
+                    let headroom = u64::from(answer_headroom_tokens(next.min(u32::MAX as u64) as u32));
+                    let max_budget = next.saturating_sub(headroom);
+                    if max_budget < 1_024 {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("thinking");
+                        }
+                    } else if budget > max_budget {
+                        body["thinking"]["budget_tokens"] = json!(max_budget);
+                    }
+                }
+                return true;
+            }
+            false
+        }
+        WireProtocol::GoogleGenAi => {
+            if let Some(gen_cfg) = body
+                .get_mut("generationConfig")
+                .and_then(Value::as_object_mut)
+                && let Some(cur) = gen_cfg.get("maxOutputTokens").and_then(Value::as_u64)
+                && let Some(next) = compute_new(cur)
+            {
+                gen_cfg.insert("maxOutputTokens".into(), json!(next));
+                if let Some(tcfg) = gen_cfg
+                    .get_mut("thinkingConfig")
+                    .and_then(Value::as_object_mut)
+                    && let Some(budget) = tcfg.get("thinkingBudget").and_then(Value::as_u64)
+                {
+                    let headroom = u64::from(answer_headroom_tokens(next.min(u32::MAX as u64) as u32));
+                    let max_budget = next.saturating_sub(headroom);
+                    if max_budget < 1_024 {
+                        tcfg.remove("thinkingBudget");
+                    } else if budget > max_budget {
+                        tcfg.insert("thinkingBudget".into(), json!(max_budget));
+                    }
+                }
+                return true;
+            }
+            false
+        }
+    }
 }
 
 /// Sends a minimal non-streaming cache-warming ping (`max_tokens: 1`) on Anthropic Messages

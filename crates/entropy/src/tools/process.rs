@@ -525,6 +525,7 @@ impl CommandRunner for LocalShellRunner {
         cmd.current_dir(&self.cwd);
         // Strip terminal Program Resume Protocol token (OSC 7577) so child tools cannot forge it.
         cmd.env_remove("OSC7577_TOKEN");
+        apply_noninteractive_env(&mut cmd);
         Ok(cmd)
     }
 }
@@ -1345,6 +1346,32 @@ fn kill_process_group(pid: Option<u32>) {
 }
 
 
+/// Non-interactive defaults injected into agent-spawned shell commands when unset, preventing
+/// silent hangs on `apt-get`/`debconf`, `git` credential prompts, pagers, or interactive watch modes.
+pub(crate) const NONINTERACTIVE_SHELL_ENV_DEFAULTS: &[(&str, &str)] = &[
+    ("DEBIAN_FRONTEND", "noninteractive"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_PAGER", "cat"),
+    ("PAGER", "cat"),
+    ("PIP_NO_INPUT", "1"),
+    ("CI", "1"),
+];
+
+/// Applies [`NONINTERACTIVE_SHELL_ENV_DEFAULTS`] to `cmd` without overriding variables that are
+/// already set in the host environment or explicitly configured/removed on `cmd`.
+pub(crate) fn apply_noninteractive_env(cmd: &mut std::process::Command) {
+    let explicit: std::collections::HashSet<std::ffi::OsString> = cmd
+        .get_envs()
+        .map(|(k, _)| k.to_os_string())
+        .collect();
+    for &(key, value) in NONINTERACTIVE_SHELL_ENV_DEFAULTS {
+        let os_key = std::ffi::OsStr::new(key);
+        if !explicit.contains(os_key) && std::env::var_os(os_key).is_none() {
+            cmd.env(key, value);
+        }
+    }
+}
+
 /// Helper for running a `std::process::Command` with process-group isolation, head+tail capture,
 /// timeout, and cancellation. Reused by both Seatbelt and Linux VM runners.
 pub async fn run_process(
@@ -1357,11 +1384,12 @@ pub async fn run_process(
 
 /// Like [`run_process`], additionally streaming decoded stdout/stderr chunks to `on_output` live.
 pub async fn run_process_streaming(
-    #[cfg_attr(not(unix), allow(unused_mut))] mut std_command: std::process::Command,
+    mut std_command: std::process::Command,
     timeout: Duration,
     mut cancel: watch::Receiver<bool>,
     on_output: Option<OutputCallback>,
 ) -> Result<CommandOutput, String> {
+    apply_noninteractive_env(&mut std_command);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut std_command, 0);
 
