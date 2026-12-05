@@ -329,7 +329,12 @@ pub fn apply_repetition_abort(
     let trimmed_len = target.trim_end().len();
     target.truncate(trimmed_len);
 
-    // Never leave partial or corrupted tool calls behind from an aborted generation stream.
+    // Never leave partial or corrupted tool calls (or mismatched/untruncated thinking blocks
+    // and signatures when the reasoning channel was truncated) behind from an aborted stream.
+    if abort.channel == RepetitionChannel::Reasoning {
+        reply.reasoning_blocks.clear();
+        reply.reasoning_signature = None;
+    }
     calls.clear();
     reply.calls.clear();
     reply.stop_reason = Some(StopReason::RepetitionLoop);

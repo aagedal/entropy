@@ -13,7 +13,7 @@ use entropy::{
 
 use crate::connect;
 use crate::state::WorkspaceCapabilities;
-use crate::{OutputFormat, build_turn_config};
+use crate::{OutputFormat, TurnHostOverrides, build_turn_config_with_host, filter_allowed_mcp_servers};
 
 struct StdoutSink;
 
@@ -201,6 +201,7 @@ pub(crate) async fn run_headless(
     images: Vec<ImageAttachment>,
     output: OutputFormat,
     max_steps: usize,
+    workspace_trusted: bool,
 ) -> anyhow::Result<()> {
     let jsonl_sink = (output == OutputFormat::Jsonl).then(|| Arc::new(JsonlSink::stdout()));
     run_headless_with_jsonl_sink(
@@ -215,6 +216,7 @@ pub(crate) async fn run_headless(
         images,
         jsonl_sink,
         max_steps,
+        workspace_trusted,
     )
     .await
 }
@@ -232,6 +234,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     images: Vec<ImageAttachment>,
     jsonl_sink: Option<Arc<JsonlSink>>,
     max_steps: usize,
+    workspace_trusted: bool,
 ) -> anyhow::Result<()> {
     let started_at = Instant::now();
     let chat_id = chat.id.clone();
@@ -255,8 +258,10 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         }
         bail!("{msg}");
     }
-    let mcp = if !config.mcp.is_empty() {
-        Some(Arc::new(McpManager::connect_all(&config.mcp, &workspace_root).await))
+    let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
+    let allowed_mcp = filter_allowed_mcp_servers(&config.mcp, capabilities, sandbox);
+    let mcp = if !allowed_mcp.is_empty() {
+        Some(Arc::new(McpManager::connect_all(&allowed_mcp, &workspace_root).await))
     } else {
         None
     };
@@ -269,6 +274,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     chat.messages
         .push(build_user_message(&prompt_text, &images, None));
     if let Err(e) = store.save(&mut chat) {
+        chat.messages.pop();
         sessions.end_turn(&chat_id);
         return Err(emit_early_err(e));
     }
@@ -288,11 +294,11 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     };
     let discovered_skills =
         entropy::skills::discover_in(Some(&workspace_root), &entropy::skills::default_global_dirs());
-    let mut cfg = match build_turn_config(
+    let mut cfg = match build_turn_config_with_host(
         &project_name,
         &project_id,
         &workspace_root,
-        store,
+        store.clone(),
         &connection,
         &config,
         config.post_edit_check.as_deref(),
@@ -300,15 +306,22 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         lsp,
         &discovered_skills,
         approvals,
-        config.sandbox_mode().unwrap_or(SandboxMode::Off),
+        sandbox,
         capabilities,
         Some(sessions.clone()),
         None,
         None,
         true,
+        TurnHostOverrides {
+            host_fs: None,
+            runner: None,
+            workspace_trusted,
+        },
     ) {
         Ok(c) => c,
         Err(e) => {
+            chat.messages.pop();
+            let _ = store.save(&mut chat);
             sessions.end_turn(&chat_id);
             return Err(emit_early_err(e));
         }
@@ -320,6 +333,14 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         None => Arc::new(StdoutSink),
     };
 
+    let ctrl_c_sessions = sessions.clone();
+    let ctrl_c_chat_id = chat_id.clone();
+    let ctrl_c_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            ctrl_c_sessions.stop(&ctrl_c_chat_id);
+        }
+    });
+
     let res = run_turn(
         &sessions,
         sink,
@@ -330,6 +351,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         follow_up_rx,
     )
     .await;
+    ctrl_c_task.abort();
     sessions.end_turn(&chat_id);
     if let Some(js) = &jsonl_sink {
         let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));

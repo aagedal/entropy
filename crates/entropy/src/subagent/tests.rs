@@ -122,6 +122,8 @@ async fn synthesizes_findings_at_step_limit_tracks_usage_and_persists_child_chat
         title: "Check main".into(),
         prompt: "Inspect src/main.rs".into(),
         mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps: None,
     };
     let (_ptx, prx) = watch::channel(false);
     let (_stx, srx) = watch::channel(false);
@@ -292,6 +294,8 @@ async fn subagent_batches_reads_nudges_doom_loop_and_recovers_from_overflow() {
         title: "Inspect files".into(),
         prompt: "Inspect a.rs and b.rs".into(),
         mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps: None,
     };
     let (_ptx, prx) = watch::channel(false);
     let (_stx, srx) = watch::channel(false);
@@ -392,6 +396,8 @@ async fn subagent_budget_soft_nudges_and_synthesizes_early_on_token_cap() {
         title: "Survey".into(),
         prompt: "Find alpha".into(),
         mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps: None,
     };
     let (_ptx, prx) = watch::channel(false);
     let (_stx, srx) = watch::channel(false);
@@ -477,6 +483,8 @@ async fn verify_subagent_runs_bash_and_blocks_dangerous_commands() {
         title: "Run checks".into(),
         prompt: "Verify build".into(),
         mode: SubagentMode::Verify,
+        resume: None,
+        max_steps: None,
     };
     let (_ptx, prx) = watch::channel(false);
     let (_stx, srx) = watch::channel(false);
@@ -558,6 +566,8 @@ async fn worktree_subagent_edits_isolated_git_worktree_captures_patch_and_cleans
         title: "Update val".into(),
         prompt: "Change val to 42 and add new.rs".into(),
         mode: SubagentMode::Worktree,
+        resume: None,
+        max_steps: None,
     };
     let (_ptx, prx) = watch::channel(false);
     let (_stx, srx) = watch::channel(false);
@@ -682,6 +692,8 @@ async fn subagent_handles_truncated_tool_call_and_empty_truncated_reply() {
         title: "Check truncation".into(),
         prompt: "Inspect a.rs".into(),
         mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps: None,
     };
     let (_ptx, prx) = watch::channel(false);
     let (_stx, srx) = watch::channel(false);
@@ -781,6 +793,8 @@ async fn subagent_cancellation_during_tool_exec_emits_step_finished_and_records_
         title: "Verify build".into(),
         prompt: "Run echo".into(),
         mode: SubagentMode::Verify,
+        resume: None,
+        max_steps: None,
     };
     let (_ptx, prx) = watch::channel(false);
     let (stx, srx) = watch::channel(false);
@@ -908,4 +922,32 @@ fn list_worktree_patches_accepts_worktree_aliases_and_ignores_readonly_child_fal
     let _ = std::fs::remove_file(&alias_patch);
     let _ = std::fs::remove_file(&spoof_patch);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subagent_request_parses_resume_and_max_steps_and_extracts_patch_files() {
+    let call = ToolCall {
+        id: "call_r1".into(),
+        name: "subagent".into(),
+        arguments: r#"{"description":"Follow up","prompt":"Check error path","resume":"sub_abc","max_steps":15}"#.into(),
+    };
+    let req = SubagentRequest::from_call(&call).unwrap();
+    assert_eq!(req.resume.as_deref(), Some("sub_abc"));
+    assert_eq!(req.max_steps, Some(15));
+
+    let diff = "\
+diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1 @@
+-old
++new
+diff --git a/src/new.rs b/src/new.rs
+--- /dev/null
++++ b/src/new.rs
+@@ -0,0 +1 @@
++pub fn x() {}
+";
+    let touched = extract_patch_touched_files(diff);
+    assert_eq!(touched, vec!["src/a.rs".to_string(), "src/new.rs".to_string()]);
 }

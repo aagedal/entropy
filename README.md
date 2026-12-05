@@ -79,8 +79,8 @@ max_duration_secs = 180  # optional wall-clock seconds before forcing synthesis 
 
 # Granular bash approval rules
 [permissions]
-allow = ["cargo test*", "git status*"]
-deny = ["rm -rf*"]
+allow_commands = ["cargo test", "git status"]
+deny_commands = ["rm -rf"]
 
 # Stdio or Streamable HTTP MCP servers (started in parallel; lazy >5 tools)
 [mcp.filesystem]

@@ -82,6 +82,7 @@ pub struct AcpConfig {
     pub capabilities: WorkspaceCapabilities,
     pub start_in_plan_mode: bool,
     pub max_steps: usize,
+    pub workspace_trusted: bool,
 }
 
 /// Capabilities advertised by the ACP host client during `initialize`.
@@ -135,6 +136,7 @@ pub(super) struct AcpSession {
     pub(super) redo_checkpoints: Vec<entropy::TurnCheckpoint>,
     pub(super) persistent_runner: Option<(SandboxMode, Arc<entropy::PersistentShellRunner>)>,
     pub(super) active_prompt: Option<ActivePrompt>,
+    pub(super) workspace_trusted: bool,
 }
 
 struct SessionOverrides {
@@ -171,6 +173,7 @@ pub(super) struct PendingClientRequest {
     /// Optional cleanup hook invoked when a cancelled in-flight request later receives a
     /// successful host response (e.g. killing a leaked terminal from `terminal/create`).
     pub(super) on_cancelled_result: Option<CancelledResultHook>,
+    pub(super) created_at: std::time::Instant,
 }
 
 pub(super) type PendingClientRequests = Arc<Mutex<HashMap<u64, PendingClientRequest>>>;
@@ -684,12 +687,22 @@ async fn handle_client_message(
                 }
             };
 
-            let keep_count = params
-                .get("atMessageIndex")
-                .or_else(|| params.get("at"))
-                .and_then(Value::as_u64)
-                .map(|n| (n as usize).min(source_chat.messages.len()))
-                .unwrap_or(source_chat.messages.len());
+            let keep_count = match params.get("atMessageIndex").or_else(|| params.get("at")) {
+                None | Some(Value::Null) => source_chat.messages.len(),
+                Some(v) => match v.as_u64() {
+                    Some(n) => (n as usize).min(source_chat.messages.len()),
+                    None => {
+                        write_rpc_error(
+                            writer,
+                            Some(req_id),
+                            JSONRPC_INVALID_PARAMS,
+                            "`atMessageIndex` must be a non-negative integer",
+                        )
+                        .await;
+                        return;
+                    }
+                },
+            };
 
             let mut forked_chat = source_chat.fork(keep_count);
             if let Err(e) = cfg.store.save(&mut forked_chat) {
@@ -1071,6 +1084,10 @@ async fn handle_client_message(
                 return;
             }
 
+            // Capture the user-visible prompt text before skill expansion so default session
+            // titles reflect what the user asked rather than `<skill name=...>`.
+            let raw_prompt_for_title = prompt_text.clone();
+
             // Expand `/skill_name [args]` if matching a discovered SKILL.md.
             if let Some(expanded) = expand_acp_skill_prompt(prompt_text.trim(), &sess.skills) {
                 prompt_text = expanded;
@@ -1095,7 +1112,7 @@ async fn handle_client_message(
                 .push(build_user_message(&prompt_text, &images, None));
             let mut new_title: Option<String> = None;
             if title_was_default {
-                let title: String = prompt_text
+                let title: String = raw_prompt_for_title
                     .lines()
                     .next()
                     .unwrap_or("Chat")
@@ -1119,6 +1136,25 @@ async fn handle_client_message(
                 .await;
                 return;
             }
+
+            let launched = spawn_acp_turn(
+                sess,
+                session_id,
+                req_id,
+                &raw_prompt_for_title,
+                cfg,
+                writer,
+                pending_client_reqs,
+                next_client_req_id,
+                internal_tx,
+            )
+            .await;
+            if !launched {
+                sess.chat.messages.pop();
+                sess.chat.title = prev_title;
+                let _ = cfg.store.save(&mut sess.chat);
+                return;
+            }
             if let Some(title) = new_title {
                 emit_session_update(
                     writer,
@@ -1130,19 +1166,6 @@ async fn handle_client_message(
                 )
                 .await;
             }
-
-            spawn_acp_turn(
-                sess,
-                session_id,
-                req_id,
-                &prompt_text,
-                cfg,
-                writer,
-                pending_client_reqs,
-                next_client_req_id,
-                internal_tx,
-            )
-            .await;
         }
 
         other => {
@@ -1170,7 +1193,7 @@ pub(super) async fn spawn_acp_turn(
     pending_client_reqs: &PendingClientRequests,
     next_client_req_id: &Arc<AtomicU64>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
-) {
+) -> bool {
     let sessions_mgr = sess.sessions.clone();
     let (stopped, steer_rx, follow_up_rx) =
         match sessions_mgr.begin_turn(&sess.chat.id, &sess.project_id) {
@@ -1183,7 +1206,7 @@ pub(super) async fn spawn_acp_turn(
                     &format!("{e:#}"),
                 )
                 .await;
-                return;
+                return false;
             }
         };
 
@@ -1243,6 +1266,7 @@ pub(super) async fn spawn_acp_turn(
         } else {
             None
         },
+        workspace_trusted: sess.workspace_trusted,
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         &sess.project_name,
@@ -1274,7 +1298,7 @@ pub(super) async fn spawn_acp_turn(
                 &format!("{e:#}"),
             )
             .await;
-            return;
+            return false;
         }
     };
     turn_cfg.max_steps = cfg.max_steps.clamp(1, MAX_STEPS * 4);
@@ -1372,6 +1396,25 @@ pub(super) async fn spawn_acp_turn(
             updated_chat: Some(Box::new(chat_clone)),
         });
     });
+    true
+}
+
+fn stricter_approval_policy(a: ApprovalPolicy, b: ApprovalPolicy) -> ApprovalPolicy {
+    let rank = |p: ApprovalPolicy| match p {
+        ApprovalPolicy::Never => 0u8,
+        ApprovalPolicy::Commands => 1,
+        ApprovalPolicy::Everything => 2,
+    };
+    if rank(a) >= rank(b) { a } else { b }
+}
+
+fn stricter_sandbox_mode(a: SandboxMode, b: SandboxMode) -> SandboxMode {
+    let rank = |s: SandboxMode| match s {
+        SandboxMode::Off => 0u8,
+        SandboxMode::WorkspaceNet => 1,
+        SandboxMode::Workspace => 2,
+    };
+    if rank(a) >= rank(b) { a } else { b }
 }
 
 fn acp_mcp_server_allowed(
@@ -1406,24 +1449,31 @@ fn build_acp_session(
         let cwd_canon = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
         cwd_canon == ws_canon
     };
-    let (session_config, default_approvals, default_sandbox) = if same_workspace {
-        (cfg.config.clone(), cfg.approvals, cfg.sandbox)
+    let (session_config, default_approvals, default_sandbox, workspace_trusted) = if same_workspace {
+        (
+            cfg.config.clone(),
+            cfg.approvals,
+            cfg.sandbox,
+            cfg.workspace_trusted,
+        )
     } else {
         // Reload config fail-closed for a different workspace cwd so trusted settings
-        // from the startup workspace never bleed into an untrusted directory.
+        // from the startup workspace never bleed into an untrusted directory, while never
+        // allowing a reloaded config to weaken stricter CLI `--approvals` or `--sandbox` flags.
         let trust_store_path = WorkspaceTrustStore::default_path();
         let loaded =
             EntropyConfig::load_with_trust(Some(&cwd), trust_store_path.as_deref(), false);
         let eff_cfg = loaded.config;
-        let eff_approvals = eff_cfg
-            .approval_policy()
-            .unwrap_or(ApprovalPolicy::Commands);
-        let eff_sandbox = eff_cfg.sandbox_mode().unwrap_or(if cfg.sandbox.is_enabled() {
-            cfg.sandbox
-        } else {
-            SandboxMode::Off
-        });
-        (eff_cfg, eff_approvals, eff_sandbox)
+        let eff_approvals = stricter_approval_policy(
+            eff_cfg.approval_policy().unwrap_or(ApprovalPolicy::Commands),
+            cfg.approvals,
+        );
+        let eff_sandbox = stricter_sandbox_mode(
+            eff_cfg.sandbox_mode().unwrap_or(SandboxMode::Off),
+            cfg.sandbox,
+        );
+        let trusted = matches!(loaded.trust, entropy::WorkspaceTrustStatus::Trusted { .. });
+        (eff_cfg, eff_approvals, eff_sandbox, trusted)
     };
 
     let (initial_mode, connection, approvals, sandbox) = match overrides {
@@ -1532,6 +1582,7 @@ fn build_acp_session(
         redo_checkpoints: Vec::new(),
         persistent_runner: None,
         active_prompt: None,
+        workspace_trusted,
     }
 }
 
@@ -1691,6 +1742,11 @@ pub(super) fn session_config_options(sess: &AcpSession) -> Value {
             json!({ "value": sess.connection.model, "name": sess.connection.model }),
         );
     }
+    let mut mode_opts = Vec::new();
+    if sess.base_capabilities.edits || sess.base_capabilities.bash {
+        mode_opts.push(json!({ "value": "build", "name": "Build" }));
+    }
+    mode_opts.push(json!({ "value": "plan", "name": "Plan" }));
     json!([
         {
             "id": "mode",
@@ -1698,10 +1754,7 @@ pub(super) fn session_config_options(sess: &AcpSession) -> Value {
             "category": "mode",
             "type": "select",
             "currentValue": sess.mode,
-            "options": [
-                { "value": "build", "name": "Build" },
-                { "value": "plan", "name": "Plan" }
-            ]
+            "options": mode_opts
         },
         {
             "id": "model",
@@ -1767,20 +1820,22 @@ pub(super) async fn emit_config_options_update(
 }
 
 fn session_modes_payload(sess: &AcpSession) -> Value {
+    let mut available_modes = Vec::new();
+    if sess.base_capabilities.edits || sess.base_capabilities.bash {
+        available_modes.push(json!({
+            "id": "build",
+            "name": "Build",
+            "description": "Full coding mode (read, glob, grep, edit, write, bash, subagent)"
+        }));
+    }
+    available_modes.push(json!({
+        "id": "plan",
+        "name": "Plan",
+        "description": "Read-only planning & exploration mode (no edits or shell commands)"
+    }));
     json!({
         "currentModeId": sess.mode,
-        "availableModes": [
-            {
-                "id": "build",
-                "name": "Build",
-                "description": "Full coding mode (read, glob, grep, edit, write, bash, subagent)"
-            },
-            {
-                "id": "plan",
-                "name": "Plan",
-                "description": "Read-only planning & exploration mode (no edits or shell commands)"
-            }
-        ]
+        "availableModes": available_modes
     })
 }
 
@@ -1894,9 +1949,9 @@ pub(super) fn try_emit_text_chunk(
     session_id: &str,
     update_kind: &str,
     text: &str,
-) {
+) -> bool {
     if text.is_empty() {
-        return;
+        return true;
     }
     try_emit_session_update(
         writer,
@@ -1908,7 +1963,7 @@ pub(super) fn try_emit_text_chunk(
                 "text": text
             }
         }),
-    );
+    )
 }
 
 pub(super) async fn emit_session_update(
@@ -1934,7 +1989,7 @@ pub(super) fn try_emit_session_update(
     writer: &AsyncFrameWriter,
     session_id: &str,
     update: Value,
-) {
+) -> bool {
     try_write_json_line(
         writer,
         &json!({
@@ -1945,7 +2000,7 @@ pub(super) fn try_emit_session_update(
                 "update": update
             }
         }),
-    );
+    )
 }
 
 pub(super) async fn write_rpc_result(writer: &AsyncFrameWriter, id: Value, result: Value) {

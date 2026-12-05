@@ -27,6 +27,7 @@ pub mod import;
 pub mod lsp;
 pub mod mcp;
 pub mod models;
+pub mod profile;
 pub mod prompt;
 pub mod sandbox;
 pub mod skills;
@@ -44,13 +45,15 @@ pub use attachments::{
 };
 pub use chat::{
     Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, DanglingToolCall, ReconcileReport,
-    SubagentMeta, interrupted_tool_receipt, project_id_for_path, user_message_title_source,
+    SubagentMeta, TaskItem, TaskStatus, format_task_list, interrupted_tool_receipt,
+    project_id_for_path, user_message_title_source,
 };
 pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
 pub use config::{
     CompactionConfig, CustomToolConfig, EntropyConfig, LoadedConfig, McpOAuthConfig,
     McpServerConfig, ProfileConfig, ProjectConfigSplit, ResolvedEndpointConfig, SubagentConfig,
-    TrustedWorkspaceEntry, WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
+    TrustedWorkspaceEntry, WebSearchConfig, WebSearchProviderKind, WorkspaceTrustStatus,
+    WorkspaceTrustStore, config_sha256_hex,
 };
 pub use context::{
     COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget, PruneReport, PruneState,
@@ -70,7 +73,7 @@ pub use git::{
 };
 pub use hooks::{
     HookConfig, HookEvent, HookRunner, PreToolHookOutcome, detect_post_edit_check,
-    is_lsp_post_edit_mode, resolve_post_edit_check,
+    is_lsp_post_edit_mode, resolve_post_edit_check, resolve_post_edit_check_with_trust,
 };
 pub use import::{
     ImportApplyResult, ImportReport, ImportSource, ImportedMcpServer, apply_imports_to_config,
@@ -78,8 +81,9 @@ pub use import::{
 };
 pub use lsp::{
     DEFAULT_LSP_DIAGNOSTIC_WAIT, DEFAULT_LSP_QUERY_TIMEOUT, LspDiagnostic, LspLocation, LspManager,
-    LspServerConfig, LspSymbol, builtin_lsp_for_extension, file_uri_to_path, format_lsp_locations,
-    format_lsp_symbols, path_to_file_uri, resolve_symbol_position,
+    LspServerConfig, LspSymbol, LspWorkspaceSymbol, builtin_lsp_for_extension, file_uri_to_path,
+    format_lsp_locations, format_lsp_symbols, format_lsp_workspace_symbols, path_to_file_uri,
+    resolve_symbol_position,
 };
 pub use mcp::{
     LAZY_MCP_THRESHOLD, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpManager,
@@ -94,6 +98,7 @@ pub use models::{
     endpoint_url, estimate_cost_usd, estimate_model_pricing, fetch_models, find_provider_by_url,
     find_provider_preset, format_usd, infer_context_window, is_local_url, normalize_base_url,
 };
+pub use profile::{HostMemorySnapshot, RuntimeProfile, RuntimeTier, probe_host_memory};
 pub use prompt::{
     LearnMemoryResult, MAX_MEMORY_CHARS, PROJECT_MEMORY_FILE, PromptConfig, append_project_memory,
     append_project_memory_bullets_capped, clear_project_memory, distill_project_memory,
@@ -123,10 +128,11 @@ pub use wire::{
 };
 pub use tools::{
     BackgroundProcessManager, CommandOutput, CommandRunner, CustomToolRegistry,
-    DEFAULT_WEB_FETCH_MAX_CHARS, FileReadTracker, HARD_WEB_FETCH_MAX_CHARS, HostFileSystem, Kind,
-    LocalShellRunner, OutputCallback, PathMapper, PersistentShellRunner, PostEditChecker,
-    ReplayPolicy, ToolProvider, WebFetchProvider, Workspace, WorkspaceFolder, clean_ansi_and_cr,
-    clip, clip_inline, compact_command_output, html_to_markdown, inline_output_cap, is_blocked_ip,
-    kind, offload_if_large, replay_policy, run_process, run_process_streaming,
+    DEFAULT_WEB_FETCH_MAX_CHARS, DEFAULT_WEB_SEARCH_MAX_CHARS, FileReadTracker,
+    HARD_WEB_FETCH_MAX_CHARS, HostFileSystem, Kind, LocalShellRunner, OutputCallback, PathMapper,
+    PersistentShellRunner, PostEditChecker, ReplayPolicy, SearchHit, ToolProvider,
+    WebFetchProvider, WebSearchProvider, Workspace, WorkspaceFolder, clean_ansi_and_cr, clip,
+    clip_inline, compact_command_output, html_to_markdown, inline_output_cap, is_blocked_ip, kind,
+    offload_if_large, replay_policy, run_process, run_process_streaming,
     subagent_inline_output_cap,
 };

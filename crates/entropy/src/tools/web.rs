@@ -26,11 +26,28 @@ const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum redirect hops followed with per-hop SSRF validation.
 const MAX_REDIRECT_HOPS: usize = 5;
 
+/// Optional Firecrawl `/v2/scrape` backend for JS-rendered Markdown extraction.
+#[derive(Clone)]
+struct FirecrawlScrapeBackend {
+    base_url: String,
+    api_key: Option<String>,
+}
+
+impl std::fmt::Debug for FirecrawlScrapeBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FirecrawlScrapeBackend")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 /// Built-in opt-in `web_fetch` [`ToolProvider`].
 #[derive(Debug, Clone)]
 pub struct WebFetchProvider {
     default_max_chars: usize,
     allow_private_hosts: bool,
+    firecrawl: Option<FirecrawlScrapeBackend>,
 }
 
 impl Default for WebFetchProvider {
@@ -44,7 +61,24 @@ impl WebFetchProvider {
         Self {
             default_max_chars: default_max_chars.clamp(1_000, HARD_WEB_FETCH_MAX_CHARS),
             allow_private_hosts: false,
+            firecrawl: None,
         }
+    }
+
+    /// Configures an optional Firecrawl server (`http://127.0.0.1:3002` or cloud) to render
+    /// pages via `/v2/scrape`. Target URLs are ALWAYS validated against the public-IP SSRF
+    /// blocklist before being sent to Firecrawl.
+    pub fn with_firecrawl(mut self, base_url: impl Into<String>, api_key: Option<String>) -> Self {
+        let trimmed = base_url.into().trim().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            self.firecrawl = Some(FirecrawlScrapeBackend {
+                base_url: trimmed,
+                api_key: api_key
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty()),
+            });
+        }
+        self
     }
 
     #[cfg(test)]
@@ -52,6 +86,7 @@ impl WebFetchProvider {
         Self {
             default_max_chars: default_max_chars.clamp(1_000, HARD_WEB_FETCH_MAX_CHARS),
             allow_private_hosts: true,
+            firecrawl: None,
         }
     }
 }
@@ -97,6 +132,7 @@ impl ToolProvider for WebFetchProvider {
         let raw_args = arguments.to_string();
         let default_cap = self.default_max_chars;
         let allow_private = self.allow_private_hosts;
+        let firecrawl = self.firecrawl.clone();
         let defs = self.definitions();
         Box::pin(async move {
             let schema = crate::wire::find_tool_parameters_schema(&defs, "web_fetch");
@@ -122,6 +158,18 @@ impl ToolProvider for WebFetchProvider {
                 .and_then(Value::as_u64)
                 .map(|n| (n as usize).clamp(500, HARD_WEB_FETCH_MAX_CHARS))
                 .unwrap_or(default_cap);
+
+            if let Some(fc) = firecrawl {
+                match fetch_via_firecrawl(url_str, max_chars, allow_private, &fc, cancel.clone()).await {
+                    Ok(text) => return text,
+                    Err(FirecrawlScrapeError::Blocked(msg)) => return format!("Error: {msg}"),
+                    Err(FirecrawlScrapeError::Cancelled) => return "Error: cancelled".into(),
+                    Err(FirecrawlScrapeError::Unavailable) => {
+                        // Local Firecrawl server unreachable or failed; fall back to direct
+                        // SSRF-hardened `fetch_url`.
+                    }
+                }
+            }
 
             match fetch_url(url_str, max_chars, allow_private, cancel).await {
                 Ok(text) => text,
@@ -260,16 +308,19 @@ async fn fetch_url(
             raw_text.trim().to_string()
         };
 
+        let display_url = redact_url_userinfo(&current);
         let header = format!(
             "[web_fetch {} — HTTP {} · {}{}]\n",
-            current,
+            display_url,
             status.as_u16(),
             if mime.is_empty() { "text" } else { &mime },
             if truncated_download { " · download capped at 2 MiB" } else { "" }
         );
-        let body_budget = max_chars.saturating_sub(header.len()).max(256);
+        let body_budget = max_chars.saturating_sub(header.len());
         let body = if rendered.is_empty() {
             "(empty body)".to_string()
+        } else if body_budget == 0 {
+            String::new()
         } else {
             clip(&rendered, body_budget)
         };
@@ -279,7 +330,154 @@ async fn fetch_url(
     Err(format!("too many redirects fetching {raw_url}"))
 }
 
-async fn validate_url_target(
+enum FirecrawlScrapeError {
+    Blocked(String),
+    Cancelled,
+    Unavailable,
+}
+
+async fn fetch_via_firecrawl(
+    raw_url: &str,
+    max_chars: usize,
+    allow_private: bool,
+    fc: &FirecrawlScrapeBackend,
+    mut cancel: watch::Receiver<bool>,
+) -> Result<String, FirecrawlScrapeError> {
+    if *cancel.borrow() {
+        return Err(FirecrawlScrapeError::Cancelled);
+    }
+    let target = reqwest::Url::parse(raw_url)
+        .map_err(|e| FirecrawlScrapeError::Blocked(format!("invalid URL `{raw_url}`: {e}")))?;
+    if !target.username().is_empty() || target.password().is_some() {
+        return Err(FirecrawlScrapeError::Blocked(
+            "refused URL containing embedded credentials".into(),
+        ));
+    }
+    // CRITICAL SSRF DEFENSE: validate the target URL against the public-IP blocklist BEFORE
+    // forwarding it to a local Firecrawl server so the model cannot abuse Firecrawl as an
+    // internal network proxy (e.g. `127.0.0.1`, LAN, `169.254.169.254`).
+    tokio::select! {
+        r = tokio::time::timeout(WEB_FETCH_TIMEOUT, validate_url_target(&target, allow_private)) => {
+            match r {
+                Ok(Ok(_)) => {}
+                Ok(Err(msg)) => return Err(FirecrawlScrapeError::Blocked(msg)),
+                Err(_) => return Err(FirecrawlScrapeError::Blocked(format!("DNS resolution timed out for {target}"))),
+            }
+        }
+        _ = wait_cancelled(&mut cancel) => return Err(FirecrawlScrapeError::Cancelled),
+    }
+
+    let endpoint = reqwest::Url::parse(&format!("{}/v2/scrape", fc.base_url))
+        .map_err(|_| FirecrawlScrapeError::Unavailable)?;
+    if !matches!(endpoint.scheme(), "http" | "https") {
+        return Err(FirecrawlScrapeError::Unavailable);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(WEB_FETCH_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| FirecrawlScrapeError::Unavailable)?;
+
+    let mut req = client
+        .post(endpoint)
+        .json(&json!({
+            "url": target.as_str(),
+            "formats": ["markdown"],
+            "onlyMainContent": true
+        }));
+    if let Some(key) = &fc.api_key {
+        req = req.bearer_auth(key);
+    }
+
+    let resp = tokio::select! {
+        r = req.send() => r.map_err(|_| FirecrawlScrapeError::Unavailable)?,
+        _ = wait_cancelled(&mut cancel) => return Err(FirecrawlScrapeError::Cancelled),
+    };
+    if !resp.status().is_success() {
+        return Err(FirecrawlScrapeError::Unavailable);
+    }
+    let (bytes, _) = read_bounded_response(resp, MAX_DOWNLOAD_BYTES, &mut cancel)
+        .await
+        .map_err(|e| {
+            if e == "cancelled" {
+                FirecrawlScrapeError::Cancelled
+            } else {
+                FirecrawlScrapeError::Unavailable
+            }
+        })?;
+    let val: Value =
+        serde_json::from_slice(&bytes).map_err(|_| FirecrawlScrapeError::Unavailable)?;
+    let markdown = val
+        .pointer("/data/markdown")
+        .or_else(|| val.get("markdown"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(FirecrawlScrapeError::Unavailable)?;
+
+    let display_url = redact_url_userinfo(&target);
+    let header = format!("[web_fetch {display_url} — firecrawl markdown]\n");
+    let body_budget = max_chars.saturating_sub(header.len());
+    let body = if body_budget == 0 {
+        String::new()
+    } else {
+        clip(&sanitize_untrusted_text(markdown), body_budget)
+    };
+    Ok(format!("{header}{body}"))
+}
+
+pub(super) async fn read_bounded_response(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    loop {
+        let chunk = tokio::select! {
+            c = resp.chunk() => c.map_err(|e| format!("reading response body: {e}"))?,
+            _ = wait_cancelled(cancel) => return Err("cancelled".into()),
+        };
+        let Some(chunk) = chunk else { break };
+        let remaining = max_bytes.saturating_sub(bytes.len());
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((bytes, truncated))
+}
+
+/// Strips ASCII control chars (preserving `\n` and `\t`) and Unicode bidi override chars from
+/// untrusted external web content so invisible spoofing characters cannot enter context.
+pub(super) fn sanitize_untrusted_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| {
+            let is_ctrl = c.is_control() && c != '\n' && c != '\t';
+            let is_bidi = matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            );
+            !is_ctrl && !is_bidi
+        })
+        .collect()
+}
+
+pub(super) fn redact_url_userinfo(url: &reqwest::Url) -> String {
+    if url.username().is_empty() && url.password().is_none() {
+        return url.to_string();
+    }
+    let mut clean = url.clone();
+    let _ = clean.set_username("");
+    let _ = clean.set_password(None);
+    clean.to_string()
+}
+
+pub(super) async fn validate_url_target(
     url: &reqwest::Url,
     allow_private: bool,
 ) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
@@ -453,6 +651,18 @@ pub fn html_to_markdown(html: &str) -> String {
     let mut in_title = false;
 
     while i < len {
+        // Inside raw-text / skipped elements (`<script>`, `<style>`, `<svg>`, `<template>`),
+        // scan directly for the matching closing `</tag` without running normal tag/comment parsing
+        // so inline JS like `if (a < b)` or `"<!--"` never swallows the rest of the page.
+        if let Some(skip) = skip_tag {
+            if let Some(end_pos) = find_closing_tag_end(html, i, skip) {
+                i = end_pos;
+                skip_tag = None;
+            } else {
+                break;
+            }
+            continue;
+        }
         if bytes[i] == b'<' {
             // HTML comment `<!-- ... -->`
             if html[i..].starts_with("<!--") {
@@ -480,13 +690,6 @@ pub fn html_to_markdown(html: &str) -> String {
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-
-            if let Some(skip) = skip_tag {
-                if is_close && tag_name == skip {
-                    skip_tag = None;
-                }
-                continue;
-            }
 
             if !is_close {
                 match tag_name.as_str() {
@@ -730,6 +933,29 @@ fn normalize_markdown_lines(raw: &str) -> String {
     lines.join("\n")
 }
 
+fn find_closing_tag_end(html: &str, from: usize, tag: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = from;
+    while i + 2 + tag_bytes.len() <= len {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
+        {
+            let after = i + 2 + tag_bytes.len();
+            if after < len && (bytes[after] == b'>' || bytes[after].is_ascii_whitespace()) {
+                if let Some(rel_gt) = html[after..].find('>') {
+                    return Some(after + rel_gt + 1);
+                }
+                return None;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn extract_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
     let lower = tag_inner.to_ascii_lowercase();
     let needle = format!("{attr_name}=");
@@ -802,7 +1028,7 @@ fn decode_html_entities(input: &str) -> String {
     out
 }
 
-async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+pub(super) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
@@ -910,5 +1136,16 @@ mod tests {
         assert!(fetched.contains("Hello from test."), "{fetched}");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn html_to_markdown_does_not_truncate_on_less_than_or_comment_inside_script() {
+        let html = "<html><head><script>if (a < b) { const x = '<!--'; }</script></head><body><h1>Docs</h1><p>Visible after script.</p></body></html>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("# Docs"), "missing heading after script: {md}");
+        assert!(
+            md.contains("Visible after script."),
+            "missing body after script: {md}"
+        );
     }
 }

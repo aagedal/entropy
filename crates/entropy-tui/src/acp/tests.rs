@@ -139,6 +139,7 @@ async fn acp_lifecycle_streams_updates_permissions_mode_switch_and_load() {
         },
         start_in_plan_mode: false,
         max_steps: 4,
+        workspace_trusted: false,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -346,6 +347,7 @@ async fn acp_session_list_fork_resume_config_options_and_slash_commands() {
         },
         start_in_plan_mode: false,
         max_steps: 4,
+        workspace_trusted: false,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -564,6 +566,7 @@ async fn acp_session_cancel_aborts_inflight_turn_with_cancelled_stop_reason() {
         },
         start_in_plan_mode: false,
         max_steps: 4,
+        workspace_trusted: false,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -692,6 +695,7 @@ async fn acp_host_fs_terminal_and_diff_permission_preview() {
         },
         start_in_plan_mode: false,
         max_steps: 6,
+        workspace_trusted: false,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -885,6 +889,7 @@ async fn acp_worktree_patches_list_apply_and_discard() {
         },
         start_in_plan_mode: false,
         max_steps: 4,
+        workspace_trusted: false,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -1025,6 +1030,7 @@ async fn acp_exits_cleanly_on_stdout_broken_pipe() {
         },
         start_in_plan_mode: false,
         max_steps: 4,
+        workspace_trusted: false,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(16_384);
@@ -1109,6 +1115,7 @@ async fn acp_cwd_validation_trust_isolation_and_mcp_policy_gating() {
         },
         start_in_plan_mode: false,
         max_steps: 4,
+        workspace_trusted: false,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);

@@ -175,7 +175,7 @@ impl SandboxedShellRunner {
                     if mode.allows_network() {
                         format!("Landlock v{abi_version} sandbox, net")
                     } else if abi_version >= 4 {
-                        format!("Landlock v{abi_version} sandbox, offline")
+                        format!("Landlock v{abi_version} sandbox, tcp-blocked")
                     } else {
                         format!("Landlock v{abi_version} sandbox, fs-only")
                     }
@@ -216,14 +216,29 @@ impl SandboxedShellRunner {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn ensure_session_temp_dir(&self) -> Result<PathBuf, String> {
-        match std::fs::symlink_metadata(&self.session_temp_dir) {
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-            Ok(_) => {
+        let validate_existing = |meta: &std::fs::Metadata| -> Result<(), String> {
+            if !meta.is_dir() || meta.file_type().is_symlink() {
                 return Err(format!(
                     "sandbox temp path `{}` is not a regular directory",
                     self.session_temp_dir.display()
                 ));
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                // SAFETY: `geteuid()` has no preconditions and always succeeds.
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid {
+                    return Err(format!(
+                        "sandbox temp path `{}` is not owned by the current user",
+                        self.session_temp_dir.display()
+                    ));
+                }
+            }
+            Ok(())
+        };
+        match std::fs::symlink_metadata(&self.session_temp_dir) {
+            Ok(meta) => validate_existing(&meta)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let mut builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
@@ -231,16 +246,15 @@ impl SandboxedShellRunner {
                     use std::os::unix::fs::DirBuilderExt as _;
                     builder.mode(0o700);
                 }
-                builder
-                    .create(&self.session_temp_dir)
-                    .or_else(|err| {
-                        if err.kind() == std::io::ErrorKind::AlreadyExists {
-                            Ok(())
-                        } else {
-                            Err(err)
-                        }
-                    })
-                    .map_err(|err| format!("failed to create sandbox temp dir: {err}"))?;
+                match builder.create(&self.session_temp_dir) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = std::fs::symlink_metadata(&self.session_temp_dir)
+                            .map_err(|e| format!("failed to inspect sandbox temp dir: {e}"))?;
+                        validate_existing(&meta)?;
+                    }
+                    Err(err) => return Err(format!("failed to create sandbox temp dir: {err}")),
+                }
             }
             Err(e) => return Err(format!("failed to inspect sandbox temp dir: {e}")),
         }
@@ -477,11 +491,17 @@ pub fn expand_sandbox_path(raw: &str, workspace_root: &Path) -> Option<PathBuf> 
 fn lexical_normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
+    let mut has_root = false;
     for comp in path.components() {
         match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                has_root = true;
+                out.push(comp.as_os_str());
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                if !out.pop() && !has_root {
                     out.push(comp.as_os_str());
                 }
             }
@@ -492,7 +512,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 fn resolve_best_effort(path: &Path) -> PathBuf {
-    resolve_best_effort_depth(path, 0)
+    resolve_best_effort_depth(path, 0).unwrap_or_else(|| lexical_normalize(path))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -543,24 +563,28 @@ fn is_safe_sandbox_temp_dir(temp_dir: &Path, home_dir: Option<&Path>) -> bool {
     )
 }
 
-fn resolve_best_effort_depth(path: &Path, depth: usize) -> PathBuf {
+fn resolve_best_effort_depth(path: &Path, depth: usize) -> Option<PathBuf> {
     if depth >= 8 {
-        return lexical_normalize(path);
+        return None;
     }
     if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
+        return Some(canon);
     }
     // Walk components left-to-right resolving symlinks as each existing prefix is encountered,
     // so `/tmp/link/../.ssh` follows `link` BEFORE applying `..` instead of collapsing lexically.
     let mut resolved = PathBuf::new();
+    let mut has_root = false;
     let comps: Vec<std::path::Component<'_>> = path.components().collect();
     for (idx, comp) in comps.iter().enumerate() {
         match comp {
             std::path::Component::Prefix(p) => resolved.push(p.as_os_str()),
-            std::path::Component::RootDir => resolved.push(comp.as_os_str()),
+            std::path::Component::RootDir => {
+                has_root = true;
+                resolved.push(comp.as_os_str());
+            }
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if !resolved.pop() {
+                if !resolved.pop() && !has_root {
                     resolved.push(comp.as_os_str());
                 }
             }
@@ -587,9 +611,9 @@ fn resolve_best_effort_depth(path: &Path, depth: usize) -> PathBuf {
         }
     }
     if let Ok(canon) = std::fs::canonicalize(&resolved) {
-        return canon;
+        return Some(canon);
     }
-    lexical_normalize(&resolved)
+    Some(lexical_normalize(&resolved))
 }
 
 /// Case-normalized comparison helper for macOS/Windows case-insensitive filesystems so
@@ -607,7 +631,10 @@ fn path_starts_with_fs(a: &Path, b: &Path) -> bool {
 }
 
 pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
-    let canon_path = resolve_best_effort(path);
+    // Fail closed if symlink resolution exceeds the depth limit (loop or deep chain).
+    let Some(canon_path) = resolve_best_effort_depth(path, 0) else {
+        return true;
+    };
     // Reject filesystem root (e.g. `/`) unconditionally — never allow it as an extra writable path.
     if canon_path.parent().is_none() {
         return true;
@@ -714,12 +741,11 @@ pub fn build_macos_seatbelt_profile_with_extras(
          \x20 (global-name \"com.apple.CoreServices.coreservicesd\")\n\
          \x20 (global-name \"com.apple.bsd.dirhelper\")\n\
          \x20 (global-name \"com.apple.FSEvents\"))\n\
-         (allow ipc-posix-shm*)\n\
          (allow file-read*)\n\
          (allow file-ioctl (literal \"/dev/tty\") (literal \"/dev/null\"))\n",
     );
 
-    // Restrict file writes strictly to the workspace, temp space, configured caches, and null/tty.
+    // Restrict file writes strictly to the workspace, isolated session temp dir, configured caches, and null/tty.
     let mut extra_rules = String::new();
     for path in extra_writable {
         if !is_sensitive_path(path, home_dir) {
@@ -732,8 +758,6 @@ pub fn build_macos_seatbelt_profile_with_extras(
         "(allow file-write*\n\
          \x20 (subpath \"{ws}\")\n\
          {tmp_rules}\
-         \x20 (subpath \"/tmp\")\n\
-         \x20 (subpath \"/private/tmp\")\n\
          {extra_rules}\
          \x20 (literal \"/dev/null\")\n\
          \x20 (literal \"/dev/tty\")\n\
@@ -963,7 +987,11 @@ pub fn build_linux_landlock_policy(
     // ancestor of sensitive credential dirs, only grant write on its non-sensitive children so
     // credential dirs can never be opened.
     let ws = resolve_best_effort(workspace_root);
-    if is_sensitive_path(&ws, home_dir) {
+    if ws.parent().is_none() {
+        // Never grant writable access to filesystem root `/`.
+    } else if is_sensitive_path(&ws, home_dir)
+        || home_dir.is_some_and(|h| has_existing_cache_credentials_under(&ws, h))
+    {
         if let Some(home) = home_dir {
             collect_nonsensitive_home_entries(&ws, home, &mut read_write_paths, false);
         }
@@ -972,8 +1000,8 @@ pub fn build_linux_landlock_policy(
     }
 
     // Dedicated per-session temp directory and writable pseudo-devices.
-    // Omit blanket `/tmp` and `/var/tmp` so sandboxed processes cannot reach host UNIX sockets
-    // (e.g. tmux, ssh-agent) living in shared system temp directories.
+    // Omit blanket `/tmp`, `/var/tmp`, `/dev/pts`, and `/dev/shm` so sandboxed processes cannot
+    // reach host UNIX sockets, other user PTYs, or host shared memory.
     if is_safe_sandbox_temp_dir(temp_dir, home_dir) && !is_shared_system_temp_dir(temp_dir) {
         push_unique(&mut read_write_paths, resolve_best_effort(temp_dir));
     }
@@ -982,8 +1010,6 @@ pub fn build_linux_landlock_policy(
         PathBuf::from("/dev/zero"),
         PathBuf::from("/dev/full"),
         PathBuf::from("/dev/tty"),
-        PathBuf::from("/dev/pts"),
-        PathBuf::from("/dev/shm"),
     ] {
         push_unique(&mut read_write_paths, rw);
     }
@@ -1152,10 +1178,18 @@ fn collect_nonsensitive_home_entries_inner(
 
 #[cfg(target_os = "linux")]
 fn find_in_path(bin: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
+        // Ignore relative PATH entries (e.g. `.`) to prevent hijacking the sandbox binary in untrusted dirs.
+        if !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(bin);
-        if candidate.is_file() {
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111) != 0
+        {
             return Some(candidate);
         }
     }
@@ -1167,16 +1201,23 @@ fn probe_bwrap_usable() -> bool {
     use std::sync::OnceLock;
     static USABLE: OnceLock<bool> = OnceLock::new();
     *USABLE.get_or_init(|| {
-        if find_in_path("bwrap").is_none() {
+        let Some(bwrap_bin) = find_in_path("bwrap") else {
             return false;
-        }
-        std::process::Command::new("bwrap")
+        };
+        std::process::Command::new(bwrap_bin)
             .args([
                 "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--unshare-net",
+                "--cap-drop",
+                "ALL",
                 "--new-session",
                 "--ro-bind",
                 "/",
                 "/",
+                "--dev",
+                "/dev",
                 "--proc",
                 "/proc",
                 "--tmpfs",

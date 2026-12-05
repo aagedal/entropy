@@ -1294,6 +1294,32 @@ pub(crate) fn dispatch_action(
                 let req = entropy::build_review_request(&call_id, &review_diff, focus.as_deref(), max_diff_chars);
                 let (_parent_tx, parent_cancel) = tokio::sync::watch::channel(false);
                 let sub_cancel = sessions.register_subagent_cancel(&req.id);
+                struct ReviewTaskGuard {
+                    sessions: std::sync::Arc<entropy::SessionManager>,
+                    req_id: String,
+                    chat_id: String,
+                    label: String,
+                    tx: Option<mpsc::UnboundedSender<TuiEvent>>,
+                }
+                impl Drop for ReviewTaskGuard {
+                    fn drop(&mut self) {
+                        self.sessions.unregister_subagent_cancel(&self.req_id);
+                        if let Some(tx) = self.tx.take() {
+                            let _ = tx.send(TuiEvent::ReviewFinished {
+                                chat_id: self.chat_id.clone(),
+                                label: self.label.clone(),
+                                result: Err("internal error: review task panicked".into()),
+                            });
+                        }
+                    }
+                }
+                let mut guard = ReviewTaskGuard {
+                    sessions: sessions.clone(),
+                    req_id: req.id.clone(),
+                    chat_id: chat_id.clone(),
+                    label: label.clone(),
+                    tx: Some(tx.clone()),
+                };
                 let observer = crate::state::TuiSubagentObserver { tx: tx.clone() };
                 let persistence = entropy::SubagentPersistence { store, project_id };
                 let folders = vec![entropy::WorkspaceFolder {
@@ -1315,7 +1341,8 @@ pub(crate) fn dispatch_action(
                     lsp,
                 )
                 .await;
-                sessions.unregister_subagent_cancel(&req.id);
+                guard.tx = None;
+                drop(guard);
                 let result = if let Some(err) = output.strip_prefix("Sub-agent error:") {
                     Err(err.trim().to_string())
                 } else {
@@ -1490,6 +1517,30 @@ pub(crate) fn dispatch_action(
             let seq = state.compact_seq;
             let tx = tx.clone();
             tokio::spawn(async move {
+                struct CompactTaskGuard {
+                    sessions: std::sync::Arc<entropy::SessionManager>,
+                    seq: u64,
+                    chat_id: String,
+                    tx: Option<mpsc::UnboundedSender<TuiEvent>>,
+                }
+                impl Drop for CompactTaskGuard {
+                    fn drop(&mut self) {
+                        if let Some(tx) = self.tx.take() {
+                            self.sessions.end_turn(&self.chat_id);
+                            let _ = tx.send(TuiEvent::CompactFinished {
+                                seq: self.seq,
+                                chat_id: self.chat_id.clone(),
+                                result: Err("internal error: compaction task panicked".into()),
+                            });
+                        }
+                    }
+                }
+                let mut guard = CompactTaskGuard {
+                    sessions: sessions.clone(),
+                    seq,
+                    chat_id: chat_id.clone(),
+                    tx: Some(tx.clone()),
+                };
                 let res = tokio::select! {
                     r = compact_chat_with_focus(&store, &endpoint, &mut chat, 4, focus.as_deref()) => {
                         r.map_err(|e| format!("{e:#}"))
@@ -1497,6 +1548,7 @@ pub(crate) fn dispatch_action(
                     _ = stopped.wait_for(|s| *s) => Err("Compaction cancelled.".into()),
                 };
                 sessions.end_turn(&chat_id);
+                guard.tx = None;
                 let _ = tx.send(TuiEvent::CompactFinished {
                     seq,
                     chat_id,
@@ -1523,7 +1575,11 @@ pub(crate) fn dispatch_action(
             };
             state.mcp_seq = state.mcp_seq.wrapping_add(1);
             let mcp_seq = state.mcp_seq;
-            let all_mcp = state.config.mcp.clone();
+            let all_mcp = crate::filter_allowed_mcp_servers(
+                &state.config.mcp,
+                state.capabilities,
+                state.sandbox,
+            );
             let root = state.workspace_root.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -1565,7 +1621,11 @@ pub(crate) fn dispatch_action(
         CommandAction::McpReconnect => {
             state.mcp_seq = state.mcp_seq.wrapping_add(1);
             let mcp_seq = state.mcp_seq;
-            let all_mcp = state.config.mcp.clone();
+            let all_mcp = crate::filter_allowed_mcp_servers(
+                &state.config.mcp,
+                state.capabilities,
+                state.sandbox,
+            );
             let root = state.workspace_root.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -1583,7 +1643,11 @@ pub(crate) fn dispatch_action(
             if reconnect_mcp {
                 state.mcp_seq = state.mcp_seq.wrapping_add(1);
                 let mcp_seq = state.mcp_seq;
-                let all_mcp = state.config.mcp.clone();
+                let all_mcp = crate::filter_allowed_mcp_servers(
+                    &state.config.mcp,
+                    state.capabilities,
+                    state.sandbox,
+                );
                 let root = state.workspace_root.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {

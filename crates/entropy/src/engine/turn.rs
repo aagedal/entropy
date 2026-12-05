@@ -24,6 +24,18 @@ use super::{
     is_short_intent_without_action, offered_tool_names,
 };
 
+fn extract_subagent_apply_patch_path(raw_args: &str) -> Option<String> {
+    serde_json::from_str::<Value>(raw_args)
+        .ok()
+        .and_then(|v| {
+            v.get("apply_patch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
 /// Returns true when a tool call is purely read-only and never requires interactive approval,
 /// making it safe to execute concurrently alongside other read-only calls in the same batch.
 fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
@@ -33,10 +45,11 @@ fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
         return false;
     }
     if call.name == "subagent" {
-        return cfg
-            .subagents
-            .as_ref()
-            .is_some_and(|sub| !sub.prefers_sequential())
+        return extract_subagent_apply_patch_path(&call.arguments).is_none()
+            && cfg
+                .subagents
+                .as_ref()
+                .is_some_and(|sub| !sub.prefers_sequential())
             && SubagentMode::from_args(&call.arguments).is_readonly();
     }
     if matches!(call.name.as_str(), "read" | "glob" | "grep" | "lsp") {
@@ -58,6 +71,7 @@ fn is_parallel_isolated_subagent_call(call: &ToolCall, cfg: &TurnConfig) -> bool
         return false;
     }
     call.name == "subagent"
+        && extract_subagent_apply_patch_path(&call.arguments).is_none()
         && cfg
             .subagents
             .as_ref()
@@ -84,10 +98,6 @@ impl PendingBackgroundCompaction {
             plan: Some(plan),
             handle: Some(handle),
         }
-    }
-
-    fn is_finished(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| h.is_finished())
     }
 
     fn plan_split_index(&self) -> Option<usize> {
@@ -125,6 +135,7 @@ pub async fn run_turn(
     mut follow_up_rx: mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
     let mut tools = cfg.workspace.definitions();
+    tools.push(super::tasks_tool_definition());
     if let Some(sub) = &cfg.subagents {
         tools.push(sub.tool_definition());
     }
@@ -138,6 +149,7 @@ pub async fn run_turn(
         .with_compaction_buffer(cfg.compaction.buffer.as_deref());
     let bg_compact_enabled = cfg.compaction.background_enabled();
     let mut bg_compact: Option<PendingBackgroundCompaction> = None;
+    let mut bg_compact_backoff_until_step: usize = 0;
     let inline_cap = inline_output_cap(cfg.endpoint.context_window);
     let mut last_reported_prompt_tokens: Option<u64> = None;
     let mut calibrator = TokenCalibrator::default();
@@ -292,15 +304,16 @@ pub async fn run_turn(
         drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
 
         // Build active request history and apply Stage 1 KV-cache-friendly pruning epochs FIRST
-        // using the same TokenCalibrator as Stage 2 so compaction never bypasses pruning.
+        // using the same TokenCalibrator + observed prompt tokens as Stage 2 so compaction never bypasses pruning.
         let mut active = context::active_messages_for_wire(chat, wire);
-        let (prune_report, mut raw_sent_est) = context::apply_pruning_epoch_with_calibrator(
+        let (prune_report, mut raw_sent_est) = context::apply_pruning_epoch_with_observed(
             &system,
             &mut active,
             &tools,
             &budget,
             &mut chat.prune_state,
             Some(&calibrator),
+            last_reported_prompt_tokens,
         );
         if prune_report.epoch_triggered {
             // A fresh pruning epoch shrank the outgoing prompt; discard the stale pre-prune server total
@@ -320,7 +333,7 @@ pub async fn run_turn(
             );
         }
 
-        // Stage 2: first discard any obsolete background compaction, then splice a completed one.
+        // Stage 2: discard any obsolete background compaction, and log/back off if a finished one failed.
         if bg_compact
             .as_ref()
             .and_then(PendingBackgroundCompaction::plan_split_index)
@@ -334,51 +347,8 @@ pub async fn run_turn(
         let mut est_now = calibrator.adjust(raw_sent_est);
         let mut effective_used = last_reported_prompt_tokens.map_or(est_now, |r| r.max(est_now));
 
-        if bg_compact
-            .as_ref()
-            .is_some_and(PendingBackgroundCompaction::is_finished)
-            && let Some((plan, handle)) = bg_compact.take().and_then(PendingBackgroundCompaction::into_parts)
-            && let Ok(Ok(summary)) = handle.await
-            && plan.split_index <= chat.messages.len()
-            && chat
-                .compaction
-                .as_ref()
-                .is_none_or(|c| c.before_index < plan.split_index)
-        {
-            let before_used = effective_used;
-            chat.set_compaction_with_files(
-                plan.split_index,
-                summary,
-                plan.read_files,
-                plan.modified_files,
-            );
-            cfg.workspace.clear_read_cache();
-            if !sessions.is_deleted(&chat.id) {
-                cfg.store.save(chat)?;
-            }
-            active = context::active_messages_for_wire(chat, wire);
-            let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
-                &system,
-                &mut active,
-                &tools,
-                &budget,
-                &mut chat.prune_state,
-                Some(&calibrator),
-            );
-            raw_sent_est = post_compact_raw;
-            est_now = calibrator.adjust(raw_sent_est);
-            effective_used = est_now;
-            sink.emit(HarnessEvent::Notice {
-                chat: chat.id.clone(),
-                text: format!(
-                    "Applied background compaction (~{}k → ~{}k tokens).",
-                    before_used.div_ceil(1_000),
-                    est_now.div_ceil(1_000)
-                ),
-            });
-        }
-
-        // Only block for Stage 2 auto-compaction if context STILL crosses the hard threshold.
+        // Only splice a finished background compaction once context actually crosses the hard
+        // `compact_threshold()` so cloud prompt caches are not invalidated prematurely.
         if effective_used >= budget.compact_threshold() {
             if bg_compact
                 .as_ref()
@@ -391,7 +361,19 @@ pub async fn run_turn(
                     bg_compact.take().and_then(PendingBackgroundCompaction::into_parts)
             {
                 let bg_res = tokio::select! {
-                    r = &mut handle => r.ok().and_then(Result::ok),
+                    r = &mut handle => match r {
+                        Ok(Ok(summary)) => Some(summary),
+                        Ok(Err(err)) => {
+                            tracing::warn!(chat = %chat.id, error = %err, "background compaction failed; falling back");
+                            bg_compact_backoff_until_step = step.saturating_add(3);
+                            None
+                        }
+                        Err(err) => {
+                            tracing::warn!(chat = %chat.id, error = %err, "background compaction task failed");
+                            bg_compact_backoff_until_step = step.saturating_add(3);
+                            None
+                        }
+                    },
                     _ = stopped.wait_for(|s| *s) => {
                         handle.abort();
                         return Ok(());
@@ -490,6 +472,7 @@ pub async fn run_turn(
             }
         } else if bg_compact_enabled
             && bg_compact.is_none()
+            && step >= bg_compact_backoff_until_step
             && !crate::models::is_local_url(&cfg.endpoint.completions_url)
             && effective_used >= budget.background_compact_threshold()
             && let Some(plan) = context::plan_compaction_for_budget(
@@ -535,7 +518,7 @@ pub async fn run_turn(
         };
 
         let llm_started = Instant::now();
-        let reply = {
+        let mut reply = {
             let mut overflow_pruned = false;
             let mut overflow_compacted = false;
             loop {
@@ -719,7 +702,11 @@ pub async fn run_turn(
             ) && (reply.reasoning_signature.as_deref().is_some_and(|s| !s.is_empty())
                 || !reply.reasoning_blocks.is_empty()))
                 || (wire == crate::WireProtocol::OpenAiCompletions && !reply.calls.is_empty());
-            let stripped_reasoning_est = if reply.reasoning.is_empty() || keeps_reasoning {
+            let stripped_reasoning_est = if keeps_reasoning {
+                0
+            } else if reply.reasoning_tokens > 0 {
+                reply.reasoning_tokens
+            } else if reply.reasoning.is_empty() {
                 0
             } else {
                 (reply.reasoning.len() as u64).div_ceil(4)
@@ -769,6 +756,10 @@ pub async fn run_turn(
             message["reasoning_signature_wire"] = json!(wire_tag);
         }
         if !reply.calls.is_empty() {
+            // Ensure tool_call IDs are globally unique across `chat.messages` so local servers
+            // that reset IDs (`call_0`, `0`, `1`) per turn never collide in `PruneState` or
+            // rewrite earlier turns' pruned stubs.
+            ensure_unique_call_ids_in_chat(chat, &mut reply.calls);
             message["tool_calls"] = json!(
                 reply
                     .calls
@@ -909,7 +900,10 @@ pub async fn run_turn(
                         // Temper reasoning on the single recovery step so the model does not
                         // exhaust the next token budget inside thinking again.
                         next_step_effort_override = Some(match wire {
-                            crate::WireProtocol::GoogleGenAi => crate::models::ReasoningEffort::Low,
+                            crate::WireProtocol::GoogleGenAi
+                            | crate::WireProtocol::OpenAiResponses => {
+                                crate::models::ReasoningEffort::Low
+                            }
                             _ => crate::models::ReasoningEffort::Off,
                         });
                         build_cut_thought_recovery_prompt(&reply.reasoning)
@@ -984,13 +978,15 @@ pub async fn run_turn(
                 )?;
                 continue;
             }
-            if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)? > 0 {
+            let can_continue_for_queued = next_step < effective_max_steps
+                || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS;
+            if can_continue_for_queued
+                && drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)? > 0
+            {
                 truncation_recovered = false;
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
-                if next_step >= effective_max_steps
-                    && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
-                {
+                if next_step >= effective_max_steps {
                     effective_max_steps = effective_max_steps.saturating_add(1);
                     follow_up_extensions += 1;
                 }
@@ -1010,15 +1006,19 @@ pub async fn run_turn(
             // Atomically check for steer/follow-up messages that arrived during PostTurn or right
             // before exit; if none arrived, close both channels under the session lock so no
             // concurrent `steer()` / `follow_up()` can return `true` and be silently dropped.
-            let late_messages = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
+            let late_messages = if next_step < effective_max_steps
+                || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
+            {
+                sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx)
+            } else {
+                Vec::new()
+            };
             if !late_messages.is_empty() {
                 append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)?;
                 truncation_recovered = false;
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
-                if next_step >= effective_max_steps
-                    && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
-                {
+                if next_step >= effective_max_steps {
                     effective_max_steps = effective_max_steps.saturating_add(1);
                     follow_up_extensions += 1;
                 }
@@ -1068,6 +1068,7 @@ pub async fn run_turn(
         let post_reply_used = last_reported_prompt_tokens.unwrap_or(est_now);
         if bg_compact_enabled
             && bg_compact.is_none()
+            && step >= bg_compact_backoff_until_step
             && !crate::models::is_local_url(&cfg.endpoint.completions_url)
             && post_reply_used >= budget.background_compact_threshold()
             && let Some(plan) = context::plan_compaction_for_budget(
@@ -1106,31 +1107,44 @@ pub async fn run_turn(
             }
             if !pending_steers.is_empty() {
                 // Flush post-edit hooks / checks for any edits already applied before steering.
+                let mut steer_diag = String::new();
                 if !pending_edited_paths.is_empty() && !*stopped.borrow() {
                     if let Some(hooks) = &cfg.hooks
                         && hooks.has_event(HookEvent::PostEdit)
                     {
-                        let _ = hooks
+                        if let Some(diag) = hooks
                             .run_post_edit("edit", &pending_edited_paths, stopped.clone())
-                            .await;
+                            .await
+                        {
+                            steer_diag.push_str(&diag);
+                        }
                         cfg.workspace
                             .refresh_tracked_paths_async(&pending_edited_paths)
                             .await;
                     }
-                    let _ = cfg
+                    if let Some(diag) = cfg
                         .workspace
                         .run_post_edit_check_batch(&pending_edited_paths, stopped.clone())
-                        .await;
+                        .await
+                    {
+                        steer_diag.push_str(&diag);
+                    }
                     pending_edited_paths.clear();
                 }
                 let skipped_count = total_calls - idx;
                 let skipped_msgs: Vec<Value> = reply.calls[idx..]
                     .iter()
-                    .map(|skipped_call| {
+                    .enumerate()
+                    .map(|(offset, skipped_call)| {
+                        let content = if offset == 0 && !steer_diag.is_empty() {
+                            format!("{SKIPPED_STEERED}{steer_diag}")
+                        } else {
+                            SKIPPED_STEERED.to_string()
+                        };
                         json!({
                             "role": "tool",
                             "tool_call_id": skipped_call.id,
-                            "content": SKIPPED_STEERED
+                            "content": content
                         })
                     })
                     .collect();
@@ -1232,18 +1246,21 @@ pub async fn run_turn(
                         }
                     }
                     let chat_id = chat.id.clone();
+                    let sem = Arc::new(tokio::sync::Semaphore::new(sub.max_concurrency().max(1)));
                     let futs = slice.iter().zip(auth_results).map(|(call, auth)| {
                         let chat_id = chat_id.clone();
                         let stopped = stopped.clone();
                         let sub = sub.clone();
+                        let sem = sem.clone();
                         async move {
                             match auth {
                                 Ok(()) => {
+                                    let _permit = sem.acquire_owned().await.ok();
                                     if *stopped.borrow() {
                                         NOT_RUN.to_string()
                                     } else {
                                         let raw = sub.run(chat_id, call.clone(), stopped).await;
-                                        offload_if_large(&raw, &call.id, inline_cap)
+                                        crate::tools::offload_if_large_async(raw, call.id.clone(), inline_cap).await
                                     }
                                 }
                                 Err(msg) => msg,
@@ -1319,6 +1336,35 @@ pub async fn run_turn(
                     text: format!("Hook blocked `{}`: {reason}", call.name),
                 });
                 format!("Error: Blocked by hook ({reason})")
+            } else if call.name == "tasks" {
+                executed = true;
+                super::run_tasks_tool(chat, &call.arguments, sink.as_ref())
+            } else if call.name == "subagent"
+                && let Some(raw_patch) = extract_subagent_apply_patch_path(&call.arguments)
+            {
+                if !cfg.workspace.allows_edits() {
+                    "Error: applying worktree patches is disabled in read-only / Plan mode.".into()
+                } else {
+                    let needs_approval = cfg.approvals == ApprovalPolicy::Everything;
+                    match authorize_call(
+                        sessions,
+                        sink.as_ref(),
+                        &cfg,
+                        &chat.id,
+                        call,
+                        Some(needs_approval),
+                        &mut stopped,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            executed = true;
+                            apply_subagent_worktree_patch(&cfg, chat, &raw_patch, stopped.clone())
+                                .await
+                        }
+                        Err(msg) => msg,
+                    }
+                }
             } else if call.name == "subagent"
                 && let Some(sub) = &cfg.subagents
             {
@@ -1508,6 +1554,38 @@ pub async fn run_turn(
     )
 }
 
+fn ensure_unique_call_ids_in_chat(chat: &Chat, calls: &mut [ToolCall]) {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TURN_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let mut existing: HashSet<String> = HashSet::new();
+    for msg in &chat.messages {
+        if let Some(id) = msg["tool_call_id"].as_str().filter(|s| !s.is_empty()) {
+            existing.insert(id.to_string());
+        }
+        if let Some(arr) = msg["tool_calls"].as_array() {
+            for c in arr {
+                if let Some(id) = c["id"].as_str().filter(|s| !s.is_empty()) {
+                    existing.insert(id.to_string());
+                }
+            }
+        }
+    }
+    for call in calls.iter_mut() {
+        if call.id.is_empty() || !existing.insert(call.id.clone()) {
+            loop {
+                let seq = TURN_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
+                let candidate = format!("call_u{seq}");
+                if existing.insert(candidate.clone()) {
+                    call.id = candidate;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn build_cut_thought_recovery_prompt(reasoning: &str) -> String {
     let trimmed = reasoning.trim();
     if trimmed.is_empty() {
@@ -1673,6 +1751,58 @@ fn drain_messages(
         append_batch_and_save(sessions, sink, store, chat, batch)?;
     }
     Ok(count)
+}
+
+async fn apply_subagent_worktree_patch(
+    cfg: &TurnConfig,
+    chat: &Chat,
+    raw_patch: &str,
+    cancel: watch::Receiver<bool>,
+) -> String {
+    let candidate = std::path::PathBuf::from(raw_patch);
+    let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+    let is_session_patch = crate::subagent::is_worktree_patch_file(&canon)
+        && (crate::tools::is_offloaded_output_file(&canon)
+            || crate::subagent::list_worktree_patches(&cfg.store, &chat.project, &chat.id)
+                .iter()
+                .any(|p| {
+                    std::fs::canonicalize(&p.patch_path).unwrap_or_else(|_| p.patch_path.clone())
+                        == canon
+                }));
+    if !is_session_patch {
+        return format!(
+            "Error: `{raw_patch}` is not a verified worktree patch from this session."
+        );
+    }
+    let patch_text = match tokio::fs::read_to_string(&canon).await {
+        Ok(s) => s,
+        Err(e) => return format!("Error: couldn't read patch `{raw_patch}`: {e}"),
+    };
+    let touched = crate::subagent::extract_patch_touched_files(&patch_text);
+    for rel in &touched {
+        cfg.workspace.record_checkpoint_before_write(rel);
+    }
+    match crate::git::apply_patch_file_with_options(cfg.workspace.main(), &canon, true).await {
+        Ok(msg) => {
+            if !touched.is_empty() {
+                cfg.workspace.refresh_tracked_paths_async(&touched).await;
+            }
+            let mut out = format!("Applied worktree patch `{}` ({msg}).", canon.display());
+            if !touched.is_empty() {
+                out.push_str(&format!("\nTouched files: {}", touched.join(", ")));
+            }
+            if !*cancel.borrow()
+                && let Some(diag) = cfg
+                    .workspace
+                    .run_post_edit_check_batch(&touched, cancel)
+                    .await
+            {
+                out.push_str(&diag);
+            }
+            out
+        }
+        Err(e) => format!("Error applying worktree patch `{}`: {e:#}", canon.display()),
+    }
 }
 
 fn append_and_save(

@@ -322,6 +322,8 @@ fn escape_control_chars_in_json_strings(s: &str) -> String {
                 out.push_str("\\r");
             } else if ch == '\t' {
                 out.push_str("\\t");
+            } else if (ch as u32) < 0x20 {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
             } else {
                 out.push(ch);
             }
@@ -439,12 +441,25 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
     const OPEN: &str = "<tool_call>";
     const CLOSE: &str = "</tool_call>";
 
+    let fenced_ranges = find_markdown_fence_ranges(content);
+    let in_fenced_code = |byte_pos: usize| -> bool {
+        fenced_ranges
+            .iter()
+            .any(|&(s, e)| byte_pos >= s && byte_pos < e)
+    };
+
     let mut calls = Vec::new();
     let mut cleaned = String::with_capacity(content.len());
     let mut cursor = 0usize;
 
     while let Some(rel_start) = content[cursor..].find(OPEN) {
         let start = cursor + rel_start;
+        if in_fenced_code(start) {
+            let body_start = start + OPEN.len();
+            cleaned.push_str(&content[cursor..body_start]);
+            cursor = body_start;
+            continue;
+        }
         let body_start = start + OPEN.len();
         let Some(rel_end) = content[body_start..].find(CLOSE) else {
             break;
@@ -517,4 +532,42 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
     }
     cleaned.push_str(&content[cursor..]);
     (cleaned.trim().to_string(), calls)
+}
+
+/// Returns `(start_byte, end_byte)` spans of fenced markdown code blocks (` ``` ` / `~~~`)
+/// so quoted tool-call examples in documentation or reviews are never executed as live tool calls.
+fn find_markdown_fence_ranges(content: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut fence_start: Option<(usize, char, usize)> = None;
+    let mut offset = 0usize;
+    for raw_line in content.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let trimmed = raw_line.trim_start();
+        let first_char = trimmed.chars().next();
+        if matches!(first_char, Some('`' | '~')) {
+            let ch = first_char.unwrap();
+            let count = trimmed.chars().take_while(|&c| c == ch).count();
+            if count >= 3 {
+                match fence_start {
+                    None => {
+                        fence_start = Some((offset, ch, count));
+                    }
+                    Some((start, open_ch, open_count))
+                        if open_ch == ch
+                            && count >= open_count
+                            && trimmed[count..].trim().is_empty() =>
+                    {
+                        ranges.push((start, offset + line_len));
+                        fence_start = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        offset += line_len;
+    }
+    if let Some((start, _, _)) = fence_start {
+        ranges.push((start, content.len()));
+    }
+    ranges
 }

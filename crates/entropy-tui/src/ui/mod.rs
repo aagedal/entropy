@@ -93,6 +93,7 @@ const NOTICE_BG: Color = Color::Rgb(24, 31, 42);      // Subtle blue-slate info 
 pub fn draw(frame: &mut Frame, state: &AppState) {
     let area = frame.area();
     let subagent_pill_height = if state.subagent_order.is_empty() { 0 } else { 1 };
+    let tasks_strip_height = if state.chat.tasks.is_empty() { 0 } else { 1 };
     let approval_height = match &state.pending_approval {
         Some(p) if !p.diff_preview.is_empty() => {
             let max_diff = area.height.saturating_sub(12).min(10) as usize;
@@ -114,6 +115,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
             Constraint::Length(1),                    // Top status bar
             Constraint::Min(3),                       // Chat transcript viewport
             Constraint::Length(subagent_pill_height), // Compact sub-agent status pill (0 when none)
+            Constraint::Length(tasks_strip_height),   // Compact task checklist bar (0 when none)
             Constraint::Length(approval_height),      // Inline approval bar (0 when none)
             Constraint::Length(queued_height),        // Queued prompt strip while connecting (0 when none)
             Constraint::Length(attach_height),        // Pending image chips (0 when none)
@@ -127,31 +129,93 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if !state.subagent_order.is_empty() {
         draw_subagent_pill(frame, chunks[2], state);
     }
+    if !state.chat.tasks.is_empty() {
+        draw_tasks_strip(frame, chunks[3], state);
+    }
     if let Some(pending) = &state.pending_approval {
-        draw_approval_bar(frame, chunks[3], pending);
+        draw_approval_bar(frame, chunks[4], pending);
     }
     if state.queued_prompt.is_some() {
-        draw_queued_prompt_strip(frame, chunks[4], state);
+        draw_queued_prompt_strip(frame, chunks[5], state);
     }
     if !state.pending_images.is_empty() {
-        draw_attachments_strip(frame, chunks[5], state);
+        draw_attachments_strip(frame, chunks[6], state);
     }
-    draw_composer(frame, chunks[6], state, composer_layout, composer_inner_w);
-    draw_footer(frame, chunks[7], state);
+    draw_composer(frame, chunks[7], state, composer_layout, composer_inner_w);
+    draw_footer(frame, chunks[8], state);
 
     let suggestions = state.slash_suggestions();
     if !suggestions.is_empty() {
-        draw_slash_popup(frame, area, chunks[6], &suggestions, state.slash_selected);
+        draw_slash_popup(frame, area, chunks[7], &suggestions, state.slash_selected);
     } else {
         let at_items = state.at_suggestions();
         if !at_items.is_empty() {
-            draw_at_popup(frame, area, chunks[6], &at_items, state.at_selected);
+            draw_at_popup(frame, area, chunks[7], &at_items, state.at_selected);
         }
     }
 
     if let Some(overlay) = &state.overlay {
         draw_overlay(frame, area, state, overlay);
     }
+}
+
+fn draw_tasks_strip(frame: &mut Frame, area: Rect, state: &AppState) {
+    let tasks = &state.chat.tasks;
+    if tasks.is_empty() {
+        return;
+    }
+    let done = tasks
+        .iter()
+        .filter(|t| t.status == entropy::TaskStatus::Done)
+        .count();
+    let total = tasks.len();
+    let all_done = done == total;
+    let active = tasks
+        .iter()
+        .find(|t| t.status == entropy::TaskStatus::InProgress)
+        .or_else(|| {
+            tasks
+                .iter()
+                .find(|t| t.status == entropy::TaskStatus::Blocked)
+        })
+        .or_else(|| {
+            tasks
+                .iter()
+                .find(|t| t.status == entropy::TaskStatus::Pending)
+        });
+    let badge_bg = if all_done { OK } else { ACCENT_ALT };
+    let badge_label = format!(" Tasks {done}/{total} ");
+    let mut spans = vec![
+        Span::raw(" "),
+        Span::styled(
+            badge_label,
+            Style::default()
+                .fg(Color::Black)
+                .bg(badge_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    let max_title = area.width.saturating_sub(34) as usize;
+    if let Some(item) = active {
+        let prefix = match item.status {
+            entropy::TaskStatus::InProgress => " ▸ ",
+            entropy::TaskStatus::Blocked => " ! ",
+            _ => " · ",
+        };
+        let fg = if item.status == entropy::TaskStatus::Blocked {
+            WARN
+        } else {
+            BOT_FG
+        };
+        spans.push(Span::styled(
+            format!("{prefix}{}", truncate_inline(&item.title, max_title.max(12))),
+            Style::default().fg(fg),
+        ));
+    } else if all_done {
+        spans.push(Span::styled(" ✓ All tasks complete", Style::default().fg(OK)));
+    }
+    spans.push(Span::styled(" · /tasks", Style::default().fg(MUTED)));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn draw_queued_prompt_strip(frame: &mut Frame, area: Rect, state: &AppState) {

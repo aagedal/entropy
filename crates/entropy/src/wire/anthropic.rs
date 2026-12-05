@@ -265,8 +265,11 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                 }
                 if let Some(calls) = msg["tool_calls"].as_array() {
                     for call in calls {
+                        let name = call["function"]["name"].as_str().unwrap_or("").trim();
+                        if name.is_empty() {
+                            continue;
+                        }
                         let id = sanitize_id(call["id"].as_str().unwrap_or("call_0"));
-                        let name = call["function"]["name"].as_str().unwrap_or("tool");
                         let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
                         let input: Value = serde_json::from_str(raw_args)
                             .ok()
@@ -288,7 +291,13 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                 let tool_use_id = sanitize_id(msg["tool_call_id"].as_str().unwrap_or("call_0"));
                 let (content_val, is_error) = if msg["content"].is_array() {
                     let blocks = content_to_anthropic_user_blocks(&msg["content"]);
-                    (Value::Array(blocks), false)
+                    let has_err = blocks.iter().any(|b| {
+                        b["type"].as_str() == Some("text")
+                            && b["text"]
+                                .as_str()
+                                .is_some_and(|t| t.trim_start().starts_with("Error:"))
+                    });
+                    (Value::Array(blocks), has_err)
                 } else {
                     let text = msg["content"].as_str().unwrap_or("");
                     (Value::String(text.to_string()), text.trim_start().starts_with("Error:"))
@@ -322,7 +331,26 @@ fn push_merged_anthropic_message(out: &mut Vec<Value>, role: &str, blocks: Vec<V
         && last["role"].as_str() == Some(role)
         && let Some(existing) = last["content"].as_array_mut()
     {
-        existing.extend(blocks);
+        if role == "assistant" {
+            // Anthropic requires `thinking` / `redacted_thinking` blocks to precede `text` / `tool_use`
+            // blocks within a single assistant message; keep thinking blocks grouped at the front.
+            let is_thinking = |b: &Value| {
+                matches!(
+                    b["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                )
+            };
+            let has_new_thinking = blocks.iter().any(is_thinking);
+            existing.extend(blocks);
+            if has_new_thinking {
+                let (mut thinking_blocks, other_blocks): (Vec<Value>, Vec<Value>) =
+                    existing.drain(..).partition(is_thinking);
+                thinking_blocks.extend(other_blocks);
+                *existing = thinking_blocks;
+            }
+        } else {
+            existing.extend(blocks);
+        }
         return;
     }
     out.push(json!({ "role": role, "content": blocks }));
@@ -335,15 +363,17 @@ fn content_to_anthropic_user_blocks(content: &Value) -> Vec<Value> {
             let mut blocks = Vec::new();
             for part in parts {
                 match part["type"].as_str().unwrap_or("") {
-                    "text" => {
+                    "text" | "input_text" => {
                         if let Some(t) = part["text"].as_str()
                             && !t.is_empty()
                         {
                             blocks.push(json!({ "type": "text", "text": t }));
                         }
                     }
-                    "image_url" => {
-                        if let Some(url) = part["image_url"]["url"].as_str()
+                    "image_url" | "input_image" => {
+                        if let Some(url) = part["image_url"]["url"]
+                            .as_str()
+                            .or_else(|| part["image_url"].as_str())
                             && let Some((media_type, data)) = parse_data_image_url(url)
                         {
                             blocks.push(json!({
@@ -422,10 +452,16 @@ pub fn consume_anthropic_sse(
                 match block["type"].as_str().unwrap_or("") {
                     "tool_use" => {
                         let call_idx = calls.len();
+                        let initial_args = block
+                            .get("input")
+                            .and_then(Value::as_object)
+                            .filter(|m| !m.is_empty())
+                            .map(|_| block["input"].to_string())
+                            .unwrap_or_default();
                         calls.push(ToolCall {
                             id: block["id"].as_str().unwrap_or("").to_string(),
                             name: block["name"].as_str().unwrap_or("").to_string(),
-                            arguments: String::new(),
+                            arguments: initial_args,
                         });
                         state.block_to_call.insert(idx, call_idx);
                     }
@@ -529,15 +565,42 @@ pub fn consume_anthropic_sse(
                 {
                     reply.stop_reason = Some(StopReason::from_anthropic_stop_reason(reason));
                 }
-                if let Some(out) = value["usage"]["output_tokens"].as_u64() {
-                    state.output_tokens = out;
-                    update_usage_with_cache(
-                        reply,
-                        state.input_tokens,
-                        state.output_tokens,
-                        state.cached_tokens,
-                        state.cache_write_tokens,
-                    );
+                if let Some(usage) = value["usage"].as_object() {
+                    let mut updated = false;
+                    if let Some(out) = usage.get("output_tokens").and_then(Value::as_u64) {
+                        state.output_tokens = out;
+                        updated = true;
+                    }
+                    let has_input_update = usage.contains_key("input_tokens")
+                        || usage.contains_key("cache_read_input_tokens")
+                        || usage.contains_key("cache_creation_input_tokens");
+                    if has_input_update {
+                        let base = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        let cache_read = usage
+                            .get("cache_read_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(state.cached_tokens);
+                        let cache_create = usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(state.cache_write_tokens);
+                        let sum = base.saturating_add(cache_read).saturating_add(cache_create);
+                        if sum > 0 {
+                            state.input_tokens = sum;
+                            state.cached_tokens = cache_read;
+                            state.cache_write_tokens = cache_create;
+                            updated = true;
+                        }
+                    }
+                    if updated {
+                        update_usage_with_cache(
+                            reply,
+                            state.input_tokens,
+                            state.output_tokens,
+                            state.cached_tokens,
+                            state.cache_write_tokens,
+                        );
+                    }
                 }
             }
             _ => {}

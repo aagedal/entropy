@@ -79,6 +79,69 @@ pub struct Compaction {
     pub modified_files: Vec<String>,
 }
 
+/// Status of one item in a session's shared task checklist.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    #[default]
+    #[serde(alias = "todo", alias = "open")]
+    Pending,
+    #[serde(alias = "active", alias = "working")]
+    InProgress,
+    #[serde(alias = "completed", alias = "complete")]
+    Done,
+    #[serde(alias = "failed", alias = "stuck")]
+    Blocked,
+}
+
+impl TaskStatus {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Pending => "[ ]",
+            Self::InProgress => "[>]",
+            Self::Done => "[x]",
+            Self::Blocked => "[!]",
+        }
+    }
+
+    pub fn acp_status(self) -> &'static str {
+        match self {
+            Self::Done => "completed",
+            Self::InProgress => "in_progress",
+            Self::Pending | Self::Blocked => "pending",
+        }
+    }
+}
+
+/// One step in a chat's structured task checklist (shared between agent & user and preserved
+/// across conversation compaction).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskItem {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub status: TaskStatus,
+}
+
+/// Formats a task checklist compactly for tool receipts, compaction summaries, and `/tasks`.
+pub fn format_task_list(tasks: &[TaskItem]) -> String {
+    if tasks.is_empty() {
+        return "No active tasks.".into();
+    }
+    let done = tasks.iter().filter(|t| t.status == TaskStatus::Done).count();
+    let mut out = format!("Tasks ({done}/{} done):\n", tasks.len());
+    for (idx, item) in tasks.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. {} {}\n",
+            idx + 1,
+            item.status.symbol(),
+            item.title
+        ));
+    }
+    out.trim_end().to_string()
+}
+
 /// Metadata linking a persisted sub-agent transcript back to its parent chat and tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentMeta {
@@ -128,6 +191,9 @@ pub struct Chat {
     /// When set, this chat is a persisted read-only sub-agent transcript linked to a parent chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent: Option<SubagentMeta>,
+    /// Shared task checklist tracked via the `tasks` tool (persisted & preserved across compaction).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<TaskItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -562,6 +628,7 @@ impl Chat {
             parent_id: None,
             forked_at: None,
             subagent: None,
+            tasks: Vec::new(),
         }
     }
 
@@ -611,6 +678,7 @@ impl Chat {
         }
         forked.prune_state = self.prune_state.clone();
         forked.prune_state.retain_existing_calls(&forked.messages);
+        forked.tasks = self.tasks.clone();
         if self.title != "New chat" {
             forked.title = format!("{} (branch)", self.title.trim_end_matches(" (branch)"));
         }

@@ -132,7 +132,9 @@ impl EphemeralWorktree {
         if !top.status.success() {
             bail!("`worktree` sub-agent requires a Git repository with at least one commit.");
         }
-        let repo_root = PathBuf::from(String::from_utf8_lossy(&top.stdout).trim());
+        let repo_root = PathBuf::from(
+            String::from_utf8_lossy(&top.stdout).trim_end_matches(['\r', '\n']),
+        );
         let head = run_cmd(
             "git",
             &["rev-parse", "--verify", "HEAD"],
@@ -176,12 +178,16 @@ impl EphemeralWorktree {
         let out = match out {
             Ok(o) if o.status.success() => o,
             Ok(o) => {
-                let _ = std::fs::remove_dir_all(&path);
+                let rr = repo_root.clone();
+                let p = path.clone();
+                let _ = tokio::task::spawn_blocking(move || cleanup_worktree_sync(&rr, &p)).await;
                 let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
                 bail!("failed to create isolated git worktree: {stderr}");
             }
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&path);
+                let rr = repo_root.clone();
+                let p = path.clone();
+                let _ = tokio::task::spawn_blocking(move || cleanup_worktree_sync(&rr, &p)).await;
                 return Err(e);
             }
         };
@@ -644,20 +650,96 @@ async fn run_cmd(
     cwd: &Path,
     timeout: Duration,
 ) -> anyhow::Result<std::process::Output> {
-    let child = Command::new(program)
-        .args(args)
+    use tokio::io::AsyncReadExt as _;
+    const MAX_GIT_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("starting `{program}`"))?;
-    tokio::time::timeout(timeout, child.wait_with_output())
+
+    #[cfg(unix)]
+    struct ProcessGroupKillGuard(Option<u32>);
+    #[cfg(unix)]
+    impl Drop for ProcessGroupKillGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take()
+                && pid > 0
+            {
+                // SAFETY: `pid` is the process-group leader created via `process_group(0)`.
+                unsafe {
+                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    let mut pg_guard = ProcessGroupKillGuard(child.id());
+
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
+
+    let run = async {
+        let read_bounded = |mut pipe: tokio::process::ChildStdout| async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = pipe.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                let rem = MAX_GIT_OUTPUT_BYTES.saturating_sub(buf.len());
+                if rem > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(rem)]);
+                }
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_err = |mut pipe: tokio::process::ChildStderr| async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = pipe.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                let rem = (2 * 1024 * 1024usize).saturating_sub(buf.len());
+                if rem > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(rem)]);
+                }
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let (out_res, err_res, status_res) =
+            tokio::join!(read_bounded(stdout), read_err(stderr), child.wait());
+        let status = status_res.with_context(|| format!("waiting for `{program}`"))?;
+        let stdout_bytes = out_res.unwrap_or_default();
+        let stderr_bytes = err_res.unwrap_or_default();
+        Ok::<std::process::Output, anyhow::Error>(std::process::Output {
+            status,
+            stdout: stdout_bytes,
+            stderr: stderr_bytes,
+        })
+    };
+
+    let res = tokio::time::timeout(timeout, run)
         .await
-        .with_context(|| format!("`{program} {}` timed out", args.join(" ")))?
-        .with_context(|| format!("waiting for `{program}`"))
+        .with_context(|| format!("`{program} {}` timed out", args.join(" ")))?;
+    #[cfg(unix)]
+    {
+        pg_guard.0 = None;
+    }
+    res
 }
 
 /// Fast synchronous Git summary probe (handy from blocking background threads).
@@ -666,6 +748,7 @@ pub fn probe_summary(dir: &Path) -> Option<GitSummary> {
         .args(["status", "--porcelain=v2", "--branch"])
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     if !output.status.success() {
@@ -734,9 +817,9 @@ pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<S
         String::from_utf8_lossy(&out.stdout).into_owned()
     } else if extra_args.is_empty() {
         // Fallback for repos with no commits yet (`git diff` without HEAD).
-        let fallback = run_cmd("git", &["diff", "--no-color"], dir, Duration::from_secs(15)).await?;
+        let fallback = run_cmd("git", &["diff", "--no-ext-diff", "--no-color"], dir, Duration::from_secs(15)).await?;
         if !fallback.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
             bail!("git diff failed: {stderr}");
         }
         String::from_utf8_lossy(&fallback.stdout).into_owned()
@@ -831,9 +914,9 @@ pub async fn collect_review_diff(
 
     let (label, stat, diff, untracked) = match target {
         ReviewTarget::Uncommitted => {
-            let diff_out = run_cmd("git", &["diff", "--no-color", "HEAD", "--"], dir, Duration::from_secs(15)).await?;
+            let diff_out = run_cmd("git", &["diff", "--no-ext-diff", "--no-color", "HEAD", "--"], dir, Duration::from_secs(15)).await?;
             let (stat, diff) = if diff_out.status.success() {
-                let st = run_cmd("git", &["diff", "--stat", "--no-color", "HEAD", "--"], dir, Duration::from_secs(10))
+                let st = run_cmd("git", &["diff", "--no-ext-diff", "--stat", "--no-color", "HEAD", "--"], dir, Duration::from_secs(10))
                     .await
                     .ok()
                     .filter(|o| o.status.success())
@@ -842,12 +925,12 @@ pub async fn collect_review_diff(
                 (st, String::from_utf8_lossy(&diff_out.stdout).into_owned())
             } else {
                 // Repo with no commits yet: combine unstaged + staged diff.
-                let fb = run_cmd("git", &["diff", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
+                let fb = run_cmd("git", &["diff", "--no-ext-diff", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
                 if !fb.status.success() {
-                    let stderr = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
+                    let stderr = String::from_utf8_lossy(&fb.stderr).trim().to_string();
                     bail!("git diff failed: {stderr}");
                 }
-                let fb_cached = run_cmd("git", &["diff", "--cached", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
+                let fb_cached = run_cmd("git", &["diff", "--no-ext-diff", "--cached", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
                 let mut combined_diff = String::from_utf8_lossy(&fb.stdout).into_owned();
                 if fb_cached.status.success() {
                     let staged = String::from_utf8_lossy(&fb_cached.stdout);
@@ -860,8 +943,8 @@ pub async fn collect_review_diff(
                 }
                 let mut stat_parts = Vec::new();
                 for args in [
-                    &["diff", "--stat", "--no-color", "--"][..],
-                    &["diff", "--cached", "--stat", "--no-color", "--"][..],
+                    &["diff", "--no-ext-diff", "--stat", "--no-color", "--"][..],
+                    &["diff", "--no-ext-diff", "--cached", "--stat", "--no-color", "--"][..],
                 ] {
                     if let Ok(o) = run_cmd("git", args, dir, Duration::from_secs(10)).await
                         && o.status.success()
@@ -881,7 +964,7 @@ pub async fn collect_review_diff(
             ("uncommitted changes".to_string(), stat, diff, untracked)
         }
         ReviewTarget::Staged => {
-            let diff_out = run_cmd("git", &["diff", "--cached", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
+            let diff_out = run_cmd("git", &["diff", "--no-ext-diff", "--cached", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
             if !diff_out.status.success() {
                 let stderr = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
                 bail!("git diff --cached failed: {stderr}");
@@ -890,7 +973,7 @@ pub async fn collect_review_diff(
             if diff.trim().is_empty() {
                 bail!("No staged changes to review. Stage files first or run `/review` for all uncommitted changes.");
             }
-            let stat = run_cmd("git", &["diff", "--cached", "--stat", "--no-color", "--"], dir, Duration::from_secs(10))
+            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--cached", "--stat", "--no-color", "--"], dir, Duration::from_secs(10))
                 .await
                 .ok()
                 .filter(|o| o.status.success())
@@ -900,13 +983,13 @@ pub async fn collect_review_diff(
         }
         ReviewTarget::Base(base) => {
             let range = format!("{base}...HEAD");
-            let diff_out = run_cmd("git", &["diff", "--no-color", &range, "--"], dir, Duration::from_secs(15)).await?;
+            let diff_out = run_cmd("git", &["diff", "--no-ext-diff", "--no-color", &range, "--"], dir, Duration::from_secs(15)).await?;
             let (used_range, diff) = if diff_out.status.success() {
                 (range, String::from_utf8_lossy(&diff_out.stdout).into_owned())
             } else {
-                let fb = run_cmd("git", &["diff", "--no-color", &base, "--"], dir, Duration::from_secs(15)).await?;
+                let fb = run_cmd("git", &["diff", "--no-ext-diff", "--no-color", &base, "--"], dir, Duration::from_secs(15)).await?;
                 if !fb.status.success() {
-                    let stderr = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
+                    let stderr = String::from_utf8_lossy(&fb.stderr).trim().to_string();
                     bail!("git diff `{base}` failed: {stderr}");
                 }
                 (base.clone(), String::from_utf8_lossy(&fb.stdout).into_owned())
@@ -914,7 +997,7 @@ pub async fn collect_review_diff(
             if diff.trim().is_empty() {
                 bail!("No changes to review for `{used_range}`.");
             }
-            let stat = run_cmd("git", &["diff", "--stat", "--no-color", &used_range, "--"], dir, Duration::from_secs(10))
+            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--stat", "--no-color", &used_range, "--"], dir, Duration::from_secs(10))
                 .await
                 .ok()
                 .filter(|o| o.status.success())
@@ -1417,7 +1500,8 @@ pub async fn apply_patch_file_with_options(
     if !patch_path.is_file() {
         bail!("Patch file not found: {}", patch_path.display());
     }
-    let patch_arg = patch_path.to_string_lossy().to_string();
+    let abs_patch = std::fs::canonicalize(patch_path).unwrap_or_else(|_| patch_path.to_path_buf());
+    let patch_arg = abs_patch.to_string_lossy().to_string();
     let check = run_cmd(
         "git",
         &["apply", "--check", "--", &patch_arg],

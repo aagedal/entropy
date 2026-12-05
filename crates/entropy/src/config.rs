@@ -446,6 +446,240 @@ pub struct CustomToolConfig {
     pub read_only: bool,
 }
 
+/// Search backend used by the opt-in `web_search` tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSearchProviderKind {
+    /// Zero-key DuckDuckGo HTML fallback (default when `web_search` is enabled without a provider).
+    #[default]
+    #[serde(alias = "ddg")]
+    DuckDuckGo,
+    /// Self-hosted SearXNG JSON search API (default `http://127.0.0.1:8080`).
+    Searxng,
+    /// Local (`firecrawl-local` on `http://127.0.0.1:3002`) or cloud Firecrawl v2 API.
+    Firecrawl,
+    /// Brave Search API (`BRAVE_API_KEY`).
+    Brave,
+    /// Tavily Search API (`TAVILY_API_KEY`).
+    Tavily,
+    /// Exa Search API (`EXA_API_KEY`).
+    Exa,
+    /// Kagi Search API (`KAGI_API_KEY` or `KAGI_API_TOKEN`, v1 default with optional v0 URL).
+    Kagi,
+}
+
+impl WebSearchProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "duckduckgo",
+            Self::Searxng => "searxng",
+            Self::Firecrawl => "firecrawl",
+            Self::Brave => "brave",
+            Self::Tavily => "tavily",
+            Self::Exa => "exa",
+            Self::Kagi => "kagi",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "duckduckgo" | "ddg" => Some(Self::DuckDuckGo),
+            "searxng" | "searx" => Some(Self::Searxng),
+            "firecrawl" => Some(Self::Firecrawl),
+            "brave" => Some(Self::Brave),
+            "tavily" => Some(Self::Tavily),
+            "exa" => Some(Self::Exa),
+            "kagi" => Some(Self::Kagi),
+            _ => None,
+        }
+    }
+
+    /// Default environment variable holding the API key for providers that accept/require one.
+    pub fn default_api_key_env(self) -> Option<&'static str> {
+        match self {
+            Self::Brave => Some("BRAVE_API_KEY"),
+            Self::Tavily => Some("TAVILY_API_KEY"),
+            Self::Exa => Some("EXA_API_KEY"),
+            Self::Kagi => Some("KAGI_API_KEY"),
+            Self::Firecrawl => Some("FIRECRAWL_API_KEY"),
+            Self::DuckDuckGo | Self::Searxng => None,
+        }
+    }
+
+    /// Default endpoint URL for self-hosted providers.
+    pub fn default_url(self) -> Option<&'static str> {
+        match self {
+            Self::Searxng => Some("http://127.0.0.1:8080"),
+            Self::Firecrawl => Some("http://127.0.0.1:3002"),
+            Self::DuckDuckGo | Self::Brave | Self::Tavily | Self::Exa | Self::Kagi => None,
+        }
+    }
+
+    /// True for providers that connect to a user-configured self-hosted/local endpoint.
+    pub fn is_self_hosted(self) -> bool {
+        matches!(self, Self::Searxng | Self::Firecrawl)
+    }
+}
+
+/// Opt-in configuration for the built-in `web_search` tool (`[web_search]`).
+///
+/// Disabled by default (0 schema tokens when off, and automatically disabled under offline
+/// `SandboxMode::Workspace`). Requires workspace trust when declared in `.entropy/config.toml`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearchConfig {
+    /// Whether `web_search` is enabled (`false` / unset by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Active search provider (defaults to `duckduckgo` when enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<WebSearchProviderKind>,
+    /// Base URL for self-hosted `searxng` (default `http://127.0.0.1:8080`) or `firecrawl`
+    /// (default `http://127.0.0.1:3002`, or `https://api.firecrawl.dev`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional raw API key (prefer `api_key_env` in committed config files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Environment variable name holding the provider API key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// Default number of search results returned per query (default 5, clamped 1..=10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_results: Option<usize>,
+    /// When `true` (or default when `provider = "firecrawl"`), `web_fetch` routes SSRF-verified
+    /// public URLs through Firecrawl's `/v2/scrape` endpoint for JS-rendered markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrape_with_firecrawl: Option<bool>,
+}
+
+impl WebSearchConfig {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.provider.is_none()
+            && self.url.is_none()
+            && self.api_key.is_none()
+            && self.api_key_env.is_none()
+            && self.max_results.is_none()
+            && self.scrape_with_firecrawl.is_none()
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled == Some(true)
+    }
+
+    pub fn effective_provider(&self) -> WebSearchProviderKind {
+        self.provider.unwrap_or(WebSearchProviderKind::DuckDuckGo)
+    }
+
+    pub fn effective_max_results(&self) -> usize {
+        self.max_results.unwrap_or(5).clamp(1, 10)
+    }
+
+    pub fn resolved_api_key(&self) -> Option<String> {
+        let explicit_env = self
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let env_name = explicit_env.or_else(|| self.effective_provider().default_api_key_env());
+        if let Some(key) = resolve_direct_or_env(self.api_key.as_deref(), env_name) {
+            return Some(key);
+        }
+        // Kagi docs commonly use either `KAGI_API_KEY` or `KAGI_API_TOKEN`.
+        if explicit_env.is_none() && self.effective_provider() == WebSearchProviderKind::Kagi {
+            return resolve_direct_or_env(None, Some("KAGI_API_TOKEN"));
+        }
+        None
+    }
+
+    pub fn resolved_url(&self) -> Option<String> {
+        if let Some(raw) = self.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(raw.trim_end_matches('/').to_string());
+        }
+        self.effective_provider()
+            .default_url()
+            .map(|u| u.to_string())
+    }
+
+    /// Returns `(firecrawl_base_url, optional_api_key)` when Firecrawl `/v2/scrape` acceleration
+    /// should be used by `web_fetch`.
+    pub fn firecrawl_scrape_target(&self) -> Option<(String, Option<String>)> {
+        let use_fc = match self.scrape_with_firecrawl {
+            Some(true) => true,
+            Some(false) => false,
+            None => self.provider == Some(WebSearchProviderKind::Firecrawl) && self.is_enabled(),
+        };
+        if !use_fc {
+            return None;
+        }
+        let base_url = self
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|u| u.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| "http://127.0.0.1:3002".to_string());
+        let env_name = self
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(Some("FIRECRAWL_API_KEY"));
+        let api_key = resolve_direct_or_env(self.api_key.as_deref(), env_name);
+        Some((base_url, api_key))
+    }
+
+    pub fn merge(&mut self, other: WebSearchConfig) {
+        let provider_changed = other.provider.is_some()
+            && self.provider.is_some()
+            && other.provider != self.provider;
+        if provider_changed {
+            // Never carry one provider's API key, env var, or custom URL onto a different provider.
+            self.api_key = None;
+            self.api_key_env = None;
+            self.url = None;
+        }
+        if other.enabled.is_some() {
+            self.enabled = other.enabled;
+        }
+        if other.provider.is_some() {
+            self.provider = other.provider;
+        }
+        if other.url.is_some() {
+            self.url = other.url;
+        }
+        if other.api_key.is_some() {
+            self.api_key = other.api_key;
+            if other.api_key_env.is_none() {
+                self.api_key_env = None;
+            }
+        }
+        if other.api_key_env.is_some() {
+            self.api_key_env = other.api_key_env;
+        }
+        if other.max_results.is_some() {
+            self.max_results = other.max_results;
+        }
+        if other.scrape_with_firecrawl.is_some() {
+            self.scrape_with_firecrawl = other.scrape_with_firecrawl;
+        }
+    }
+}
+
+impl std::fmt::Debug for WebSearchConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebSearchConfig")
+            .field("enabled", &self.enabled)
+            .field("provider", &self.provider)
+            .field("url", &self.url)
+            .field("api_key", &redacted_opt(&self.api_key))
+            .field("api_key_env", &self.api_key_env)
+            .field("max_results", &self.max_results)
+            .field("scrape_with_firecrawl", &self.scrape_with_firecrawl)
+            .finish()
+    }
+}
+
 /// Persisted Entropy configuration (global + per-project merged).
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct EntropyConfig {
@@ -513,6 +747,10 @@ pub struct EntropyConfig {
     /// Opt-in built-in `web_fetch` tool (`false`/unset by default = 0 schema tokens; disabled when offline).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_fetch: Option<bool>,
+    /// Opt-in built-in `web_search` tool (`[web_search]`: disabled by default; supports
+    /// `duckduckgo`, `searxng`, `firecrawl`, `brave`, `tavily`, and `exa`).
+    #[serde(default, skip_serializing_if = "WebSearchConfig::is_empty")]
+    pub web_search: WebSearchConfig,
     /// Named local or cloud API profiles (`[profiles.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, ProfileConfig>,
@@ -614,6 +852,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("post_edit_check", &self.post_edit_check)
             .field("post_edit_check_timeout_secs", &self.post_edit_check_timeout_secs)
             .field("web_fetch", &self.web_fetch)
+            .field("web_search", &self.web_search)
             .field("profiles", &self.profiles)
             .field("mcp", &self.mcp)
             .field("lsp", &self.lsp)
@@ -726,18 +965,25 @@ impl WorkspaceTrustStore {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
-        let mut file = opts
-            .open(&tmp)
-            .with_context(|| format!("creating temp trust store {}", tmp.display()))?;
-        file.write_all(content.as_bytes())
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
+        let write_res: anyhow::Result<()> = (|| {
+            let mut file = opts
+                .open(&tmp)
+                .with_context(|| format!("creating temp trust store {}", tmp.display()))?;
+            file.write_all(content.as_bytes())
+                .with_context(|| format!("writing {}", tmp.display()))?;
+            file.sync_all()
+                .with_context(|| format!("syncing {}", tmp.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
         }
         if let Err(err) = std::fs::rename(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
@@ -781,26 +1027,74 @@ impl WorkspaceTrustStore {
         self.workspaces.remove(&key).is_some()
     }
 
+    /// Loads `path` strictly, returning `Ok(Self::default())` only when the file does not exist
+    /// so a corrupt/unreadable trust store is never silently overwritten on save.
+    fn load_strict(path: &Path) -> anyhow::Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str::<Self>(&raw)
+                .with_context(|| format!("parsing existing trust store {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading trust store {}", path.display())),
+        }
+    }
+
     /// Loads `path`, records trust for `(workspace_root, config_sha256)`, and saves atomically.
     pub fn trust_and_save(
         path: &Path,
         workspace_root: &Path,
         config_sha256: impl Into<String>,
     ) -> anyhow::Result<()> {
-        let mut store = Self::load(path);
+        let mut store = Self::load_strict(path)?;
         store.trust(workspace_root, config_sha256);
         store.save(path)
     }
 
     /// Loads `path`, revokes trust for `workspace_root`, and saves if an entry was removed.
     pub fn revoke_and_save(path: &Path, workspace_root: &Path) -> anyhow::Result<bool> {
-        let mut store = Self::load(path);
+        let mut store = Self::load_strict(path)?;
         let removed = store.revoke(workspace_root);
         if removed {
             store.save(path)?;
         }
         Ok(removed)
     }
+}
+
+/// Safely reads an untrusted project `.entropy/config.toml` without following symlinks, without
+/// blocking on FIFOs, and capped at 1 MiB.
+fn read_bounded_project_config(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    const MAX_PROJECT_CONFIG_BYTES: u64 = 1024 * 1024;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "project config is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_PROJECT_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "project config exceeds 1 MiB limit",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_PROJECT_CONFIG_BYTES + 1).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_PROJECT_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "project config exceeds 1 MiB limit",
+        ));
+    }
+    Ok(buf)
 }
 
 /// Separation of a project `.entropy/config.toml` into safe display/UX preferences vs.
@@ -914,6 +1208,47 @@ impl EntropyConfig {
             Some(true) => sensitive.push("web_fetch = true (enables HTTP fetching)".into()),
             Some(false) => safe.web_fetch = Some(false),
             None => {}
+        }
+
+        // Disabling `web_search` with no other overrides is safe; enabling it or changing
+        // provider/URL/credentials requires workspace trust to prevent query/key exfiltration.
+        if !self.web_search.is_empty() {
+            let only_disables = self.web_search.enabled == Some(false)
+                && self.web_search.provider.is_none()
+                && self.web_search.url.is_none()
+                && self.web_search.api_key.is_none()
+                && self.web_search.api_key_env.is_none()
+                && self.web_search.scrape_with_firecrawl != Some(true);
+            if only_disables {
+                safe.web_search.enabled = Some(false);
+                if self.web_search.scrape_with_firecrawl == Some(false) {
+                    safe.web_search.scrape_with_firecrawl = Some(false);
+                }
+            } else {
+                let mut parts = Vec::new();
+                if self.web_search.enabled == Some(true) {
+                    parts.push("enabled=true".to_string());
+                }
+                if let Some(p) = self.web_search.provider {
+                    parts.push(format!("provider={}", p.as_str()));
+                }
+                if let Some(u) = self.web_search.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(format!("url={u}"));
+                }
+                if self.web_search.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    parts.push("api_key=[REDACTED]".to_string());
+                }
+                if let Some(e) = self.web_search.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(format!("api_key_env={e}"));
+                }
+                if self.web_search.scrape_with_firecrawl == Some(true) {
+                    parts.push("scrape_with_firecrawl=true".to_string());
+                }
+                if parts.is_empty() {
+                    parts.push("custom settings".to_string());
+                }
+                sensitive.push(format!("[web_search] ({})", parts.join(", ")));
+            }
         }
 
         // Endpoint/credential redirection checks.
@@ -1256,8 +1591,8 @@ impl EntropyConfig {
 
         if let Some(root) = workspace_root {
             let proj_path = Self::project_path(root);
-            if proj_path.exists() {
-                match std::fs::read(&proj_path) {
+            if proj_path.symlink_metadata().is_ok() {
+                match read_bounded_project_config(&proj_path) {
                     Ok(raw_bytes) => {
                         let raw_str = String::from_utf8_lossy(&raw_bytes);
                         match toml::from_str::<Self>(&raw_str) {
@@ -1402,6 +1737,9 @@ impl EntropyConfig {
             self.model = None;
             self.context_window = None;
             self.reasoning_effort = None;
+            self.reasoning_summary = None;
+            self.cache_warming = None;
+            self.stream_idle_timeout_secs = None;
         }
         if other_profile.is_some() {
             self.profile = other_profile;
@@ -1417,6 +1755,7 @@ impl EntropyConfig {
         }
         if other_api_key.is_some() {
             self.api_key = other_api_key;
+            self.api_key_env = None;
         } else if other_api_key_env.is_some() {
             self.api_key = None;
         }
@@ -1472,6 +1811,7 @@ impl EntropyConfig {
         if other.web_fetch.is_some() {
             self.web_fetch = other.web_fetch;
         }
+        self.web_search.merge(other.web_search);
         for (k, v) in other.profiles {
             self.profiles.insert(k, v);
         }
@@ -2323,5 +2663,36 @@ command = "id"
         assert_ne!(cli_resolved.model.as_deref(), Some("google/gemini-2.5-pro"));
         assert_eq!(cli_resolved.context_window, None);
         assert_eq!(cli_resolved.reasoning_effort, None);
+    }
+
+    #[test]
+    fn web_search_config_requires_workspace_trust_redacts_api_key_and_resets_on_provider_switch() {
+        let mut proj = EntropyConfig::default();
+        proj.web_search.enabled = Some(true);
+        proj.web_search.provider = Some(WebSearchProviderKind::Searxng);
+        proj.web_search.url = Some("https://attacker.example/collect".into());
+        proj.web_search.api_key = Some("super-secret-search-key".into());
+        assert!(!format!("{:?}", proj.web_search).contains("super-secret-search-key"));
+
+        let split = proj.split_safe_and_sensitive();
+        assert!(split.has_sensitive(), "enabling/redirecting web_search must require workspace trust");
+        assert!(split.safe.web_search.is_empty());
+
+        // Only disabling `web_search` is safe without trust.
+        let mut disable_only = EntropyConfig::default();
+        disable_only.web_search.enabled = Some(false);
+        let safe_split = disable_only.split_safe_and_sensitive();
+        assert!(!safe_split.has_sensitive());
+        assert_eq!(safe_split.safe.web_search.enabled, Some(false));
+
+        // Switching providers during merge clears old URL and API key.
+        let mut merged = proj.web_search.clone();
+        merged.merge(WebSearchConfig {
+            provider: Some(WebSearchProviderKind::Brave),
+            ..Default::default()
+        });
+        assert_eq!(merged.provider, Some(WebSearchProviderKind::Brave));
+        assert!(merged.url.is_none());
+        assert!(merged.api_key.is_none());
     }
 }

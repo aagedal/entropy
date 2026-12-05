@@ -1530,6 +1530,9 @@ fn draw_status_overlay(
             if state.config.web_fetch.unwrap_or(false) && state.sandbox.allows_network() {
                 caps.push("web_fetch");
             }
+            if state.config.web_search.is_enabled() && state.sandbox.allows_network() {
+                caps.push("web_search");
+            }
             lines.push(kv("Active tools", caps.join(", "), BOT_FG));
             lines.push(kv(
                 "Post-edit check",

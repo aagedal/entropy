@@ -467,7 +467,12 @@ pub async fn stream_chat_with_cache(
             break;
         };
         let prev_len = buffer.len();
-        buffer.extend_from_slice(&chunk.context("the reply was cut off")?);
+        let bytes = chunk.context("the reply was cut off")?;
+        const MAX_SSE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+        if buffer.len().saturating_add(bytes.len()) > MAX_SSE_BUFFER_BYTES {
+            bail!("model stream event exceeded {} MiB buffer limit", MAX_SSE_BUFFER_BYTES / (1024 * 1024));
+        }
+        buffer.extend_from_slice(&bytes);
         let mut consumed = 0usize;
         // Start scanning just before the newly appended bytes so incomplete large events
         // aren't rescanned from byte 0 on every chunk (`\r\n\r\n` is 4 bytes, so back up 3).
@@ -719,27 +724,44 @@ pub fn resolve_request_url(endpoint: &ModelEndpoint, wire: WireProtocol, streami
         return endpoint.completions_url.clone();
     }
     let raw = endpoint.completions_url.trim().trim_end_matches('/');
-    let path_part = raw.split('?').next().unwrap_or(raw);
+    let (path_part, query_part) = match raw.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw, None),
+    };
     let lower_path = path_part.to_ascii_lowercase();
+    let append_query = |base: String, extra_alt_sse: bool| -> String {
+        let mut params: Vec<&str> = query_part
+            .into_iter()
+            .flat_map(|q| q.split('&'))
+            .filter(|kv| !kv.is_empty())
+            .filter(|kv| extra_alt_sse || !kv.eq_ignore_ascii_case("alt=sse"))
+            .collect();
+        if extra_alt_sse && !params.iter().any(|kv| kv.eq_ignore_ascii_case("alt=sse")) {
+            params.push("alt=sse");
+        }
+        if params.is_empty() {
+            base
+        } else {
+            format!("{base}?{}", params.join("&"))
+        }
+    };
     if lower_path.ends_with(":streamgeneratecontent") || lower_path.ends_with(":generatecontent") {
         if streaming {
-            if lower_path.ends_with(":streamgeneratecontent") {
-                if raw.contains("alt=sse") {
-                    raw.to_string()
-                } else if raw.contains('?') {
-                    format!("{raw}&alt=sse")
-                } else {
-                    format!("{raw}?alt=sse")
-                }
+            let base = if lower_path.ends_with(":streamgeneratecontent") {
+                path_part.to_string()
             } else {
                 let prefix = &path_part[..path_part.len() - ":generateContent".len()];
-                format!("{prefix}:streamGenerateContent?alt=sse")
-            }
-        } else if lower_path.ends_with(":generatecontent") {
-            path_part.to_string()
+                format!("{prefix}:streamGenerateContent")
+            };
+            append_query(base, true)
         } else {
-            let prefix = &path_part[..path_part.len() - ":streamGenerateContent".len()];
-            format!("{prefix}:generateContent")
+            let base = if lower_path.ends_with(":generatecontent") {
+                path_part.to_string()
+            } else {
+                let prefix = &path_part[..path_part.len() - ":streamGenerateContent".len()];
+                format!("{prefix}:generateContent")
+            };
+            append_query(base, false)
         }
     } else {
         let model = endpoint
@@ -748,9 +770,9 @@ pub fn resolve_request_url(endpoint: &ModelEndpoint, wire: WireProtocol, streami
             .strip_prefix("models/")
             .unwrap_or(endpoint.model.trim());
         if streaming {
-            format!("{path_part}/models/{model}:streamGenerateContent?alt=sse")
+            append_query(format!("{path_part}/models/{model}:streamGenerateContent"), true)
         } else {
-            format!("{path_part}/models/{model}:generateContent")
+            append_query(format!("{path_part}/models/{model}:generateContent"), false)
         }
     }
 }
@@ -848,6 +870,32 @@ async fn send_request_with_retry(
                 // strict OpenAI-compatible proxies rejecting unknown fields).
                 if matches!(status.as_u16(), 400 | 422) && !is_context_overflow_message(&message) {
                     let lower_msg = message.to_ascii_lowercase();
+                    // Strip specifically complained-about optional fields BEFORE downgrading local
+                    // KV-cache hints so an unrelated 400 (e.g. rejected `reasoning_content` or
+                    // `chat_template_kwargs`) never permanently disables `cache_prompt` / `id_slot`.
+                    if wire == WireProtocol::OpenAiCompletions
+                        && lower_msg.contains("reasoning_content")
+                        && !lower_msg.contains("missing")
+                        && strip_reasoning_content_from_body(outgoing.to_mut())
+                    {
+                        continue;
+                    }
+                    if wire == WireProtocol::OpenAiCompletions
+                        && is_local_url(&endpoint.completions_url)
+                        && (outgoing.get("chat_template_kwargs").is_some()
+                            || outgoing.get("reasoning_effort").and_then(Value::as_str) == Some("none"))
+                        && (lower_msg.contains("chat_template_kwargs")
+                            || lower_msg.contains("reasoning_effort")
+                            || (!streaming && outgoing.get("id_slot").is_none() && outgoing.get("cache_prompt").is_none()))
+                    {
+                        if let Some(map) = outgoing.to_mut().as_object_mut() {
+                            map.remove("chat_template_kwargs");
+                            if map.get("reasoning_effort").and_then(Value::as_str) == Some("none") {
+                                map.remove("reasoning_effort");
+                            }
+                        }
+                        continue;
+                    }
                     if wire == WireProtocol::OpenAiCompletions
                         && is_local_url(&endpoint.completions_url)
                     {
@@ -871,13 +919,6 @@ async fn send_request_with_retry(
                         if let Some(map) = outgoing.to_mut().as_object_mut() {
                             map.remove("prompt_cache_key");
                         }
-                        continue;
-                    }
-                    if wire == WireProtocol::OpenAiCompletions
-                        && lower_msg.contains("reasoning_content")
-                        && !lower_msg.contains("missing")
-                        && strip_reasoning_content_from_body(outgoing.to_mut())
-                    {
                         continue;
                     }
                 }
@@ -1518,14 +1559,16 @@ pub(crate) fn strip_images_from_body(wire: WireProtocol, body: &mut Value) -> bo
         WireProtocol::OpenAiResponses => {
             if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
                 for item in input {
-                    if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
-                        for part in parts.iter_mut() {
-                            if matches!(
-                                part.get("type").and_then(Value::as_str),
-                                Some("input_image" | "image_url" | "image")
-                            ) {
-                                *part = json!({ "type": "input_text", "text": IMAGE_OMITTED_NOTE });
-                                stripped = true;
+                    for field in ["content", "output"] {
+                        if let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) {
+                            for part in parts.iter_mut() {
+                                if matches!(
+                                    part.get("type").and_then(Value::as_str),
+                                    Some("input_image" | "image_url" | "image")
+                                ) {
+                                    *part = json!({ "type": "input_text", "text": IMAGE_OMITTED_NOTE });
+                                    stripped = true;
+                                }
                             }
                         }
                     }
@@ -1537,9 +1580,25 @@ pub(crate) fn strip_images_from_body(wire: WireProtocol, body: &mut Value) -> bo
                 for msg in messages {
                     if let Some(parts) = msg.get_mut("content").and_then(Value::as_array_mut) {
                         for part in parts.iter_mut() {
-                            if part.get("type").and_then(Value::as_str) == Some("image") {
-                                *part = json!({ "type": "text", "text": IMAGE_OMITTED_NOTE });
-                                stripped = true;
+                            match part.get("type").and_then(Value::as_str) {
+                                Some("image") => {
+                                    *part = json!({ "type": "text", "text": IMAGE_OMITTED_NOTE });
+                                    stripped = true;
+                                }
+                                Some("tool_result") => {
+                                    if let Some(inner) =
+                                        part.get_mut("content").and_then(Value::as_array_mut)
+                                    {
+                                        for sub in inner.iter_mut() {
+                                            if sub.get("type").and_then(Value::as_str) == Some("image")
+                                            {
+                                                *sub = json!({ "type": "text", "text": IMAGE_OMITTED_NOTE });
+                                                stripped = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1731,6 +1790,7 @@ pub(crate) fn clamp_reply_limit_in_body(
                 && let Some(next) = compute_new(cur)
             {
                 gen_cfg.insert("maxOutputTokens".into(), json!(next));
+                let mut remove_thinking_cfg = false;
                 if let Some(tcfg) = gen_cfg
                     .get_mut("thinkingConfig")
                     .and_then(Value::as_object_mut)
@@ -1738,11 +1798,14 @@ pub(crate) fn clamp_reply_limit_in_body(
                 {
                     let headroom = u64::from(answer_headroom_tokens(next.min(u32::MAX as u64) as u32));
                     let max_budget = next.saturating_sub(headroom);
-                    if max_budget < 1_024 {
-                        tcfg.remove("thinkingBudget");
+                    if max_budget < 512 {
+                        remove_thinking_cfg = true;
                     } else if budget > max_budget {
                         tcfg.insert("thinkingBudget".into(), json!(max_budget));
                     }
+                }
+                if remove_thinking_cfg {
+                    gen_cfg.remove("thinkingConfig");
                 }
                 return true;
             }

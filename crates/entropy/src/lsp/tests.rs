@@ -537,3 +537,26 @@ while True:
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resolve_symbol_position_prefers_whole_word_over_earlier_substring() {
+    let src = "// foo_bar comment\nfn foo() {}\n";
+    let (line, col) = resolve_symbol_position(src, None, None, Some("foo")).unwrap();
+    assert_eq!((line, col), (2, 4));
+}
+
+#[test]
+fn lsp_server_config_debug_redacts_env_values() {
+    let mut env = BTreeMap::new();
+    env.insert("SECRET_TOKEN".into(), "super_secret_value".into());
+    let cfg = LspServerConfig {
+        command: "rust-analyzer".into(),
+        args: vec![],
+        extensions: vec!["rs".into()],
+        env,
+        disabled: false,
+    };
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("SECRET_TOKEN"), "{dbg}");
+    assert!(!dbg.contains("super_secret_value"), "{dbg}");
+}

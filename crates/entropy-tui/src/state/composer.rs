@@ -332,6 +332,8 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("check", "[cmd|lsp|auto|off]", "Set post-edit checker (e.g. `lsp`, `auto`, or `cargo check`)", false),
     ("sessions", "", "Browse, resume, or delete saved sessions (Ctrl+S)", false),
     ("search", "[query]", "Full-text search across saved project sessions", false),
+    ("tasks", "[clear]", "Show or clear the active session task checklist", false),
+    ("web-search", "[on|off|status]", "Enable, disable, or inspect opt-in web search (default: duckduckgo)", false),
     ("memory", "[add|edit|clear]", "View, add to, edit, or clear .entropy/MEMORY.md", false),
     ("learn", "[focus]", "Distill durable project lessons from this session into .entropy/MEMORY.md", false),
     ("continue", "", "Resume an interrupted turn (replays safe read-only calls)", false),

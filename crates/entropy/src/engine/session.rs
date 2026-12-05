@@ -46,11 +46,18 @@ impl SessionManager {
     }
 
     pub fn busy(&self, chat: &str) -> bool {
-        self.running.lock().unwrap().contains_key(chat)
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(chat)
     }
 
     pub fn busy_since(&self, chat: &str) -> Option<Instant> {
-        self.running.lock().unwrap().get(chat).map(|turn| turn.started_at)
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(chat)
+            .map(|turn| turn.started_at)
     }
 
     /// Registers a new running turn and returns `(stop_rx, steer_rx, follow_up_rx)`.
@@ -67,7 +74,7 @@ impl SessionManager {
         let (steer_tx, steer_rx) = mpsc::unbounded_channel();
         let (follow_up_tx, follow_up_rx) = mpsc::unbounded_channel();
         {
-            let mut running = self.running.lock().unwrap();
+            let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             if running.contains_key(chat_id) {
                 bail!("The agent is still working on this chat.");
             }
@@ -83,7 +90,10 @@ impl SessionManager {
             );
             // Clear any prior tombstone atomically under the same `running -> deleted` lock order
             // used by `stop_and_delete` / `stop_project` so a concurrent delete can't be erased.
-            self.deleted.lock().unwrap().remove(chat_id);
+            self.deleted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(chat_id);
         }
         Ok((stop_rx, steer_rx, follow_up_rx))
     }
@@ -96,7 +106,7 @@ impl SessionManager {
         steer_rx: &mut mpsc::UnboundedReceiver<Value>,
         follow_up_rx: &mut mpsc::UnboundedReceiver<Value>,
     ) -> Vec<Value> {
-        let _running = self.running.lock().unwrap();
+        let _running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         let mut pending = Vec::new();
         while let Ok(msg) = steer_rx.try_recv() {
             pending.push(msg);
@@ -112,20 +122,28 @@ impl SessionManager {
     }
 
     pub fn end_turn(&self, chat_id: &str) {
-        let mut running = self.running.lock().unwrap();
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         running.remove(chat_id);
-        self.deleted.lock().unwrap().remove(chat_id);
+        self.deleted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(chat_id);
         self.approvals
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|_, entry| entry.chat != chat_id);
+        let sub_prefix = format!("{chat_id}:");
+        self.subagent_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| !k.starts_with(&sub_prefix));
     }
 
     /// Queues a steering user message into an already-running turn (Pi-style steering).
     /// Steering messages are checked between tool calls in a batch and skip remaining unexecuted calls.
     /// Returns `true` if the chat was running and accepted the steering message.
     pub fn steer(&self, chat_id: &str, message: Value) -> bool {
-        let running = self.running.lock().unwrap();
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = running.get(chat_id) {
             turn.steer_tx.send(message).is_ok()
         } else {
@@ -136,7 +154,7 @@ impl SessionManager {
     /// Queues a follow-up user message that is drained ONLY after the current turn finishes
     /// its tool work (`reply.calls.is_empty()`).
     pub fn follow_up(&self, chat_id: &str, message: Value) -> bool {
-        let running = self.running.lock().unwrap();
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = running.get(chat_id) {
             turn.follow_up_tx.send(message).is_ok()
         } else {
@@ -153,7 +171,7 @@ impl SessionManager {
         let (tx, rx) = watch::channel(false);
         self.subagent_cancels
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(subagent_id.to_string(), tx);
         rx
     }
@@ -168,7 +186,7 @@ impl SessionManager {
         let (tx, rx) = watch::channel(false);
         self.subagent_cancels
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(Self::subagent_cancel_key(chat_id, subagent_id), tx);
         rx
     }
@@ -177,7 +195,7 @@ impl SessionManager {
     /// Checks exact key first, then falls back to a unique `":{subagent_id}"` chat-scoped match
     /// when unambiguous.
     pub fn cancel_subagent(&self, subagent_id: &str) -> bool {
-        let guard = self.subagent_cancels.lock().unwrap();
+        let guard = self.subagent_cancels.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = guard.get(subagent_id) {
             return tx.send(true).is_ok();
         }
@@ -198,7 +216,12 @@ impl SessionManager {
     /// Cancels an individual running sub-agent scoped to `chat_id`.
     pub fn cancel_subagent_for_chat(&self, chat_id: &str, subagent_id: &str) -> bool {
         let key = Self::subagent_cancel_key(chat_id, subagent_id);
-        if let Some(tx) = self.subagent_cancels.lock().unwrap().get(&key) {
+        if let Some(tx) = self
+            .subagent_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             tx.send(true).is_ok()
         } else {
             false
@@ -207,32 +230,46 @@ impl SessionManager {
 
     /// Unregisters a completed/cancelled sub-agent cancel token.
     pub fn unregister_subagent_cancel(&self, subagent_id: &str) {
-        self.subagent_cancels.lock().unwrap().remove(subagent_id);
+        self.subagent_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(subagent_id);
     }
 
     /// Unregisters a completed/cancelled chat-scoped sub-agent cancel token.
     pub fn unregister_subagent_cancel_for_chat(&self, chat_id: &str, subagent_id: &str) {
         let key = Self::subagent_cancel_key(chat_id, subagent_id);
-        self.subagent_cancels.lock().unwrap().remove(&key);
+        self.subagent_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
     }
 
     pub fn stop(&self, chat: &str) {
-        if let Some(turn) = self.running.lock().unwrap().get(chat) {
+        if let Some(turn) = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(chat)
+        {
             let _ = turn.stop.send(true);
         }
     }
 
     pub fn stop_and_delete(&self, chat: &str) {
-        let running = self.running.lock().unwrap();
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = running.get(chat) {
-            self.deleted.lock().unwrap().insert(chat.to_string());
+            self.deleted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(chat.to_string());
             let _ = turn.stop.send(true);
         }
     }
 
     pub fn stop_project(&self, project: &str) {
-        let running = self.running.lock().unwrap();
-        let mut deleted = self.deleted.lock().unwrap();
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let mut deleted = self.deleted.lock().unwrap_or_else(|e| e.into_inner());
         for (chat, turn) in running.iter() {
             if turn.project == project {
                 deleted.insert(chat.clone());
@@ -242,13 +279,16 @@ impl SessionManager {
     }
 
     pub fn stop_all(&self) {
-        for turn in self.running.lock().unwrap().values() {
+        for turn in self.running.lock().unwrap_or_else(|e| e.into_inner()).values() {
             let _ = turn.stop.send(true);
         }
     }
 
     pub fn is_deleted(&self, chat: &str) -> bool {
-        self.deleted.lock().unwrap().contains(chat)
+        self.deleted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(chat)
     }
 
     pub fn answer(&self, chat: &str, call: &str, allow: bool) {
@@ -257,7 +297,12 @@ impl SessionManager {
 
     /// Resolves a pending approval for `(chat, call)` and returns `true` if one was waiting.
     pub fn answer_checked(&self, chat: &str, call: &str, allow: bool) -> bool {
-        if let Some(entry) = self.approvals.lock().unwrap().remove(&format!("{chat}:{call}")) {
+        if let Some(entry) = self
+            .approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&format!("{chat}:{call}"))
+        {
             let _ = entry.tx.send(allow);
             true
         } else {
@@ -279,7 +324,7 @@ impl SessionManager {
         let Some(entry) = self
             .approvals
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&format!("{chat}:{call}"))
         else {
             return false;
@@ -303,7 +348,7 @@ impl SessionManager {
     pub fn pending_approvals(&self, chat: &str) -> Vec<ToolCall> {
         self.approvals
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|entry| entry.chat == chat)
             .map(|entry| entry.call.clone())
@@ -317,7 +362,10 @@ impl SessionManager {
         if prefix.is_empty() {
             return;
         }
-        let mut guard = self.session_allow_prefixes.lock().unwrap();
+        let mut guard = self
+            .session_allow_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !guard.contains(&prefix) {
             guard.push(prefix);
         }
@@ -329,7 +377,10 @@ impl SessionManager {
         if name.is_empty() {
             return;
         }
-        let mut guard = self.session_allow_tools.lock().unwrap();
+        let mut guard = self
+            .session_allow_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if !guard.contains(&name) {
             guard.push(name);
         }
@@ -338,26 +389,38 @@ impl SessionManager {
     /// Enables or disables immediate session-wide auto-allow (e.g. when pressing `[a]` mid-turn).
     /// Hard safety deny rules in [`crate::ApprovalRules`] still apply.
     pub fn set_auto_allow_session(&self, enabled: bool) {
-        *self.session_auto_allow.lock().unwrap() = enabled;
+        *self.session_auto_allow.lock().unwrap_or_else(|e| e.into_inner()) = enabled;
     }
 
     pub fn is_auto_allow_session(&self) -> bool {
-        *self.session_auto_allow.lock().unwrap()
+        *self.session_auto_allow.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn session_allowed_prefixes(&self) -> Vec<String> {
-        self.session_allow_prefixes.lock().unwrap().clone()
+        self.session_allow_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn session_allowed_tools(&self) -> Vec<String> {
-        self.session_allow_tools.lock().unwrap().clone()
+        self.session_allow_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Clears all session-scoped command prefixes, tool overrides, and session auto-allow.
     pub fn clear_session_approvals(&self) {
-        self.session_allow_prefixes.lock().unwrap().clear();
-        self.session_allow_tools.lock().unwrap().clear();
-        *self.session_auto_allow.lock().unwrap() = false;
+        self.session_allow_prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.session_allow_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self.session_auto_allow.lock().unwrap_or_else(|e| e.into_inner()) = false;
     }
 
     /// Returns the shared session [`FileReadTracker`] for cross-turn stale-file detection.
@@ -392,7 +455,10 @@ impl SessionManager {
 
         let (answer, answered) = oneshot::channel();
         let key = format!("{chat}:{}", call.id);
-        self.approvals.lock().unwrap().insert(
+        self.approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
             key.clone(),
             PendingApprovalEntry {
                 chat: chat.to_string(),

@@ -128,7 +128,8 @@ pub struct CustomToolRegistry {
 
 impl CustomToolRegistry {
     pub fn new(tools: Vec<crate::config::CustomToolConfig>, runner: Arc<dyn CommandRunner>) -> Self {
-        Self { tools, runner }
+        let stateless = runner.stateless_inner().unwrap_or(runner);
+        Self { tools, runner: stateless }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -861,6 +862,21 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
         || key.starts_with("DYLD_")
         || key.starts_with("BASH_")
         || key.starts_with("ZSH_")
+        || key.starts_with("CARGO_")
+        || key.starts_with("RUSTC")
+        || key.starts_with("RUSTUP_")
+        || key.starts_with("GIT_")
+        || key.starts_with("PYTHON")
+        || key.starts_with("PYTEST_")
+        || key.starts_with("GO")
+        || key.starts_with("NPM_CONFIG_")
+        || key.starts_with("PERL5")
+        || key.starts_with("RUBY")
+        || key.starts_with("NODE_")
+        || key.starts_with("SSL_")
+        || key.ends_with("_PROXY")
+        || key.ends_with("_proxy")
+        || key.ends_with("_CA_BUNDLE")
         || key.starts_with("__")
     {
         return false;
@@ -883,6 +899,7 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
             | "SHELL"
             | "PATH"
             | "ENV"
+            | "KSH_ENV"
             | "FPATH"
             | "ZDOTDIR"
             | "CDPATH"
@@ -897,19 +914,20 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
             | "GPG_AGENT_INFO"
             | "DBUS_SESSION_BUS_ADDRESS"
             | "TMUX"
-            | "GIT_SSH"
-            | "GIT_SSH_COMMAND"
-            | "GIT_EXTERNAL_DIFF"
-            | "GIT_EXEC_PATH"
-            | "GIT_PAGER"
-            | "GIT_ASKPASS"
             | "SSH_ASKPASS"
-            | "RUSTC_WRAPPER"
-            | "RUSTC_WORKSPACE_WRAPPER"
-            | "PYTHONSTARTUP"
-            | "NODE_OPTIONS"
-            | "PERL5OPT"
-            | "RUBYOPT"
+            | "RIPGREP_CONFIG_PATH"
+            | "PAGER"
+            | "EDITOR"
+            | "VISUAL"
+            | "CC"
+            | "CXX"
+            | "DEBIAN_FRONTEND"
+            | "PIP_NO_INPUT"
+            | "CI"
+            | "ENTROPY_HOOK_EVENT"
+            | "ENTROPY_TOOL_NAME"
+            | "ENTROPY_TOOL_PATH"
+            | "ENTROPY_TOOL_ARGS"
     )
 }
 
@@ -1108,10 +1126,9 @@ impl BackgroundProcessManager {
             let (mut out_done, mut err_done) = (false, false);
 
             let push_bytes = |st: &Arc<Mutex<BgProcessState>>, bytes: &[u8]| {
-                if let Ok(mut g) = st.lock() {
-                    g.total_bytes += bytes.len();
-                    push_ring_bytes(&mut g.output, bytes, BG_OUTPUT_CAP);
-                }
+                let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
+                g.total_bytes = g.total_bytes.saturating_add(bytes.len());
+                push_ring_bytes(&mut g.output, bytes, BG_OUTPUT_CAP);
             };
 
             let mut stopped_early = false;
@@ -1129,7 +1146,8 @@ impl BackgroundProcessManager {
                         Ok(n) => push_bytes(&state_task, &err_buf[..n]),
                     },
                     _ = wait_cancelled(&mut kill_rx) => {
-                        kill_process_group(pid);
+                        let live_pid = state_task.lock().unwrap_or_else(|e| e.into_inner()).pid.take();
+                        kill_process_group(live_pid);
                         let _ = child.kill().await;
                         stopped_early = true;
                         break;
@@ -1150,13 +1168,15 @@ impl BackgroundProcessManager {
                         }
                     }
                     _ = wait_cancelled(&mut kill_rx) => {
-                        kill_process_group(pid);
+                        let live_pid = state_task.lock().unwrap_or_else(|e| e.into_inner()).pid.take();
+                        kill_process_group(live_pid);
                         let _ = child.kill().await;
                         "stopped".to_string()
                     }
                 }
             };
-            if let Ok(mut g) = state_task.lock() {
+            {
+                let mut g = state_task.lock().unwrap_or_else(|e| e.into_inner());
                 // Clear PID immediately once reaped so later `stop`/`stop_all` calls never signal
                 // an OS-recycled PID belonging to an unrelated process group.
                 g.pid = None;
@@ -1169,7 +1189,7 @@ impl BackgroundProcessManager {
         tokio::time::sleep(BG_STARTUP_SETTLE).await;
 
         let (status_line, initial_out) = {
-            let mut g = state.lock().unwrap();
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
             let status = match &g.exit_summary {
                 Some(s) => format!("exited ({s})"),
                 None => "running".to_string(),
@@ -1195,13 +1215,13 @@ impl BackgroundProcessManager {
     /// Reads new output (or recent tail when nothing new arrived) and status of background job `id`.
     pub fn output(&self, id: &str) -> Result<String, String> {
         let state = {
-            let guard = self.entries.lock().unwrap();
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .get(id)
                 .map(|e| e.state.clone())
                 .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?
         };
-        let mut g = state.lock().unwrap();
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         let status = match &g.exit_summary {
             Some(s) => format!("exited ({s})"),
             None => format!("running, {}s", g.started_at.elapsed().as_secs()),

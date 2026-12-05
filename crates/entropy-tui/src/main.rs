@@ -31,12 +31,13 @@ use crossterm::terminal::{
 };
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, CommandRunner, CustomToolRegistry,
-    DEFAULT_WEB_FETCH_MAX_CHARS, DefaultSubagentHandler, EntropyConfig, EventSink, HookRunner,
-    HostFileSystem, ImageAttachment, LocalShellRunner, LspManager, MAX_STEPS, McpManager,
-    PromptConfig, ReasoningEffort, SandboxMode, SandboxedShellRunner, SessionManager,
-    SubagentHandler, SubagentPersistence, ToolProvider, TurnConfig, WebFetchProvider, Workspace,
-    WorkspaceFolder, WorkspaceTrustStatus, WorkspaceTrustStore, build_user_message, files, git,
-    models, project_id_for_path, run_turn, skills,
+    DEFAULT_WEB_FETCH_MAX_CHARS, DEFAULT_WEB_SEARCH_MAX_CHARS, DefaultSubagentHandler,
+    EntropyConfig, EventSink, HookRunner, HostFileSystem, ImageAttachment, LocalShellRunner,
+    LspManager, MAX_STEPS, McpManager, PromptConfig, ReasoningEffort, SandboxMode,
+    SandboxedShellRunner, SessionManager, SubagentHandler, SubagentPersistence, ToolProvider,
+    TurnConfig, WebFetchProvider, WebSearchProvider, Workspace, WorkspaceFolder,
+    WorkspaceTrustStatus, WorkspaceTrustStore, build_user_message, files, git, models,
+    project_id_for_path, run_turn, skills,
 };
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
@@ -212,6 +213,10 @@ struct Cli {
     #[arg(long)]
     web_fetch: bool,
 
+    /// Enable the opt-in `web_search` tool (defaults to zero-key DuckDuckGo; configure searxng/firecrawl/kagi/brave/tavily/exa in config.toml; disabled automatically under offline `--sandbox workspace`).
+    #[arg(long)]
+    web_search: bool,
+
     /// Run in inline terminal viewport mode (preserves native terminal scrollback and text selection).
     #[arg(long)]
     inline: bool,
@@ -351,6 +356,7 @@ async fn main() -> anyhow::Result<()> {
         sandbox: cli.sandbox.map(Into::into),
         check: cli.check.clone(),
         web_fetch: cli.web_fetch,
+        web_search: cli.web_search,
         persistent_shell: cli.persistent_shell,
     };
     if let Some(check_cmd) = cli.check {
@@ -358,6 +364,9 @@ async fn main() -> anyhow::Result<()> {
     }
     if cli.web_fetch {
         config.web_fetch = Some(true);
+    }
+    if cli.web_search {
+        config.web_search.enabled = Some(true);
     }
     if cli.persistent_shell {
         config.persistent_shell = Some(true);
@@ -433,6 +442,9 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    let workspace_trusted =
+        cli.trust_workspace || matches!(loaded.trust, WorkspaceTrustStatus::Trusted { .. });
+
     if cli.acp {
         warn_untrusted_non_interactive(&loaded.trust);
         let connection = resolve_connection_spec(spec).await;
@@ -446,6 +458,7 @@ async fn main() -> anyhow::Result<()> {
             capabilities: base_capabilities,
             start_in_plan_mode: cli.plan,
             max_steps,
+            workspace_trusted,
         })
         .await;
     }
@@ -465,6 +478,7 @@ async fn main() -> anyhow::Result<()> {
             initial_chat,
             max_steps,
             include_deltas: true,
+            workspace_trusted,
         })
         .await;
     }
@@ -484,6 +498,7 @@ async fn main() -> anyhow::Result<()> {
             initial_images,
             cli.output,
             max_steps,
+            workspace_trusted,
         )
         .await;
         if let Some(wt) = worktree_info
@@ -553,53 +568,40 @@ async fn main() -> anyhow::Result<()> {
 
 
 
+/// Filters configured MCP servers according to active workspace capabilities and sandbox mode.
+///
+/// - In read-only modes (both edits and bash disabled), no MCP servers are connected because MCP
+///   tools can mutate external state or execute arbitrary code outside Entropy's sandbox.
+/// - Remote HTTP servers require network access (`sandbox.allows_network()`).
+/// - Local stdio servers spawn host subprocesses outside the OS sandbox, so they require
+///   `capabilities.bash && !sandbox.is_enabled()`.
+pub(crate) fn filter_allowed_mcp_servers(
+    servers: &std::collections::BTreeMap<String, entropy::McpServerConfig>,
+    capabilities: WorkspaceCapabilities,
+    sandbox: SandboxMode,
+) -> std::collections::BTreeMap<String, entropy::McpServerConfig> {
+    if !capabilities.edits && !capabilities.bash {
+        return std::collections::BTreeMap::new();
+    }
+    servers
+        .iter()
+        .filter(|(_, srv)| {
+            if srv.is_http() {
+                sandbox.allows_network()
+            } else {
+                capabilities.bash && !sandbox.is_enabled()
+            }
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 /// Optional host-delegated I/O overrides (used by ACP v1 `fs/*` and `terminal/*`).
 #[derive(Default)]
 pub(crate) struct TurnHostOverrides {
     pub host_fs: Option<Arc<dyn HostFileSystem>>,
     pub runner: Option<Arc<dyn CommandRunner>>,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_turn_config(
-    project_name: &str,
-    project_id: &str,
-    workspace_root: &PathBuf,
-    store: ChatStore,
-    connection: &connect::Connection,
-    config: &EntropyConfig,
-    post_edit_check: Option<&str>,
-    mcp: Option<Arc<McpManager>>,
-    lsp: Option<Arc<LspManager>>,
-    discovered_skills: &[entropy::Skill],
-    approvals: ApprovalPolicy,
-    sandbox: SandboxMode,
-    capabilities: WorkspaceCapabilities,
-    sessions: Option<Arc<SessionManager>>,
-    checkpoint: Option<Arc<CheckpointRecorder>>,
-    subagent_tx: Option<mpsc::UnboundedSender<TuiEvent>>,
-    non_interactive: bool,
-) -> anyhow::Result<TurnConfig> {
-    build_turn_config_with_host(
-        project_name,
-        project_id,
-        workspace_root,
-        store,
-        connection,
-        config,
-        post_edit_check,
-        mcp,
-        lsp,
-        discovered_skills,
-        approvals,
-        sandbox,
-        capabilities,
-        sessions,
-        checkpoint,
-        subagent_tx,
-        non_interactive,
-        TurnHostOverrides::default(),
-    )
+    pub workspace_trusted: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -688,9 +690,13 @@ pub(crate) fn build_turn_config_with_host(
     prompt_cfg.commands = capabilities.bash;
     prompt_cfg.edits = capabilities.edits;
     prompt_cfg.subagents = capabilities.subagents;
+    prompt_cfg.trust_project_prompts = host.workspace_trusted;
     prompt_cfg.skills = discovered_skills.to_vec();
 
-    let mut workspace = Workspace::new(&folders, runner.clone(), capabilities.edits)?;
+    let endpoint = connection.endpoint();
+    let runtime_profile = entropy::RuntimeProfile::detect(&endpoint);
+    let mut workspace = Workspace::new(&folders, runner.clone(), capabilities.edits)?
+        .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32);
     if let Some(host_fs) = host.host_fs {
         workspace = workspace.with_host_fs(host_fs);
     }
@@ -698,6 +704,8 @@ pub(crate) fn build_turn_config_with_host(
         workspace = workspace.with_allowed_read_files(discovered_skills.iter().map(|s| s.path.clone()));
     }
     if let Some(sess) = &sessions {
+        sess.file_tracker()
+            .set_dedup_window(runtime_profile.read_dedup_window);
         workspace = workspace
             .with_read_tracker(sess.file_tracker())
             .with_background_processes(sess.background_processes());
@@ -705,7 +713,11 @@ pub(crate) fn build_turn_config_with_host(
     if let Some(ckpt) = checkpoint {
         workspace = workspace.with_checkpoint(ckpt);
     }
-    if let Some(cmd) = entropy::resolve_post_edit_check(post_edit_check, workspace_root) {
+    if let Some(cmd) = entropy::resolve_post_edit_check_with_trust(
+        post_edit_check,
+        workspace_root,
+        host.workspace_trusted,
+    ) {
         let timeout = Duration::from_secs(config.post_edit_check_timeout_secs.unwrap_or(15));
         workspace = workspace.with_post_edit_check(cmd, timeout);
     }
@@ -713,7 +725,6 @@ pub(crate) fn build_turn_config_with_host(
         workspace = workspace.with_lsp(lsp_mgr.clone());
     }
 
-    let endpoint = connection.endpoint();
     let subagent_endpoint = config
         .resolve_subagent_endpoint(&endpoint)
         .unwrap_or_else(|| endpoint.clone());
@@ -755,7 +766,19 @@ pub(crate) fn build_turn_config_with_host(
     if config.web_fetch == Some(true) && sandbox.allows_network() {
         let cap = entropy::inline_output_cap(endpoint.context_window)
             .min(DEFAULT_WEB_FETCH_MAX_CHARS);
-        extra_tools.push(Arc::new(WebFetchProvider::new(cap)));
+        let mut fetcher = WebFetchProvider::new(cap);
+        if let Some((fc_url, fc_key)) = config.web_search.firecrawl_scrape_target() {
+            fetcher = fetcher.with_firecrawl(fc_url, fc_key);
+        }
+        extra_tools.push(Arc::new(fetcher));
+    }
+    if config.web_search.is_enabled() && sandbox.allows_network() {
+        let cap = entropy::inline_output_cap(endpoint.context_window)
+            .min(DEFAULT_WEB_SEARCH_MAX_CHARS);
+        extra_tools.push(Arc::new(WebSearchProvider::from_config(
+            &config.web_search,
+            cap,
+        )));
     }
     if !config.tools.is_empty() && capabilities.bash {
         extra_tools.push(Arc::new(CustomToolRegistry::new(
@@ -991,6 +1014,20 @@ async fn tui_event_loop(
     let mut ticker = tokio::time::interval(Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    if state.config.web_search.is_enabled() {
+        if !state.sandbox.allows_network() {
+            state.push_notice(
+                "Web search is disabled while offline sandbox (`--sandbox workspace`) is active.",
+                false,
+            );
+        } else if state.config.web_search.provider.is_none() {
+            state.push_notice(
+                "Web search enabled (provider: duckduckgo, zero-key default). You can configure other providers (`searxng`, `firecrawl`, `kagi`, `brave`, `tavily`, `exa`) under `[web_search]` in `~/.config/entropy/config.toml`.",
+                false,
+            );
+        }
+    }
+
     // Kick off ALL initialization probes asynchronously in parallel so frame 1 renders in <10ms
     // and the user can immediately type and even queue a prompt before the backend responds.
     {
@@ -1023,14 +1060,15 @@ async fn tui_event_loop(
         });
     }
     spawn_git_probe(&state.workspace_root, &tx);
-    if !state.config.mcp.is_empty() {
+    let allowed_mcp =
+        filter_allowed_mcp_servers(&state.config.mcp, state.capabilities, state.sandbox);
+    if !allowed_mcp.is_empty() {
         state.mcp_seq = state.mcp_seq.wrapping_add(1);
         let mcp_seq = state.mcp_seq;
-        let servers = state.config.mcp.clone();
         let root = state.workspace_root.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
-            let mgr = Arc::new(McpManager::connect_all(&servers, &root).await);
+            let mgr = Arc::new(McpManager::connect_all(&allowed_mcp, &root).await);
             let _ = tx.send(TuiEvent::McpReady {
                 seq: mcp_seq,
                 manager: mgr,
@@ -1220,13 +1258,14 @@ async fn tui_event_loop(
                         .last_llm_activity
                         .is_some_and(|t| t.elapsed() >= IDLE_WARM_AFTER);
                 if can_warm {
-                    let host = if state.persistent_shell {
-                        TurnHostOverrides {
-                            host_fs: None,
-                            runner: Some(state.persistent_shell_runner()),
-                        }
-                    } else {
-                        TurnHostOverrides::default()
+                    let workspace_trusted =
+                        matches!(state.workspace_trust, WorkspaceTrustStatus::Trusted { .. });
+                    let host = TurnHostOverrides {
+                        host_fs: None,
+                        runner: state
+                            .persistent_shell
+                            .then(|| state.persistent_shell_runner()),
+                        workspace_trusted,
                     };
                     if let Ok(turn_cfg) = build_turn_config_with_host(
                         &state.project_name,
@@ -1263,6 +1302,7 @@ async fn tui_event_loop(
                         );
                         let sys = turn_cfg.system_prompt;
                         let mut tools = turn_cfg.workspace.definitions();
+                        tools.push(entropy::engine::tasks_tool_definition());
                         if let Some(sub) = &turn_cfg.subagents {
                             tools.push(sub.tool_definition());
                         }
@@ -1511,7 +1551,13 @@ fn open_external_editor(
         p
     };
 
-    let (editor, status) = run_external_editor_on_path(terminal, state.inline_mode, &tmp_path)?;
+    let (editor, status) = match run_external_editor_on_path(terminal, state.inline_mode, &tmp_path) {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
 
     match status {
         Ok(st) if st.success() => {
@@ -1591,49 +1637,62 @@ fn copy_last_response(state: &mut AppState) {
 }
 
 fn copy_text_to_clipboard(state: &mut AppState, label: &str, text: &str) {
-    // 1. Emit OSC 52 escape sequence (works natively in Ghostty, Kitty, WezTerm, iTerm2, SSH, tmux).
-    let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-    let mut out = io::stdout();
-    let _ = write!(out, "\x1b]52;c;{b64}\x07");
-    let _ = out.flush();
-
-    // 2. Best-effort OS clipboard command so local paste works even in terminals without OSC 52.
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(mut child) = std::process::Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = child.wait();
-        }
+    // 1. Emit OSC 52 escape sequence for bounded payloads (works natively in Ghostty, Kitty,
+    // WezTerm, iTerm2, SSH, tmux; cap at 64 KiB so giant payloads don't stall/truncate terminals).
+    const MAX_OSC52_BYTES: usize = 64 * 1024;
+    if text.len() <= MAX_OSC52_BYTES {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let mut out = io::stdout();
+        let _ = write!(out, "\x1b]52;c;{b64}\x07");
+        let _ = out.flush();
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+
+    // 2. Best-effort OS clipboard command on a detached thread so the TUI event loop never blocks
+    // waiting on `pbcopy`/`wl-copy`/`xclip`/`xsel`.
+    #[cfg(unix)]
     {
-        for (prog, args) in [
-            ("wl-copy", &[][..]),
-            ("xclip", &["-selection", "clipboard"][..]),
-            ("xsel", &["--clipboard", "--input"][..]),
-        ] {
-            if let Ok(mut child) = std::process::Command::new(prog)
-                .args(args)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
+        let payload = text.to_string();
+        let _ = std::thread::Builder::new()
+            .name("entropy-clipboard".into())
+            .spawn(move || {
+                #[cfg(target_os = "macos")]
+                {
+                    if let Ok(mut child) = std::process::Command::new("pbcopy")
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                    {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            let _ = stdin.write_all(payload.as_bytes());
+                        }
+                        let _ = child.wait();
+                    }
                 }
-                if child.wait().is_ok_and(|s| s.success()) {
-                    break;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    for (prog, args) in [
+                        ("wl-copy", &[][..]),
+                        ("xclip", &["-selection", "clipboard"][..]),
+                        ("xsel", &["--clipboard", "--input"][..]),
+                    ] {
+                        if let Ok(mut child) = std::process::Command::new(prog)
+                            .args(args)
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn()
+                        {
+                            if let Some(mut stdin) = child.stdin.take() {
+                                let _ = stdin.write_all(payload.as_bytes());
+                            }
+                            if child.wait().is_ok_and(|s| s.success()) {
+                                break;
+                            }
+                        }
+                    }
                 }
-            }
-        }
+            });
     }
 
     state.push_notice(
@@ -1713,18 +1772,24 @@ fn flush_queued_prompt(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent
         return;
     };
     if state.connection.is_ready() && !state.connection.missing_required_key() {
-        if state.pending_images.is_empty() {
-            state.pending_images = queued.images;
+        if !queued.images.is_empty() {
+            let mut merged = queued.images;
+            merged.append(&mut state.pending_images);
+            state.pending_images = merged;
         }
         submit_user_message(state, queued.text, tx);
     } else {
         if state.composer.text.is_empty() {
             state.composer.text = queued.text;
-            state.composer.cursor = state.composer.text.len();
-            state.on_composer_edited();
+        } else if !queued.text.is_empty() {
+            state.composer.text = format!("{}\n\n{}", queued.text, state.composer.text);
         }
-        if state.pending_images.is_empty() {
-            state.pending_images = queued.images;
+        state.composer.cursor = state.composer.text.len();
+        state.on_composer_edited();
+        if !queued.images.is_empty() {
+            let mut merged = queued.images;
+            merged.append(&mut state.pending_images);
+            state.pending_images = merged;
         }
         state.push_notice(
             "Backend isn't ready yet — your queued prompt was restored to the composer.",
@@ -1811,7 +1876,11 @@ pub(crate) fn submit_user_message(
         return;
     }
 
-    launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx);
+    if !launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx) {
+        state.chat.messages.pop();
+        let _ = state.store.save(&mut state.chat);
+        state.pending_images = images;
+    }
 }
 
 pub(crate) fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
@@ -1854,7 +1923,7 @@ pub(crate) fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::Unbounded
 
     let turn_message_index = state.chat.messages.len();
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, "Resumed turn"));
-    launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx);
+    let _ = launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx);
 }
 
 fn launch_turn_task(
@@ -1864,14 +1933,15 @@ fn launch_turn_task(
     follow_up_rx: mpsc::UnboundedReceiver<serde_json::Value>,
     checkpoint: Arc<CheckpointRecorder>,
     tx: &mpsc::UnboundedSender<TuiEvent>,
-) {
-    let host = if state.persistent_shell {
-        TurnHostOverrides {
-            host_fs: None,
-            runner: Some(state.persistent_shell_runner()),
-        }
-    } else {
-        TurnHostOverrides::default()
+) -> bool {
+    let workspace_trusted =
+        matches!(state.workspace_trust, WorkspaceTrustStatus::Trusted { .. });
+    let host = TurnHostOverrides {
+        host_fs: None,
+        runner: state
+            .persistent_shell
+            .then(|| state.persistent_shell_runner()),
+        workspace_trusted,
     };
     let mut cfg = match build_turn_config_with_host(
         &state.project_name,
@@ -1897,7 +1967,7 @@ fn launch_turn_task(
         Err(e) => {
             state.sessions.end_turn(&state.chat.id);
             state.push_notice(format!("Couldn't initialize workspace: {e:#}"), true);
-            return;
+            return false;
         }
     };
     cfg.max_steps = state.max_steps;
@@ -1962,5 +2032,6 @@ fn launch_turn_task(
             checkpoint: checkpoint.finish(),
         });
     });
+    true
 }
 

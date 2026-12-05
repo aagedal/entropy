@@ -208,6 +208,7 @@ pub struct RpcConfig {
     pub initial_chat: Chat,
     pub max_steps: usize,
     pub include_deltas: bool,
+    pub workspace_trusted: bool,
 }
 
 /// Runs bidirectional JSONL RPC over process stdin/stdout.
@@ -247,9 +248,11 @@ where
         };
     }
 
-    let mcp_manager = if !cfg.config.mcp.is_empty() {
+    let allowed_mcp =
+        crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox);
+    let mcp_manager = if !allowed_mcp.is_empty() {
         Some(Arc::new(
-            McpManager::connect_all(&cfg.config.mcp, &cfg.workspace_root).await,
+            McpManager::connect_all(&allowed_mcp, &cfg.workspace_root).await,
         ))
     } else {
         None
@@ -284,8 +287,8 @@ where
     let event_log_weak = Arc::downgrade(&event_log);
     let writer_for_events = writer.clone();
     let deltas_flag = include_deltas.clone();
-    let metrics_state: Arc<Mutex<(Option<TurnMetrics>, TurnMetrics)>> =
-        Arc::new(Mutex::new((None, TurnMetrics::default())));
+    let metrics_state: Arc<Mutex<(String, Option<TurnMetrics>, TurnMetrics)>> =
+        Arc::new(Mutex::new((chat.id.clone(), None, TurnMetrics::default())));
     let metrics_for_pump = metrics_state.clone();
     let event_pump = tokio::spawn(async move {
         let mut last_sent_seq = 0u64;
@@ -565,7 +568,11 @@ where
                                 active_turn = true;
                                 write_ok(&writer, req_id, json!({"started": true, "chat": chat.id})).await;
                             }
-                            Err(e) => write_err(&writer, req_id, format!("{e:#}")).await,
+                            Err(e) => {
+                                chat.messages.pop();
+                                let _ = cfg.store.save(&mut chat);
+                                write_err(&writer, req_id, format!("{e:#}")).await;
+                            }
                         }
                     }
 
@@ -663,6 +670,9 @@ where
                             allow_tool,
                             auto_allow_session,
                         );
+                        if answered && allow && auto_allow_session {
+                            cfg.approvals = ApprovalPolicy::Never;
+                        }
                         write_ok(&writer, req_id, json!({"answered": answered, "call": call, "allow": allow})).await;
                     }
 
@@ -691,7 +701,8 @@ where
                     }
 
                     RpcCommand::State => {
-                        let (last_metrics, session_metrics) = metrics_state.lock().unwrap().clone();
+                        let (_, last_metrics, session_metrics) =
+                            metrics_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         write_ok(
                             &writer,
                             req_id,
@@ -712,6 +723,7 @@ where
                                 "checkpoints": checkpoints.len(),
                                 "dangling_tool_calls": chat.dangling_tool_calls().len(),
                                 "pending_approvals": sessions.pending_approvals(&chat.id),
+                                "tasks": chat.tasks,
                                 "last_turn_metrics": last_metrics,
                                 "session_metrics": session_metrics,
                                 "latest_seq": event_log.latest_seq(),
@@ -815,10 +827,11 @@ where
                                     .await;
                                 checkpoints = cfg.store.load_checkpoints(&project_id, &chat.id);
                                 redo_checkpoints.clear();
+                                persistent_runner = None;
                                 sessions.file_tracker().clear();
                                 sessions.clear_session_approvals();
                                 *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    (None, TurnMetrics::default());
+                                    (chat.id.clone(), None, TurnMetrics::default());
                                 write_ok(
                                     &writer,
                                     req_id,
@@ -845,10 +858,11 @@ where
                         chat = Chat::new(&project_id);
                         checkpoints.clear();
                         redo_checkpoints.clear();
+                        persistent_runner = None;
                         sessions.file_tracker().clear();
                         sessions.clear_session_approvals();
                         *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
-                            (None, TurnMetrics::default());
+                            (chat.id.clone(), None, TurnMetrics::default());
                         write_ok(&writer, req_id, json!({"chat": chat.id})).await;
                     }
 
@@ -868,10 +882,11 @@ where
                                 chat = forked;
                                 checkpoints.clear();
                                 redo_checkpoints.clear();
+                                persistent_runner = None;
                                 sessions.file_tracker().clear();
                                 sessions.clear_session_approvals();
                                 *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    (None, TurnMetrics::default());
+                                    (chat.id.clone(), None, TurnMetrics::default());
                                 write_ok(
                                     &writer,
                                     req_id,
@@ -901,10 +916,11 @@ where
                                     chat = Chat::new(&project_id);
                                     checkpoints.clear();
                                     redo_checkpoints.clear();
+                                    persistent_runner = None;
                                     sessions.file_tracker().clear();
                                     sessions.clear_session_approvals();
                                     *metrics_state.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        (None, TurnMetrics::default());
+                                        (chat.id.clone(), None, TurnMetrics::default());
                                 }
                                 write_ok(
                                     &writer,
@@ -1038,6 +1054,7 @@ where
                             continue;
                         }
                         redo_checkpoints.clear();
+                        persistent_runner = None;
                         chat.messages.truncate(target);
                         if chat
                             .compaction
@@ -1232,7 +1249,10 @@ where
                                 cfg.approvals = ApprovalPolicy::Everything;
                                 sessions.clear_session_approvals();
                             }
-                            "never" => cfg.approvals = ApprovalPolicy::Never,
+                            "never" => {
+                                cfg.approvals = ApprovalPolicy::Never;
+                                sessions.set_auto_allow_session(true);
+                            }
                             other => {
                                 write_err(
                                     &writer,
@@ -1500,7 +1520,7 @@ where
 async fn emit_rpc_event(
     ev: &entropy::SequencedEvent,
     last_seq: &mut u64,
-    metrics_for_pump: &Arc<Mutex<(Option<TurnMetrics>, TurnMetrics)>>,
+    metrics_for_pump: &Arc<Mutex<(String, Option<TurnMetrics>, TurnMetrics)>>,
     deltas_flag: &Arc<AtomicBool>,
     writer: &AsyncFrameWriter,
 ) -> bool {
@@ -1508,11 +1528,12 @@ async fn emit_rpc_event(
         return true;
     }
     *last_seq = ev.seq;
-    if let HarnessEvent::Metrics { metrics, .. } = &ev.event
+    if let HarnessEvent::Metrics { chat, metrics } = &ev.event
         && let Ok(mut guard) = metrics_for_pump.lock()
+        && guard.0 == *chat
     {
-        guard.1.accumulate(metrics);
-        guard.0 = Some(metrics.clone());
+        guard.2.accumulate(metrics);
+        guard.1 = Some(metrics.clone());
     }
     if matches!(ev.event, HarnessEvent::Delta { .. }) && !deltas_flag.load(Ordering::Relaxed) {
         return true;
@@ -1599,6 +1620,7 @@ fn spawn_rpc_turn(
     let host_overrides = crate::TurnHostOverrides {
         host_fs: None,
         runner: host_runner,
+        workspace_trusted: cfg.workspace_trusted,
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         project_name,

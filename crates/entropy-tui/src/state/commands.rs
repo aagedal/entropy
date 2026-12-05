@@ -234,11 +234,18 @@ impl AppState {
         } else {
             String::new()
         };
+        let runtime_profile = entropy::RuntimeProfile::detect(&self.connection.endpoint());
+        let profile_line = format!("\nProfile: {}", runtime_profile.summary());
         let subagent_line = self
             .config
             .resolve_subagent_endpoint(&self.connection.endpoint())
             .map(|sub| {
-                let sub_budget = entropy::SubagentBudget::for_endpoint(&sub).with_overrides(
+                let sub_profile = entropy::RuntimeProfile::detect(&sub);
+                let sub_budget = entropy::SubagentBudget::for_profile(
+                    &sub_profile,
+                    entropy::SubagentMode::ReadOnly,
+                )
+                .with_overrides(
                     self.config.subagent.max_steps,
                     self.config.subagent.max_tokens,
                     self.config.subagent.max_duration_secs,
@@ -329,7 +336,7 @@ impl AppState {
         };
         format!(
             "Context: ~{used}/{} tok ({pct}%) · mode: {mode} · think: {} · sandbox: {}{profile_note}\n\
-             Endpoint: {} ({} · {}) · model: {}{subagent_line}\n\
+             Endpoint: {} ({} · {}) · model: {}{profile_line}{subagent_line}\n\
              Breakdown: system ~{sys_toks}{mem_note} · tools ~{tool_toks} · active msgs ({}) ~{msg_toks}{cache_line}{telemetry_line}\n\
              Thresholds: prune @ {} ({:.0}% → {:.0}%) · auto-compact @ {} ({:.0}%){bg_compact_note} · history: {compacted}{prune_note}",
             budget.context_window,
@@ -720,12 +727,13 @@ impl AppState {
                 } else if matches!(rest.to_ascii_lowercase().as_str(), "off" | "none" | "disable") {
                     self.post_edit_check = None;
                     self.lsp_manager = (!self.config.lsp.is_empty()).then(|| {
-                        Arc::new(LspManager::new(
+                        let mgr = LspManager::new(
                             &self.workspace_root,
                             self.config.lsp.clone(),
                             false,
-                        ))
-                    });
+                        );
+                        mgr.is_active().then(|| Arc::new(mgr))
+                    }).flatten();
                     self.push_notice("Post-edit checker disabled.", false);
                 } else if rest.eq_ignore_ascii_case("lsp") {
                     self.post_edit_check = Some("lsp".to_string());
@@ -782,6 +790,102 @@ impl AppState {
                 CommandAction::None
             }
             "search" | "find" => self.open_search_overlay(rest),
+            "tasks" | "todo" => {
+                if matches!(rest.trim().to_ascii_lowercase().as_str(), "clear" | "reset") {
+                    self.chat.tasks.clear();
+                    let _ = self.store.save(&mut self.chat);
+                    self.push_notice("Cleared session task list.", false);
+                } else {
+                    self.push_notice(entropy::format_task_list(&self.chat.tasks), false);
+                }
+                CommandAction::None
+            }
+            "web-search" | "websearch" | "web" => {
+                let arg = rest.trim().to_ascii_lowercase();
+                let (action, explicit_provider) = match arg.split_once(char::is_whitespace) {
+                    Some((a, b)) => (a, Some(b.trim())),
+                    None => (arg.as_str(), None),
+                };
+                match action {
+                    "on" | "enable" => {
+                        if !self.sandbox.allows_network() {
+                            self.push_notice(
+                                "Cannot enable web search while offline sandbox (`--sandbox workspace`) is active. Switch to `--sandbox workspace-net` or `off` first.",
+                                true,
+                            );
+                            return CommandAction::None;
+                        }
+                        if let Some(prov_name) = explicit_provider.filter(|s| !s.is_empty()) {
+                            let Some(kind) = entropy::WebSearchProviderKind::parse(prov_name) else {
+                                self.push_notice(
+                                    format!(
+                                        "Unknown web_search provider `{prov_name}` (supported: duckduckgo, searxng, firecrawl, kagi, brave, tavily, exa)."
+                                    ),
+                                    true,
+                                );
+                                return CommandAction::None;
+                            };
+                            self.config.web_search.provider = Some(kind);
+                        }
+                        self.config.web_search.enabled = Some(true);
+                        let prov = self.config.web_search.effective_provider();
+                        if prov == entropy::WebSearchProviderKind::DuckDuckGo {
+                            self.push_notice(
+                                "Web search enabled (provider: duckduckgo, zero-key default). Note: you can configure other providers (`searxng`, `firecrawl`, `kagi`, `brave`, `tavily`, `exa`) under `[web_search]` in `~/.config/entropy/config.toml`.",
+                                false,
+                            );
+                        } else {
+                            self.push_notice(
+                                format!(
+                                    "Web search enabled (provider: {}). You can adjust provider URLs/keys under `[web_search]` in `~/.config/entropy/config.toml`.",
+                                    prov.as_str()
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    "off" | "disable" => {
+                        self.config.web_search.enabled = Some(false);
+                        self.push_notice(
+                            "Web search disabled (0 tool schema tokens).",
+                            false,
+                        );
+                    }
+                    "" | "status" | "show" => {
+                        let enabled = self.config.web_search.is_enabled();
+                        let prov = self.config.web_search.effective_provider();
+                        let state_str = if !enabled {
+                            "off (run `/web-search on` to enable)".to_string()
+                        } else if !self.sandbox.allows_network() {
+                            format!(
+                                "blocked by offline sandbox (`--sandbox workspace`; configured provider: {})",
+                                prov.as_str()
+                            )
+                        } else {
+                            let target = self
+                                .config
+                                .web_search
+                                .resolved_url()
+                                .map(|u| format!(" @ {u}"))
+                                .unwrap_or_default();
+                            format!("on ({}{target})", prov.as_str())
+                        };
+                        self.push_notice(
+                            format!(
+                                "Web search: {state_str}. Configure providers (`duckduckgo`, `searxng`, `firecrawl`, `kagi`, `brave`, `tavily`, `exa`) under `[web_search]` in `~/.config/entropy/config.toml`."
+                            ),
+                            false,
+                        );
+                    }
+                    _ => {
+                        self.push_notice(
+                            "Usage: `/web-search [on [provider] | off | status]` (providers: duckduckgo, searxng, firecrawl, kagi, brave, tavily, exa).",
+                            true,
+                        );
+                    }
+                }
+                CommandAction::None
+            }
             "memory" | "mem" => {
                 let (sub, arg) = match rest.split_once(char::is_whitespace) {
                     Some((s, a)) => (s.trim().to_ascii_lowercase(), a.trim()),
@@ -895,7 +999,9 @@ impl AppState {
                 match self.store.save(&mut forked) {
                     Ok(()) => {
                         self.chat = forked;
+                        self.invalidate_transcript_cache();
                         self.sessions.file_tracker().clear();
+                        self.sessions.clear_session_approvals();
                         self.notices.clear();
                         self.checkpoints.clear();
                         self.redo_checkpoints.clear();
@@ -1285,7 +1391,23 @@ impl AppState {
                         true,
                     );
                 } else if let Some(path) = path {
-                    let mut to_save = EntropyConfig::load_file(&path).unwrap_or_default();
+                    let mut to_save = if path.exists() {
+                        match EntropyConfig::load_file(&path) {
+                            Ok(cfg) => cfg,
+                            Err(e) => {
+                                self.push_notice(
+                                    format!(
+                                        "Existing config {} couldn't be parsed ({e:#}); fix it before running `/config save`.",
+                                        path.display()
+                                    ),
+                                    true,
+                                );
+                                return CommandAction::None;
+                            }
+                        }
+                    } else {
+                        EntropyConfig::default()
+                    };
                     let endpoint_changed = to_save.profile != self.connection.profile
                         || to_save.provider != self.connection.provider
                         || (self.connection.profile.is_none()
@@ -1318,6 +1440,8 @@ impl AppState {
                     }
                     if !self.connection.model.is_empty() {
                         to_save.model = Some(self.connection.model.clone());
+                    } else {
+                        to_save.model = None;
                     }
                     to_save.approvals = Some(
                         match self.approvals {

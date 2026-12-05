@@ -119,18 +119,35 @@ pub struct McpServerStatus {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 struct ServerCapabilities {
+    tools: bool,
     resources: bool,
     prompts: bool,
 }
 
+impl Default for ServerCapabilities {
+    fn default() -> Self {
+        Self {
+            tools: true,
+            resources: false,
+            prompts: false,
+        }
+    }
+}
+
 impl ServerCapabilities {
     fn from_init_result(result: &Value) -> Self {
-        let caps = result.get("capabilities");
+        let Some(caps) = result.get("capabilities").and_then(Value::as_object) else {
+            return Self::default();
+        };
+        let resources = caps.contains_key("resources");
+        let prompts = caps.contains_key("prompts");
+        let tools = caps.contains_key("tools") || (!resources && !prompts);
         Self {
-            resources: caps.and_then(|c| c.get("resources")).is_some(),
-            prompts: caps.and_then(|c| c.get("prompts")).is_some(),
+            tools,
+            resources,
+            prompts,
         }
     }
 }
@@ -446,7 +463,7 @@ async fn send_stdio_request(
             // Respond to server-to-client requests (e.g., `ping`) so the server doesn't stall
             // awaiting a reply before answering our in-flight request.
             if let Some(req_method) = val.get("method").and_then(Value::as_str)
-                && let Some(req_id) = val.get("id")
+                && let Some(req_id) = val.get("id").filter(|v| !v.is_null())
             {
                 let reply = if req_method == "ping" {
                     json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })
@@ -575,6 +592,7 @@ impl HttpMcpClient {
         let initial_caps = if is_stateless {
             // Stateless `2026-07-28` servers skip `initialize`; probe resources/prompts gracefully.
             ServerCapabilities {
+                tools: true,
                 resources: true,
                 prompts: true,
             }
@@ -612,6 +630,7 @@ impl HttpMcpClient {
         *self.protocol_version.lock().await = MCP_STATELESS_PROTOCOL_VERSION.to_string();
         *self.session_id.lock().await = None;
         *self.capabilities.lock().await = ServerCapabilities {
+            tools: true,
             resources: true,
             prompts: true,
         };
@@ -630,11 +649,10 @@ impl HttpMcpClient {
         {
             return true;
         }
-        if let Some(cached) = *self.pkce_refresh_available.lock().await {
-            return cached;
+        if *self.pkce_refresh_available.lock().await == Some(true) {
+            return true;
         }
         let Some(store_path) = McpTokenStore::default_path() else {
-            *self.pkce_refresh_available.lock().await = Some(false);
             return false;
         };
         let url = self.url.clone();
@@ -645,7 +663,9 @@ impl HttpMcpClient {
         })
         .await
         .unwrap_or(false);
-        *self.pkce_refresh_available.lock().await = Some(has_refresh);
+        if has_refresh {
+            *self.pkce_refresh_available.lock().await = Some(true);
+        }
         has_refresh
     }
 
@@ -755,6 +775,9 @@ impl HttpMcpClient {
         };
 
         let Some(record) = record_opt else {
+            if force_refresh {
+                *guard = None;
+            }
             return Ok(None);
         };
         let now_unix = std::time::SystemTime::now()
@@ -916,8 +939,17 @@ impl HttpMcpClient {
         if let Some(ref token) = sent_token {
             req = req.bearer_auth(token);
         }
+        let mut custom_headers = reqwest::header::HeaderMap::new();
         for (k, v) in &self.cfg.headers {
-            req = req.header(k, v);
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                custom_headers.insert(name, val);
+            }
+        }
+        if !custom_headers.is_empty() {
+            req = req.headers(custom_headers);
         }
         Ok((req, sid, sent_token))
     }
@@ -1055,7 +1087,10 @@ impl HttpMcpClient {
             let text = String::from_utf8_lossy(&body);
             let trimmed = text.trim();
             if trimmed.is_empty() {
-                return Ok(Value::Null);
+                return Err(HttpMcpError::Other(anyhow::anyhow!(
+                    "MCP server `{}` returned empty response body for `{method}`",
+                    self.name
+                )));
             }
             let val: Value = serde_json::from_str(trimmed)
                 .with_context(|| format!("invalid JSON from MCP server `{}`", self.name))
@@ -1639,57 +1674,64 @@ impl McpManager {
                 );
             }
             match McpTransportClient::connect(&name, &cfg, cwd).await {
-                Ok(client) => match client.list_tools(&name).await {
-                    Ok(server_tools) => {
-                        let caps = client.capabilities().await;
-                        let proto = client.protocol_version().await;
-                        let server_resources = if caps.resources {
-                            client.list_resources(&name).await.unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        let server_prompts = if caps.prompts {
-                            client.list_prompts(&name).await.unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        let names = server_tools
-                            .iter()
-                            .map(|t| t.qualified_name.clone())
-                            .collect();
-                        let status = McpServerStatus {
-                            name: name.clone(),
-                            command: target,
-                            connected: true,
-                            tools: names,
-                            resources: server_resources.len(),
-                            prompts: server_prompts.len(),
-                            protocol: Some(proto),
-                            error: None,
-                        };
-                        (
-                            name,
-                            Some(Arc::new(client)),
-                            server_tools,
-                            server_resources,
-                            server_prompts,
-                            status,
-                        )
+                Ok(client) => {
+                    let caps = client.capabilities().await;
+                    let tools_res = if caps.tools {
+                        client.list_tools(&name).await
+                    } else {
+                        Ok(Vec::new())
+                    };
+                    match tools_res {
+                        Ok(server_tools) => {
+                            let proto = client.protocol_version().await;
+                            let server_resources = if caps.resources {
+                                client.list_resources(&name).await.unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let server_prompts = if caps.prompts {
+                                client.list_prompts(&name).await.unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let names = server_tools
+                                .iter()
+                                .map(|t| t.qualified_name.clone())
+                                .collect();
+                            let status = McpServerStatus {
+                                name: name.clone(),
+                                command: target,
+                                connected: true,
+                                tools: names,
+                                resources: server_resources.len(),
+                                prompts: server_prompts.len(),
+                                protocol: Some(proto),
+                                error: None,
+                            };
+                            (
+                                name,
+                                Some(Arc::new(client)),
+                                server_tools,
+                                server_resources,
+                                server_prompts,
+                                status,
+                            )
+                        }
+                        Err(e) => {
+                            let status = McpServerStatus {
+                                name: name.clone(),
+                                command: target,
+                                connected: false,
+                                tools: Vec::new(),
+                                resources: 0,
+                                prompts: 0,
+                                protocol: cfg.protocol.clone(),
+                                error: Some(format!("{e:#}")),
+                            };
+                            (name, None, Vec::new(), Vec::new(), Vec::new(), status)
+                        }
                     }
-                    Err(e) => {
-                        let status = McpServerStatus {
-                            name: name.clone(),
-                            command: target,
-                            connected: false,
-                            tools: Vec::new(),
-                            resources: 0,
-                            prompts: 0,
-                            protocol: cfg.protocol.clone(),
-                            error: Some(format!("{e:#}")),
-                        };
-                        (name, None, Vec::new(), Vec::new(), Vec::new(), status)
-                    }
-                },
+                }
                 Err(e) => {
                     let status = McpServerStatus {
                         name: name.clone(),

@@ -55,6 +55,46 @@ pub struct EditOutcome {
     pub diff: String,
 }
 
+/// Default minimum interior-line similarity required for [`MatchStrategy::BlockAnchor`].
+pub const DEFAULT_BLOCK_ANCHOR_THRESHOLD: f32 = 0.65;
+
+/// Returns `true` for languages/file formats where leading indentation is syntactically
+/// significant, so [`MatchStrategy::LineTrimmed`] (which flattens per-line relative indentation)
+/// should be skipped in favor of indentation-preserving strategies.
+pub fn is_indentation_sensitive_path(display_path: &str) -> bool {
+    let file_name = std::path::Path::new(display_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(display_path);
+    if matches!(
+        file_name,
+        "Makefile" | "makefile" | "GNUmakefile" | "Justfile" | "justfile"
+    ) {
+        return true;
+    }
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    matches!(
+        ext.as_deref(),
+        Some(
+            "py" | "pyi"
+                | "yaml"
+                | "yml"
+                | "nim"
+                | "hs"
+                | "lhs"
+                | "pug"
+                | "jade"
+                | "sass"
+                | "coffee"
+                | "haml"
+                | "mk"
+        )
+    )
+}
+
 /// Applies a single edit to `text` and computes a concise unified diff for `display_path`.
 pub fn apply_edit(
     display_path: &str,
@@ -63,7 +103,34 @@ pub fn apply_edit(
     new_string: &str,
     replace_all: bool,
 ) -> Result<EditOutcome, String> {
-    let (updated, replacements, strategy) = replace_one(display_path, text, old_string, new_string, replace_all)?;
+    apply_edit_with_threshold(
+        display_path,
+        text,
+        old_string,
+        new_string,
+        replace_all,
+        DEFAULT_BLOCK_ANCHOR_THRESHOLD,
+    )
+}
+
+/// Like [`apply_edit`], with an explicit [`MatchStrategy::BlockAnchor`] similarity threshold
+/// (e.g. `0.65` for small local models, `0.75` for frontier cloud models).
+pub fn apply_edit_with_threshold(
+    display_path: &str,
+    text: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+    block_anchor_threshold: f32,
+) -> Result<EditOutcome, String> {
+    let (updated, replacements, strategy) = replace_one(
+        display_path,
+        text,
+        old_string,
+        new_string,
+        replace_all,
+        block_anchor_threshold,
+    )?;
     let diff = unified_diff(display_path, text, &updated, 3, 120);
     Ok(EditOutcome { updated, replacements, strategy, diff })
 }
@@ -71,6 +138,16 @@ pub fn apply_edit(
 /// Applies multiple edits atomically (each against the result of the previous one).
 /// If any edit fails, no partial result is returned.
 pub fn apply_multi_edit(display_path: &str, text: &str, specs: &[EditSpec]) -> Result<EditOutcome, String> {
+    apply_multi_edit_with_threshold(display_path, text, specs, DEFAULT_BLOCK_ANCHOR_THRESHOLD)
+}
+
+/// Like [`apply_multi_edit`], with an explicit [`MatchStrategy::BlockAnchor`] similarity threshold.
+pub fn apply_multi_edit_with_threshold(
+    display_path: &str,
+    text: &str,
+    specs: &[EditSpec],
+    block_anchor_threshold: f32,
+) -> Result<EditOutcome, String> {
     if specs.is_empty() {
         return Err("`edits` is empty".into());
     }
@@ -84,9 +161,15 @@ pub fn apply_multi_edit(display_path: &str, text: &str, specs: &[EditSpec]) -> R
         MatchStrategy::BlockAnchor => 3,
     };
     for (idx, spec) in specs.iter().enumerate() {
-        let (next, count, strat) =
-            replace_one(display_path, &current, &spec.old_string, &spec.new_string, spec.replace_all)
-                .map_err(|e| format!("edit #{}: {e}", idx + 1))?;
+        let (next, count, strat) = replace_one(
+            display_path,
+            &current,
+            &spec.old_string,
+            &spec.new_string,
+            spec.replace_all,
+            block_anchor_threshold,
+        )
+        .map_err(|e| format!("edit #{}: {e}", idx + 1))?;
         current = next;
         total += count;
         if rank(strat) > rank(worst_strategy) {
@@ -103,6 +186,7 @@ fn replace_one(
     old: &str,
     new: &str,
     replace_all: bool,
+    block_anchor_threshold: f32,
 ) -> Result<(String, usize, MatchStrategy), String> {
     if old.is_empty() {
         return Err("old_string is empty; use write to create a file".into());
@@ -170,23 +254,33 @@ fn replace_one(
     }
 
     // 3. Line-trimmed match (handles trailing spaces or inconsistent leading spaces).
-    let trimmed_matches = find_trimmed_matches(text, &line_spans, &old_lines, !replace_all);
-    if !trimmed_matches.is_empty() {
-        if trimmed_matches.len() > 1 && !replace_all {
-            return Err(format!(
-                "old_string matched {} places (ignoring whitespace) in {display_path}; add surrounding lines to pick one, or set replace_all",
-                trimmed_matches.len()
-            ));
+    // Skipped for indentation-sensitive languages (Python, YAML, Makefiles, etc.) where
+    // ignoring relative per-line indentation can corrupt block structure.
+    if !is_indentation_sensitive_path(display_path) {
+        let trimmed_matches = find_trimmed_matches(text, &line_spans, &old_lines, !replace_all);
+        if !trimmed_matches.is_empty() {
+            if trimmed_matches.len() > 1 && !replace_all {
+                return Err(format!(
+                    "old_string matched {} places (ignoring whitespace) in {display_path}; add surrounding lines to pick one, or set replace_all",
+                    trimmed_matches.len()
+                ));
+            }
+            let target_matches = if replace_all { &trimmed_matches[..] } else { &trimmed_matches[..1] };
+            let updated = apply_indented_spans(text, target_matches, &old_norm, &new_norm, file_uses_crlf);
+            return Ok((updated, target_matches.len(), MatchStrategy::LineTrimmed));
         }
-        let target_matches = if replace_all { &trimmed_matches[..] } else { &trimmed_matches[..1] };
-        let updated = apply_indented_spans(text, target_matches, &old_norm, &new_norm, file_uses_crlf);
-        return Ok((updated, target_matches.len(), MatchStrategy::LineTrimmed));
     }
 
     // 4. Block-anchor match (only for unique multi-line blocks with ≥3 lines and strong interior overlap).
     if !replace_all
         && old_lines.len() >= 3
-        && let Some(span) = find_unique_block_anchor(text, &line_spans, &old_lines)
+        && let Some(span) = find_unique_block_anchor(
+            text,
+            &line_spans,
+            &old_lines,
+            block_anchor_threshold,
+            is_indentation_sensitive_path(display_path),
+        )
     {
         let updated = apply_indented_spans(text, &[span], &old_norm, &new_norm, file_uses_crlf);
         return Ok((updated, 1, MatchStrategy::BlockAnchor));
@@ -357,7 +451,13 @@ fn find_trimmed_matches(
     out
 }
 
-fn find_unique_block_anchor(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> Option<MatchedSpan> {
+fn find_unique_block_anchor(
+    text: &str,
+    spans: &[LineSpan],
+    old_lines: &[&str],
+    threshold: f32,
+    preserve_relative_indent: bool,
+) -> Option<MatchedSpan> {
     let n = old_lines.len();
     if n < 3 || spans.len() < n {
         return None;
@@ -367,24 +467,53 @@ fn find_unique_block_anchor(text: &str, spans: &[LineSpan], old_lines: &[&str]) 
     if first_target.is_empty() || last_target.is_empty() {
         return None;
     }
+    let old_common = if preserve_relative_indent {
+        common_indent(old_lines.iter().copied())
+    } else {
+        ""
+    };
 
     let mut candidates: Vec<(usize, f32, MatchedSpan)> = Vec::new();
     for i in 0..=spans.len() - n {
-        let first = text[spans[i].start..spans[i].content_end].trim();
-        let last = text[spans[i + n - 1].start..spans[i + n - 1].content_end].trim();
-        if first != first_target || last != last_target {
+        let first_raw = &text[spans[i].start..spans[i].content_end];
+        let last_raw = &text[spans[i + n - 1].start..spans[i + n - 1].content_end];
+        if first_raw.trim() != first_target || last_raw.trim() != last_target {
             continue;
+        }
+        let window_lines = (i..i + n).map(|k| &text[spans[k].start..spans[k].content_end]);
+        let file_indent = common_indent(window_lines);
+        if preserve_relative_indent {
+            let rel_indent = |line: &str, base: &str| {
+                let stripped = line.strip_prefix(base).unwrap_or(line);
+                stripped.len() - stripped.trim_start_matches([' ', '\t']).len()
+            };
+            if rel_indent(first_raw, file_indent) != rel_indent(old_lines[0], old_common)
+                || rel_indent(last_raw, file_indent) != rel_indent(old_lines[n - 1], old_common)
+            {
+                continue;
+            }
         }
         // Only score non-blank interior lines so blank lines (`"" == ""`) can't inflate similarity.
         let mut non_blank_interior = 0usize;
         let mut matching_interior = 0usize;
         for off in 1..n - 1 {
-            let a = text[spans[i + off].start..spans[i + off].content_end].trim();
-            let b = old_lines[off].trim();
+            let a_raw = &text[spans[i + off].start..spans[i + off].content_end];
+            let b_raw = old_lines[off];
+            let a = a_raw.trim();
+            let b = b_raw.trim();
             if a.is_empty() && b.is_empty() {
                 continue;
             }
             non_blank_interior += 1;
+            if preserve_relative_indent {
+                let a_rel = a_raw.strip_prefix(file_indent).unwrap_or(a_raw);
+                let b_rel = b_raw.strip_prefix(old_common).unwrap_or(b_raw);
+                let a_lead = a_rel.len() - a_rel.trim_start_matches([' ', '\t']).len();
+                let b_lead = b_rel.len() - b_rel.trim_start_matches([' ', '\t']).len();
+                if a_lead != b_lead {
+                    continue;
+                }
+            }
             if a == b || token_similarity(a, b) >= 0.75 {
                 matching_interior += 1;
             }
@@ -394,9 +523,7 @@ fn find_unique_block_anchor(text: &str, spans: &[LineSpan], old_lines: &[&str]) 
         } else {
             matching_interior as f32 / non_blank_interior as f32
         };
-        if non_blank_interior > 0 && ratio >= 0.65 {
-            let window_lines = (i..i + n).map(|k| &text[spans[k].start..spans[k].content_end]);
-            let file_indent = common_indent(window_lines);
+        if non_blank_interior > 0 && ratio >= threshold {
             candidates.push((
                 i,
                 ratio,
@@ -827,5 +954,29 @@ mod tests {
             out_sp.updated,
             "fn outer() {\n  if cond {\n    better();\n  }\n}\n"
         );
+    }
+
+    #[test]
+    fn indentation_sensitive_files_skip_line_trimmed_but_keep_indentation_normalized() {
+        assert!(is_indentation_sensitive_path("scripts/deploy.py"));
+        assert!(is_indentation_sensitive_path("config.yaml"));
+        assert!(is_indentation_sensitive_path("Makefile"));
+        assert!(!is_indentation_sensitive_path("src/main.rs"));
+
+        // Mismatched relative indentation in Python must NOT match via `LineTrimmed`.
+        let py = "def f():\n    if cond:\n        a = 1\n    b = 2\n";
+        let wrong_rel_indent = "if cond:\n  a = 1\n  b = 2";
+        assert!(
+            apply_edit("scripts/app.py", py, wrong_rel_indent, "if cond:\n  a = 2\n  b = 3", false)
+                .is_err(),
+            "Python edit with flattened relative indentation must be rejected"
+        );
+
+        // Uniformly shifted Python block still succeeds via `IndentationNormalized`.
+        let shifted = "if cond:\n    a = 1\nb = 2";
+        let out = apply_edit("scripts/app.py", py, shifted, "if cond:\n    a = 9\nb = 2", false)
+            .expect("uniformly shifted Python block should succeed");
+        assert_eq!(out.strategy, MatchStrategy::IndentationNormalized);
+        assert!(out.updated.contains("        a = 9\n    b = 2\n"));
     }
 }

@@ -62,11 +62,14 @@ impl ContextBudget {
         let window = context_window.max(4_096);
         let keep_recent_tokens = (window / 4).clamp(2_000, 20_000);
         if window >= LARGE_WINDOW_THRESHOLD {
+            let reserve_ratio =
+                (window.saturating_sub(LARGE_WINDOW_COMPACT_RESERVE) as f64) / (window as f64);
+            let compact_ratio = 0.88f64.min(reserve_ratio) as f32;
             Self {
                 context_window: window,
-                prune_ratio: 0.82,
-                prune_target_ratio: 0.62,
-                compact_ratio: 0.88,
+                prune_ratio: 0.82f32.min((compact_ratio - 0.05).max(0.50)),
+                prune_target_ratio: 0.62f32.min((compact_ratio - 0.20).max(0.35)),
+                compact_ratio,
                 keep_recent_tools: 6,
                 keep_recent_messages: 6,
                 keep_recent_tokens,
@@ -149,12 +152,7 @@ impl ContextBudget {
     }
 
     pub fn compact_threshold(&self) -> u64 {
-        let ratio_cap = ((self.context_window as f64) * (self.compact_ratio as f64)) as u64;
-        if self.context_window >= LARGE_WINDOW_THRESHOLD {
-            ratio_cap.min(self.context_window.saturating_sub(LARGE_WINDOW_COMPACT_RESERVE))
-        } else {
-            ratio_cap
-        }
+        ((self.context_window as f64) * (self.compact_ratio as f64)) as u64
     }
 
     /// Target token ceiling after Stage 2 compaction (~72% of [`Self::compact_threshold`]).
@@ -533,6 +531,11 @@ pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
                 body.push_str(&modified_files.join("\n"));
                 body.push_str("\n</modified_files>");
             }
+            if !chat.tasks.is_empty() && !summary.contains("<tasks>") {
+                body.push_str("\n\n<tasks>\n");
+                body.push_str(&crate::chat::format_task_list(&chat.tasks));
+                body.push_str("\n</tasks>");
+            }
             (
                 start,
                 Some(json!({
@@ -661,150 +664,165 @@ struct ToolCallMeta {
     is_write: bool,
 }
 
-fn build_tool_call_meta_map(messages: &[Value]) -> HashMap<String, ToolCallMeta> {
-    let mut map = HashMap::new();
-    for msg in messages {
-        if msg["role"].as_str() != Some("assistant") {
-            continue;
-        }
-        let Some(calls) = msg["tool_calls"].as_array() else {
-            continue;
-        };
-        for call in calls {
-            let Some(id) = call["id"].as_str() else {
-                continue;
-            };
-            let name = call["function"]["name"].as_str().unwrap_or("tool");
-            let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
-            let parsed = serde_json::from_str::<Value>(raw_args).ok();
-            let path = parsed
-                .as_ref()
-                .and_then(|v| v.get("path").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+/// Maps each message index `i` (for `role == "tool"`) to the metadata of the nearest preceding
+/// assistant `tool_call` with matching `id`, so reused call IDs across turns (common on local
+/// servers) never overwrite earlier turns' metadata or rewrite already-pruned KV-cached stubs.
+fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>> {
+    let mut latest_by_id: HashMap<String, ToolCallMeta> = HashMap::new();
+    let mut out = vec![None; messages.len()];
+    for (idx, msg) in messages.iter().enumerate() {
+        match msg["role"].as_str() {
+            Some("assistant") => {
+                let Some(calls) = msg["tool_calls"].as_array() else {
+                    continue;
+                };
+                for call in calls {
+                    let Some(id) = call["id"].as_str() else {
+                        continue;
+                    };
+                    let name = call["function"]["name"].as_str().unwrap_or("tool");
+                    let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
+                    let parsed = serde_json::from_str::<Value>(raw_args).ok();
+                    let path = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("path").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
 
-            let meta = match name {
-                "read" => {
-                    let offset = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("offset").and_then(Value::as_u64));
-                    let limit = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("limit").and_then(Value::as_u64));
-                    let range_suffix = match (offset, limit) {
-                        (Some(o), Some(l)) => format!(":{o}-{}", o.saturating_add(l).saturating_sub(1)),
-                        (Some(o), None) => format!(":{o}-"),
-                        (None, Some(l)) => format!(":1-{l}"),
-                        (None, None) => String::new(),
+                    let meta = match name {
+                        "read" => {
+                            let offset = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("offset").and_then(Value::as_u64));
+                            let limit = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("limit").and_then(Value::as_u64));
+                            let range_suffix = match (offset, limit) {
+                                (Some(o), Some(l)) => {
+                                    format!(":{o}-{}", o.saturating_add(l).saturating_sub(1))
+                                }
+                                (Some(o), None) => format!(":{o}-"),
+                                (None, Some(l)) => format!(":1-{l}"),
+                                (None, None) => String::new(),
+                            };
+                            let target = path.as_deref().unwrap_or("?");
+                            ToolCallMeta {
+                                summary: format!("read {target}{range_suffix}"),
+                                file_path: path,
+                                is_read: true,
+                                read_range: Some((offset, limit)),
+                                is_write: false,
+                            }
+                        }
+                        "edit" | "write" => {
+                            let target = path.as_deref().unwrap_or("?");
+                            ToolCallMeta {
+                                summary: format!("{name} {target}"),
+                                file_path: path,
+                                is_read: false,
+                                read_range: None,
+                                is_write: true,
+                            }
+                        }
+                        "grep" => {
+                            let pattern = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("pattern").and_then(Value::as_str))
+                                .unwrap_or("");
+                            let pat_clip: String = pattern.chars().take(40).collect();
+                            let summary = match path.as_deref() {
+                                Some(p) => format!("grep {pat_clip:?} in {p}"),
+                                None => format!("grep {pat_clip:?}"),
+                            };
+                            ToolCallMeta {
+                                summary,
+                                file_path: None,
+                                is_read: false,
+                                read_range: None,
+                                is_write: false,
+                            }
+                        }
+                        "glob" => {
+                            let pattern = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("pattern").and_then(Value::as_str))
+                                .unwrap_or("*");
+                            ToolCallMeta {
+                                summary: format!("glob {pattern}"),
+                                file_path: None,
+                                is_read: false,
+                                read_range: None,
+                                is_write: false,
+                            }
+                        }
+                        "lsp" => {
+                            let op = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("op").and_then(Value::as_str))
+                                .unwrap_or("query");
+                            let summary = match path.as_deref() {
+                                Some(p) => format!("lsp {op} {p}"),
+                                None => format!("lsp {op}"),
+                            };
+                            ToolCallMeta {
+                                summary,
+                                file_path: None,
+                                is_read: false,
+                                read_range: None,
+                                is_write: false,
+                            }
+                        }
+                        "bash" => {
+                            let cmd = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("command").and_then(Value::as_str))
+                                .unwrap_or("")
+                                .trim();
+                            let cmd_clip: String = cmd.chars().take(60).collect();
+                            ToolCallMeta {
+                                summary: format!("bash {cmd_clip:?}"),
+                                file_path: None,
+                                is_read: false,
+                                read_range: None,
+                                is_write: false,
+                            }
+                        }
+                        "subagent" => {
+                            let role = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("role").and_then(Value::as_str))
+                                .unwrap_or("research");
+                            ToolCallMeta {
+                                summary: format!("subagent ({role})"),
+                                file_path: None,
+                                is_read: false,
+                                read_range: None,
+                                is_write: false,
+                            }
+                        }
+                        other => ToolCallMeta {
+                            summary: other.to_string(),
+                            file_path: None,
+                            is_read: false,
+                            read_range: None,
+                            is_write: false,
+                        },
                     };
-                    let target = path.as_deref().unwrap_or("?");
-                    ToolCallMeta {
-                        summary: format!("read {target}{range_suffix}"),
-                        file_path: path,
-                        is_read: true,
-                        read_range: Some((offset, limit)),
-                        is_write: false,
-                    }
+                    latest_by_id.insert(id.to_string(), meta);
                 }
-                "edit" | "write" => {
-                    let target = path.as_deref().unwrap_or("?");
-                    ToolCallMeta {
-                        summary: format!("{name} {target}"),
-                        file_path: path,
-                        is_read: false,
-                        read_range: None,
-                        is_write: true,
-                    }
+            }
+            Some("tool") => {
+                if let Some(id) = msg["tool_call_id"].as_str()
+                    && let Some(meta) = latest_by_id.get(id)
+                {
+                    out[idx] = Some(meta.clone());
                 }
-                "grep" => {
-                    let pattern = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("pattern").and_then(Value::as_str))
-                        .unwrap_or("");
-                    let pat_clip: String = pattern.chars().take(40).collect();
-                    let summary = match path.as_deref() {
-                        Some(p) => format!("grep {pat_clip:?} in {p}"),
-                        None => format!("grep {pat_clip:?}"),
-                    };
-                    ToolCallMeta {
-                        summary,
-                        file_path: None,
-                        is_read: false,
-                        read_range: None,
-                        is_write: false,
-                    }
-                }
-                "glob" => {
-                    let pattern = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("pattern").and_then(Value::as_str))
-                        .unwrap_or("*");
-                    ToolCallMeta {
-                        summary: format!("glob {pattern}"),
-                        file_path: None,
-                        is_read: false,
-                        read_range: None,
-                        is_write: false,
-                    }
-                }
-                "lsp" => {
-                    let op = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("op").and_then(Value::as_str))
-                        .unwrap_or("query");
-                    let summary = match path.as_deref() {
-                        Some(p) => format!("lsp {op} {p}"),
-                        None => format!("lsp {op}"),
-                    };
-                    ToolCallMeta {
-                        summary,
-                        file_path: None,
-                        is_read: false,
-                        read_range: None,
-                        is_write: false,
-                    }
-                }
-                "bash" => {
-                    let cmd = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("command").and_then(Value::as_str))
-                        .unwrap_or("")
-                        .trim();
-                    let cmd_clip: String = cmd.chars().take(60).collect();
-                    ToolCallMeta {
-                        summary: format!("bash {cmd_clip:?}"),
-                        file_path: None,
-                        is_read: false,
-                        read_range: None,
-                        is_write: false,
-                    }
-                }
-                "subagent" => {
-                    let role = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("role").and_then(Value::as_str))
-                        .unwrap_or("research");
-                    ToolCallMeta {
-                        summary: format!("subagent ({role})"),
-                        file_path: None,
-                        is_read: false,
-                        read_range: None,
-                        is_write: false,
-                    }
-                }
-                other => ToolCallMeta {
-                    summary: other.to_string(),
-                    file_path: None,
-                    is_read: false,
-                    read_range: None,
-                    is_write: false,
-                },
-            };
-            map.insert(id.to_string(), meta);
+            }
+            _ => {}
         }
     }
-    map
+    out
 }
 
 fn extract_offload_path(content: &str) -> Option<&str> {
@@ -972,19 +990,15 @@ fn format_pruned_stub(meta: Option<&ToolCallMeta>, content: &str) -> String {
 /// Identifies indices of older `read` tool messages whose file/range was superseded by a later
 /// `read` of the same file/range or a later `edit`/`write` of that file.
 fn find_superseded_tool_indices(
-    messages: &[Value],
     tool_indices: &[usize],
-    call_meta: &HashMap<String, ToolCallMeta>,
+    call_meta: &[Option<ToolCallMeta>],
 ) -> BTreeSet<usize> {
     let mut superseded = BTreeSet::new();
     let mut seen_writes: BTreeSet<String> = BTreeSet::new();
     let mut seen_reads: BTreeSet<(String, Option<u64>, Option<u64>)> = BTreeSet::new();
 
     for &idx in tool_indices.iter().rev() {
-        let Some(call_id) = messages[idx]["tool_call_id"].as_str() else {
-            continue;
-        };
-        let Some(meta) = call_meta.get(call_id) else {
+        let Some(meta) = call_meta.get(idx).and_then(Option::as_ref) else {
             continue;
         };
         let Some(path) = meta.file_path.as_ref() else {
@@ -1067,26 +1081,57 @@ pub(crate) fn apply_pruning_epoch_with_calibrator(
     state: &mut PruneState,
     calibrator: Option<&TokenCalibrator>,
 ) -> (PruneReport, u64) {
+    apply_pruning_epoch_with_observed(system, messages, tools, budget, state, calibrator, None)
+}
+
+/// Extended variant accepting the last server-reported prompt token count so Stage 1 pruning
+/// triggers reliably before Stage 2 compaction even when actual server tokens exceed the
+/// `TokenCalibrator`-clamped heuristic.
+pub(crate) fn apply_pruning_epoch_with_observed(
+    system: &Value,
+    messages: &mut [Value],
+    tools: &[Value],
+    budget: &ContextBudget,
+    state: &mut PruneState,
+    calibrator: Option<&TokenCalibrator>,
+    observed_prompt_tokens: Option<u64>,
+) -> (PruneReport, u64) {
     let adjust = |raw: u64| calibrator.map_or(raw, |c| c.adjust(raw));
-    let mut call_meta: Option<HashMap<String, ToolCallMeta>> = None;
+    let mut call_meta: Option<Vec<Option<ToolCallMeta>>> = None;
     let mut total_stubbed = 0usize;
 
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m["role"].as_str() == Some("tool")).then_some(i))
+        .collect();
+    let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
+    let protected_start_idx = tool_indices.get(cutoff).copied().unwrap_or(usize::MAX);
+
     // 1. Deterministically re-apply already-pruned tool outputs so the prefix never drifts.
+    //    Guard against legacy transcripts with reused `tool_call_id`s: if an ID appears more than
+    //    once across turns, never stub a newer occurrence inside the protected recent-tools tail.
     if !state.pruned_call_ids.is_empty() {
-        let meta_map = call_meta.get_or_insert_with(|| build_tool_call_meta_map(messages));
-        for msg in messages.iter_mut() {
-            if msg["role"].as_str() != Some("tool") {
-                continue;
+        let mut id_counts: HashMap<String, usize> = HashMap::new();
+        for &idx in &tool_indices {
+            if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
+                *id_counts.entry(call_id.to_string()).or_insert(0) += 1;
             }
-            let Some(call_id) = msg["tool_call_id"].as_str() else {
+        }
+        let meta_by_idx = call_meta.get_or_insert_with(|| build_tool_call_meta_by_index(messages));
+        for &idx in &tool_indices {
+            let Some(call_id) = messages[idx]["tool_call_id"].as_str() else {
                 continue;
             };
             if !state.pruned_call_ids.contains(call_id) {
                 continue;
             }
-            if let Some((content, _)) = tool_content_for_pruning(&msg["content"]) {
-                let stub = format_pruned_stub(meta_map.get(call_id), &content);
-                msg["content"] = Value::String(stub);
+            if idx >= protected_start_idx && id_counts.get(call_id).copied().unwrap_or(0) > 1 {
+                continue;
+            }
+            if let Some((content, _)) = tool_content_for_pruning(&messages[idx]["content"]) {
+                let stub = format_pruned_stub(meta_by_idx[idx].as_ref(), &content);
+                messages[idx]["content"] = Value::String(stub);
                 total_stubbed += 1;
             }
         }
@@ -1094,7 +1139,9 @@ pub(crate) fn apply_pruning_epoch_with_calibrator(
 
     // 2. Hysteresis check: only open a new epoch if we crossed the high-water threshold.
     let mut current_raw_tokens = estimate_request_tokens(system, messages, tools);
-    if adjust(current_raw_tokens) < budget.prune_threshold() {
+    let effective_before = observed_prompt_tokens
+        .map_or_else(|| adjust(current_raw_tokens), |obs| obs.max(adjust(current_raw_tokens)));
+    if effective_before < budget.prune_threshold() {
         return (
             PruneReport {
                 epoch_triggered: false,
@@ -1106,15 +1153,9 @@ pub(crate) fn apply_pruning_epoch_with_calibrator(
         );
     }
 
-    let meta_map = call_meta.get_or_insert_with(|| build_tool_call_meta_map(messages));
-    let tool_indices: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| (m["role"].as_str() == Some("tool")).then_some(i))
-        .collect();
-    let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
+    let meta_by_idx = call_meta.get_or_insert_with(|| build_tool_call_meta_by_index(messages));
     let target = budget.prune_target();
-    let superseded = find_superseded_tool_indices(messages, &tool_indices, meta_map);
+    let superseded = find_superseded_tool_indices(&tool_indices, meta_by_idx);
 
     // Order candidates: superseded reads first (oldest→newest), then remaining older tool outputs (oldest→newest).
     let mut ordered_candidates: Vec<usize> = Vec::with_capacity(cutoff);
@@ -1130,6 +1171,7 @@ pub(crate) fn apply_pruning_epoch_with_calibrator(
     }
 
     let mut newly_pruned = 0usize;
+    let mut effective_est = effective_before;
     for idx in ordered_candidates {
         let Some((content, has_image)) = tool_content_for_pruning(&messages[idx]["content"]) else {
             continue;
@@ -1138,7 +1180,7 @@ pub(crate) fn apply_pruning_epoch_with_calibrator(
             continue;
         }
         let call_id = messages[idx]["tool_call_id"].as_str().map(str::to_string);
-        let meta = call_id.as_deref().and_then(|id| meta_map.get(id));
+        let meta = meta_by_idx[idx].as_ref();
         let stub = format_pruned_stub(meta, &content);
         if let Some(id) = call_id {
             state.pruned_call_ids.insert(id);
@@ -1147,13 +1189,17 @@ pub(crate) fn apply_pruning_epoch_with_calibrator(
         let new_val = Value::String(stub);
         let new_tokens = estimate_value_tokens(&new_val);
         messages[idx]["content"] = new_val;
+        let saved_raw = old_tokens.saturating_sub(new_tokens);
         current_raw_tokens = current_raw_tokens
             .saturating_sub(old_tokens)
             .saturating_add(new_tokens);
+        effective_est = effective_est
+            .saturating_sub(adjust(saved_raw))
+            .max(adjust(current_raw_tokens));
         newly_pruned += 1;
         total_stubbed += 1;
 
-        if adjust(current_raw_tokens) <= target {
+        if effective_est <= target {
             break;
         }
     }
@@ -1189,7 +1235,7 @@ pub fn prune_stale_tool_outputs(
 /// Aggressive emergency Stage 1 pruning used when the model server rejects a prompt for exceeding
 /// its real context window. Stubs every large tool output except the single most recent tool reply.
 pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneState) -> usize {
-    let call_meta = build_tool_call_meta_map(messages);
+    let call_meta = build_tool_call_meta_by_index(messages);
     let tool_indices: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -1206,7 +1252,7 @@ pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneSta
             continue;
         }
         let call_id = messages[idx]["tool_call_id"].as_str().map(str::to_string);
-        let meta = call_id.as_deref().and_then(|id| call_meta.get(id));
+        let meta = call_meta[idx].as_ref();
         let stub = format_pruned_stub(meta, &content);
         if let Some(id) = call_id {
             state.pruned_call_ids.insert(id);
@@ -2267,5 +2313,78 @@ mod tests {
             wire_msgs[1]["reasoning_content"].as_str(),
             Some("active split-turn thought")
         );
+    }
+
+    #[test]
+    fn reused_call_ids_across_turns_do_not_prune_fresh_results_or_overwrite_old_stubs() {
+        let system = json!({"role": "system", "content": "sys"});
+        let big_a = "fn old_alpha() {}\n".repeat(120);
+        let big_b = "fn fresh_beta() {}\n".repeat(120);
+        let mut msgs = vec![
+            json!({"role": "user", "content": "turn 1"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"old.rs"}"#}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "call_0", "content": big_a}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": "turn 2"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"fresh.rs"}"#}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "call_0", "content": big_b}),
+        ];
+        let mut state = PruneState::default();
+        state.pruned_call_ids.insert("call_0".into());
+        let budget = ContextBudget {
+            context_window: 100_000,
+            prune_ratio: 0.9,
+            prune_target_ratio: 0.5,
+            compact_ratio: 0.95,
+            keep_recent_tools: 1,
+            keep_recent_messages: 4,
+            keep_recent_tokens: 4_000,
+        };
+        apply_pruning_epoch(&system, &mut msgs, &[], &budget, &mut state);
+        let old_stub = msgs[2]["content"].as_str().unwrap();
+        assert!(old_stub.contains("read old.rs"), "old stub should keep old.rs meta: {old_stub}");
+        assert!(!old_stub.contains("fresh.rs"), "old stub must not be overwritten by turn 2 meta: {old_stub}");
+        let fresh = msgs[6]["content"].as_str().unwrap();
+        assert!(fresh.contains("fn fresh_beta()"), "fresh tool output must not be prematurely pruned: {fresh}");
+    }
+
+    #[test]
+    fn explicit_small_compaction_buffer_is_not_overridden_on_large_windows() {
+        let b = ContextBudget::for_window(100_000).with_compaction_buffer(Some("5%"));
+        assert!(
+            b.compact_threshold() >= 94_000,
+            "explicit 5% buffer on 100k should yield ~95k compact threshold, got {}",
+            b.compact_threshold()
+        );
+    }
+
+    #[test]
+    fn active_messages_preserves_chat_tasks_across_compaction() {
+        let mut chat = Chat::new("proj");
+        chat.messages.push(json!({"role": "user", "content": "old task"}));
+        chat.messages.push(json!({"role": "assistant", "content": "working"}));
+        chat.tasks = vec![
+            crate::chat::TaskItem {
+                id: "1".into(),
+                title: "Refactor parser".into(),
+                status: crate::chat::TaskStatus::Done,
+            },
+            crate::chat::TaskItem {
+                id: "2".into(),
+                title: "Add regression tests".into(),
+                status: crate::chat::TaskStatus::InProgress,
+            },
+        ];
+        chat.set_compaction(2, "Summary of earlier work.".into());
+
+        let active = active_messages(&chat);
+        let summary = active[0]["content"].as_str().unwrap();
+        assert!(summary.contains("<tasks>"), "expected <tasks> section in compaction summary: {summary}");
+        assert!(summary.contains("[x] Refactor parser"), "{summary}");
+        assert!(summary.contains("[>] Add regression tests"), "{summary}");
     }
 }
