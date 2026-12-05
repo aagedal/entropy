@@ -1447,11 +1447,11 @@ async fn read_force_and_dedup_window_and_grep_ergonomics_and_bash_cwd() {
             .run("bash", r#"{"command":"pwd","cwd":"sub"}"#, cancel.clone())
             .await;
         assert!(b1.contains("/sub"), "expected sub cwd: {b1}");
-        let b_escape = ws
-            .run("bash", r#"{"command":"pwd","cwd":".."}"#, cancel)
-            .await;
-        assert!(b_escape.starts_with("Error:"), "cwd escape must fail: {b_escape}");
     }
+    let b_escape = ws
+        .run("bash", r#"{"command":"echo hi","cwd":".."}"#, cancel)
+        .await;
+    assert!(b_escape.starts_with("Error:"), "cwd escape must fail: {b_escape}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

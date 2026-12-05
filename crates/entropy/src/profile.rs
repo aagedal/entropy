@@ -243,6 +243,7 @@ fn probe_host_memory_uncached() -> Option<HostMemorySnapshot> {
 
 /// Parses Linux `/proc/meminfo` (`MemTotal` and `MemAvailable`, with `MemFree + Buffers + Cached`
 /// fallback on older kernels).
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_linux_meminfo(raw: &str) -> Option<HostMemorySnapshot> {
     let mut total_kb: Option<u64> = None;
     let mut avail_kb: Option<u64> = None;
