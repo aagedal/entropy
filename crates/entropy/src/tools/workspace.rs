@@ -1157,9 +1157,12 @@ impl Workspace {
 
         tokio::task::spawn_blocking(move || {
             let root = resolver.resolve(&raw_path, Access::Read)?;
-            let allowed_roots: Vec<PathBuf> =
+            let mut allowed_roots: Vec<PathBuf> =
                 resolver.folders.iter().map(|f| f.path.clone()).collect();
             let mut files: Vec<PathBuf> = if root.is_file() {
+                if let Ok(canon) = std::fs::canonicalize(&root) {
+                    allowed_roots.push(canon);
+                }
                 vec![root.clone()]
             } else {
                 walk_files_in_workspace(
@@ -1180,10 +1183,11 @@ impl Workspace {
                     if *cancel.borrow() {
                         break;
                     }
-                    if std::fs::metadata(&file).map_or(true, |m| m.len() > MAX_SEARCHED_FILE) {
+                    let Some(bytes) =
+                        read_bounded_contained_file(&file, &allowed_roots, MAX_SEARCHED_FILE)
+                    else {
                         continue;
-                    }
-                    let Ok(bytes) = std::fs::read(&file) else { continue };
+                    };
                     if bytes[..bytes.len().min(8000)].contains(&0) {
                         continue;
                     }
@@ -1239,10 +1243,11 @@ impl Workspace {
                 if *cancel.borrow() {
                     break;
                 }
-                if std::fs::metadata(&file).map_or(true, |m| m.len() > MAX_SEARCHED_FILE) {
+                let Some(bytes) =
+                    read_bounded_contained_file(&file, &allowed_roots, MAX_SEARCHED_FILE)
+                else {
                     continue;
-                }
-                let Ok(bytes) = std::fs::read(&file) else { continue };
+                };
                 if bytes[..bytes.len().min(8000)].contains(&0) {
                     continue;
                 }
@@ -2144,18 +2149,95 @@ fn write_file_contained(
     bytes: &[u8],
     create_parents: bool,
 ) -> std::io::Result<()> {
+    use std::io::Write as _;
+
     if !target.starts_with(root) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "target escapes writable root",
         ));
     }
-    if create_parents
-        && let Some(parent) = target.parent()
-    {
+    let Some(parent) = target.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target has no parent directory",
+        ));
+    };
+    if create_parents {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(target, bytes)
+    // Reject symlinked parents or targets before writing.
+    if let Ok(meta) = std::fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to overwrite symlink target",
+        ));
+    }
+    let canon_root = std::fs::canonicalize(root)?;
+    let canon_parent = std::fs::canonicalize(parent)?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "target parent escapes writable root",
+        ));
+    }
+    let mut rand_bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let tmp_name = format!(
+        ".entropy-tmp-{}-{}.tmp",
+        std::process::id(),
+        hex::encode(rand_bytes)
+    );
+    let tmp_path = canon_parent.join(tmp_name);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(f);
+    let final_path = canon_parent.join(
+        target
+            .file_name()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?,
+    );
+    if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Safely reads a regular workspace file for `grep`: re-verifies canonical containment inside
+/// `allowed_roots` immediately before opening, uses `O_NOFOLLOW | O_NONBLOCK` + regular-file
+/// check (preventing symlink TOCTOU escapes and FIFO hangs), and caps bytes strictly at
+/// `max_bytes`.
+fn read_bounded_contained_file(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+        return None;
+    }
+    let file = open_regular_file_nonblocking(&canon, true).ok()?;
+    if file.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(buf)
 }
 
 fn list_dir(resolver: &PathResolver, dir: &Path, byte_budget: usize) -> Result<String, String> {

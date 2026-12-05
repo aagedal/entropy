@@ -195,39 +195,57 @@ fn replace_one(
         return Err("old_string and new_string are the same".into());
     }
 
-    // Normalize CRLF in old/new if the target file uses LF (and vice versa).
-    let file_uses_crlf = text.contains("\r\n");
-    let old_norm = normalize_eol(old, file_uses_crlf);
-    let new_norm = normalize_eol(new, file_uses_crlf);
-
-    // 1. Exact substring match (single-pass for unique replacement).
-    let mut exact_iter = text.match_indices(&old_norm);
-    if let Some((first_pos, _)) = exact_iter.next() {
+    // Helper for exact substring replacement (single-pass for unique replacement).
+    let try_exact = |needle: &str, replacement: &str| -> Option<Result<(String, usize, MatchStrategy), String>> {
+        let mut exact_iter = text.match_indices(needle);
+        let (first_pos, _) = exact_iter.next()?;
         if !replace_all {
             if exact_iter.next().is_some() {
                 let exact_count = 2 + exact_iter.count();
-                return Err(format!(
+                return Some(Err(format!(
                     "old_string appears {exact_count} times in {display_path}; add surrounding lines to pick one, or set replace_all"
-                ));
+                )));
             }
             let mut updated =
-                String::with_capacity(text.len() - old_norm.len() + new_norm.len());
+                String::with_capacity(text.len() - needle.len() + replacement.len());
             updated.push_str(&text[..first_pos]);
-            updated.push_str(&new_norm);
-            updated.push_str(&text[first_pos + old_norm.len()..]);
-            return Ok((updated, 1, MatchStrategy::Exact));
+            updated.push_str(replacement);
+            updated.push_str(&text[first_pos + needle.len()..]);
+            return Some(Ok((updated, 1, MatchStrategy::Exact)));
         }
         let mut updated = String::with_capacity(text.len());
         let mut last_end = 0usize;
         let mut count = 0usize;
         for (pos, _) in std::iter::once((first_pos, "")).chain(exact_iter) {
             updated.push_str(&text[last_end..pos]);
-            updated.push_str(&new_norm);
-            last_end = pos + old_norm.len();
+            updated.push_str(replacement);
+            last_end = pos + needle.len();
             count += 1;
         }
         updated.push_str(&text[last_end..]);
-        return Ok((updated, count, MatchStrategy::Exact));
+        Some(Ok((updated, count, MatchStrategy::Exact)))
+    };
+
+    // 1a. Try verbatim exact match before EOL normalization so mixed-EOL files and intentional
+    // CRLF<->LF conversions succeed without corrupting line endings.
+    if let Some(res) = try_exact(old, new) {
+        return res;
+    }
+
+    // 1b. Normalize CRLF/LF using the file's majority line ending, then retry exact match.
+    let crlf_lines = text.matches("\r\n").count();
+    let total_lf = text.bytes().filter(|&b| b == b'\n').count();
+    let lf_only_lines = total_lf.saturating_sub(crlf_lines);
+    let file_uses_crlf = crlf_lines > lf_only_lines;
+    let old_norm = normalize_eol(old, file_uses_crlf);
+    let new_norm = normalize_eol(new, file_uses_crlf);
+    if old_norm == new_norm {
+        return Err("old_string and new_string are the same after line-ending normalization".into());
+    }
+    if old_norm != old
+        && let Some(res) = try_exact(&old_norm, &new_norm)
+    {
+        return res;
     }
 
     // Line-based fallback strategies require line spans.
@@ -978,5 +996,20 @@ mod tests {
             .expect("uniformly shifted Python block should succeed");
         assert_eq!(out.strategy, MatchStrategy::IndentationNormalized);
         assert!(out.updated.contains("        a = 9\n    b = 2\n"));
+    }
+
+    #[test]
+    fn mixed_eol_file_preserves_lf_on_exact_match_and_allows_crlf_to_lf_conversion() {
+        let mixed = "fn a() {}\nconst HTTP: &str = \"GET / HTTP/1.1\\r\\n\";\nfn b() {\r\n}\nfn c() {}\nfn d() {}\n";
+        let out = apply_edit("src/lib.rs", mixed, "fn c() {}\nfn d() {}", "fn c() {\n    ok();\n}\nfn d() {}", false)
+            .expect("verbatim LF match in mixed-EOL file must succeed");
+        assert_eq!(out.strategy, MatchStrategy::Exact);
+        assert!(out.updated.contains("fn c() {\n    ok();\n}\nfn d() {}"));
+        assert!(!out.updated.contains("ok();\r\n"));
+
+        // Explicit CRLF -> LF conversion should actually convert rather than no-op.
+        let crlf_file = "a\r\nb\r\nc\r\n";
+        let conv = apply_edit("f.txt", crlf_file, "a\r\nb", "a\nb", false).unwrap();
+        assert_eq!(conv.updated, "a\nb\r\nc\r\n");
     }
 }

@@ -380,7 +380,7 @@ async fn fetch_via_firecrawl(
             probe_builder = probe_builder.resolve_to_addrs(host, addrs);
         }
         let Ok(probe_client) = probe_builder.build() else {
-            break;
+            return Err(FirecrawlScrapeError::Unavailable);
         };
         let probe_resp = tokio::select! {
             r = probe_client.get(target.clone()).send() => r,
@@ -408,10 +408,18 @@ async fn fetch_via_firecrawl(
                 })?;
                 continue;
             }
-            Ok(_) | Err(_) => {
-                // Non-redirect response (or transient probe error on an already SSRF-verified
-                // target): pass the validated final `target` to Firecrawl.
+            Ok(_) => {
+                // Non-redirect response on an SSRF-verified target: pass to Firecrawl.
+                // Note: Firecrawl resolves DNS and renders pages independently, so operators
+                // enabling `scrape_with_firecrawl` should also enforce egress SSRF filtering on
+                // the Firecrawl service itself.
                 break;
+            }
+            Err(_) => {
+                // Never fail open on probe errors (e.g. a server dropping Entropy's UA probe and
+                // redirecting Firecrawl to an internal/metadata address): fall back to the
+                // strictly DNS-pinned direct fetcher.
+                return Err(FirecrawlScrapeError::Unavailable);
             }
         }
     }

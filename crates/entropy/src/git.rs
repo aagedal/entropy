@@ -350,6 +350,7 @@ impl EphemeralWorktree {
                 "diff.mnemonicPrefix=false",
                 "diff",
                 "--no-ext-diff",
+                "--no-textconv",
                 "--stat",
                 "--no-color",
                 &self.base_commit,
@@ -374,6 +375,7 @@ impl EphemeralWorktree {
                 "diff",
                 "--binary",
                 "--no-ext-diff",
+                "--no-textconv",
                 "--no-color",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
@@ -791,10 +793,12 @@ async fn run_cmd(
         fn drop(&mut self) {
             if let Some(pid) = self.0.take()
                 && pid > 0
+                && let Ok(pgid) = libc::pid_t::try_from(pid)
             {
-                // SAFETY: `pid` is the process-group leader created via `process_group(0)`.
+                // SAFETY: `pgid` is the process-group leader created via `process_group(0)`
+                // and has not yet been reaped.
                 unsafe {
-                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                    libc::killpg(pgid, libc::SIGKILL);
                 }
             }
         }
@@ -836,9 +840,17 @@ async fn run_cmd(
             }
             Ok::<Vec<u8>, std::io::Error>(buf)
         };
-        let (out_res, err_res, status_res) =
-            tokio::join!(read_bounded(stdout), read_err(stderr), child.wait());
-        let status = status_res.with_context(|| format!("waiting for `{program}`"))?;
+        // Drain stdout/stderr pipes to EOF *before* calling `child.wait()` so the child PID is
+        // never reaped (and eligible for OS PID recycling) while `pg_guard` is still armed.
+        let (out_res, err_res) = tokio::join!(read_bounded(stdout), read_err(stderr));
+        let status = child
+            .wait()
+            .await
+            .with_context(|| format!("waiting for `{program}`"))?;
+        #[cfg(unix)]
+        {
+            pg_guard.0 = None;
+        }
         let stdout_bytes = out_res.unwrap_or_default();
         let stderr_bytes = err_res.unwrap_or_default();
         Ok::<std::process::Output, anyhow::Error>(std::process::Output {
@@ -848,14 +860,9 @@ async fn run_cmd(
         })
     };
 
-    let res = tokio::time::timeout(timeout, run)
+    tokio::time::timeout(timeout, run)
         .await
-        .with_context(|| format!("`{program} {}` timed out", args.join(" ")))?;
-    #[cfg(unix)]
-    {
-        pg_guard.0 = None;
-    }
-    res
+        .with_context(|| format!("`{program} {}` timed out", args.join(" ")))?
 }
 
 /// Fast synchronous Git summary probe (handy from blocking background threads).
@@ -904,26 +911,62 @@ pub async fn status_short(dir: &Path) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
+fn is_allowed_working_diff_flag(arg: &str) -> bool {
+    if matches!(
+        arg,
+        "--staged"
+            | "--cached"
+            | "--stat"
+            | "--numstat"
+            | "--shortstat"
+            | "--name-only"
+            | "--name-status"
+            | "--summary"
+            | "--patch"
+            | "-p"
+            | "-w"
+            | "--ignore-all-space"
+            | "-b"
+            | "--ignore-space-change"
+            | "--ignore-blank-lines"
+            | "--word-diff"
+            | "--minimal"
+            | "--patience"
+            | "--histogram"
+    ) {
+        return true;
+    }
+    if let Some(n) = arg.strip_prefix("-U") {
+        return !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(n) = arg.strip_prefix("--unified=") {
+        return !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
 /// Returns the working tree unified diff (`git diff HEAD`, or with custom `extra_args`),
 /// plus a list of untracked files when no custom args are passed.
 pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<String> {
-    let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-color"];
+    let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
     if extra_args.is_empty() {
         args.push("HEAD");
         args.push("--");
     } else {
+        let mut after_double_dash = false;
         for a in extra_args {
             let s = a.as_str();
-            if s == "--output"
-                || s.starts_with("--output=")
-                || s == "--ext-diff"
-                || s == "--no-index"
-                || s == "--exec-path"
-                || s.starts_with("--exec-path=")
-                || s == "-c"
-                || (s.starts_with("-c") && s.len() > 2)
-            {
-                bail!("refusing unsafe git diff flag `{s}`");
+            if after_double_dash {
+                args.push(s);
+                continue;
+            }
+            if s == "--" {
+                after_double_dash = true;
+                args.push(s);
+                continue;
+            }
+            if s.starts_with('-') && !is_allowed_working_diff_flag(s) {
+                bail!("refusing unsupported or unsafe git diff flag `{s}`");
             }
             args.push(s);
         }
@@ -933,7 +976,13 @@ pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<S
         String::from_utf8_lossy(&out.stdout).into_owned()
     } else if extra_args.is_empty() {
         // Fallback for repos with no commits yet (`git diff` without HEAD).
-        let fallback = run_cmd("git", &["diff", "--no-ext-diff", "--no-color"], dir, Duration::from_secs(15)).await?;
+        let fallback = run_cmd(
+            "git",
+            &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
+            dir,
+            Duration::from_secs(15),
+        )
+        .await?;
         if !fallback.status.success() {
             let stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
             bail!("git diff failed: {stderr}");
@@ -1030,9 +1079,9 @@ pub async fn collect_review_diff(
 
     let (label, stat, diff, untracked) = match target {
         ReviewTarget::Uncommitted => {
-            let diff_out = run_cmd("git", &["diff", "--no-ext-diff", "--no-color", "HEAD", "--"], dir, Duration::from_secs(15)).await?;
+            let diff_out = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--"], dir, Duration::from_secs(15)).await?;
             let (stat, diff) = if diff_out.status.success() {
-                let st = run_cmd("git", &["diff", "--no-ext-diff", "--stat", "--no-color", "HEAD", "--"], dir, Duration::from_secs(10))
+                let st = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat", "--no-color", "HEAD", "--"], dir, Duration::from_secs(10))
                     .await
                     .ok()
                     .filter(|o| o.status.success())
@@ -1041,12 +1090,12 @@ pub async fn collect_review_diff(
                 (st, String::from_utf8_lossy(&diff_out.stdout).into_owned())
             } else {
                 // Repo with no commits yet: combine unstaged + staged diff.
-                let fb = run_cmd("git", &["diff", "--no-ext-diff", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
+                let fb = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
                 if !fb.status.success() {
                     let stderr = String::from_utf8_lossy(&fb.stderr).trim().to_string();
                     bail!("git diff failed: {stderr}");
                 }
-                let fb_cached = run_cmd("git", &["diff", "--no-ext-diff", "--cached", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
+                let fb_cached = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
                 let mut combined_diff = String::from_utf8_lossy(&fb.stdout).into_owned();
                 if fb_cached.status.success() {
                     let staged = String::from_utf8_lossy(&fb_cached.stdout);
@@ -1059,8 +1108,8 @@ pub async fn collect_review_diff(
                 }
                 let mut stat_parts = Vec::new();
                 for args in [
-                    &["diff", "--no-ext-diff", "--stat", "--no-color", "--"][..],
-                    &["diff", "--no-ext-diff", "--cached", "--stat", "--no-color", "--"][..],
+                    &["diff", "--no-ext-diff", "--no-textconv", "--stat", "--no-color", "--"][..],
+                    &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat", "--no-color", "--"][..],
                 ] {
                     if let Ok(o) = run_cmd("git", args, dir, Duration::from_secs(10)).await
                         && o.status.success()
@@ -1080,7 +1129,7 @@ pub async fn collect_review_diff(
             ("uncommitted changes".to_string(), stat, diff, untracked)
         }
         ReviewTarget::Staged => {
-            let diff_out = run_cmd("git", &["diff", "--no-ext-diff", "--cached", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
+            let diff_out = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--no-color", "--"], dir, Duration::from_secs(15)).await?;
             if !diff_out.status.success() {
                 let stderr = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
                 bail!("git diff --cached failed: {stderr}");
@@ -1089,7 +1138,7 @@ pub async fn collect_review_diff(
             if diff.trim().is_empty() {
                 bail!("No staged changes to review. Stage files first or run `/review` for all uncommitted changes.");
             }
-            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--cached", "--stat", "--no-color", "--"], dir, Duration::from_secs(10))
+            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat", "--no-color", "--"], dir, Duration::from_secs(10))
                 .await
                 .ok()
                 .filter(|o| o.status.success())
@@ -1099,11 +1148,11 @@ pub async fn collect_review_diff(
         }
         ReviewTarget::Base(base) => {
             let range = format!("{base}...HEAD");
-            let diff_out = run_cmd("git", &["diff", "--no-ext-diff", "--no-color", &range, "--"], dir, Duration::from_secs(15)).await?;
+            let diff_out = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--no-color", &range, "--"], dir, Duration::from_secs(15)).await?;
             let (used_range, diff) = if diff_out.status.success() {
                 (range, String::from_utf8_lossy(&diff_out.stdout).into_owned())
             } else {
-                let fb = run_cmd("git", &["diff", "--no-ext-diff", "--no-color", &base, "--"], dir, Duration::from_secs(15)).await?;
+                let fb = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--no-color", &base, "--"], dir, Duration::from_secs(15)).await?;
                 if !fb.status.success() {
                     let stderr = String::from_utf8_lossy(&fb.stderr).trim().to_string();
                     bail!("git diff `{base}` failed: {stderr}");
@@ -1113,7 +1162,7 @@ pub async fn collect_review_diff(
             if diff.trim().is_empty() {
                 bail!("No changes to review for `{used_range}`.");
             }
-            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--stat", "--no-color", &used_range, "--"], dir, Duration::from_secs(10))
+            let stat = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat", "--no-color", &used_range, "--"], dir, Duration::from_secs(10))
                 .await
                 .ok()
                 .filter(|o| o.status.success())
@@ -1385,7 +1434,7 @@ async fn working_diff_summary(root: &Path, max_chars: usize) -> anyhow::Result<S
         bail!("There are no uncommitted changes to commit.");
     }
     let short_txt = short_lines.join("\n");
-    let diff = run_cmd("git", &["diff", "--no-ext-diff", "HEAD", "--"], root, Duration::from_secs(10))
+    let diff = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"], root, Duration::from_secs(10))
         .await
         .ok()
         .filter(|o| o.status.success())
@@ -1435,7 +1484,7 @@ async fn branch_summary(root: &Path) -> (Vec<String>, String) {
             .collect()
     };
     let stat = if let Some(b) = base {
-        run_cmd("git", &["diff", "--no-ext-diff", "--stat", &format!("{b}...HEAD"), "--"], root, Duration::from_secs(5))
+        run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "--stat", &format!("{b}...HEAD"), "--"], root, Duration::from_secs(5))
             .await
             .ok()
             .filter(|o| o.status.success())
@@ -1963,6 +2012,21 @@ mod tests {
 
         cleanup_worktree_sync(&wt1.repo_root, &wt1.path, None);
         cleanup_worktree_sync(&wt2.repo_root, &wt2.path, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn working_diff_rejects_abbreviated_ext_diff_and_unsafe_flags() {
+        let dir = std::env::temp_dir().join(format!("entropy-wdiff-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for bad in ["--ext", "--ext-diff", "--textconv", "-O/etc/passwd", "--output=/tmp/x"] {
+            let err = working_diff(&dir, &[bad.to_string()]).await.unwrap_err();
+            assert!(
+                err.to_string().contains("refusing"),
+                "expected refusal for `{bad}`, got: {err}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

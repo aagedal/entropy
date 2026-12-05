@@ -1194,15 +1194,15 @@ async fn persistent_shell_runner_preserves_cwd_and_exported_env_across_calls() {
 
     // 1. Change directory and export an env variable; verify exit code preserved.
     let out1 = runner
-        .run("cd nested_sub && export ENTROPY_PERSIST_CHECK=alive_42 && pwd", Duration::from_secs(5), cancel.clone())
+        .run("cd nested_sub && export MY_APP_PERSIST_CHECK=alive_42 && pwd", Duration::from_secs(5), cancel.clone())
         .await
         .unwrap();
     assert_eq!(out1.exit_summary, "exit code 0");
     assert!(out1.output.contains("nested_sub"), "{}", out1.output);
 
-    // 2. Subsequent command starts in `nested_sub` and sees `ENTROPY_PERSIST_CHECK`.
+    // 2. Subsequent command starts in `nested_sub` and sees `MY_APP_PERSIST_CHECK`.
     let out2 = runner
-        .run("printf '%s|%s' \"$PWD\" \"$ENTROPY_PERSIST_CHECK\"", Duration::from_secs(5), cancel.clone())
+        .run("printf '%s|%s' \"$PWD\" \"$MY_APP_PERSIST_CHECK\"", Duration::from_secs(5), cancel.clone())
         .await
         .unwrap();
     assert_eq!(out2.exit_summary, "exit code 0");
@@ -1219,7 +1219,7 @@ async fn persistent_shell_runner_preserves_cwd_and_exported_env_across_calls() {
     // 4. `reset()` restores root cwd and clears exported env.
     runner.reset();
     let out4 = runner
-        .run("printf '%s|%s' \"$PWD\" \"${ENTROPY_PERSIST_CHECK:-unset}\"", Duration::from_secs(5), cancel)
+        .run("printf '%s|%s' \"$PWD\" \"${MY_APP_PERSIST_CHECK:-unset}\"", Duration::from_secs(5), cancel)
         .await
         .unwrap();
     assert!(!out4.output.contains("nested_sub"), "cwd not reset: {}", out4.output);
@@ -1459,5 +1459,52 @@ async fn read_force_and_dedup_window_and_grep_ergonomics_and_bash_cwd() {
         .await;
     assert!(b_escape.starts_with("Error:"), "cwd escape must fail: {b_escape}");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn interpolate_shell_template_neutralizes_ansi_c_quoting_injection() {
+    #[cfg(not(windows))]
+    {
+        let payload = r"\'; echo PWNED #";
+        let rendered_inline = super::process::interpolate_shell_template(
+            "printf $'Edited: {{path}}\\n'",
+            |k| (k == "path").then(|| payload.to_string()),
+        );
+        // Must close `$'...'`, splice single-quoted value, and reopen `$'`, never leaving
+        // raw `\'` inside `$'...'` to break out of the quote.
+        assert_eq!(
+            rendered_inline,
+            r"printf $'Edited: ''\'\''; echo PWNED #'$'\n'"
+        );
+
+        let rendered_sole = super::process::interpolate_shell_template(
+            "printf $'{{msg}}'",
+            |k| (k == "msg").then(|| payload.to_string()),
+        );
+        assert_eq!(rendered_sole, r"printf '\'\''; echo PWNED #'");
+    }
+}
+
+#[test]
+fn markdown_outline_caps_oversized_headings_within_budget() {
+    let huge = format!("# {}\nbody\n", "A".repeat(10_000));
+    let out = super::outline::heuristic_outline_after(std::path::Path::new("README.md"), &huge, 0, 512).unwrap();
+    assert!(out.len() <= 512, "outline exceeded byte budget: {}", out.len());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_process_streaming_skips_spawn_when_already_cancelled() {
+    let dir = std::env::temp_dir().join(format!("entropy-cancel-spawn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("spawned.txt");
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", &format!("touch '{}'", marker.display())]);
+    let (_tx, cancel) = tokio::sync::watch::channel(true);
+    let res = super::process::run_process_streaming(cmd, std::time::Duration::from_secs(5), cancel, None).await;
+    assert!(res.is_err());
+    assert!(!marker.exists(), "command must not spawn when already cancelled");
     let _ = std::fs::remove_dir_all(&dir);
 }
