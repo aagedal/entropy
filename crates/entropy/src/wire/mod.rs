@@ -177,7 +177,7 @@ fn local_cache_table() -> &'static Mutex<HashMap<String, LocalCacheSupport>> {
 fn local_cache_support(url: &str) -> LocalCacheSupport {
     local_cache_table()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(url)
         .copied()
         .unwrap_or(LocalCacheSupport::Full)
@@ -186,7 +186,7 @@ fn local_cache_support(url: &str) -> LocalCacheSupport {
 fn set_local_cache_support(url: &str, support: LocalCacheSupport) {
     local_cache_table()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(url.to_string(), support);
 }
 
@@ -882,15 +882,25 @@ async fn send_request_with_retry(
                     }
                     if wire == WireProtocol::OpenAiCompletions
                         && is_local_url(&endpoint.completions_url)
-                        && (outgoing.get("chat_template_kwargs").is_some()
-                            || outgoing.get("reasoning_effort").and_then(Value::as_str) == Some("none"))
-                        && (lower_msg.contains("chat_template_kwargs")
-                            || lower_msg.contains("reasoning_effort")
-                            || (!streaming && outgoing.get("id_slot").is_none() && outgoing.get("cache_prompt").is_none()))
+                        && ((outgoing.get("chat_template_kwargs").is_some()
+                            && (lower_msg.contains("chat_template_kwargs") || !streaming))
+                            || (outgoing.get("reasoning_effort").is_some()
+                                && (lower_msg.contains("reasoning_effort")
+                                    || (!streaming
+                                        && outgoing
+                                            .get("reasoning_effort")
+                                            .and_then(Value::as_str)
+                                            == Some("none")))))
                     {
                         if let Some(map) = outgoing.to_mut().as_object_mut() {
-                            map.remove("chat_template_kwargs");
-                            if map.get("reasoning_effort").and_then(Value::as_str) == Some("none") {
+                            if lower_msg.contains("chat_template_kwargs") || !streaming {
+                                map.remove("chat_template_kwargs");
+                            }
+                            if lower_msg.contains("reasoning_effort")
+                                || (!streaming
+                                    && map.get("reasoning_effort").and_then(Value::as_str)
+                                        == Some("none"))
+                            {
                                 map.remove("reasoning_effort");
                             }
                         }
@@ -1656,10 +1666,14 @@ pub(crate) fn is_max_tokens_window_error(msg: &str) -> bool {
         .any(|k| lower.contains(k))
 }
 
-/// Parses exact remaining output-token room (`window - input - 256`) from common strict-server
-/// overflow errors (SGLang, vLLM, OpenAI, Anthropic). Returns `None` if no counts can be parsed
-/// or if fewer than `1,024` tokens of room remain (meaning the prompt itself fills the window).
-pub(crate) fn parse_strict_window_room(msg: &str) -> Option<u64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedStrictRoom {
+    Enough(u64),
+    Insufficient,
+    Unknown,
+}
+
+fn parse_strict_window_room_status(msg: &str) -> ParsedStrictRoom {
     let lower = msg.to_ascii_lowercase();
     let extract_first_num = |slice: &str| -> Option<u64> {
         let mut digits = String::new();
@@ -1697,7 +1711,11 @@ pub(crate) fn parse_strict_window_room(msg: &str) -> Option<u64> {
         && let Some(input) = extract_last_num(&lower[..msg_pos])
     {
         let room = window.saturating_sub(input).saturating_sub(256);
-        return (room >= 1_024).then_some(room);
+        return if room >= 1_024 {
+            ParsedStrictRoom::Enough(room)
+        } else {
+            ParsedStrictRoom::Insufficient
+        };
     }
 
     // Pattern B (Anthropic / strict gateways):
@@ -1709,10 +1727,25 @@ pub(crate) fn parse_strict_window_room(msg: &str) -> Option<u64> {
         && window > 0
     {
         let room = window.saturating_sub(input).saturating_sub(256);
-        return (room >= 1_024).then_some(room);
+        return if room >= 1_024 {
+            ParsedStrictRoom::Enough(room)
+        } else {
+            ParsedStrictRoom::Insufficient
+        };
     }
 
-    None
+    ParsedStrictRoom::Unknown
+}
+
+/// Parses exact remaining output-token room (`window - input - 256`) from common strict-server
+/// overflow errors (SGLang, vLLM, OpenAI, Anthropic). Returns `None` if no counts can be parsed
+/// or if fewer than `1,024` tokens of room remain (meaning the prompt itself fills the window).
+#[cfg(test)]
+pub(crate) fn parse_strict_window_room(msg: &str) -> Option<u64> {
+    match parse_strict_window_room_status(msg) {
+        ParsedStrictRoom::Enough(room) => Some(room),
+        ParsedStrictRoom::Insufficient | ParsedStrictRoom::Unknown => None,
+    }
 }
 
 /// Lowers an explicit reply-token limit in `body` after a strict-server HTTP 400/422 window
@@ -1724,14 +1757,18 @@ pub(crate) fn clamp_reply_limit_in_body(
     server_msg: &str,
 ) -> bool {
     const MIN_CLAMPED_MAX: u64 = 1_024;
-    let parsed_room = parse_strict_window_room(server_msg);
+    let parsed_room = parse_strict_window_room_status(server_msg);
+    if parsed_room == ParsedStrictRoom::Insufficient {
+        return false;
+    }
     let compute_new = |current: u64| -> Option<u64> {
         if current <= MIN_CLAMPED_MAX {
             return None;
         }
         let target = match parsed_room {
-            Some(room) => room.clamp(MIN_CLAMPED_MAX, current.saturating_sub(1)),
-            None => (current / 2).max(MIN_CLAMPED_MAX),
+            ParsedStrictRoom::Enough(room) => room.clamp(MIN_CLAMPED_MAX, current.saturating_sub(1)),
+            ParsedStrictRoom::Unknown => (current / 2).max(MIN_CLAMPED_MAX),
+            ParsedStrictRoom::Insufficient => return None,
         };
         (target < current).then_some(target)
     };

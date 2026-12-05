@@ -203,6 +203,9 @@ pub async fn run_turn(
                     {
                         interrupted_other += 1;
                         format!("Error: Blocked by hook ({reason})")
+                    } else if item.call.name == "tasks" {
+                        replayed += 1;
+                        super::run_tasks_tool(chat, &item.call.arguments, sink.as_ref())
                     } else {
                         replayed += 1;
                         let t0 = Instant::now();
@@ -1006,23 +1009,37 @@ pub async fn run_turn(
             // Atomically check for steer/follow-up messages that arrived during PostTurn or right
             // before exit; if none arrived, close both channels under the session lock so no
             // concurrent `steer()` / `follow_up()` can return `true` and be silently dropped.
-            let late_messages = if next_step < effective_max_steps
-                || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
-            {
-                sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx)
-            } else {
-                Vec::new()
-            };
+            let late_messages = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
             if !late_messages.is_empty() {
                 append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)?;
-                truncation_recovered = false;
-                intent_nudges = 0;
-                malformed_tool_nudges = 0;
-                if next_step >= effective_max_steps {
-                    effective_max_steps = effective_max_steps.saturating_add(1);
-                    follow_up_extensions += 1;
+                if next_step < effective_max_steps
+                    || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
+                {
+                    truncation_recovered = false;
+                    intent_nudges = 0;
+                    malformed_tool_nudges = 0;
+                    if next_step >= effective_max_steps {
+                        effective_max_steps = effective_max_steps.saturating_add(1);
+                        follow_up_extensions += 1;
+                    }
+                    continue;
                 }
-                continue;
+                // Follow-up step extensions are exhausted: keep draining until both channels
+                // close atomically under the session lock so no accepted message is lost.
+                loop {
+                    let more = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
+                    if more.is_empty() {
+                        break;
+                    }
+                    append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, more)?;
+                }
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: "Queued follow-up message saved, but maximum follow-up step extensions were reached. Run `/continue` to resume.".into(),
+                });
+                return Err(anyhow::anyhow!(
+                    "step limit reached ({effective_max_steps}) with queued follow-up message saved"
+                ));
             }
             let elapsed_ms = turn_started.elapsed().as_millis() as u64;
             let estimated_cost_usd = crate::models::estimate_cost_usd(
@@ -1607,6 +1624,9 @@ fn build_cut_thought_recovery_prompt(reasoning: &str) -> String {
 
 fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolicy {
     if call.name == "subagent" && cfg.subagents.is_some() {
+        if extract_subagent_apply_patch_path(&call.arguments).is_some() {
+            return ReplayPolicy::Unsafe;
+        }
         return if SubagentMode::from_args(&call.arguments).is_readonly() {
             ReplayPolicy::Safe
         } else {
@@ -1625,6 +1645,9 @@ fn replay_policy_for_call(name: &str, cfg: &TurnConfig) -> ReplayPolicy {
 
 fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {
     if call.name == "subagent" && cfg.subagents.is_some() {
+        if extract_subagent_apply_patch_path(&call.arguments).is_some() {
+            return cfg.approvals == ApprovalPolicy::Everything;
+        }
         return !SubagentMode::from_args(&call.arguments).is_readonly()
             && cfg.approvals != ApprovalPolicy::Never;
     }
