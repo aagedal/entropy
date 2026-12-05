@@ -156,7 +156,19 @@ impl TurnCheckpoint {
                     );
                 }
                 Ok(meta) if meta.is_file() && meta.len() <= MAX_CHECKPOINT_FILE_BYTES => {
-                    Some(std::fs::read(path)?)
+                    match read_checkpoint_regular_file(path)? {
+                        CheckpointRead::Ok(bytes) => Some(bytes),
+                        CheckpointRead::Oversized => {
+                            oversized_paths.insert(path.clone());
+                            continue;
+                        }
+                        CheckpointRead::NotRegular => {
+                            anyhow::bail!(
+                                "refusing to restore checkpoint over non-regular path `{}`",
+                                path.display()
+                            );
+                        }
+                    }
                 }
                 Ok(meta) if meta.is_file() => {
                     oversized_paths.insert(path.clone());
@@ -183,7 +195,7 @@ impl TurnCheckpoint {
             match original {
                 Some(bytes) => {
                     validate_checkpoint_target(path, canon_roots.as_deref())?;
-                    if let Some(parent) = path.parent() {
+                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                         std::fs::create_dir_all(parent)?;
                     }
                     validate_checkpoint_target(path, canon_roots.as_deref())?;
@@ -195,7 +207,7 @@ impl TurnCheckpoint {
                             path.display()
                         );
                     }
-                    std::fs::write(path, bytes)?;
+                    write_checkpoint_regular_file(path, bytes)?;
                     report.restored.push(path.clone());
                 }
                 None => {
@@ -216,6 +228,70 @@ impl TurnCheckpoint {
         };
         Ok((report, redo))
     }
+}
+
+enum CheckpointRead {
+    Ok(Vec<u8>),
+    Oversized,
+    NotRegular,
+}
+
+fn read_checkpoint_regular_file(path: &Path) -> anyhow::Result<CheckpointRead> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(CheckpointRead::NotRegular);
+    }
+    if meta.len() > MAX_CHECKPOINT_FILE_BYTES {
+        return Ok(CheckpointRead::Oversized);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open file descriptor; clearing `O_NONBLOCK` after confirming regular file.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_CHECKPOINT_FILE_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_CHECKPOINT_FILE_BYTES {
+        return Ok(CheckpointRead::Oversized);
+    }
+    Ok(CheckpointRead::Ok(buf))
+}
+
+fn write_checkpoint_regular_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        anyhow::bail!(
+            "refusing to write checkpoint over non-regular path `{}`",
+            path.display()
+        );
+    }
+    file.write_all(bytes)?;
+    Ok(())
 }
 
 fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> anyhow::Result<()> {
@@ -239,7 +315,11 @@ fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> a
     // below the matched root up to `path` (handling non-canonical OS prefixes like `/tmp` vs
     // `/private/tmp` on macOS) so no intermediate symlink is ever traversed.
     if let Some(roots) = canon_roots {
-        let mut ancestor = path.parent().unwrap_or(path).to_path_buf();
+        let mut ancestor = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
         while std::fs::symlink_metadata(&ancestor).is_err() {
             if !ancestor.pop() {
                 break;
@@ -268,10 +348,15 @@ fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> a
         let mut lexical_root: Option<PathBuf> = None;
         let mut probe = ancestor;
         loop {
-            if let Ok(canon_probe) = std::fs::canonicalize(&probe)
+            let probe_ref = if probe.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                probe.as_path()
+            };
+            if let Ok(canon_probe) = std::fs::canonicalize(probe_ref)
                 && canon_probe == *matched_root
             {
-                lexical_root = Some(probe);
+                lexical_root = Some(probe_ref.to_path_buf());
                 break;
             }
             if !probe.pop() {
@@ -369,11 +454,11 @@ impl CheckpointRecorder {
                     skipped.insert(path.to_path_buf());
                     return;
                 }
-                match std::fs::read(path) {
-                    Ok(bytes) => {
+                match read_checkpoint_regular_file(path) {
+                    Ok(CheckpointRead::Ok(bytes)) => {
                         guard.insert(path.to_path_buf(), Some(bytes));
                     }
-                    Err(_) => {
+                    Ok(CheckpointRead::Oversized | CheckpointRead::NotRegular) | Err(_) => {
                         skipped.insert(path.to_path_buf());
                     }
                 }
@@ -569,5 +654,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_handles_bare_relative_filename() {
+        // Test validate_checkpoint_target and bare-filename parent handling directly without
+        // mutating process-wide cwd (which would race with parallel tests).
+        let cwd = std::env::current_dir().unwrap();
+        let canon_cwd = std::fs::canonicalize(&cwd).unwrap();
+        validate_checkpoint_target(Path::new("nonexistent-bare-file.txt"), Some(&[canon_cwd]))
+            .expect("bare relative filename inside cwd must validate cleanly");
+        assert!(
+            Path::new("foo.txt")
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .is_none()
+        );
     }
 }
