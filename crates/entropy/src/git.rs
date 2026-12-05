@@ -1501,7 +1501,15 @@ pub async fn apply_patch_file_with_options(
         bail!("Patch file not found: {}", patch_path.display());
     }
     let abs_patch = std::fs::canonicalize(patch_path).unwrap_or_else(|_| patch_path.to_path_buf());
-    let patch_arg = abs_patch.to_string_lossy().to_string();
+    let raw_patch = abs_patch.to_string_lossy();
+    // Git for Windows (MSYS2) cannot open Rust's `\\?\` verbatim UNC paths returned by `canonicalize()`.
+    let patch_arg = if let Some(rest) = raw_patch.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw_patch.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw_patch.into_owned()
+    };
     let check = run_cmd(
         "git",
         &["apply", "--check", "--", &patch_arg],

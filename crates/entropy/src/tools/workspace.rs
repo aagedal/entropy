@@ -1781,7 +1781,14 @@ impl Workspace {
             let dir_str = dir.to_string_lossy();
             #[cfg(windows)]
             {
-                let escaped = dir_str.replace('"', "\"\"");
+                let clean_dir = if let Some(rest) = dir_str.strip_prefix(r"\\?\UNC\") {
+                    format!(r"\\{rest}")
+                } else if let Some(rest) = dir_str.strip_prefix(r"\\?\") {
+                    rest.to_string()
+                } else {
+                    dir_str.into_owned()
+                };
+                let escaped = clean_dir.replace('"', "\"\"");
                 format!("cd /d \"{escaped}\" && {raw_command}")
             }
             #[cfg(not(windows))]
