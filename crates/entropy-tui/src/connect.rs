@@ -794,23 +794,33 @@ fn pick_model(requested: Option<&str>, available: &[ModelInfo]) -> String {
         .unwrap_or_default()
 }
 
-/// Returns `true` only when `base_url`'s actual authority (scheme + host + port) points to a
-/// local Agent Superviser listener (`127.0.0.1:8787`, `localhost:8787`, or `[::1]:8787`),
-/// preventing substring spoofing such as `https://evil.example/127.0.0.1:8787/v1`.
+/// Returns `true` only when `base_url`'s actual authority (scheme + host + port, with no userinfo,
+/// backslash authority confusion, or control characters) points to a local Agent Superviser
+/// listener (`127.0.0.1:8787`, `localhost:8787`, or `[::1]:8787`).
 fn is_local_superviser_url(base_url: &str) -> bool {
     let trimmed = base_url.trim();
-    let after_scheme = trimmed
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Some(after_scheme) = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or("");
+    else {
+        return false;
+    };
+    // Split on `\` too (WHATWG `url::Url` treats `\` as an authority delimiter in http/https URLs)
+    // and fail closed on any `@` userinfo so `http://attacker.example\@127.0.0.1:8787/v1` cannot
+    // exfiltrate the local API key.
     let authority = after_scheme
-        .split(['/', '?', '#'])
+        .split(['/', '\\', '?', '#'])
         .next()
         .unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    host_port.eq_ignore_ascii_case("127.0.0.1:8787")
-        || host_port.eq_ignore_ascii_case("localhost:8787")
-        || host_port.eq_ignore_ascii_case("[::1]:8787")
+    if authority.contains('@') {
+        return false;
+    }
+    authority.eq_ignore_ascii_case("127.0.0.1:8787")
+        || authority.eq_ignore_ascii_case("localhost:8787")
+        || authority.eq_ignore_ascii_case("[::1]:8787")
 }
 
 /// Opportunistically reads Agent Superviser's local API key file if present on this machine.
@@ -820,4 +830,19 @@ fn read_superviser_local_key() -> Option<String> {
     let raw = std::fs::read_to_string(key_path).ok()?;
     let key = raw.trim();
     (!key.is_empty()).then(|| key.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_local_superviser_url_rejects_userinfo_and_backslash_parser_differentials() {
+        assert!(is_local_superviser_url("http://127.0.0.1:8787/v1"));
+        assert!(is_local_superviser_url("http://localhost:8787/v1"));
+        assert!(is_local_superviser_url("http://[::1]:8787/v1"));
+        assert!(!is_local_superviser_url(r"http://attacker.example\@127.0.0.1:8787/v1"));
+        assert!(!is_local_superviser_url("http://user@127.0.0.1:8787/v1"));
+        assert!(!is_local_superviser_url("https://evil.example/127.0.0.1:8787/v1"));
+    }
 }

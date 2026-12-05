@@ -335,13 +335,17 @@ pub(crate) async fn run_headless_with_jsonl_sink(
 
     let ctrl_c_sessions = sessions.clone();
     let ctrl_c_chat_id = chat_id.clone();
+    let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let interrupted_flag = Arc::clone(&interrupted);
     let ctrl_c_task = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
+            interrupted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             ctrl_c_sessions.stop(&ctrl_c_chat_id);
         }
     });
 
-    let res = run_turn(
+    let stopped_check = stopped.clone();
+    let mut res = run_turn(
         &sessions,
         sink,
         cfg,
@@ -353,6 +357,9 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     .await;
     ctrl_c_task.abort();
     sessions.end_turn(&chat_id);
+    if (interrupted.load(std::sync::atomic::Ordering::SeqCst) || *stopped_check.borrow()) && res.is_ok() {
+        res = Err(anyhow::anyhow!("interrupted"));
+    }
     if let Some(js) = &jsonl_sink {
         let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));
         js.emit_summary(&chat_id, &connection, started_at.elapsed(), err_msg.as_deref());

@@ -350,9 +350,14 @@ where
                                     if let Some(err) = err_val {
                                         let _ = tx.send(Err(err.clone()));
                                     } else {
-                                        let _ = tx.send(Ok(
-                                            msg.get("result").cloned().unwrap_or(Value::Null),
-                                        ));
+                                        let val = msg.get("result").cloned().unwrap_or(Value::Null);
+                                        if let Err(Ok(dropped_val)) = tx.send(Ok(val))
+                                            && let Some(cleanup) = pending.on_cancelled_result
+                                        {
+                                            // Caller dropped its receiver before the response arrived:
+                                            // run the cancelled-result cleanup hook so host resources don't leak.
+                                            cleanup(dropped_val);
+                                        }
                                     }
                                 } else if err_val.is_none()
                                     && let Some(cleanup) = pending.on_cancelled_result
