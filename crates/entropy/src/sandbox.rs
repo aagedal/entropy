@@ -1082,7 +1082,12 @@ pub fn build_linux_landlock_policy(
         "/proc/filesystems",
         "/proc/sys/kernel",
         "/sys",
-        "/dev",
+        "/dev/urandom",
+        "/dev/random",
+        "/dev/stdin",
+        "/dev/stdout",
+        "/dev/stderr",
+        "/dev/fd",
         "/opt",
         "/nix",
         "/var/lib",
@@ -1215,6 +1220,21 @@ fn is_sensitive_parent_dir(path: &Path, home: &Path) -> bool {
     has_existing_cache_credentials_under(path, home)
 }
 
+fn is_disallowed_external_symlink_target(resolved: &Path) -> bool {
+    const DISALLOWED_PREFIXES: &[&str] = &[
+        "/dev",
+        "/proc",
+        "/run",
+        "/tmp",
+        "/var/tmp",
+        "/private/tmp",
+        "/private/var/tmp",
+    ];
+    DISALLOWED_PREFIXES
+        .iter()
+        .any(|prefix| path_starts_with_fs(resolved, Path::new(prefix)))
+}
+
 fn collect_nonsensitive_home_entries(
     dir: &Path,
     home: &Path,
@@ -1265,6 +1285,7 @@ fn collect_nonsensitive_home_entries_inner(
             }
             if !is_sensitive_path(&child, Some(home))
                 && !is_sensitive_path(&resolved, Some(home))
+                && !is_disallowed_external_symlink_target(&resolved)
                 && !is_cache_credential_path(&child, home)
                 && !is_cache_credential_path(&resolved, home)
                 && !is_sensitive_parent_dir(&resolved, home)
@@ -2104,5 +2125,49 @@ mod tests {
         assert!(profile.contains("(allow process-fork)"));
         assert!(profile.contains("(allow process-exec*)"));
         assert!(profile.contains("(allow process-info* (target same-sandbox))"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn landlock_policy_omits_blanket_dev_and_blocks_external_system_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-sb-landlock-dev-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let ws = base.join("ws");
+        let tmp = base.join("tmp");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _ = std::os::unix::fs::symlink("/proc", home.join("proc_link"));
+        let _ = std::os::unix::fs::symlink("/run", home.join("run_link"));
+        let _ = std::os::unix::fs::symlink("/tmp", home.join("tmp_link"));
+        let _ = std::os::unix::fs::symlink("/dev", home.join("dev_link"));
+
+        let policy = build_linux_landlock_policy(&ws, Some(&home), &tmp, false, &[]);
+        assert!(
+            !policy.read_only_paths.contains(&PathBuf::from("/dev")),
+            "blanket /dev must not be in Landlock read_only_paths: {:?}",
+            policy.read_only_paths
+        );
+        assert!(
+            !policy.read_only_paths.contains(&PathBuf::from("/dev/pts"))
+                && !policy.read_only_paths.contains(&PathBuf::from("/dev/shm")),
+            "/dev/pts and /dev/shm must not be exposed: {:?}",
+            policy.read_only_paths
+        );
+        for forbidden in ["/proc", "/run", "/tmp", "/private/tmp", "/dev"] {
+            assert!(
+                !policy.read_only_paths.contains(&PathBuf::from(forbidden)),
+                "external symlink target {forbidden} must be excluded: {:?}",
+                policy.read_only_paths
+            );
+        }
+        assert!(policy.read_only_paths.contains(&PathBuf::from("/dev/urandom")));
+        assert!(policy.read_only_paths.contains(&PathBuf::from("/dev/fd")));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
