@@ -332,6 +332,7 @@ fn write_checkpoint_regular_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()
     let write_res = (|| -> anyhow::Result<()> {
         file.write_all(bytes)?;
         file.flush()?;
+        #[cfg(unix)]
         if let Some(perms) = existing_perms.as_ref() {
             let _ = file.set_permissions(perms.clone());
         }
@@ -339,6 +340,7 @@ fn write_checkpoint_regular_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()
         // On Windows, `rename` cannot overwrite an existing read-only file; clear the read-only
         // attribute on the target first and re-apply it after replacing.
         #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
         if let Some(perms) = existing_perms.as_ref()
             && perms.readonly()
         {
