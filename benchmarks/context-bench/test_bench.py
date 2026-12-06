@@ -253,7 +253,7 @@ class ContextBenchTests(unittest.TestCase):
                     "content": (
                         "- `MAX_STEPS = 60`\n"
                         "- `MAX_SUBAGENT_STEPS = 12`\n"
-                        "- `DEFAULT_STREAM_IDLE_TIMEOUT = 180` seconds\n"
+                        "- `DEFAULT_STREAM_IDLE_TIMEOUT = 300` seconds\n"
                         "- `MAX_READ_LINES = 2,000`\n"
                         "- `LAZY_MCP_THRESHOLD = 5`\n"
                     ),
@@ -486,6 +486,163 @@ class ContextBenchTests(unittest.TestCase):
     def test_read_chunked_body_handles_extensions_and_trailers(self) -> None:
         raw = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n"
         self.assertEqual(proxy._read_chunked_body(io.BytesIO(raw)), b"hello world")
+        with self.assertRaises(ValueError):
+            proxy._read_chunked_body(io.BytesIO(b"-1\r\n"))
+
+    def test_s5_expected_facts_match_rust_sources(self) -> None:
+        import re
+
+        repo_root = Path(__file__).resolve().parents[2]
+        sources = {
+            "MAX_STEPS": "crates/entropy/src/engine/mod.rs",
+            "MAX_SUBAGENT_STEPS": "crates/entropy/src/subagent/mod.rs",
+            "DEFAULT_STREAM_IDLE_TIMEOUT": "crates/entropy/src/wire/mod.rs",
+            "MAX_READ_LINES": "crates/entropy/src/tools/workspace.rs",
+            "LAZY_MCP_THRESHOLD": "crates/entropy/src/mcp/mod.rs",
+        }
+        for sym, pat in run_bench.S5_EXPECTED_FACTS:
+            text = (repo_root / sources[sym]).read_text(encoding="utf-8")
+            decl = next(
+                (line for line in text.splitlines() if f"const {sym}" in line),
+                "",
+            )
+            self.assertTrue(decl, f"missing declaration for {sym}")
+            self.assertRegex(decl, pat, f"S5_EXPECTED_FACTS drifted for {sym}: {decl}")
+
+    def test_verify_s4_workspace_handles_timeout_expired(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        with patch.object(
+            run_bench.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(cmd="cargo", timeout=180),
+        ):
+            ok, msg = run_bench.verify_s4_workspace(Path("."), Path("."))
+            self.assertFalse(ok)
+            self.assertIn("timed out", msg)
+
+    def test_proxy_handles_non_utf8_post_deflate_empty_gzip_bad_length_and_upstream_reset(self) -> None:
+        import http.client
+        import socket
+        import struct
+        import threading
+        import zlib
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        received_bodies: list[bytes] = []
+
+        class Upstream(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or 0)
+                received_bodies.append(self.rfile.read(n))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "11")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def do_GET(self) -> None:
+                if self.path == "/deflate":
+                    payload = zlib.compress(b"hello-deflate")
+                    self.send_response(200)
+                    self.send_header("Content-Encoding", "deflate")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif self.path == "/empty-gzip":
+                    self.send_response(204)
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        up_port = upstream.server_address[1]
+        up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        up_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                trace = Path(tmp) / "trace.jsonl"
+                server, _state, port = proxy.start_proxy_in_thread(
+                    f"http://127.0.0.1:{up_port}", trace, mock=False
+                )
+                try:
+                    # 1. Non-UTF-8 POST body forwards cleanly without crashing handler.
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    raw_bin = b"\x1f\x8b\x08\x00\xff\xfe"
+                    conn.request("POST", "/v1/chat/completions", body=raw_bin, headers={"Content-Length": str(len(raw_bin))})
+                    r = conn.getresponse()
+                    self.assertEqual(r.status, 200)
+                    r.read()
+                    self.assertEqual(received_bodies[-1], raw_bin)
+
+                    # 2. Non-gzip Content-Encoding (`deflate`) is preserved intact.
+                    conn.request("GET", "/deflate")
+                    r = conn.getresponse()
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.getheader("Content-Encoding"), "deflate")
+                    self.assertEqual(zlib.decompress(r.read()), b"hello-deflate")
+
+                    # 3. Empty 204 response with Content-Encoding: gzip succeeds without 502.
+                    conn.request("GET", "/empty-gzip")
+                    r = conn.getresponse()
+                    self.assertEqual(r.status, 204)
+                    self.assertEqual(r.read(), b"")
+                    conn.close()
+
+                    # 4. Malformed Content-Length returns 400 Bad Request cleanly.
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n")
+                        head = s.recv(1024)
+                    self.assertIn(b"400", head)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+
+            # 5. Upstream TCP RST before headers returns HTTP 502 (not silent drop).
+            rst_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            rst_sock.bind(("127.0.0.1", 0))
+            rst_sock.listen(1)
+            rst_port = rst_sock.getsockname()[1]
+
+            def accept_and_reset() -> None:
+                try:
+                    c, _ = rst_sock.accept()
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    c.close()
+                except OSError:
+                    pass
+
+            t = threading.Thread(target=accept_and_reset, daemon=True)
+            t.start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    trace = Path(tmp) / "trace_rst.jsonl"
+                    server, _state, port = proxy.start_proxy_in_thread(
+                        f"http://127.0.0.1:{rst_port}", trace, mock=False
+                    )
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        conn.request("POST", "/v1/chat/completions", body=b"{}", headers={"Content-Length": "2"})
+                        r = conn.getresponse()
+                        self.assertEqual(r.status, 502)
+                        r.read()
+                        conn.close()
+                    finally:
+                        server.shutdown()
+                        server.server_close()
+            finally:
+                rst_sock.close()
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
 
 
 if __name__ == "__main__":

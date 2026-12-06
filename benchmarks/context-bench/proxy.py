@@ -317,6 +317,8 @@ def _read_chunked_body(rfile: Any) -> bytes:
         if not size_token:
             continue
         chunk_size = int(size_token, 16)
+        if chunk_size < 0:
+            raise ValueError(f"negative chunk size: {chunk_size}")
         if chunk_size == 0:
             # Drain optional trailer headers through the terminating blank line.
             while True:
@@ -346,6 +348,10 @@ def _join_upstream_path(base_path: str, req_path: str) -> str:
     return f"{base}{req_path if req_path.startswith('/') else '/' + req_path}"
 
 
+class _DownstreamDisconnect(Exception):
+    """Raised when writing the proxied response back to the client socket fails."""
+
+
 def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -362,11 +368,26 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
 
         def _handle(self, method: str) -> None:
             te = (self.headers.get("Transfer-Encoding") or "").lower()
-            if "chunked" in te:
-                raw_body = _read_chunked_body(self.rfile)
-            else:
-                content_len = int(self.headers.get("Content-Length") or 0)
-                raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+            try:
+                if "chunked" in te:
+                    raw_body = _read_chunked_body(self.rfile)
+                else:
+                    content_len = int(self.headers.get("Content-Length") or 0)
+                    if content_len < 0:
+                        raise ValueError(f"negative Content-Length: {content_len}")
+                    raw_body = self.rfile.read(content_len) if content_len > 0 else b""
+            except ValueError as exc:
+                self.close_connection = True
+                err_bytes = json.dumps({"error": {"message": f"bad request framing: {exc}"}}).encode()
+                try:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_bytes)))
+                    self.end_headers()
+                    self.wfile.write(err_bytes)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             protocol = detect_protocol(self.path)
 
             parsed_body: dict[str, Any] | None = None
@@ -427,7 +448,7 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                                     mut["messages"] = cleaned_msgs
                         if mut is not None:
                             forward_body = json.dumps(mut).encode("utf-8")
-                except json.JSONDecodeError:
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     parsed_body = None
 
             if state.mock:
@@ -545,17 +566,23 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                 resp_status = resp.status
                 ctype = resp.getheader("Content-Type") or ""
                 is_sse = "text/event-stream" in ctype.lower()
-                is_gzip = (resp.getheader("Content-Encoding") or "").lower() == "gzip"
+                is_gzip = (resp.getheader("Content-Encoding") or "").strip().lower() == "gzip"
+                drop_headers = {"transfer-encoding", "connection", "content-length"}
+                if is_gzip:
+                    drop_headers.add("content-encoding")
 
                 if is_sse:
-                    self.send_response(resp.status)
-                    for hk, hv in resp.getheaders():
-                        if hk.lower() in ("transfer-encoding", "connection", "content-encoding", "content-length"):
-                            continue
-                        self.send_header(hk, hv)
-                    self.send_header("Connection", "close")
-                    self.close_connection = True
-                    self.end_headers()
+                    try:
+                        self.send_response(resp.status)
+                        for hk, hv in resp.getheaders():
+                            if hk.lower() in drop_headers:
+                                continue
+                            self.send_header(hk, hv)
+                        self.send_header("Connection", "close")
+                        self.close_connection = True
+                        self.end_headers()
+                    except (BrokenPipeError, ConnectionResetError) as exc:
+                        raise _DownstreamDisconnect() from exc
                     headers_sent = True
                     decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if is_gzip else None
                     while True:
@@ -567,8 +594,11 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                                     if ttft_ms is None:
                                         ttft_ms = int((time.monotonic() - t0) * 1000)
                                     captured.extend(tail)
-                                    self.wfile.write(tail)
-                                    self.wfile.flush()
+                                    try:
+                                        self.wfile.write(tail)
+                                        self.wfile.flush()
+                                    except (BrokenPipeError, ConnectionResetError) as exc:
+                                        raise _DownstreamDisconnect() from exc
                             break
                         out_chunk = decomp.decompress(chunk) if decomp is not None else chunk
                         if not out_chunk:
@@ -576,24 +606,30 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                         if ttft_ms is None:
                             ttft_ms = int((time.monotonic() - t0) * 1000)
                         captured.extend(out_chunk)
-                        self.wfile.write(out_chunk)
-                        self.wfile.flush()
+                        try:
+                            self.wfile.write(out_chunk)
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError) as exc:
+                            raise _DownstreamDisconnect() from exc
                 else:
                     body = resp.read()
                     ttft_ms = int((time.monotonic() - t0) * 1000)
-                    if is_gzip:
+                    if is_gzip and body:
                         body = gzip.decompress(body)
-                    self.send_response(resp.status)
-                    for hk, hv in resp.getheaders():
-                        if hk.lower() in ("transfer-encoding", "connection", "content-encoding", "content-length"):
-                            continue
-                        self.send_header(hk, hv)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    headers_sent = True
-                    captured.extend(body)
-                    self.wfile.write(body)
-                    self.wfile.flush()
+                    try:
+                        self.send_response(resp.status)
+                        for hk, hv in resp.getheaders():
+                            if hk.lower() in drop_headers:
+                                continue
+                            self.send_header(hk, hv)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        headers_sent = True
+                        captured.extend(body)
+                        self.wfile.write(body)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError) as exc:
+                        raise _DownstreamDisconnect() from exc
 
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 if parsed_body is not None and protocol != "other":
@@ -603,11 +639,11 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                     else:
                         meta.update(extract_usage_from_json(protocol, bytes(captured)))
                     meta["status"] = resp.status
-                    meta["ttft_ms"] = ttft_ms or latency_ms
+                    meta["ttft_ms"] = ttft_ms if ttft_ms is not None else latency_ms
                     meta["latency_ms"] = latency_ms
                     meta["timestamp_ms"] = int(time.time() * 1000)
                     state.record(meta)
-            except (BrokenPipeError, ConnectionResetError):
+            except _DownstreamDisconnect:
                 self.close_connection = True
                 return
             except Exception as exc:
@@ -622,7 +658,7 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
                             meta.update(extract_usage_from_json(protocol, bytes(captured)))
                         meta["status"] = resp_status if resp_status is not None else 502
                         meta["error"] = f"proxy stream error: {exc}"
-                        meta["ttft_ms"] = ttft_ms or latency_ms
+                        meta["ttft_ms"] = ttft_ms if ttft_ms is not None else latency_ms
                         meta["latency_ms"] = latency_ms
                         meta["timestamp_ms"] = int(time.time() * 1000)
                         state.record(meta)
