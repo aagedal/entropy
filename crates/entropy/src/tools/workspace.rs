@@ -2345,7 +2345,11 @@ fn walk_files_in_workspace(
                 return false;
             }
             if let Some(m) = &exclude_matcher
-                && m.matched(rel, false).is_whitelist()
+                && (m.matched(rel, false).is_whitelist()
+                    || rel
+                        .ancestors()
+                        .skip(1)
+                        .any(|dir| !dir.as_os_str().is_empty() && m.matched(dir, true).is_whitelist()))
             {
                 return false;
             }

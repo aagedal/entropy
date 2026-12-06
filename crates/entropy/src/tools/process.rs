@@ -1411,15 +1411,21 @@ impl BackgroundProcessManager {
         g.read_offset = g.total_bytes;
 
         let text = if had_new {
-            String::from_utf8_lossy(&new_bytes).trim_end().to_string()
+            let start = if g.total_bytes > g.output.len() {
+                trim_utf8_continuation_prefix(&new_bytes)
+            } else {
+                0
+            };
+            String::from_utf8_lossy(&new_bytes[start..]).trim_end().to_string()
         } else {
-            let tail: Vec<u8> = g
-                .output
-                .iter()
-                .skip(g.output.len().saturating_sub(4_000))
-                .copied()
-                .collect();
-            String::from_utf8_lossy(&tail).trim_end().to_string()
+            let skip = g.output.len().saturating_sub(4_000);
+            let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
+            let start = if skip > 0 || g.total_bytes > g.output.len() {
+                trim_utf8_continuation_prefix(&tail)
+            } else {
+                0
+            };
+            String::from_utf8_lossy(&tail[start..]).trim_end().to_string()
         };
 
         if text.is_empty() {
@@ -1463,13 +1469,14 @@ impl BackgroundProcessManager {
             g.exit_summary = Some("stopped".into());
         }
         let summary = g.exit_summary.clone().unwrap_or_else(|| "stopped".into());
-        let tail: Vec<u8> = g
-            .output
-            .iter()
-            .skip(g.output.len().saturating_sub(4_000))
-            .copied()
-            .collect();
-        let text = String::from_utf8_lossy(&tail).trim_end().to_string();
+        let skip = g.output.len().saturating_sub(4_000);
+        let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
+        let start = if skip > 0 || g.total_bytes > g.output.len() {
+            trim_utf8_continuation_prefix(&tail)
+        } else {
+            0
+        };
+        let text = String::from_utf8_lossy(&tail[start..]).trim_end().to_string();
         if text.is_empty() {
             Ok(format!("Stopped `{id}` ({summary})."))
         } else {
@@ -1668,7 +1675,7 @@ pub async fn run_process_streaming(
     // (signaling `-pgid`) before `collect` drops and queues `child` for reaping.
     let mut group_guard = GroupGuard(pid);
 
-    let (head, mut tail, total, status) = tokio::select! {
+    let (head, tail, total, status) = tokio::select! {
         done = collect => {
             group_guard.0 = None;
             done
@@ -1684,14 +1691,7 @@ pub async fn run_process_streaming(
         }
     };
 
-    let mut output = String::from_utf8_lossy(&head).into_owned();
-    if !tail.is_empty() {
-        let cut = total - head.len() - tail.len();
-        if cut > 0 {
-            output.push_str(&format!("\n… [{cut} bytes cut] …\n"));
-        }
-        output.push_str(&String::from_utf8_lossy(tail.make_contiguous()));
-    }
+    let output = format_head_tail_output(head, tail, total);
     let exit_summary = match status {
         Ok(status) => status
             .code()
@@ -1699,6 +1699,61 @@ pub async fn run_process_streaming(
         Err(e) => format!("unknown exit ({e})"),
     };
     Ok(CommandOutput { output, exit_summary })
+}
+
+/// Returns the number of trailing bytes (0..=3) that form an incomplete UTF-8 codepoint at the
+/// end of `bytes`.
+fn trim_incomplete_utf8_suffix(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    if len == 0 {
+        return 0;
+    }
+    let mut cont = 0usize;
+    while cont < 3 && cont < len && (bytes[len - 1 - cont] & 0xC0) == 0x80 {
+        cont += 1;
+    }
+    if cont == len {
+        return 0;
+    }
+    let lead = bytes[len - 1 - cont];
+    let expected = match lead {
+        0x00..=0x7F => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return 0,
+    };
+    let available = cont + 1;
+    if available < expected { available } else { 0 }
+}
+
+/// Returns the number of leading UTF-8 continuation bytes (`10xxxxxx`, at most 3) at the start of
+/// `bytes`, so a byte-sliced tail never produces spurious replacement characters for a split scalar.
+fn trim_utf8_continuation_prefix(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take(3)
+        .take_while(|&&b| (b & 0xC0) == 0x80)
+        .count()
+}
+
+pub(super) fn format_head_tail_output(mut head: Vec<u8>, mut tail: VecDeque<u8>, total: usize) -> String {
+    if tail.is_empty() {
+        return String::from_utf8_lossy(&head).into_owned();
+    }
+    let cut = total.saturating_sub(head.len() + tail.len());
+    if cut == 0 {
+        head.extend_from_slice(tail.make_contiguous());
+        return String::from_utf8_lossy(&head).into_owned();
+    }
+    let drop_head = trim_incomplete_utf8_suffix(&head);
+    let tail_slice = tail.make_contiguous();
+    let drop_tail = trim_utf8_continuation_prefix(tail_slice);
+    let total_cut = cut + drop_head + drop_tail;
+    let mut output = String::from_utf8_lossy(&head[..head.len() - drop_head]).into_owned();
+    output.push_str(&format!("\n… [{total_cut} bytes cut] …\n"));
+    output.push_str(&String::from_utf8_lossy(&tail_slice[drop_tail..]));
+    output
 }
 
 fn push_ring_bytes(ring: &mut VecDeque<u8>, bytes: &[u8], cap: usize) {

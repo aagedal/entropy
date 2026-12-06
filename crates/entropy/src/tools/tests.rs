@@ -1569,3 +1569,52 @@ async fn workspace_read_handles_large_u64_offset_without_wrapping() {
     assert!(out.contains("has only 2 lines"), "unexpected output: {out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn format_head_tail_output_preserves_multibyte_utf8_boundaries() {
+    use std::collections::VecDeque;
+
+    // Zero bytes cut with a 3-byte UTF-8 character (`─` = [0xE2, 0x94, 0x80]) split across head/tail.
+    let head = vec![b'a', 0xE2];
+    let tail = VecDeque::from(vec![0x94, 0x80, b'b']);
+    let combined = super::process::format_head_tail_output(head, tail, 5);
+    assert_eq!(combined, "a─b");
+    assert!(!combined.contains('\u{FFFD}'));
+
+    // Non-zero cut with incomplete UTF-8 sequence at end of head and continuation bytes at start of tail.
+    let head_cut = vec![b'x', 0xE2, 0x94];
+    let tail_cut = VecDeque::from(vec![0x94, 0x80, b'y']);
+    let truncated = super::process::format_head_tail_output(head_cut, tail_cut, 100);
+    assert!(!truncated.contains('\u{FFFD}'), "got: {truncated:?}");
+    assert!(truncated.starts_with("x\n… [98 bytes cut] …\ny"), "got: {truncated:?}");
+}
+
+#[tokio::test]
+async fn grep_exclude_filters_directory_patterns() {
+    let dir = std::env::temp_dir().join(format!("entropy-grep-exclude-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("tests/nested")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "const NEEDLE: &str = \"hit\";\n").unwrap();
+    std::fs::write(dir.join("tests/nested/unit.rs"), "const NEEDLE: &str = \"hit\";\n").unwrap();
+
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        false,
+    )
+    .unwrap();
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+
+    for pattern in ["tests", "tests/"] {
+        let args = serde_json::json!({ "pattern": "NEEDLE", "exclude": pattern }).to_string();
+        let out = ws.run("grep", &args, cancel.clone()).await;
+        assert!(out.contains("src/lib.rs"), "expected src/lib.rs for exclude={pattern}: {out}");
+        assert!(!out.contains("tests/"), "expected tests/ excluded for exclude={pattern}: {out}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
