@@ -163,15 +163,89 @@ pub async fn run_turn(
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     let mut malformed_tool_nudges: usize = 0;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
-    let turn_started = Instant::now();
-    let mut total_llm_ms: u64 = 0;
-    let mut total_tool_ms: u64 = 0;
-    let mut turn_steps: usize = 0;
-    let mut turn_tool_calls: usize = 0;
-    let mut turn_prompt_tokens: u64 = 0;
-    let mut turn_completion_tokens: u64 = 0;
-    let mut turn_cached_tokens: u64 = 0;
-    let mut turn_cache_write_tokens: u64 = 0;
+    struct TurnMetricsGuard {
+        chat_id: String,
+        model: String,
+        completions_url: String,
+        sink: Arc<dyn EventSink>,
+        started: Instant,
+        steps: usize,
+        tool_calls: usize,
+        llm_ms: u64,
+        tool_ms: u64,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cached_tokens: u64,
+        cache_write_tokens: u64,
+        emitted: bool,
+    }
+    impl TurnMetricsGuard {
+        fn emit_now(&mut self, log_complete: bool) {
+            if self.emitted || self.steps == 0 {
+                self.emitted = true;
+                return;
+            }
+            self.emitted = true;
+            let elapsed_ms = self.started.elapsed().as_millis() as u64;
+            let estimated_cost_usd = crate::models::estimate_cost_usd(
+                &self.model,
+                &self.completions_url,
+                self.prompt_tokens,
+                self.completion_tokens,
+                self.cached_tokens,
+                self.cache_write_tokens,
+            );
+            let metrics = TurnMetrics {
+                steps: self.steps,
+                tool_calls: self.tool_calls,
+                elapsed_ms,
+                llm_ms: self.llm_ms,
+                tool_ms: self.tool_ms,
+                prompt_tokens: self.prompt_tokens,
+                completion_tokens: self.completion_tokens,
+                cached_tokens: self.cached_tokens,
+                cache_write_tokens: self.cache_write_tokens,
+                estimated_cost_usd,
+            };
+            if log_complete {
+                tracing::info!(
+                    chat = %self.chat_id,
+                    phase = "turn_complete",
+                    steps = metrics.steps,
+                    elapsed_ms = metrics.elapsed_ms,
+                    llm_ms = metrics.llm_ms,
+                    tool_ms = metrics.tool_ms,
+                    estimated_cost_usd = metrics.estimated_cost_usd,
+                    "finished turn"
+                );
+            }
+            self.sink.emit(HarnessEvent::Metrics {
+                chat: self.chat_id.clone(),
+                metrics,
+            });
+        }
+    }
+    impl Drop for TurnMetricsGuard {
+        fn drop(&mut self) {
+            self.emit_now(false);
+        }
+    }
+    let mut metrics_guard = TurnMetricsGuard {
+        chat_id: chat.id.clone(),
+        model: cfg.endpoint.model.clone(),
+        completions_url: cfg.endpoint.completions_url.clone(),
+        sink: sink.clone(),
+        started: Instant::now(),
+        steps: 0,
+        tool_calls: 0,
+        llm_ms: 0,
+        tool_ms: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cached_tokens: 0,
+        cache_write_tokens: 0,
+        emitted: false,
+    };
 
     // Pi-Durable-style crash recovery: reconcile any orphaned sub-agent statuses and unanswered
     // assistant `tool_calls` left behind by an earlier unexpected process termination.
@@ -221,7 +295,7 @@ pub async fn run_turn(
                             stopped.clone(),
                         )
                         .await;
-                        total_tool_ms += t0.elapsed().as_millis() as u64;
+                        metrics_guard.tool_ms += t0.elapsed().as_millis() as u64;
                         out
                     }
                 } else {
@@ -684,9 +758,9 @@ pub async fn run_turn(
         };
 
         let llm_ms = llm_started.elapsed().as_millis() as u64;
-        total_llm_ms += llm_ms;
-        turn_steps += 1;
-        turn_tool_calls += reply.calls.len();
+        metrics_guard.llm_ms += llm_ms;
+        metrics_guard.steps += 1;
+        metrics_guard.tool_calls += reply.calls.len();
         tracing::debug!(
             chat = %chat.id,
             phase = "llm_stream",
@@ -702,11 +776,17 @@ pub async fn run_turn(
             calibrator.record(raw_sent_est, usage.prompt_tokens);
             // Exclude stripped reasoning tokens from the carried-forward context estimate so a
             // long thinking block dropped by `for_model_with_wire` never triggers premature compaction.
+            let has_valid_reasoning_blocks = wire == crate::WireProtocol::AnthropicMessages
+                && reply.reasoning_blocks.iter().any(|b| match b["type"].as_str() {
+                    Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
+                    Some("redacted_thinking") => b["data"].as_str().is_some_and(|s| !s.is_empty()),
+                    _ => false,
+                });
             let keeps_reasoning = (matches!(
                 wire,
                 crate::WireProtocol::AnthropicMessages | crate::WireProtocol::GoogleGenAi
             ) && (reply.reasoning_signature.as_deref().is_some_and(|s| !s.is_empty())
-                || !reply.reasoning_blocks.is_empty()))
+                || has_valid_reasoning_blocks))
                 || (wire == crate::WireProtocol::OpenAiCompletions && !reply.calls.is_empty());
             let stripped_reasoning_est = if keeps_reasoning {
                 0
@@ -719,10 +799,10 @@ pub async fn run_turn(
             };
             let carried_completion = usage.completion_tokens.saturating_sub(stripped_reasoning_est);
             last_reported_prompt_tokens = Some(usage.prompt_tokens.saturating_add(carried_completion));
-            turn_prompt_tokens = turn_prompt_tokens.saturating_add(usage.prompt_tokens);
-            turn_completion_tokens = turn_completion_tokens.saturating_add(usage.completion_tokens);
-            turn_cached_tokens = turn_cached_tokens.saturating_add(usage.cached_tokens);
-            turn_cache_write_tokens = turn_cache_write_tokens.saturating_add(usage.cache_write_tokens);
+            metrics_guard.prompt_tokens = metrics_guard.prompt_tokens.saturating_add(usage.prompt_tokens);
+            metrics_guard.completion_tokens = metrics_guard.completion_tokens.saturating_add(usage.completion_tokens);
+            metrics_guard.cached_tokens = metrics_guard.cached_tokens.saturating_add(usage.cached_tokens);
+            metrics_guard.cache_write_tokens = metrics_guard.cache_write_tokens.saturating_add(usage.cache_write_tokens);
             sink.emit(HarnessEvent::Usage {
                 chat: chat.id.clone(),
                 used: usage.total_tokens,
@@ -1054,41 +1134,7 @@ pub async fn run_turn(
                     "step limit reached ({effective_max_steps}) with queued follow-up message saved"
                 ));
             }
-            let elapsed_ms = turn_started.elapsed().as_millis() as u64;
-            let estimated_cost_usd = crate::models::estimate_cost_usd(
-                &cfg.endpoint.model,
-                &cfg.endpoint.completions_url,
-                turn_prompt_tokens,
-                turn_completion_tokens,
-                turn_cached_tokens,
-                turn_cache_write_tokens,
-            );
-            let metrics = TurnMetrics {
-                steps: turn_steps,
-                tool_calls: turn_tool_calls,
-                elapsed_ms,
-                llm_ms: total_llm_ms,
-                tool_ms: total_tool_ms,
-                prompt_tokens: turn_prompt_tokens,
-                completion_tokens: turn_completion_tokens,
-                cached_tokens: turn_cached_tokens,
-                cache_write_tokens: turn_cache_write_tokens,
-                estimated_cost_usd,
-            };
-            tracing::info!(
-                chat = %chat.id,
-                phase = "turn_complete",
-                steps = metrics.steps,
-                elapsed_ms = metrics.elapsed_ms,
-                llm_ms = metrics.llm_ms,
-                tool_ms = metrics.tool_ms,
-                estimated_cost_usd = metrics.estimated_cost_usd,
-                "finished turn"
-            );
-            sink.emit(HarnessEvent::Metrics {
-                chat: chat.id.clone(),
-                metrics,
-            });
+            metrics_guard.emit_now(true);
             return Ok(());
         }
 
@@ -1265,7 +1311,16 @@ pub async fn run_turn(
                 if run_end - idx >= 2 {
                     let slice = &reply.calls[idx..run_end];
                     let mut auth_results: Vec<Result<(), String>> = Vec::with_capacity(slice.len());
+                    let mut steered_skipped = 0usize;
                     for call in slice {
+                        while let Ok(steer_msg) = steer_rx.try_recv() {
+                            pending_steers.push(steer_msg);
+                        }
+                        if !pending_steers.is_empty() {
+                            auth_results.push(Err(SKIPPED_STEERED.to_string()));
+                            steered_skipped += 1;
+                            continue;
+                        }
                         if *stopped.borrow() {
                             auth_results.push(Err(NOT_RUN.to_string()));
                             continue;
@@ -1286,6 +1341,15 @@ pub async fn run_turn(
                             .await;
                             auth_results.push(res);
                         }
+                    }
+                    if steered_skipped > 0 {
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat.id.clone(),
+                            text: format!(
+                                "Applied mid-batch steer (skipped {steered_skipped} queued tool call{}).",
+                                if steered_skipped == 1 { "" } else { "s" }
+                            ),
+                        });
                     }
                     let chat_id = chat.id.clone();
                     let sem = Arc::new(tokio::sync::Semaphore::new(sub.max_concurrency().max(1)));
@@ -1569,7 +1633,7 @@ pub async fn run_turn(
             append_and_save(sessions, sink.as_ref(), &cfg.store, chat, steer_msg)?;
         }
         let batch_ms = tool_batch_started.elapsed().as_millis() as u64;
-        total_tool_ms += batch_ms;
+        metrics_guard.tool_ms += batch_ms;
         tracing::debug!(
             chat = %chat.id,
             phase = "tool_batch",
@@ -1592,32 +1656,7 @@ pub async fn run_turn(
         append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, more)?;
     }
 
-    if turn_steps > 0 {
-        let elapsed_ms = turn_started.elapsed().as_millis() as u64;
-        let estimated_cost_usd = crate::models::estimate_cost_usd(
-            &cfg.endpoint.model,
-            &cfg.endpoint.completions_url,
-            turn_prompt_tokens,
-            turn_completion_tokens,
-            turn_cached_tokens,
-            turn_cache_write_tokens,
-        );
-        sink.emit(HarnessEvent::Metrics {
-            chat: chat.id.clone(),
-            metrics: TurnMetrics {
-                steps: turn_steps,
-                tool_calls: turn_tool_calls,
-                elapsed_ms,
-                llm_ms: total_llm_ms,
-                tool_ms: total_tool_ms,
-                prompt_tokens: turn_prompt_tokens,
-                completion_tokens: turn_completion_tokens,
-                cached_tokens: turn_cached_tokens,
-                cache_write_tokens: turn_cache_write_tokens,
-                estimated_cost_usd,
-            },
-        });
-    }
+    metrics_guard.emit_now(false);
 
     if saved_queued > 0 {
         sink.emit(HarnessEvent::Notice {

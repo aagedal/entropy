@@ -2262,3 +2262,189 @@ async fn run_turn_nudges_and_recovers_from_truncated_plain_text_tool_call() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn run_turn_emits_metrics_when_cancelled_after_completed_step() {
+    let dir = std::env::temp_dir().join(format!("entropy-metrics-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "hello\n").unwrap();
+
+    let sse1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"hi\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"total_tokens\":125}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let url = spawn_engine_mock_sse(vec![sse1.to_string()]).await;
+
+    let store = ChatStore::at(dir.join("store"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "read note"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = Arc::new(SessionManager::new());
+    let sink = Arc::new(CollectingSink::new());
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "mock-model", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Everything)
+    .with_max_steps(4);
+
+    let sessions_stop = sessions.clone();
+    let chat_id_stop = chat.id.clone();
+    let sink_watch = sink.clone();
+    let stopper = tokio::spawn(async move {
+        for _ in 0..100 {
+            if sink_watch
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::Approval { .. }))
+            {
+                sessions_stop.stop(&chat_id_stop);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    run_turn(&sessions, sink.clone(), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+    stopper.await.unwrap();
+
+    let metrics_events: Vec<_> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            HarnessEvent::Metrics { metrics, .. } => Some(metrics.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(metrics_events.len(), 1, "expected 1 Metrics event on cancel after step 0");
+    assert_eq!(metrics_events[0].steps, 1);
+    assert_eq!(metrics_events[0].prompt_tokens, 100);
+    assert_eq!(metrics_events[0].completion_tokens, 25);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn parallel_subagent_batch_honors_mid_batch_steer_during_approvals() {
+    let dir = std::env::temp_dir().join(format!("entropy-sub-steer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let sse1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"s1\",\"type\":\"function\",\"function\":{\"name\":\"subagent\",\"arguments\":\"{\\\"mode\\\":\\\"worktree\\\",\\\"task\\\":\\\"first\\\"}\"}},",
+        "{\"index\":1,\"id\":\"s2\",\"type\":\"function\",\"function\":{\"name\":\"subagent\",\"arguments\":\"{\\\"mode\\\":\\\"worktree\\\",\\\"task\\\":\\\"second\\\"}\"}}",
+        "]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let sse2 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Steered ok.\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let url = spawn_engine_mock_sse(vec![sse1.to_string(), sse2.to_string()]).await;
+
+    let store = ChatStore::at(dir.join("store"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "spawn two"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = Arc::new(SessionManager::new());
+    let sink = Arc::new(CollectingSink::new());
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap();
+    let sub = Arc::new(SlowSubagent {
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "mock-model", 32_768),
+        "sys",
+        ws,
+    )
+    .with_subagents(sub)
+    .with_approvals(ApprovalPolicy::Commands)
+    .with_max_steps(4);
+
+    let sessions_bg = sessions.clone();
+    let chat_id_bg = chat.id.clone();
+    let sink_bg = sink.clone();
+    let responder = tokio::spawn(async move {
+        for _ in 0..100 {
+            let approval_call = sink_bg.events.lock().unwrap().iter().find_map(|e| match e {
+                HarnessEvent::Approval { call, .. } => Some(call.clone()),
+                _ => None,
+            });
+            if let Some(call) = approval_call {
+                assert!(sessions_bg.steer(
+                    &chat_id_bg,
+                    json!({"role": "user", "content": "change plans"})
+                ));
+                sessions_bg.answer(&chat_id_bg, &call, false);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    run_turn(&sessions, sink.clone(), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+    responder.await.unwrap();
+
+    let approval_count = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, HarnessEvent::Approval { .. }))
+        .count();
+    assert_eq!(approval_count, 1, "second subagent must not emit Approval after steer");
+    let s2_msg = chat
+        .messages
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == "s2")
+        .expect("s2 tool result must exist");
+    assert!(
+        s2_msg["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("new steering message"),
+        "expected SKIPPED_STEERED for s2, got: {s2_msg}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

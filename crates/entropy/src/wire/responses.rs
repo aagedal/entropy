@@ -119,7 +119,27 @@ pub fn build_responses_request_with_options(
 }
 
 fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
+    use std::collections::{HashSet, VecDeque};
+
     let mut input: Vec<Value> = Vec::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut active_id_queues: HashMap<String, VecDeque<Option<String>>> = HashMap::new();
+    let mut last_emitted: HashMap<String, Option<String>> = HashMap::new();
+    let mut next_suffix = 0usize;
+    let mut alloc_unique_id = |raw: &str| -> String {
+        let base = if raw.is_empty() { "call_0" } else { raw };
+        if used_ids.insert(base.to_string()) {
+            return base.to_string();
+        }
+        loop {
+            let candidate = format!("{base}_{next_suffix}");
+            next_suffix += 1;
+            if used_ids.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    };
+
     for msg in messages {
         match msg["role"].as_str().unwrap_or("") {
             "user" => {
@@ -160,8 +180,22 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
                 }
                 if let Some(calls) = msg["tool_calls"].as_array() {
                     for call in calls {
-                        let call_id = call["id"].as_str().unwrap_or("call_0");
-                        let name = call["function"]["name"].as_str().unwrap_or("tool");
+                        let raw_id = call["id"].as_str().unwrap_or("call_0");
+                        let name = call["function"]["name"].as_str().unwrap_or("").trim();
+                        if name.is_empty() {
+                            active_id_queues
+                                .entry(raw_id.to_string())
+                                .or_default()
+                                .push_back(None);
+                            last_emitted.insert(raw_id.to_string(), None);
+                            continue;
+                        }
+                        let call_id = alloc_unique_id(raw_id);
+                        active_id_queues
+                            .entry(raw_id.to_string())
+                            .or_default()
+                            .push_back(Some(call_id.clone()));
+                        last_emitted.insert(raw_id.to_string(), Some(call_id.clone()));
                         let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
                         input.push(json!({
                             "type": "function_call",
@@ -173,7 +207,16 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
                 }
             }
             "tool" => {
-                let call_id = msg["tool_call_id"].as_str().unwrap_or("call_0");
+                let raw_id = msg["tool_call_id"].as_str().unwrap_or("call_0");
+                let resolved = active_id_queues
+                    .get_mut(raw_id)
+                    .and_then(VecDeque::pop_front)
+                    .or_else(|| last_emitted.get(raw_id).cloned());
+                let call_id = match resolved {
+                    Some(None) => continue,
+                    Some(Some(id)) => id,
+                    None => alloc_unique_id(raw_id),
+                };
                 let output = if let Some(arr) = msg["content"].as_array() {
                     let mut items = Vec::new();
                     for part in arr {
@@ -209,6 +252,13 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
             }
             _ => {}
         }
+    }
+    if input.is_empty() {
+        input.push(json!({
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": "Continue." }],
+        }));
     }
     input
 }

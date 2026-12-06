@@ -168,48 +168,43 @@ pub fn build_anthropic_request_for_window(
 }
 
 fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
-    let mut skipped_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    use std::collections::{HashMap, HashSet, VecDeque};
 
-    let mut id_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: Vec<Value> = Vec::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut active_id_queues: HashMap<String, VecDeque<Option<String>>> = HashMap::new();
+    let mut last_emitted: HashMap<String, Option<String>> = HashMap::new();
     let mut next_suffix = 0usize;
-    let mut sanitize_id = |raw: &str| -> String {
-        if let Some(mapped) = id_map.get(raw) {
-            return mapped.clone();
-        }
+    let mut alloc_unique_id = |raw: &str| -> String {
         let valid = !raw.is_empty()
             && raw.len() <= 64
             && raw
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        let sanitized = if valid && used_ids.insert(raw.to_string()) {
-            raw.to_string()
-        } else {
-            let mut base: String = raw
-                .bytes()
-                .map(|b| {
-                    if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
-                        b as char
-                    } else {
-                        '_'
-                    }
-                })
-                .take(48)
-                .collect();
-            if base.is_empty() {
-                base.push_str("tool");
-            }
-            loop {
-                let candidate = format!("{base}_{next_suffix}");
-                next_suffix += 1;
-                if used_ids.insert(candidate.clone()) {
-                    break candidate;
+        if valid && used_ids.insert(raw.to_string()) {
+            return raw.to_string();
+        }
+        let mut base: String = raw
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                    b as char
+                } else {
+                    '_'
                 }
+            })
+            .take(48)
+            .collect();
+        if base.is_empty() {
+            base.push_str("tool");
+        }
+        loop {
+            let candidate = format!("{base}_{next_suffix}");
+            next_suffix += 1;
+            if used_ids.insert(candidate.clone()) {
+                return candidate;
             }
-        };
-        id_map.insert(raw.to_string(), sanitized.clone());
-        sanitized
+        }
     };
 
     for msg in messages {
@@ -272,12 +267,22 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                 }
                 if let Some(calls) = msg["tool_calls"].as_array() {
                     for call in calls {
-                        let id = sanitize_id(call["id"].as_str().unwrap_or("call_0"));
+                        let raw_id = call["id"].as_str().unwrap_or("call_0");
                         let name = call["function"]["name"].as_str().unwrap_or("").trim();
                         if name.is_empty() {
-                            skipped_call_ids.insert(id);
+                            active_id_queues
+                                .entry(raw_id.to_string())
+                                .or_default()
+                                .push_back(None);
+                            last_emitted.insert(raw_id.to_string(), None);
                             continue;
                         }
+                        let id = alloc_unique_id(raw_id);
+                        active_id_queues
+                            .entry(raw_id.to_string())
+                            .or_default()
+                            .push_back(Some(id.clone()));
+                        last_emitted.insert(raw_id.to_string(), Some(id.clone()));
                         let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
                         let input: Value = serde_json::from_str(raw_args)
                             .ok()
@@ -296,10 +301,16 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                 }
             }
             "tool" => {
-                let tool_use_id = sanitize_id(msg["tool_call_id"].as_str().unwrap_or("call_0"));
-                if skipped_call_ids.contains(&tool_use_id) {
-                    continue;
-                }
+                let raw_id = msg["tool_call_id"].as_str().unwrap_or("call_0");
+                let resolved = active_id_queues
+                    .get_mut(raw_id)
+                    .and_then(VecDeque::pop_front)
+                    .or_else(|| last_emitted.get(raw_id).cloned());
+                let tool_use_id = match resolved {
+                    Some(None) => continue,
+                    Some(Some(id)) => id,
+                    None => alloc_unique_id(raw_id),
+                };
                 let (content_val, is_error) = if msg["content"].is_array() {
                     let blocks = content_to_anthropic_user_blocks(&msg["content"]);
                     let has_err = blocks.iter().any(|b| {

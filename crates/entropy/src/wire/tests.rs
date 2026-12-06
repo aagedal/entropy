@@ -2148,3 +2148,94 @@ fn wire_hardening_inline_code_spans_anthropic_usage_ids_gemini_sse_and_reasoning
     assert!(!crate::models::is_local_url("http://[::1]@attacker.example/v1"));
     assert!(crate::models::is_local_url("http://127.0.0.1:8080/v1"));
 }
+
+#[test]
+fn wire_adapters_disambiguate_reused_call_ids_and_skip_empty_tool_names() {
+    // Reused `call_0` across turns + earlier skipped empty-name `call_0` across Anthropic, Responses, and Gemini.
+    let reused_msgs = vec![
+        json!({"role": "user", "content": "start"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "", "arguments": "{}"}}
+            ]
+        }),
+        json!({"role": "tool", "tool_call_id": "call_0", "content": "bad"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+            ]
+        }),
+        json!({"role": "tool", "tool_call_id": "call_0", "content": "first"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "grep", "arguments": "{}"}}
+            ]
+        }),
+        json!({"role": "tool", "tool_call_id": "call_0", "content": "second"}),
+    ];
+
+    // 1. Anthropic: distinct tool_use IDs paired with matching tool_results, skipped empty-name call dropped cleanly.
+    let ant = build_anthropic_request("claude-sonnet-4-6", "sys", &reused_msgs, &[], true, 4096);
+    let ant_msgs = ant["messages"].as_array().unwrap();
+    let mut use_ids = Vec::new();
+    let mut res_ids = Vec::new();
+    for m in ant_msgs {
+        for b in m["content"].as_array().unwrap() {
+            match b["type"].as_str() {
+                Some("tool_use") => use_ids.push(b["id"].as_str().unwrap().to_string()),
+                Some("tool_result") => res_ids.push(b["tool_use_id"].as_str().unwrap().to_string()),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(use_ids.len(), 2, "expected 2 valid tool_use blocks: {ant_msgs:?}");
+    assert_ne!(use_ids[0], use_ids[1], "reused call_0 must get distinct IDs: {use_ids:?}");
+    assert_eq!(use_ids, res_ids, "tool_result IDs must match tool_use IDs 1:1");
+
+    // 2. OpenAI Responses: empty-name call skipped, reused call_0 disambiguated, empty input gets fallback.
+    let resp = build_responses_request("gpt-5", "sys", &reused_msgs, &[], true, None);
+    let input = resp["input"].as_array().unwrap();
+    let fc_ids: Vec<&str> = input
+        .iter()
+        .filter(|i| i["type"] == "function_call")
+        .map(|i| i["call_id"].as_str().unwrap())
+        .collect();
+    let fco_ids: Vec<&str> = input
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .map(|i| i["call_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(fc_ids.len(), 2, "empty-name function_call must be skipped: {input:?}");
+    assert_ne!(fc_ids[0], fc_ids[1], "reused call_0 must get distinct call_ids: {fc_ids:?}");
+    assert_eq!(fc_ids, fco_ids);
+
+    let empty_resp = build_responses_request("gpt-5", "sys", &[], &[], true, None);
+    assert!(
+        !empty_resp["input"].as_array().unwrap().is_empty(),
+        "Responses API must never emit empty input: []"
+    );
+
+    // 3. Gemini: Turn 2 valid `call_0` clears stale `skipped_call_ids`, emitting matching functionResponse.
+    let gem = build_gemini_request("sys", &reused_msgs, &[], Some(512), None);
+    let contents = gem["contents"].as_array().unwrap();
+    let mut fc_names = Vec::new();
+    let mut fr_names = Vec::new();
+    for turn in contents {
+        for p in turn["parts"].as_array().unwrap() {
+            if let Some(fc) = p.get("functionCall") {
+                fc_names.push(fc["name"].as_str().unwrap().to_string());
+            }
+            if let Some(fr) = p.get("functionResponse") {
+                fr_names.push(fr["name"].as_str().unwrap().to_string());
+            }
+        }
+    }
+    assert_eq!(fc_names, vec!["read", "grep"]);
+    assert_eq!(fr_names, vec!["read", "grep"]);
+}

@@ -106,10 +106,11 @@ pub fn build_gemini_request_for_window(
                 if let Some(calls) = msg["tool_calls"].as_array() {
                     let mut sig_attached = false;
                     for call in calls {
-                        let name = call["function"]["name"].as_str().unwrap_or("");
+                        let name = call["function"]["name"].as_str().unwrap_or("").trim();
                         if name.is_empty() {
                             if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
                                 skipped_call_ids.insert(id.to_string());
+                                call_names.remove(id);
                             }
                             continue;
                         }
@@ -123,6 +124,7 @@ pub fn build_gemini_request_for_window(
                             "args": args,
                         });
                         if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
+                            skipped_call_ids.remove(id);
                             call_names.insert(id.to_string(), name.to_string());
                             fc["id"] = json!(id);
                         }
