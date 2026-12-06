@@ -218,7 +218,17 @@ impl SubagentConfig {
     }
 
     pub fn merge(&mut self, other: Self) {
-        if other.profile.is_some() || other.provider.is_some() || other.base_url.is_some() {
+        let non_empty = |opt: Option<String>| -> Option<String> {
+            opt.filter(|s| !s.trim().is_empty())
+        };
+        let other_profile = non_empty(other.profile);
+        let other_provider = non_empty(other.provider);
+        let other_base_url = non_empty(other.base_url);
+        let other_api_key = non_empty(other.api_key);
+        let other_api_key_env = non_empty(other.api_key_env);
+        let other_model = non_empty(other.model);
+
+        if other_profile.is_some() || other_provider.is_some() || other_base_url.is_some() {
             self.profile = None;
             self.provider = None;
             self.wire = None;
@@ -229,28 +239,29 @@ impl SubagentConfig {
             self.context_window = None;
             self.reasoning_effort = None;
         }
-        if other.profile.is_some() {
-            self.profile = other.profile;
+        if other_profile.is_some() {
+            self.profile = other_profile;
         }
-        if other.provider.is_some() {
-            self.provider = other.provider;
+        if other_provider.is_some() {
+            self.provider = other_provider;
         }
         if other.wire.is_some() {
             self.wire = other.wire;
         }
-        if other.base_url.is_some() {
-            self.base_url = other.base_url;
+        if other_base_url.is_some() {
+            self.base_url = other_base_url;
         }
-        if other.api_key.is_some() {
-            self.api_key = other.api_key;
-        } else if other.api_key_env.is_some() {
+        if other_api_key.is_some() {
+            self.api_key = other_api_key;
+            self.api_key_env = None;
+        } else if other_api_key_env.is_some() {
             self.api_key = None;
         }
-        if other.api_key_env.is_some() {
-            self.api_key_env = other.api_key_env;
+        if other_api_key_env.is_some() {
+            self.api_key_env = other_api_key_env;
         }
-        if other.model.is_some() {
-            self.model = other.model;
+        if other_model.is_some() {
+            self.model = other_model;
         }
         if other.context_window.is_some() {
             self.context_window = other.context_window;
@@ -2108,7 +2119,7 @@ impl EntropyConfig {
                         .unwrap_or(WireProtocol::OpenAiCompletions)
                 }
             });
-            (endpoint_url(&base, wire), Some(wire))
+            (endpoint_url(raw_sub_url.unwrap_or(&base), wire), Some(wire))
         } else if let Some(wire) = resolved.wire {
             (
                 endpoint_url(&normalize_base_url(&parent.completions_url), wire),
@@ -2902,5 +2913,55 @@ command = "id"
         assert_eq!(loaded_oob.config.post_edit_check_timeout_secs, None);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn subagent_merge_ignores_empty_strings_and_clears_stale_api_key_env() {
+        let mut base = SubagentConfig {
+            base_url: Some("https://api.example.com/v1".into()),
+            api_key_env: Some("OLD_KEY_ENV".into()),
+            model: Some("small-model".into()),
+            ..Default::default()
+        };
+        // Empty/whitespace strings must not wipe inherited endpoint settings.
+        base.merge(SubagentConfig {
+            base_url: Some("   ".into()),
+            profile: Some(String::new()),
+            api_key: Some("".into()),
+            model: Some(" ".into()),
+            ..Default::default()
+        });
+        assert_eq!(base.base_url.as_deref(), Some("https://api.example.com/v1"));
+        assert_eq!(base.api_key_env.as_deref(), Some("OLD_KEY_ENV"));
+        assert_eq!(base.model.as_deref(), Some("small-model"));
+
+        // Explicit `api_key` clears inherited `api_key_env`.
+        base.merge(SubagentConfig {
+            api_key: Some("sk-direct".into()),
+            ..Default::default()
+        });
+        assert_eq!(base.api_key.as_deref(), Some("sk-direct"));
+        assert_eq!(base.api_key_env, None);
+    }
+
+    #[test]
+    fn resolve_subagent_endpoint_preserves_full_endpoint_query_params() {
+        let parent = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "parent", 32_000);
+        let cfg = EntropyConfig {
+            subagent: SubagentConfig {
+                base_url: Some(
+                    "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+                        .into(),
+                ),
+                api_key: Some("k".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resolved = cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(
+            resolved.completions_url,
+            "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+        );
     }
 }

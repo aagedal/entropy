@@ -276,32 +276,122 @@ fn read_checkpoint_regular_file(path: &Path) -> anyhow::Result<CheckpointRead> {
 
 fn write_checkpoint_regular_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let existing_perms = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                anyhow::bail!(
+                    "refusing to write checkpoint over non-regular path `{}`",
+                    path.display()
+                );
+            }
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let pid = std::process::id();
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for _ in 0..32 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".entropy-ckpt-tmp-{pid}-{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
-    let mut file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
-        anyhow::bail!(
-            "refusing to write checkpoint over non-regular path `{}`",
-            path.display()
-        );
+    let (tmp_path, mut file) = match (tmp_path, tmp_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => anyhow::bail!(
+            "couldn't create temporary checkpoint file in `{}`",
+            parent.display()
+        ),
+    };
+
+    let write_res = (|| -> anyhow::Result<()> {
+        file.write_all(bytes)?;
+        file.flush()?;
+        #[cfg(unix)]
+        if let Some(perms) = existing_perms.as_ref() {
+            let _ = file.set_permissions(perms.clone());
+        }
+        drop(file);
+        // On Windows, `rename` cannot overwrite an existing read-only file; clear the read-only
+        // attribute on the target first and re-apply it after replacing.
+        #[cfg(windows)]
+        #[allow(clippy::permissions_set_readonly_false)]
+        if let Some(perms) = existing_perms.as_ref()
+            && perms.readonly()
+        {
+            let mut writable = perms.clone();
+            writable.set_readonly(false);
+            let _ = std::fs::set_permissions(path, writable);
+        }
+        std::fs::rename(&tmp_path, path)?;
+        #[cfg(windows)]
+        if let Some(perms) = existing_perms.as_ref()
+            && perms.readonly()
+        {
+            let _ = std::fs::set_permissions(path, perms.clone());
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    file.write_all(bytes)?;
-    Ok(())
+    write_res
 }
 
 fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> anyhow::Result<()> {
+    let cwd = if path.is_absolute() {
+        None
+    } else {
+        Some(std::env::current_dir()?)
+    };
+    validate_checkpoint_target_with_cwd(path, canon_roots, cwd.as_deref())
+}
+
+fn validate_checkpoint_target_with_cwd(
+    path: &Path,
+    canon_roots: Option<&[PathBuf]>,
+    cwd: Option<&Path>,
+) -> anyhow::Result<()> {
     if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         anyhow::bail!(
             "refusing to restore checkpoint path containing `..`: `{}`",
             path.display()
         );
     }
-    if let Ok(meta) = std::fs::symlink_metadata(path)
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = cwd {
+        base.join(path)
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if let Ok(meta) = std::fs::symlink_metadata(&abs_path)
         && meta.file_type().is_symlink()
     {
         anyhow::bail!(
@@ -312,10 +402,10 @@ fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> a
 
     // When `canon_roots` is provided, locate the nearest existing (or dangling symlink) ancestor
     // via `symlink_metadata`, verify it resolves inside an allowed root, then walk EVERY component
-    // below the matched root up to `path` (handling non-canonical OS prefixes like `/tmp` vs
+    // below the matched root up to `abs_path` (handling non-canonical OS prefixes like `/tmp` vs
     // `/private/tmp` on macOS) so no intermediate symlink is ever traversed.
     if let Some(roots) = canon_roots {
-        let mut ancestor = path
+        let mut ancestor = abs_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."))
@@ -348,15 +438,13 @@ fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> a
         let mut lexical_root: Option<PathBuf> = None;
         let mut probe = ancestor;
         loop {
-            let probe_ref = if probe.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                probe.as_path()
-            };
-            if let Ok(canon_probe) = std::fs::canonicalize(probe_ref)
+            if probe.as_os_str().is_empty() {
+                break;
+            }
+            if let Ok(canon_probe) = std::fs::canonicalize(&probe)
                 && canon_probe == *matched_root
             {
-                lexical_root = Some(probe_ref.to_path_buf());
+                lexical_root = Some(probe.clone());
                 break;
             }
             if !probe.pop() {
@@ -377,21 +465,26 @@ fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> a
                 lexical_root.display()
             );
         }
-        if let Ok(rel) = path.strip_prefix(&lexical_root) {
-            let mut cur = lexical_root;
-            for comp in rel.components() {
-                cur.push(comp);
-                if let Ok(meta) = std::fs::symlink_metadata(&cur)
-                    && meta.file_type().is_symlink()
-                {
-                    anyhow::bail!(
-                        "refusing to restore checkpoint through symlink `{}`",
-                        cur.display()
-                    );
-                }
+        let Ok(rel) = abs_path.strip_prefix(&lexical_root) else {
+            anyhow::bail!(
+                "refusing to restore checkpoint path `{}` outside resolved root `{}`",
+                path.display(),
+                lexical_root.display()
+            );
+        };
+        let mut cur = lexical_root;
+        for comp in rel.components() {
+            cur.push(comp);
+            if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                && meta.file_type().is_symlink()
+            {
+                anyhow::bail!(
+                    "refusing to restore checkpoint through symlink `{}`",
+                    cur.display()
+                );
             }
         }
-    } else if let Some(parent) = path.parent() {
+    } else if let Some(parent) = abs_path.parent() {
         // Without explicit workspace roots, check all existing (and dangling symlink) ancestor
         // components, skipping only OS top-level root entries directly under `/` (such as macOS
         // `/var -> private/var` and `/tmp -> private/tmp`).
@@ -406,7 +499,7 @@ fn validate_checkpoint_target(path: &Path, canon_roots: Option<&[PathBuf]>) -> a
                     );
                 }
             }
-            if !cur.pop() {
+            if !cur.pop() || cur.as_os_str().is_empty() {
                 break;
             }
         }
@@ -662,7 +755,10 @@ mod tests {
         // mutating process-wide cwd (which would race with parallel tests).
         let cwd = std::env::current_dir().unwrap();
         let canon_cwd = std::fs::canonicalize(&cwd).unwrap();
-        validate_checkpoint_target(Path::new("nonexistent-bare-file.txt"), Some(&[canon_cwd]))
+        validate_checkpoint_target(
+            Path::new("nonexistent-bare-file.txt"),
+            Some(std::slice::from_ref(&canon_cwd)),
+        )
             .expect("bare relative filename inside cwd must validate cleanly");
         assert!(
             Path::new("foo.txt")
@@ -670,5 +766,83 @@ mod tests {
                 .filter(|p| !p.as_os_str().is_empty())
                 .is_none()
         );
+        // Nested nonexistent relative path inside cwd must also validate cleanly.
+        validate_checkpoint_target(
+            Path::new("nonexistent-subdir/nested/file.txt"),
+            Some(std::slice::from_ref(&canon_cwd)),
+        )
+        .expect("relative path with nonexistent nested parents must validate cleanly");
+        // Relative path when cwd is a subdirectory of the allowed root must also validate cleanly.
+        if let Some(parent_root) = canon_cwd.parent() {
+            validate_checkpoint_target(
+                Path::new("nonexistent-bare-file.txt"),
+                Some(&[parent_root.to_path_buf()]),
+            )
+            .expect("relative path inside subdirectory of allowed root must validate cleanly");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_checkpoint_path_rejects_intermediate_symlink_and_handles_nested_cwd() {
+        let base = std::env::temp_dir().join(format!("entropy-ckpt-rel-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let real_nested = ws.join("real_target/nested");
+        let sub_cwd = ws.join("sub");
+        std::fs::create_dir_all(&real_nested).unwrap();
+        std::fs::create_dir_all(&sub_cwd).unwrap();
+        std::os::unix::fs::symlink(ws.join("real_target"), ws.join("alias")).unwrap();
+
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+        // Relative path without `./` traversing intermediate symlink `alias/nested/file.txt` MUST fail.
+        assert!(
+            validate_checkpoint_target_with_cwd(
+                Path::new("alias/nested/file.txt"),
+                Some(std::slice::from_ref(&canon_ws)),
+                Some(&ws),
+            )
+            .is_err()
+        );
+        // Relative path into a nonexistent nested dir from a nested cwd inside `ws` MUST succeed.
+        validate_checkpoint_target_with_cwd(
+            Path::new("newdir/file.txt"),
+            Some(std::slice::from_ref(&canon_ws)),
+            Some(&sub_cwd),
+        )
+        .expect("relative path from nested cwd inside root should succeed");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_succeeds_on_readonly_file_and_preserves_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("entropy-ckpt-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let file = dir.join("readonly.txt");
+        std::fs::write(&file, "after edit\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let mut files = BTreeMap::new();
+        files.insert(file.clone(), Some(b"before edit\n".to_vec()));
+        let ckpt = TurnCheckpoint {
+            turn_message_index: 0,
+            label: "readonly restore".into(),
+            files,
+        };
+
+        let report = ckpt.restore_in(std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(report.restored, vec![file.clone()]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "before edit\n");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o444);
+
+        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

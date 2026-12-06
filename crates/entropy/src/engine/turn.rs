@@ -377,6 +377,14 @@ pub async fn run_turn(
         let step = next_step;
         next_step += 1;
         if *stopped.borrow() {
+            drain_and_close_pending(
+                sessions,
+                sink.as_ref(),
+                &cfg.store,
+                chat,
+                &mut steer_rx,
+                &mut follow_up_rx,
+            );
             return Ok(());
         }
 
@@ -456,6 +464,14 @@ pub async fn run_turn(
                     },
                     _ = stopped.wait_for(|s| *s) => {
                         handle.abort();
+                        drain_and_close_pending(
+                            sessions,
+                            sink.as_ref(),
+                            &cfg.store,
+                            chat,
+                            &mut steer_rx,
+                            &mut follow_up_rx,
+                        );
                         return Ok(());
                     }
                 };
@@ -505,7 +521,17 @@ pub async fn run_turn(
             {
                 let compact_res = tokio::select! {
                     r = run_compaction_summary_with_plan(&client, &cfg.endpoint, chat, &plan, None) => r,
-                    _ = stopped.wait_for(|s| *s) => return Ok(()),
+                    _ = stopped.wait_for(|s| *s) => {
+                        drain_and_close_pending(
+                            sessions,
+                            sink.as_ref(),
+                            &cfg.store,
+                            chat,
+                            &mut steer_rx,
+                            &mut follow_up_rx,
+                        );
+                        return Ok(());
+                    }
                 };
                 let summary = match compact_res {
                     Ok(s) => s,
@@ -636,7 +662,17 @@ pub async fn run_turn(
                         Some(&mut emit_delta),
                         Some(&mut emit_retry),
                     ) => r,
-                    _ = stopped.wait_for(|s| *s) => return Ok(()),
+                    _ = stopped.wait_for(|s| *s) => {
+                        drain_and_close_pending(
+                            sessions,
+                            sink.as_ref(),
+                            &cfg.store,
+                            chat,
+                            &mut steer_rx,
+                            &mut follow_up_rx,
+                        );
+                        return Ok(());
+                    }
                 };
 
                 match result {
@@ -702,7 +738,17 @@ pub async fn run_turn(
                                         Ok(s) => s,
                                         Err(_) => context::fallback_extractive_summary(chat, plan.split_index),
                                     },
-                                    _ = stopped.wait_for(|s| *s) => return Ok(()),
+                                    _ = stopped.wait_for(|s| *s) => {
+                                        drain_and_close_pending(
+                                            sessions,
+                                            sink.as_ref(),
+                                            &cfg.store,
+                                            chat,
+                                            &mut steer_rx,
+                                            &mut follow_up_rx,
+                                        );
+                                        return Ok(());
+                                    }
                                 };
                                 bg_compact = None;
                                 chat.set_compaction_with_files(
@@ -750,9 +796,27 @@ pub async fn run_turn(
                                 continue;
                             }
                         }
+                        drain_and_close_pending(
+                            sessions,
+                            sink.as_ref(),
+                            &cfg.store,
+                            chat,
+                            &mut steer_rx,
+                            &mut follow_up_rx,
+                        );
                         return Err(err);
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        drain_and_close_pending(
+                            sessions,
+                            sink.as_ref(),
+                            &cfg.store,
+                            chat,
+                            &mut steer_rx,
+                            &mut follow_up_rx,
+                        );
+                        return Err(err);
+                    }
                 }
             }
         };
@@ -954,7 +1018,17 @@ pub async fn run_turn(
                                             context::fallback_extractive_summary(chat, plan.split_index)
                                         }
                                     },
-                                    _ = stopped.wait_for(|s| *s) => return Ok(()),
+                                    _ = stopped.wait_for(|s| *s) => {
+                                        drain_and_close_pending(
+                                            sessions,
+                                            sink.as_ref(),
+                                            &cfg.store,
+                                            chat,
+                                            &mut steer_rx,
+                                            &mut follow_up_rx,
+                                        );
+                                        return Ok(());
+                                    }
                                 };
                                 bg_compact = None;
                                 chat.set_compaction_with_files(
@@ -1985,6 +2059,29 @@ fn append_and_save(
     });
     chat.messages.push(message);
     store.save(chat)
+}
+
+fn drain_and_close_pending(
+    sessions: &SessionManager,
+    sink: &dyn EventSink,
+    store: &ChatStore,
+    chat: &mut Chat,
+    steer_rx: &mut mpsc::UnboundedReceiver<Value>,
+    follow_up_rx: &mut mpsc::UnboundedReceiver<Value>,
+) {
+    loop {
+        let more = sessions.try_finish_or_drain(steer_rx, follow_up_rx);
+        if more.is_empty() {
+            break;
+        }
+        if let Err(err) = append_batch_and_save(sessions, sink, store, chat, more) {
+            tracing::warn!(
+                chat = %chat.id,
+                error = %err,
+                "failed saving drained queued messages on early turn exit"
+            );
+        }
+    }
 }
 
 fn append_batch_and_save(

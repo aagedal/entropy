@@ -1830,12 +1830,15 @@ fn flush_queued_prompt(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent
         }
         submit_user_message(state, queued.text, tx);
     } else {
-        if state.composer.text.is_empty() {
-            state.composer.text = queued.text;
+        let combined = if state.composer.text.is_empty() {
+            queued.text
         } else if !queued.text.is_empty() {
-            state.composer.text = format!("{}\n\n{}", queued.text, state.composer.text);
-        }
-        state.composer.cursor = state.composer.text.len();
+            format!("{}\n\n{}", queued.text, state.composer.text)
+        } else {
+            state.composer.text.clone()
+        };
+        state.composer.clear();
+        state.composer.insert_str(&combined);
         state.on_composer_edited();
         if !queued.images.is_empty() {
             let mut merged = queued.images;
@@ -1855,9 +1858,14 @@ pub(crate) fn submit_user_message(
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
     if state.busy {
-        if state.steer_running_turn(&text) {
+        let images = std::mem::take(&mut state.pending_images);
+        if text.trim().is_empty() && images.is_empty() {
             return;
         }
+        if state.steer_running_turn_with_images(&text, &images) {
+            return;
+        }
+        state.pending_images = images;
         state.push_notice(
             "An operation is already running on this chat — press Esc to cancel or wait a moment.",
             false,
@@ -1943,6 +1951,10 @@ pub(crate) fn submit_user_message(
 
     if !launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx) {
         state.chat.messages.pop();
+        let max_idx = state.chat.messages.len();
+        for notice in &mut state.notices {
+            notice.after_message = notice.after_message.min(max_idx);
+        }
         let _ = state.store.save(&mut state.chat);
         state.pending_images = images;
     }

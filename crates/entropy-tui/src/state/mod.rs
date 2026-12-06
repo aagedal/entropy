@@ -1660,8 +1660,8 @@ impl AppState {
             }
         }
         if prefill_composer && !prompt.is_empty() {
-            self.composer.text = prompt;
-            self.composer.cursor = self.composer.text.len();
+            self.composer.clear();
+            self.composer.insert_str(&prompt);
             self.on_composer_edited();
         }
         self.scroll_to_bottom();

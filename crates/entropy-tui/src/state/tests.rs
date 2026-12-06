@@ -1458,5 +1458,41 @@ fn trust_plan_mode_rewind_models_memory_and_provider_target_hardening() {
     assert!(!plain.contains('\x1b') && !plain.contains('\x07'), "{plain:?}");
     assert!(plain.contains("line1\nline2"), "{plain:?}");
 
+    // 8. `steer_running_turn_with_images` rejects empty steers and forwards image-only steers.
+    let (_stopped, mut steer_rx, _follow_up_rx) = state
+        .sessions
+        .begin_turn(&state.chat.id, &state.project_id)
+        .unwrap();
+    assert!(!state.steer_running_turn_with_images("   ", &[]));
+    let img = entropy::ImageAttachment {
+        name: "shot.png".into(),
+        mime: "image/png".into(),
+        base64: "iVBORw0KGgo=".into(),
+        size_bytes: 8,
+        path: None,
+    };
+    assert!(state.steer_running_turn_with_images("", std::slice::from_ref(&img)));
+    let steered = steer_rx.try_recv().expect("expected multimodal steer message");
+    assert!(steered["content"].is_array(), "expected multimodal content: {steered}");
+    state.sessions.end_turn(&state.chat.id);
+
+    // 9. `rewind_to_turn` sanitizes CRLF/ANSI escapes and clears `composer.history_idx`.
+    state.chat.messages = vec![
+        serde_json::json!({"role": "user", "content": "hello\x1b[31m\r\nworld\t!"}),
+        serde_json::json!({"role": "assistant", "content": "ok"}),
+    ];
+    state.composer.history.push("older".into());
+    state.composer.history_prev();
+    assert!(state.composer.history_idx.is_some());
+    assert!(state.rewind_to_turn(0, false, true));
+    assert_eq!(state.composer.history_idx, None);
+    assert!(
+        !state.composer.text.contains('\r')
+            && !state.composer.text.contains('\x1b')
+            && !state.composer.text.contains('\t'),
+        "rewound composer text not sanitized: {:?}",
+        state.composer.text
+    );
+
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

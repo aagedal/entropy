@@ -2239,3 +2239,48 @@ fn wire_adapters_disambiguate_reused_call_ids_and_skip_empty_tool_names() {
     assert_eq!(fc_names, vec!["read", "grep"]);
     assert_eq!(fr_names, vec!["read", "grep"]);
 }
+
+#[tokio::test]
+async fn send_request_with_retry_enforces_idle_timeout_before_headers() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            // Hold the TCP connection open without sending response headers.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    let endpoint = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "test-model",
+        8_192,
+    );
+    let client = http_client();
+    let opts = StreamOptions {
+        max_retries: 0,
+        base_backoff: Duration::from_millis(10),
+        idle_timeout: Duration::from_millis(80),
+    };
+    let err = send_request_with_retry(
+        &client,
+        &endpoint,
+        WireProtocol::OpenAiCompletions,
+        &json!({ "model": "test-model", "messages": [] }),
+        false,
+        opts,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected timeout error, got: {err:#}"
+    );
+    server.abort();
+}

@@ -763,3 +763,144 @@ async fn rpc_compact_does_not_block_stop_and_tightening_approvals_clears_overrid
     server.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn rpc_broken_stdout_cancels_active_turn_instead_of_bypassing_cleanup() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    struct FailWhenArmed {
+        armed: Arc<AtomicBool>,
+        buf: Arc<Mutex<Vec<u8>>>,
+    }
+    impl Write for FailWhenArmed {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.armed.load(Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ));
+            }
+            self.buf.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.armed.load(Ordering::SeqCst) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let mock_server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = accepted_tx.send(());
+            // Wait until the client cancels the turn and drops the TCP connection.
+            let mut drain = [0u8; 64];
+            let _ = sock.read(&mut drain).await;
+            let _ = closed_tx.send(());
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("entropy-rpc-broken-pipe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let mut chat = Chat::new(&project_id);
+    store.save(&mut chat).unwrap();
+
+    let cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store,
+        connection: Connection {
+            base_url: format!("http://{addr}/v1"),
+            api_key: String::new(),
+            model: "mock-model".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Off,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: Some(30),
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            startup_warning: None,
+        },
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        initial_chat: chat,
+        max_steps: 4,
+        include_deltas: false,
+        workspace_trusted: false,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let armed = Arc::new(AtomicBool::new(false));
+    let writer: Box<dyn Write + Send> = Box::new(FailWhenArmed {
+        armed: armed.clone(),
+        buf: out_buf.clone(),
+    });
+    let server = tokio::spawn(async move {
+        run_rpc_io(cfg, BufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let _ = wait_for_event(&out_buf, |v| v["type"] == "ready").await;
+
+    // Start an active turn against the hanging mock LLM server.
+    client_tx
+        .write_all(b"{\"id\":\"p1\",\"cmd\":\"prompt\",\"text\":\"hello\"}\n")
+        .await
+        .unwrap();
+    let started = wait_for_event(&out_buf, |v| v["type"] == "response" && v["id"] == "p1").await;
+    assert_eq!(started["ok"], true, "prompt failed: {started}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), accepted_rx)
+        .await
+        .expect("turn should connect to mock server")
+        .unwrap();
+
+    // Break stdout and trigger a command write (`state`) so `writer_closed_rx` flips to `true`
+    // during command handling before returning to the loop header.
+    armed.store(true, Ordering::SeqCst);
+    client_tx
+        .write_all(b"{\"id\":\"s1\",\"cmd\":\"state\"}\n")
+        .await
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), server)
+        .await
+        .expect("RPC loop should exit promptly after broken stdout")
+        .unwrap();
+    // `sessions.stop_all()` must have cancelled the in-flight turn, closing the TCP socket.
+    tokio::time::timeout(std::time::Duration::from_secs(3), closed_rx)
+        .await
+        .expect("active turn must be cancelled when stdout breaks")
+        .unwrap();
+
+    mock_server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

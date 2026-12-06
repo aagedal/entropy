@@ -897,11 +897,12 @@ pub fn build_macos_seatbelt_profile_with_extras(
     }
     // Confine local UNIX domain sockets to workspace & dedicated temp directories in BOTH
     // offline and network-enabled modes so sandboxed commands cannot connect to host
-    // SSH/GPG/Docker/tmux sockets.
+    // SSH/GPG/Docker/tmux sockets. `(remote|local unix-socket ...)` accepts only a single
+    // filter expression in Apple Seatbelt SBPL, so wrap the subpaths in `(require-any ...)`.
     rules.push_str(&format!(
-        "(allow network-outbound (remote unix-socket\n{unix_sock_subpaths}))\n\
-         (allow network-inbound (local unix-socket\n{unix_sock_subpaths}))\n\
-         (allow network-bind (local unix-socket\n{unix_sock_subpaths}))\n"
+        "(allow network-outbound (remote unix-socket (require-any\n{unix_sock_subpaths})))\n\
+         (allow network-inbound (local unix-socket (require-any\n{unix_sock_subpaths})))\n\
+         (allow network-bind (local unix-socket (require-any\n{unix_sock_subpaths})))\n"
     ));
 
     rules
@@ -2019,6 +2020,18 @@ mod tests {
         for allow_net in [false, true] {
             let sbpl = build_macos_seatbelt_profile(ws, Some(home), dedicated_tmp, allow_net);
             assert!(!sbpl.contains("(allow network*)"), "{sbpl}");
+            assert!(
+                sbpl.contains("(allow network-outbound (remote unix-socket (require-any"),
+                "remote unix-socket must wrap subpaths in require-any:\n{sbpl}"
+            );
+            assert!(
+                sbpl.contains("(allow network-inbound (local unix-socket (require-any"),
+                "local unix-socket inbound must wrap subpaths in require-any:\n{sbpl}"
+            );
+            assert!(
+                sbpl.contains("(allow network-bind (local unix-socket (require-any"),
+                "local unix-socket bind must wrap subpaths in require-any:\n{sbpl}"
+            );
             let sock_section = sbpl
                 .split("(allow network-outbound (remote unix-socket")
                 .nth(1)

@@ -421,7 +421,7 @@ where
     let mut pending_async_ops = 0usize;
 
     loop {
-        if (stdin_closed && !active_turn && pending_async_ops == 0) || *writer_closed_rx.borrow() {
+        if stdin_closed && !active_turn && pending_async_ops == 0 {
             break;
         }
 

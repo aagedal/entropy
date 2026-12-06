@@ -331,9 +331,10 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 return;
             }
             if let Some(err) = error {
+                let clean_err = sanitize_terminal_multiline(err);
                 frame.render_widget(
                     Paragraph::new(format!(
-                        "Could not fetch models:\n{err}\n\nPress Ctrl+R to retry, or {ALT_P_LABEL} (`/provider`) to switch provider."
+                        "Could not fetch models:\n{clean_err}\n\nPress Ctrl+R to retry, or {ALT_P_LABEL} (`/provider`) to switch provider."
                     ))
                     .style(Style::default().fg(ERR))
                     .wrap(Wrap { trim: false })
@@ -370,7 +371,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     let mut spans = vec![
                         Span::styled(active, Style::default().fg(if is_active { OK } else { MUTED })),
                         Span::styled(
-                            m.id.clone(),
+                            sanitize_terminal_text(&m.id),
                             Style::default().fg(if is_active { ACCENT } else { BOT_FG }),
                         ),
                     ];
@@ -435,9 +436,10 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                         _ => ACCENT_ALT,
                     };
                     let status_color = if p.key_ready { OK } else { WARN };
-                    let status_text = format!(" [{}]", p.status);
+                    let clean_label = sanitize_terminal_text(&p.label);
+                    let status_text = format!(" [{}]", sanitize_terminal_text(&p.status));
                     let detail_budget = inner_w
-                        .saturating_sub(p.label.width() + p.category.len() + status_text.width() + 10);
+                        .saturating_sub(clean_label.width() + p.category.len() + status_text.width() + 10);
                     ListItem::new(Line::from(vec![
                         Span::styled(active, Style::default().fg(OK)),
                         Span::styled(
@@ -445,7 +447,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                             Style::default().fg(cat_color),
                         ),
                         Span::styled(
-                            p.label.clone(),
+                            clean_label,
                             Style::default().fg(BOT_FG).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
@@ -538,15 +540,26 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                         if st.tools.is_empty() {
                             parts.join(" · ")
                         } else {
-                            format!("{}: {}", parts.join(" · "), st.tools.join(", "))
+                            let clean_tools: Vec<String> =
+                                st.tools.iter().map(|t| sanitize_terminal_text(t)).collect();
+                            format!("{}: {}", parts.join(" · "), clean_tools.join(", "))
                         }
                     } else {
-                        st.error.clone().unwrap_or_else(|| "disconnected".into())
+                        st.error
+                            .as_deref()
+                            .map(sanitize_terminal_text)
+                            .unwrap_or_else(|| "disconnected".into())
                     };
                     lines.push(Line::from(vec![
                         Span::styled(format!("  {mark} "), Style::default().fg(col)),
-                        Span::styled(st.name.clone(), Style::default().add_modifier(Modifier::BOLD)),
-                        Span::styled(format!(" ({}) — {detail}", st.command), Style::default().fg(MUTED)),
+                        Span::styled(
+                            sanitize_terminal_text(&st.name),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" ({}) — {detail}", sanitize_terminal_text(&st.command)),
+                            Style::default().fg(MUTED),
+                        ),
                     ]));
                 }
             }
@@ -563,8 +576,14 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             } else {
                 for t in &state.config.tools {
                     lines.push(Line::from(vec![
-                        Span::styled(format!("  ⚙ {}", t.name), Style::default().fg(WARN)),
-                        Span::styled(format!(" — {}", t.description), Style::default().fg(MUTED)),
+                        Span::styled(
+                            format!("  ⚙ {}", sanitize_terminal_text(&t.name)),
+                            Style::default().fg(WARN),
+                        ),
+                        Span::styled(
+                            format!(" — {}", sanitize_terminal_text(&t.description)),
+                            Style::default().fg(MUTED),
+                        ),
                     ]));
                 }
             }
@@ -899,11 +918,12 @@ fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, se
                 (Some(_), _) if sub.patch_exists => (" [patch]", WARN),
                 _ => ("", MUTED),
             };
+            let clean_role = sanitize_terminal_text(&sub.role);
             let title_budget = inner_w
-                .saturating_sub(meta_right.width() + sub.role.width() + patch_badge.width() + 8);
+                .saturating_sub(meta_right.width() + clean_role.width() + patch_badge.width() + 8);
             let mut spans = vec![
                 Span::styled(format!("{icon} "), Style::default().fg(col).add_modifier(Modifier::BOLD)),
-                Span::styled(format!("[{}] ", sub.role), Style::default().fg(ACCENT_ALT)),
+                Span::styled(format!("[{clean_role}] "), Style::default().fg(ACCENT_ALT)),
                 Span::styled(
                     truncate_inline(&sub.title, title_budget.max(12)),
                     Style::default().fg(BOT_FG).add_modifier(Modifier::BOLD),
@@ -1180,7 +1200,7 @@ fn draw_diff_overlay(
     let layout_hint = if is_split { "s modal" } else { "s split" };
     let block = Block::default()
         .title(Span::styled(
-            format!(" {title} "),
+            format!(" {} ", sanitize_terminal_text(title)),
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
         ))
         .title_bottom(Span::styled(
@@ -1309,18 +1329,26 @@ fn draw_status_overlay(
                 "Endpoint & Model",
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )));
-            lines.push(kv("Provider / Source", state.connection.source_label.clone(), BOT_FG));
+            lines.push(kv(
+                "Provider / Source",
+                sanitize_terminal_text(&state.connection.source_label),
+                BOT_FG,
+            ));
             lines.push(kv(
                 "Model",
                 if state.connection.model.is_empty() {
                     "(none)".into()
                 } else {
-                    state.connection.model.clone()
+                    sanitize_terminal_text(&state.connection.model)
                 },
                 ACCENT_ALT,
             ));
             lines.push(kv("Wire protocol", state.connection.wire.label().into(), BOT_FG));
-            lines.push(kv("Base URL", state.connection.base_url.clone(), MUTED));
+            lines.push(kv(
+                "Base URL",
+                sanitize_terminal_text(&state.connection.base_url),
+                MUTED,
+            ));
             lines.push(kv(
                 "Reasoning",
                 format!(
@@ -1593,7 +1621,7 @@ fn draw_status_overlay(
                     let proto = st
                         .protocol
                         .as_deref()
-                        .map(|p| format!(" [{p}]"))
+                        .map(|p| format!(" [{}]", sanitize_terminal_text(p)))
                         .unwrap_or_default();
                     let detail = if st.connected {
                         format!(
@@ -1603,11 +1631,17 @@ fn draw_status_overlay(
                             st.prompts
                         )
                     } else {
-                        st.error.clone().unwrap_or_else(|| "disconnected".into())
+                        st.error
+                            .as_deref()
+                            .map(sanitize_terminal_text)
+                            .unwrap_or_else(|| "disconnected".into())
                     };
                     lines.push(Line::from(vec![
                         Span::styled(format!("  {mark} "), Style::default().fg(col)),
-                        Span::styled(st.name.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            sanitize_terminal_text(&st.name),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
                         Span::styled(format!("{proto} — {detail}"), Style::default().fg(MUTED)),
                     ]));
                 }

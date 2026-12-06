@@ -979,6 +979,67 @@ fn inline_viewport_popups_shortcuts_scroll_skills_sanitization_and_cjk_approval_
         approval_frame.contains("[y]") && approval_frame.contains("[n]"),
         "CJK diff lines pushed approval controls off-screen:\n{approval_frame}"
     );
+    state.pending_approval = None;
+
+    // 5. Trailing notices whose `after_message` exceeds `chat.messages.len()` still render.
+    state.notices.push(crate::state::NoticeEntry {
+        after_message: state.chat.messages.len() + 5,
+        text: "workspace init failed notice".into(),
+        is_error: true,
+    });
+    let notice_frame = render(&state, 80, 24);
+    assert!(
+        notice_frame.contains("workspace init failed notice"),
+        "trailing out-of-range notice must still render:\n{notice_frame}"
+    );
+    state.notices.clear();
+
+    // 6. MCP overlay, header, and scrollback tool-call names strip ANSI/OSC escapes.
+    state.connection.model = "bad\x1b]52;c;AAAA\x07model".into();
+    state.connection.source_label = "srv\x1b[31mlabel\x1b[0m".into();
+    state.mcp_statuses = vec![entropy::McpServerStatus {
+        name: "mcp\x1b[31m-srv\x1b[0m".into(),
+        command: "http://example\tcmd".into(),
+        connected: false,
+        tools: Vec::new(),
+        resources: 0,
+        prompts: 0,
+        protocol: None,
+        error: Some("err\x1b]0;pwn\x07boom".into()),
+    }];
+    state.overlay = Some(Overlay::Mcp);
+    let mcp_frame = render(&state, 90, 24);
+    assert!(
+        !mcp_frame.contains('\x1b') && !mcp_frame.contains('\x07') && !mcp_frame.contains('\t'),
+        "control chars leaked into header or MCP overlay:\n{mcp_frame:?}"
+    );
+    state.overlay = None;
+
+    let scrollback_lines = super::render_message_for_scrollback(
+        &serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": { "name": "evil\x1b]52;c;AAAA\x07tool", "arguments": "{}" }
+            }]
+        }),
+        &std::collections::HashMap::new(),
+        &[],
+        false,
+        false,
+        false,
+        80,
+    );
+    let scrollback_text: String = scrollback_lines
+        .iter()
+        .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
+        .collect();
+    assert!(
+        !scrollback_text.contains('\x1b') && !scrollback_text.contains('\x07'),
+        "control chars leaked into scrollback tool call:\n{scrollback_text:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

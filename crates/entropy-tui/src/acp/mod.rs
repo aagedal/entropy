@@ -232,7 +232,7 @@ where
 
     loop {
         let any_active = acp_sessions.values().any(|s| s.active_prompt.is_some());
-        if (stdin_closed && !any_active) || *writer_closed_rx.borrow() {
+        if stdin_closed && !any_active {
             break;
         }
 

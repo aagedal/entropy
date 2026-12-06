@@ -2448,3 +2448,61 @@ async fn parallel_subagent_batch_honors_mid_batch_steer_during_approvals() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn queued_follow_up_and_steer_are_preserved_on_early_turn_exit() {
+    let dir = std::env::temp_dir().join(format!("entropy-early-drain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("proj");
+    chat.messages
+        .push(json!({"role": "user", "content": "initial prompt"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "proj").unwrap();
+    assert!(sessions.steer(&chat.id, json!({"role": "user", "content": "queued steer"})));
+    assert!(sessions.follow_up(&chat.id, json!({"role": "user", "content": "queued follow-up"})));
+    // Cancel immediately before step 0 runs.
+    sessions.stop(&chat.id);
+
+    let workspace = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        false,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new("http://127.0.0.1:1/v1/chat/completions", "", "m", 8_192),
+        "sys",
+        workspace,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_max_steps(4);
+    let sink = Arc::new(CollectingSink::new());
+
+    run_turn(&sessions, sink, cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+
+    // Channels must be closed so subsequent steer/follow_up calls don't return true before end_turn.
+    assert!(!sessions.steer(&chat.id, json!({"role": "user", "content": "too late"})));
+    assert!(!sessions.follow_up(&chat.id, json!({"role": "user", "content": "too late"})));
+    sessions.end_turn(&chat.id);
+
+    let contents: Vec<&str> = chat
+        .messages
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert!(contents.contains(&"queued steer"), "missing steer: {contents:?}");
+    assert!(contents.contains(&"queued follow-up"), "missing follow-up: {contents:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

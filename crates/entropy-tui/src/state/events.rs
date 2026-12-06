@@ -747,10 +747,24 @@ impl AppState {
         }
     }
 
-    pub fn steer_running_turn(&mut self, text: &str) -> bool {
-        let msg = json!({ "role": "user", "content": text });
+    pub fn steer_running_turn_with_images(
+        &mut self,
+        text: &str,
+        images: &[entropy::ImageAttachment],
+    ) -> bool {
+        if text.trim().is_empty() && images.is_empty() {
+            return false;
+        }
+        let msg = entropy::build_user_message(text, images, None);
         if self.sessions.steer(&self.chat.id, msg) {
-            self.push_notice(format!("Queued mid-turn steer: {}", truncate_inline(text, 70)), false);
+            let preview = if text.trim().is_empty() {
+                format!("[{} image(s)]", images.len())
+            } else if images.is_empty() {
+                truncate_inline(text, 70)
+            } else {
+                format!("{} (+{} image(s))", truncate_inline(text, 56), images.len())
+            };
+            self.push_notice(format!("Queued mid-turn steer: {preview}"), false);
             true
         } else {
             false
