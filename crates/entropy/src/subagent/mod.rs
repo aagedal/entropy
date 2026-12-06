@@ -1932,29 +1932,112 @@ fn unescape_git_diff_path(raw: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Extracts repo-relative file paths touched by a unified diff (`--- a/...` / `+++ b/...`)
-/// so the parent turn can record pre-apply snapshots for `/undo` before applying a worktree patch.
+fn parse_quoted_git_token(s: &str) -> Option<(&str, &str)> {
+    if !s.starts_with('"') {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    let mut esc = false;
+    while i < bytes.len() {
+        if esc {
+            esc = false;
+        } else if bytes[i] == b'\\' {
+            esc = true;
+        } else if bytes[i] == b'"' {
+            return Some((&s[..=i], &s[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn push_diff_path(raw: &str, seen: &mut std::collections::HashSet<String>, out: &mut Vec<String>) {
+    let path_part = raw.split('\t').next().unwrap_or(raw).trim();
+    let unescaped = unescape_git_diff_path(path_part);
+    let path = unescaped
+        .strip_prefix("b/")
+        .or_else(|| unescaped.strip_prefix("a/"))
+        .unwrap_or(&unescaped);
+    if path.is_empty() || path == "/dev/null" {
+        return;
+    }
+    if seen.insert(path.to_string()) {
+        out.push(path.to_string());
+    }
+}
+
+fn parse_diff_git_header(rest: &str, seen: &mut std::collections::HashSet<String>, out: &mut Vec<String>) {
+    let trimmed = rest.trim();
+    if let Some((tok1, after1)) = parse_quoted_git_token(trimmed) {
+        push_diff_path(tok1, seen, out);
+        let after1 = after1.trim_start();
+        if let Some((tok2, _)) = parse_quoted_git_token(after1) {
+            push_diff_path(tok2, seen, out);
+        } else if !after1.is_empty() {
+            push_diff_path(after1, seen, out);
+        }
+        return;
+    }
+    // Fast path for identical unquoted `a/<p> b/<p>` (handles spaces in `<p>` unambiguously).
+    if trimmed.len() >= 5 && trimmed.len() % 2 == 1 {
+        let mid = trimmed.len() / 2;
+        if trimmed.as_bytes()[mid] == b' ' {
+            let left = &trimmed[..mid];
+            let right = &trimmed[mid + 1..];
+            if let (Some(lp), Some(rp)) = (left.strip_prefix("a/"), right.strip_prefix("b/"))
+                && lp == rp
+            {
+                push_diff_path(left, seen, out);
+                return;
+            }
+        }
+    }
+    if let Some(idx) = trimmed.find(" \"b/") {
+        push_diff_path(&trimmed[..idx], seen, out);
+        if let Some((tok2, _)) = parse_quoted_git_token(&trimmed[idx + 1..]) {
+            push_diff_path(tok2, seen, out);
+        }
+        return;
+    }
+    if let Some(idx) = trimmed.find(" b/") {
+        push_diff_path(&trimmed[..idx], seen, out);
+        push_diff_path(&trimmed[idx + 1..], seen, out);
+        return;
+    }
+    if let Some((left, right)) = trimmed.split_once(' ') {
+        push_diff_path(left, seen, out);
+        push_diff_path(right, seen, out);
+    }
+}
+
+/// Extracts repo-relative file paths touched by a unified/git diff so the parent turn can record
+/// pre-apply snapshots for `/undo` and refresh trackers before applying a worktree patch.
 pub fn extract_patch_touched_files(diff: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
+    let mut in_header = true;
     for line in diff.lines() {
-        let candidate = line
-            .strip_prefix("+++ ")
-            .or_else(|| line.strip_prefix("--- "));
-        let Some(raw) = candidate else {
-            continue;
-        };
-        let path_part = raw.split('\t').next().unwrap_or(raw).trim();
-        let unescaped = unescape_git_diff_path(path_part);
-        let path = unescaped
-            .strip_prefix("b/")
-            .or_else(|| unescaped.strip_prefix("a/"))
-            .unwrap_or(&unescaped);
-        if path.is_empty() || path == "/dev/null" {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            in_header = true;
+            parse_diff_git_header(rest, &mut seen, &mut out);
             continue;
         }
-        if seen.insert(path.to_string()) {
-            out.push(path.to_string());
+        if line.starts_with("@@ ") || line == "GIT binary patch" {
+            in_header = false;
+            continue;
+        }
+        if !in_header {
+            continue;
+        }
+        if let Some(raw) = line
+            .strip_prefix("+++ ")
+            .or_else(|| line.strip_prefix("--- "))
+            .or_else(|| line.strip_prefix("rename from "))
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            push_diff_path(raw, &mut seen, &mut out);
         }
     }
     out

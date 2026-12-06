@@ -984,6 +984,44 @@ diff --git a/src/new.rs b/src/new.rs
         vec!["src/my dir/file.rs".to_string()]
     );
 
+    // Hunk body lines starting with `-- ` / `++ ` must NOT be parsed as filenames, while
+    // binary patches, empty new files, renames, and mode-only changes MUST be captured.
+    let tricky_diff = "\
+diff --git a/query.sql b/query.sql
+--- a/query.sql
++++ b/query.sql
+@@ -1,2 +1,2 @@
+--- old comment
++++ count;
+diff --git a/assets/logo.png b/assets/logo.png
+new file mode 100644
+GIT binary patch
+literal 4
+LcmZQzU|<0R002M$
+
+diff --git a/empty.txt b/empty.txt
+new file mode 100644
+index 0000000..e69de29
+diff --git a/old_name.rs b/new_name.rs
+similarity index 100%
+rename from old_name.rs
+rename to new_name.rs
+diff --git a/script.sh b/script.sh
+old mode 100644
+new mode 100755
+";
+    assert_eq!(
+        extract_patch_touched_files(tricky_diff),
+        vec![
+            "query.sql".to_string(),
+            "assets/logo.png".to_string(),
+            "empty.txt".to_string(),
+            "old_name.rs".to_string(),
+            "new_name.rs".to_string(),
+            "script.sh".to_string(),
+        ]
+    );
+
     // Parallel resumes of the same sub-agent chat ID are prevented by the resume lock.
     let guard = acquire_subagent_resume_lock("chat_1", "sub_1");
     assert!(guard.is_some());
