@@ -81,6 +81,9 @@ pub struct ResolvedEndpointConfig {
     pub wire: Option<WireProtocol>,
     pub label: Option<String>,
     pub base_url: Option<String>,
+    /// Original trimmed endpoint URL when it contains an explicit query string (e.g. Azure
+    /// `?api-version=...`) or explicit protocol path, preserved before `normalize_base_url`.
+    pub raw_endpoint_url: Option<String>,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
     pub model: Option<String>,
@@ -149,6 +152,7 @@ impl std::fmt::Debug for ResolvedEndpointConfig {
             .field("wire", &self.wire)
             .field("label", &self.label)
             .field("base_url", &self.base_url)
+            .field("raw_endpoint_url", &self.raw_endpoint_url)
             .field("api_key", &redacted_opt(&self.api_key))
             .field("api_key_env", &self.api_key_env)
             .field("model", &self.model)
@@ -1990,13 +1994,10 @@ impl EntropyConfig {
         }
         if let Some(url) = self.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if out.wire.is_none() {
-                let from_path = WireProtocol::from_endpoint_url(url);
-                if from_path != WireProtocol::OpenAiCompletions {
-                    out.wire = Some(from_path);
-                } else if let Some(preset) = find_provider_by_url(url) {
-                    out.wire = Some(preset.wire);
-                }
+                out.wire = WireProtocol::explicit_from_endpoint_url(url)
+                    .or_else(|| find_provider_by_url(url).map(|p| p.wire));
             }
+            out.raw_endpoint_url = preserve_raw_endpoint_url(url);
             out.base_url = Some(normalize_base_url(url));
         }
         if let Some(env_name) = self.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2081,9 +2082,8 @@ impl EntropyConfig {
         if let Some(wire) = sub.wire {
             resolved.wire = Some(wire);
         }
-        let mut raw_sub_url: Option<&str> = None;
         if let Some(url) = sub.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            raw_sub_url = Some(url);
+            resolved.raw_endpoint_url = preserve_raw_endpoint_url(url);
             resolved.base_url = Some(normalize_base_url(url));
         }
         if let Some(env_name) = sub.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2108,18 +2108,13 @@ impl EntropyConfig {
 
         let switched_base = resolved.base_url.is_some();
         let (completions_url, resolved_wire) = if let Some(base) = resolved.base_url {
+            let target_url = resolved.raw_endpoint_url.as_deref().unwrap_or(&base);
             let wire = resolved.wire.unwrap_or_else(|| {
-                let raw = raw_sub_url.unwrap_or(&base);
-                let from_path = WireProtocol::from_endpoint_url(raw);
-                if from_path != WireProtocol::OpenAiCompletions {
-                    from_path
-                } else {
-                    find_provider_by_url(raw)
-                        .map(|p| p.wire)
-                        .unwrap_or(WireProtocol::OpenAiCompletions)
-                }
+                WireProtocol::explicit_from_endpoint_url(target_url)
+                    .or_else(|| find_provider_by_url(target_url).map(|p| p.wire))
+                    .unwrap_or(WireProtocol::OpenAiCompletions)
             });
-            (endpoint_url(raw_sub_url.unwrap_or(&base), wire), Some(wire))
+            (endpoint_url(target_url, wire), Some(wire))
         } else if let Some(wire) = resolved.wire {
             (
                 endpoint_url(&normalize_base_url(&parent.completions_url), wire),
@@ -2137,10 +2132,18 @@ impl EntropyConfig {
             resolved.api_key.unwrap_or_else(|| parent.api_key.clone())
         };
 
+        let model_changed = resolved
+            .model
+            .as_deref()
+            .is_some_and(|m| m != parent.model);
         let model = resolved.model.unwrap_or_else(|| parent.model.clone());
         let context_window = resolved
             .context_window
-            .or_else(|| infer_context_window(&model))
+            .or_else(|| {
+                (model_changed || switched_base)
+                    .then(|| infer_context_window(&model))
+                    .flatten()
+            })
             .unwrap_or(parent.context_window);
         let reasoning_effort = resolved
             .reasoning_effort
@@ -2161,11 +2164,18 @@ impl EntropyConfig {
     }
 }
 
+fn preserve_raw_endpoint_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    (trimmed.contains('?') || WireProtocol::explicit_from_endpoint_url(trimmed).is_some())
+        .then(|| trimmed.to_string())
+}
+
 fn apply_preset(out: &mut ResolvedEndpointConfig, preset: &crate::models::ProviderPreset) {
     out.provider = Some(preset.id.to_string());
     out.wire = Some(preset.wire);
     out.label = Some(preset.label.to_string());
     out.base_url = Some(preset.base_url.to_string());
+    out.raw_endpoint_url = None;
     // Always clear any prior provider's credentials before applying the new preset so keys
     // never leak across providers.
     out.api_key = None;
@@ -2194,13 +2204,10 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
     }
     if let Some(url) = prof.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if out.wire.is_none() {
-            let from_path = WireProtocol::from_endpoint_url(url);
-            if from_path != WireProtocol::OpenAiCompletions {
-                out.wire = Some(from_path);
-            } else if let Some(preset) = find_provider_by_url(url) {
-                out.wire = Some(preset.wire);
-            }
+            out.wire = WireProtocol::explicit_from_endpoint_url(url)
+                .or_else(|| find_provider_by_url(url).map(|p| p.wire));
         }
+        out.raw_endpoint_url = preserve_raw_endpoint_url(url);
         out.base_url = Some(normalize_base_url(url));
     }
     if let Some(env_name) = prof.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2962,6 +2969,83 @@ command = "id"
         assert_eq!(
             resolved.completions_url,
             "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+        );
+
+        // Azure query params configured on a named profile referenced by `[subagent]` must also survive.
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "azure".into(),
+            ProfileConfig {
+                base_url: Some(
+                    "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+                        .into(),
+                ),
+                api_key: Some("k".into()),
+                ..Default::default()
+            },
+        );
+        let cfg_prof = EntropyConfig {
+            profiles,
+            subagent: SubagentConfig {
+                profile: Some("azure".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resolved_prof = cfg_prof.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(
+            resolved_prof.completions_url,
+            "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01"
+        );
+    }
+
+    #[test]
+    fn resolve_subagent_endpoint_preserves_parent_context_window_when_model_unchanged() {
+        let parent = ModelEndpoint::new(
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "",
+            "qwen3-coder-30b",
+            32_768,
+        );
+        let cfg = EntropyConfig {
+            subagent: SubagentConfig {
+                reasoning_effort: Some(ReasoningEffort::Off),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sub = cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(sub.model, "qwen3-coder-30b");
+        assert_eq!(sub.reasoning_effort, ReasoningEffort::Off);
+        assert_eq!(
+            sub.context_window, 32_768,
+            "unchanged subagent model must inherit parent.context_window instead of infer_context_window"
+        );
+    }
+
+    #[test]
+    fn explicit_chat_completions_url_is_not_rewritten_to_preset_wire_protocol() {
+        let cfg = EntropyConfig {
+            base_url: Some("https://api.openai.com/v1/chat/completions".into()),
+            ..Default::default()
+        };
+        let resolved = cfg.resolve_endpoint(None, None);
+        assert_eq!(resolved.wire, Some(WireProtocol::OpenAiCompletions));
+
+        let parent = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "m", 32_768);
+        let sub_cfg = EntropyConfig {
+            subagent: SubagentConfig {
+                base_url: Some("https://api.openai.com/v1/chat/completions".into()),
+                api_key: Some("k".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let sub = sub_cfg.resolve_subagent_endpoint(&parent).unwrap();
+        assert_eq!(sub.wire, Some(WireProtocol::OpenAiCompletions));
+        assert_eq!(
+            sub.completions_url,
+            "https://api.openai.com/v1/chat/completions"
         );
     }
 }

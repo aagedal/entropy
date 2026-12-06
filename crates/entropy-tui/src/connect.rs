@@ -48,13 +48,13 @@ impl ConnectionSpec {
     ) -> Self {
         // Explicit `--url` (or `ENTROPY_BASE_URL` via clap) overrides profile/provider URL.
         if let Some(raw_url) = cli_url.filter(|s| !s.trim().is_empty()) {
-            let base_url = models::normalize_base_url(&raw_url);
+            let base_url = normalize_or_keep_query_endpoint(&raw_url);
             let preset = find_provider_by_url(&base_url);
             let same_configured_host = config
                 .base_url
                 .as_deref()
                 .map(models::normalize_base_url)
-                .is_some_and(|u| u == base_url);
+                .is_some_and(|u| u == models::normalize_base_url(&base_url));
             let api_key_env = preset
                 .and_then(|p| p.api_key_env.map(str::to_string))
                 .or_else(|| {
@@ -62,23 +62,9 @@ impl ConnectionSpec {
                         .then(|| config.api_key_env.clone())
                         .flatten()
                 });
-            let lower_url = raw_url.trim().trim_end_matches('/').to_ascii_lowercase();
-            let path_url = lower_url.split('?').next().unwrap_or(&lower_url);
-            let wire = if path_url.ends_with("/messages") {
-                Some(WireProtocol::AnthropicMessages)
-            } else if path_url.ends_with("/responses") {
-                Some(WireProtocol::OpenAiResponses)
-            } else if path_url.ends_with(":streamgeneratecontent")
-                || path_url.ends_with(":generatecontent")
-                || (path_url.contains("generativelanguage.googleapis.com")
-                    && !path_url.contains("/openai"))
-            {
-                Some(WireProtocol::GoogleGenAi)
-            } else {
-                preset
-                    .map(|p| p.wire)
-                    .or_else(|| same_configured_host.then_some(config.wire).flatten())
-            };
+            let wire = WireProtocol::explicit_from_endpoint_url(&raw_url)
+                .or_else(|| preset.map(|p| p.wire))
+                .or_else(|| same_configured_host.then_some(config.wire).flatten());
             let allow_openai_env = (preset.is_some_and(|p| p.id == "openai")
                 || is_openai_cloud_host(&base_url))
                 && !matches!(
@@ -133,7 +119,7 @@ impl ConnectionSpec {
         } else {
             None
         };
-        let url = resolved.base_url.or(env_url);
+        let url = resolved.raw_endpoint_url.or(resolved.base_url).or(env_url);
         let preset_from_url = url.as_deref().and_then(find_provider_by_url);
 
         let api_key_env = resolved
@@ -317,7 +303,7 @@ impl ConnectionSpec {
             return Self::from_preset(config, preset, key_override);
         }
 
-        let base_url = models::normalize_base_url(raw);
+        let base_url = normalize_or_keep_query_endpoint(raw);
         let preset = find_provider_by_url(&base_url);
         let api_key_env = preset.and_then(|p| p.api_key_env.map(str::to_string));
         let api_key = key_override.or_else(|| {
@@ -326,21 +312,7 @@ impl ConnectionSpec {
                 .and_then(|env| std::env::var(env).ok())
                 .filter(|s| !s.trim().is_empty())
         });
-        let lower_raw = raw.trim().trim_end_matches('/').to_ascii_lowercase();
-        let path_raw = lower_raw.split('?').next().unwrap_or(&lower_raw);
-        let wire = if path_raw.ends_with("/messages") {
-            Some(WireProtocol::AnthropicMessages)
-        } else if path_raw.ends_with("/responses") {
-            Some(WireProtocol::OpenAiResponses)
-        } else if path_raw.ends_with(":streamgeneratecontent")
-            || path_raw.ends_with(":generatecontent")
-            || (path_raw.contains("generativelanguage.googleapis.com")
-                && !path_raw.contains("/openai"))
-        {
-            Some(WireProtocol::GoogleGenAi)
-        } else {
-            preset.map(|p| p.wire)
-        };
+        let wire = WireProtocol::explicit_from_endpoint_url(raw).or_else(|| preset.map(|p| p.wire));
         Self {
             profile: None,
             provider: preset.map(|p| p.id.to_string()),
@@ -399,7 +371,7 @@ impl Connection {
         let base_url = spec
             .url
             .as_deref()
-            .map(models::normalize_base_url)
+            .map(normalize_or_keep_query_endpoint)
             .unwrap_or_default();
         let model = spec.model.clone().unwrap_or_default();
         let context_window = spec
@@ -460,7 +432,7 @@ impl Connection {
 /// Resolves a [`ConnectionSpec`] asynchronously (explicit URL/provider/profile or fast local probe).
 pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
     if let Some(raw_url) = spec.url.filter(|s| !s.trim().is_empty()) {
-        let base_url = models::normalize_base_url(&raw_url);
+        let base_url = normalize_or_keep_query_endpoint(&raw_url);
         let preset = spec
             .provider
             .as_deref()
@@ -868,6 +840,17 @@ fn is_local_superviser_url(base_url: &str) -> bool {
         || authority.eq_ignore_ascii_case("[::1]:8787")
 }
 
+/// Preserves explicit endpoint URLs that include required query parameters (e.g. Azure OpenAI
+/// `.../chat/completions?api-version=...`), while normalizing ordinary base URLs normally.
+fn normalize_or_keep_query_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.contains('?') && WireProtocol::explicit_from_endpoint_url(trimmed).is_some() {
+        trimmed.to_string()
+    } else {
+        models::normalize_base_url(trimmed)
+    }
+}
+
 /// Opportunistically reads Agent Superviser's local API key file if present on this machine.
 fn read_superviser_local_key() -> Option<String> {
     let dirs = directories::ProjectDirs::from("me", "aagedal", "AgentSuperviser")?;
@@ -889,5 +872,40 @@ mod tests {
         assert!(!is_local_superviser_url(r"http://attacker.example\@127.0.0.1:8787/v1"));
         assert!(!is_local_superviser_url("http://user@127.0.0.1:8787/v1"));
         assert!(!is_local_superviser_url("https://evil.example/127.0.0.1:8787/v1"));
+    }
+
+    #[test]
+    fn explicit_chat_completions_url_and_azure_query_params_are_preserved() {
+        let spec = ConnectionSpec::from_cli_and_config(
+            &EntropyConfig::default(),
+            None,
+            None,
+            Some("https://api.openai.com/v1/chat/completions".into()),
+            Some("sk-test".into()),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(spec.wire, Some(WireProtocol::OpenAiCompletions));
+        assert_eq!(
+            Connection::pending(&spec).endpoint().completions_url,
+            "https://api.openai.com/v1/chat/completions"
+        );
+
+        let azure_url = "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-06-01";
+        let cfg = EntropyConfig {
+            base_url: Some(azure_url.into()),
+            api_key: Some("k".into()),
+            model: Some("gpt-4o".into()),
+            ..Default::default()
+        };
+        let azure_spec = ConnectionSpec::from_cli_and_config(
+            &cfg, None, None, None, None, None, None, None,
+        );
+        assert_eq!(azure_spec.wire, Some(WireProtocol::OpenAiCompletions));
+        assert_eq!(
+            Connection::pending(&azure_spec).endpoint().completions_url,
+            azure_url
+        );
     }
 }

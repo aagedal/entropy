@@ -189,26 +189,35 @@ impl WireProtocol {
         }
     }
 
-    /// Infers the wire protocol from a full endpoint URL.
-    pub fn from_endpoint_url(url: &str) -> Self {
+    /// Returns the wire protocol when `url` explicitly names a protocol-specific endpoint path
+    /// (e.g. `/chat/completions`, `/messages`, `/responses`, `:streamGenerateContent`, or a native
+    /// Gemini host), or `None` for bare base URLs that should fall back to preset lookup.
+    pub fn explicit_from_endpoint_url(url: &str) -> Option<Self> {
         let trimmed = url.trim().to_ascii_lowercase();
         let path = trimmed
             .split('?')
             .next()
             .unwrap_or(&trimmed)
             .trim_end_matches('/');
-        if path.ends_with("/messages") {
-            Self::AnthropicMessages
+        if path.ends_with("/chat/completions") {
+            Some(Self::OpenAiCompletions)
+        } else if path.ends_with("/messages") {
+            Some(Self::AnthropicMessages)
         } else if path.ends_with("/responses") {
-            Self::OpenAiResponses
+            Some(Self::OpenAiResponses)
         } else if path.ends_with(":streamgeneratecontent")
             || path.ends_with(":generatecontent")
             || (path.contains("generativelanguage.googleapis.com") && !path.contains("/openai"))
         {
-            Self::GoogleGenAi
+            Some(Self::GoogleGenAi)
         } else {
-            Self::OpenAiCompletions
+            None
         }
+    }
+
+    /// Infers the wire protocol from a full endpoint URL.
+    pub fn from_endpoint_url(url: &str) -> Self {
+        Self::explicit_from_endpoint_url(url).unwrap_or(Self::OpenAiCompletions)
     }
 }
 
@@ -465,7 +474,43 @@ impl ModelInfo {
 /// Normalizes a base URL (`http://host:port`, `http://host:port/v1`, `.../v1beta`, `.../v1beta/openai`,
 /// or a full `/chat/completions`, `/messages`, `/responses`, or `:streamGenerateContent` URL) into
 /// its API root (without trailing slash).
+///
+/// Root-mounted explicit endpoints (e.g. `https://proxy.example.com/chat/completions`, where
+/// stripping the suffix would leave an origin-only URL) are kept verbatim so double normalization
+/// remains idempotent and does not inject a spurious `/v1` segment.
 pub fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let without_query = trimmed.split('?').next().unwrap_or(trimmed).trim_end_matches('/');
+    for suffix in ["/chat/completions", "/messages", "/responses"] {
+        if let Some(root) = without_query.strip_suffix(suffix) {
+            return if has_non_root_path(root) {
+                root.to_string()
+            } else {
+                without_query.to_string()
+            };
+        }
+    }
+    let lower = without_query.to_ascii_lowercase();
+    if (lower.ends_with(":streamgeneratecontent") || lower.ends_with(":generatecontent"))
+        && let Some((root, _)) = without_query.rsplit_once("/models/")
+    {
+        return if has_non_root_path(root) {
+            root.to_string()
+        } else {
+            without_query.to_string()
+        };
+    }
+    if has_non_root_path(without_query) {
+        without_query.to_string()
+    } else {
+        format!("{without_query}/v1")
+    }
+}
+
+/// Strips any explicit endpoint suffix (`/chat/completions`, `/messages`, `/responses`, or Gemini
+/// `/models/...:generateContent`) down to its API root — including origin-only roots for
+/// root-mounted proxies — so `models_url` and cross-protocol `endpoint_url` never double-append.
+fn strip_explicit_endpoint_root(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     let without_query = trimmed.split('?').next().unwrap_or(trimmed).trim_end_matches('/');
     for suffix in ["/chat/completions", "/messages", "/responses"] {
@@ -479,11 +524,7 @@ pub fn normalize_base_url(raw: &str) -> String {
     {
         return root.to_string();
     }
-    if has_non_root_path(without_query) {
-        without_query.to_string()
-    } else {
-        format!("{without_query}/v1")
-    }
+    normalize_base_url(without_query)
 }
 
 fn has_non_root_path(url: &str) -> bool {
@@ -515,21 +556,21 @@ pub fn endpoint_url(base_url: &str, wire: WireProtocol) -> String {
             if path_part.ends_with("/chat/completions") {
                 trimmed.to_string()
             } else {
-                format!("{}/chat/completions", normalize_base_url(trimmed))
+                format!("{}/chat/completions", strip_explicit_endpoint_root(trimmed))
             }
         }
         WireProtocol::AnthropicMessages => {
             if path_part.ends_with("/messages") {
                 trimmed.to_string()
             } else {
-                format!("{}/messages", normalize_base_url(trimmed))
+                format!("{}/messages", strip_explicit_endpoint_root(trimmed))
             }
         }
         WireProtocol::OpenAiResponses => {
             if path_part.ends_with("/responses") {
                 trimmed.to_string()
             } else {
-                format!("{}/responses", normalize_base_url(trimmed))
+                format!("{}/responses", strip_explicit_endpoint_root(trimmed))
             }
         }
         WireProtocol::GoogleGenAi => {
@@ -537,7 +578,7 @@ pub fn endpoint_url(base_url: &str, wire: WireProtocol) -> String {
             if lower.ends_with(":streamgeneratecontent") || lower.ends_with(":generatecontent") {
                 trimmed.to_string()
             } else {
-                normalize_base_url(trimmed)
+                strip_explicit_endpoint_root(trimmed)
             }
         }
     }
@@ -545,7 +586,7 @@ pub fn endpoint_url(base_url: &str, wire: WireProtocol) -> String {
 
 /// Returns the `/models` endpoint URL for `base_url`.
 pub fn models_url(base_url: &str) -> String {
-    format!("{}/models", normalize_base_url(base_url))
+    format!("{}/models", strip_explicit_endpoint_root(base_url))
 }
 
 /// Queries `GET /models` on an OpenAI-compatible server with a short timeout.
@@ -619,13 +660,13 @@ pub fn parse_models_response(body: &Value) -> Vec<ModelInfo> {
             continue;
         };
         let id = raw_id.strip_prefix("models/").unwrap_or(raw_id);
-        let context_window = item["context_window"]
-            .as_u64()
-            .or_else(|| item["context_length"].as_u64())
-            .or_else(|| item["max_context_length"].as_u64())
-            .or_else(|| item["inputTokenLimit"].as_u64())
-            .or_else(|| item["meta"]["n_ctx"].as_u64())
-            .or_else(|| item["meta"]["n_ctx_train"].as_u64())
+        let positive = |v: &Value| v.as_u64().filter(|&n| n > 0);
+        let context_window = positive(&item["context_window"])
+            .or_else(|| positive(&item["context_length"]))
+            .or_else(|| positive(&item["max_context_length"]))
+            .or_else(|| positive(&item["inputTokenLimit"]))
+            .or_else(|| positive(&item["meta"]["n_ctx"]))
+            .or_else(|| positive(&item["meta"]["n_ctx_train"]))
             .or_else(|| infer_context_window(id));
         let load_status = item["status"]["value"]
             .as_str()
@@ -878,6 +919,28 @@ mod tests {
             endpoint_url(&anth_root, WireProtocol::AnthropicMessages),
             "https://proxy.example.com/anthropic/messages"
         );
+        // Root-mounted explicit endpoints must stay idempotent and not inject `/v1`.
+        let root_mounted = normalize_base_url("https://proxy.example.com/chat/completions");
+        assert_eq!(root_mounted, "https://proxy.example.com/chat/completions");
+        assert_eq!(normalize_base_url(&root_mounted), root_mounted);
+        assert_eq!(
+            endpoint_url(&root_mounted, WireProtocol::OpenAiCompletions),
+            "https://proxy.example.com/chat/completions"
+        );
+        assert_eq!(
+            models_url(&root_mounted),
+            "https://proxy.example.com/models"
+        );
+        // Explicit `/chat/completions` URLs must report `Some(OpenAiCompletions)` so provider
+        // preset lookups do not rewrite them to `/responses` or `/messages`.
+        assert_eq!(
+            WireProtocol::explicit_from_endpoint_url("https://api.openai.com/v1/chat/completions"),
+            Some(WireProtocol::OpenAiCompletions)
+        );
+        assert_eq!(
+            WireProtocol::explicit_from_endpoint_url("https://api.openai.com/v1"),
+            None
+        );
     }
 
     #[test]
@@ -956,6 +1019,19 @@ mod tests {
             ),
             WireProtocol::OpenAiCompletions
         );
+
+        // Zero-valued `context_window` / `meta.n_ctx` fields must be ignored so fallbacks apply.
+        let zero_ctx_payload = json!({
+            "data": [
+                { "id": "qwen3-coder", "meta": { "n_ctx": 0, "n_ctx_train": 131072 } },
+                { "id": "claude-sonnet-4-5", "context_window": 0 },
+                { "id": "unknown-model", "context_length": 0 }
+            ]
+        });
+        let zero_ctx_models = parse_models_response(&zero_ctx_payload);
+        assert_eq!(zero_ctx_models[0].context_window, Some(131_072));
+        assert_eq!(zero_ctx_models[1].context_window, Some(200_000));
+        assert_eq!(zero_ctx_models[2].context_window, None);
     }
 
     #[test]
