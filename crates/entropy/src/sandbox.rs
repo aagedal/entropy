@@ -1082,12 +1082,12 @@ pub fn build_linux_landlock_policy(
         "/proc/filesystems",
         "/proc/sys/kernel",
         "/sys",
+        // Real `devtmpfs` read-only pseudo-devices only (omit blanket `/dev` so `/dev/pts` and
+        // `/dev/shm` stay withheld, and omit `/dev/stdin`/`/dev/stdout`/`/dev/stderr`/`/dev/fd`
+        // symlinks into `/proc/self/fd/*` which resolve to `pipefs`/`sockfs` FDs and fail
+        // `landlock_add_rule` with `EBADFD`; `/proc/self` above already covers them).
         "/dev/urandom",
         "/dev/random",
-        "/dev/stdin",
-        "/dev/stdout",
-        "/dev/stderr",
-        "/dev/fd",
         "/opt",
         "/nix",
         "/var/lib",
@@ -2166,7 +2166,13 @@ mod tests {
             );
         }
         assert!(policy.read_only_paths.contains(&PathBuf::from("/dev/urandom")));
-        assert!(policy.read_only_paths.contains(&PathBuf::from("/dev/fd")));
+        assert!(policy.read_only_paths.contains(&PathBuf::from("/dev/random")));
+        for fd_link in ["/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/fd"] {
+            assert!(
+                !policy.read_only_paths.contains(&PathBuf::from(fd_link)),
+                "fd symlink {fd_link} must not be added as a Landlock path_beneath rule"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
