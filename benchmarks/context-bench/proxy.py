@@ -342,10 +342,17 @@ def _join_upstream_path(base_path: str, req_path: str) -> str:
     base = base_path.rstrip("/")
     if not base:
         return req_path
-    # Avoid duplicating `/v1` when both upstream base (`http://host/v1`) and client path (`/v1/...`) include it.
-    if req_path.startswith(base + "/") or req_path == base:
+    if not req_path.startswith("/"):
+        req_path = "/" + req_path
+    # Avoid duplicating the full base path (e.g. `/v1` + `/v1/...`).
+    if req_path.startswith(base + "/") or req_path == base or req_path.startswith(base + "?"):
         return req_path
-    return f"{base}{req_path if req_path.startswith('/') else '/' + req_path}"
+    # Avoid duplicating `/v1` when upstream base has a prefix like `/api/v1` and client sends `/v1/...`.
+    if base.endswith("/v1") and (
+        req_path.startswith("/v1/") or req_path == "/v1" or req_path.startswith("/v1?")
+    ):
+        return f"{base}{req_path[3:]}"
+    return f"{base}{req_path}"
 
 
 class _DownstreamDisconnect(Exception):
