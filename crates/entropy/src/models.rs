@@ -479,21 +479,22 @@ pub fn normalize_base_url(raw: &str) -> String {
     {
         return root.to_string();
     }
-    if has_api_root_suffix(without_query) {
+    if has_non_root_path(without_query) {
         without_query.to_string()
     } else {
         format!("{without_query}/v1")
     }
 }
 
-fn has_api_root_suffix(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.ends_with("/v1")
-        || lower.ends_with("/v2")
-        || lower.ends_with("/v3")
-        || lower.ends_with("/v4")
-        || lower.ends_with("/openai")
-        || lower.ends_with("/v1beta")
+fn has_non_root_path(url: &str) -> bool {
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        let path = parsed.path();
+        return !path.is_empty() && path != "/";
+    }
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    after_scheme
+        .split_once('/')
+        .is_some_and(|(_, path)| !path.is_empty())
 }
 
 /// Returns the `/chat/completions` endpoint URL for `base_url`.
@@ -863,6 +864,20 @@ mod tests {
             "http://127.0.0.1:8080/v1/chat/completions"
         );
         assert_eq!(models_url("http://127.0.0.1:8787/v1"), "http://127.0.0.1:8787/v1/models");
+        // Non-`/v1` explicit API root paths must remain idempotent across double normalization.
+        let api_root = normalize_base_url("https://proxy.example.com/api/chat/completions");
+        assert_eq!(api_root, "https://proxy.example.com/api");
+        assert_eq!(normalize_base_url(&api_root), api_root);
+        assert_eq!(
+            endpoint_url(&api_root, WireProtocol::OpenAiCompletions),
+            "https://proxy.example.com/api/chat/completions"
+        );
+        let anth_root = normalize_base_url("https://proxy.example.com/anthropic/messages");
+        assert_eq!(anth_root, "https://proxy.example.com/anthropic");
+        assert_eq!(
+            endpoint_url(&anth_root, WireProtocol::AnthropicMessages),
+            "https://proxy.example.com/anthropic/messages"
+        );
     }
 
     #[test]
