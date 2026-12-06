@@ -1272,7 +1272,7 @@ async fn acp_host_fs_falls_back_outside_cwd_and_cancelled_terminal_create_cleans
     let late_entry = pending.lock().unwrap().remove(&create_req_id).expect("cleanup hook should stay armed");
     assert!(late_entry.tx.is_none());
     let cleanup = late_entry.on_cancelled_result.expect("cleanup hook present");
-    cleanup(json!({ "terminalId": "term_leaked" }));
+    invoke_cancelled_result_hook(&cleanup, json!({ "terminalId": "term_leaked" }));
 
     // Respond to the cleanup `terminal/kill` and `terminal/release` reverse RPCs as they arrive.
     let mut saw_kill = false;
@@ -1309,4 +1309,113 @@ async fn acp_host_fs_falls_back_outside_cwd_and_cancelled_terminal_create_cleans
     drop(writer);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_done).await;
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn acp_terminal_drop_during_timeout_fetch_output_still_releases_terminal() {
+    use entropy::CommandRunner;
+
+    let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let (writer, _writer_closed_rx, writer_done) = AsyncFrameWriter::spawn(
+        Box::new(SharedBuffer(out_buf.clone())),
+        32,
+        closed_tx,
+    );
+    let pending: PendingClientRequests = Arc::new(Mutex::new(HashMap::new()));
+    let next_req_id = Arc::new(AtomicU64::new(1));
+
+    let runner = host::AcpTerminalRunner::new(
+        "sess_drop_term".into(),
+        PathBuf::from("."),
+        writer.clone(),
+        pending.clone(),
+        next_req_id,
+        closed_rx,
+    );
+
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        let _ = runner
+            .run_streaming(
+                "sleep 10",
+                std::time::Duration::from_millis(80),
+                cancel_rx,
+                None,
+            )
+            .await;
+    });
+
+    let mut answered: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut saw_output_req = false;
+    for _ in 0..150 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let msgs = read_emitted_json(&out_buf);
+        for m in &msgs {
+            let Some(req_id) = m.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            if !answered.insert(req_id) {
+                continue;
+            }
+            let method = m.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "terminal/create" => {
+                    if let Some(entry) = pending.lock().unwrap().remove(&req_id)
+                        && let Some(tx) = entry.tx
+                    {
+                        let _ = tx.send(Ok(json!({ "terminalId": "t_timeout_drop" })));
+                    }
+                }
+                "terminal/kill" => {
+                    if let Some(entry) = pending.lock().unwrap().remove(&req_id)
+                        && let Some(tx) = entry.tx
+                    {
+                        let _ = tx.send(Ok(json!({})));
+                    }
+                }
+                "terminal/output" => {
+                    // Stall here and drop the runner future externally.
+                    saw_output_req = true;
+                }
+                _ => {}
+            }
+        }
+        if saw_output_req {
+            break;
+        }
+    }
+    assert!(saw_output_req, "expected terminal/output after timeout kill");
+
+    // Abort/drop `run_streaming` while blocked on `terminal/output`.
+    handle.abort();
+    let _ = handle.await;
+
+    // `TerminalDropGuard` must still be armed and issue `terminal/release`.
+    let mut saw_release = false;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        for m in &msgs {
+            if m.get("method").and_then(Value::as_str) == Some("terminal/release") {
+                saw_release = true;
+            }
+            if let Some(req_id) = m.get("id").and_then(Value::as_u64)
+                && let Some(entry) = pending.lock().unwrap().remove(&req_id)
+                && let Some(tx) = entry.tx
+            {
+                let _ = tx.send(Ok(json!({})));
+            }
+        }
+        if saw_release {
+            break;
+        }
+    }
+    assert!(
+        saw_release,
+        "TerminalDropGuard must send terminal/release when dropped during timeout fetch_output"
+    );
+
+    drop(writer);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_done).await;
 }

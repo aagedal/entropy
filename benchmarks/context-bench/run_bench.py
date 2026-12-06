@@ -90,7 +90,7 @@ SCENARIOS: dict[str, dict[str, Any]] = {
 S5_EXPECTED_FACTS: list[tuple[str, str]] = [
     ("MAX_STEPS", r"\b60\b"),
     ("MAX_SUBAGENT_STEPS", r"\b12\b"),
-    ("DEFAULT_STREAM_IDLE_TIMEOUT", r"\b180\b"),
+    ("DEFAULT_STREAM_IDLE_TIMEOUT", r"\b300\b"),
     ("MAX_READ_LINES", r"\b2,?000\b"),
     ("LAZY_MCP_THRESHOLD", r"\b5\b"),
 ]
@@ -181,25 +181,31 @@ def verify_s4_workspace(workspace: Path, cargo_target_dir: Path) -> tuple[bool, 
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
 
-    res_all = subprocess.run(
-        ["cargo", "test", "-p", "entropy", "--lib", "context::tests"],
-        cwd=str(workspace),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
+    try:
+        res_all = subprocess.run(
+            ["cargo", "test", "-p", "entropy", "--lib", "context::tests"],
+            cwd=str(workspace),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "cargo test verification timed out"
     if res_all.returncode != 0:
         return False, "context::tests failed"
 
-    res_new = subprocess.run(
-        ["cargo", "test", "-p", "entropy", "--lib", "token_calibrator_ignores_tiny_estimates"],
-        cwd=str(workspace),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
+    try:
+        res_new = subprocess.run(
+            ["cargo", "test", "-p", "entropy", "--lib", "token_calibrator_ignores_tiny_estimates"],
+            cwd=str(workspace),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "cargo test verification timed out"
     if res_new.returncode != 0 or "1 passed" not in res_new.stdout:
         return False, "missing/failing token_calibrator_ignores_tiny_estimates"
 

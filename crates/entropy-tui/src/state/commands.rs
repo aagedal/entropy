@@ -926,9 +926,23 @@ impl AppState {
                 match sub.as_str() {
                     "" | "show" => {
                         if let Some(mem) = load_project_memory(&self.workspace_root) {
-                            let raw_len = std::fs::read_to_string(project_memory_path(&self.workspace_root))
-                                .map(|s| s.trim().len())
-                                .unwrap_or(mem.len());
+                            let raw_len = {
+                                use std::io::Read;
+                                const MAX_MEM_READ_BYTES: u64 = 256 * 1024;
+                                std::fs::File::open(project_memory_path(&self.workspace_root))
+                                    .ok()
+                                    .and_then(|f| {
+                                        let mut buf = Vec::new();
+                                        f.take(MAX_MEM_READ_BYTES).read_to_end(&mut buf).ok()?;
+                                        Some(
+                                            String::from_utf8_lossy(&buf)
+                                                .trim()
+                                                .chars()
+                                                .count(),
+                                        )
+                                    })
+                                    .unwrap_or_else(|| mem.chars().count())
+                            };
                             let toks = context::estimate_value_tokens(&serde_json::Value::String(mem.clone()));
                             let cap_note = if raw_len > MAX_MEMORY_CHARS {
                                 format!(" (capped at {MAX_MEMORY_CHARS} chars)")

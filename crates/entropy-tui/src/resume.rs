@@ -115,50 +115,40 @@ pub fn build_resume_command(
     parts.join(" ")
 }
 
+#[cfg(any(windows, test))]
+fn shell_quote_windows(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '-' | '_' | ':')
+        })
+    {
+        raw.to_string()
+    } else {
+        // Neutralize embedded `"` alongside cmd.exe/PowerShell expansion characters (`%`, `!`, `$`,
+        // `` ` ``) because neither `cmd.exe` nor PowerShell treats `\"` as an escaped quote inside
+        // double-quoted strings; double trailing backslashes so Win32 `CommandLineToArgvW` does
+        // not treat a trailing `\` as escaping the closing `"`.
+        let mut out = String::with_capacity(raw.len() + 2);
+        out.push('"');
+        for ch in raw.chars() {
+            match ch {
+                '"' | '%' | '!' | '$' | '`' | '\r' | '\n' | '\0' => out.push('_'),
+                other => out.push(other),
+            }
+        }
+        let trailing_bs = out.bytes().skip(1).rev().take_while(|&b| b == b'\\').count();
+        for _ in 0..trailing_bs {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
+}
+
 fn shell_quote(raw: &str) -> String {
     #[cfg(windows)]
     {
-        if !raw.is_empty()
-            && raw.chars().all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '-' | '_' | ':')
-            })
-        {
-            raw.to_string()
-        } else {
-            // Escape embedded `"` and double trailing backslashes so Win32 `CommandLineToArgvW`
-            // does not treat `\"` as an escaped closing quote, and neutralize cmd/PowerShell
-            // expansion characters (`%`, `!`, `$`, `` ` ``).
-            let mut out = String::with_capacity(raw.len() + 2);
-            out.push('"');
-            let mut pending_bs = 0usize;
-            for ch in raw.chars() {
-                if ch == '\\' {
-                    pending_bs += 1;
-                    continue;
-                }
-                if ch == '"' {
-                    for _ in 0..(pending_bs * 2 + 1) {
-                        out.push('\\');
-                    }
-                    out.push('"');
-                    pending_bs = 0;
-                    continue;
-                }
-                for _ in 0..pending_bs {
-                    out.push('\\');
-                }
-                pending_bs = 0;
-                match ch {
-                    '%' | '!' | '$' | '`' | '\r' | '\n' | '\0' => out.push('_'),
-                    other => out.push(other),
-                }
-            }
-            for _ in 0..(pending_bs * 2) {
-                out.push('\\');
-            }
-            out.push('"');
-            out
-        }
+        shell_quote_windows(raw)
     }
     #[cfg(not(windows))]
     {
@@ -221,5 +211,16 @@ mod tests {
         assert!(dash_cmd.contains("--profile=-local"), "{dash_cmd}");
         assert!(dash_cmd.contains("--chats-dir=-chats"), "{dash_cmd}");
         assert!(dash_cmd.ends_with("-- -ws"), "{dash_cmd}");
+
+        // Windows quoting must neutralize embedded `"` instead of emitting `\"` (which breaks out in cmd.exe/PowerShell).
+        for evil in [r#"foo"&calc.exe&""#, r#"foo";calc.exe;""#] {
+            let quoted = shell_quote_windows(evil);
+            assert!(quoted.starts_with('"') && quoted.ends_with('"'), "{quoted}");
+            assert!(
+                !quoted[1..quoted.len() - 1].contains('"'),
+                "embedded quote must be neutralized in Windows shell_quote: {quoted}"
+            );
+        }
+        assert_eq!(shell_quote_windows(r"C:\my dir\"), r#""C:\my dir\\""#);
     }
 }

@@ -580,4 +580,24 @@ fn foreign_unc_paths_are_rejected_while_same_unc_share_is_allowed() {
     let unc_root = Path::new(r"\\wsl.localhost\Ubuntu\repo");
     assert!(!is_foreign_unc_path(Path::new(r"\\wsl.localhost\Ubuntu\repo\src\lib.rs"), unc_root));
     assert!(is_foreign_unc_path(Path::new(r"\\evil.host\share\src\lib.rs"), unc_root));
+
+    // Forward-slash UNC paths and local verbatim drive paths (`\\?\C:\...`).
+    assert!(is_foreign_unc_path(Path::new("//evil.host/share/a.rs"), local_root));
+    assert!(is_foreign_unc_path(Path::new("//?/UNC/evil.host/share/a.rs"), unc_root));
+    assert!(!is_foreign_unc_path(Path::new("//wsl.localhost/Ubuntu/repo/a.rs"), unc_root));
+    assert_eq!(unc_server_share(Path::new(r"\\?\C:\Users\dev\repo\a.rs")), None);
+    assert!(!is_foreign_unc_path(
+        Path::new(r"\\?\C:\Users\dev\repo\a.rs"),
+        Path::new(r"C:\Users\dev\repo")
+    ));
+
+    // Overlapping whole-word symbol matches must not be skipped.
+    assert_eq!(
+        resolve_symbol_position("xfoo.foo.foo\n", Some(1), None, Some("foo.foo")).unwrap(),
+        (1, 6)
+    );
+    assert_eq!(
+        resolve_symbol_position("🚀xfoo.foo.foo\n", Some(1), None, Some("foo.foo")).unwrap(),
+        (1, 8)
+    );
 }

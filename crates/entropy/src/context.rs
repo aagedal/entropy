@@ -1492,14 +1492,23 @@ pub fn plan_compaction(
     // If the token budget wanted to keep nearly everything (e.g. emergency compaction on a
     // tight window or manual `/compact`), fall back to keeping `min_keep` safe trailing messages.
     if split <= start + 1 {
-        let mut fallback_split = total.saturating_sub(min_keep);
+        let initial_fallback = total.saturating_sub(min_keep);
+        let mut fallback_split = initial_fallback;
         while fallback_split > start
             && chat.messages[fallback_split]["role"].as_str() == Some("tool")
         {
             fallback_split -= 1;
         }
         if fallback_split <= start + 1 {
-            return None;
+            let mut fwd = initial_fallback;
+            while fwd < total && chat.messages[fwd]["role"].as_str() == Some("tool") {
+                fwd += 1;
+            }
+            if fwd > start + 1 && fwd < total {
+                fallback_split = fwd;
+            } else {
+                return None;
+            }
         }
         split = fallback_split;
     }
@@ -1554,7 +1563,8 @@ pub fn compaction_split_index(chat: &Chat, keep_recent_messages: usize) -> Optio
     if active_len <= keep.saturating_add(2) {
         return None;
     }
-    let mut split = chat.messages.len().saturating_sub(keep);
+    let initial_split = chat.messages.len().saturating_sub(keep);
+    let mut split = initial_split;
     // Never start the retained tail on a `tool` message (which would orphan its `tool_call_id`).
     while split > start
         && split < chat.messages.len()
@@ -1563,7 +1573,15 @@ pub fn compaction_split_index(chat: &Chat, keep_recent_messages: usize) -> Optio
         split -= 1;
     }
     if split <= start + 1 || split >= chat.messages.len() {
-        return None;
+        let mut fwd = initial_split;
+        while fwd < chat.messages.len() && chat.messages[fwd]["role"].as_str() == Some("tool") {
+            fwd += 1;
+        }
+        if fwd > start + 1 && fwd < chat.messages.len() {
+            split = fwd;
+        } else {
+            return None;
+        }
     }
     Some(split)
 }
@@ -2481,5 +2499,31 @@ pub const ETA_VALUE: usize = 7007;
         let pruned = emergency_prune_tool_outputs(&mut msgs, &mut state);
         assert_eq!(pruned, 0, "emergency prune must not inflate output into a longer stub");
         assert_eq!(msgs[2]["content"].as_str().unwrap(), short_output);
+    }
+
+    #[test]
+    fn compaction_fallback_advances_past_leading_tool_batch() {
+        let mut chat = Chat::new("p1");
+        chat.messages.push(json!({"role": "user", "content": "start"}));
+        let calls: Vec<Value> = (1..=6)
+            .map(|i| {
+                json!({
+                    "id": format!("c{i}"),
+                    "type": "function",
+                    "function": {"name": "read", "arguments": "{}"}
+                })
+            })
+            .collect();
+        chat.messages.push(json!({"role": "assistant", "content": "", "tool_calls": calls}));
+        for i in 1..=6 {
+            chat.messages
+                .push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "ok"}));
+        }
+        chat.messages.push(json!({"role": "assistant", "content": "summary"}));
+        chat.messages.push(json!({"role": "user", "content": "next"}));
+
+        let plan = plan_compaction(&chat, 20_000, 6).expect("fallback must advance past tool batch");
+        assert_eq!(plan.split_index, 8);
+        assert_eq!(compaction_split_index(&chat, 6), Some(8));
     }
 }

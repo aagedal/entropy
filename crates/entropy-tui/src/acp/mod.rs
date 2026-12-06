@@ -169,13 +169,20 @@ pub(super) enum InternalEvent {
 }
 
 pub(super) type CancelledResultHook = Box<dyn FnOnce(Value) + Send>;
+pub(super) type SharedCancelledResultHook = Arc<Mutex<Option<CancelledResultHook>>>;
+
+pub(super) fn invoke_cancelled_result_hook(hook: &SharedCancelledResultHook, val: Value) {
+    if let Some(cb) = hook.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        cb(val);
+    }
+}
 
 pub(super) struct PendingClientRequest {
     pub(super) session_id: String,
     pub(super) tx: Option<oneshot::Sender<Result<Value, Value>>>,
     /// Optional cleanup hook invoked when a cancelled in-flight request later receives a
     /// successful host response (e.g. killing a leaked terminal from `terminal/create`).
-    pub(super) on_cancelled_result: Option<CancelledResultHook>,
+    pub(super) on_cancelled_result: Option<SharedCancelledResultHook>,
     pub(super) created_at: std::time::Instant,
 }
 
@@ -352,17 +359,20 @@ where
                                     } else {
                                         let val = msg.get("result").cloned().unwrap_or(Value::Null);
                                         if let Err(Ok(dropped_val)) = tx.send(Ok(val))
-                                            && let Some(cleanup) = pending.on_cancelled_result
+                                            && let Some(ref cleanup) = pending.on_cancelled_result
                                         {
                                             // Caller dropped its receiver before the response arrived:
                                             // run the cancelled-result cleanup hook so host resources don't leak.
-                                            cleanup(dropped_val);
+                                            invoke_cancelled_result_hook(cleanup, dropped_val);
                                         }
                                     }
                                 } else if err_val.is_none()
-                                    && let Some(cleanup) = pending.on_cancelled_result
+                                    && let Some(ref cleanup) = pending.on_cancelled_result
                                 {
-                                    cleanup(msg.get("result").cloned().unwrap_or(Value::Null));
+                                    invoke_cancelled_result_hook(
+                                        cleanup,
+                                        msg.get("result").cloned().unwrap_or(Value::Null),
+                                    );
                                 }
                             }
                             continue;

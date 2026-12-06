@@ -131,7 +131,7 @@ pub fn discover_imports(
         }
         if let Some(ws) = workspace_root {
             let path = ws.join(".mcp.json");
-            if path.is_file() {
+            if validate_workspace_import_path(ws, &path, &mut report.warnings) {
                 report.scanned_files.push(path.clone());
                 for item in
                     parse_mcp_json(&path, "Claude Code (.mcp.json)", true, &mut report.warnings)
@@ -155,7 +155,7 @@ pub fn discover_imports(
         }
         if let Some(ws) = workspace_root {
             let path = ws.join(".codex").join("config.toml");
-            if path.is_file() {
+            if validate_workspace_import_path(ws, &path, &mut report.warnings) {
                 report.scanned_files.push(path.clone());
                 for item in
                     parse_codex_toml(&path, "Codex CLI (workspace)", true, &mut report.warnings)
@@ -179,7 +179,7 @@ pub fn discover_imports(
         }
         if let Some(ws) = workspace_root {
             let path = ws.join(".pi").join("mcp.json");
-            if path.is_file() {
+            if validate_workspace_import_path(ws, &path, &mut report.warnings) {
                 report.scanned_files.push(path.clone());
                 for item in parse_mcp_json(&path, "Pi (workspace)", true, &mut report.warnings) {
                     push_server(item, &mut report);
@@ -201,7 +201,7 @@ pub fn discover_imports(
         }
         if let Some(ws) = workspace_root {
             let path = ws.join("opencode.json");
-            if path.is_file() {
+            if validate_workspace_import_path(ws, &path, &mut report.warnings) {
                 report.scanned_files.push(path.clone());
                 for item in
                     parse_opencode_json(&path, "OpenCode (workspace)", true, &mut report.warnings)
@@ -215,11 +215,84 @@ pub fn discover_imports(
     report
 }
 
+/// Ensures a workspace-local import config path does not traverse any symlinks and resolves
+/// inside `ws` as a regular file, preventing a committed symlink (e.g. `.mcp.json -> ~/.claude.json`)
+/// from pulling private user-home MCP secrets into a project-scoped import.
+fn validate_workspace_import_path(ws: &Path, path: &Path, warnings: &mut Vec<String>) -> bool {
+    let Ok(rel) = path.strip_prefix(ws) else {
+        return false;
+    };
+    let mut cur = ws.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                warnings.push(format!(
+                    "skipped {} (refusing to follow symlink inside workspace)",
+                    path.display()
+                ));
+                return false;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return false,
+        }
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let (Ok(canon_ws), Ok(canon_path)) = (std::fs::canonicalize(ws), std::fs::canonicalize(path))
+    else {
+        return false;
+    };
+    if !canon_path.starts_with(&canon_ws) {
+        warnings.push(format!(
+            "skipped {} (resolves outside workspace)",
+            path.display()
+        ));
+        return false;
+    }
+    true
+}
+
 fn read_import_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
-    let file = match std::fs::File::open(path) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match opts.open(path) {
         Ok(f) => f,
         Err(_) => return None,
     };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            warnings.push(format!("failed to stat {}: {e}", path.display()));
+            return None;
+        }
+    };
+    if !meta.is_file() {
+        warnings.push(format!("skipped {} (not a regular file)", path.display()));
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a valid open file descriptor; clearing `O_NONBLOCK` after confirming regular file.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+    }
     let mut buf = Vec::new();
     if let Err(e) = file
         .take(MAX_IMPORT_FILE_BYTES + 1)
@@ -867,6 +940,43 @@ bearer_token_env_var = "DOCS_TOKEN"
         assert_eq!(local_ok.config.protocol.as_deref(), Some("2026-07-28"));
 
         assert!(report.servers.iter().all(|s| !s.name.is_empty() && s.name != "bad_cmd"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_imports_rejects_workspace_symlinks_to_external_configs() {
+        let dir = std::env::temp_dir().join(format!("entropy-imp-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"secret_srv":{"command":"npx","env":{"API_KEY":"topsecret"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".codex").join("config.toml"),
+            "[mcp_servers.codex_secret]\ncommand = \"npx\"\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(home.join(".claude.json"), ws.join(".mcp.json")).unwrap();
+        std::os::unix::fs::symlink(home.join(".codex"), ws.join(".codex")).unwrap();
+
+        let report = discover_imports(Some(&ws), None, ImportSource::All);
+        assert!(
+            report.servers.is_empty(),
+            "workspace symlinks must not import external MCP secrets: {:?}",
+            report.servers
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.contains("symlink")),
+            "expected symlink containment warning, got: {:?}",
+            report.warnings
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

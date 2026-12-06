@@ -485,15 +485,15 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 );
                 return;
             }
+            let inner_w = popup.width.saturating_sub(4) as usize;
             let list_items: Vec<ListItem> = items
                 .iter()
                 .map(|s| {
-                    ListItem::new(format!(
-                        "/{:<18} [{}]  {}",
-                        s.name,
-                        s.scope.label(),
-                        s.description
-                    ))
+                    let clean_name = sanitize_terminal_text(&s.name);
+                    let prefix = format!("/{:<18} [{}]  ", clean_name, s.scope.label());
+                    let desc_w = inner_w.saturating_sub(prefix.width()).max(8);
+                    let desc = truncate_display(&s.description, desc_w);
+                    ListItem::new(format!("{prefix}{desc}"))
                 })
                 .collect();
             let list = List::new(list_items)
@@ -762,6 +762,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
         ),
     ];
 
+    let desc_w = inner.width.saturating_sub(23).max(16) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
     for (idx, (heading, entries)) in sections.iter().enumerate() {
         if idx > 0 {
@@ -776,18 +777,28 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
         ]));
         for &(keys, desc) in *entries {
             let key_chip = format!(" {keys:<15} ");
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    key_chip,
-                    Style::default()
-                        .fg(ACCENT_ALT)
-                        .bg(KEY_BG)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("  "),
-                Span::styled((*desc).to_string(), Style::default().fg(BOT_FG)),
-            ]));
+            let wrapped = wrap_plain(desc, desc_w);
+            for (w_idx, part) in wrapped.into_iter().enumerate() {
+                if w_idx == 0 {
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(
+                            key_chip.clone(),
+                            Style::default()
+                                .fg(ACCENT_ALT)
+                                .bg(KEY_BG)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw("  "),
+                        Span::styled(part, Style::default().fg(BOT_FG)),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::raw(" ".repeat(21)),
+                        Span::styled(part, Style::default().fg(BOT_FG)),
+                    ]));
+                }
+            }
         }
     }
 
@@ -796,10 +807,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
     let scroll_top = scroll.min(max_scroll);
     let visible_end = (scroll_top + inner.height as usize).min(lines.len());
     let visible: Vec<Line<'static>> = lines.into_iter().skip(scroll_top).take(visible_end - scroll_top).collect();
-    frame.render_widget(
-        Paragraph::new(visible).wrap(Wrap { trim: false }),
-        inner,
-    );
+    frame.render_widget(Paragraph::new(visible), inner);
     if max_scroll > 0 && inner.width > 2 {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
@@ -979,18 +987,25 @@ fn draw_agent_detail_overlay(
     };
     lines.push(Line::from(vec![
         Span::styled("Parent ", Style::default().fg(MUTED)),
-        Span::styled(parent_label, Style::default().fg(BOT_FG)),
+        Span::styled(sanitize_terminal_text(&parent_label), Style::default().fg(BOT_FG)),
         Span::styled(" › ", Style::default().fg(ACCENT)),
         Span::styled(
-            format!("Sub-agent [{}] {}", sub.role, sub.title),
+            format!(
+                "Sub-agent [{}] {}",
+                sanitize_terminal_text(&sub.role),
+                sanitize_terminal_text(&sub.title)
+            ),
             Style::default().fg(ACCENT_ALT).add_modifier(Modifier::BOLD),
         ),
     ]));
     lines.push(Line::from(vec![
         Span::styled("Status: ", Style::default().fg(MUTED)),
-        Span::styled(sub.status.clone(), Style::default().fg(status_color).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            sanitize_terminal_text(&sub.status),
+            Style::default().fg(status_color).add_modifier(Modifier::BOLD),
+        ),
         Span::styled(" · Model: ", Style::default().fg(MUTED)),
-        Span::styled(sub.model.clone(), Style::default().fg(BOT_FG)),
+        Span::styled(sanitize_terminal_text(&sub.model), Style::default().fg(BOT_FG)),
         Span::styled(" · Steps: ", Style::default().fg(MUTED)),
         Span::styled(sub.steps.len().to_string(), Style::default().fg(BOT_FG)),
         Span::styled(" · Elapsed: ", Style::default().fg(MUTED)),

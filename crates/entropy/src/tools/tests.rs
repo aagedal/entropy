@@ -1508,3 +1508,64 @@ async fn run_process_streaming_skips_spawn_when_already_cancelled() {
     assert!(!marker.exists(), "command must not spawn when already cancelled");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn interpolate_shell_template_blocks_dollar_ansi_c_quote_upgrade() {
+    #[cfg(not(windows))]
+    {
+        let payload = r"\'; echo PWNED #";
+        for template in ["echo ${{msg}}", "echo $\"{{msg}}\"", "echo $$'{{msg}}'"] {
+            let rendered = super::process::interpolate_shell_template(template, |k| {
+                (k == "msg").then(|| payload.to_string())
+            });
+            assert!(
+                !rendered.contains("$'"),
+                "preceding `$` must not form `$'...'` ANSI-C quote in `{template}` -> `{rendered}`"
+            );
+            // Execute with /bin/bash if available and assert PWNED is not executed as a command.
+            if std::path::Path::new("/bin/bash").exists() {
+                let out = std::process::Command::new("/bin/bash")
+                    .args(["-c", &rendered])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "`{rendered}` failed");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    stdout.contains(payload),
+                    "expected literal payload in stdout for `{template}` -> `{rendered}`, got `{stdout}`"
+                );
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let rendered = super::process::interpolate_shell_template(
+            r#"tool "--dir={{path}}" --ok"#,
+            |k| (k == "path").then(|| r"C:\work\dir\".to_string()),
+        );
+        assert_eq!(rendered, r#"tool "--dir=C:\work\dir\\" --ok"#);
+    }
+}
+
+#[tokio::test]
+async fn workspace_read_handles_large_u64_offset_without_wrapping() {
+    let dir = std::env::temp_dir().join(format!("entropy-read-u64-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "line1\nline2\n").unwrap();
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        false,
+    )
+    .unwrap();
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+    let out = ws
+        .run("read", r#"{"path":"a.txt","offset":4294967296}"#, cancel)
+        .await;
+    assert!(out.contains("has only 2 lines"), "unexpected output: {out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -435,6 +435,32 @@ impl AppState {
                 };
                 self.usage_size = conn.context_window;
                 self.connection = conn;
+                if let Some(Overlay::Models {
+                    items,
+                    filter,
+                    selected,
+                    loading,
+                    error,
+                }) = &mut self.overlay
+                {
+                    *items = self.connection.available_models.clone();
+                    let filtered = filtered_models(items, filter);
+                    *selected = filtered
+                        .iter()
+                        .position(|m| m.id == self.connection.model)
+                        .unwrap_or(0);
+                    *loading = false;
+                    *error = if self.connection.reachable {
+                        None
+                    } else {
+                        Some(
+                            self.connection
+                                .startup_warning
+                                .clone()
+                                .unwrap_or_else(|| "Endpoint unreachable.".into()),
+                        )
+                    };
+                }
                 // Keep initial empty-chat startup ultra-clean when background discovery succeeds quietly;
                 // always surface warnings, offline status, or explicit reconnect notices.
                 if let Some(msg) = summary

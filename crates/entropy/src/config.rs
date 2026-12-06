@@ -1219,6 +1219,15 @@ impl EntropyConfig {
                 ));
             }
         }
+        if let Some(secs) = self.post_edit_check_timeout_secs {
+            if (1..=120).contains(&secs) {
+                safe.post_edit_check_timeout_secs = Some(secs);
+            } else {
+                sensitive.push(format!(
+                    "post_edit_check_timeout_secs = {secs} (outside safe 1..=120s range)"
+                ));
+            }
+        }
 
         // Disabling `cache_warming` / `persistent_shell` is safe; enabling them requires trust.
         match self.cache_warming {
@@ -1969,6 +1978,14 @@ impl EntropyConfig {
             out.wire = Some(wire);
         }
         if let Some(url) = self.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if out.wire.is_none() {
+                let from_path = WireProtocol::from_endpoint_url(url);
+                if from_path != WireProtocol::OpenAiCompletions {
+                    out.wire = Some(from_path);
+                } else if let Some(preset) = find_provider_by_url(url) {
+                    out.wire = Some(preset.wire);
+                }
+            }
             out.base_url = Some(normalize_base_url(url));
         }
         if let Some(env_name) = self.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2830,6 +2847,59 @@ command = "id"
         );
         assert!(loaded.project.is_none());
         assert_ne!(loaded.config.model.as_deref(), Some("leaked-model"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_endpoint_infers_wire_from_top_level_base_url_before_normalizing() {
+        let cfg = EntropyConfig {
+            base_url: Some("https://proxy.example.com/v1/messages".into()),
+            ..Default::default()
+        };
+        let resolved = cfg.resolve_endpoint(None, None);
+        assert_eq!(resolved.wire, Some(WireProtocol::AnthropicMessages));
+        assert_eq!(
+            resolved.base_url.as_deref(),
+            Some("https://proxy.example.com/v1")
+        );
+
+        let cfg_resp = EntropyConfig {
+            base_url: Some("https://proxy.example.com/v1/responses".into()),
+            ..Default::default()
+        };
+        let resolved_resp = cfg_resp.resolve_endpoint(None, None);
+        assert_eq!(resolved_resp.wire, Some(WireProtocol::OpenAiResponses));
+        assert_eq!(
+            resolved_resp.base_url.as_deref(),
+            Some("https://proxy.example.com/v1")
+        );
+    }
+
+    #[test]
+    fn split_safe_and_sensitive_handles_post_edit_check_timeout_secs() {
+        let base = std::env::temp_dir().join(format!("entropy-cfg-pect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".entropy")).unwrap();
+        std::fs::write(
+            repo.join(".entropy").join("config.toml"),
+            "post_edit_check_timeout_secs = 45\n",
+        )
+        .unwrap();
+
+        let loaded = EntropyConfig::load_from_paths(None, Some(&repo), None, false);
+        assert!(matches!(loaded.trust, WorkspaceTrustStatus::SafeOnly));
+        assert_eq!(loaded.config.post_edit_check_timeout_secs, Some(45));
+
+        std::fs::write(
+            repo.join(".entropy").join("config.toml"),
+            "post_edit_check_timeout_secs = 9999\n",
+        )
+        .unwrap();
+        let loaded_oob = EntropyConfig::load_from_paths(None, Some(&repo), None, false);
+        assert!(matches!(loaded_oob.trust, WorkspaceTrustStatus::Untrusted { .. }));
+        assert_eq!(loaded_oob.config.post_edit_check_timeout_secs, None);
 
         let _ = std::fs::remove_dir_all(&base);
     }

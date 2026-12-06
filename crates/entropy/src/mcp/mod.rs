@@ -843,7 +843,6 @@ impl HttpMcpClient {
                 if !self.stateless.load(Ordering::SeqCst)
                     && self.needs_reinit.load(Ordering::SeqCst)
                 {
-                    *self.session_id.lock().await = None;
                     self.initialize().await?;
                 }
             }
@@ -880,7 +879,6 @@ impl HttpMcpClient {
                     let current_sid = self.session_id.lock().await.clone();
                     if current_sid == sent_sid {
                         self.needs_reinit.store(true, Ordering::SeqCst);
-                        *self.session_id.lock().await = None;
                         self.initialize().await?;
                     }
                 }
@@ -892,6 +890,7 @@ impl HttpMcpClient {
     async fn build_post(
         &self,
         payload: &Value,
+        include_session_id: bool,
         force_refresh_auth: bool,
         failed_token: Option<&str>,
     ) -> anyhow::Result<(reqwest::RequestBuilder, Option<String>, Option<String>)> {
@@ -904,7 +903,7 @@ impl HttpMcpClient {
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", proto)
             .json(payload);
-        let sid = if self.stateless.load(Ordering::SeqCst) {
+        let sid = if !include_session_id || self.stateless.load(Ordering::SeqCst) {
             None
         } else {
             self.session_id.lock().await.clone()
@@ -939,7 +938,7 @@ impl HttpMcpClient {
             "method": method,
             "params": params
         });
-        let (req, sent_sid, _) = self.build_post(&payload, false, None).await?;
+        let (req, sent_sid, _) = self.build_post(&payload, true, false, None).await?;
         let resp = req.send().await?;
         if resp.status().is_success()
             && !self.stateless.load(Ordering::SeqCst)
@@ -969,7 +968,7 @@ impl HttpMcpClient {
             "params": params
         });
         let (req, sent_sid, sent_token) = self
-            .build_post(&payload, force_refresh_auth, failed_token)
+            .build_post(&payload, !is_init, force_refresh_auth, failed_token)
             .await
             .map_err(HttpMcpError::Other)?;
         let resp = req
@@ -1054,6 +1053,8 @@ impl HttpMcpClient {
             if is_init || *guard == sent_sid {
                 *guard = Some(sid);
             }
+        } else if is_init {
+            *self.session_id.lock().await = None;
         }
 
         let content_type = resp

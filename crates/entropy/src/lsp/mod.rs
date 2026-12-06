@@ -936,15 +936,7 @@ impl LspManager {
                 self.unavailable.lock().await.remove(server_name);
                 {
                     let mut hist = self.spawn_history.lock().await;
-                    let crashes = hist
-                        .get(server_name)
-                        .map_or(0, |(prev, c)| {
-                            if now.saturating_duration_since(*prev) < LSP_RAPID_CRASH_WINDOW * 2 {
-                                *c
-                            } else {
-                                0
-                            }
-                        });
+                    let crashes = hist.get(server_name).map_or(0, |(_, c)| *c);
                     hist.insert(server_name.to_string(), (now, crashes));
                 }
                 self.clients
@@ -1302,13 +1294,27 @@ fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
-/// Returns `(server, share)` (lowercased) when `path` is a Windows UNC path (`\\server\share...`
-/// or `\\?\UNC\server\share...`).
+/// Returns `(server, share)` (lowercased) when `path` is a Windows UNC path (`\\server\share...`,
+/// `//server/share...`, `\\?\UNC\server\share...`, `\\.\UNC\server\share...`, or their forward-slash
+/// equivalents), while returning `None` for local verbatim/device paths like `\\?\C:\...`.
 fn unc_server_share(path: &Path) -> Option<(String, String)> {
     let raw = path.to_string_lossy();
-    let rest = raw
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| raw.strip_prefix(r"\\"))?;
+    let lower_prefix: String = raw.chars().take(8).map(|c| c.to_ascii_lowercase()).collect();
+    let rest = if lower_prefix.starts_with(r"\\?\unc\")
+        || lower_prefix.starts_with(r"\\.\unc\")
+        || lower_prefix.starts_with("//?/unc/")
+        || lower_prefix.starts_with("//./unc/")
+    {
+        &raw[8..]
+    } else if raw.starts_with(r"\\?\")
+        || raw.starts_with(r"\\.\")
+        || raw.starts_with("//?/")
+        || raw.starts_with("//./")
+    {
+        return None;
+    } else {
+        raw.strip_prefix(r"\\").or_else(|| raw.strip_prefix("//"))?
+    };
     let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
     let server = parts.next()?.to_ascii_lowercase();
     let share = parts.next()?.to_ascii_lowercase();
@@ -1498,7 +1504,8 @@ pub fn format_lsp_locations(
                         workspace_root.join(p)
                     }
                 };
-                if let Ok(canon) = std::fs::canonicalize(&candidate)
+                if !is_foreign_unc_path(&candidate, &canon_root)
+                    && let Ok(canon) = std::fs::canonicalize(&candidate)
                     && canon.starts_with(&canon_root)
                     && std::fs::metadata(&canon)
                         .is_ok_and(|m| m.is_file() && m.len() <= MAX_LOCATION_PREVIEW_FILE_BYTES)
@@ -1642,7 +1649,11 @@ fn find_symbol_utf16_col_mode(line_text: &str, symbol: &str, whole_word_only: bo
         if left_ok && right_ok {
             return Some(line_text[..abs].encode_utf16().count() as u32 + 1);
         }
-        start = abs + symbol.len().max(1);
+        let step = line_text[abs..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        start = abs + step;
     }
     None
 }

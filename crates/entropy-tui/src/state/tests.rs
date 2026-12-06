@@ -1322,3 +1322,141 @@ fn approval_prefix_noop_on_blocked_commands_and_scoped_subagent_key_and_composer
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn trust_plan_mode_rewind_models_memory_and_provider_target_hardening() {
+    let mut state = test_state();
+
+    // 1. Approving workspace trust mid-session must not downgrade interactive `/sandbox` or `/approvals`
+    //    back to global `config.toml` defaults when project config does not specify them.
+    let global_cfg = EntropyConfig {
+        sandbox: Some("off".into()),
+        approvals: Some("commands".into()),
+        ..Default::default()
+    };
+    let mut proj_cfg = EntropyConfig::default();
+    proj_cfg.mcp.insert(
+        "test".into(),
+        entropy::McpServerConfig {
+            url: Some("https://example.com/mcp".into()),
+            ..Default::default()
+        },
+    );
+    state.sandbox = entropy::SandboxMode::Workspace;
+    state.approvals = ApprovalPolicy::Everything;
+    state.pending_trust = Some(Box::new(PendingWorkspaceTrust {
+        config_path: state.workspace_root.join(".entropy/config.toml"),
+        config_sha256: "abc".into(),
+        global_config: global_cfg,
+        project_config: proj_cfg,
+        cli_overrides: CliConfigOverrides::default(),
+        sensitive_items: vec!["mcp.test".into()],
+        changed_since_trusted: false,
+    }));
+    state.approve_workspace_trust_with_store(false, None);
+    assert_eq!(state.sandbox, entropy::SandboxMode::Workspace);
+    assert_eq!(state.approvals, ApprovalPolicy::Everything);
+
+    // 2. `toggle_plan_mode` returns `McpReconnect` when `edits` toggles under `--no-bash`.
+    state.capabilities = WorkspaceCapabilities {
+        edits: true,
+        bash: false,
+        subagents: true,
+    };
+    state.build_capabilities = state.capabilities;
+    state.plan_mode = false;
+    assert!(matches!(state.toggle_plan_mode(), CommandAction::McpReconnect));
+    assert!(matches!(state.toggle_plan_mode(), CommandAction::McpReconnect));
+
+    // 3. `rewind_to_turn(..., in_place: false, ...)` refuses to fork while `busy == true`.
+    state.chat.messages.push(serde_json::json!({"role": "user", "content": "turn 1"}));
+    state.chat.messages.push(serde_json::json!({"role": "assistant", "content": "ok"}));
+    let orig_chat_id = state.chat.id.clone();
+    state.busy = true;
+    assert!(!state.rewind_to_turn(0, false, false));
+    assert_eq!(state.chat.id, orig_chat_id);
+    state.busy = false;
+
+    // 4. `TuiEvent::Connected` updates an open `Overlay::Models` instead of stranding it in `loading = true`.
+    state.connect_seq = 1;
+    state.overlay = Some(Overlay::Models {
+        items: vec![],
+        filter: String::new(),
+        selected: 0,
+        loading: true,
+        error: None,
+    });
+    let stale_models_seq = state.models_seq;
+    let mut conn = state.connection.clone();
+    conn.reachable = true;
+    conn.model = "m2".into();
+    conn.available_models = vec![
+        entropy::ModelInfo {
+            id: "m1".into(),
+            context_window: Some(32_000),
+            load_status: None,
+        },
+        entropy::ModelInfo {
+            id: "m2".into(),
+            context_window: Some(64_000),
+            load_status: None,
+        },
+    ];
+    state.apply_event(TuiEvent::Connected { seq: 1, connection: conn });
+    // Stale ModelsLoaded must be ignored without reverting the updated overlay.
+    state.apply_event(TuiEvent::ModelsLoaded {
+        seq: stale_models_seq,
+        result: Err("stale".into()),
+    });
+    if let Some(Overlay::Models { items, selected, loading, error, .. }) = state.overlay.as_ref() {
+        assert!(!*loading);
+        assert_eq!(items.len(), 2);
+        assert_eq!(*selected, 1);
+        assert!(error.is_none());
+    } else {
+        panic!("expected Overlay::Models");
+    }
+
+    // 5. `/memory show` reports UTF-8 character count (not byte count).
+    let mem_dir = state.workspace_root.join(".entropy");
+    std::fs::create_dir_all(&mem_dir).unwrap();
+    std::fs::write(mem_dir.join("MEMORY.md"), "あ".repeat(1500)).unwrap();
+    state.notices.clear();
+    let _ = state.handle_slash_command("/memory show");
+    let mem_notice = &state.notices.last().unwrap().text;
+    assert!(
+        mem_notice.contains("1500 / 3000 chars"),
+        "expected char count 1500 / 3000 chars, got: {mem_notice}"
+    );
+
+    // 6. `ProviderOption` distinguishes `[profiles.local]` from built-in AutoLocal.
+    state.config.profiles.insert(
+        "local".into(),
+        entropy::ProfileConfig {
+            base_url: Some("http://127.0.0.1:9999/v1".into()),
+            ..Default::default()
+        },
+    );
+    let opts = state.provider_options();
+    let auto_opt = opts.iter().find(|o| o.kind == ProviderTarget::AutoLocal).unwrap();
+    let prof_opt = opts
+        .iter()
+        .find(|o| o.kind == ProviderTarget::Profile("local".into()))
+        .unwrap();
+    let auto_spec = crate::connect::ConnectionSpec::from_provider_target(&state.config, &auto_opt.kind);
+    let prof_spec = crate::connect::ConnectionSpec::from_provider_target(&state.config, &prof_opt.kind);
+    assert!(auto_spec.url.is_none() && auto_spec.profile.is_none());
+    assert_eq!(prof_spec.profile.as_deref(), Some("local"));
+
+    // 7. `format_plain_transcript` strips ANSI/OSC escape sequences (preventing raw scrollback injection).
+    state.chat.messages.push(serde_json::json!({
+        "role": "tool",
+        "tool_call_id": "t1",
+        "content": "\x1b]52;c;cHduZWQ=\x07line1\n\x1b[31mline2\x1b[0m"
+    }));
+    let plain = crate::ui::format_plain_transcript(&state);
+    assert!(!plain.contains('\x1b') && !plain.contains('\x07'), "{plain:?}");
+    assert!(plain.contains("line1\nline2"), "{plain:?}");
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

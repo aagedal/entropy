@@ -226,17 +226,31 @@ fn replace_one(
         Some(Ok((updated, count, MatchStrategy::Exact)))
     };
 
-    // 1a. Try verbatim exact match before EOL normalization so mixed-EOL files and intentional
-    // CRLF<->LF conversions succeed without corrupting line endings.
-    if let Some(res) = try_exact(old, new) {
-        return res;
-    }
-
-    // 1b. Normalize CRLF/LF using the file's majority line ending, then retry exact match.
     let crlf_lines = text.matches("\r\n").count();
     let total_lf = text.bytes().filter(|&b| b == b'\n').count();
     let lf_only_lines = total_lf.saturating_sub(crlf_lines);
     let file_uses_crlf = crlf_lines > lf_only_lines;
+
+    // 1a. Try verbatim exact match before EOL normalization so mixed-EOL files and intentional
+    // CRLF<->LF conversions succeed without corrupting line endings. When inserting multi-line
+    // LF text in place of a single-line target inside a pure-CRLF file, normalize the inserted
+    // newlines to CRLF so the edit doesn't silently turn a CRLF file into mixed-EOL.
+    let pure_crlf_single_to_multiline = !old.contains('\n')
+        && !old.contains('\r')
+        && crlf_lines > 0
+        && lf_only_lines == 0
+        && new.contains('\n')
+        && !new.contains("\r\n");
+    let exact_new: std::borrow::Cow<'_, str> = if pure_crlf_single_to_multiline {
+        std::borrow::Cow::Owned(normalize_eol(new, true))
+    } else {
+        std::borrow::Cow::Borrowed(new)
+    };
+    if let Some(res) = try_exact(old, &exact_new) {
+        return res;
+    }
+
+    // 1b. Normalize CRLF/LF using the file's majority line ending, then retry exact match.
     let old_norm = normalize_eol(old, file_uses_crlf);
     let new_norm = normalize_eol(new, file_uses_crlf);
     if old_norm == new_norm {
@@ -1011,5 +1025,23 @@ mod tests {
         let crlf_file = "a\r\nb\r\nc\r\n";
         let conv = apply_edit("f.txt", crlf_file, "a\r\nb", "a\nb", false).unwrap();
         assert_eq!(conv.updated, "a\nb\r\nc\r\n");
+    }
+
+    #[test]
+    fn single_line_to_multiline_exact_edit_preserves_pure_crlf_file() {
+        let crlf = "fn main() {\r\n    let x = 1;\r\n}\r\n";
+        let out = apply_edit(
+            "src/main.rs",
+            crlf,
+            "let x = 1;",
+            "let x = 1;\n    let y = 2;",
+            false,
+        )
+        .unwrap();
+        assert_eq!(out.strategy, MatchStrategy::Exact);
+        assert_eq!(
+            out.updated,
+            "fn main() {\r\n    let x = 1;\r\n    let y = 2;\r\n}\r\n"
+        );
     }
 }

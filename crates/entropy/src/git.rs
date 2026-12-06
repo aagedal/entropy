@@ -266,7 +266,7 @@ impl EphemeralWorktree {
 
         let out = run_cmd(
             "git",
-            &["worktree", "add", "--detach", &path_str, &base_commit],
+            &["worktree", "add", "--detach", "--", &path_str, &base_commit],
             &repo_root,
             Duration::from_secs(30),
         )
@@ -299,7 +299,7 @@ impl EphemeralWorktree {
         };
         let _ = out;
         create_guard.armed = false;
-        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        let canonical = strip_windows_verbatim_prefix(std::fs::canonicalize(&path).unwrap_or(path));
         let workspace_path = if rel_subdir.as_os_str().is_empty() {
             canonical.clone()
         } else {
@@ -413,10 +413,22 @@ impl EphemeralWorktree {
     }
 }
 
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
 fn cleanup_worktree_sync(repo_root: &Path, path: &Path, parent_temp_dir: Option<&Path>) {
-    let path_str = path.to_string_lossy().into_owned();
+    let clean_path = strip_windows_verbatim_prefix(path.to_path_buf());
+    let path_str = clean_path.to_string_lossy().into_owned();
     let removed = std::process::Command::new("git")
-        .args(["worktree", "remove", "--force", &path_str])
+        .args(["worktree", "remove", "--force", "--", &path_str])
         .current_dir(repo_root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
@@ -1665,16 +1677,11 @@ pub async fn apply_patch_file_with_options(
     if !patch_path.is_file() {
         bail!("Patch file not found: {}", patch_path.display());
     }
-    let abs_patch = std::fs::canonicalize(patch_path).unwrap_or_else(|_| patch_path.to_path_buf());
-    let raw_patch = abs_patch.to_string_lossy();
     // Git for Windows (MSYS2) cannot open Rust's `\\?\` verbatim UNC paths returned by `canonicalize()`.
-    let patch_arg = if let Some(rest) = raw_patch.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw_patch.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw_patch.into_owned()
-    };
+    let abs_patch = strip_windows_verbatim_prefix(
+        std::fs::canonicalize(patch_path).unwrap_or_else(|_| patch_path.to_path_buf()),
+    );
+    let patch_arg = abs_patch.to_string_lossy().into_owned();
     let check = run_cmd(
         "git",
         &["apply", "--check", "--", &patch_arg],
@@ -2028,5 +2035,21 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_posix_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\dev\wt")),
+            PathBuf::from(r"C:\Users\dev\wt")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\wt")),
+            PathBuf::from(r"\\server\share\wt")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/tmp/wt")),
+            PathBuf::from("/tmp/wt")
+        );
     }
 }

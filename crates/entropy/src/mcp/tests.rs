@@ -963,3 +963,124 @@ async fn mcp_manager_rejects_malformed_json_arguments_and_www_auth_handles_utf8(
         None
     );
 }
+
+#[tokio::test]
+async fn http_mcp_concurrent_reinit_preserves_session_header_on_inflight_requests() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let init_count = Arc::new(AtomicUsize::new(0));
+    let missing_sid_on_call = Arc::new(AtomicUsize::new(0));
+    let init_count_bg = init_count.clone();
+    let missing_sid_bg = missing_sid_on_call.clone();
+
+    let server = tokio::spawn(async move {
+        // Handle initial initialize + notifications/initialized + tools/list + concurrent expiry/reinit + retries.
+        for _ in 0..16 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let init_count_c = init_count_bg.clone();
+            let missing_sid_c = missing_sid_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else { return };
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (headers, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                let sid = headers.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_string())
+                });
+                let val: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                let method = val["method"].as_str().unwrap_or("");
+                let id = val["id"].clone();
+
+                let resp = if method == "initialize" {
+                    let n = init_count_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n >= 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    }
+                    let new_sid = format!("sid-{n}");
+                    let rbody = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock", "version": "1" }
+                        }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: {new_sid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                        rbody.len()
+                    )
+                } else if method == "notifications/initialized" {
+                    "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if method == "tools/list" {
+                    let rbody = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{ "name": "ping", "description": "ping", "inputSchema": { "type": "object" } }]
+                        }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                        rbody.len()
+                    )
+                } else if method == "tools/call" {
+                    match sid.as_deref() {
+                        None => {
+                            missing_sid_c.fetch_add(1, Ordering::SeqCst);
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nmissing sid".to_string()
+                        }
+                        Some("sid-1") => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired".to_string()
+                        }
+                        Some(_) => {
+                            let rbody = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": "pong" }] }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                                rbody.len()
+                            )
+                        }
+                    }
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let cfg = McpServerConfig {
+        url: Some(format!("http://{addr}/mcp")),
+        ..Default::default()
+    };
+    let client = HttpMcpClient::connect("mock", cfg).await.unwrap();
+    let (r1, r2) = tokio::join!(
+        client.request_with_reinit("tools/call", json!({"name": "ping", "arguments": {}})),
+        client.request_with_reinit("tools/call", json!({"name": "ping", "arguments": {}})),
+    );
+    assert!(r1.is_ok(), "call 1 failed: {r1:?}");
+    assert!(r2.is_ok(), "call 2 failed: {r2:?}");
+    assert_eq!(
+        missing_sid_on_call.load(Ordering::SeqCst),
+        0,
+        "concurrent request must never drop Mcp-Session-Id while re-init is in flight"
+    );
+    server.abort();
+}
