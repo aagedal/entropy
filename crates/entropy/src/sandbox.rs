@@ -899,13 +899,37 @@ pub fn build_macos_seatbelt_profile_with_extras(
     // offline and network-enabled modes so sandboxed commands cannot connect to host
     // SSH/GPG/Docker/tmux sockets. `(remote|local unix-socket ...)` accepts only a single
     // filter expression in Apple Seatbelt SBPL, so wrap the subpaths in `(require-any ...)`.
+    let mut outbound_unix_sock_filters = unix_sock_subpaths.clone();
+    if allow_network {
+        // macOS `getaddrinfo` / `libsystem_dnssd` resolves DNS over `/private/var/run/mDNSResponder`.
+        outbound_unix_sock_filters
+            .push_str("  (path-literal \"/private/var/run/mDNSResponder\")\n");
+    }
     rules.push_str(&format!(
-        "(allow network-outbound (remote unix-socket (require-any\n{unix_sock_subpaths})))\n\
+        "(allow network-outbound (remote unix-socket (require-any\n{outbound_unix_sock_filters})))\n\
          (allow network-inbound (local unix-socket (require-any\n{unix_sock_subpaths})))\n\
          (allow network-bind (local unix-socket (require-any\n{unix_sock_subpaths})))\n"
     ));
 
     rules
+}
+
+/// If `resolv_path` resolves to a regular file under `run_prefix` (outside `/run/systemd/resolve`),
+/// returns its canonical path so Linux `workspace-net` sandboxes can mount/allow just that single
+/// DNS file (e.g. `/run/NetworkManager/resolv.conf`, `/run/resolvconf/resolv.conf`) without
+/// exposing `/run` sockets.
+fn resolved_resolv_conf_under(resolv_path: &Path, run_prefix: &Path) -> Option<PathBuf> {
+    let canon = std::fs::canonicalize(resolv_path).ok()?;
+    let meta = std::fs::metadata(&canon).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let systemd_resolve = run_prefix.join("systemd").join("resolve");
+    if canon.starts_with(run_prefix) && !canon.starts_with(&systemd_resolve) {
+        Some(canon)
+    } else {
+        None
+    }
 }
 
 /// Builds the argument list for Linux Bubblewrap (`bwrap`) confining writes to `workspace_root`.
@@ -986,6 +1010,14 @@ fn build_linux_bwrap_args_with_temp(
         args.push("--ro-bind-try".into());
         args.push("/run/systemd/resolve".into());
         args.push("/run/systemd/resolve".into());
+        if let Some(resolv_target) =
+            resolved_resolv_conf_under(Path::new("/etc/resolv.conf"), Path::new("/run"))
+        {
+            let target_str = resolv_target.display().to_string();
+            args.push("--ro-bind-try".into());
+            args.push(target_str.clone());
+            args.push(target_str);
+        }
     }
 
     // Bind-mount any configured extra writable cache dirs (when existing and non-sensitive).
@@ -1098,6 +1130,11 @@ pub fn build_linux_landlock_policy(
     }
     if allow_network {
         push_unique(&mut read_only_paths, PathBuf::from("/run/systemd/resolve"));
+        if let Some(resolv_target) =
+            resolved_resolv_conf_under(Path::new("/etc/resolv.conf"), Path::new("/run"))
+        {
+            push_unique(&mut read_only_paths, resolv_target);
+        }
     }
 
     // Enumerate non-sensitive top-level entries inside `$HOME` (descending through nested
@@ -2186,6 +2223,78 @@ mod tests {
                 "fd symlink {fd_link} must not be added as a Landlock path_beneath rule"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_seatbelt_allows_mdnsresponder_socket_only_when_network_enabled() {
+        let ws = Path::new("/Users/dev/project");
+        let home = Path::new("/Users/dev");
+        let tmp = Path::new("/var/folders/entropy-sb-dns");
+
+        let offline = build_macos_seatbelt_profile(ws, Some(home), tmp, false);
+        assert!(
+            !offline.contains("/private/var/run/mDNSResponder"),
+            "offline seatbelt profile must not allow mDNSResponder:\n{offline}"
+        );
+
+        let online = build_macos_seatbelt_profile(ws, Some(home), tmp, true);
+        let outbound_section = online
+            .split("(allow network-outbound (remote unix-socket")
+            .nth(1)
+            .and_then(|s| s.split("(allow network-inbound").next())
+            .expect("expected outbound unix-socket section");
+        assert!(
+            outbound_section.contains("(path-literal \"/private/var/run/mDNSResponder\")"),
+            "online seatbelt profile must allow outbound mDNSResponder socket:\n{outbound_section}"
+        );
+        let inbound_section = online
+            .split("(allow network-inbound (local unix-socket")
+            .nth(1)
+            .expect("expected inbound unix-socket section");
+        assert!(
+            !inbound_section.contains("/private/var/run/mDNSResponder"),
+            "mDNSResponder must not be allowed for inbound/bind:\n{inbound_section}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_resolv_conf_under_exposes_non_systemd_run_symlink_file_only() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-sb-resolv-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let run_dir = base.join("run");
+        let nm_dir = run_dir.join("NetworkManager");
+        let systemd_dir = run_dir.join("systemd").join("resolve");
+        let etc_dir = base.join("etc");
+        std::fs::create_dir_all(&nm_dir).unwrap();
+        std::fs::create_dir_all(&systemd_dir).unwrap();
+        std::fs::create_dir_all(&etc_dir).unwrap();
+
+        let nm_resolv = nm_dir.join("resolv.conf");
+        std::fs::write(&nm_resolv, "nameserver 1.1.1.1\n").unwrap();
+        let etc_nm = etc_dir.join("resolv-nm.conf");
+        std::os::unix::fs::symlink(&nm_resolv, &etc_nm).unwrap();
+
+        let canon_run = std::fs::canonicalize(&run_dir).unwrap();
+        let resolved = resolved_resolv_conf_under(&etc_nm, &canon_run);
+        assert_eq!(resolved, Some(std::fs::canonicalize(&nm_resolv).unwrap()));
+
+        // Symlink into systemd/resolve is already covered by the systemd bind and returns None.
+        let sd_resolv = systemd_dir.join("stub-resolv.conf");
+        std::fs::write(&sd_resolv, "nameserver 127.0.0.53\n").unwrap();
+        let etc_sd = etc_dir.join("resolv-sd.conf");
+        std::os::unix::fs::symlink(&sd_resolv, &etc_sd).unwrap();
+        assert_eq!(resolved_resolv_conf_under(&etc_sd, &canon_run), None);
+
+        // Symlink to a directory must NOT be returned.
+        let etc_dir_link = etc_dir.join("resolv-dir.conf");
+        std::os::unix::fs::symlink(&nm_dir, &etc_dir_link).unwrap();
+        assert_eq!(resolved_resolv_conf_under(&etc_dir_link, &canon_run), None);
 
         let _ = std::fs::remove_dir_all(&base);
     }
