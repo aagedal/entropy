@@ -147,30 +147,57 @@ pub fn subagent_inline_output_cap(context_window: u64) -> usize {
 
 const MAX_OFFLOADED_REGISTRY_ENTRIES: usize = 256;
 
+struct OffloadedEntry {
+    scope: Option<PathBuf>,
+    owned_temp: bool,
+}
+
 #[derive(Default)]
 struct OffloadedRegistry {
     order: std::collections::VecDeque<PathBuf>,
-    scopes: std::collections::HashMap<PathBuf, Option<PathBuf>>,
+    entries: std::collections::HashMap<PathBuf, OffloadedEntry>,
 }
 
 impl OffloadedRegistry {
-    fn insert(&mut self, canonical_file: PathBuf, workspace_scope: Option<PathBuf>) {
+    fn insert(&mut self, canonical_file: PathBuf, workspace_scope: Option<PathBuf>, owned_temp: bool) {
+        self.insert_with_limit(
+            canonical_file,
+            workspace_scope,
+            owned_temp,
+            MAX_OFFLOADED_REGISTRY_ENTRIES,
+        );
+    }
+
+    fn insert_with_limit(
+        &mut self,
+        canonical_file: PathBuf,
+        workspace_scope: Option<PathBuf>,
+        owned_temp: bool,
+        limit: usize,
+    ) {
         let canon_scope = workspace_scope.map(|w| std::fs::canonicalize(&w).unwrap_or(w));
-        if self.scopes.insert(canonical_file.clone(), canon_scope).is_none() {
+        let entry = OffloadedEntry {
+            scope: canon_scope,
+            owned_temp,
+        };
+        if self.entries.insert(canonical_file.clone(), entry).is_none() {
             self.order.push_back(canonical_file);
-            while self.order.len() > MAX_OFFLOADED_REGISTRY_ENTRIES {
-                if let Some(evicted) = self.order.pop_front() {
-                    self.scopes.remove(&evicted);
+            while self.order.len() > limit {
+                if let Some(evicted) = self.order.pop_front()
+                    && let Some(removed) = self.entries.remove(&evicted)
+                    && removed.owned_temp
+                {
+                    let _ = std::fs::remove_file(&evicted);
                 }
             }
         }
     }
 
     fn matches(&self, canonical_file: &Path, workspace_scope: Option<&Path>) -> bool {
-        let Some(registered_scope) = self.scopes.get(canonical_file) else {
+        let Some(entry) = self.entries.get(canonical_file) else {
             return false;
         };
-        match (registered_scope, workspace_scope) {
+        match (&entry.scope, workspace_scope) {
             (None, _) | (_, None) => true,
             (Some(reg), Some(ws)) => {
                 let canon_ws = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
@@ -246,7 +273,7 @@ pub(crate) fn offload_if_large_for_workspace(
         offloaded_output_registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(canonical.clone(), workspace_root.map(Path::to_path_buf));
+            .insert(canonical.clone(), workspace_root.map(Path::to_path_buf), true);
         format!(
             "{head}\n… [{omitted} chars omitted; full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",
             text.len(),
@@ -293,7 +320,7 @@ pub(crate) fn register_offloaded_output_file_for_workspace(
     offloaded_output_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(canonical, workspace_root);
+        .insert(canonical, workspace_root, false);
 }
 
 pub(crate) fn is_offloaded_output_file_for_workspace(real: &Path, workspace_root: &Path) -> bool {

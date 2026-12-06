@@ -877,14 +877,18 @@ impl Workspace {
     ) -> Result<String, String> {
         let raw_path = str_arg(args, "path")?.to_string();
         let resolver = Arc::clone(&self.resolver);
-        let (path, shown, dir_listing) = tokio::task::spawn_blocking(move || {
+        let eager_local_read = self.host_fs.is_none();
+        let (path, shown, dir_listing, eager_bytes) = tokio::task::spawn_blocking(move || {
             let path = resolver.resolve(&raw_path, Access::Read)?;
             let shown = resolver.show(&path);
             if path.is_dir() {
                 let listing = list_dir(&resolver, &path, byte_budget)?;
-                Ok::<_, String>((path, shown, Some(listing)))
+                Ok::<_, String>((path, shown, Some(listing), None))
+            } else if eager_local_read {
+                let bytes = read_bounded_file_bytes(&path, &shown)?;
+                Ok((path, shown, None, Some(bytes)))
             } else {
-                Ok((path, shown, None))
+                Ok((path, shown, None, None))
             }
         })
         .await
@@ -892,7 +896,9 @@ impl Workspace {
         if let Some(listing) = dir_listing {
             return Ok(listing);
         }
-        let bytes = if let Some(host_fs) = &self.host_fs
+        let bytes = if let Some(bytes) = eager_bytes {
+            bytes
+        } else if let Some(host_fs) = &self.host_fs
             && !is_likely_image_path(&path)
             && !is_offloaded_output_file_for_workspace(&path, self.main())
             && let Some(text) = host_fs
@@ -1400,13 +1406,42 @@ impl Workspace {
             };
         }
 
-        let (path, shown) = self.resolve_async(str_arg(args, "path")?, Access::Read).await?;
-        let is_dir = tokio::fs::metadata(&path)
-            .await
-            .is_ok_and(|m| m.is_dir());
-        if is_dir {
-            return Err(format!("{shown} is a directory; pass a source file path"));
+        if !matches!(
+            op.as_str(),
+            "diagnostics"
+                | "diag"
+                | "symbols"
+                | "outline"
+                | "definition"
+                | "def"
+                | "references"
+                | "refs"
+                | "hover"
+        ) {
+            return Err(format!(
+                "invalid `op` `{op}` (expected `definition`, `references`, `hover`, `symbols`, `workspace_symbol`, or `diagnostics`)"
+            ));
         }
+
+        let needs_text = matches!(op.as_str(), "definition" | "def" | "references" | "refs" | "hover");
+        let raw_path = str_arg(args, "path")?.to_string();
+        let resolver = Arc::clone(&self.resolver);
+        let (path, shown, text_opt) = tokio::task::spawn_blocking(move || {
+            let path = resolver.resolve(&raw_path, Access::Read)?;
+            let shown = resolver.show(&path);
+            if path.is_dir() {
+                return Err(format!("{shown} is a directory; pass a source file path"));
+            }
+            let text_opt = if needs_text {
+                let bytes = read_bounded_file_bytes(&path, &shown)?;
+                Some(String::from_utf8(bytes).map_err(|e| format!("{shown}: {e}"))?)
+            } else {
+                None
+            };
+            Ok((path, shown, text_opt))
+        })
+        .await
+        .map_err(|e| format!("lsp read task failed: {e}"))??;
 
         if matches!(op.as_str(), "diagnostics" | "diag") {
             return match lsp.diagnostics_for_paths(&[path], cancel).await {
@@ -1429,20 +1464,7 @@ impl Workspace {
             };
         }
 
-        if !matches!(op.as_str(), "definition" | "def" | "references" | "refs" | "hover") {
-            return Err(format!(
-                "invalid `op` `{op}` (expected `definition`, `references`, `hover`, `symbols`, `workspace_symbol`, or `diagnostics`)"
-            ));
-        }
-
-        let read_path = path.clone();
-        let read_shown = shown.clone();
-        let text = tokio::task::spawn_blocking(move || {
-            let bytes = read_bounded_file_bytes(&read_path, &read_shown)?;
-            String::from_utf8(bytes).map_err(|e| format!("{read_shown}: {e}"))
-        })
-        .await
-        .map_err(|e| format!("lsp read task failed: {e}"))??;
+        let text = text_opt.unwrap_or_default();
         let line = args
             .get("line")
             .and_then(Value::as_u64)
@@ -1814,7 +1836,7 @@ impl Workspace {
                         "`cwd` `{shown}` contains characters that cannot be safely quoted for cmd.exe"
                     ));
                 }
-                format!("(cd /d \"{clean_dir}\" || exit /b 1) & {raw_command}")
+                format!("(pushd \"{clean_dir}\" || exit /b 1) & {raw_command}")
             }
             #[cfg(not(windows))]
             {
@@ -1914,8 +1936,8 @@ fn read_bounded_from_file(file: std::fs::File, shown: &str) -> Result<Vec<u8>, S
     Ok(bytes)
 }
 
-fn read_bounded_file_bytes(path: &Path, shown: &str) -> Result<Vec<u8>, String> {
-    let file = open_regular_file_nonblocking(path, false).map_err(|e| {
+pub(super) fn read_bounded_file_bytes(path: &Path, shown: &str) -> Result<Vec<u8>, String> {
+    let file = open_regular_file_nonblocking(path, true).map_err(|e| {
         if e.kind() == std::io::ErrorKind::InvalidInput {
             format!("{shown} is not a regular file")
         } else {
@@ -1926,7 +1948,7 @@ fn read_bounded_file_bytes(path: &Path, shown: &str) -> Result<Vec<u8>, String> 
 }
 
 fn read_bounded_file_bytes_opt(path: &Path) -> std::io::Result<Vec<u8>> {
-    let file = open_regular_file_nonblocking(path, false)?;
+    let file = open_regular_file_nonblocking(path, true)?;
     let meta = file.metadata()?;
     if meta.len() > MAX_READ_FILE {
         return Err(std::io::Error::new(
@@ -2160,36 +2182,85 @@ fn write_file_contained(
 ) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    if !target.starts_with(root) {
-        return Err(std::io::Error::new(
+    let rel = target.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "target escapes writable root",
-        ));
-    }
-    let Some(parent) = target.parent() else {
+        )
+    })?;
+    let Some(file_name) = target.file_name() else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "target has no parent directory",
+            "missing file name",
         ));
     };
-    if create_parents {
-        std::fs::create_dir_all(parent)?;
+    let canon_root = std::fs::canonicalize(root)?;
+    let mut canon_parent = canon_root.clone();
+    if let Some(rel_parent) = rel.parent() {
+        for comp in rel_parent.components() {
+            match comp {
+                std::path::Component::Normal(name) => {
+                    let next = canon_parent.join(name);
+                    match std::fs::symlink_metadata(&next) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "refusing to traverse symlink or non-directory parent",
+                                ));
+                            }
+                            let canon_next = std::fs::canonicalize(&next)?;
+                            if !canon_next.starts_with(&canon_root) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "target parent escapes writable root",
+                                ));
+                            }
+                            canon_parent = canon_next;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_parents => {
+                            match std::fs::create_dir(&next) {
+                                Ok(()) => {}
+                                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                                Err(ce) => return Err(ce),
+                            }
+                            let meta = std::fs::symlink_metadata(&next)?;
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "refusing to traverse symlink or non-directory parent",
+                                ));
+                            }
+                            let canon_next = std::fs::canonicalize(&next)?;
+                            if !canon_next.starts_with(&canon_root) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "target parent escapes writable root",
+                                ));
+                            }
+                            canon_parent = canon_next;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "invalid parent path component",
+                    ));
+                }
+            }
+        }
     }
-    // Reject symlinked parents or targets before writing.
-    if let Ok(meta) = std::fs::symlink_metadata(target)
+    let final_path = canon_parent.join(file_name);
+    // Reject symlink targets before writing.
+    if let Ok(meta) = std::fs::symlink_metadata(&final_path)
         && meta.file_type().is_symlink()
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "refusing to overwrite symlink target",
-        ));
-    }
-    let canon_root = std::fs::canonicalize(root)?;
-    let canon_parent = std::fs::canonicalize(parent)?;
-    if !canon_parent.starts_with(&canon_root) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "target parent escapes writable root",
         ));
     }
     let mut rand_bytes = [0u8; 8];
@@ -2210,11 +2281,6 @@ fn write_file_contained(
         return Err(e);
     }
     drop(f);
-    let final_path = canon_parent.join(
-        target
-            .file_name()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?,
-    );
     if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);

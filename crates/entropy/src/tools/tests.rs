@@ -1618,3 +1618,52 @@ async fn grep_exclude_filters_directory_patterns() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn offloaded_registry_unlinks_evicted_owned_temps_but_keeps_external_files() {
+    let dir = std::env::temp_dir().join(format!("entropy-offload-evict-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let owned = dir.join("owned-1.txt");
+    let external = dir.join("external-patch.diff");
+    let newest = dir.join("owned-2.txt");
+    std::fs::write(&owned, "big output").unwrap();
+    std::fs::write(&external, "diff --git").unwrap();
+    std::fs::write(&newest, "latest output").unwrap();
+
+    let mut reg = super::OffloadedRegistry::default();
+    reg.insert_with_limit(owned.clone(), Some(dir.clone()), true, 1);
+    assert!(owned.exists());
+    // Inserting `external` evicts `owned` (owned_temp=true), which must be unlinked.
+    reg.insert_with_limit(external.clone(), Some(dir.clone()), false, 1);
+    assert!(!owned.exists(), "evicted owned temp file must be unlinked");
+    assert!(external.exists());
+    // Inserting `newest` evicts `external` (owned_temp=false), which must remain on disk.
+    reg.insert_with_limit(newest.clone(), Some(dir.clone()), true, 1);
+    assert!(external.exists(), "evicted external file must NOT be unlinked");
+    assert!(newest.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_bounded_file_bytes_refuses_symlinks_with_nofollow() {
+    let dir = std::env::temp_dir().join(format!("entropy-read-nofollow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let real = dir.join("real.txt");
+    let link = dir.join("link.txt");
+    std::fs::write(&real, "secret").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    assert!(super::workspace::read_bounded_file_bytes(&real, "real.txt").is_ok());
+    assert!(
+        super::workspace::read_bounded_file_bytes(&link, "link.txt").is_err(),
+        "read_bounded_file_bytes must refuse symlinks (O_NOFOLLOW)"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

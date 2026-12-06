@@ -1057,7 +1057,10 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';').filter(|&p| p <= 12) {
+        // Bound the `;` scan to 13 bytes (12-byte entity name + `;`) so adversarial inputs with
+        // many `&` and no `;` stay O(N) instead of O(N²).
+        let search_len = after.len().min(13);
+        if let Some(semi) = after.as_bytes()[..search_len].iter().position(|&b| b == b';') {
             let entity = &after[..semi];
             let replacement = match entity {
                 "amp" => Some('&'),
@@ -1263,5 +1266,14 @@ mod tests {
         assert!(md.contains("## Docs"), "heading lost to self-closing <title/>: {md:?}");
         assert!(md.contains("Hello"), "body lost to self-closing tags: {md:?}");
         assert!(!md.contains("```"), "self-closing <pre/> opened unclosed fence: {md:?}");
+    }
+
+    #[test]
+    fn decode_html_entities_is_linear_on_unterminated_ampersands() {
+        let mut input = "&".repeat(100_000);
+        input.push_str("&amp;&lt;&#x41;&#66;");
+        let out = decode_html_entities(&input);
+        assert!(out.ends_with("&<AB"));
+        assert_eq!(out.len(), 100_000 + 4);
     }
 }
