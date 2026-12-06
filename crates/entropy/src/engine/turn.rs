@@ -85,11 +85,18 @@ fn is_parallel_isolated_subagent_call(call: &ToolCall, cfg: &TurnConfig) -> bool
         )
 }
 
+/// State of an in-flight or already-computed background compaction task.
+enum BackgroundCompactionState {
+    Running(tokio::task::JoinHandle<anyhow::Result<String>>),
+    Ready(String),
+    Taken,
+}
+
 /// In-flight background compaction task spawned proactively before hitting the hard threshold.
 /// Automatically aborts on drop so cancelled or completed turns never leak background requests.
 struct PendingBackgroundCompaction {
     plan: Option<context::CompactionPlan>,
-    handle: Option<tokio::task::JoinHandle<anyhow::Result<String>>>,
+    state: BackgroundCompactionState,
 }
 
 impl PendingBackgroundCompaction {
@@ -99,7 +106,7 @@ impl PendingBackgroundCompaction {
     ) -> Self {
         Self {
             plan: Some(plan),
-            handle: Some(handle),
+            state: BackgroundCompactionState::Running(handle),
         }
     }
 
@@ -107,19 +114,40 @@ impl PendingBackgroundCompaction {
         self.plan.as_ref().map(|p| p.split_index)
     }
 
-    fn into_parts(
-        mut self,
-    ) -> Option<(
-        context::CompactionPlan,
-        tokio::task::JoinHandle<anyhow::Result<String>>,
-    )> {
-        Some((self.plan.take()?, self.handle.take()?))
+    fn is_finished_running(&self) -> bool {
+        matches!(&self.state, BackgroundCompactionState::Running(handle) if handle.is_finished())
+    }
+
+    fn take_running_handle(&mut self) -> Option<tokio::task::JoinHandle<anyhow::Result<String>>> {
+        if matches!(self.state, BackgroundCompactionState::Running(_)) {
+            match std::mem::replace(&mut self.state, BackgroundCompactionState::Taken) {
+                BackgroundCompactionState::Running(handle) => Some(handle),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    fn mark_ready(&mut self, summary: String) {
+        self.state = BackgroundCompactionState::Ready(summary);
+    }
+
+    fn into_parts(mut self) -> Option<(context::CompactionPlan, BackgroundCompactionState)> {
+        let plan = self.plan.take()?;
+        let state = std::mem::replace(&mut self.state, BackgroundCompactionState::Taken);
+        match state {
+            BackgroundCompactionState::Taken => None,
+            other => Some((plan, other)),
+        }
     }
 }
 
 impl Drop for PendingBackgroundCompaction {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
+        if let BackgroundCompactionState::Running(handle) =
+            std::mem::replace(&mut self.state, BackgroundCompactionState::Taken)
+        {
             handle.abort();
         }
     }
@@ -421,7 +449,8 @@ pub async fn run_turn(
             );
         }
 
-        // Stage 2: discard any obsolete background compaction, and log/back off if a finished one failed.
+        // Stage 2: discard any obsolete background compaction, and reap any finished task
+        // immediately so failures trigger backoff/retry before hitting the hard threshold.
         if bg_compact
             .as_ref()
             .and_then(PendingBackgroundCompaction::plan_split_index)
@@ -431,6 +460,31 @@ pub async fn run_turn(
             })
         {
             bg_compact = None;
+        }
+        if bg_compact
+            .as_ref()
+            .is_some_and(PendingBackgroundCompaction::is_finished_running)
+            && let Some(handle) = bg_compact
+                .as_mut()
+                .and_then(PendingBackgroundCompaction::take_running_handle)
+        {
+            match handle.await {
+                Ok(Ok(summary)) => {
+                    if let Some(pending) = bg_compact.as_mut() {
+                        pending.mark_ready(summary);
+                    }
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(chat = %chat.id, error = %err, "background compaction failed; backing off");
+                    bg_compact = None;
+                    bg_compact_backoff_until_step = step.saturating_add(3);
+                }
+                Err(err) => {
+                    tracing::warn!(chat = %chat.id, error = %err, "background compaction task failed; backing off");
+                    bg_compact = None;
+                    bg_compact_backoff_until_step = step.saturating_add(3);
+                }
+            }
         }
         let mut est_now = calibrator.adjust(raw_sent_est);
         let mut effective_used = last_reported_prompt_tokens.map_or(est_now, |r| r.max(est_now));
@@ -445,35 +499,39 @@ pub async fn run_turn(
                     split <= chat.messages.len()
                         && chat.compaction.as_ref().is_none_or(|c| c.before_index < split)
                 })
-                && let Some((plan, mut handle)) =
+                && let Some((plan, bg_state)) =
                     bg_compact.take().and_then(PendingBackgroundCompaction::into_parts)
             {
-                let bg_res = tokio::select! {
-                    r = &mut handle => match r {
-                        Ok(Ok(summary)) => Some(summary),
-                        Ok(Err(err)) => {
-                            tracing::warn!(chat = %chat.id, error = %err, "background compaction failed; falling back");
-                            bg_compact_backoff_until_step = step.saturating_add(3);
-                            None
-                        }
-                        Err(err) => {
-                            tracing::warn!(chat = %chat.id, error = %err, "background compaction task failed");
-                            bg_compact_backoff_until_step = step.saturating_add(3);
-                            None
+                let bg_res = match bg_state {
+                    BackgroundCompactionState::Ready(summary) => Some(summary),
+                    BackgroundCompactionState::Running(mut handle) => tokio::select! {
+                        r = &mut handle => match r {
+                            Ok(Ok(summary)) => Some(summary),
+                            Ok(Err(err)) => {
+                                tracing::warn!(chat = %chat.id, error = %err, "background compaction failed; falling back");
+                                bg_compact_backoff_until_step = step.saturating_add(3);
+                                None
+                            }
+                            Err(err) => {
+                                tracing::warn!(chat = %chat.id, error = %err, "background compaction task failed");
+                                bg_compact_backoff_until_step = step.saturating_add(3);
+                                None
+                            }
+                        },
+                        _ = stopped.wait_for(|s| *s) => {
+                            handle.abort();
+                            drain_and_close_pending(
+                                sessions,
+                                sink.as_ref(),
+                                &cfg.store,
+                                chat,
+                                &mut steer_rx,
+                                &mut follow_up_rx,
+                            );
+                            return Ok(());
                         }
                     },
-                    _ = stopped.wait_for(|s| *s) => {
-                        handle.abort();
-                        drain_and_close_pending(
-                            sessions,
-                            sink.as_ref(),
-                            &cfg.store,
-                            chat,
-                            &mut steer_rx,
-                            &mut follow_up_rx,
-                        );
-                        return Ok(());
-                    }
+                    BackgroundCompactionState::Taken => None,
                 };
                 if let Some(summary) = bg_res {
                     let before_used = effective_used;
@@ -1716,6 +1774,21 @@ pub async fn run_turn(
             tool_ms = batch_ms,
             "completed tool batch"
         );
+    }
+
+    // If the user stopped the agent during the final allowed step's tool batch, exit cleanly
+    // instead of reporting a spurious step-limit error.
+    if *stopped.borrow() {
+        drain_and_close_pending(
+            sessions,
+            sink.as_ref(),
+            &cfg.store,
+            chat,
+            &mut steer_rx,
+            &mut follow_up_rx,
+        );
+        metrics_guard.emit_now(false);
+        return Ok(());
     }
 
     // Atomically drain and close steer/follow-up channels before exiting on step-limit exhaustion

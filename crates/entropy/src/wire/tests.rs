@@ -2284,3 +2284,80 @@ async fn send_request_with_retry_enforces_idle_timeout_before_headers() {
     );
     server.abort();
 }
+
+#[test]
+fn gemini_request_handles_parameterless_and_freeform_object_tool_schemas() {
+    let tools = vec![
+        // 1. Parameterless tool with explicit empty properties
+        json!({
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "description": "No-arg tool",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }),
+        // 2. Parameterless tool omitting `parameters`
+        json!({
+            "type": "function",
+            "function": {
+                "name": "status",
+                "description": "Omitted params"
+            }
+        }),
+        // 3. Nested free-form object (`mcp_call` style)
+        json!({
+            "type": "function",
+            "function": {
+                "name": "mcp_call",
+                "description": "Invoke MCP tool",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "arguments": { "type": "object" }
+                    },
+                    "required": ["name"]
+                }
+            }
+        }),
+        // 4. Normal typed tool
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+    ];
+
+    let req = build_gemini_request("sys", &[], &tools, None, None);
+    let decls = req["tools"][0]["functionDeclarations"]
+        .as_array()
+        .expect("functionDeclarations array");
+    assert_eq!(decls.len(), 4);
+
+    // Parameterless tools must omit both `parameters` and `parametersJsonSchema`.
+    assert!(decls[0].get("parameters").is_none(), "ping: {}", decls[0]);
+    assert!(decls[0].get("parametersJsonSchema").is_none(), "ping: {}", decls[0]);
+    assert!(decls[1].get("parameters").is_none(), "status: {}", decls[1]);
+    assert!(decls[1].get("parametersJsonSchema").is_none(), "status: {}", decls[1]);
+
+    // Tool with nested propertyless object uses `parametersJsonSchema` instead of `parameters`.
+    assert!(decls[2].get("parameters").is_none(), "mcp_call: {}", decls[2]);
+    assert_eq!(
+        decls[2]["parametersJsonSchema"]["properties"]["arguments"]["type"],
+        "object"
+    );
+
+    // Regular typed tool continues to emit sanitized `parameters`.
+    assert!(decls[3].get("parametersJsonSchema").is_none(), "read: {}", decls[3]);
+    assert_eq!(decls[3]["parameters"]["properties"]["path"]["type"], "string");
+}

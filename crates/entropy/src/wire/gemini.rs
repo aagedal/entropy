@@ -223,15 +223,25 @@ pub fn build_gemini_request_for_window(
                 let func = t.get("function").unwrap_or(t);
                 let name = func["name"].as_str()?;
                 let desc = func["description"].as_str().unwrap_or("");
-                let params = func
-                    .get("parameters")
-                    .map(sanitize_gemini_schema)
-                    .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-                Some(json!({
+                let mut decl = json!({
                     "name": name,
                     "description": desc,
-                    "parameters": params,
-                }))
+                });
+                if let Some(raw_params) = func.get("parameters") {
+                    let sanitized = sanitize_gemini_schema(raw_params);
+                    // Gemini `v1beta` `parameters` (OpenAPI 3.0 Schema) rejects any `OBJECT`
+                    // schema with missing or empty `properties`. Omit `parameters` altogether for
+                    // parameterless tools, and fall back to `parametersJsonSchema` when a tool
+                    // contains nested free-form object schemas (e.g. `mcp_call.arguments`).
+                    if !is_empty_object_schema(&sanitized) {
+                        if has_empty_object_schema(&sanitized) {
+                            decl["parametersJsonSchema"] = raw_params.clone();
+                        } else {
+                            decl["parameters"] = sanitized;
+                        }
+                    }
+                }
+                Some(decl)
             })
             .collect();
         if !decls.is_empty() {
@@ -339,6 +349,54 @@ fn push_or_merge_gemini_turn(contents: &mut Vec<Value>, role: &str, mut parts: V
         "role": role,
         "parts": parts,
     }));
+}
+
+fn is_empty_object_schema(schema: &Value) -> bool {
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    let is_object = map
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("object"));
+    if !is_object {
+        return false;
+    }
+    match map.get("properties") {
+        None => true,
+        Some(Value::Object(props)) => props.is_empty(),
+        _ => false,
+    }
+}
+
+fn has_empty_object_schema(schema: &Value) -> bool {
+    if is_empty_object_schema(schema) {
+        return true;
+    }
+    match schema {
+        Value::Object(map) => {
+            if let Some(Value::Object(props)) = map.get("properties")
+                && props.values().any(has_empty_object_schema)
+            {
+                return true;
+            }
+            if let Some(items) = map.get("items")
+                && has_empty_object_schema(items)
+            {
+                return true;
+            }
+            for key in ["anyOf", "oneOf", "allOf"] {
+                if let Some(Value::Array(arr)) = map.get(key)
+                    && arr.iter().any(has_empty_object_schema)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(arr) => arr.iter().any(has_empty_object_schema),
+        _ => false,
+    }
 }
 
 /// Strips JSON Schema keywords that Google's Gemini `functionDeclarations.parameters` validator

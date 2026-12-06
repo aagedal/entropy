@@ -2248,12 +2248,16 @@ impl ToolProvider for McpManager {
                         return "Error: `mcp_resource` with `action: \"read\"` requires `uri`.".into();
                     };
                     let server = parsed_args.get("server").and_then(Value::as_str);
+                    if *cancel.borrow() {
+                        return "Not run: the user stopped the agent.".into();
+                    }
                     return tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
                         res = self.read_resource(server, uri) => match res {
                             Ok(out) => clip(&out, MCP_MAX_TOOL_OUTPUT_CHARS),
                             Err(e) => format!("Error: {e:#}"),
                         },
-                        _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
                     };
                 }
                 return self.list_resources_text(&parsed_args);
@@ -2279,7 +2283,12 @@ impl ToolProvider for McpManager {
                         .filter(|v| v.is_object())
                         .cloned()
                         .unwrap_or_else(|| json!({}));
+                    if *cancel.borrow() {
+                        return "Not run: the user stopped the agent.".into();
+                    }
                     return tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
                         res = self.get_prompt(server, pname, prompt_args) => match res {
                             Ok(msgs) => {
                                 let formatted = msgs
@@ -2291,7 +2300,6 @@ impl ToolProvider for McpManager {
                             }
                             Err(e) => format!("Error: {e:#}"),
                         },
-                        _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
                     };
                 }
                 return self.list_prompts_text(&parsed_args);
@@ -2342,13 +2350,17 @@ impl ToolProvider for McpManager {
             let Some(client) = self.clients.get(&info.server) else {
                 return format!("Error: MCP server `{}` is not connected", info.server);
             };
+            if *cancel.borrow() {
+                return "Not run: the user stopped the agent.".into();
+            }
 
             tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
                 res = client.call_tool(&info.remote_name, call_args) => match res {
                     Ok(out) => clip(&out, MCP_MAX_TOOL_OUTPUT_CHARS),
                     Err(e) => format!("Error: {e:#}"),
                 },
-                _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
             }
         })
     }
