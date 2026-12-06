@@ -202,7 +202,7 @@ pub(crate) fn handle_key_event(
     }
 
     // Global Ctrl shortcuts when composer is focused.
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
+    if is_ctrl_shortcut(key.modifiers) {
         match key.code {
             KeyCode::Char('a') => {
                 state.open_agents_overlay();
@@ -340,7 +340,7 @@ pub(crate) fn handle_key_event(
         }
         KeyCode::PageUp => state.scroll_up(10),
         KeyCode::PageDown => state.scroll_down(10),
-        KeyCode::End if key.modifiers.contains(KeyModifiers::CONTROL) || state.composer.text.is_empty() => {
+        KeyCode::End if is_ctrl_shortcut(key.modifiers) || state.composer.text.is_empty() => {
             state.scroll_to_bottom();
         }
         KeyCode::Enter

@@ -407,26 +407,27 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
 
     // Right-aligned telemetry: model · source · context meter.
     let model_display = if !state.connection.model.is_empty() {
-        state.connection.model.clone()
+        format::sanitize_terminal_text(&state.connection.model)
     } else if state.connection.connecting {
         "connecting…".to_string()
     } else {
         "(no model)".to_string()
     };
+    let clean_source = format::sanitize_terminal_text(&state.connection.source_label);
 
     let status_span = if state.connection.connecting {
         Span::styled(
-            format!(" ({spin} {})", state.connection.source_label),
+            format!(" ({spin} {clean_source})"),
             Style::default().fg(ACCENT),
         )
     } else if state.connection.reachable {
         Span::styled(
-            format!(" ({})", state.connection.source_label),
+            format!(" ({clean_source})"),
             Style::default().fg(MUTED),
         )
     } else if state.connection.missing_required_key() {
         Span::styled(
-            format!(" ({}: key needed)", state.connection.source_label),
+            format!(" ({clean_source}: key needed)"),
             Style::default().fg(WARN).add_modifier(Modifier::BOLD),
         )
     } else {
@@ -726,6 +727,7 @@ fn draw_slash_popup(
             let row_bg = if is_sel { USER_BG } else { BOT_BG };
             let prefix = if is_sel { "▸ " } else { "  " };
 
+            let clean_label = format::sanitize_terminal_text(&item.label);
             let mut spans = vec![
                 Span::styled(
                     prefix,
@@ -734,14 +736,14 @@ fn draw_slash_popup(
                         .bg(row_bg),
                 ),
                 Span::styled(
-                    item.label.clone(),
+                    clean_label.clone(),
                     Style::default()
                         .fg(if is_sel { USER_FG } else { ACCENT })
                         .bg(row_bg)
                         .add_modifier(Modifier::BOLD),
                 ),
             ];
-            let mut used = prefix.width() + item.label.width();
+            let mut used = prefix.width() + clean_label.width();
 
             if !item.arg_hint.is_empty() {
                 let hint = format!(" {}", item.arg_hint);

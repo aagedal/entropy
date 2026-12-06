@@ -215,6 +215,7 @@ fn build_transcript_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
         }
         notices.push_at(&mut out, idx + 1, width, bot_max_box);
     }
+    notices.push_remaining(&mut out, width, bot_max_box);
     drop(cache);
 
     // Live streaming reasoning & assistant bubble.
@@ -621,6 +622,19 @@ impl<'a> NoticeWalker<'a> {
             self.cursor += 1;
         }
     }
+
+    fn push_remaining(
+        &mut self,
+        out: &mut Vec<Line<'static>>,
+        width: usize,
+        bot_max_box: usize,
+    ) {
+        let len = self.notices.len();
+        while self.cursor < len {
+            render_notice_entry(out, self.entry_at(self.cursor), width, bot_max_box);
+            self.cursor += 1;
+        }
+    }
 }
 
 fn render_notice_entry(
@@ -909,13 +923,14 @@ pub fn render_message_for_scrollback(
             if let Some(calls) = msg["tool_calls"].as_array() {
                 for call in calls {
                     let name = call["function"]["name"].as_str().unwrap_or("tool");
+                    let clean_name = sanitize_terminal_text(name);
                     let args = call["function"]["arguments"].as_str().unwrap_or("");
                     let summary = summarize_tool_args(name, args);
                     out.push(Line::from(vec![
                         Span::raw("  "),
                         Span::styled("⚙ ", Style::default().fg(WARN)),
                         Span::styled(
-                            name.to_string(),
+                            clean_name.clone(),
                             Style::default().fg(WARN).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
@@ -923,7 +938,7 @@ pub fn render_message_for_scrollback(
                                 " {}",
                                 truncate_display(
                                     &summary,
-                                    bot_max_box.saturating_sub(name.len() + 8)
+                                    bot_max_box.saturating_sub(clean_name.width() + 8)
                                 )
                             ),
                             Style::default().fg(MUTED),
