@@ -69,19 +69,39 @@ pub(crate) fn match_alt_shortcut(key: KeyEvent) -> Option<AltShortcut> {
     None
 }
 
+#[inline]
+fn is_windows_altgr_mods(mods: KeyModifiers, is_windows: bool) -> bool {
+    is_windows && mods.contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+#[inline]
+fn is_windows_altgr(mods: KeyModifiers) -> bool {
+    is_windows_altgr_mods(mods, cfg!(windows))
+}
+
+#[inline]
+fn is_ctrl_shortcut(mods: KeyModifiers) -> bool {
+    mods.contains(KeyModifiers::CONTROL) && !is_windows_altgr(mods)
+}
+
+#[inline]
+fn is_text_char_modifiers(mods: KeyModifiers) -> bool {
+    !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) || is_windows_altgr(mods)
+}
+
 pub(crate) fn handle_key_event(
     state: &mut AppState,
     key: KeyEvent,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) -> LoopEffect {
     // Global quit shortcut.
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
+    if is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('q') {
         state.should_quit = true;
         return LoopEffect::None;
     }
 
     // Ctrl+C: stop running turn if busy; otherwise require double-tap within ~1.5s to quit.
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+    if is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('c') {
         if state.busy {
             state.sessions.stop(&state.chat.id);
             state.push_notice("Stopping current turn…", false);
@@ -456,11 +476,7 @@ pub(crate) fn handle_key_event(
             state.last_esc_at = None;
             state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
         }
-        KeyCode::Char(ch)
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
+        KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
             state.last_esc_at = None;
             state.composer.insert_char(ch);
             state.on_composer_edited();
@@ -621,11 +637,20 @@ fn handle_overlay_key(
                     }
                 } else {
                     let max_scroll = state.overlay_max_scroll.get();
+                    let no_ctrl_alt = !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
                     match key.code {
-                        KeyCode::Up | KeyCode::Char('k') => {
+                        KeyCode::Up => {
                             view.scroll = view.scroll.min(max_scroll).saturating_sub(1);
                         }
-                        KeyCode::Down | KeyCode::Char('j') => {
+                        KeyCode::Char('k') if no_ctrl_alt => {
+                            view.scroll = view.scroll.min(max_scroll).saturating_sub(1);
+                        }
+                        KeyCode::Down => {
+                            view.scroll = view.scroll.saturating_add(1).min(max_scroll);
+                        }
+                        KeyCode::Char('j') if no_ctrl_alt => {
                             view.scroll = view.scroll.saturating_add(1).min(max_scroll);
                         }
                         KeyCode::PageUp => {
@@ -634,12 +659,17 @@ fn handle_overlay_key(
                         KeyCode::PageDown => {
                             view.scroll = view.scroll.saturating_add(12).min(max_scroll);
                         }
-                        KeyCode::Tab | KeyCode::Char('n') => {
+                        KeyCode::Tab => {
                             if step_count > 0 {
                                 view.focused_step = (view.focused_step + 1) % step_count;
                             }
                         }
-                        KeyCode::BackTab | KeyCode::Char('p') => {
+                        KeyCode::Char('n') if no_ctrl_alt => {
+                            if step_count > 0 {
+                                view.focused_step = (view.focused_step + 1) % step_count;
+                            }
+                        }
+                        KeyCode::BackTab => {
                             if step_count > 0 {
                                 view.focused_step = if view.focused_step == 0 {
                                     step_count - 1
@@ -648,7 +678,16 @@ fn handle_overlay_key(
                                 };
                             }
                         }
-                        KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char(' ') => {
+                        KeyCode::Char('p') if no_ctrl_alt => {
+                            if step_count > 0 {
+                                view.focused_step = if view.focused_step == 0 {
+                                    step_count - 1
+                                } else {
+                                    view.focused_step - 1
+                                };
+                            }
+                        }
+                        KeyCode::Enter => {
                             if step_count > 0 {
                                 let target = view.focused_step.min(step_count - 1);
                                 if !view.expanded_steps.remove(&target) {
@@ -656,16 +695,24 @@ fn handle_overlay_key(
                                 }
                             }
                         }
-                        KeyCode::Char('g') => {
+                        KeyCode::Char('e' | ' ') if no_ctrl_alt => {
+                            if step_count > 0 {
+                                let target = view.focused_step.min(step_count - 1);
+                                if !view.expanded_steps.remove(&target) {
+                                    view.expanded_steps.insert(target);
+                                }
+                            }
+                        }
+                        KeyCode::Char('g') if no_ctrl_alt => {
                             view.scroll = 0;
                         }
-                        KeyCode::Char('G') => {
+                        KeyCode::Char('G') if no_ctrl_alt => {
                             view.scroll = max_scroll;
                         }
-                        KeyCode::Char('a') => {
+                        KeyCode::Char('a') if no_ctrl_alt => {
                             view.expand_all = !view.expand_all;
                         }
-                        KeyCode::Char('d') => {
+                        KeyCode::Char('d') if no_ctrl_alt => {
                             if let Some(sub_id) = state.subagent_order.get(idx).cloned()
                                 && let Some(sub) = state.active_subagents.get(&sub_id)
                                 && let Some(patch_path) = sub
@@ -699,7 +746,7 @@ fn handle_overlay_key(
                                 }
                             }
                         }
-                        KeyCode::Char('y') => {
+                        KeyCode::Char('y') if no_ctrl_alt => {
                             if let Some(sub_id) = state.subagent_order.get(idx).cloned()
                                 && let Some(sub) = state.active_subagents.get_mut(&sub_id)
                                 && let Some(patch_path) = sub
@@ -733,7 +780,7 @@ fn handle_overlay_key(
                                 }
                             }
                         }
-                        KeyCode::Char('D') => {
+                        KeyCode::Char('D') if no_ctrl_alt => {
                             if let Some(sub_id) = state.subagent_order.get(idx).cloned()
                                 && let Some(sub) = state.active_subagents.get_mut(&sub_id)
                                 && let Some(patch_path) = sub.patch_path.clone()
@@ -761,25 +808,36 @@ fn handle_overlay_key(
                                 }
                             }
                         }
-                        KeyCode::Char('x') => {
+                        KeyCode::Char('x') if no_ctrl_alt => {
                             if let Some(sub_id) = state.subagent_order.get(idx).cloned()
                                 && state.sessions.cancel_subagent(&sub_id)
                             {
                                 state.push_notice("Cancelling selected sub-agent…", false);
                             }
                         }
-                        KeyCode::Char('q') => {
+                        KeyCode::Char('q') if no_ctrl_alt => {
                             return;
                         }
                         _ => {}
                     }
                 }
             } else {
+                let no_ctrl_alt = !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
                 match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => {
+                    KeyCode::Up => {
                         *selected = selected.saturating_sub(1);
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
+                    KeyCode::Char('k') if no_ctrl_alt => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        if total > 0 {
+                            *selected = (*selected + 1).min(total - 1);
+                        }
+                    }
+                    KeyCode::Char('j') if no_ctrl_alt => {
                         if total > 0 {
                             *selected = (*selected + 1).min(total - 1);
                         }
@@ -796,14 +854,14 @@ fn handle_overlay_key(
                             });
                         }
                     }
-                    KeyCode::Char('x') => {
+                    KeyCode::Char('x') if no_ctrl_alt => {
                         if let Some(sub_id) = state.subagent_order.get(*selected).cloned()
                             && state.sessions.cancel_subagent(&sub_id)
                         {
                             state.push_notice("Cancelling selected sub-agent…", false);
                         }
                     }
-                    KeyCode::Char('q') => {
+                    KeyCode::Char('q') if no_ctrl_alt => {
                         return;
                     }
                     _ => {}
@@ -889,42 +947,55 @@ fn handle_overlay_key(
                 _ => {}
             }
         }
-        Overlay::Rewind { turns, selected } => match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                *selected = selected.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !turns.is_empty() {
-                    *selected = (*selected + 1).min(turns.len() - 1);
+        Overlay::Rewind { turns, selected } => {
+            let no_ctrl_alt = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
                 }
-            }
-            KeyCode::Enter => {
-                if let Some(turn) = turns.get(*selected).cloned() {
-                    state.rewind_to_turn(turn.message_index, false, true);
+                KeyCode::Char('k') if no_ctrl_alt => {
+                    *selected = selected.saturating_sub(1);
                 }
-                return;
-            }
-            KeyCode::Char('r') => {
-                if let Some(turn) = turns.get(*selected).cloned() {
-                    state.rewind_to_turn(turn.message_index, true, true);
-                    spawn_git_probe(&state.workspace_root, tx);
+                KeyCode::Down => {
+                    if !turns.is_empty() {
+                        *selected = (*selected + 1).min(turns.len() - 1);
+                    }
                 }
-                return;
-            }
-            KeyCode::Char('f') => {
-                if let Some(turn) = turns.get(*selected).cloned() {
-                    state.rewind_to_turn(turn.message_index, false, false);
+                KeyCode::Char('j') if no_ctrl_alt => {
+                    if !turns.is_empty() {
+                        *selected = (*selected + 1).min(turns.len() - 1);
+                    }
                 }
-                return;
+                KeyCode::Enter => {
+                    if let Some(turn) = turns.get(*selected).cloned() {
+                        state.rewind_to_turn(turn.message_index, false, true);
+                    }
+                    return;
+                }
+                KeyCode::Char('r') if no_ctrl_alt => {
+                    if let Some(turn) = turns.get(*selected).cloned() {
+                        state.rewind_to_turn(turn.message_index, true, true);
+                        spawn_git_probe(&state.workspace_root, tx);
+                    }
+                    return;
+                }
+                KeyCode::Char('f') if no_ctrl_alt => {
+                    if let Some(turn) = turns.get(*selected).cloned() {
+                        state.rewind_to_turn(turn.message_index, false, false);
+                    }
+                    return;
+                }
+                KeyCode::Char('q') if no_ctrl_alt => {
+                    return;
+                }
+                _ => {}
             }
-            KeyCode::Char('q') => {
-                return;
-            }
-            _ => {}
-        },
+        }
         Overlay::Sessions { items, filter, selected } => {
             let filtered_len = filtered_sessions(items, filter).len();
-            if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if is_ctrl_shortcut(key.modifiers) {
                 match key.code {
                     KeyCode::Char('n') => {
                         state.start_new_chat();
@@ -975,7 +1046,7 @@ fn handle_overlay_key(
                         }
                         return;
                     }
-                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                    KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
                         filter.push(ch);
                         *selected = 0;
                     }
@@ -989,7 +1060,7 @@ fn handle_overlay_key(
             selected,
             searching,
         } => {
-            if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if is_ctrl_shortcut(key.modifiers) {
                 match key.code {
                     KeyCode::Char('p') => {
                         *selected = selected.saturating_sub(1);
@@ -1037,7 +1108,7 @@ fn handle_overlay_key(
                             return;
                         }
                     }
-                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                    KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
                         query.push(ch);
                         *selected = 0;
                         *searching = true;
@@ -1060,7 +1131,7 @@ fn handle_overlay_key(
                 _ => {}
             }
             let filtered_len = filtered_models(items, filter).len();
-            if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if is_ctrl_shortcut(key.modifiers) {
                 match key.code {
                     KeyCode::Char('r') => {
                         *loading = true;
@@ -1098,7 +1169,7 @@ fn handle_overlay_key(
                         }
                         return;
                     }
-                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                    KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
                         filter.push(ch);
                         *selected = 0;
                     }
@@ -1120,7 +1191,7 @@ fn handle_overlay_key(
                 _ => {}
             }
             let filtered_len = filtered_providers(items, filter).len();
-            if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if is_ctrl_shortcut(key.modifiers) {
                 match key.code {
                     KeyCode::Char('p') => {
                         *selected = selected.saturating_sub(1);
@@ -1133,9 +1204,7 @@ fn handle_overlay_key(
                             .get((*selected).min(filtered_len.saturating_sub(1)))
                             .map(|p| (*p).clone());
                         if let Some(opt) = chosen {
-                            if opt.target.eq_ignore_ascii_case("local")
-                                && !state.config.profiles.contains_key(&opt.target)
-                            {
+                            if matches!(opt.kind, crate::state::ProviderTarget::AutoLocal) {
                                 state.push_notice(
                                     "Auto-detect local servers cannot be pinned directly — pick a specific server preset or connect first and run `/config project`.",
                                     true,
@@ -1151,11 +1220,8 @@ fn handle_overlay_key(
                                 );
                                 return;
                             }
-                            let spec = ConnectionSpec::from_connect_target(
-                                &state.config,
-                                Some(&opt.target),
-                                None,
-                            );
+                            let spec =
+                                ConnectionSpec::from_provider_target(&state.config, &opt.kind);
                             state.connection.connecting = true;
                             state.pin_after_connect = true;
                             state.push_notice(
@@ -1187,11 +1253,8 @@ fn handle_overlay_key(
                             .get((*selected).min(filtered_len.saturating_sub(1)))
                             .map(|p| (*p).clone());
                         if let Some(opt) = chosen {
-                            let spec = ConnectionSpec::from_connect_target(
-                                &state.config,
-                                Some(&opt.target),
-                                None,
-                            );
+                            let spec =
+                                ConnectionSpec::from_provider_target(&state.config, &opt.kind);
                             state.connection.connecting = true;
                             state.pin_after_connect = false;
                             state.push_notice(format!("Switching to {}…", opt.label), false);
@@ -1199,7 +1262,7 @@ fn handle_overlay_key(
                         }
                         return;
                     }
-                    KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                    KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
                         filter.push(ch);
                         *selected = 0;
                     }

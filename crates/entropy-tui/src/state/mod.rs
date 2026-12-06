@@ -492,11 +492,22 @@ pub struct QueuedPrompt {
     pub images: Vec<ImageAttachment>,
 }
 
+/// Explicit target kind for a `/provider` overlay entry so built-in auto-detect or presets
+/// never collide with identically named user profiles (e.g. `[profiles.local]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProviderTarget {
+    Profile(String),
+    AutoLocal,
+    Preset(&'static str),
+}
+
 /// One selectable entry in the `/provider` switcher overlay (profiles, local servers, cloud APIs).
 #[derive(Debug, Clone)]
 pub struct ProviderOption {
-    /// Target identifier passed to `ConnectionSpec::from_connect_target` (e.g. `"local"`, `"openrouter"`, `"claude"`).
+    /// Display/filter identifier (e.g. `"local"`, `"openrouter"`, `"claude"`).
     pub target: String,
+    /// Structured dispatch target (distinguishes user profiles from built-in presets/auto-detect).
+    pub kind: ProviderTarget,
     /// Display name.
     pub label: String,
     /// Group badge: `"Profile"`, `"Local"`, or `"API"`.
@@ -1036,12 +1047,12 @@ impl AppState {
         let approvals = pending
             .cli_overrides
             .approvals
-            .or_else(|| merged.approval_policy())
+            .or_else(|| pending.project_config.approval_policy())
             .unwrap_or(self.approvals);
         let sandbox = pending
             .cli_overrides
             .sandbox
-            .or_else(|| merged.sandbox_mode())
+            .or_else(|| pending.project_config.sandbox_mode())
             .unwrap_or(self.sandbox);
         if pending.cli_overrides.sandbox.is_some() || sandbox.is_enabled() {
             merged.sandbox = Some(sandbox.config_value().to_string());
@@ -1548,9 +1559,9 @@ impl AppState {
         if msg_idx >= self.chat.messages.len() {
             return false;
         }
-        if in_place && self.busy {
+        if self.busy {
             self.push_notice(
-                "Wait for the current turn to finish before rewinding in place.",
+                "Wait for the current turn to finish before rewinding or forking.",
                 true,
             );
             return false;
@@ -1868,6 +1879,7 @@ impl AppState {
             let is_active = self.connection.profile.as_deref() == Some(name.as_str());
             out.push(ProviderOption {
                 target: name.clone(),
+                kind: ProviderTarget::Profile(name.clone()),
                 label: name.clone(),
                 category: "Profile",
                 detail,
@@ -1880,6 +1892,7 @@ impl AppState {
         // 2. Local auto-discovery shortcut.
         out.push(ProviderOption {
             target: "local".into(),
+            kind: ProviderTarget::AutoLocal,
             label: "Auto-detect local servers".into(),
             category: "Local",
             detail: "Agent Superviser, llama-server, LM Studio, Ollama, oMLX".into(),
@@ -1916,6 +1929,7 @@ impl AppState {
                 .unwrap_or_else(|| preset.base_url.to_string());
             out.push(ProviderOption {
                 target: preset.id.to_string(),
+                kind: ProviderTarget::Preset(preset.id),
                 label: preset.label.to_string(),
                 category: if preset.is_local { "Local" } else { "API" },
                 detail,
@@ -1938,6 +1952,7 @@ impl AppState {
             );
             return CommandAction::None;
         }
+        let prev_edits = self.capabilities.edits;
         let prev_bash = self.capabilities.bash;
         self.plan_mode = !self.plan_mode;
         if self.plan_mode {
@@ -1951,7 +1966,9 @@ impl AppState {
             self.capabilities = self.build_capabilities;
             self.push_notice("Switched to Build mode (edits & commands enabled).", false);
         }
-        if !self.config.mcp.is_empty() && prev_bash != self.capabilities.bash {
+        if !self.config.mcp.is_empty()
+            && (prev_edits != self.capabilities.edits || prev_bash != self.capabilities.bash)
+        {
             CommandAction::McpReconnect
         } else {
             CommandAction::None

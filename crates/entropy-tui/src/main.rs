@@ -1871,7 +1871,21 @@ pub(crate) fn submit_user_message(
         && (!state.connection.is_ready() || state.connection.missing_required_key())
     {
         let images = std::mem::take(&mut state.pending_images);
-        state.queued_prompt = Some(QueuedPrompt { text, images });
+        if let Some(existing) = state.queued_prompt.as_mut() {
+            if !text.trim().is_empty() {
+                if !existing.text.trim().is_empty() {
+                    existing.text.push('\n');
+                }
+                existing.text.push_str(&text);
+            }
+            for img in images {
+                if existing.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
+                    existing.images.push(img);
+                }
+            }
+        } else {
+            state.queued_prompt = Some(QueuedPrompt { text, images });
+        }
         return;
     }
 

@@ -19,7 +19,8 @@ use super::{
     TOOL_BORDER, USER_BG, USER_BORDER, USER_FG, WARN,
 };
 use super::format::{
-    extract_image_names, extract_text, sanitize_terminal_text, summarize_tool_args, truncate_display, wrap_plain,
+    extract_image_names, extract_text, sanitize_terminal_multiline, sanitize_terminal_text,
+    summarize_tool_args, truncate_display, wrap_plain,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1000,7 +1001,7 @@ pub fn format_plain_transcript(state: &AppState) -> String {
         out.push_str(&state.streaming_content);
         out.push('\n');
     }
-    out
+    sanitize_terminal_multiline(&out)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -334,3 +334,69 @@ async fn headless_jsonl_emits_terminal_summary_on_early_config_error() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn overlay_rewind_ignores_alt_r_and_submit_merges_queued_prompts() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let dir = std::env::temp_dir().join(format!("entropy-tui-inp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let conn = Connection {
+        base_url: String::new(),
+        api_key: String::new(),
+        model: String::new(),
+        context_window: 32_768,
+        available_models: Vec::new(),
+        source_label: "local".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        api_key_env: None,
+        reachable: false,
+        connecting: true,
+        startup_warning: None,
+    };
+    let project_id = entropy::project_id_for_path(&dir);
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    state.chat.messages.push(serde_json::json!({"role": "user", "content": "turn 1"}));
+    state.chat.messages.push(serde_json::json!({"role": "assistant", "content": "reply 1"}));
+    state.chat.messages.push(serde_json::json!({"role": "user", "content": "turn 2"}));
+    state.open_rewind_overlay();
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // Alt+R while Overlay::Rewind is open must NOT trigger destructive in-place rewind.
+    input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT),
+        &tx,
+    );
+    assert_eq!(state.chat.messages.len(), 3);
+    assert!(matches!(state.overlay, Some(crate::state::Overlay::Rewind { .. })));
+
+    // Submitting twice while still connecting must merge queued prompts instead of overwriting.
+    state.overlay = None;
+    submit_user_message(&mut state, "first prompt".into(), &tx);
+    submit_user_message(&mut state, "second prompt".into(), &tx);
+    let qp = state.queued_prompt.as_ref().expect("queued prompt should exist");
+    assert_eq!(qp.text, "first prompt\nsecond prompt");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

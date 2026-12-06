@@ -137,6 +137,15 @@ pub(super) fn fmt_relative_age(now_secs: u64, ts_secs: u64) -> String {
 /// Strips ANSI escape sequences, expands tabs to spaces, and removes control chars on one line
 /// so `ratatui`'s cell buffer never desynchronizes from the terminal emulator during scrolling.
 pub(crate) fn sanitize_terminal_text(s: &str) -> String {
+    sanitize_terminal_text_inner(s, false)
+}
+
+/// Like [`sanitize_terminal_text`], but preserves `\n` line breaks for raw scrollback output.
+pub(crate) fn sanitize_terminal_multiline(s: &str) -> String {
+    sanitize_terminal_text_inner(s, true)
+}
+
+fn sanitize_terminal_text_inner(s: &str, preserve_newlines: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -171,20 +180,13 @@ pub(crate) fn sanitize_terminal_text(s: &str) -> String {
                 }
             }
             '\t' => out.push_str("  "),
+            '\n' if preserve_newlines => out.push('\n'),
             '\r' | '\n' => {}
             c if c.is_control() => {}
             c => out.push(c),
         }
     }
     out
-}
-
-/// Sanitizes multi-line text while preserving `\n` line breaks.
-pub(super) fn sanitize_terminal_multiline(s: &str) -> String {
-    s.split('\n')
-        .map(sanitize_terminal_text)
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Truncates `s` to fit within `max_width` terminal display columns in a single streaming pass

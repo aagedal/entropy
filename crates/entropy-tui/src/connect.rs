@@ -200,6 +200,72 @@ impl ConnectionSpec {
     /// Parses a `/connect <target> [key]` argument: supports `"local"`/`"auto"`, named config
     /// profiles, built-in provider presets (`openai`, `anthropic`, `openrouter`, `gemini`, ...),
     /// or raw URLs (`http://...`, `https://...`).
+    /// Resolves a structured [`crate::state::ProviderTarget`] from the `/provider` overlay
+    /// without colliding between `[profiles.local]` and the built-in local auto-detector.
+    pub fn from_provider_target(
+        config: &EntropyConfig,
+        target: &crate::state::ProviderTarget,
+    ) -> Self {
+        match target {
+            crate::state::ProviderTarget::Profile(name) => {
+                let mut spec = Self::from_cli_and_config(
+                    config,
+                    Some(name.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                spec.profile = Some(name.clone());
+                spec
+            }
+            crate::state::ProviderTarget::AutoLocal => Self {
+                reasoning_summary: config.reasoning_summary,
+                cache_warming: config.cache_warming,
+                stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+                ..Default::default()
+            },
+            crate::state::ProviderTarget::Preset(id) => {
+                if let Some(preset) = find_provider_preset(id) {
+                    Self::from_preset(config, preset, None)
+                } else {
+                    Self::from_connect_target(config, Some(id), None)
+                }
+            }
+        }
+    }
+
+    fn from_preset(
+        config: &EntropyConfig,
+        preset: &entropy::ProviderPreset,
+        key_override: Option<String>,
+    ) -> Self {
+        let api_key_env = preset.api_key_env.map(str::to_string);
+        let api_key = key_override.or_else(|| {
+            api_key_env
+                .as_deref()
+                .and_then(|env| std::env::var(env).ok())
+                .filter(|s| !s.trim().is_empty())
+        });
+        Self {
+            profile: None,
+            provider: Some(preset.id.to_string()),
+            wire: Some(preset.wire),
+            label: Some(preset.label.to_string()),
+            url: Some(preset.base_url.to_string()),
+            api_key,
+            api_key_env,
+            model: preset.default_model.map(str::to_string),
+            context_window: None,
+            reasoning_effort: None,
+            reasoning_summary: config.reasoning_summary,
+            cache_warming: config.cache_warming,
+            stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+        }
+    }
+
     pub fn from_connect_target(
         config: &EntropyConfig,
         target: Option<&str>,
@@ -248,28 +314,7 @@ impl ConnectionSpec {
         }
 
         if let Some(preset) = find_provider_preset(raw) {
-            let api_key_env = preset.api_key_env.map(str::to_string);
-            let api_key = key_override.or_else(|| {
-                api_key_env
-                    .as_deref()
-                    .and_then(|env| std::env::var(env).ok())
-                    .filter(|s| !s.trim().is_empty())
-            });
-            return Self {
-                profile: None,
-                provider: Some(preset.id.to_string()),
-                wire: Some(preset.wire),
-                label: Some(preset.label.to_string()),
-                url: Some(preset.base_url.to_string()),
-                api_key,
-                api_key_env,
-                model: preset.default_model.map(str::to_string),
-                context_window: None,
-                reasoning_effort: None,
-                reasoning_summary: config.reasoning_summary,
-                cache_warming: config.cache_warming,
-                stream_idle_timeout_secs: config.stream_idle_timeout_secs,
-            };
+            return Self::from_preset(config, preset, key_override);
         }
 
         let base_url = models::normalize_base_url(raw);
