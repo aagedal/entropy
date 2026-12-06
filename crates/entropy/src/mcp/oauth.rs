@@ -1581,6 +1581,21 @@ pub async fn authorize_mcp_oauth(
     })
 }
 
+fn select_www_authenticate_header<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    let mut first: Option<&'a str> = None;
+    for val in values {
+        if first.is_none() {
+            first = Some(val);
+        }
+        if parse_www_authenticate_resource_metadata(val).is_some() {
+            return Some(val.to_string());
+        }
+    }
+    first.map(str::to_string)
+}
+
 async fn probe_www_authenticate(server_url: &str, allow_loopback: bool) -> Option<String> {
     let (parsed, client) = resolve_and_pin_oauth_client(
         server_url,
@@ -1599,10 +1614,12 @@ async fn probe_www_authenticate(server_url: &str, allow_loopback: bool) -> Optio
         .send()
         .await
         .ok()?;
-    resp.headers()
-        .get(reqwest::header::WWW_AUTHENTICATE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
+    select_www_authenticate_header(
+        resp.headers()
+            .get_all(reqwest::header::WWW_AUTHENTICATE)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    )
 }
 
 async fn receive_loopback_callback(
@@ -2482,6 +2499,24 @@ mod tests {
         assert!(
             exp <= now.saturating_add(365 * 86_400 + 60),
             "expires_at_unix was not clamped: exp={exp}, now={now}"
+        );
+    }
+
+    #[test]
+    fn select_www_authenticate_header_finds_resource_metadata_across_multiple_headers() {
+        let selected = select_www_authenticate_header([
+            r#"Basic realm="mcp""#,
+            r#"Bearer realm="mcp", resource_metadata="https://auth.example.com/.well-known/oauth-protected-resource""#,
+        ])
+        .unwrap();
+        assert_eq!(
+            parse_www_authenticate_resource_metadata(&selected).as_deref(),
+            Some("https://auth.example.com/.well-known/oauth-protected-resource")
+        );
+        // Falls back to first header when none specify `resource_metadata`.
+        assert_eq!(
+            select_www_authenticate_header([r#"Basic realm="mcp""#, r#"Bearer realm="mcp""#]).as_deref(),
+            Some(r#"Basic realm="mcp""#)
         );
     }
 }

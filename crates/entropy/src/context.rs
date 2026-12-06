@@ -571,6 +571,22 @@ pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
     out
 }
 
+/// Prepares a raw message slice (e.g. a sub-agent's conversation history) for `wire`,
+/// preserving interleaved `reasoning_content` inside the active user turn and repairing any
+/// dangling `tool_calls` that lack matching `role: "tool"` results.
+pub fn active_messages_for_wire_slice(messages: &[Value], wire: WireProtocol) -> Vec<Value> {
+    let last_user_pos = messages
+        .iter()
+        .rposition(|m| m["role"].as_str() == Some("user"));
+    let mut out = Vec::with_capacity(messages.len());
+    for (idx, m) in messages.iter().enumerate() {
+        let in_active_turn = last_user_pos.is_some_and(|u| idx > u);
+        out.push(for_model_with_wire_options(m, wire, in_active_turn));
+    }
+    repair_dangling_wire_tool_calls(&mut out);
+    out
+}
+
 /// Ensures no `role: "assistant"` message with `tool_calls` goes out over the wire without
 /// matching `role: "tool"` results immediately following it (which Anthropic Messages, OpenAI
 /// Responses, and strict Jinja templates reject with HTTP 400). Zero allocations when clean.

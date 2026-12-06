@@ -1043,3 +1043,102 @@ new mode 100755
     assert!(!crate::tools::is_offloaded_output_file_for_workspace(&f, &ws_b));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn extract_patch_touched_files_preserves_ab_dirs_on_rename_and_spaces_with_b_slash() {
+    let diff = "\
+diff --git a/a/foo.rs b/b/bar.rs
+similarity index 100%
+rename from a/foo.rs
+rename to b/bar.rs
+diff --git a/dir b/old.rs b/new.rs
+similarity index 100%
+rename from dir b/old.rs
+rename to new.rs
+";
+    assert_eq!(
+        extract_patch_touched_files(diff),
+        vec![
+            "a/foo.rs".to_string(),
+            "b/bar.rs".to_string(),
+            "dir b/old.rs".to_string(),
+            "new.rs".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn subagent_wire_prep_repairs_dangling_calls_keeps_interleaved_reasoning_and_tags_signature_wire() {
+    // 1. `build_assistant_message` records `reasoning_signature_wire` and strips tool_calls on synthesis.
+    let reply = crate::StreamReply {
+        content: "done".into(),
+        reasoning: "step thought".into(),
+        reasoning_signature: Some("anth-sig-1".into()),
+        reasoning_blocks: Vec::new(),
+        calls: vec![crate::ToolCall {
+            id: "c1".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"a.rs"}"#.into(),
+        }],
+        usage: None,
+        stop_reason: None,
+        cut_mid_thought: false,
+        reasoning_tokens: 0,
+        repetition_abort: None,
+    };
+    let anth_msg = build_assistant_message(&reply, crate::WireProtocol::AnthropicMessages, true);
+    assert_eq!(anth_msg["reasoning_signature_wire"], "anthropic-messages");
+    assert!(anth_msg["tool_calls"].as_array().is_some_and(|a| a.len() == 1));
+
+    let synth_msg = build_assistant_message(&reply, crate::WireProtocol::AnthropicMessages, false);
+    assert!(synth_msg.get("tool_calls").is_none());
+
+    // Replaying an Anthropic-signed message onto Gemini must drop the foreign signature.
+    let gemini_msgs = crate::context::active_messages_for_wire_slice(
+        &[json!({"role": "user", "content": "hi"}), anth_msg.clone()],
+        crate::WireProtocol::GoogleGenAi,
+    );
+    assert!(gemini_msgs[1].get("reasoning_signature").is_none());
+
+    // 2. Resuming after a dangling assistant tool_call repairs it, and active-turn OpenAI
+    // Completions preserves `reasoning_content`.
+    let raw = vec![
+        json!({"role": "user", "content": "turn 1"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning": "old reasoning",
+            "tool_calls": [{"id": "dangling", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+        }),
+        json!({"role": "user", "content": "turn 2 resume"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning": "active reasoning",
+            "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+        }),
+        json!({"role": "tool", "tool_call_id": "c2", "content": "ok"}),
+    ];
+    let prepared = crate::context::active_messages_for_wire_slice(
+        &raw,
+        crate::WireProtocol::OpenAiCompletions,
+    );
+    // The dangling call from turn 1 must be repaired with a synthetic tool result before turn 2.
+    assert!(
+        prepared
+            .iter()
+            .any(|m| m["role"] == "tool" && m["tool_call_id"] == "dangling"),
+        "expected repaired tool result for dangling call: {prepared:?}"
+    );
+    // Turn 1 reasoning must NOT have `reasoning_content`, while active turn 2 MUST keep it.
+    let turn1_asst = prepared
+        .iter()
+        .find(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "dangling")
+        .unwrap();
+    assert!(turn1_asst.get("reasoning_content").is_none());
+    let turn2_asst = prepared
+        .iter()
+        .find(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "c2")
+        .unwrap();
+    assert_eq!(turn2_asst["reasoning_content"], "active reasoning");
+}

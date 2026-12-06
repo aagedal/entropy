@@ -747,10 +747,7 @@ pub async fn run_subagent_loop_with_capabilities(
             if *parent_cancel.borrow() || *subagent_cancel.borrow() {
                 return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
             }
-            let mut active: Vec<Value> = messages
-                .iter()
-                .map(|m| context::for_model_with_wire(m, wire))
-                .collect();
+            let mut active = context::active_messages_for_wire_slice(&messages, wire);
             let prune_report = context::apply_pruning_epoch(
                 &system,
                 &mut active,
@@ -819,7 +816,7 @@ pub async fn run_subagent_loop_with_capabilities(
             );
             est_cumulative_tokens = est_cumulative_tokens.saturating_add(step_tokens);
 
-            let msg = build_assistant_message(&reply);
+            let msg = build_assistant_message(&reply, wire, true);
             messages.push(msg.clone());
             save_child_message(
                 persistence,
@@ -1294,10 +1291,7 @@ pub async fn run_subagent_loop_with_capabilities(
             started_at,
         );
 
-        let mut active: Vec<Value> = messages
-            .iter()
-            .map(|m| context::for_model_with_wire(m, wire))
-            .collect();
+        let mut active = context::active_messages_for_wire_slice(&messages, wire);
         context::apply_pruning_epoch(&system, &mut active, &[], &budget, &mut prune_state);
         const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(60);
         let synth_deadline = tokio::time::Instant::now() + SYNTHESIS_TIMEOUT;
@@ -1362,7 +1356,9 @@ pub async fn run_subagent_loop_with_capabilities(
             &mut has_usage,
             observer,
         );
-        let synth_msg = build_assistant_message(&synth_reply);
+        // Synthesis runs with no tools; omit any hallucinated tool_calls so resuming this child
+        // chat never starts after an unanswered assistant tool-call message.
+        let synth_msg = build_assistant_message(&synth_reply, wire, false);
         save_child_message(
             persistence,
             &mut child_chat,
@@ -1515,20 +1511,36 @@ fn record_cancelled_tool_batch(
     finalize_child_meta(persistence, child_chat, "cancelled", usage, started_at);
 }
 
-fn build_assistant_message(reply: &StreamReply) -> Value {
+fn build_assistant_message(
+    reply: &StreamReply,
+    wire: crate::WireProtocol,
+    include_tool_calls: bool,
+) -> Value {
     let mut msg = json!({ "role": "assistant", "content": reply.content });
     if !reply.reasoning.is_empty() {
         msg["reasoning"] = json!(reply.reasoning);
     }
+    let wire_tag = match wire {
+        crate::WireProtocol::AnthropicMessages => "anthropic-messages",
+        crate::WireProtocol::GoogleGenAi => "google-genai",
+        crate::WireProtocol::OpenAiResponses => "openai-responses",
+        crate::WireProtocol::OpenAiCompletions => "openai-completions",
+    };
+    let mut tagged_wire = false;
     if let Some(sig) = &reply.reasoning_signature
         && !sig.is_empty()
     {
         msg["reasoning_signature"] = json!(sig);
+        tagged_wire = true;
     }
     if !reply.reasoning_blocks.is_empty() {
         msg["reasoning_blocks"] = Value::Array(reply.reasoning_blocks.clone());
+        tagged_wire = true;
     }
-    if !reply.calls.is_empty() {
+    if tagged_wire {
+        msg["reasoning_signature_wire"] = json!(wire_tag);
+    }
+    if include_tool_calls && !reply.calls.is_empty() {
         msg["tool_calls"] = json!(
             reply
                 .calls
@@ -1952,13 +1964,22 @@ fn parse_quoted_git_token(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn push_diff_path(raw: &str, seen: &mut std::collections::HashSet<String>, out: &mut Vec<String>) {
+fn push_diff_path(
+    raw: &str,
+    strip_ab_prefix: bool,
+    seen: &mut std::collections::HashSet<String>,
+    out: &mut Vec<String>,
+) {
     let path_part = raw.split('\t').next().unwrap_or(raw).trim();
     let unescaped = unescape_git_diff_path(path_part);
-    let path = unescaped
-        .strip_prefix("b/")
-        .or_else(|| unescaped.strip_prefix("a/"))
-        .unwrap_or(&unescaped);
+    let path = if strip_ab_prefix {
+        unescaped
+            .strip_prefix("b/")
+            .or_else(|| unescaped.strip_prefix("a/"))
+            .unwrap_or(&unescaped)
+    } else {
+        unescaped.as_str()
+    };
     if path.is_empty() || path == "/dev/null" {
         return;
     }
@@ -1970,12 +1991,12 @@ fn push_diff_path(raw: &str, seen: &mut std::collections::HashSet<String>, out: 
 fn parse_diff_git_header(rest: &str, seen: &mut std::collections::HashSet<String>, out: &mut Vec<String>) {
     let trimmed = rest.trim();
     if let Some((tok1, after1)) = parse_quoted_git_token(trimmed) {
-        push_diff_path(tok1, seen, out);
+        push_diff_path(tok1, true, seen, out);
         let after1 = after1.trim_start();
         if let Some((tok2, _)) = parse_quoted_git_token(after1) {
-            push_diff_path(tok2, seen, out);
+            push_diff_path(tok2, true, seen, out);
         } else if !after1.is_empty() {
-            push_diff_path(after1, seen, out);
+            push_diff_path(after1, true, seen, out);
         }
         return;
     }
@@ -1988,26 +2009,26 @@ fn parse_diff_git_header(rest: &str, seen: &mut std::collections::HashSet<String
             if let (Some(lp), Some(rp)) = (left.strip_prefix("a/"), right.strip_prefix("b/"))
                 && lp == rp
             {
-                push_diff_path(left, seen, out);
+                push_diff_path(left, true, seen, out);
                 return;
             }
         }
     }
     if let Some(idx) = trimmed.find(" \"b/") {
-        push_diff_path(&trimmed[..idx], seen, out);
+        push_diff_path(&trimmed[..idx], true, seen, out);
         if let Some((tok2, _)) = parse_quoted_git_token(&trimmed[idx + 1..]) {
-            push_diff_path(tok2, seen, out);
+            push_diff_path(tok2, true, seen, out);
         }
         return;
     }
     if let Some(idx) = trimmed.find(" b/") {
-        push_diff_path(&trimmed[..idx], seen, out);
-        push_diff_path(&trimmed[idx + 1..], seen, out);
+        push_diff_path(&trimmed[..idx], true, seen, out);
+        push_diff_path(&trimmed[idx + 1..], true, seen, out);
         return;
     }
     if let Some((left, right)) = trimmed.split_once(' ') {
-        push_diff_path(left, seen, out);
-        push_diff_path(right, seen, out);
+        push_diff_path(left, true, seen, out);
+        push_diff_path(right, true, seen, out);
     }
 }
 
@@ -2017,13 +2038,33 @@ pub fn extract_patch_touched_files(diff: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut in_header = true;
+    // Defer heuristic `diff --git` header parsing until a block ends (or hunks begin): when git
+    // emits unambiguous `+++`/`---`/`rename from`/`rename to`/`copy to` headers, prefer those so
+    // renames of paths containing `" b/"` are never mis-split.
+    let mut pending_diff_git: Option<&str> = None;
+    let mut block_had_explicit_path = false;
+
+    let flush_pending = |pending: &mut Option<&str>,
+                         had_explicit: &mut bool,
+                         seen: &mut std::collections::HashSet<String>,
+                         out: &mut Vec<String>| {
+        if let Some(rest) = pending.take()
+            && !*had_explicit
+        {
+            parse_diff_git_header(rest, seen, out);
+        }
+        *had_explicit = false;
+    };
+
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
+            flush_pending(&mut pending_diff_git, &mut block_had_explicit_path, &mut seen, &mut out);
             in_header = true;
-            parse_diff_git_header(rest, &mut seen, &mut out);
+            pending_diff_git = Some(rest);
             continue;
         }
         if line.starts_with("@@ ") || line == "GIT binary patch" {
+            flush_pending(&mut pending_diff_git, &mut block_had_explicit_path, &mut seen, &mut out);
             in_header = false;
             continue;
         }
@@ -2033,13 +2074,21 @@ pub fn extract_patch_touched_files(diff: &str) -> Vec<String> {
         if let Some(raw) = line
             .strip_prefix("+++ ")
             .or_else(|| line.strip_prefix("--- "))
-            .or_else(|| line.strip_prefix("rename from "))
+        {
+            block_had_explicit_path = true;
+            push_diff_path(raw, true, &mut seen, &mut out);
+        } else if let Some(raw) = line
+            .strip_prefix("rename from ")
             .or_else(|| line.strip_prefix("rename to "))
             .or_else(|| line.strip_prefix("copy to "))
         {
-            push_diff_path(raw, &mut seen, &mut out);
+            // Git emits raw repo-relative paths on `rename`/`copy` lines (never `a/` or `b/`
+            // diff prefixes), so do not strip a leading `a/` or `b/` directory segment.
+            block_had_explicit_path = true;
+            push_diff_path(raw, false, &mut seen, &mut out);
         }
     }
+    flush_pending(&mut pending_diff_git, &mut block_had_explicit_path, &mut seen, &mut out);
     out
 }
 
