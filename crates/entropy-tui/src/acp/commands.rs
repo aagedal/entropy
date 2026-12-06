@@ -403,7 +403,11 @@ pub(super) async fn try_handle_acp_slash_command(
             let mut chat_clone = sess.chat.clone();
             let endpoint = sess.connection.endpoint();
             let store = cfg.store.clone();
-            let lsp = sess.lsp_manager.clone();
+            let lsp = if sess.capabilities.bash && !sess.sandbox.is_enabled() {
+                sess.lsp_manager.clone()
+            } else {
+                None
+            };
             let profile = entropy::RuntimeProfile::detect(&endpoint);
             let sub_budget =
                 SubagentBudget::for_profile(&profile, entropy::SubagentMode::ReadOnly)

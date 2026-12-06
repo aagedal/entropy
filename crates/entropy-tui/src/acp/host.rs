@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use crate::stdio_writer::AsyncFrameWriter;
 
 use super::{
     CancelledResultHook, JSONRPC_METHOD_NOT_FOUND, PendingClientRequest, PendingClientRequests,
-    write_json_line,
+    SharedCancelledResultHook, invoke_cancelled_result_hook, write_json_line,
 };
 
 const HOST_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -78,6 +78,8 @@ impl AcpClientBridge {
 
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
+        let shared_cleanup: Option<SharedCancelledResultHook> =
+            on_cancelled_result.map(|cb| Arc::new(Mutex::new(Some(cb))));
         {
             let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -89,18 +91,22 @@ impl AcpClientBridge {
                 PendingClientRequest {
                     session_id: self.session_id.clone(),
                     tx: Some(tx),
-                    on_cancelled_result,
+                    on_cancelled_result: shared_cleanup.clone(),
                     created_at: now,
                 },
             );
         }
 
-        // Guard against future cancellation via external `tokio::select!` (e.g. sub-agent
-        // wall-clock deadlines): if dropped mid-await, arm `on_cancelled_result` (by clearing `tx`)
-        // or remove the pending entry so late host responses run cleanup and the map never leaks.
+        // Guard against future cancellation/timeout/drop:
+        // - If `req_id` is still in `pending`, disarm `tx` so a late host response triggers cleanup.
+        // - If the reader loop ALREADY removed `req_id` and delivered `Ok(val)` into `rx` right
+        //   as cancel/timeout/drop won `select!`, drain `rx.try_recv()` and invoke the shared
+        //   cleanup hook directly so host resources (e.g. `terminal/create`) can never leak.
         struct PendingDropGuard<'a> {
             bridge: &'a AcpClientBridge,
             req_id: u64,
+            rx: oneshot::Receiver<Result<Value, Value>>,
+            cleanup: Option<SharedCancelledResultHook>,
             armed: bool,
         }
         impl Drop for PendingDropGuard<'_> {
@@ -108,23 +114,37 @@ impl AcpClientBridge {
                 if !self.armed {
                     return;
                 }
-                let mut guard = self
-                    .bridge
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = guard.get_mut(&self.req_id) {
-                    if entry.on_cancelled_result.is_some() && !self.bridge.is_closed() {
-                        entry.tx = None;
+                let still_pending = {
+                    let mut guard = self
+                        .bridge
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.get_mut(&self.req_id) {
+                        if entry.on_cancelled_result.is_some() && !self.bridge.is_closed() {
+                            entry.tx = None;
+                        } else {
+                            guard.remove(&self.req_id);
+                        }
+                        true
                     } else {
-                        guard.remove(&self.req_id);
+                        false
                     }
+                };
+                if !still_pending
+                    && !self.bridge.is_closed()
+                    && let Ok(Ok(val)) = self.rx.try_recv()
+                    && let Some(ref hook) = self.cleanup
+                {
+                    invoke_cancelled_result_hook(hook, val);
                 }
             }
         }
         let mut drop_guard = PendingDropGuard {
             bridge: self,
             req_id,
+            rx,
+            cleanup: shared_cleanup,
             armed: true,
         };
 
@@ -176,10 +196,10 @@ impl AcpClientBridge {
         };
 
         let outcome = tokio::select! {
-            res = tokio::time::timeout(timeout, rx) => {
+            res = &mut drop_guard.rx => {
                 match res {
-                    Ok(Ok(Ok(val))) => Ok(val),
-                    Ok(Ok(Err(rpc_err))) => {
+                    Ok(Ok(val)) => Ok(val),
+                    Ok(Err(rpc_err)) => {
                         let code = rpc_err.get("code").and_then(Value::as_i64);
                         if code == Some(JSONRPC_METHOD_NOT_FOUND) {
                             Err(ClientRpcError::MethodNotFound)
@@ -192,13 +212,13 @@ impl AcpClientBridge {
                             Err(ClientRpcError::Message(msg))
                         }
                     }
-                    Ok(Err(_)) => Err(ClientRpcError::Cancelled),
-                    Err(_) => Err(ClientRpcError::TimedOut(format!(
-                        "ACP client request `{method}` timed out after {}s",
-                        timeout.as_secs()
-                    ))),
+                    Err(_) => Err(ClientRpcError::Cancelled),
                 }
             }
+            _ = tokio::time::sleep(timeout) => Err(ClientRpcError::TimedOut(format!(
+                "ACP client request `{method}` timed out after {}s",
+                timeout.as_secs()
+            ))),
             _ = wait_cancel => Err(ClientRpcError::Cancelled),
             _ = wait_closed => Err(ClientRpcError::Cancelled),
         };
@@ -625,7 +645,6 @@ impl CommandRunner for AcpTerminalRunner {
                     (out, summary)
                 }
                 Err(ClientRpcError::Cancelled) => {
-                    term_guard.terminal_id = None;
                     if !self.bridge.is_closed() {
                         // Skip the 30s `terminal/output` fetch on cancellation and bound
                         // kill/release tightly so cancellation returns promptly.
@@ -634,16 +653,17 @@ impl CommandRunner for AcpTerminalRunner {
                         self.release_terminal_with_timeout(&terminal_id, Duration::from_secs(2))
                             .await;
                     }
+                    term_guard.terminal_id = None;
                     return Ok(CommandOutput {
                         output: String::new(),
                         exit_summary: "cancelled".into(),
                     });
                 }
                 Err(ClientRpcError::TimedOut(_)) => {
-                    term_guard.terminal_id = None;
                     self.kill_terminal(&terminal_id).await;
                     let out = self.fetch_output(&terminal_id).await;
                     self.release_terminal(&terminal_id).await;
+                    term_guard.terminal_id = None;
                     if let Some(cb) = &on_output
                         && !out.is_empty()
                     {
@@ -655,14 +675,14 @@ impl CommandRunner for AcpTerminalRunner {
                     });
                 }
                 Err(e) => {
-                    term_guard.terminal_id = None;
                     self.release_terminal(&terminal_id).await;
+                    term_guard.terminal_id = None;
                     return Err(e.into_message());
                 }
             };
 
-            term_guard.terminal_id = None;
             self.release_terminal(&terminal_id).await;
+            term_guard.terminal_id = None;
             if let Some(cb) = &on_output
                 && !output.is_empty()
             {
