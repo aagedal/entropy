@@ -271,7 +271,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .map(|hit| {
                     let is_active = hit.chat_id == state.chat.id;
                     let active = if is_active { "● " } else { "  " };
-                    let role_badge = format!(" [{}]", hit.role);
+                    let role_badge = format!(" [{}]", sanitize_terminal_text(&hit.role));
                     let meta = format!(
                         "  {} hit{} · {}m · {}",
                         hit.match_count,
@@ -318,7 +318,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             let filtered = filtered_models(items, filter);
             let block = Block::default()
                 .title(Span::styled(
-                    format!(" Models · {} ", state.connection.source_label),
+                    format!(" Models · {} ", sanitize_terminal_text(&state.connection.source_label)),
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 ))
                 .title_bottom(Span::styled(" Enter select · Ctrl+R refresh · Esc close ", Style::default().fg(MUTED)))
@@ -614,7 +614,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 lines.push(Line::from(vec![
                     Span::styled("File: ", Style::default().fg(MUTED)),
                     Span::styled(
-                        pending.config_path.display().to_string(),
+                        sanitize_terminal_text(&pending.config_path.display().to_string()),
                         Style::default().fg(ACCENT_ALT),
                     ),
                     Span::styled(format!("  (sha256:{short_sha}…)"), Style::default().fg(MUTED)),
@@ -1316,7 +1316,7 @@ fn draw_status_overlay(
     let kv = |k: &str, v: String, col: Color| -> Line<'static> {
         Line::from(vec![
             Span::styled(format!("  {k:<22}"), Style::default().fg(MUTED)),
-            Span::styled(v, Style::default().fg(col)),
+            Span::styled(sanitize_terminal_text(&v), Style::default().fg(col)),
         ])
     };
 

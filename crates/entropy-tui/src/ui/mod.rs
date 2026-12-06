@@ -20,7 +20,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::state::{
     AppState, PendingApproval, SlashSuggestion, approval_label, truncate_inline,
 };
-use format::{fmt_tokens, summarize_tool_args, truncate_display};
+use format::{fmt_tokens, sanitize_terminal_text, summarize_tool_args, truncate_display};
 use overlays::draw_overlay;
 use transcript::draw_transcript;
 
@@ -368,14 +368,17 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
 
     left.push(Span::styled("  ", Style::default()));
     left.push(Span::styled(
-        state.project_name.clone(),
+        sanitize_terminal_text(&state.project_name),
         Style::default().fg(BOT_FG),
     ));
 
     if let Some(git) = &state.git {
         let color = if git.dirty > 0 { WARN } else { BRANCH };
         left.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
-        left.push(Span::styled(format!("⎇ {}", git.badge()), Style::default().fg(color)));
+        left.push(Span::styled(
+            format!("⎇ {}", sanitize_terminal_text(&git.badge())),
+            Style::default().fg(color),
+        ));
     }
 
     // Only show non-default badges on left to keep normal sessions calm.
@@ -808,7 +811,11 @@ fn draw_attachments_strip(frame: &mut Frame, area: Rect, state: &AppState) {
     let mut spans = vec![Span::styled(" Attached: ", Style::default().fg(MUTED))];
     for img in &state.pending_images {
         spans.push(Span::styled(
-            format!(" {} ({}KB) ", img.name, img.size_bytes.div_ceil(1024)),
+            format!(
+                " {} ({}KB) ",
+                sanitize_terminal_text(&img.name),
+                img.size_bytes.div_ceil(1024)
+            ),
             Style::default().fg(USER_FG).bg(USER_BG),
         ));
         spans.push(Span::raw(" "));

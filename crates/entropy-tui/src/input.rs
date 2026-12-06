@@ -368,19 +368,28 @@ pub(crate) fn handle_key_event(
                 let items = state.slash_suggestions();
                 let chosen = items[state.slash_selected.min(items.len() - 1)].clone();
                 let chosen_trimmed = chosen.insert.trim();
-                let prefix_matches = chosen_trimmed
-                    .to_ascii_lowercase()
-                    .starts_with(&current_trimmed.to_ascii_lowercase());
+                let current_lower = current_trimmed.to_ascii_lowercase();
+                let chosen_lower = chosen_trimmed.to_ascii_lowercase();
+                let prefix_matches = chosen_lower.starts_with(&current_lower);
+                let adds_extra_arg = prefix_matches
+                    && chosen_lower.len() > current_lower.len()
+                    && chosen_lower.as_bytes()[current_lower.len()].is_ascii_whitespace();
+                let is_freeform_review_arg = current_lower.starts_with("/review ");
                 let navigated = state.slash_navigated || state.slash_selected > 0;
                 // Apply the highlighted suggestion when the user explicitly navigated with arrows,
-                // is completing a bare command or trailing-space sub-argument, or typed a prefix
-                // of the highlighted suggestion; never overwrite explicit non-prefix arguments.
+                // is completing a bare command or trailing-space sub-argument, or typed an
+                // unambiguous single-token prefix (e.g. `/model qwen` -> `/model qwen3-coder`).
+                // Never silently append an extra sub-argument (`/think summary` -> `... auto`) or
+                // rewrite free-form `/review <ref>` arguments (`/review HEAD` -> `/review HEAD~1`).
                 let should_apply = if navigated {
                     true
                 } else if is_exact_cmd {
                     false
                 } else if has_explicit_args {
                     prefix_matches
+                        && !adds_extra_arg
+                        && !is_freeform_review_arg
+                        && items.len() == 1
                 } else {
                     true
                 };
@@ -755,7 +764,17 @@ fn handle_overlay_key(
                                     .filter(|p| entropy::is_worktree_patch_file(p))
                                 && sub.patch_status.is_none()
                             {
-                                if !patch_path.is_file() {
+                                if !state.capabilities.edits {
+                                    state.push_notice(
+                                        "Cannot apply worktree patch while edits are disabled (Plan / `--no-edits` mode).",
+                                        true,
+                                    );
+                                } else if state.busy {
+                                    state.push_notice(
+                                        "Wait for the current turn to finish before applying a worktree patch.",
+                                        true,
+                                    );
+                                } else if !patch_path.is_file() {
                                     sub.patch_exists = false;
                                     state.push_notice(
                                         format!(

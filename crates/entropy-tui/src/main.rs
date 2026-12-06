@@ -263,6 +263,11 @@ async fn main() -> anyhow::Result<()> {
             .with_context(|| format!("workspace folder not found: {}", d.display()))?,
         None => std::env::current_dir().context("couldn't determine current working directory")?,
     };
+    anyhow::ensure!(
+        raw_workspace_root.is_dir(),
+        "workspace path is not a directory: {}",
+        raw_workspace_root.display()
+    );
 
     let trust_store_path = WorkspaceTrustStore::default_path();
 
@@ -433,11 +438,16 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 "is not in the workspace trust allowlist"
             };
+            let clean_path =
+                ui::format::sanitize_terminal_text(&config_path.display().to_string());
+            let clean_items: Vec<String> = sensitive_items
+                .iter()
+                .map(|s| ui::format::sanitize_terminal_text(s))
+                .collect();
             eprintln!(
-                "[entropy] Withheld {} sensitive setting(s) from {} ({reason}): {}. Pass `--trust-workspace` or run interactive TUI to trust.",
+                "[entropy] Withheld {} sensitive setting(s) from {clean_path} ({reason}): {}. Pass `--trust-workspace` or run interactive TUI to trust.",
                 sensitive_items.len(),
-                config_path.display(),
-                sensitive_items.join("; ")
+                clean_items.join("; ")
             );
         }
     };
