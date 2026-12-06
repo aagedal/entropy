@@ -44,7 +44,18 @@ fn read_contained_project_file(workspace_root: &Path, rel: &str) -> Option<Strin
     file.take(MAX_PROJECT_PROMPT_FILE_BYTES as u64)
         .read_to_end(&mut buf)
         .ok()?;
-    String::from_utf8(buf).ok()
+    match String::from_utf8(buf) {
+        Ok(s) => Some(s),
+        Err(err) if err.utf8_error().error_len().is_none() => {
+            // The 256 KiB cap split a multi-byte UTF-8 character at the end; trim the trailing
+            // incomplete sequence instead of discarding the entire valid file.
+            let valid = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).ok()
+        }
+        Err(_) => None,
+    }
 }
 
 /// Verifies `.entropy` and `.entropy/MEMORY.md` are not symlinks escaping `workspace_root` before
@@ -765,6 +776,32 @@ mod tests {
         .unwrap();
         assert!(res3.added.is_empty());
         assert_eq!(res3.skipped_over_cap, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_contained_project_file_trims_split_multibyte_utf8_at_cap() {
+        let root = std::env::temp_dir().join(format!("entropy-prompt-utf8-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".entropy")).unwrap();
+
+        // Place a 3-byte UTF-8 scalar (`─`) straddling the 256 KiB read cap.
+        let mut content = "a".repeat(MAX_PROJECT_PROMPT_FILE_BYTES - 1);
+        content.push('─');
+        content.push_str("\n- tail bullet\n");
+        std::fs::write(project_memory_path(&root), &content).unwrap();
+
+        let loaded = read_contained_project_file(&root, PROJECT_MEMORY_FILE)
+            .expect("valid UTF-8 file truncated mid-codepoint must still load");
+        assert_eq!(loaded.len(), MAX_PROJECT_PROMPT_FILE_BYTES - 1);
+
+        // Appending a note must not wipe existing content when the file exceeded the cap.
+        let (_, added) = append_project_memory(&root, "fresh note").unwrap();
+        assert!(added);
+        let updated = std::fs::read_to_string(project_memory_path(&root)).unwrap();
+        assert!(updated.len() > MAX_PROJECT_PROMPT_FILE_BYTES - 10);
+        assert!(updated.contains("- fresh note"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

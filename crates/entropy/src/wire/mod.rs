@@ -659,10 +659,30 @@ pub async fn complete_text(
         body["reasoning_effort"] = json!("none");
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
     }
+    let opts = StreamOptions {
+        idle_timeout: endpoint
+            .stream_idle_timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| {
+                crate::models::default_stream_idle_timeout(
+                    &endpoint.completions_url,
+                    &endpoint.model,
+                )
+            }),
+        ..StreamOptions::default()
+    };
     let response =
-        send_request_with_retry(client, endpoint, wire, &body, false, StreamOptions::default(), None)
+        send_request_with_retry(client, endpoint, wire, &body, false, opts, None)
             .await?;
-    let payload: Value = response.json().await.context("invalid JSON response from model")?;
+    let payload: Value = tokio::time::timeout(opts.idle_timeout, response.json())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "timed out reading completion response after {}s",
+                opts.idle_timeout.as_secs().max(1)
+            )
+        })?
+        .context("invalid JSON response from model")?;
     Ok(extract_text_response(wire, &payload))
 }
 
@@ -819,8 +839,8 @@ async fn send_request_with_retry(
                 }
             }
         }
-        match req.send().await {
-            Ok(response) if response.status().is_success() => {
+        match tokio::time::timeout(options.idle_timeout, req.send()).await {
+            Ok(Ok(response)) if response.status().is_success() => {
                 if let Some(level) = pending_downgrade {
                     set_local_cache_support(&endpoint.completions_url, level);
                 }
@@ -829,10 +849,14 @@ async fn send_request_with_retry(
                 }
                 return Ok(response);
             }
-            Ok(response) => {
+            Ok(Ok(response)) => {
                 let status = response.status();
                 let retry_after = parse_retry_after(response.headers());
-                let text = response.text().await.unwrap_or_default();
+                let text = tokio::time::timeout(options.idle_timeout, response.text())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
                 let message = serde_json::from_str::<Value>(&text)
                     .ok()
                     .and_then(|v| {
@@ -944,7 +968,7 @@ async fn send_request_with_retry(
                 }
                 bail!("the model server said {status}: {message}");
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 let retryable = err.is_connect() || err.is_timeout() || err.is_request();
                 if retryable && attempt < options.max_retries {
                     attempt += 1;
@@ -961,6 +985,25 @@ async fn send_request_with_retry(
                     continue;
                 }
                 return Err(err).context("couldn't reach the model server");
+            }
+            Err(_elapsed) => {
+                if attempt < options.max_retries {
+                    attempt += 1;
+                    let delay = retry_backoff(options.base_backoff, attempt);
+                    let reason = format!(
+                        "request timed out after {}s",
+                        options.idle_timeout.as_secs().max(1)
+                    );
+                    if let Some(cb) = on_retry.as_deref_mut() {
+                        cb(attempt, options.max_retries, delay, &reason);
+                    }
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                bail!(
+                    "the model server timed out waiting for response headers after {}s",
+                    options.idle_timeout.as_secs().max(1)
+                );
             }
         }
     }
@@ -1906,7 +1949,15 @@ pub async fn warm_prompt_cache(
         idle_timeout: Duration::from_secs(30),
     };
     let resp = send_request_with_retry(client, endpoint, wire, &body, false, opts, None).await?;
-    let val: Value = resp.json().await.context("parsing cache-warm response JSON")?;
+    let val: Value = tokio::time::timeout(opts.idle_timeout, resp.json())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "timed out reading cache-warm response after {}s",
+                opts.idle_timeout.as_secs().max(1)
+            )
+        })?
+        .context("parsing cache-warm response JSON")?;
     let u = &val["usage"];
     let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
     let cache_write = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
