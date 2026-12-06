@@ -286,6 +286,10 @@ fn render_bubble(
     let max_box = max_box_width.max(12).min(viewport_width);
     let max_inner = max_box.saturating_sub(4).max(8);
 
+    let label_spans: Vec<Span<'static>> = label_spans
+        .into_iter()
+        .map(|s| Span::styled(sanitize_terminal_text(s.content.as_ref()), s.style))
+        .collect();
     let label_w: usize = label_spans.iter().map(|s| s.content.width()).sum();
     let max_body_w: usize = body_rows
         .iter()
@@ -524,18 +528,19 @@ fn render_message_lines(
                         out.push(Line::default());
                         continue;
                     }
+                    let clean_name = sanitize_terminal_text(name);
                     let summary = summarize_tool_args(name, args);
                     out.push(Line::from(vec![
                         Span::raw("  "),
                         Span::styled("⚙ ", Style::default().fg(WARN)),
                         Span::styled(
-                            name.to_string(),
+                            clean_name.clone(),
                             Style::default().fg(WARN).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
                             format!(
                                 " {}",
-                                truncate_display(&summary, bot_max_box.saturating_sub(name.len() + 8))
+                                truncate_display(&summary, bot_max_box.saturating_sub(clean_name.width() + 8))
                             ),
                             Style::default().fg(MUTED),
                         ),
@@ -782,7 +787,7 @@ fn push_raw_message_lines(
                 .unwrap_or(("tool", ""));
             let summary = summarize_tool_args(name, args);
             out.push(Line::from(Span::styled(
-                format!("[{name} {summary}]"),
+                truncate_display(&format!("[{name} {summary}]"), width),
                 Style::default().fg(WARN),
             )));
             let content = msg["content"].as_str().unwrap_or("").trim();
@@ -1196,9 +1201,9 @@ pub(super) fn render_markdown_rows(text: &str, width: usize) -> Vec<Vec<Span<'st
         let trimmed = raw_line.trim_start();
         if let Some(fence_rest) = trimmed.strip_prefix("```") {
             in_code_block = !in_code_block;
-            let label = fence_rest.trim();
+            let label = sanitize_terminal_text(fence_rest.trim());
             if in_code_block {
-                code_lang = crate::highlight::detect_lang(label);
+                code_lang = crate::highlight::detect_lang(&label);
                 let hdr = if label.is_empty() {
                     "┌─ code".to_string()
                 } else {

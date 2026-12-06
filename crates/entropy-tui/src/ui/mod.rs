@@ -536,30 +536,29 @@ fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
     ]);
 
     let inner_w = area.width.saturating_sub(4) as usize;
+    let clean_name = format::sanitize_terminal_text(&pending.name);
+    let summary_budget = area
+        .width
+        .saturating_sub((clean_name.width() + 6).min(area.width as usize) as u16)
+        as usize;
     let mut lines = vec![Line::from(vec![
         Span::styled(
-            format!(" {} ", format::sanitize_terminal_text(&pending.name)),
+            format!(" {clean_name} "),
             Style::default()
                 .fg(Color::Black)
                 .bg(WARN)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
-        Span::raw(truncate_inline(&summary, area.width.saturating_sub(16) as usize)),
+        Span::raw(truncate_display(&summary, summary_budget.max(8))),
     ])];
 
     // Show colored unified-diff preview lines before approving `edit` / `write` calls.
     let diff_budget = area.height.saturating_sub(5) as usize;
     if diff_budget > 0 && !pending.diff_preview.is_empty() {
-        let max_cols = inner_w.max(12);
+        let max_cols = inner_w.saturating_sub(2).max(12);
         for raw_line in pending.diff_preview.iter().take(diff_budget) {
-            let expanded = format::sanitize_terminal_text(&raw_line.replace('\t', "  "));
-            let clipped = if expanded.chars().count() > max_cols {
-                let take = max_cols.saturating_sub(1);
-                format!("{}…", expanded.chars().take(take).collect::<String>())
-            } else {
-                expanded
-            };
+            let clipped = truncate_display(raw_line, max_cols);
             let style = if raw_line.starts_with('+') {
                 Style::default().fg(OK).bg(DIFF_ADD_BG)
             } else if raw_line.starts_with('-') {
@@ -686,7 +685,8 @@ fn draw_slash_popup(
     const MAX_VISIBLE: usize = 8;
     let visible_count = suggestions.len().min(MAX_VISIBLE);
     let height = (visible_count as u16) + 2;
-    let max_above = composer_area.y.saturating_sub(1);
+    let min_y = screen.y.saturating_add(1);
+    let max_above = composer_area.y.saturating_sub(min_y);
     if max_above < 3 {
         return;
     }
@@ -698,7 +698,13 @@ fn draw_slash_popup(
         y: popup_y,
         width: popup_w,
         height: popup_h,
-    };
+    }
+    .intersection(screen);
+    if popup_area.width == 0 || popup_area.height < 3 {
+        return;
+    }
+    let popup_h = popup_area.height;
+    let popup_w = popup_area.width;
 
     frame.render_widget(Clear, popup_area);
 
@@ -819,7 +825,8 @@ fn draw_at_popup(
     const MAX_VISIBLE: usize = 8;
     let visible_count = items.len().min(MAX_VISIBLE);
     let height = (visible_count as u16) + 2;
-    let max_above = composer_area.y.saturating_sub(1);
+    let min_y = screen.y.saturating_add(1);
+    let max_above = composer_area.y.saturating_sub(min_y);
     if max_above < 3 {
         return;
     }
@@ -831,7 +838,13 @@ fn draw_at_popup(
         y: popup_y,
         width: popup_w,
         height: popup_h,
-    };
+    }
+    .intersection(screen);
+    if popup_area.width == 0 || popup_area.height < 3 {
+        return;
+    }
+    let popup_h = popup_area.height;
+    let popup_w = popup_area.width;
 
     frame.render_widget(Clear, popup_area);
 

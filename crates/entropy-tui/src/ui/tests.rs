@@ -861,3 +861,124 @@ fn renders_status_overlay_split_diff_and_router_model_badges() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn inline_viewport_popups_shortcuts_scroll_skills_sanitization_and_cjk_approval_bar() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-ui-hard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p1");
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8787/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: vec![ModelInfo::new("qwen3-coder", Some(65_536))],
+        source_label: "local".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    let render = |st: &AppState, w: u16, h: u16| -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, st)).unwrap();
+        let buf = t.backend().buffer();
+        let mut out = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    };
+
+    // 1. `--inline` viewport (`screen.y > 0`) must never panic when rendering `/` or `@` popups.
+    state.composer.clear();
+    state.composer.insert_str("/");
+    state.on_composer_edited();
+    let mut terminal = Terminal::with_options(
+        TestBackend::new(80, 16),
+        ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(Rect::new(0, 4, 80, 12)),
+        },
+    )
+    .unwrap();
+    terminal.draw(|f| draw(f, &state)).unwrap();
+
+    state.workspace_files = (0..12).map(|i| format!("src/file_{i}.rs")).collect();
+    state.composer.clear();
+    state.composer.insert_str("@file");
+    state.on_composer_edited();
+    terminal.draw(|f| draw(f, &state)).unwrap();
+    state.composer.clear();
+    state.on_composer_edited();
+
+    // 2. `Overlay::Shortcuts` scrolled to bottom at 80x24 shows the final "Composer & Quick Prefixes" section.
+    state.overlay = Some(Overlay::Shortcuts { scroll: usize::MAX });
+    let shortcuts_frame = render(&state, 80, 24);
+    assert!(
+        shortcuts_frame.contains("Composer & Quick Prefixes") && shortcuts_frame.contains("Ctrl+G"),
+        "bottom shortcuts section unreachable at 80x24:\n{shortcuts_frame}"
+    );
+
+    // 3. `Overlay::Skills` strips ANSI/OSC escapes and tabs from untrusted repo SKILL.md descriptions.
+    state.overlay = Some(Overlay::Skills {
+        items: vec![entropy::Skill {
+            name: "demo".into(),
+            description: "safe\x1b[31mred\x1b]52;c;AAAA\x07\tcol".into(),
+            instructions: String::new(),
+            path: root.join(".entropy/skills/demo/SKILL.md"),
+            scope: entropy::SkillScope::Project,
+        }],
+        selected: 0,
+    });
+    let skills_frame = render(&state, 90, 24);
+    assert!(
+        !skills_frame.contains('\x1b') && !skills_frame.contains('\x07') && !skills_frame.contains('\t'),
+        "control chars leaked into Skills overlay:\n{skills_frame:?}"
+    );
+    state.overlay = None;
+
+    // 4. `draw_approval_bar` truncates wide CJK diff lines by display width so `[y]`/`[n]` stay visible.
+    state.pending_approval = Some(PendingApproval {
+        chat: state.chat.id.clone(),
+        call: "c_cjk".into(),
+        name: "edit".into(),
+        arguments: r#"{"path":"src/lib.rs"}"#.into(),
+        diff_preview: vec![
+            format!("+{}", "你".repeat(45)),
+            format!("-{}", "好".repeat(45)),
+            format!("+{}", "世".repeat(45)),
+        ],
+    });
+    let approval_frame = render(&state, 80, 24);
+    assert!(
+        approval_frame.contains("[y]") && approval_frame.contains("[n]"),
+        "CJK diff lines pushed approval controls off-screen:\n{approval_frame}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
