@@ -2,6 +2,25 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.8.0] - 2026-12-07
+
+### Adaptive Local-First Capabilities & New Tools
+- **Adaptive `RuntimeProfile`**: Added live host RAM probing (macOS/Linux) to scale local-model sub-agent step/token/concurrency budgets, fuzzy edit thresholds, and `read` deduplication windows automatically while preserving local-model-first defaults.
+- **Shared task list (`tasks` tool)**: Added a persisted `tasks` tool stored on `Chat`, preserved across Stage 2 compaction snapshots, rendered in the TUI task strip and `/tasks` overlay, emitted as ACP plan updates, and exposed in RPC state.
+- **Opt-in `web_search` tool & `/web-search`**: Added zero-idle-cost opt-in web search (0 schema tokens when disabled) supporting DuckDuckGo (zero-key default), SearXNG, Firecrawl (plus SSRF-gated `/v2/scrape` integration for `web_fetch`), Kagi (v1 & legacy v0), Brave, Tavily, and Exa, with TUI `/web-search` provider switching.
+- **Tooling, LSP & sub-agent upgrades**: Added `read(force)` + deduplication window, `grep` flags/pagination/safe symlinks, `bash(cwd)`, indentation-safe `edit`, LSP `workspace_symbol` + `diagnostics`, resumable sub-agents, per-call `max_steps`, and checkpointed worktree `apply_patch`.
+
+### Wire, Engine & Local-Model Reliability
+- **Tool-call recovery & wire hardening**: Hardened tool-call recovery, text-embedded tool-call markdown code-fence guards, image fallback/stripping, `max_tokens` clamping, retry handling, non-interactive shell environment defaults, and request/body timeouts across wire adapters.
+- **Protocol & context accuracy**: Fixed unique tool-call ID disambiguation, observed-token position-indexed pruning before compaction, explicit compaction buffer preservation, Anthropic/Gemini/OpenAI Responses/SSE protocol edge cases (including Gemini free-form/empty tool schemas, explicit `/chat/completions` wire preservation, root-mounted & query-param URLs, and rejecting zero-context models), crash-recovery replay, follow-up/queued message draining, and clean turn-stop / background compaction reaping.
+- **Benchmark proxy & test reliability**: Fixed `context-bench` proxy `/v1` prefix duplication, `S4`/`S5` timeout handling, and fail-fast mock-server cancellation tests.
+
+### Security, Sandbox & Cross-Platform Hardening
+- **Shell approval parser & template safety**: Hardened shell deny/approval parsing against wrapper/flag bypasses, redirection splits, line continuations, and nested command substitutions; tightened shell template quoting and persistent environment filtering.
+- **OS sandbox & filesystem containment**: Fixed `workspace-net` DNS resolution in macOS Seatbelt and Linux sandboxes, Seatbelt UNIX socket rules, Linux Landlock device/symlink rules (omitting `/dev/stdin|stdout|stderr|fd` to prevent `EBADFD`), `O_NOFOLLOW` reads, Windows verbatim `\\?\` / UNC `cwd` / CRLF / worktree path handling, atomic checkpoint restore with relative-path validation and strict temp-file permissions, and evicted temp-file cleanup.
+- **Web, MCP, LSP & sub-agent isolation**: Eliminated `O(N^2)` HTML/web parsing DoS, tightened SSRF pinning and UTF-8/delimiter bounds in `web_fetch`/`web_search`, hardened MCP argument validation/HTTP re-init/OAuth refresh locking & `WWW-Authenticate` discovery, hardened LSP backoff/respawn/URI handling, enforced private worktrees with literal git pathspecs and workspace-scoped offloading, and hardened workspace-trust persistence.
+- **TUI, CLI, ACP & RPC polish**: Sanitized terminal escape sequences across CLI/TUI output, guarded inline popup bounds / CJK approval width / notice clamping / scrollback / Windows AltGr & resume quoting, fixed ACP/RPC active-turn cleanup on broken stdout transport and reverse-RPC/terminal/MCP cancellation lifecycles, and validated CLI workspace directory arguments.
+
 ## [0.7.0] - 2026-12-04
 
 ### Local-Model Reliability & Context Management
