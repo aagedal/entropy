@@ -2,6 +2,17 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.8.1] - 2026-12-07
+
+### Harness Reliability & Tooling
+- **Blocking `stop` lifecycle hook**: Added `event = "stop"` to `[[hooks]]` (`HookEvent::Stop`, `StopHookOutcome`) to run verification commands before a turn completes with zero tool calls, feeding concise failure diagnostics back into the agent loop (capped at 2 retries) with zero base prompt token overhead.
+- **`write` `append` mode & chunked-write clobber guard**: Added optional `append: boolean` support to the `write` tool (with TUI and ACP pre-approval diff previews) plus a one-shot clobber guard in `FileReadTracker` that warns when overwriting a recently written substantial file while dropping its opening header.
+- **Mid-stream disconnect & transient HTTP-200 error retries**: Extended `stream_chat_with_cache` to retry mid-stream disconnects, idle timeouts, and transient HTTP 200 SSE/JSON error bodies (`overloaded`, `rate_limit`, `502`/`503`/`504`/`529`) up to `options.max_retries`, clearing partial streamed UI deltas before re-streaming while failing fast on auth/client/context-overflow errors.
+- **Schema coercion & `DoomLoopGuard` cycle detection**: Extended `coerce_value_to_schema` to losslessly coerce whole-number floats for `integer` parameters and unpack stringified JSON arrays/objects, and upgraded `DoomLoopGuard` with a sliding ring buffer detecting 2- and 3-step ping-pong tool-call cycles (`A → B` × 3, `A → B → C` × 3) with cooldown.
+
+### Benchmarking
+- **Multi-trial `context-bench` evaluation & trace archiving**: Added `--trials N`, `--token-cost-weight`, `--compare-baseline`, and `--min-delta` to `benchmarks/context-bench/run_bench.py`, archiving per-trial JSONL traces and stdout/stderr, reporting spread and collapse counts, and recomputing blended scores from raw trial metrics.
+
 ## [0.8.0] - 2026-12-07
 
 ### Adaptive Local-First Capabilities & New Tools
