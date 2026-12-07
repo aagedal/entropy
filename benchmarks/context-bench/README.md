@@ -82,6 +82,23 @@ python3 benchmarks/context-bench/run_bench.py \
 
 Native telemetry rows are explicitly labeled `native telemetry` in the generated `REPORT.md`.
 
+### 4. Multi-Trial Evaluation & Baseline Comparison
+
+Agent runs can suffer single-trial catastrophic collapses (e.g., timeouts). Pass `--trials 3` to archive every trial's raw JSONL trace (`traces/*__t{n}.jsonl`) and stdout/stderr (`outputs/*__t{n}.txt`) and report mean, min–max spread, collapse count, and a blended score (`pass_rate - λ * mean_total_tokens / 1M`):
+
+```sh
+python3 benchmarks/context-bench/run_bench.py \
+  --harnesses entropy \
+  --scenarios S4-multi-turn-fix,S5-compaction-retention \
+  --trials 3 \
+  --upstream http://127.0.0.1:8787/v1 \
+  --model qwen3.8-27b \
+  --entropy-bin target/release/entropy \
+  --compare-baseline benchmarks/context-bench/baseline/results.json
+```
+
+`--compare-baseline` always recomputes both baseline and challenger scores from raw stored trial rows under the exact same `--token-cost-weight` (default `0.005`) and `--min-delta` (default `0.01`), preventing stale-weight promotion bugs.
+
 ## Running the Benchmark Self-Tests
 
 ```sh
