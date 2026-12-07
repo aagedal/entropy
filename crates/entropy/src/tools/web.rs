@@ -1253,9 +1253,13 @@ mod tests {
                 None,
             )
             .await;
+        assert!(out.contains("hello") && out.contains("red"), "expected fetched body: {out:?}");
         assert!(!out.contains('\x1b'), "ANSI escape leaked: {out:?}");
         assert!(!out.contains('\u{202E}'), "bidi override leaked: {out:?}");
-        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("mock server timed out waiting for connection")
+            .unwrap();
     }
 
     #[test]

@@ -1272,10 +1272,14 @@ mod tests {
             .run("web_search", r#"{"query":"test"}"#, watch::channel(false).1, None)
             .await;
         assert!(out.starts_with("Error:"), "{out}");
+        assert!(out.contains("spoof"), "expected upstream error body: {out:?}");
         assert!(!out.contains('\x1b'), "ANSI escape leaked in search error: {out:?}");
         assert!(!out.contains('\u{202E}'), "bidi leaked in search error: {out:?}");
         assert!(out.len() < 450, "unbounded error body leaked: len={}", out.len());
-        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("mock server timed out waiting for connection")
+            .unwrap();
 
         // Embedded Basic Auth credentials must never leak on connection error.
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
