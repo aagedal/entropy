@@ -37,10 +37,91 @@ pub(super) fn supports_outline(path: &Path) -> bool {
     )
 }
 
+/// Extracts a concise single-line module doc summary from the top of `text` (e.g. Rust `//!`,
+/// Python leading docstring, or leading `//` / `/** ... */` comments).
+pub(super) fn module_doc_summary(path: &Path, text: &str) -> Option<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let raw = match ext.as_str() {
+        "rs" => extract_prefix_doc_lines(text, "//!"),
+        "py" | "pyi" => extract_python_module_doc(text),
+        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" | "go" | "c" | "cc" | "cpp"
+        | "cxx" | "h" | "hpp" => extract_c_style_module_doc(text),
+        "md" | "markdown" => text
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("# "))
+            .map(|l| l.trim_start_matches("# ").trim().to_string()),
+        _ => None,
+    }?;
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(&collapsed, 140))
+}
+
 /// Builds a compact structural outline of `text` for `path`, capped to `byte_budget`.
 /// Returns `None` when no structural declarations are recognized (e.g. plain data/text files).
 pub(super) fn heuristic_outline(path: &Path, text: &str, byte_budget: usize) -> Option<String> {
     heuristic_outline_after(path, text, 0, byte_budget)
+}
+
+/// Builds a compact 1–2 line per-file summary (module doc + prioritized public/top-level symbols)
+/// for directory-level `read(path="dir", outline=true)` surveys.
+pub(super) fn compact_file_summary(path: &Path, text: &str, max_symbols: usize) -> Option<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let doc = module_doc_summary(path, text);
+    let (pub_syms, other_syms) = match ext.as_str() {
+        "rs" => compact_rust_symbols(text),
+        "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => compact_js_ts_symbols(text),
+        "py" | "pyi" => compact_python_symbols(text),
+        "go" => compact_go_symbols(text),
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => compact_c_cpp_symbols(text),
+        "md" | "markdown" => {
+            let headings: Vec<String> = outline_markdown(text)
+                .into_iter()
+                .map(|(_, _, h)| h)
+                .collect();
+            (headings, Vec::new())
+        }
+        _ => return None,
+    };
+
+    if doc.is_none() && pub_syms.is_empty() && other_syms.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    if let Some(d) = doc {
+        out.push_str(&format!("  doc: {d}\n"));
+    }
+    let limit = max_symbols.max(1);
+    if !pub_syms.is_empty() {
+        let shown: Vec<&str> = pub_syms.iter().take(limit).map(String::as_str).collect();
+        let rem = pub_syms.len().saturating_sub(shown.len());
+        if rem > 0 {
+            out.push_str(&format!("  pub: {} (+{rem} more)\n", shown.join(", ")));
+        } else {
+            out.push_str(&format!("  pub: {}\n", shown.join(", ")));
+        }
+    } else if !other_syms.is_empty() {
+        let shown: Vec<&str> = other_syms.iter().take(limit).map(String::as_str).collect();
+        let rem = other_syms.len().saturating_sub(shown.len());
+        if rem > 0 {
+            out.push_str(&format!("  items: {} (+{rem} more)\n", shown.join(", ")));
+        } else {
+            out.push_str(&format!("  items: {}\n", shown.join(", ")));
+        }
+    }
+    Some(out)
 }
 
 /// Builds a compact structural outline restricted to declarations strictly after `after_line`
@@ -58,6 +139,12 @@ pub(super) fn heuristic_outline_after(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    let doc_header = if after_line == 0 {
+        module_doc_summary(path, text)
+    } else {
+        None
+    };
+
     let entries: Vec<(usize, usize, String)> = match ext.as_str() {
         "rs" => outline_rust(text),
         "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => outline_js_ts(text),
@@ -71,12 +158,18 @@ pub(super) fn heuristic_outline_after(
     .filter(|(line_no, _, _)| *line_no > after_line)
     .collect();
 
-    if entries.is_empty() {
+    if entries.is_empty() && doc_header.is_none() {
         return None;
     }
 
     let body_budget = byte_budget.saturating_sub(80).max(256);
     let mut out = String::new();
+    if let Some(doc) = doc_header {
+        let doc_line = format!("// {doc}\n");
+        if doc_line.len() <= body_budget {
+            out.push_str(&doc_line);
+        }
+    }
     let mut omitted = 0usize;
     let total_entries = entries.len();
     for (idx, (line_no, indent_level, summary)) in entries.into_iter().enumerate() {
@@ -101,6 +194,321 @@ pub(super) fn heuristic_outline_after(
         out.push_str(&format!("… ({omitted} more symbol(s) omitted)\n"));
     }
     (!out.is_empty()).then_some(out)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
+fn extract_prefix_doc_lines(text: &str, prefix: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for line in text.lines().take(24) {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix(prefix) {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                parts.push(clean);
+                if parts.len() >= 2 {
+                    break;
+                }
+            }
+        } else if t.is_empty() || t.starts_with("#![") {
+            if !parts.is_empty() {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+fn extract_python_module_doc(text: &str) -> Option<String> {
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.peek() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    let first = lines.next()?.trim();
+    for quote in ["\"\"\"", "'''"] {
+        if let Some(after) = first.strip_prefix(quote) {
+            if let Some(inner) = after.strip_suffix(quote) {
+                let clean = inner.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            }
+            let mut parts = Vec::new();
+            if !after.trim().is_empty() {
+                parts.push(after.trim());
+            }
+            for next in lines.take(4) {
+                let nt = next.trim();
+                if let Some(before) = nt.strip_suffix(quote) {
+                    if !before.trim().is_empty() {
+                        parts.push(before.trim());
+                    }
+                    break;
+                }
+                if !nt.is_empty() {
+                    parts.push(nt);
+                    if parts.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+            return (!parts.is_empty()).then(|| parts.join(" "));
+        }
+    }
+    None
+}
+
+fn extract_c_style_module_doc(text: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut in_block = false;
+    for line in text.lines().take(16) {
+        let t = line.trim();
+        if in_block {
+            let stripped = t
+                .trim_start_matches('*')
+                .trim_end_matches("*/")
+                .trim();
+            if !stripped.is_empty() && !stripped.starts_with('@') {
+                parts.push(stripped);
+            }
+            if t.contains("*/") || parts.len() >= 2 {
+                break;
+            }
+            continue;
+        }
+        if t.is_empty() || t.starts_with("#!") {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("/**") {
+            let clean = rest.trim_end_matches("*/").trim();
+            if !clean.is_empty() && !clean.starts_with('@') {
+                parts.push(clean);
+            }
+            if rest.contains("*/") {
+                break;
+            }
+            in_block = true;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("//") {
+            let clean = rest.trim_start_matches('/').trim();
+            if !clean.is_empty() {
+                parts.push(clean);
+                if parts.len() >= 2 {
+                    break;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+fn extract_ident(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+fn push_unique(vec: &mut Vec<String>, item: String) {
+    if !item.is_empty() && !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+fn compact_rust_symbols(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut pub_types = Vec::new();
+    let mut pub_other = Vec::new();
+    let mut internal_items = Vec::new();
+    for line in text.lines() {
+        if leading_spaces(line) > 0 {
+            continue;
+        }
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || t.starts_with('#') {
+            continue;
+        }
+        let is_crate_pub = t.starts_with("pub ") && !t.starts_with("pub(");
+        let rest = strip_rust_vis(t);
+        let rest = rest.strip_prefix("default ").unwrap_or(rest);
+        let rest = rest.strip_prefix("async ").unwrap_or(rest);
+        let rest = rest.strip_prefix("unsafe ").unwrap_or(rest);
+        let rest = rest
+            .strip_prefix("const ")
+            .map_or(rest, |after| if after.starts_with("fn ") { after } else { rest });
+
+        let (is_type, label) = if let Some(after) = rest.strip_prefix("struct ") {
+            (true, format!("struct {}", extract_ident(after)))
+        } else if let Some(after) = rest.strip_prefix("enum ") {
+            (true, format!("enum {}", extract_ident(after)))
+        } else if let Some(after) = rest.strip_prefix("trait ") {
+            (true, format!("trait {}", extract_ident(after)))
+        } else if let Some(after) = rest.strip_prefix("type ") {
+            (true, format!("type {}", extract_ident(after)))
+        } else if let Some(after) = rest.strip_prefix("fn ") {
+            (false, format!("fn {}", extract_ident(after)))
+        } else if let Some(after) = rest.strip_prefix("const ") {
+            (false, format!("const {}", extract_ident(after)))
+        } else if let Some(after) = rest.strip_prefix("static ") {
+            (false, format!("static {}", extract_ident(after)))
+        } else if let Some(after) = rest.strip_prefix("mod ") {
+            let name = extract_ident(after);
+            if name == "tests" {
+                continue;
+            }
+            (false, format!("mod {name}"))
+        } else if let Some(after) = rest.strip_prefix("macro_rules! ") {
+            (false, format!("macro {}", extract_ident(after)))
+        } else {
+            continue;
+        };
+
+        if label.ends_with(' ') {
+            continue;
+        }
+        if is_crate_pub {
+            if is_type {
+                push_unique(&mut pub_types, label);
+            } else {
+                push_unique(&mut pub_other, label);
+            }
+        } else {
+            push_unique(&mut internal_items, label);
+        }
+    }
+    pub_types.extend(pub_other);
+    (pub_types, internal_items)
+}
+
+fn compact_js_ts_symbols(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut exported = Vec::new();
+    let mut internal = Vec::new();
+    for line in text.lines() {
+        if leading_spaces(line) > 0 {
+            continue;
+        }
+        let t = line.trim();
+        let is_export = t.starts_with("export ");
+        let rest = t
+            .strip_prefix("export default ")
+            .or_else(|| t.strip_prefix("export "))
+            .unwrap_or(t);
+        let rest = rest.strip_prefix("declare ").unwrap_or(rest);
+        let rest = rest.strip_prefix("abstract ").unwrap_or(rest);
+        let rest = rest.strip_prefix("async ").unwrap_or(rest);
+        let label = if let Some(after) = rest.strip_prefix("class ") {
+            format!("class {}", extract_ident(after))
+        } else if let Some(after) = rest.strip_prefix("interface ") {
+            format!("interface {}", extract_ident(after))
+        } else if let Some(after) = rest.strip_prefix("type ") {
+            format!("type {}", extract_ident(after))
+        } else if let Some(after) = rest.strip_prefix("enum ") {
+            format!("enum {}", extract_ident(after))
+        } else if let Some(after) = rest.strip_prefix("function ") {
+            format!("fn {}", extract_ident(after))
+        } else if is_export && let Some(after) = rest.strip_prefix("const ") {
+            format!("const {}", extract_ident(after))
+        } else {
+            continue;
+        };
+        if label.ends_with(' ') {
+            continue;
+        }
+        if is_export {
+            push_unique(&mut exported, label);
+        } else {
+            push_unique(&mut internal, label);
+        }
+    }
+    (exported, internal)
+}
+
+fn compact_python_symbols(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut pub_syms = Vec::new();
+    let mut priv_syms = Vec::new();
+    for line in text.lines() {
+        if leading_spaces(line) > 0 {
+            continue;
+        }
+        let t = line.trim();
+        let (name, label) = if let Some(after) = t.strip_prefix("class ") {
+            let id = extract_ident(after);
+            (id, format!("class {id}"))
+        } else if let Some(after) = t.strip_prefix("async def ") {
+            let id = extract_ident(after);
+            (id, format!("def {id}"))
+        } else if let Some(after) = t.strip_prefix("def ") {
+            let id = extract_ident(after);
+            (id, format!("def {id}"))
+        } else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        if name.starts_with('_') {
+            push_unique(&mut priv_syms, label);
+        } else {
+            push_unique(&mut pub_syms, label);
+        }
+    }
+    (pub_syms, priv_syms)
+}
+
+fn compact_go_symbols(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut pub_syms = Vec::new();
+    let mut priv_syms = Vec::new();
+    for line in text.lines() {
+        if leading_spaces(line) > 0 {
+            continue;
+        }
+        let t = line.trim();
+        let (name, label) = if let Some(after) = t.strip_prefix("type ") {
+            let id = extract_ident(after);
+            (id, format!("type {id}"))
+        } else if let Some(after) = t.strip_prefix("func ") {
+            if after.starts_with('(') {
+                continue;
+            }
+            let id = extract_ident(after);
+            (id, format!("func {id}"))
+        } else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        if name.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+            push_unique(&mut pub_syms, label);
+        } else {
+            push_unique(&mut priv_syms, label);
+        }
+    }
+    (pub_syms, priv_syms)
+}
+
+fn compact_c_cpp_symbols(text: &str) -> (Vec<String>, Vec<String>) {
+    let mut syms = Vec::new();
+    for (_, _, sig) in outline_c_cpp(text) {
+        push_unique(&mut syms, truncate_chars(&sig, 48));
+    }
+    (syms, Vec::new())
 }
 
 fn trim_signature(line: &str) -> String {

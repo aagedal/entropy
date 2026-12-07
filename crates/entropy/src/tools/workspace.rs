@@ -656,7 +656,7 @@ impl Workspace {
         let mut tools = vec![
             tool(
                 "read",
-                "Read file (text/image), symbol outline, or directory.",
+                "Read file (text/image), directory, or symbol outline (`outline: true` on file or dir).",
                 json!({
                     "path": { "type": "string" },
                     "offset": { "type": "integer" },
@@ -959,13 +959,22 @@ impl Workspace {
         cancel: watch::Receiver<bool>,
     ) -> Result<String, String> {
         let raw_path = str_arg(args, "path")?.to_string();
+        let outline_flag = args.get("outline").and_then(Value::as_bool).unwrap_or(false);
+        let dir_offset = args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .map_or(1, |v| usize::try_from(v).unwrap_or(usize::MAX).max(1));
         let resolver = Arc::clone(&self.resolver);
         let eager_local_read = self.host_fs.is_none();
         let (path, shown, dir_listing, eager_bytes) = tokio::task::spawn_blocking(move || {
             let path = resolver.resolve(&raw_path, Access::Read)?;
             let shown = resolver.show(&path);
             if path.is_dir() {
-                let listing = list_dir(&resolver, &path, byte_budget)?;
+                let listing = if outline_flag {
+                    outline_dir(&resolver, &path, dir_offset, byte_budget)?
+                } else {
+                    list_dir(&resolver, &path, byte_budget)?
+                };
                 Ok::<_, String>((path, shown, Some(listing), None))
             } else if eager_local_read {
                 let bytes = read_bounded_file_bytes(&path, &shown)?;
@@ -2483,6 +2492,69 @@ fn list_dir(resolver: &PathResolver, dir: &Path, byte_budget: usize) -> Result<S
     }
     if total > shown_count {
         out.push_str(&format!("({} more not shown)\n", total - shown_count));
+    }
+    Ok(out)
+}
+
+fn outline_dir(
+    resolver: &PathResolver,
+    dir: &Path,
+    offset: usize,
+    byte_budget: usize,
+) -> Result<String, String> {
+    let allowed_roots: Vec<PathBuf> = resolver.folders.iter().map(|f| f.path.clone()).collect();
+    let mut files: Vec<PathBuf> = walk_files_in_workspace(dir, None, None, &allowed_roots)?
+        .filter(|p| super::outline::supports_outline(p))
+        .collect();
+    files.sort();
+    let total = files.len();
+    let dir_shown = resolver.show(dir);
+    if total == 0 {
+        return Ok(format!(
+            "[{dir_shown}/ — 0 outlineable source files]\n{}",
+            list_dir(resolver, dir, byte_budget)?
+        ));
+    }
+    let start_idx = offset.saturating_sub(1);
+    if start_idx >= total {
+        return Err(format!("{dir_shown}/ has only {total} outlineable source files"));
+    }
+
+    let cap = byte_budget.max(1024);
+    let mut out = if start_idx > 0 {
+        format!(
+            "[{dir_shown}/ — {total} source files (directory outline, starting at file {})]\n",
+            start_idx + 1
+        )
+    } else {
+        format!("[{dir_shown}/ — {total} source files (directory outline)]\n")
+    };
+    let mut shown_files = 0usize;
+    for file in files.iter().skip(start_idx) {
+        let shown = resolver.show(file);
+        let bytes = match read_bounded_file_bytes(file, &shown) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        if bytes[..bytes.len().min(8000)].contains(&0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let line_count = text.lines().count();
+        let mut entry = format!("{shown} ({line_count}L)\n");
+        if let Some(summary) = super::outline::compact_file_summary(file, &text, 10) {
+            entry.push_str(&summary);
+        }
+        if shown_files > 0 && out.len() + entry.len() + 96 > cap {
+            let next = start_idx + shown_files + 1;
+            let remaining = total.saturating_sub(start_idx + shown_files);
+            out.push_str(&format!(
+                "… ({remaining} more file(s) omitted — call read(path={dir_shown:?}, outline=true, offset={next}) or narrow to a subdirectory)\n"
+            ));
+            return Ok(out);
+        }
+        out.push_str(&entry);
+        shown_files += 1;
     }
     Ok(out)
 }

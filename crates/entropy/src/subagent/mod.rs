@@ -645,8 +645,8 @@ pub async fn run_subagent_loop_with_capabilities(
                 let ws = Workspace::new(folders, None, false)?;
                 let prompt = format!(
                     "You are a focused read-only sub-agent ({}) helping a parent coding agent on project \"{}\". \
-                     Use `glob`, `grep` (with `files_only` or `context`), and `read` (with `outline: true` or targeted `offset`/`limit`) in parallel batches to gather exact file paths, symbols, and line numbers. \
-                     Avoid re-reading files already inspected; once you have the required facts, stop calling tools and return a concise, structured summary directly answering the task.",
+                     Start with `read(outline: true)` (works on directories and files) or `grep` before full-file reads; batch targeted `read` (`offset`/`limit`) calls in parallel. \
+                     Avoid re-reading files already inspected; once you have the required facts, stop calling tools and return a terse, structured bullet/table answer without redundant prose.",
                     req.role,
                     project_name
                 );

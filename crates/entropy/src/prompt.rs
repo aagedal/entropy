@@ -473,11 +473,11 @@ pub fn build(cfg: &PromptConfig) -> String {
 
     match (cfg.edits, cfg.subagents) {
         (true, true) => prompt.push_str(
-            "Batch same-file edits in one `edit` (`edits` array); delegate >3-file exploration to `subagent` so raw reads stay out of main context.\n",
+            "Batch same-file edits in one `edit` (`edits` array); for broad codebase surveys use `read(outline: true)` on directories or `grep` first, and delegate deep multi-file reading to `subagent` so raw reads stay out of main context.\n",
         ),
         (true, false) => prompt.push_str("Batch same-file edits in one `edit` (`edits` array).\n"),
         (false, true) => prompt.push_str(
-            "Delegate >3-file exploration to `subagent` so raw reads stay out of main context.\n",
+            "For broad codebase surveys use `read(outline: true)` on directories or `grep` first; delegate deep multi-file reading to `subagent` so raw reads stay out of main context.\n",
         ),
         (false, false) => {}
     }
@@ -578,7 +578,7 @@ mod tests {
         let p = build(&cfg);
         assert!(p.contains("Also read-only: /a/docs"));
         assert!(p.contains("`edit`") && !p.contains("`bash`"));
-        assert!(p.contains("Batch same-file edits") && p.contains(">3-file exploration"));
+        assert!(p.contains("Batch same-file edits") && p.contains("read(outline: true)") && p.contains("subagent"));
         assert!(p.contains("Run `cargo test` before finishing."));
         // Base prompt + short AGENTS.md should stay well under 2000 chars (~500 tokens).
         assert!(p.len() < 2000, "prompt too long: {} chars", p.len());
