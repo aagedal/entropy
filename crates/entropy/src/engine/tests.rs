@@ -2506,3 +2506,179 @@ async fn queued_follow_up_and_steer_are_preserved_on_early_turn_exit() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn stop_hook_blocks_completion_feeds_diagnostic_and_caps_retries() {
+    // 1. Failing `stop` hook blocks completion -> agent writes missing file -> `stop` passes.
+    let dir = std::env::temp_dir().join(format!("entropy-stop-engine-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let step1 = "data: {\"choices\":[{\"delta\":{\"content\":\"All done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let step2 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"w1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"output.txt\\\",\\\"content\\\":\\\"ok\\\"}\"}}",
+        "]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let step3 = "data: {\"choices\":[{\"delta\":{\"content\":\"Created output.txt.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let url = spawn_engine_mock_sse(vec![step1, step2, step3]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "produce output.txt"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let runner: Arc<dyn crate::tools::CommandRunner> =
+        Arc::new(crate::tools::LocalShellRunner::new(&dir));
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        Some(runner.clone()),
+        true,
+    )
+    .unwrap();
+    let hooks = HookRunner::new(
+        vec![crate::hooks::HookConfig {
+            event: HookEvent::Stop,
+            command: "test -f output.txt || (echo output.txt is missing && exit 1)".into(),
+            tools: Vec::new(),
+            timeout_secs: Some(5),
+            enabled: true,
+        }],
+        runner.clone(),
+    );
+    let cfg = TurnConfig::new(
+        store.clone(),
+        ModelEndpoint::new(url, "", "test", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_hooks(hooks)
+    .with_max_steps(6);
+
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    assert_eq!(std::fs::read_to_string(dir.join("output.txt")).unwrap(), "ok");
+    assert!(chat.messages.iter().any(|m| {
+        m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("output.txt is missing")
+    }));
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Created output.txt.")
+    );
+
+    // 2. Persistently failing `stop` hook stops cleanly after 2 retries instead of looping forever.
+    let fail_steps = vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Try 1.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Try 2.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Try 3.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Should not run.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+    ];
+    let url2 = spawn_engine_mock_sse(fail_steps).await;
+    let mut chat2 = Chat::new("p1");
+    chat2.messages.push(json!({"role": "user", "content": "do task"}));
+    store.save(&mut chat2).unwrap();
+    let (stopped2, steer_rx2, follow_up_rx2) = sessions.begin_turn(&chat2.id, "p1").unwrap();
+    let ws2 = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        Some(runner.clone()),
+        true,
+    )
+    .unwrap();
+    let always_fail_hooks = HookRunner::new(
+        vec![crate::hooks::HookConfig {
+            event: HookEvent::Stop,
+            command: "echo still failing && exit 1".into(),
+            tools: Vec::new(),
+            timeout_secs: Some(5),
+            enabled: true,
+        }],
+        runner,
+    );
+    let cfg2 = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url2, "", "test", 32_768),
+        "sys",
+        ws2,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_hooks(always_fail_hooks)
+    .with_max_steps(8);
+
+    let sink2 = Arc::new(CollectingSink::new());
+    run_turn(&sessions, sink2.clone(), cfg2, &mut chat2, stopped2, steer_rx2, follow_up_rx2)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat2.id);
+
+    let stop_nudges = chat2
+        .messages
+        .iter()
+        .filter(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("still failing")
+        })
+        .count();
+    assert_eq!(stop_nudges, 2, "expected stop hook retries to be capped at 2");
+    assert_eq!(chat2.messages.last().unwrap()["content"].as_str(), Some("Try 3."));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doom_loop_guard_detects_two_and_three_step_ping_pong_cycles_without_false_positives() {
+    // 1. 2-step cycle (A -> B repeated 3x) triggers on the 6th call with cooldown.
+    let mut guard = DoomLoopGuard::default();
+    for step in 0..5 {
+        let (tool, args) = if step % 2 == 0 {
+            ("read", r#"{"path":"a.rs"}"#)
+        } else {
+            ("edit", r#"{"path":"a.rs","old_string":"x","new_string":"y"}"#)
+        };
+        assert!(guard.record(tool, args, "Error: mismatch").is_none(), "step {step}");
+    }
+    let nudge = guard
+        .record("edit", r#"{"path":"a.rs","old_string":"x","new_string":"y"}"#, "Error: mismatch")
+        .expect("expected 2-step cycle nudge on 6th call");
+    assert!(nudge.contains("2-call cycle") && nudge.contains("read → edit"), "{nudge}");
+
+    // Cooldown prevents spamming on the very next call.
+    assert!(guard.record("read", r#"{"path":"a.rs"}"#, "ok").is_none());
+
+    // 2. 3-step cycle (A -> B -> C repeated 3x) triggers on the 9th call.
+    let mut guard3 = DoomLoopGuard::default();
+    let seq = [
+        ("glob", r#"{"pattern":"*.rs"}"#),
+        ("grep", r#"{"pattern":"foo"}"#),
+        ("read", r#"{"path":"src/lib.rs"}"#),
+    ];
+    for i in 0..8 {
+        let (t, a) = seq[i % 3];
+        assert!(guard3.record(t, a, "ok").is_none(), "step {i}");
+    }
+    let nudge3 = guard3
+        .record(seq[2].0, seq[2].1, "ok")
+        .expect("expected 3-step cycle nudge on 9th call");
+    assert!(nudge3.contains("3-call cycle") && nudge3.contains("glob → grep → read"), "{nudge3}");
+
+    // 3. Legitimate alternating read/edit across DIFFERENT files never triggers.
+    let mut guard_ok = DoomLoopGuard::default();
+    for i in 0..6 {
+        let path = format!("file_{i}.rs");
+        assert!(guard_ok.record("read", &format!(r#"{{"path":"{path}"}}"#), "ok").is_none());
+        assert!(guard_ok.record("edit", &format!(r#"{{"path":"{path}"}}"#), "ok").is_none());
+    }
+}

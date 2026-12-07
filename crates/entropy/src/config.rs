@@ -787,7 +787,7 @@ pub struct EntropyConfig {
     /// Custom user-defined tools (`[[tools]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<CustomToolConfig>,
-    /// Lifecycle hooks (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `post-turn`).
+    /// Lifecycle hooks (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `stop`, `post-turn`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
     /// Optional dedicated model/profile routing for read-only sub-agents (`[subagent]`).

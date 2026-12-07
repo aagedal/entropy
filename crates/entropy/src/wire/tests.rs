@@ -2361,3 +2361,259 @@ fn gemini_request_handles_parameterless_and_freeform_object_tool_schemas() {
     assert!(decls[3].get("parametersJsonSchema").is_none(), "read: {}", decls[3]);
     assert_eq!(decls[3]["parameters"]["properties"]["path"]["type"], "string");
 }
+
+#[tokio::test]
+async fn retries_mid_stream_disconnect_and_resets_deltas() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        // Attempt 1: send chunked 200 headers + one SSE chunk, then abruptly close TCP socket
+        // without the terminating `0\r\n\r\n` chunk so reqwest surfaces a body read error.
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"Partial \"}}]}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                partial.len(),
+                partial
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+        // Attempt 2: complete clean SSE reply.
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Clean reply.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let endpoint = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "test-model",
+        8_192,
+    );
+    let opts = StreamOptions {
+        max_retries: 2,
+        base_backoff: Duration::from_millis(10),
+        idle_timeout: Duration::from_secs(5),
+    };
+    let mut deltas = Vec::new();
+    let mut retries = Vec::new();
+    let mut on_delta = |c: &str, _r: &str| deltas.push(c.to_string());
+    let mut on_retry = |attempt: usize, _max: usize, _delay: Duration, reason: &str| {
+        retries.push((attempt, reason.to_string()));
+    };
+
+    let reply = stream_chat_with_options(
+        &http_client(),
+        &endpoint,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Duration::from_millis(0),
+        opts,
+        Some(&mut on_delta),
+        Some(&mut on_retry),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(reply.content, "Clean reply.");
+    assert_eq!(retries.len(), 1);
+    assert!(retries[0].1.contains("interrupted"), "{retries:?}");
+    // Partial text emitted before disconnect must be cleared via `on_delta("", "")` before retry.
+    assert!(deltas.iter().any(|d| d.is_empty()), "expected delta reset on retry: {deltas:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn retries_transient_http_200_json_and_sse_errors_but_not_auth_errors() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Transient HTTP 200 JSON error body (`overloaded_error`) retries and succeeds.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+            let (ct, body) = if n == 0 {
+                (
+                    "application/json",
+                    "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded, please retry\"}}\n\n",
+                )
+            } else {
+                (
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered!\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let endpoint = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "test-model",
+        8_192,
+    );
+    let opts = StreamOptions {
+        max_retries: 2,
+        base_backoff: Duration::from_millis(10),
+        idle_timeout: Duration::from_secs(5),
+    };
+    let reply = stream_chat_with_options(
+        &http_client(),
+        &endpoint,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Duration::from_millis(50),
+        opts,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply.content, "Recovered!");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.abort();
+
+    // 2. Non-transient HTTP 200 auth error fails immediately without retrying.
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let hits2 = Arc::new(AtomicUsize::new(0));
+    let hits2_srv = Arc::clone(&hits2);
+    let server2 = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener2.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            hits2_srv.fetch_add(1, Ordering::SeqCst);
+            let body = "{\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid_api_key\"}}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let endpoint2 = ModelEndpoint::new(
+        format!("http://{addr2}/v1/chat/completions"),
+        "",
+        "test-model",
+        8_192,
+    );
+    let err = stream_chat_with_options(
+        &http_client(),
+        &endpoint2,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Duration::from_millis(50),
+        opts,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("invalid_api_key"), "{err:#}");
+    assert_eq!(hits2.load(Ordering::SeqCst), 1, "auth error must not retry");
+    server2.abort();
+}
+
+#[test]
+fn schema_coercion_handles_whole_floats_and_stringified_arrays_and_objects() {
+    let read_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "offset": { "type": "integer" },
+            "limit": { "type": "integer" },
+            "ratio": { "type": "number" }
+        },
+        "required": ["path"]
+    });
+    // Whole-number float (`1.0`) and stringified whole float (`"50.0"`) coerce cleanly to integers,
+    // while `ratio` (`number`) remains a float.
+    let repaired = repair_tool_arguments_with_schema(
+        r#"{"path":"a.rs","offset":1.0,"limit":"50.0","ratio":0.5}"#,
+        Some(&read_schema),
+    );
+    let val: Value = serde_json::from_str(&repaired).unwrap();
+    assert_eq!(val["offset"], json!(1));
+    assert!(val["offset"].is_i64() || val["offset"].is_u64(), "expected integer: {val}");
+    assert_eq!(val["limit"], json!(50));
+    assert!(val["limit"].is_i64() || val["limit"].is_u64(), "expected integer: {val}");
+    assert_eq!(val["ratio"], json!(0.5));
+
+    // Non-integer float (`1.5`) must NOT be silently truncated to an integer.
+    let frac = repair_tool_arguments_with_schema(
+        r#"{"path":"a.rs","offset":1.5}"#,
+        Some(&read_schema),
+    );
+    let frac_val: Value = serde_json::from_str(&frac).unwrap();
+    assert_eq!(frac_val["offset"], json!(1.5));
+
+    // Stringified JSON array (`edits`) and object (`meta`) are unpacked and recursively coerced.
+    let edit_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" },
+                        "replace_all": { "type": "boolean" }
+                    },
+                    "required": ["old_string", "new_string"]
+                }
+            },
+            "meta": {
+                "type": "object",
+                "properties": {
+                    "retries": { "type": "integer" }
+                }
+            }
+        },
+        "required": ["path"]
+    });
+    let nested = repair_tool_arguments_with_schema(
+        r#"{"path":"a.rs","edits":"[{\"old_string\":\"a\",\"new_string\":\"b\",\"replace_all\":\"true\"}]","meta":"{\"retries\": 2.0}"}"#,
+        Some(&edit_schema),
+    );
+    let nested_val: Value = serde_json::from_str(&nested).unwrap();
+    assert_eq!(nested_val["edits"][0]["old_string"], json!("a"));
+    assert_eq!(nested_val["edits"][0]["replace_all"], json!(true));
+    assert_eq!(nested_val["meta"]["retries"], json!(2));
+}

@@ -42,8 +42,10 @@ pub fn repair_tool_arguments(raw: &str) -> String {
 /// Schema-aware variant of [`repair_tool_arguments`].
 ///
 /// In addition to structural JSON repair, when `schema` is provided:
-/// - Coerces obvious stringified primitives (`"true"`/`"false"` → `bool`, `"42"` → integer/number)
-///   strictly when the parameter's JSON Schema expects that primitive type (and does not accept `string`).
+/// - Coerces obvious stringified primitives (`"true"`/`"false"` → `bool`, `"42"`/`"42.0"` →
+///   integer/number), lossless whole-number floats (`1.0` → `1` for `integer` fields), and
+///   stringified JSON arrays/objects (`"[...]"` / `"{...}"`) strictly when the parameter's JSON
+///   Schema expects that type (and does not accept `string`).
 /// - For tools with a single required `string` parameter, coerces a bare JSON string argument
 ///   (e.g. `"src/lib.rs"`) into `{"<param>": "..."}` when unambiguous and safe.
 ///
@@ -192,14 +194,53 @@ fn coerce_value_to_schema(value: &mut Value, schema: &Value) -> bool {
             }
             changed
         }
+        Value::Number(n) => {
+            // Coerce lossless whole-number floats (e.g. `1.0`, `50.0`) emitted by local models when
+            // the schema strictly expects an `integer` (not `number`).
+            if expected_primitive_type(schema) == Some(ExpectedPrimitive::Integer)
+                && n.is_f64()
+                && let Some(i) = n.as_f64().and_then(exact_f64_to_i64)
+            {
+                *value = Value::Number(i.into());
+                true
+            } else {
+                false
+            }
+        }
         Value::String(s) => {
-            let Some(expected) = expected_primitive_type(schema) else {
-                return false;
-            };
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 return false;
             }
+            // Coerce stringified JSON arrays/objects (e.g. `"edits": "[{...}]"`) strictly when the
+            // schema expects `array`/`object` and does not accept `string`.
+            if !schema_accepts_type(schema, "string") {
+                let expects_array = schema_accepts_type(schema, "array");
+                let expects_object = schema_accepts_type(schema, "object");
+                if expects_array && !expects_object && trimmed.starts_with('[') {
+                    let parsed = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
+                        let cleaned = strip_trailing_commas(&escape_control_chars_in_json_strings(trimmed));
+                        serde_json::from_str::<Value>(&cleaned).ok()
+                    });
+                    if let Some(mut arr @ Value::Array(_)) = parsed {
+                        coerce_value_to_schema(&mut arr, schema);
+                        *value = arr;
+                        return true;
+                    }
+                } else if expects_object
+                    && !expects_array
+                    && trimmed.starts_with('{')
+                    && let Some(mut obj @ Value::Object(_)) =
+                        repair_json_object_value(trimmed, Some(schema))
+                {
+                    coerce_value_to_schema(&mut obj, schema);
+                    *value = obj;
+                    return true;
+                }
+            }
+            let Some(expected) = expected_primitive_type(schema) else {
+                return false;
+            };
             match expected {
                 ExpectedPrimitive::Bool => {
                     if trimmed.eq_ignore_ascii_case("true") {
@@ -218,6 +259,11 @@ fn coerce_value_to_schema(value: &mut Value, schema: &Value) -> bool {
                         true
                     } else if let Ok(n) = trimmed.parse::<u64>() {
                         *value = Value::Number(n.into());
+                        true
+                    } else if let Ok(f) = trimmed.parse::<f64>()
+                        && let Some(i) = exact_f64_to_i64(f)
+                    {
+                        *value = Value::Number(i.into());
                         true
                     } else {
                         false
@@ -243,6 +289,16 @@ fn coerce_value_to_schema(value: &mut Value, schema: &Value) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+/// Converts a finite whole-number `f64` within the exact IEEE-754 integer range (`±2^53`) to `i64`.
+fn exact_f64_to_i64(f: f64) -> Option<i64> {
+    const MAX_SAFE_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if f.is_finite() && f.fract() == 0.0 && (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(&f) {
+        Some(f as i64)
+    } else {
+        None
     }
 }
 

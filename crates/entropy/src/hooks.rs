@@ -11,6 +11,9 @@
 //!   run through `engine::run_turn`); ideal for auto-formatters (`rustfmt {{path}}`) or fast
 //!   checkers. Non-zero exit appends a concise diagnostic tail to the tool result.
 //! - `post-tool`: runs after any matching tool finishes; non-zero exit appends a concise diagnostic tail.
+//! - `stop`: runs before an agent turn finishes with no tool calls; a non-zero exit **blocks**
+//!   completion (up to a bounded retry cap) and feeds the diagnostic tail back into the loop so
+//!   the agent can fix failing checks before handing off.
 //! - `post-turn`: runs once when an agent turn completes (e.g. desktop notifications or final sweeps).
 
 use std::path::Path;
@@ -34,6 +37,7 @@ pub enum HookEvent {
     PreTool,
     PostEdit,
     PostTool,
+    Stop,
     PostTurn,
 }
 
@@ -43,6 +47,7 @@ impl HookEvent {
             Self::PreTool => "pre-tool",
             Self::PostEdit => "post-edit",
             Self::PostTool => "post-tool",
+            Self::Stop => "stop",
             Self::PostTurn => "post-turn",
         }
     }
@@ -96,6 +101,13 @@ impl HookConfig {
 /// Result of running `pre-tool` hooks before a tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreToolHookOutcome {
+    Allow,
+    Block { reason: String },
+}
+
+/// Result of running `stop` hooks before an agent turn finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopHookOutcome {
     Allow,
     Block { reason: String },
 }
@@ -237,6 +249,46 @@ impl HookRunner {
         } else {
             Some(notes.join("\n"))
         }
+    }
+
+    /// Runs all matching `stop` hooks right before an agent turn finishes.
+    ///
+    /// The first failing hook blocks completion and returns a concise diagnostic reason so the
+    /// turn engine can feed it back to the model (up to a bounded retry cap).
+    pub async fn run_stop(&self, cancel: watch::Receiver<bool>) -> StopHookOutcome {
+        for hook in &self.hooks {
+            if *cancel.borrow() {
+                return StopHookOutcome::Allow;
+            }
+            if !hook.matches(HookEvent::Stop, None) {
+                continue;
+            }
+            let cmd = render_hook_command(hook, None, None);
+            match self.runner.run(&cmd, hook.timeout(), cancel.clone()).await {
+                Ok(out) if out.exit_summary == "exit code 0" => {}
+                Ok(out) => {
+                    if *cancel.borrow() {
+                        return StopHookOutcome::Allow;
+                    }
+                    let tail = hook_tail(&out.output);
+                    let reason = if tail.is_empty() {
+                        format!("stop hook failed ({})", out.exit_summary)
+                    } else {
+                        format!("stop hook failed ({}):\n{tail}", out.exit_summary)
+                    };
+                    return StopHookOutcome::Block { reason };
+                }
+                Err(err) => {
+                    if *cancel.borrow() {
+                        return StopHookOutcome::Allow;
+                    }
+                    return StopHookOutcome::Block {
+                        reason: format!("stop hook error: {err}"),
+                    };
+                }
+            }
+        }
+        StopHookOutcome::Allow
     }
 
     /// Runs all matching `post-turn` hooks when an agent turn completes.
@@ -519,6 +571,41 @@ mod tests {
         assert!(hr.run_post_edit("edit", &paths, rx).await.is_none());
         let lines = std::fs::read_to_string(&counter_file).unwrap();
         assert_eq!(lines.lines().count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_hook_blocks_until_passing_and_respects_cancel() {
+        let dir = std::env::temp_dir().join(format!("entropy-stop-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("deliverable.txt");
+
+        let parsed: HookConfig = toml::from_str(
+            "event = \"stop\"\ncommand = \"test -f deliverable.txt || (echo missing deliverable && exit 1)\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.event, HookEvent::Stop);
+        assert_eq!(parsed.event.label(), "stop");
+
+        let runner = Arc::new(LocalShellRunner::new(&dir));
+        let hr = HookRunner::new(vec![parsed], runner);
+        let (tx, rx) = watch::channel(false);
+
+        assert!(matches!(
+            hr.run_stop(rx.clone()).await,
+            StopHookOutcome::Block { ref reason } if reason.contains("missing deliverable")
+        ));
+
+        // Once the condition is satisfied, `stop` allows completion.
+        std::fs::write(&marker, "ready").unwrap();
+        assert_eq!(hr.run_stop(rx.clone()).await, StopHookOutcome::Allow);
+
+        // If cancelled before execution, `stop` never blocks.
+        std::fs::remove_file(&marker).unwrap();
+        let _ = tx.send(true);
+        assert_eq!(hr.run_stop(rx).await, StopHookOutcome::Allow);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

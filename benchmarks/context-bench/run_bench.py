@@ -252,8 +252,19 @@ def summarize_trace(
     verified: bool | None = None,
     verify_note: str = "",
     exit_code: int = 0,
+    trial: int | None = None,
+    trace_path: str | None = None,
+    output_path: str | None = None,
 ) -> dict[str, Any]:
     """Computes headline context-efficiency metrics from a single harness+scenario trace."""
+    extra: dict[str, Any] = {}
+    if trial is not None:
+        extra["trial"] = trial
+    if trace_path is not None:
+        extra["trace_path"] = trace_path
+    if output_path is not None:
+        extra["output_path"] = output_path
+
     if not records:
         return {
             "harness": harness,
@@ -280,6 +291,7 @@ def summarize_trace(
             "verify_note": verify_note,
             "exit_code": exit_code,
             "elapsed_s": round(elapsed_s, 2),
+            **extra,
         }
 
     first = records[0]
@@ -326,10 +338,144 @@ def summarize_trace(
         "verify_note": verify_note,
         "exit_code": exit_code,
         "elapsed_s": round(elapsed_s or sum(float(r.get("latency_ms") or 0) for r in records) / 1000.0, 2),
+        **extra,
     }
 
 
-def render_markdown_report(rows: list[dict[str, Any]]) -> str:
+DEFAULT_TOKEN_COST_WEIGHT = 0.005
+
+
+def row_passed(row: dict[str, Any]) -> bool:
+    """Returns True when a single trial row succeeded (verified pass, or clean non-empty completion)."""
+    if row.get("verified") is not None:
+        return bool(row["verified"])
+    return int(row.get("exit_code", 0)) == 0 and int(row.get("steps", 0)) > 0
+
+
+def row_is_catastrophic_failure(row: dict[str, Any]) -> bool:
+    """Returns True for timeouts, non-zero exits, or zero-step collapses."""
+    return int(row.get("exit_code", 0)) != 0 or int(row.get("steps", 0)) == 0
+
+
+def compute_blended_score(
+    rows: list[dict[str, Any]],
+    token_cost_weight: float = DEFAULT_TOKEN_COST_WEIGHT,
+) -> dict[str, Any]:
+    """
+    Computes a Meta-Harness-style blended score strictly from raw trial metrics:
+        score = pass_rate - token_cost_weight * (mean_total_tokens / 1_000_000)
+
+    Always recomputed from raw stored rows (never trusts a cached derived score) so changes to
+    `token_cost_weight` compare baseline and challenger under the exact same formula.
+    """
+    if not rows:
+        return {
+            "trials": 0,
+            "passed": 0,
+            "pass_rate": 0.0,
+            "catastrophic_failures": 0,
+            "mean_total_tokens": 0.0,
+            "token_cost_weight": token_cost_weight,
+            "blended_score": 0.0,
+        }
+    total = len(rows)
+    passed = sum(1 for r in rows if row_passed(r))
+    catastrophic = sum(1 for r in rows if row_is_catastrophic_failure(r))
+    total_tokens = [
+        int(r.get("cumulative_prompt_tokens", 0)) + int(r.get("cumulative_completion_tokens", 0))
+        for r in rows
+    ]
+    mean_tokens = sum(total_tokens) / total
+    pass_rate = passed / total
+    blended = pass_rate - token_cost_weight * (mean_tokens / 1_000_000.0)
+    return {
+        "trials": total,
+        "passed": passed,
+        "pass_rate": round(pass_rate, 4),
+        "catastrophic_failures": catastrophic,
+        "mean_total_tokens": round(mean_tokens, 1),
+        "token_cost_weight": token_cost_weight,
+        "blended_score": round(blended, 4),
+    }
+
+
+def aggregate_trials(
+    rows: list[dict[str, Any]],
+    token_cost_weight: float = DEFAULT_TOKEN_COST_WEIGHT,
+) -> list[dict[str, Any]]:
+    """Groups multi-trial rows by `(scenario, harness, model, source)` with spread & blended score."""
+    grouped: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        key = (
+            str(row.get("scenario", "")),
+            str(row.get("harness", "")),
+            str(row.get("model", "")),
+            str(row.get("source", "")),
+        )
+        grouped.setdefault(key, []).append(row)
+
+    summary: list[dict[str, Any]] = []
+    for (scenario, harness, model, source), group in grouped.items():
+        score = compute_blended_score(group, token_cost_weight=token_cost_weight)
+        cum_prompts = [int(r.get("cumulative_prompt_tokens", 0)) for r in group]
+        elapsed = [float(r.get("elapsed_s", 0.0)) for r in group]
+        summary.append(
+            {
+                "scenario": scenario,
+                "harness": harness,
+                "model": model,
+                "source": source,
+                "trials": score["trials"],
+                "passed": score["passed"],
+                "pass_rate": score["pass_rate"],
+                "catastrophic_failures": score["catastrophic_failures"],
+                "mean_cumulative_prompt_tokens": round(sum(cum_prompts) / len(cum_prompts), 1),
+                "min_cumulative_prompt_tokens": min(cum_prompts),
+                "max_cumulative_prompt_tokens": max(cum_prompts),
+                "mean_elapsed_s": round(sum(elapsed) / len(elapsed), 2),
+                "min_elapsed_s": round(min(elapsed), 2),
+                "max_elapsed_s": round(max(elapsed), 2),
+                "blended_score": score["blended_score"],
+            }
+        )
+    return summary
+
+
+def compare_against_baseline(
+    challenger_rows: list[dict[str, Any]],
+    baseline_rows: list[dict[str, Any]],
+    token_cost_weight: float = DEFAULT_TOKEN_COST_WEIGHT,
+    min_delta: float = 0.01,
+) -> dict[str, Any]:
+    """
+    Recomputes both baseline and challenger blended scores from raw trial rows under identical
+    `token_cost_weight`, returning deltas and a promotion verdict (`promote` / `noise` / `regress`).
+    """
+    base = compute_blended_score(baseline_rows, token_cost_weight=token_cost_weight)
+    chal = compute_blended_score(challenger_rows, token_cost_weight=token_cost_weight)
+    delta = round(chal["blended_score"] - base["blended_score"], 4)
+    if delta >= min_delta:
+        verdict = "promote"
+    elif delta <= -min_delta:
+        verdict = "regress"
+    else:
+        verdict = "noise"
+    return {
+        "token_cost_weight": token_cost_weight,
+        "min_delta": min_delta,
+        "baseline": base,
+        "challenger": chal,
+        "blended_delta": delta,
+        "pass_rate_delta": round(chal["pass_rate"] - base["pass_rate"], 4),
+        "verdict": verdict,
+    }
+
+
+def render_markdown_report(
+    rows: list[dict[str, Any]],
+    token_cost_weight: float = DEFAULT_TOKEN_COST_WEIGHT,
+    baseline_comparison: dict[str, Any] | None = None,
+) -> str:
     """Renders a publication-ready Markdown benchmark table grouped by scenario."""
     lines = [
         "# Coding Agent Harness Context-Use Benchmark",
@@ -391,6 +537,60 @@ def render_markdown_report(rows: list[dict[str, Any]]) -> str:
                     f"{r['peak_prompt_tokens']:,} | {r['cumulative_prompt_tokens']:,} | "
                     f"{cache_col} | {r['elapsed_s']:.1f}s |"
                 )
+        lines.append("")
+
+    agg = aggregate_trials(rows, token_cost_weight=token_cost_weight)
+    if any(item["trials"] > 1 for item in agg):
+        lines.append("## Multi-Trial Summary (Mean / Spread / Blended Score)")
+        lines.append("")
+        lines.append(
+            f"Blended score = `pass_rate - {token_cost_weight} * (mean_total_tokens / 1M)`, "
+            "always recomputed from raw trial metrics."
+        )
+        lines.append("")
+        lines.append(
+            "| Scenario | Harness | Model | Pass | Collapses | Mean Cum. Prompt Tok (Min–Max) | Mean Elapsed (Min–Max) | Blended Score |"
+        )
+        lines.append(
+            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |"
+        )
+        for item in sorted(agg, key=lambda x: (x["scenario"], -x["blended_score"], x["harness"])):
+            pass_col = f"{item['passed']}/{item['trials']} ({item['pass_rate'] * 100:.0f}%)"
+            tok_col = (
+                f"{item['mean_cumulative_prompt_tokens']:,.0f} "
+                f"({item['min_cumulative_prompt_tokens']:,}–{item['max_cumulative_prompt_tokens']:,})"
+            )
+            time_col = (
+                f"{item['mean_elapsed_s']:.1f}s "
+                f"({item['min_elapsed_s']:.1f}–{item['max_elapsed_s']:.1f}s)"
+            )
+            lines.append(
+                f"| {item['scenario']} | **{item['harness']}** | `{item['model'] or '—'}` | "
+                f"{pass_col} | {item['catastrophic_failures']} | {tok_col} | {time_col} | "
+                f"{item['blended_score']:.4f} |"
+            )
+        lines.append("")
+
+    if baseline_comparison is not None:
+        base = baseline_comparison["baseline"]
+        chal = baseline_comparison["challenger"]
+        lines.append("## Baseline Comparison (Recomputed Under Identical Weights)")
+        lines.append("")
+        lines.append(
+            f"- **Formula:** `pass_rate - {baseline_comparison['token_cost_weight']} * (mean_total_tokens / 1M)` "
+            f"(promotion margin: `±{baseline_comparison['min_delta']:.4f}`)"
+        )
+        lines.append(
+            f"- **Baseline:** pass `{base['passed']}/{base['trials']}` ({base['pass_rate'] * 100:.1f}%), "
+            f"mean tokens `{base['mean_total_tokens']:,.0f}`, blended `{base['blended_score']:.4f}`"
+        )
+        lines.append(
+            f"- **Challenger:** pass `{chal['passed']}/{chal['trials']}` ({chal['pass_rate'] * 100:.1f}%), "
+            f"mean tokens `{chal['mean_total_tokens']:,.0f}`, blended `{chal['blended_score']:.4f}`"
+        )
+        lines.append(
+            f"- **Delta:** `{baseline_comparison['blended_delta']:+.4f}` → **{baseline_comparison['verdict'].upper()}**"
+        )
         lines.append("")
 
     return "\n".join(lines)
@@ -656,8 +856,10 @@ def run_one(
     upstream_api_key: str | None = None,
     context_window: int | None = None,
     timeout_s: int = 480,
+    trial: int | None = None,
 ) -> dict[str, Any]:
-    log_path = out_dir / "traces" / f"{harness}__{scenario}.jsonl"
+    suffix = f"__t{trial}" if trial is not None else ""
+    log_path = out_dir / "traces" / f"{harness}__{scenario}{suffix}.jsonl"
     if log_path.exists():
         log_path.unlink()
 
@@ -728,12 +930,16 @@ def run_one(
                 stdout_text = proc.stdout or ""
                 out_txt_dir = out_dir / "outputs"
                 out_txt_dir.mkdir(parents=True, exist_ok=True)
-                (out_txt_dir / f"{harness}__{scenario}.txt").write_text(
-                    stdout_text, encoding="utf-8"
-                )
+                out_file = out_txt_dir / f"{harness}__{scenario}{suffix}.txt"
+                out_file.write_text(stdout_text, encoding="utf-8")
+                stderr_text = proc.stderr or ""
+                if stderr_text.strip():
+                    (out_txt_dir / f"{harness}__{scenario}{suffix}.stderr.txt").write_text(
+                        stderr_text, encoding="utf-8"
+                    )
                 if proc.returncode != 0:
                     sys.stderr.write(
-                        f"[warn] {harness}/{scenario} exited {proc.returncode}: {(proc.stderr or '')[:400]}\n"
+                        f"[warn] {harness}/{scenario}{suffix} exited {proc.returncode}: {stderr_text[:400]}\n"
                     )
             except subprocess.TimeoutExpired as exc:
                 elapsed_s = time.monotonic() - t0
@@ -744,10 +950,14 @@ def run_one(
                 out_txt_dir = out_dir / "outputs"
                 out_txt_dir.mkdir(parents=True, exist_ok=True)
                 partial_out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
-                (out_txt_dir / f"{harness}__{scenario}.txt").write_text(
-                    partial_out, encoding="utf-8"
-                )
-                sys.stderr.write(f"[warn] {harness}/{scenario} timed out after {elapsed_s:.1f}s\n")
+                out_file = out_txt_dir / f"{harness}__{scenario}{suffix}.txt"
+                out_file.write_text(partial_out, encoding="utf-8")
+                partial_err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
+                if partial_err.strip():
+                    (out_txt_dir / f"{harness}__{scenario}{suffix}.stderr.txt").write_text(
+                        partial_err, encoding="utf-8"
+                    )
+                sys.stderr.write(f"[warn] {harness}/{scenario}{suffix} timed out after {elapsed_s:.1f}s\n")
             if scenario == "S4-multi-turn-fix" and not mock and exit_code != 124:
                 verified, verify_note = verify_s4_workspace(work_repo, cargo_target_dir)
             elif scenario == "S5-compaction-retention" and not mock and exit_code != 124:
@@ -766,6 +976,9 @@ def run_one(
         verified=verified,
         verify_note=verify_note,
         exit_code=exit_code,
+        trial=trial,
+        trace_path=str(log_path.relative_to(out_dir)) if log_path.exists() else None,
+        output_path=f"outputs/{harness}__{scenario}{suffix}.txt",
     )
 
 
@@ -836,6 +1049,30 @@ def main() -> int:
     parser.add_argument("--max-steps", type=int, default=25, help="Max steps for Entropy runs")
     parser.add_argument("--timeout", type=int, default=480, help="Per-harness timeout in seconds")
     parser.add_argument(
+        "--trials",
+        type=int,
+        default=1,
+        help="Number of trials per harness+scenario (use >=3 to measure variance & collapses)",
+    )
+    parser.add_argument(
+        "--token-cost-weight",
+        type=float,
+        default=DEFAULT_TOKEN_COST_WEIGHT,
+        help="Token penalty weight λ per 1M total tokens in blended score (default: 0.005)",
+    )
+    parser.add_argument(
+        "--compare-baseline",
+        type=Path,
+        default=None,
+        help="Optional baseline results.json to compare against under identical weights",
+    )
+    parser.add_argument(
+        "--min-delta",
+        type=float,
+        default=0.01,
+        help="Minimum blended score margin required to mark a baseline comparison as PROMOTE",
+    )
+    parser.add_argument(
         "--upstream-api-key",
         default=None,
         help="Optional Bearer token injected by proxy on upstream requests (auto-reads Agent Superviser key on :8787)",
@@ -874,32 +1111,60 @@ def main() -> int:
         else args.entropy_bin
     )
 
+    if args.trials < 1:
+        parser.error("--trials must be >= 1")
+
     for scenario in scenarios:
         for harness in harnesses:
-            print(f"Running {harness} on {scenario} ({args.model})…", flush=True)
-            row = run_one(
-                harness=harness,
-                scenario=scenario,
-                upstream=args.upstream,
-                model=args.model,
-                repo=args.repo.resolve(),
-                out_dir=args.out,
-                entropy_bin=entropy_bin,
-                max_steps=args.max_steps,
-                mock=args.mock,
-                upstream_api_key=upstream_api_key,
-                context_window=context_window,
-                timeout_s=args.timeout,
-            )
-            rows.append(row)
-            (args.out / "results.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
-            (args.out / "REPORT.md").write_text(render_markdown_report(rows), encoding="utf-8")
+            for trial_idx in range(1, args.trials + 1):
+                trial_num = trial_idx if args.trials > 1 else None
+                trial_tag = f" [trial {trial_idx}/{args.trials}]" if args.trials > 1 else ""
+                print(f"Running {harness} on {scenario} ({args.model}){trial_tag}…", flush=True)
+                row = run_one(
+                    harness=harness,
+                    scenario=scenario,
+                    upstream=args.upstream,
+                    model=args.model,
+                    repo=args.repo.resolve(),
+                    out_dir=args.out,
+                    entropy_bin=entropy_bin,
+                    max_steps=args.max_steps,
+                    mock=args.mock,
+                    upstream_api_key=upstream_api_key,
+                    context_window=context_window,
+                    timeout_s=args.timeout,
+                    trial=trial_num,
+                )
+                rows.append(row)
+                (args.out / "results.json").write_text(
+                    json.dumps(rows, indent=2) + "\n", encoding="utf-8"
+                )
+                (args.out / "REPORT.md").write_text(
+                    render_markdown_report(rows, token_cost_weight=args.token_cost_weight),
+                    encoding="utf-8",
+                )
 
     if args.import_telemetry is not None:
         rows.extend(load_imported_telemetry(args.import_telemetry))
 
+    baseline_comparison = None
+    if args.compare_baseline is not None:
+        baseline_rows = json.loads(args.compare_baseline.read_text(encoding="utf-8"))
+        if not isinstance(baseline_rows, list):
+            parser.error(f"{args.compare_baseline} must contain a JSON array of benchmark rows")
+        baseline_comparison = compare_against_baseline(
+            rows,
+            baseline_rows,
+            token_cost_weight=args.token_cost_weight,
+            min_delta=args.min_delta,
+        )
+
     (args.out / "results.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
-    md = render_markdown_report(rows)
+    md = render_markdown_report(
+        rows,
+        token_cost_weight=args.token_cost_weight,
+        baseline_comparison=baseline_comparison,
+    )
     (args.out / "REPORT.md").write_text(md, encoding="utf-8")
     print("\n" + md)
     return 0

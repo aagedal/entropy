@@ -331,7 +331,13 @@ pub fn compute_approval_diff_preview(
         let Some(new_content) = val["content"].as_str() else {
             return Vec::new();
         };
-        entropy::unified_diff(rel_path, &existing, new_content, 2, 40)
+        let append = val.get("append").and_then(Value::as_bool).unwrap_or(false);
+        let target_content = if append {
+            format!("{existing}{new_content}")
+        } else {
+            new_content.to_string()
+        };
+        entropy::unified_diff(rel_path, &existing, &target_content, 2, 40)
     } else if let Some(edits_arr) = val.get("edits").and_then(Value::as_array) {
         let specs: Vec<entropy::EditSpec> = edits_arr
             .iter()

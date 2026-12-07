@@ -670,6 +670,105 @@ class ContextBenchTests(unittest.TestCase):
             "/api/v2/v1/models",
         )
 
+    def test_multi_trial_aggregation_blended_score_and_baseline_comparison(self) -> None:
+        base_rows = [
+            {
+                "harness": "entropy",
+                "scenario": "S4-multi-turn-fix",
+                "model": "qwen3.8-27b",
+                "source": "proxy",
+                "steps": 8,
+                "step0_prompt_tokens": 1300,
+                "peak_prompt_tokens": 25000,
+                "cumulative_prompt_tokens": 120000,
+                "cumulative_completion_tokens": 4000,
+                "cache_hit_pct": 80.0,
+                "tool_count": 7,
+                "tools_chars": 2100,
+                "verified": True,
+                "verify_note": "pass",
+                "exit_code": 0,
+                "elapsed_s": 120.0,
+                "trial": 1,
+            },
+            {
+                "harness": "entropy",
+                "scenario": "S4-multi-turn-fix",
+                "model": "qwen3.8-27b",
+                "source": "proxy",
+                "steps": 2,
+                "step0_prompt_tokens": 1300,
+                "peak_prompt_tokens": 9000,
+                "cumulative_prompt_tokens": 18000,
+                "cumulative_completion_tokens": 500,
+                "cache_hit_pct": 20.0,
+                "tool_count": 7,
+                "tools_chars": 2100,
+                "verified": False,
+                "verify_note": "timeout (480s)",
+                "exit_code": 124,
+                "elapsed_s": 480.0,
+                "trial": 2,
+            },
+            {
+                "harness": "entropy",
+                "scenario": "S4-multi-turn-fix",
+                "model": "qwen3.8-27b",
+                "source": "proxy",
+                "steps": 7,
+                "step0_prompt_tokens": 1300,
+                "peak_prompt_tokens": 22000,
+                "cumulative_prompt_tokens": 102000,
+                "cumulative_completion_tokens": 3500,
+                "cache_hit_pct": 78.0,
+                "tool_count": 7,
+                "tools_chars": 2100,
+                "verified": True,
+                "verify_note": "pass",
+                "exit_code": 0,
+                "elapsed_s": 100.0,
+                "trial": 3,
+            },
+        ]
+
+        agg = run_bench.aggregate_trials(base_rows, token_cost_weight=0.005)
+        self.assertEqual(len(agg), 1)
+        item = agg[0]
+        self.assertEqual(item["trials"], 3)
+        self.assertEqual(item["passed"], 2)
+        self.assertAlmostEqual(item["pass_rate"], 2 / 3, places=4)
+        self.assertEqual(item["catastrophic_failures"], 1)
+        self.assertEqual(item["min_cumulative_prompt_tokens"], 18000)
+        self.assertEqual(item["max_cumulative_prompt_tokens"], 120000)
+
+        # Challenger eliminates the timeout collapse -> 3/3 pass -> PROMOTE.
+        challenger_rows = [dict(r) for r in base_rows]
+        challenger_rows[1]["verified"] = True
+        challenger_rows[1]["exit_code"] = 0
+        challenger_rows[1]["elapsed_s"] = 110.0
+
+        cmp = run_bench.compare_against_baseline(
+            challenger_rows, base_rows, token_cost_weight=0.005, min_delta=0.01
+        )
+        self.assertEqual(cmp["verdict"], "promote")
+        self.assertGreater(cmp["blended_delta"], 0.3)
+
+        # Identical rows recomputed under a different cost weight must stay NOISE (delta == 0),
+        # preventing stale-weight promotion bugs.
+        cmp_same = run_bench.compare_against_baseline(
+            base_rows, base_rows, token_cost_weight=0.02, min_delta=0.01
+        )
+        self.assertEqual(cmp_same["blended_delta"], 0.0)
+        self.assertEqual(cmp_same["verdict"], "noise")
+
+        md = run_bench.render_markdown_report(
+            challenger_rows, token_cost_weight=0.005, baseline_comparison=cmp
+        )
+        self.assertIn("## Multi-Trial Summary (Mean / Spread / Blended Score)", md)
+        self.assertIn("3/3 (100%)", md)
+        self.assertIn("## Baseline Comparison (Recomputed Under Identical Weights)", md)
+        self.assertIn("**PROMOTE**", md)
+
 
 if __name__ == "__main__":
     unittest.main()

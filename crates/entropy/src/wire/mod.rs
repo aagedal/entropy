@@ -277,6 +277,7 @@ pub type DeltaCallback<'a> = &'a mut (dyn FnMut(&str, &str) + Send);
 
 /// Optional callback invoked before sleeping on a transient retry: `(attempt, max_retries, delay, reason)`.
 pub type RetryCallback<'a> = &'a mut (dyn FnMut(usize, usize, Duration, &str) + Send);
+type BorrowedRetryCallback<'a, 'b> = &'a mut (dyn FnMut(usize, usize, Duration, &str) + Send + 'b);
 
 /// Resilience settings for HTTP streaming requests (retries, backoff, and per-chunk idle timeout).
 #[derive(Debug, Clone, Copy)]
@@ -405,7 +406,7 @@ pub async fn stream_chat_with_cache(
     options: StreamOptions,
     cache_hint: Option<&CacheHint>,
     mut on_delta: Option<DeltaCallback<'_>>,
-    on_retry: Option<RetryCallback<'_>>,
+    mut on_retry: Option<RetryCallback<'_>>,
 ) -> anyhow::Result<StreamReply> {
     let wire = endpoint.wire_protocol();
     let remaining_window = if endpoint.context_window > 0 {
@@ -438,158 +439,213 @@ pub async fn stream_chat_with_cache(
         }
     }
     apply_cache_hints(&mut body, endpoint, wire, cache_hint);
-    let response =
-        send_request_with_retry(client, endpoint, wire, &body, true, options, on_retry).await?;
 
-    let mut reply = StreamReply::default();
-    let mut calls: Vec<ToolCall> = Vec::new();
-    let mut openai_state = crate::engine::sse::OpenAiStreamState::default();
-    let mut anthropic_state = AnthropicStreamState::default();
-    let mut responses_state = ResponsesStreamState::default();
-    let mut repetition_guard = StreamRepetitionGuard::new();
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut saw_sse_event = false;
-    let mut raw_non_sse: Vec<u8> = Vec::new();
-    const MAX_NON_SSE_CAPTURE: usize = 8 * 1024;
-    let mut last = Instant::now();
-    let mut stream = response.bytes_stream();
+    let mut stream_attempt = 0usize;
+    let (mut reply, mut calls) = loop {
+        let response = send_request_with_retry(
+            client,
+            endpoint,
+            wire,
+            &body,
+            true,
+            options,
+            on_retry.as_deref_mut(),
+        )
+        .await?;
 
-    'stream_loop: loop {
-        let next = tokio::time::timeout(options.idle_timeout, stream.next())
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "model stream timed out after {}s with no data",
-                    options.idle_timeout.as_secs()
-                )
-            })?;
-        let Some(chunk) = next else {
-            break;
-        };
-        let prev_len = buffer.len();
-        let bytes = chunk.context("the reply was cut off")?;
-        const MAX_SSE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
-        if buffer.len().saturating_add(bytes.len()) > MAX_SSE_BUFFER_BYTES {
-            bail!("model stream event exceeded {} MiB buffer limit", MAX_SSE_BUFFER_BYTES / (1024 * 1024));
-        }
-        buffer.extend_from_slice(&bytes);
-        let mut consumed = 0usize;
-        // Start scanning just before the newly appended bytes so incomplete large events
-        // aren't rescanned from byte 0 on every chunk (`\r\n\r\n` is 4 bytes, so back up 3).
-        let mut scan_from = prev_len.saturating_sub(3);
-        while let Some((rel_start, rel_end)) = find_sse_event_end(&buffer[scan_from..]) {
-            let start = scan_from + rel_start;
-            let end = scan_from + rel_end;
-            let event = &buffer[consumed..start];
-            if !saw_sse_event {
-                if has_sse_field_line(event) {
-                    saw_sse_event = true;
-                    raw_non_sse.clear();
-                } else {
-                    capture_non_sse(&mut raw_non_sse, &buffer[consumed..end], MAX_NON_SSE_CAPTURE);
+        let mut reply = StreamReply::default();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut openai_state = crate::engine::sse::OpenAiStreamState::default();
+        let mut anthropic_state = AnthropicStreamState::default();
+        let mut responses_state = ResponsesStreamState::default();
+        let mut repetition_guard = StreamRepetitionGuard::new();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut saw_sse_event = false;
+        let mut emitted_delta = false;
+        let mut raw_non_sse: Vec<u8> = Vec::new();
+        const MAX_NON_SSE_CAPTURE: usize = 8 * 1024;
+        let mut last = Instant::now();
+        let mut stream = response.bytes_stream();
+
+        let stream_outcome: Result<(), (anyhow::Error, Option<String>)> = 'attempt: {
+            'stream_loop: loop {
+                let next = match tokio::time::timeout(options.idle_timeout, stream.next()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        let secs = options.idle_timeout.as_secs();
+                        let err = anyhow::anyhow!("model stream timed out after {secs}s with no data");
+                        let reason = format!("stream timed out after {}s", secs.max(1));
+                        break 'attempt Err((err, Some(reason)));
+                    }
+                };
+                let Some(chunk) = next else {
+                    break;
+                };
+                let prev_len = buffer.len();
+                let bytes = match chunk.context("the reply was cut off") {
+                    Ok(b) => b,
+                    Err(err) => break 'attempt Err((err, Some("stream interrupted".to_string()))),
+                };
+                const MAX_SSE_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+                if buffer.len().saturating_add(bytes.len()) > MAX_SSE_BUFFER_BYTES {
+                    let err = anyhow::anyhow!(
+                        "model stream event exceeded {} MiB buffer limit",
+                        MAX_SSE_BUFFER_BYTES / (1024 * 1024)
+                    );
+                    break 'attempt Err((err, None));
+                }
+                buffer.extend_from_slice(&bytes);
+                let mut consumed = 0usize;
+                // Start scanning just before the newly appended bytes so incomplete large events
+                // aren't rescanned from byte 0 on every chunk (`\r\n\r\n` is 4 bytes, so back up 3).
+                let mut scan_from = prev_len.saturating_sub(3);
+                while let Some((rel_start, rel_end)) = find_sse_event_end(&buffer[scan_from..]) {
+                    let start = scan_from + rel_start;
+                    let end = scan_from + rel_end;
+                    let event = &buffer[consumed..start];
+                    if !saw_sse_event {
+                        if has_sse_field_line(event) {
+                            saw_sse_event = true;
+                            raw_non_sse.clear();
+                        } else {
+                            capture_non_sse(&mut raw_non_sse, &buffer[consumed..end], MAX_NON_SSE_CAPTURE);
+                        }
+                    }
+                    let parse_res = match wire {
+                        WireProtocol::OpenAiCompletions => {
+                            crate::engine::sse::consume_sse_event_with_state(
+                                event,
+                                &mut reply,
+                                &mut calls,
+                                &mut openai_state,
+                            )
+                        }
+                        WireProtocol::AnthropicMessages => consume_anthropic_sse(
+                            event,
+                            &mut reply,
+                            &mut calls,
+                            &mut anthropic_state,
+                        ),
+                        WireProtocol::OpenAiResponses => consume_responses_sse(
+                            event,
+                            &mut reply,
+                            &mut calls,
+                            &mut responses_state,
+                        ),
+                        WireProtocol::GoogleGenAi => consume_gemini_sse(event, &mut reply, &mut calls),
+                    };
+                    if let Err(err) = parse_res {
+                        let retry_reason = is_transient_stream_error_message(&err.to_string())
+                            .then(|| "transient stream error".to_string());
+                        break 'attempt Err((err, retry_reason));
+                    }
+                    consumed = end;
+                    scan_from = end;
+                    if let Some(abort) = repetition_guard.check(&reply.content, &reply.reasoning) {
+                        apply_repetition_abort(&mut reply, &mut calls, abort);
+                        if let Some(cb) = on_delta.as_deref_mut() {
+                            cb(&reply.content, &reply.reasoning);
+                            emitted_delta = true;
+                        }
+                        break 'stream_loop;
+                    }
+                }
+                if consumed > 0 {
+                    buffer.drain(..consumed);
+                }
+                if last.elapsed() >= delta_every
+                    && let Some(cb) = on_delta.as_deref_mut()
+                {
+                    cb(&reply.content, &reply.reasoning);
+                    emitted_delta = true;
+                    last = Instant::now();
                 }
             }
-            match wire {
-                WireProtocol::OpenAiCompletions => {
-                    crate::engine::sse::consume_sse_event_with_state(
-                        event,
-                        &mut reply,
-                        &mut calls,
-                        &mut openai_state,
-                    )?;
+            if !reply.is_repetition_aborted() && !buffer.is_empty() {
+                if !saw_sse_event {
+                    if has_sse_field_line(&buffer) {
+                        saw_sse_event = true;
+                        raw_non_sse.clear();
+                    } else {
+                        capture_non_sse(&mut raw_non_sse, &buffer, MAX_NON_SSE_CAPTURE);
+                    }
                 }
-                WireProtocol::AnthropicMessages => {
-                    consume_anthropic_sse(
-                        event,
+                let parse_res = match wire {
+                    WireProtocol::OpenAiCompletions => {
+                        crate::engine::sse::consume_sse_event_with_state(
+                            &buffer,
+                            &mut reply,
+                            &mut calls,
+                            &mut openai_state,
+                        )
+                    }
+                    WireProtocol::AnthropicMessages => consume_anthropic_sse(
+                        &buffer,
                         &mut reply,
                         &mut calls,
                         &mut anthropic_state,
-                    )?;
-                }
-                WireProtocol::OpenAiResponses => {
-                    consume_responses_sse(
-                        event,
+                    ),
+                    WireProtocol::OpenAiResponses => consume_responses_sse(
+                        &buffer,
                         &mut reply,
                         &mut calls,
                         &mut responses_state,
-                    )?;
+                    ),
+                    WireProtocol::GoogleGenAi => consume_gemini_sse(&buffer, &mut reply, &mut calls),
+                };
+                if let Err(err) = parse_res {
+                    let retry_reason = is_transient_stream_error_message(&err.to_string())
+                        .then(|| "transient stream error".to_string());
+                    break 'attempt Err((err, retry_reason));
                 }
-                WireProtocol::GoogleGenAi => {
-                    consume_gemini_sse(event, &mut reply, &mut calls)?;
+                if let Some(abort) = repetition_guard.check(&reply.content, &reply.reasoning) {
+                    apply_repetition_abort(&mut reply, &mut calls, abort);
+                    if let Some(cb) = on_delta.as_deref_mut() {
+                        cb(&reply.content, &reply.reasoning);
+                        emitted_delta = true;
+                    }
                 }
             }
-            consumed = end;
-            scan_from = end;
-            if let Some(abort) = repetition_guard.check(&reply.content, &reply.reasoning) {
-                apply_repetition_abort(&mut reply, &mut calls, abort);
-                if let Some(cb) = on_delta.as_deref_mut() {
-                    cb(&reply.content, &reply.reasoning);
+            // Surface HTTP 200 non-SSE JSON error bodies (e.g. gateways returning `{"error": ...}`
+            // or `{"error": ...}\n\n` without `data:`/`event:` prefixes) instead of silently
+            // succeeding with an empty reply; retry transient gateway/upstream errors cleanly.
+            if !saw_sse_event
+                && reply.content.is_empty()
+                && reply.reasoning.is_empty()
+                && calls.is_empty()
+                && !raw_non_sse.is_empty()
+                && let Ok(val) = serde_json::from_slice::<Value>(&raw_non_sse)
+                && let Some(err) = val.get("error").filter(|v| !v.is_null())
+            {
+                let msg = err["message"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| err.to_string());
+                let full_text = err.to_string();
+                let retry_reason = (is_transient_stream_error_message(&msg)
+                    || is_transient_stream_error_message(&full_text))
+                .then(|| "transient HTTP 200 error response".to_string());
+                break 'attempt Err((anyhow::anyhow!("the model server said: {msg}"), retry_reason));
+            }
+            Ok(())
+        };
+
+        match stream_outcome {
+            Ok(()) => break (reply, calls),
+            Err((_err, Some(reason))) if stream_attempt < options.max_retries => {
+                stream_attempt += 1;
+                let delay = retry_backoff(options.base_backoff, stream_attempt);
+                if emitted_delta && let Some(cb) = on_delta.as_deref_mut() {
+                    cb("", "");
                 }
-                break 'stream_loop;
+                if let Some(cb) = on_retry.as_deref_mut() {
+                    cb(stream_attempt, options.max_retries, delay, &reason);
+                }
+                tokio::time::sleep(delay).await;
             }
+            Err((err, _)) => return Err(err),
         }
-        if consumed > 0 {
-            buffer.drain(..consumed);
-        }
-        if last.elapsed() >= delta_every
-            && let Some(cb) = on_delta.as_deref_mut()
-        {
-            cb(&reply.content, &reply.reasoning);
-            last = Instant::now();
-        }
-    }
-    if !reply.is_repetition_aborted() && !buffer.is_empty() {
-        if !saw_sse_event {
-            if has_sse_field_line(&buffer) {
-                saw_sse_event = true;
-                raw_non_sse.clear();
-            } else {
-                capture_non_sse(&mut raw_non_sse, &buffer, MAX_NON_SSE_CAPTURE);
-            }
-        }
-        match wire {
-            WireProtocol::OpenAiCompletions => {
-                crate::engine::sse::consume_sse_event_with_state(
-                    &buffer,
-                    &mut reply,
-                    &mut calls,
-                    &mut openai_state,
-                )?;
-            }
-            WireProtocol::AnthropicMessages => {
-                consume_anthropic_sse(&buffer, &mut reply, &mut calls, &mut anthropic_state)?;
-            }
-            WireProtocol::OpenAiResponses => {
-                consume_responses_sse(&buffer, &mut reply, &mut calls, &mut responses_state)?;
-            }
-            WireProtocol::GoogleGenAi => {
-                consume_gemini_sse(&buffer, &mut reply, &mut calls)?;
-            }
-        }
-        if let Some(abort) = repetition_guard.check(&reply.content, &reply.reasoning) {
-            apply_repetition_abort(&mut reply, &mut calls, abort);
-            if let Some(cb) = on_delta {
-                cb(&reply.content, &reply.reasoning);
-            }
-        }
-    }
-    // Surface HTTP 200 non-SSE JSON error bodies (e.g. gateways returning `{"error": ...}` or
-    // `{"error": ...}\n\n` without `data:`/`event:` prefixes) instead of silently succeeding with
-    // an empty reply.
-    if !saw_sse_event
-        && reply.content.is_empty()
-        && reply.reasoning.is_empty()
-        && calls.is_empty()
-        && !raw_non_sse.is_empty()
-        && let Ok(val) = serde_json::from_slice::<Value>(&raw_non_sse)
-        && let Some(err) = val.get("error").filter(|v| !v.is_null())
-    {
-        let msg = err["message"]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| err.to_string());
-        bail!("the model server said: {msg}");
-    }
+    };
     if reply.is_repetition_aborted() {
         // Normalize any partial `<think>` tag in the preserved prefix, keep `calls` empty.
         crate::engine::sse::normalize_inline_thinking(&mut reply);
@@ -691,6 +747,70 @@ fn is_transient_status(status: reqwest::StatusCode) -> bool {
         status.as_u16(),
         408 | 429 | 500 | 502 | 503 | 504 | 520 | 522 | 524 | 529
     )
+}
+
+/// Returns true when an HTTP 200 SSE/JSON error payload represents a transient upstream failure
+/// (overloaded, rate-limited, gateway/server error, or dropped upstream stream) that is safe to
+/// retry automatically. Never retries context-window overflow or client/auth errors.
+fn is_transient_stream_error_message(msg: &str) -> bool {
+    if is_context_overflow_message(msg) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    const NON_RETRYABLE: &[&str] = &[
+        "invalid_api_key",
+        "invalid api key",
+        "unauthorized",
+        "authentication",
+        "permission",
+        "forbidden",
+        "invalid_request_error",
+        "invalid request",
+        "bad request",
+        "billing",
+        "insufficient_quota",
+        "model_not_found",
+        "does not exist",
+    ];
+    if NON_RETRYABLE.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+    const TRANSIENT: &[&str] = &[
+        "overloaded",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "service unavailable",
+        "temporarily unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+        "server_error",
+        "api_error",
+        "upstream error",
+        "upstream timeout",
+        "upstream reset",
+        "upstream unavailable",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "stream closed",
+        "status 500",
+        "status 502",
+        "status 503",
+        "status 504",
+        "status 529",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "http 529",
+        " 502 ",
+        " 503 ",
+        " 504 ",
+        " 529 ",
+    ];
+    TRANSIENT.iter().any(|p| lower.contains(p))
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
@@ -797,14 +917,14 @@ pub fn resolve_request_url(endpoint: &ModelEndpoint, wire: WireProtocol, streami
     }
 }
 
-async fn send_request_with_retry(
+async fn send_request_with_retry<'a, 'b>(
     client: &reqwest::Client,
     endpoint: &ModelEndpoint,
     wire: WireProtocol,
     body: &Value,
     streaming: bool,
     options: StreamOptions,
-    mut on_retry: Option<RetryCallback<'_>>,
+    mut on_retry: Option<BorrowedRetryCallback<'a, 'b>>,
 ) -> anyhow::Result<reqwest::Response> {
     let url = resolve_request_url(endpoint, wire, streaming);
     let mut outgoing: Cow<'_, Value> = Cow::Borrowed(body);
