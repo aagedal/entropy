@@ -2506,3 +2506,134 @@ async fn queued_follow_up_and_steer_are_preserved_on_early_turn_exit() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn stop_hook_blocks_completion_feeds_diagnostic_and_caps_retries() {
+    // 1. Failing `stop` hook blocks completion -> agent writes missing file -> `stop` passes.
+    let dir = std::env::temp_dir().join(format!("entropy-stop-engine-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let step1 = "data: {\"choices\":[{\"delta\":{\"content\":\"All done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let step2 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"w1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"output.txt\\\",\\\"content\\\":\\\"ok\\\"}\"}}",
+        "]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let step3 = "data: {\"choices\":[{\"delta\":{\"content\":\"Created output.txt.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let url = spawn_engine_mock_sse(vec![step1, step2, step3]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "produce output.txt"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let runner: Arc<dyn crate::tools::CommandRunner> =
+        Arc::new(crate::tools::LocalShellRunner::new(&dir));
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        Some(runner.clone()),
+        true,
+    )
+    .unwrap();
+    let hooks = HookRunner::new(
+        vec![crate::hooks::HookConfig {
+            event: HookEvent::Stop,
+            command: "test -f output.txt || (echo output.txt is missing && exit 1)".into(),
+            tools: Vec::new(),
+            timeout_secs: Some(5),
+            enabled: true,
+        }],
+        runner.clone(),
+    );
+    let cfg = TurnConfig::new(
+        store.clone(),
+        ModelEndpoint::new(url, "", "test", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_hooks(hooks)
+    .with_max_steps(6);
+
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    assert_eq!(std::fs::read_to_string(dir.join("output.txt")).unwrap(), "ok");
+    assert!(chat.messages.iter().any(|m| {
+        m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("output.txt is missing")
+    }));
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Created output.txt.")
+    );
+
+    // 2. Persistently failing `stop` hook stops cleanly after 2 retries instead of looping forever.
+    let fail_steps = vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Try 1.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Try 2.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Try 3.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Should not run.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+    ];
+    let url2 = spawn_engine_mock_sse(fail_steps).await;
+    let mut chat2 = Chat::new("p1");
+    chat2.messages.push(json!({"role": "user", "content": "do task"}));
+    store.save(&mut chat2).unwrap();
+    let (stopped2, steer_rx2, follow_up_rx2) = sessions.begin_turn(&chat2.id, "p1").unwrap();
+    let ws2 = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        Some(runner.clone()),
+        true,
+    )
+    .unwrap();
+    let always_fail_hooks = HookRunner::new(
+        vec![crate::hooks::HookConfig {
+            event: HookEvent::Stop,
+            command: "echo still failing && exit 1".into(),
+            tools: Vec::new(),
+            timeout_secs: Some(5),
+            enabled: true,
+        }],
+        runner,
+    );
+    let cfg2 = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url2, "", "test", 32_768),
+        "sys",
+        ws2,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_hooks(always_fail_hooks)
+    .with_max_steps(8);
+
+    let sink2 = Arc::new(CollectingSink::new());
+    run_turn(&sessions, sink2.clone(), cfg2, &mut chat2, stopped2, steer_rx2, follow_up_rx2)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat2.id);
+
+    let stop_nudges = chat2
+        .messages
+        .iter()
+        .filter(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("still failing")
+        })
+        .count();
+    assert_eq!(stop_nudges, 2, "expected stop hook retries to be capped at 2");
+    assert_eq!(chat2.messages.last().unwrap()["content"].as_str(), Some("Try 3."));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, watch};
 use crate::approval::ApprovalDecision;
 use crate::chat::{Chat, ChatStore, interrupted_tool_receipt};
 use crate::context::{self, ContextBudget, TokenCalibrator};
-use crate::hooks::{HookEvent, PreToolHookOutcome};
+use crate::hooks::{HookEvent, PreToolHookOutcome, StopHookOutcome};
 use crate::subagent::SubagentMode;
 use crate::tools::{
     OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large_for_workspace,
@@ -190,6 +190,8 @@ pub async fn run_turn(
     let mut intent_nudges: usize = 0;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     let mut malformed_tool_nudges: usize = 0;
+    const MAX_STOP_HOOK_RETRIES: usize = 2;
+    let mut stop_hook_retries: usize = 0;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
     struct TurnMetricsGuard {
         chat_id: String,
@@ -1005,6 +1007,7 @@ pub async fn run_turn(
                 truncation_recovered = false;
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
+                stop_hook_retries = 0;
                 if next_step >= effective_max_steps
                     && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
@@ -1214,11 +1217,48 @@ pub async fn run_turn(
                 truncation_recovered = false;
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
+                stop_hook_retries = 0;
                 if next_step >= effective_max_steps {
                     effective_max_steps = effective_max_steps.saturating_add(1);
                     follow_up_extensions += 1;
                 }
                 continue;
+            }
+            if let Some(hooks) = &cfg.hooks
+                && hooks.has_event(HookEvent::Stop)
+                && !*stopped.borrow()
+                && !reply.is_repetition_aborted()
+                && let StopHookOutcome::Block { reason } = hooks.run_stop(stopped.clone()).await
+            {
+                if stop_hook_retries < MAX_STOP_HOOK_RETRIES && step + 1 < effective_max_steps {
+                    stop_hook_retries += 1;
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: format!(
+                            "Stop hook blocked completion ({stop_hook_retries}/{MAX_STOP_HOOK_RETRIES}); asking agent to fix…"
+                        ),
+                    });
+                    append_and_save(
+                        sessions,
+                        sink.as_ref(),
+                        &cfg.store,
+                        chat,
+                        json!({
+                            "role": "user",
+                            "content": format!(
+                                "A project `stop` verification hook failed before finishing:\n{reason}\n\nFix the issue and verify before finishing."
+                            )
+                        }),
+                    )?;
+                    continue;
+                }
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!(
+                        "Stop hook still failing after {stop_hook_retries} retr{}; finishing turn:\n{reason}",
+                        if stop_hook_retries == 1 { "y" } else { "ies" }
+                    ),
+                });
             }
             if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTurn)
@@ -1243,6 +1283,7 @@ pub async fn run_turn(
                     truncation_recovered = false;
                     intent_nudges = 0;
                     malformed_tool_nudges = 0;
+                    stop_hook_retries = 0;
                     if next_step >= effective_max_steps {
                         effective_max_steps = effective_max_steps.saturating_add(1);
                         follow_up_extensions += 1;

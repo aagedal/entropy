@@ -72,7 +72,7 @@ pub use git::{
     ReviewTarget, SessionWorktreeInfo, WorktreeChanges, create_or_attach_session_worktree,
 };
 pub use hooks::{
-    HookConfig, HookEvent, HookRunner, PreToolHookOutcome, detect_post_edit_check,
+    HookConfig, HookEvent, HookRunner, PreToolHookOutcome, StopHookOutcome, detect_post_edit_check,
     is_lsp_post_edit_mode, resolve_post_edit_check, resolve_post_edit_check_with_trust,
 };
 pub use import::{
