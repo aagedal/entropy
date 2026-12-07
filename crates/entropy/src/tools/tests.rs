@@ -453,6 +453,81 @@ async fn read_outline_extracts_structural_symbols_across_languages() {
 }
 
 #[tokio::test]
+async fn read_outline_includes_module_docs_and_supports_directory_surveys() {
+    let (root, ws) = workspace("dir-outline");
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join("src/sub")).unwrap();
+    std::fs::write(
+        app.join("src/engine.rs"),
+        "//! Core execution loop and turn runner.\n\npub struct Engine;\npub enum TurnOutcome { Done }\npub fn run_turn() {}\nfn internal_helper() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/sub/worker.py"),
+        "\"\"\"Background task worker module.\"\"\"\n\nclass Worker:\n    pass\n\ndef _private():\n    pass\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/sub/internal.rs"),
+        "//! Internal outline helper.\n\npub(super) fn helper() {}\n",
+    )
+    .unwrap();
+
+    let single = run(&ws, "read", json!({"path": "src/engine.rs", "outline": true})).await;
+    assert!(single.contains("// Core execution loop and turn runner."), "{single}");
+    assert!(single.contains("L3 pub struct Engine;"), "{single}");
+
+    let dir_out = run(&ws, "read", json!({"path": "src", "outline": true})).await;
+    assert!(dir_out.starts_with("[src/ — 4 source files (directory outline)]\n"), "{dir_out}");
+    assert!(dir_out.contains("src/engine.rs (6L)"), "{dir_out}");
+    assert!(dir_out.contains("doc: Core execution loop and turn runner."), "{dir_out}");
+    assert!(dir_out.contains("pub: struct Engine, enum TurnOutcome, fn run_turn"), "{dir_out}");
+    assert!(dir_out.contains("src/sub/worker.py (7L)"), "{dir_out}");
+    assert!(dir_out.contains("doc: Background task worker module."), "{dir_out}");
+    assert!(dir_out.contains("pub: class Worker"), "{dir_out}");
+    assert!(dir_out.contains("src/sub/internal.rs (3L)"), "{dir_out}");
+    assert!(dir_out.contains("items: fn helper"), "{dir_out}");
+
+    // Pagination via `offset` starts at the requested 1-based file index and omits earlier files.
+    let page2 = ws
+        .run_streaming_for_call(
+            "c_dir_outline_2",
+            "read",
+            &json!({"path": "src", "outline": true, "offset": 2}).to_string(),
+            Some(4096),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    assert!(page2.contains("starting at file 2"), "{page2}");
+    assert!(!page2.contains("src/engine.rs"), "{page2}");
+    assert!(page2.contains("src/sub/internal.rs"), "{page2}");
+
+    // Tight byte budget across many files stops cleanly with an `offset=` continuation hint.
+    for i in 0..20 {
+        std::fs::write(
+            app.join(format!("src/extra_{i:02}.rs")),
+            format!("//! Extra module number {i:02} for pagination testing.\npub struct ExtraType{i:02};\npub fn extra_fn_{i:02}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let tight = ws
+        .run_streaming_for_call(
+            "c_dir_outline_tight",
+            "read",
+            &json!({"path": "src", "outline": true}).to_string(),
+            Some(1024),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    assert!(tight.contains("more file(s) omitted"), "{tight}");
+    assert!(tight.contains("offset="), "{tight}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
 async fn read_outline_prefers_warm_lsp_when_attached() {
     let has_python = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join("python3").is_file()))
