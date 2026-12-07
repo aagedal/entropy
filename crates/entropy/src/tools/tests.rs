@@ -1667,3 +1667,94 @@ fn read_bounded_file_bytes_refuses_symlinks_with_nofollow() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn write_supports_append_and_guards_against_chunked_write_clobber() {
+    let (root, ws) = workspace("write-append-clobber");
+    let app = root.join("app");
+
+    // 1. `append: true` creates a missing file and appends subsequent chunks cleanly.
+    let res1 = run(
+        &ws,
+        "write",
+        json!({"path": "memo.md", "content": "# Memo\nPart 1\n", "append": true}),
+    )
+    .await;
+    assert!(res1.starts_with("Created memo.md"), "{res1}");
+    let res2 = run(
+        &ws,
+        "write",
+        json!({"path": "memo.md", "content": "Part 2\n", "append": true}),
+    )
+    .await;
+    assert!(res2.starts_with("Appended to memo.md"), "{res2}");
+    assert_eq!(
+        std::fs::read_to_string(app.join("memo.md")).unwrap(),
+        "# Memo\nPart 1\nPart 2\n"
+    );
+
+    // 2. Chunked-write clobber guard: writing a substantial document then calling `write` without
+    //    `append: true` using a continuation chunk (dropping the opening header) is blocked once.
+    let mut chunk1 = String::from("# Master Agreement\n\n");
+    for i in 1..=50 {
+        chunk1.push_str(&format!("Clause {i}: detailed obligations and definitions.\n"));
+    }
+    let created = run(&ws, "write", json!({"path": "agreement.md", "content": chunk1})).await;
+    assert!(created.starts_with("Created agreement.md"), "{created}");
+
+    let chunk2 = "## Section 2: Indemnification\nParty A indemnifies Party B.\n";
+    let blocked = run(&ws, "write", json!({"path": "agreement.md", "content": chunk2})).await;
+    assert!(
+        blocked.starts_with("Error:") && blocked.contains("append: true"),
+        "expected chunked-write clobber guard, got: {blocked}"
+    );
+    // Original content must remain intact on disk.
+    assert_eq!(std::fs::read_to_string(app.join("agreement.md")).unwrap(), chunk1);
+
+    // Passing `append: true` succeeds and combines both chunks.
+    let appended = run(
+        &ws,
+        "write",
+        json!({"path": "agreement.md", "content": chunk2, "append": true}),
+    )
+    .await;
+    assert!(appended.starts_with("Appended to agreement.md"), "{appended}");
+    assert_eq!(
+        std::fs::read_to_string(app.join("agreement.md")).unwrap(),
+        format!("{chunk1}{chunk2}")
+    );
+
+    // 3. Genuine full rewrite preserving the opening header is never blocked.
+    let full_rewrite = "# Master Agreement\n\nRevised concise agreement.\n";
+    let rewritten = run(
+        &ws,
+        "write",
+        json!({"path": "agreement.md", "content": full_rewrite}),
+    )
+    .await;
+    assert!(rewritten.starts_with("Replaced agreement.md"), "{rewritten}");
+
+    // 4. One-shot escape hatch: if the model intentionally repeats a header-dropping overwrite,
+    //    the second attempt succeeds.
+    let _ = run(&ws, "write", json!({"path": "force.md", "content": chunk1})).await;
+    let first = run(
+        &ws,
+        "write",
+        json!({"path": "force.md", "content": "## Brand New Title\nFresh start.\n"}),
+    )
+    .await;
+    assert!(first.starts_with("Error:") && first.contains("force a full overwrite"), "{first}");
+    let second = run(
+        &ws,
+        "write",
+        json!({"path": "force.md", "content": "## Brand New Title\nFresh start.\n"}),
+    )
+    .await;
+    assert!(second.starts_with("Replaced force.md"), "{second}");
+    assert_eq!(
+        std::fs::read_to_string(app.join("force.md")).unwrap(),
+        "## Brand New Title\nFresh start.\n"
+    );
+
+    std::fs::remove_dir_all(root).ok();
+}

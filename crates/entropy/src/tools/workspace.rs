@@ -37,6 +37,10 @@ const DEFAULT_READ_DEDUP_WINDOW: u64 = 6;
 const MAX_TRACKED_RANGES_PER_FILE: usize = 16;
 const MIN_BUDGET_FOR_TRUNCATED_OUTLINE: usize = 2_400;
 const MAX_TRUNCATED_OUTLINE_BYTES: usize = 1_600;
+/// Minimum prior size of an agent-written file before a header-dropping overwrite triggers the
+/// one-shot chunked-write clobber guard.
+const CLOBBER_GUARD_MIN_BYTES: usize = 1_500;
+const CLOBBER_GUARD_MIN_LINES: usize = 40;
 
 /// Lightweight content fingerprint for detecting external modifications between `read` and `edit`/`write`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +76,11 @@ struct ReadRange {
 struct TrackedFile {
     stamp: FileStamp,
     ranges: Vec<ReadRange>,
+    /// True when the latest tracked state came directly from `write` without a subsequent `read`.
+    written_by_agent: bool,
+    /// One-shot escape hatch: once a chunked-write clobber warning has been issued for this file,
+    /// an immediate retry of `write` is permitted as an intentional full overwrite.
+    clobber_warned: bool,
 }
 
 /// Thread-safe session tracker recording content fingerprints and active read ranges of files
@@ -112,7 +121,7 @@ impl FileReadTracker {
     }
 
     /// Records the latest observed content fingerprint and invalidates cached read ranges for
-    /// `canonical_path` (used after `edit`/`write` or empty-file reads).
+    /// `canonical_path` (used after `edit` or empty-file reads).
     pub fn record(&self, canonical_path: &Path, bytes: &[u8]) {
         self.files
             .lock()
@@ -122,8 +131,77 @@ impl FileReadTracker {
                 TrackedFile {
                     stamp: FileStamp::of(bytes),
                     ranges: Vec::new(),
+                    written_by_agent: false,
+                    clobber_warned: false,
                 },
             );
+    }
+
+    /// Records content written by the agent via `write` so a subsequent overwrite of the same file
+    /// with a continuation fragment (dropping the file's opening header) can be guarded against
+    /// silent chunked-write clobbering.
+    pub(crate) fn record_write(&self, canonical_path: &Path, bytes: &[u8]) {
+        self.files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                canonical_path.to_path_buf(),
+                TrackedFile {
+                    stamp: FileStamp::of(bytes),
+                    ranges: Vec::new(),
+                    written_by_agent: true,
+                    clobber_warned: false,
+                },
+            );
+    }
+
+    /// Detects an accidental chunked-write clobber: overwriting a substantial file that the agent
+    /// previously created/wrote in this session with content that drops the file's opening header
+    /// (typical when a model chunks a long file across multiple `write` calls without `append: true`).
+    ///
+    /// Returns a diagnostic message on the first hit and arms a one-shot escape hatch so an
+    /// immediate retry succeeds if the model genuinely intends a full rewrite.
+    pub(crate) fn check_chunked_write_clobber(
+        &self,
+        canonical_path: &Path,
+        shown: &str,
+        prev_bytes: &[u8],
+        new_content: &str,
+    ) -> Option<String> {
+        if new_content.trim().is_empty() {
+            return None;
+        }
+        let prev_text = std::str::from_utf8(prev_bytes).ok()?;
+        let prev_lines = prev_text.lines().count();
+        if prev_bytes.len() < CLOBBER_GUARD_MIN_BYTES && prev_lines < CLOBBER_GUARD_MIN_LINES {
+            return None;
+        }
+        let prev_head = prev_text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())?;
+        let preserves_opening = new_content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(5)
+            .any(|l| l == prev_head);
+        if preserves_opening {
+            return None;
+        }
+
+        let stamp = FileStamp::of(prev_bytes);
+        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let tracked = guard.get_mut(canonical_path)?;
+        if !tracked.written_by_agent || tracked.clobber_warned || tracked.stamp != stamp {
+            return None;
+        }
+        tracked.clobber_warned = true;
+        Some(format!(
+            "{shown} already has {prev_lines} lines ({} bytes) from an earlier `write` in this session, and this overwrite drops its opening line (`{}`), which looks like a continuation chunk that would clobber earlier content. Pass `append: true` to append, use `edit` to modify, or re-run `write` once more to force a full overwrite.",
+            prev_bytes.len(),
+            clip_inline(prev_head, 80),
+        ))
     }
 
     /// Records a delivered `read` slice `(start_line..=end_line)` for `canonical_path` at its
@@ -155,7 +233,11 @@ impl FileReadTracker {
             .or_insert_with(|| TrackedFile {
                 stamp,
                 ranges: Vec::new(),
+                written_by_agent: false,
+                clobber_warned: false,
             });
+        entry.written_by_agent = false;
+        entry.clobber_warned = false;
         if entry.stamp != stamp {
             entry.stamp = stamp;
             entry.ranges.clear();
@@ -627,10 +709,11 @@ impl Workspace {
         if self.edits {
             tools.push(tool(
                 "write",
-                "Create or overwrite a file. Prefer `edit` for existing files.",
+                "Create or overwrite a file (or pass `append: true` to append chunks). Prefer `edit` for existing files.",
                 json!({
                     "path": { "type": "string" },
-                    "content": { "type": "string" }
+                    "content": { "type": "string" },
+                    "append": { "type": "boolean" }
                 }),
                 &["path", "content"],
             ));
@@ -1524,8 +1607,12 @@ impl Workspace {
     async fn write(&self, args: &Value) -> Result<String, String> {
         let raw_path = str_arg(args, "path")?.to_string();
         let content = str_arg(args, "content")?.to_string();
+        let append = args
+            .get("append")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
-        let (shown, existed, before) = if let Some(host_fs) = &self.host_fs {
+        let (shown, existed, before, final_content) = if let Some(host_fs) = &self.host_fs {
             let resolver = Arc::clone(&self.resolver);
             let (root, path, shown, existed_on_disk, disk_before) =
                 tokio::task::spawn_blocking(move || {
@@ -1551,14 +1638,36 @@ impl Workspace {
                 Ok(None) | Err(_) => disk_before,
             };
             let existed = existed_on_disk || before_bytes.is_some();
-            if let Some(bytes) = &before_bytes
-                && !self.read_tracker.is_fresh(&path, bytes)
-            {
-                return Err(format!(
-                    "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before overwriting.",
-                ));
+            if let Some(bytes) = &before_bytes {
+                if !self.read_tracker.is_fresh(&path, bytes) {
+                    return Err(format!(
+                        "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before overwriting.",
+                    ));
+                }
+                if !append
+                    && let Some(warn) =
+                        self.read_tracker
+                            .check_chunked_write_clobber(&path, &shown, bytes, &content)
+                {
+                    return Err(warn);
+                }
             }
-            let before = before_bytes.and_then(|b| String::from_utf8(b).ok());
+            let before = match before_bytes {
+                Some(bytes) if append => Some(
+                    String::from_utf8(bytes)
+                        .map_err(|_| format!("{shown} is not valid UTF-8; cannot append"))?,
+                ),
+                Some(bytes) => String::from_utf8(bytes).ok(),
+                None => None,
+            };
+            let next_content = if append {
+                match &before {
+                    Some(prev) => format!("{prev}{content}"),
+                    None => content.clone(),
+                }
+            } else {
+                content.clone()
+            };
 
             let ckpt = self.checkpoint.clone();
             let ckpt_path = path.clone();
@@ -1566,14 +1675,14 @@ impl Workspace {
                 let _ = tokio::task::spawn_blocking(move || c.record_before_write(&ckpt_path)).await;
             }
             let written_via_host = host_fs
-                .write_text_file(&path, &content)
+                .write_text_file(&path, &next_content)
                 .await
                 .map_err(|e| format!("{shown}: {e}"))?;
             if !written_via_host {
                 let write_root = root;
                 let write_path = path.clone();
                 let write_shown = shown.clone();
-                let write_body = content.clone();
+                let write_body = next_content.clone();
                 tokio::task::spawn_blocking(move || {
                     write_file_contained(&write_root, &write_path, write_body.as_bytes(), true)
                         .map_err(|e| format!("{write_shown}: {e}"))
@@ -1581,15 +1690,15 @@ impl Workspace {
                 .await
                 .map_err(|e| format!("write task failed: {e}"))??;
             }
-            self.read_tracker.record(&path, content.as_bytes());
-            (shown, existed, before)
+            self.read_tracker.record_write(&path, next_content.as_bytes());
+            (shown, existed, before, next_content)
         } else {
             // Perform resolve, bounded non-blocking pre-read, freshness check, checkpoint, and
             // contained atomic write in a single blocking task to eliminate multi-step TOCTOU races.
             let resolver = Arc::clone(&self.resolver);
             let tracker = Arc::clone(&self.read_tracker);
             let ckpt = self.checkpoint.clone();
-            let write_body = content.clone();
+            let write_chunk = content.clone();
             tokio::task::spawn_blocking(move || {
                 let (root, path, shown) = resolver.resolve_writable(&raw_path)?;
                 if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -1601,34 +1710,64 @@ impl Workspace {
                     Err(e) => return Err(format!("{shown}: {e}")),
                 };
                 let existed = before_bytes.is_some();
-                if let Some(bytes) = &before_bytes
-                    && !tracker.is_fresh(&path, bytes)
-                {
-                    return Err(format!(
-                        "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before overwriting.",
-                    ));
+                if let Some(bytes) = &before_bytes {
+                    if !tracker.is_fresh(&path, bytes) {
+                        return Err(format!(
+                            "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before overwriting.",
+                        ));
+                    }
+                    if !append
+                        && let Some(warn) =
+                            tracker.check_chunked_write_clobber(&path, &shown, bytes, &write_chunk)
+                    {
+                        return Err(warn);
+                    }
                 }
+                let before = match before_bytes {
+                    Some(bytes) if append => Some(
+                        String::from_utf8(bytes)
+                            .map_err(|_| format!("{shown} is not valid UTF-8; cannot append"))?,
+                    ),
+                    Some(bytes) => String::from_utf8(bytes).ok(),
+                    None => None,
+                };
+                let next_content = if append {
+                    match &before {
+                        Some(prev) => format!("{prev}{write_chunk}"),
+                        None => write_chunk,
+                    }
+                } else {
+                    write_chunk
+                };
                 if let Some(c) = &ckpt {
                     c.record_before_write(&path);
                 }
-                write_file_contained(&root, &path, write_body.as_bytes(), true)
+                write_file_contained(&root, &path, next_content.as_bytes(), true)
                     .map_err(|e| format!("{shown}: {e}"))?;
-                tracker.record(&path, write_body.as_bytes());
-                let before = before_bytes.and_then(|b| String::from_utf8(b).ok());
-                Ok::<_, String>((shown, existed, before))
+                tracker.record_write(&path, next_content.as_bytes());
+                Ok::<_, String>((shown, existed, before, next_content))
             })
             .await
             .map_err(|e| format!("write task failed: {e}"))??
         };
 
-        let mut msg = format!(
-            "{} {} ({} lines).",
-            if existed { "Replaced" } else { "Created" },
-            shown,
-            content.lines().count()
-        );
+        let mut msg = if append && existed {
+            format!(
+                "Appended to {} (+{} lines, {} total).",
+                shown,
+                content.lines().count(),
+                final_content.lines().count(),
+            )
+        } else {
+            format!(
+                "{} {} ({} lines).",
+                if existed { "Replaced" } else { "Created" },
+                shown,
+                final_content.lines().count(),
+            )
+        };
         if let Some(prev) = before {
-            let diff = edit::unified_diff(&shown, &prev, &content, 2, 80);
+            let diff = edit::unified_diff(&shown, &prev, &final_content, 2, 80);
             if !diff.is_empty() {
                 msg.push_str("\n\n");
                 msg.push_str(&diff);

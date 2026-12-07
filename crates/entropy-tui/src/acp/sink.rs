@@ -676,11 +676,20 @@ pub(super) fn build_acp_diff_content(cwd: &Path, name: &str, args: &Value) -> Op
     match name {
         "write" => {
             let new_text = args.get("content").and_then(Value::as_str)?;
+            let append = args.get("append").and_then(Value::as_bool).unwrap_or(false);
+            let final_text = if append {
+                match &existing {
+                    Some(prev) => format!("{prev}{new_text}"),
+                    None => new_text.to_string(),
+                }
+            } else {
+                new_text.to_string()
+            };
             Some(json!({
                 "type": "diff",
                 "path": resolved.display().to_string(),
                 "oldText": existing,
-                "newText": new_text
+                "newText": final_text
             }))
         }
         "edit" => {
