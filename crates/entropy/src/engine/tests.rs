@@ -2637,3 +2637,48 @@ async fn stop_hook_blocks_completion_feeds_diagnostic_and_caps_retries() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn doom_loop_guard_detects_two_and_three_step_ping_pong_cycles_without_false_positives() {
+    // 1. 2-step cycle (A -> B repeated 3x) triggers on the 6th call with cooldown.
+    let mut guard = DoomLoopGuard::default();
+    for step in 0..5 {
+        let (tool, args) = if step % 2 == 0 {
+            ("read", r#"{"path":"a.rs"}"#)
+        } else {
+            ("edit", r#"{"path":"a.rs","old_string":"x","new_string":"y"}"#)
+        };
+        assert!(guard.record(tool, args, "Error: mismatch").is_none(), "step {step}");
+    }
+    let nudge = guard
+        .record("edit", r#"{"path":"a.rs","old_string":"x","new_string":"y"}"#, "Error: mismatch")
+        .expect("expected 2-step cycle nudge on 6th call");
+    assert!(nudge.contains("2-call cycle") && nudge.contains("read → edit"), "{nudge}");
+
+    // Cooldown prevents spamming on the very next call.
+    assert!(guard.record("read", r#"{"path":"a.rs"}"#, "ok").is_none());
+
+    // 2. 3-step cycle (A -> B -> C repeated 3x) triggers on the 9th call.
+    let mut guard3 = DoomLoopGuard::default();
+    let seq = [
+        ("glob", r#"{"pattern":"*.rs"}"#),
+        ("grep", r#"{"pattern":"foo"}"#),
+        ("read", r#"{"path":"src/lib.rs"}"#),
+    ];
+    for i in 0..8 {
+        let (t, a) = seq[i % 3];
+        assert!(guard3.record(t, a, "ok").is_none(), "step {i}");
+    }
+    let nudge3 = guard3
+        .record(seq[2].0, seq[2].1, "ok")
+        .expect("expected 3-step cycle nudge on 9th call");
+    assert!(nudge3.contains("3-call cycle") && nudge3.contains("glob → grep → read"), "{nudge3}");
+
+    // 3. Legitimate alternating read/edit across DIFFERENT files never triggers.
+    let mut guard_ok = DoomLoopGuard::default();
+    for i in 0..6 {
+        let path = format!("file_{i}.rs");
+        assert!(guard_ok.record("read", &format!(r#"{{"path":"{path}"}}"#), "ok").is_none());
+        assert!(guard_ok.record("edit", &format!(r#"{{"path":"{path}"}}"#), "ok").is_none());
+    }
+}

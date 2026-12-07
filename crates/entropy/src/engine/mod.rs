@@ -505,15 +505,19 @@ impl TurnConfig {
 }
 
 /// Detects doom loops when the model repeats the exact same `(tool, args)` 3× in a row
-/// (whether failing or returning identical results) and injects a concise nudge.
+/// OR gets stuck in a 2- or 3-step ping-pong cycle (`A → B → A → B → A → B` or `A → B → C` × 3)
+/// and injects a concise corrective nudge.
 #[derive(Debug, Default, Clone)]
 pub struct DoomLoopGuard {
     last_signature: Option<(String, String)>,
     streak: usize,
+    recent: std::collections::VecDeque<(String, String)>,
+    cycle_cooldown: usize,
 }
 
 impl DoomLoopGuard {
     pub const THRESHOLD: usize = 3;
+    const CYCLE_WINDOW: usize = 12;
 
     /// Records a completed tool call and returns a short nudge string if a doom loop triggered.
     pub fn record(&mut self, tool: &str, raw_args: &str, result: &str) -> Option<String> {
@@ -522,19 +526,52 @@ impl DoomLoopGuard {
         if self.last_signature.as_ref() == Some(&sig) {
             self.streak += 1;
         } else {
-            self.last_signature = Some(sig);
+            self.last_signature = Some(sig.clone());
             self.streak = 1;
         }
+        self.recent.push_back(sig);
+        while self.recent.len() > Self::CYCLE_WINDOW {
+            self.recent.pop_front();
+        }
+        self.cycle_cooldown = self.cycle_cooldown.saturating_sub(1);
+
         if self.streak >= Self::THRESHOLD && self.streak.is_multiple_of(Self::THRESHOLD) {
             let failed = result.starts_with("Error:");
             let kind_note = if failed { "failed" } else { "repeated identically" };
-            Some(format!(
+            return Some(format!(
                 "[Harness notice: `{tool}` with identical arguments {kind_note} {}× in a row. Stop repeating this call — try a different tool/arguments, inspect different context, or explain the blocker to the user.]",
                 self.streak
-            ))
-        } else {
-            None
+            ));
         }
+
+        if self.cycle_cooldown == 0 {
+            for period in [2usize, 3usize] {
+                let needed = period * Self::THRESHOLD;
+                if self.recent.len() < needed {
+                    continue;
+                }
+                let start = self.recent.len() - needed;
+                let tail = &self.recent;
+                // Must have at least 2 distinct calls within the cycle (1-step repeats are handled above).
+                let all_same = (1..period).all(|k| tail[start + k] == tail[start]);
+                if all_same {
+                    continue;
+                }
+                let is_cycle = (period..needed).all(|i| tail[start + i] == tail[start + (i % period)]);
+                if is_cycle {
+                    self.cycle_cooldown = period * 2;
+                    let cycle_names: Vec<&str> = (0..period)
+                        .map(|k| tail[start + k].0.as_str())
+                        .collect();
+                    return Some(format!(
+                        "[Harness notice: Detected a repeating {period}-call cycle ({}) {}× in a row with identical arguments. Stop cycling — change approach, inspect different context, or explain the blocker to the user.]",
+                        cycle_names.join(" → "),
+                        Self::THRESHOLD,
+                    ));
+                }
+            }
+        }
+        None
     }
 }
 

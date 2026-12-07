@@ -2548,3 +2548,72 @@ async fn retries_transient_http_200_json_and_sse_errors_but_not_auth_errors() {
     assert_eq!(hits2.load(Ordering::SeqCst), 1, "auth error must not retry");
     server2.abort();
 }
+
+#[test]
+fn schema_coercion_handles_whole_floats_and_stringified_arrays_and_objects() {
+    let read_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "offset": { "type": "integer" },
+            "limit": { "type": "integer" },
+            "ratio": { "type": "number" }
+        },
+        "required": ["path"]
+    });
+    // Whole-number float (`1.0`) and stringified whole float (`"50.0"`) coerce cleanly to integers,
+    // while `ratio` (`number`) remains a float.
+    let repaired = repair_tool_arguments_with_schema(
+        r#"{"path":"a.rs","offset":1.0,"limit":"50.0","ratio":0.5}"#,
+        Some(&read_schema),
+    );
+    let val: Value = serde_json::from_str(&repaired).unwrap();
+    assert_eq!(val["offset"], json!(1));
+    assert!(val["offset"].is_i64() || val["offset"].is_u64(), "expected integer: {val}");
+    assert_eq!(val["limit"], json!(50));
+    assert!(val["limit"].is_i64() || val["limit"].is_u64(), "expected integer: {val}");
+    assert_eq!(val["ratio"], json!(0.5));
+
+    // Non-integer float (`1.5`) must NOT be silently truncated to an integer.
+    let frac = repair_tool_arguments_with_schema(
+        r#"{"path":"a.rs","offset":1.5}"#,
+        Some(&read_schema),
+    );
+    let frac_val: Value = serde_json::from_str(&frac).unwrap();
+    assert_eq!(frac_val["offset"], json!(1.5));
+
+    // Stringified JSON array (`edits`) and object (`meta`) are unpacked and recursively coerced.
+    let edit_schema = json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "old_string": { "type": "string" },
+                        "new_string": { "type": "string" },
+                        "replace_all": { "type": "boolean" }
+                    },
+                    "required": ["old_string", "new_string"]
+                }
+            },
+            "meta": {
+                "type": "object",
+                "properties": {
+                    "retries": { "type": "integer" }
+                }
+            }
+        },
+        "required": ["path"]
+    });
+    let nested = repair_tool_arguments_with_schema(
+        r#"{"path":"a.rs","edits":"[{\"old_string\":\"a\",\"new_string\":\"b\",\"replace_all\":\"true\"}]","meta":"{\"retries\": 2.0}"}"#,
+        Some(&edit_schema),
+    );
+    let nested_val: Value = serde_json::from_str(&nested).unwrap();
+    assert_eq!(nested_val["edits"][0]["old_string"], json!("a"));
+    assert_eq!(nested_val["edits"][0]["replace_all"], json!(true));
+    assert_eq!(nested_val["meta"]["retries"], json!(2));
+}
