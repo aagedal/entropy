@@ -326,7 +326,8 @@ impl EphemeralWorktree {
         // non-ASCII/spaced paths alike.
         if !untracked.is_empty() {
             for chunk in untracked.chunks(128) {
-                let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 3);
+                let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
+                args.push("--literal-pathspecs");
                 args.push("add");
                 args.push("-N");
                 args.push("--");
@@ -2051,5 +2052,43 @@ mod tests {
             strip_windows_verbatim_prefix(PathBuf::from("/tmp/wt")),
             PathBuf::from("/tmp/wt")
         );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_worktree_collect_changes_handles_glob_metachar_paths() {
+        let dir = std::env::temp_dir().join(format!("entropy-wt-glob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_cmd("git", &["init"], &repo, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.name", "Entropy Test"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+        run_cmd("git", &["config", "user.email", "test@example.com"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        commit(&repo, "Initial", true).await.unwrap();
+
+        let wt = EphemeralWorktree::create(&repo, "glob-test").await.unwrap();
+        let nested = wt.path.join("app").join("users").join("[id]");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("page.tsx"), "export default function Page() {}\n").unwrap();
+
+        let changes = wt.collect_changes().await.unwrap();
+        assert!(
+            changes.untracked.iter().any(|p| p == "app/users/[id]/page.tsx"),
+            "missing untracked bracket path: {:?}",
+            changes.untracked
+        );
+        assert!(
+            changes.diff.contains("app/users/[id]/page.tsx"),
+            "diff should include bracket path:\n{}",
+            changes.diff
+        );
+
+        let _ = wt.cleanup().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

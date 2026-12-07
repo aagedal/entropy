@@ -1419,3 +1419,99 @@ async fn acp_terminal_drop_during_timeout_fetch_output_still_releases_terminal()
     drop(writer);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_done).await;
 }
+
+#[tokio::test]
+async fn acp_terminal_runner_cancels_promptly_during_terminal_output() {
+    use entropy::CommandRunner as _;
+
+    let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let (writer, _writer_closed_rx, writer_done) = AsyncFrameWriter::spawn(
+        Box::new(SharedBuffer(out_buf.clone())),
+        32,
+        closed_tx,
+    );
+    let pending: PendingClientRequests = Arc::new(Mutex::new(HashMap::new()));
+    let next_req_id = Arc::new(AtomicU64::new(1));
+
+    let runner = host::AcpTerminalRunner::new(
+        "sess_cancel_output".into(),
+        PathBuf::from("."),
+        writer.clone(),
+        pending.clone(),
+        next_req_id,
+        closed_rx,
+    );
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        runner
+            .run_streaming(
+                "echo hi",
+                std::time::Duration::from_secs(10),
+                cancel_rx,
+                None,
+            )
+            .await
+    });
+
+    let mut answered: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut saw_output_req = false;
+    for _ in 0..150 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let msgs = read_emitted_json(&out_buf);
+        for m in &msgs {
+            let Some(req_id) = m.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            if !answered.insert(req_id) {
+                continue;
+            }
+            let method = m.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "terminal/create" => {
+                    if let Some(entry) = pending.lock().unwrap().remove(&req_id)
+                        && let Some(tx) = entry.tx
+                    {
+                        let _ = tx.send(Ok(json!({ "terminalId": "t_cancel_out" })));
+                    }
+                }
+                "terminal/wait_for_exit" => {
+                    if let Some(entry) = pending.lock().unwrap().remove(&req_id)
+                        && let Some(tx) = entry.tx
+                    {
+                        let _ = tx.send(Ok(json!({ "exitCode": 0 })));
+                    }
+                }
+                "terminal/output" => {
+                    // Never reply; trigger session cancellation instead.
+                    saw_output_req = true;
+                    let _ = cancel_tx.send(true);
+                }
+                "terminal/release" => {
+                    if let Some(entry) = pending.lock().unwrap().remove(&req_id)
+                        && let Some(tx) = entry.tx
+                    {
+                        let _ = tx.send(Ok(json!({})));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if saw_output_req && handle.is_finished() {
+            break;
+        }
+    }
+    assert!(saw_output_req, "expected terminal/output request");
+
+    // Must complete well under the 30s HOST_RPC_TIMEOUT (within ~2.5s even if release isn't answered).
+    let out = tokio::time::timeout(std::time::Duration::from_secs(4), handle)
+        .await
+        .expect("AcpTerminalRunner stalled during terminal/output after cancel")
+        .unwrap()
+        .unwrap();
+    assert_eq!(out.exit_summary, "cancelled");
+
+    drop(writer);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_done).await;
+}

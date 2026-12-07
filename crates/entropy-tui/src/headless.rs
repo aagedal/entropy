@@ -1,6 +1,6 @@
 //! Headless CLI execution (`-p` / `--output text|jsonl`) for scripting and benchmarks.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal as _, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +15,16 @@ use crate::connect;
 use crate::state::WorkspaceCapabilities;
 use crate::{OutputFormat, TurnHostOverrides, build_turn_config_with_host, filter_allowed_mcp_servers};
 
+pub(crate) fn format_headless_text(text: &str, is_tty: bool, multiline: bool) -> String {
+    if !is_tty {
+        text.to_string()
+    } else if multiline {
+        crate::ui::format::sanitize_terminal_multiline(text)
+    } else {
+        crate::ui::format::sanitize_terminal_text(text)
+    }
+}
+
 struct StdoutSink;
 
 impl EventSink for StdoutSink {
@@ -25,19 +35,26 @@ impl EventSink for StdoutSink {
                     if let Some(text) = message["content"].as_str()
                         && !text.trim().is_empty()
                     {
-                        let _ = writeln!(io::stdout(), "{text}");
+                        let out = io::stdout();
+                        let rendered = format_headless_text(text, out.is_terminal(), true);
+                        let _ = writeln!(out.lock(), "{rendered}");
                     }
                     if let Some(calls) = message["tool_calls"].as_array() {
-                        let mut err = io::stderr();
+                        let err = io::stderr();
+                        let is_tty = err.is_terminal();
+                        let mut lock = err.lock();
                         for call in calls {
                             let name = call["function"]["name"].as_str().unwrap_or("tool");
-                            let _ = writeln!(err, "[tool] {name}");
+                            let rendered = format_headless_text(name, is_tty, false);
+                            let _ = writeln!(lock, "[tool] {rendered}");
                         }
                     }
                 }
             }
             HarnessEvent::Notice { text, .. } => {
-                let _ = writeln!(io::stderr(), "[entropy] {text}");
+                let err = io::stderr();
+                let rendered = format_headless_text(&text, err.is_terminal(), false);
+                let _ = writeln!(err.lock(), "[entropy] {rendered}");
             }
             _ => {}
         }

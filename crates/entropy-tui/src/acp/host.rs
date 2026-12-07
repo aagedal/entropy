@@ -399,7 +399,11 @@ impl AcpTerminalRunner {
         }
     }
 
-    async fn fetch_output(&self, terminal_id: &str) -> String {
+    async fn fetch_output(
+        &self,
+        terminal_id: &str,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> String {
         match self
             .bridge
             .request(
@@ -409,7 +413,7 @@ impl AcpTerminalRunner {
                     "terminalId": terminal_id,
                 }),
                 HOST_RPC_TIMEOUT,
-                None,
+                cancel,
             )
             .await
         {
@@ -634,7 +638,29 @@ impl CommandRunner for AcpTerminalRunner {
 
             let (output, exit_summary) = match wait_res {
                 Ok(val) => {
-                    let out = self.fetch_output(&terminal_id).await;
+                    if *cancel.borrow() {
+                        if !self.bridge.is_closed() {
+                            self.release_terminal_with_timeout(&terminal_id, Duration::from_secs(2))
+                                .await;
+                        }
+                        term_guard.terminal_id = None;
+                        return Ok(CommandOutput {
+                            output: String::new(),
+                            exit_summary: "cancelled".into(),
+                        });
+                    }
+                    let out = self.fetch_output(&terminal_id, Some(cancel.clone())).await;
+                    if *cancel.borrow() {
+                        if !self.bridge.is_closed() {
+                            self.release_terminal_with_timeout(&terminal_id, Duration::from_secs(2))
+                                .await;
+                        }
+                        term_guard.terminal_id = None;
+                        return Ok(CommandOutput {
+                            output: String::new(),
+                            exit_summary: "cancelled".into(),
+                        });
+                    }
                     let summary = if let Some(code) = val.get("exitCode").and_then(Value::as_i64) {
                         format!("exit code {code}")
                     } else if let Some(sig) = val.get("signal").and_then(Value::as_str) {
@@ -661,7 +687,29 @@ impl CommandRunner for AcpTerminalRunner {
                 }
                 Err(ClientRpcError::TimedOut(_)) => {
                     self.kill_terminal(&terminal_id).await;
-                    let out = self.fetch_output(&terminal_id).await;
+                    if *cancel.borrow() {
+                        if !self.bridge.is_closed() {
+                            self.release_terminal_with_timeout(&terminal_id, Duration::from_secs(2))
+                                .await;
+                        }
+                        term_guard.terminal_id = None;
+                        return Ok(CommandOutput {
+                            output: String::new(),
+                            exit_summary: "cancelled".into(),
+                        });
+                    }
+                    let out = self.fetch_output(&terminal_id, Some(cancel.clone())).await;
+                    if *cancel.borrow() {
+                        if !self.bridge.is_closed() {
+                            self.release_terminal_with_timeout(&terminal_id, Duration::from_secs(2))
+                                .await;
+                        }
+                        term_guard.terminal_id = None;
+                        return Ok(CommandOutput {
+                            output: String::new(),
+                            exit_summary: "cancelled".into(),
+                        });
+                    }
                     self.release_terminal(&terminal_id).await;
                     term_guard.terminal_id = None;
                     if let Some(cb) = &on_output

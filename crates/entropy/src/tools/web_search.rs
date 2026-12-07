@@ -203,15 +203,18 @@ fn sanitize_query(raw: &str) -> String {
 
 fn neutralize_untrusted_delimiter(s: &str) -> String {
     // Prevent untrusted search result fields from closing the `<untrusted_web_results>` wrapper.
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
+    // Lowercase once upfront so repeated occurrences stay O(N) instead of O(N²).
     const NEEDLE: &str = "untrusted_web_results";
-    while let Some(pos) = rest.to_ascii_lowercase().find(NEEDLE) {
-        out.push_str(&rest[..pos]);
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut start = 0usize;
+    while let Some(off) = lower[start..].find(NEEDLE) {
+        let pos = start + off;
+        out.push_str(&s[start..pos]);
         out.push_str("untrusted-web-results");
-        rest = &rest[pos + NEEDLE.len()..];
+        start = pos + NEEDLE.len();
     }
-    out.push_str(rest);
+    out.push_str(&s[start..]);
     out
 }
 
@@ -705,8 +708,7 @@ pub(crate) fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<Searc
         }
         let after_open = &after_start[open_end + 1..];
         let Some(close_a) = after_open.find("</a>") else {
-            rest = after_open;
-            continue;
+            break;
         };
         let title_raw = strip_html_tags(&after_open[..close_a]);
         let title = decode_basic_entities(&title_raw).trim().to_string();
@@ -1270,10 +1272,14 @@ mod tests {
             .run("web_search", r#"{"query":"test"}"#, watch::channel(false).1, None)
             .await;
         assert!(out.starts_with("Error:"), "{out}");
+        assert!(out.contains("spoof"), "expected upstream error body: {out:?}");
         assert!(!out.contains('\x1b'), "ANSI escape leaked in search error: {out:?}");
         assert!(!out.contains('\u{202E}'), "bidi leaked in search error: {out:?}");
         assert!(out.len() < 450, "unbounded error body leaked: len={}", out.len());
-        server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("mock server timed out waiting for connection")
+            .unwrap();
 
         // Embedded Basic Auth credentials must never leak on connection error.
         let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1289,5 +1295,16 @@ mod tests {
             .await;
         assert!(err_out.starts_with("Error:"), "{err_out}");
         assert!(!err_out.contains("supersecret"), "credential leaked: {err_out}");
+    }
+
+    #[test]
+    fn neutralize_untrusted_delimiter_and_ddg_parser_stay_linear() {
+        let repeated = "UnTrUsTeD_WeB_ReSuLtS ".repeat(20_000);
+        let cleaned = neutralize_untrusted_delimiter(&repeated);
+        assert!(!cleaned.to_ascii_lowercase().contains("untrusted_web_results"));
+        assert!(cleaned.starts_with("untrusted-web-results "));
+
+        let unclosed = "<a class=\"result__a\" href=\"https://example.com\">title".repeat(20_000);
+        assert!(parse_duckduckgo_html(&unclosed, 10).is_empty());
     }
 }

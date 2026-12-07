@@ -821,9 +821,14 @@ async fn subagent_cancellation_during_tool_exec_emits_step_finished_and_records_
         caps,
     )
     .await;
-    cancel_task.await.unwrap();
-
+    if out != "Stopped by user." {
+        cancel_task.abort();
+    }
     assert_eq!(out, "Stopped by user.");
+    tokio::time::timeout(Duration::from_secs(5), cancel_task)
+        .await
+        .expect("cancel task timed out")
+        .unwrap();
 
     let events = observer.0.lock().unwrap();
     assert!(

@@ -644,6 +644,32 @@ class ContextBenchTests(unittest.TestCase):
             upstream.shutdown()
             upstream.server_close()
 
+    def test_join_upstream_path_avoids_duplicating_prefixed_v1(self) -> None:
+        self.assertEqual(
+            proxy._join_upstream_path("/api/v1", "/v1/chat/completions"),
+            "/api/v1/chat/completions",
+        )
+        self.assertEqual(
+            proxy._join_upstream_path("/api/v1/", "/v1/models"),
+            "/api/v1/models",
+        )
+        self.assertEqual(
+            proxy._join_upstream_path("/proxy/v1", "/v1?foo=bar"),
+            "/proxy/v1?foo=bar",
+        )
+        self.assertEqual(
+            proxy._join_upstream_path("/v1", "/v1/chat/completions"),
+            "/v1/chat/completions",
+        )
+        self.assertEqual(
+            proxy._join_upstream_path("/api/v1", "/api/v1/models"),
+            "/api/v1/models",
+        )
+        self.assertEqual(
+            proxy._join_upstream_path("/api/v2", "/v1/models"),
+            "/api/v2/v1/models",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

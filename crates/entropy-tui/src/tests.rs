@@ -400,3 +400,159 @@ fn overlay_rewind_ignores_alt_r_and_submit_merges_queued_prompts() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn headless_text_sanitizes_only_on_tty() {
+    let raw = "hello \x1b]52;c;AAAA\x07\x1b[31mworld\x1b[0m\nline2";
+    let tty_out = format_headless_text(raw, true, true);
+    assert!(!tty_out.contains('\x1b') && !tty_out.contains('\x07'));
+    assert!(tty_out.contains("hello") && tty_out.contains("world") && tty_out.contains('\n'));
+    assert_eq!(format_headless_text(raw, false, true), raw);
+
+    let tty_inline = format_headless_text("tool\x1b[2Jname", true, false);
+    assert!(!tty_inline.contains('\x1b'));
+    assert_eq!(format_headless_text("tool\x1b[2Jname", false, false), "tool\x1b[2Jname");
+}
+
+#[test]
+fn enter_on_explicit_slash_args_does_not_overwrite_and_agents_patch_apply_is_guarded() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crate::state::{ActiveSubagent, AgentDetailView, Overlay};
+
+    let dir = std::env::temp_dir().join(format!("entropy-tui-guards-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        api_key: String::new(),
+        model: "test-model".into(),
+        context_window: 32_768,
+        available_models: Vec::new(),
+        source_label: "local".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiResponses,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Detailed,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        startup_warning: None,
+    };
+    let project_id = entropy::project_id_for_path(&dir);
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: false,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // 1. Pressing Enter on `/think summary` without navigating must inspect, not reset to `auto`.
+    state.composer.text = "/think summary".into();
+    state.composer.cursor = state.composer.text.len();
+    state.slash_navigated = false;
+    state.slash_selected = 0;
+    input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(
+        state.connection.reasoning_summary,
+        entropy::ReasoningSummary::Detailed,
+        "Enter on `/think summary` must not overwrite explicit args with `/think summary auto`"
+    );
+
+    // 2. Pressing `y` in Overlay::Agents must refuse when edits are disabled or a turn is busy.
+    let patch_path =
+        std::env::temp_dir().join(format!("entropy-out-wt-guard-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&patch_path);
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&patch_path).unwrap();
+        f.write_all(b"diff --git a/a.txt b/a.txt\n").unwrap();
+    }
+    assert!(entropy::is_worktree_patch_file(&patch_path));
+    state.subagent_order.push("sub1".into());
+    state.active_subagents.insert(
+        "sub1".into(),
+        ActiveSubagent {
+            id: "sub1".into(),
+            child_chat_id: None,
+            role: "worktree".into(),
+            title: "edit file".into(),
+            prompt: "edit file".into(),
+            model: "test-model".into(),
+            status: "done".into(),
+            started_at: None,
+            elapsed_ms: 10,
+            tokens: 0,
+            last_usage: entropy::TokenUsage::default(),
+            steps: Vec::new(),
+            live_text: None,
+            result: None,
+            patch_path: Some(patch_path.clone()),
+            patch_exists: true,
+            patch_status: None,
+        },
+    );
+    state.overlay = Some(Overlay::Agents {
+        selected: 0,
+        detail: Some(AgentDetailView {
+            index: 0,
+            scroll: 0,
+            expanded_steps: std::collections::HashSet::new(),
+            focused_step: 0,
+            expand_all: false,
+        }),
+    });
+
+    // Disabled edits (`!state.capabilities.edits`):
+    input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.active_subagents["sub1"].patch_status, None);
+    assert!(
+        state.notices.iter().any(|n| n.text.contains("edits are disabled")),
+        "expected read-only notice: {:?}",
+        state.notices
+    );
+
+    // Enabled edits, but `busy == true`:
+    state.notices.clear();
+    state.capabilities.edits = true;
+    state.busy = true;
+    input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.active_subagents["sub1"].patch_status, None);
+    assert!(
+        state.notices.iter().any(|n| n.text.contains("current turn to finish")),
+        "expected busy notice: {:?}",
+        state.notices
+    );
+
+    let _ = std::fs::remove_file(&patch_path);
+    let _ = std::fs::remove_dir_all(&dir);
+}

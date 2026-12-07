@@ -1041,5 +1041,36 @@ fn inline_viewport_popups_shortcuts_scroll_skills_sanitization_and_cjk_approval_
         "control chars leaked into scrollback tool call:\n{scrollback_text:?}"
     );
 
+    // 7. Header project name / git badge, status overlay kv values, and Models overlay title
+    //    strip ANSI/OSC escapes.
+    state.project_name = "proj\x1b]0;pwn\x07name".into();
+    state.git = Some(entropy::GitSummary {
+        branch: "feat/\x1b[31mred\x1b[0m".into(),
+        detached: false,
+        upstream: None,
+        dirty: 1,
+        ahead: 0,
+        behind: 0,
+    });
+    state.sessions.allow_command_prefix("foo\x1b]52;c;AAAA\x07bar");
+    state.overlay = Some(Overlay::Status { tab: 3, scroll: 0 });
+    let status_frame = render(&state, 100, 30);
+    assert!(
+        !status_frame.contains('\x1b') && !status_frame.contains('\x07'),
+        "control chars leaked into header or status overlay:\n{status_frame:?}"
+    );
+    state.overlay = Some(Overlay::Models {
+        items: Vec::new(),
+        filter: String::new(),
+        selected: 0,
+        loading: false,
+        error: None,
+    });
+    let models_frame = render(&state, 90, 24);
+    assert!(
+        !models_frame.contains('\x1b') && !models_frame.contains('\x07'),
+        "control chars leaked into Models overlay title:\n{models_frame:?}"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }
