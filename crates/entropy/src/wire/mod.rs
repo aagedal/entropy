@@ -277,6 +277,7 @@ pub type DeltaCallback<'a> = &'a mut (dyn FnMut(&str, &str) + Send);
 
 /// Optional callback invoked before sleeping on a transient retry: `(attempt, max_retries, delay, reason)`.
 pub type RetryCallback<'a> = &'a mut (dyn FnMut(usize, usize, Duration, &str) + Send);
+type BorrowedRetryCallback<'a, 'b> = &'a mut (dyn FnMut(usize, usize, Duration, &str) + Send + 'b);
 
 /// Resilience settings for HTTP streaming requests (retries, backoff, and per-chunk idle timeout).
 #[derive(Debug, Clone, Copy)]
@@ -923,7 +924,7 @@ async fn send_request_with_retry<'a, 'b>(
     body: &Value,
     streaming: bool,
     options: StreamOptions,
-    mut on_retry: Option<&'a mut (dyn FnMut(usize, usize, Duration, &str) + Send + 'b)>,
+    mut on_retry: Option<BorrowedRetryCallback<'a, 'b>>,
 ) -> anyhow::Result<reqwest::Response> {
     let url = resolve_request_url(endpoint, wire, streaming);
     let mut outgoing: Cow<'_, Value> = Cow::Borrowed(body);

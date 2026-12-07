@@ -227,12 +227,15 @@ fn coerce_value_to_schema(value: &mut Value, schema: &Value) -> bool {
                         *value = arr;
                         return true;
                     }
-                } else if expects_object && !expects_array && trimmed.starts_with('{') {
-                    if let Some(mut obj @ Value::Object(_)) = repair_json_object_value(trimmed, Some(schema)) {
-                        coerce_value_to_schema(&mut obj, schema);
-                        *value = obj;
-                        return true;
-                    }
+                } else if expects_object
+                    && !expects_array
+                    && trimmed.starts_with('{')
+                    && let Some(mut obj @ Value::Object(_)) =
+                        repair_json_object_value(trimmed, Some(schema))
+                {
+                    coerce_value_to_schema(&mut obj, schema);
+                    *value = obj;
+                    return true;
                 }
             }
             let Some(expected) = expected_primitive_type(schema) else {
