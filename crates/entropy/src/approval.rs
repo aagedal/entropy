@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::engine::ApprovalPolicy;
-use crate::tools::{Kind, kind};
+use crate::tools::{Kind, kind_for_args};
 
 /// Decision returned by [`ApprovalRules::evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,12 +166,13 @@ impl ApprovalRules {
         }
 
         // 4. Non-bash tools: custom/MCP providers or built-in workspace tools.
+        let tool_kind = kind_for_args(tool_name, raw_args);
         let asks = match provider_needs_approval {
             Some(needs) => needs,
             None => match policy {
                 ApprovalPolicy::Never => false,
-                ApprovalPolicy::Commands => kind(tool_name) == Kind::Runs,
-                ApprovalPolicy::Everything => kind(tool_name) != Kind::Reads,
+                ApprovalPolicy::Commands => tool_kind == Kind::Runs,
+                ApprovalPolicy::Everything => tool_kind != Kind::Reads,
             },
         };
         if asks {
@@ -284,6 +285,14 @@ pub fn session_tool_approval_key(tool_name: &str, raw_args: &str) -> String {
                 crate::subagent::SubagentMode::Worktree => "worktree",
             };
             format!("subagent:{mode}")
+        }
+        "lsp" => {
+            if crate::lsp::is_lsp_mutating_args(raw_args) {
+                let op = crate::lsp::lsp_op_from_args(raw_args).unwrap_or_else(|| "edit".into());
+                format!("lsp:{op}")
+            } else {
+                "lsp:read".to_string()
+            }
         }
         other => other.to_string(),
     }

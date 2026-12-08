@@ -32,6 +32,14 @@ const LSP_WRITER_QUEUE_CAPACITY: usize = 128;
 pub const DEFAULT_LSP_DIAGNOSTIC_WAIT: Duration = Duration::from_millis(1_500);
 /// Default timeout for interactive LSP symbol/navigation queries (`documentSymbol`, `definition`, `references`).
 pub const DEFAULT_LSP_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default timeout for LSP workspace-wide refactoring queries (`rename`, `codeAction`, `codeAction/resolve`).
+pub const DEFAULT_LSP_EDIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum number of raw LSP diagnostic objects cached per URI for `textDocument/codeAction`.
+const MAX_CACHED_RAW_DIAGNOSTICS: usize = 256;
+/// Maximum number of distinct files accepted in a single LSP `WorkspaceEdit`.
+const MAX_LSP_WORKSPACE_EDIT_FILES: usize = 200;
+/// Maximum total number of `TextEdit` operations accepted in a single LSP `WorkspaceEdit`.
+const MAX_LSP_WORKSPACE_TEXT_EDITS: usize = 5_000;
 /// Maximum number of diagnostics reported per batch (errors prioritized over warnings).
 const MAX_REPORTED_DIAGNOSTICS: usize = 20;
 /// Maximum formatted character length appended to an edit tool result.
@@ -128,9 +136,48 @@ pub struct LspLocation {
     pub col: u32,
 }
 
+/// A single LSP `TextEdit` using 0-based UTF-16 `(line, character)` coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspTextEdit {
+    pub start_line: u32,
+    pub start_char: u32,
+    pub end_line: u32,
+    pub end_char: u32,
+    pub new_text: String,
+}
+
+/// Parsed LSP `WorkspaceEdit` containing ordered `(path, simultaneous_edits)` batches.
+///
+/// For `changes`, each file appears once in deterministic URI order; for `documentChanges`,
+/// `TextDocumentEdit` entries preserve server order so consecutive edits to the same file apply
+/// sequentially.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LspWorkspaceEdit {
+    pub files: Vec<(PathBuf, Vec<LspTextEdit>)>,
+}
+
+impl LspWorkspaceEdit {
+    pub fn is_empty(&self) -> bool {
+        self.files.iter().all(|(_, edits)| edits.is_empty())
+    }
+}
+
+/// Normalized LSP `CodeAction` returned by `textDocument/codeAction`.
+#[derive(Debug, Clone)]
+pub struct LspCodeAction {
+    pub title: String,
+    pub kind: Option<String>,
+    pub is_preferred: bool,
+    pub disabled_reason: Option<String>,
+    pub edit: Option<LspWorkspaceEdit>,
+    pub has_command: bool,
+    raw: Value,
+}
+
 struct DiagnosticEntry {
     revision: u64,
     items: Vec<LspDiagnostic>,
+    raw_items: Vec<Value>,
 }
 
 struct LspShared {
@@ -420,6 +467,15 @@ impl LspClient {
                     && let Some(uri) = params["uri"].as_str()
                 {
                     let parsed = parse_lsp_diagnostics(&params["diagnostics"]);
+                    let raw_items: Vec<Value> = params["diagnostics"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .take(MAX_CACHED_RAW_DIAGNOSTICS)
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let key = normalize_uri_key_cached(&reader_shared, uri);
                     {
                         let mut guard = reader_shared
@@ -432,6 +488,7 @@ impl LspClient {
                             DiagnosticEntry {
                                 revision: next_rev,
                                 items: parsed,
+                                raw_items,
                             },
                         );
                     }
@@ -464,6 +521,11 @@ impl LspClient {
             "rootUri": root_uri,
             "workspaceFolders": [{ "uri": root_uri, "name": name }],
             "capabilities": {
+                "workspace": {
+                    "workspaceEdit": {
+                        "documentChanges": true
+                    }
+                },
                 "textDocument": {
                     "synchronization": {
                         "didSave": true,
@@ -482,6 +544,34 @@ impl LspClient {
                     "references": {},
                     "hover": {
                         "contentFormat": ["markdown", "plaintext"]
+                    },
+                    "rename": {
+                        "dynamicRegistration": false,
+                        "prepareSupport": false
+                    },
+                    "codeAction": {
+                        "dynamicRegistration": false,
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": [
+                                    "",
+                                    "quickfix",
+                                    "refactor",
+                                    "refactor.extract",
+                                    "refactor.inline",
+                                    "refactor.rewrite",
+                                    "source",
+                                    "source.organizeImports",
+                                    "source.fixAll"
+                                ]
+                            }
+                        },
+                        "isPreferredSupport": true,
+                        "disabledSupport": true,
+                        "dataSupport": true,
+                        "resolveSupport": {
+                            "properties": ["edit"]
+                        }
                     }
                 }
             }
@@ -566,6 +656,37 @@ impl LspClient {
             .get(&key)
             .map(|e| e.items.clone())
             .unwrap_or_default()
+    }
+
+    fn raw_diagnostics_in_range(&self, uri: &str, start_line_0: u32, end_line_0: u32) -> Vec<Value> {
+        let key = normalize_uri_key_cached(&self.shared, uri);
+        let guard = self
+            .shared
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(&key) else {
+            return Vec::new();
+        };
+        entry
+            .raw_items
+            .iter()
+            .filter(|item| {
+                let Some(range) = item.get("range") else {
+                    return false;
+                };
+                let d_start = range
+                    .pointer("/start/line")
+                    .and_then(Value::as_u64)
+                    .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+                let d_end = range
+                    .pointer("/end/line")
+                    .and_then(Value::as_u64)
+                    .map_or(d_start, |n| u32::try_from(n).unwrap_or(u32::MAX));
+                d_start <= end_line_0 && d_end >= start_line_0
+            })
+            .cloned()
+            .collect()
     }
 
     async fn sync_file(&self, path: &Path, notify_save: bool) -> anyhow::Result<(String, u64)> {
@@ -1050,18 +1171,40 @@ impl LspManager {
         path: &Path,
         cancel: &watch::Receiver<bool>,
     ) -> Option<(Arc<LspClient>, String)> {
-        if !self.is_active() || *cancel.borrow() {
-            return None;
+        self.client_and_synced_uri_with_rev(path, cancel)
+            .await
+            .ok()
+            .map(|(client, uri, _)| (client, uri))
+    }
+
+    async fn client_and_synced_uri_with_rev(
+        &self,
+        path: &Path,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<(Arc<LspClient>, String, u64), String> {
+        if !self.is_active() {
+            return Err("no active LSP server configured".into());
         }
-        let ext = path.extension().and_then(|e| e.to_str())?;
-        let (server_name, cfg) = self.resolve_server_for_ext(ext)?;
+        if *cancel.borrow() {
+            return Err("cancelled".into());
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .ok_or_else(|| "file has no extension for LSP server resolution".to_string())?;
+        let (server_name, cfg) = self
+            .resolve_server_for_ext(ext)
+            .ok_or_else(|| format!("no LSP server available for `.{ext}` files"))?;
         let mut cancel_rx = cancel.clone();
         let client = tokio::select! {
-            c = self.get_or_spawn(&server_name, &cfg) => c?,
-            _ = wait_cancelled(&mut cancel_rx) => return None,
+            c = self.get_or_spawn(&server_name, &cfg) => c.ok_or_else(|| format!("LSP server `{server_name}` could not be started"))?,
+            _ = wait_cancelled(&mut cancel_rx) => return Err("cancelled".into()),
         };
-        let (uri, _) = client.sync_file(path, false).await.ok()?;
-        Some((client, uri))
+        let (uri, prev_rev) = client
+            .sync_file(path, false)
+            .await
+            .map_err(|e| format!("failed to sync file to LSP: {e}"))?;
+        Ok((client, uri, prev_rev))
     }
 
     /// Queries `textDocument/documentSymbol` for `path`, returning normalized hierarchical or flat
@@ -1244,6 +1387,131 @@ impl LspManager {
             }
         }
         (!out.is_empty()).then_some(out)
+    }
+
+    /// Requests a semantic symbol rename (`textDocument/rename`) at 1-based `(line, col)` in `path`.
+    ///
+    /// Returns `Ok(Some(edit))` when the language server produced a non-empty [`LspWorkspaceEdit`],
+    /// `Ok(None)` when the server returned `null` or zero edits, or `Err(msg)` on server/protocol errors.
+    pub async fn rename(
+        &self,
+        path: &Path,
+        line: u32,
+        col: u32,
+        new_name: &str,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Option<LspWorkspaceEdit>, String> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return Err("`new_name` must not be empty".into());
+        }
+        let (client, uri, _) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": {
+                "line": line.saturating_sub(1),
+                "character": col.saturating_sub(1),
+            },
+            "newName": new_name,
+        });
+        let resp = tokio::select! {
+            r = client.request("textDocument/rename", params, DEFAULT_LSP_EDIT_TIMEOUT) => {
+                r.map_err(|e| e.to_string())?
+            }
+            _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
+        };
+        if resp.is_null() {
+            return Ok(None);
+        }
+        let edit = parse_workspace_edit(&resp)?;
+        if edit.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(edit))
+        }
+    }
+
+    /// Queries `textDocument/codeAction` for the 1-based range `(start_line, start_col)..(end_line, end_col)`
+    /// in `path`, including cached diagnostics overlapping that range so quickfixes are returned.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn code_actions(
+        &self,
+        path: &Path,
+        start_line: u32,
+        start_col: u32,
+        end_line: u32,
+        end_col: u32,
+        only_kind: Option<&str>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Vec<LspCodeAction>, String> {
+        let (client, uri, prev_rev) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
+        // If this document has never received diagnostics yet, wait briefly for initial
+        // `publishDiagnostics` so quickfixes on a freshly opened file have diagnostic context.
+        if prev_rev == 0 {
+            let initial_wait = self.wait.min(Duration::from_millis(800));
+            if !initial_wait.is_zero() {
+                client
+                    .wait_for_updates(&[(uri.clone(), 0)], initial_wait, cancel.clone())
+                    .await;
+            }
+        }
+        let start_line_0 = start_line.saturating_sub(1);
+        let end_line_0 = end_line.max(start_line).saturating_sub(1);
+        let start_char_0 = start_col.saturating_sub(1);
+        let end_char_0 = end_col.saturating_sub(1);
+        let raw_diags = client.raw_diagnostics_in_range(&uri, start_line_0, end_line_0);
+        let mut context = json!({ "diagnostics": raw_diags });
+        if let Some(kind) = only_kind.map(str::trim).filter(|s| !s.is_empty()) {
+            context["only"] = json!([kind]);
+        }
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "range": {
+                "start": { "line": start_line_0, "character": start_char_0 },
+                "end": { "line": end_line_0, "character": end_char_0 },
+            },
+            "context": context,
+        });
+        let resp = tokio::select! {
+            r = client.request("textDocument/codeAction", params, DEFAULT_LSP_EDIT_TIMEOUT) => {
+                r.map_err(|e| e.to_string())?
+            }
+            _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
+        };
+        parse_code_actions(&resp)
+    }
+
+    /// Resolves a [`LspCodeAction`]'s [`LspWorkspaceEdit`], invoking `codeAction/resolve` lazily
+    /// when the server omitted `edit` in the initial `textDocument/codeAction` response.
+    pub async fn resolve_code_action(
+        &self,
+        path: &Path,
+        action: &LspCodeAction,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Option<LspWorkspaceEdit>, String> {
+        if let Some(reason) = &action.disabled_reason {
+            return Err(format!("code action `{}` is disabled: {reason}", action.title));
+        }
+        if let Some(edit) = &action.edit {
+            return Ok((!edit.is_empty()).then(|| edit.clone()));
+        }
+        // Only LSP CodeAction objects (not plain Command items) can be resolved via `codeAction/resolve`.
+        if !action.raw.is_object() || action.raw.get("command").is_some_and(Value::is_string) {
+            return Ok(None);
+        }
+        let (client, _, _) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
+        let resp = tokio::select! {
+            r = client.request("codeAction/resolve", action.raw.clone(), DEFAULT_LSP_EDIT_TIMEOUT) => {
+                r.map_err(|e| e.to_string())?
+            }
+            _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
+        };
+        if let Some(edit_val) = resp.get("edit").filter(|v| !v.is_null()) {
+            let edit = parse_workspace_edit(edit_val)?;
+            Ok((!edit.is_empty()).then_some(edit))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -2320,6 +2588,402 @@ where
     }
     let parsed: Value = serde_json::from_slice(&body).context("invalid JSON in LSP body")?;
     Ok(Some(parsed))
+}
+
+/// Extracts the normalized lowercase `"op"` (or `"action"` alias) from raw `lsp` tool JSON arguments.
+pub fn lsp_op_from_args(raw_args: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(raw_args)
+        .ok()
+        .or_else(|| {
+            let repaired = crate::wire::repair_tool_arguments(raw_args);
+            serde_json::from_str::<Value>(&repaired).ok()
+        })?;
+    parsed
+        .get("op")
+        .or_else(|| parsed.get("action"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+/// Returns `true` when an `lsp` tool call's arguments request a workspace-mutating operation
+/// (`rename`, or `code_action` with a truthy/non-empty `apply` selector).
+pub fn is_lsp_mutating_args(raw_args: &str) -> bool {
+    let parsed = match serde_json::from_str::<Value>(raw_args).ok().or_else(|| {
+        let repaired = crate::wire::repair_tool_arguments(raw_args);
+        serde_json::from_str::<Value>(&repaired).ok()
+    }) {
+        Some(v) => v,
+        None => return false,
+    };
+    let op = parsed
+        .get("op")
+        .or_else(|| parsed.get("action"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match op.as_str() {
+        "rename" => true,
+        "code_action" | "code_actions" | "fix" => match parsed.get("apply") {
+            Some(Value::Bool(true)) => true,
+            Some(Value::Number(_)) => true,
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Parses an LSP `WorkspaceEdit` JSON value (`documentChanges` preferred over `changes`).
+pub fn parse_workspace_edit(val: &Value) -> Result<LspWorkspaceEdit, String> {
+    let Some(obj) = val.as_object() else {
+        return Err("LSP returned malformed WorkspaceEdit (expected object)".into());
+    };
+    let mut files: Vec<(PathBuf, Vec<LspTextEdit>)> = Vec::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut total_edits: usize = 0;
+
+    if let Some(doc_changes) = obj.get("documentChanges").and_then(Value::as_array) {
+        for item in doc_changes {
+            if let Some(kind) = item.get("kind").and_then(Value::as_str) {
+                return Err(format!(
+                    "LSP returned unsupported resource operation `{kind}`; apply file creation/rename/deletion manually"
+                ));
+            }
+            let uri = item
+                .pointer("/textDocument/uri")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "LSP `documentChanges` entry missing `textDocument.uri`".to_string())?;
+            let path = file_uri_to_path(uri)
+                .ok_or_else(|| format!("LSP `documentChanges` contained invalid file URI `{uri}`"))?;
+            let raw_edits = item
+                .get("edits")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "LSP `documentChanges` entry missing `edits` array".to_string())?;
+            let edits = parse_lsp_text_edits(raw_edits)?;
+            if edits.is_empty() {
+                continue;
+            }
+            seen_files.insert(path.clone());
+            if seen_files.len() > MAX_LSP_WORKSPACE_EDIT_FILES {
+                return Err(format!(
+                    "LSP WorkspaceEdit exceeded maximum of {MAX_LSP_WORKSPACE_EDIT_FILES} files"
+                ));
+            }
+            total_edits = total_edits.saturating_add(edits.len());
+            if total_edits > MAX_LSP_WORKSPACE_TEXT_EDITS {
+                return Err(format!(
+                    "LSP WorkspaceEdit exceeded maximum of {MAX_LSP_WORKSPACE_TEXT_EDITS} text edits"
+                ));
+            }
+            files.push((path, edits));
+        }
+        return Ok(LspWorkspaceEdit { files });
+    }
+
+    if let Some(changes) = obj.get("changes").and_then(Value::as_object) {
+        let mut keys: Vec<&String> = changes.keys().collect();
+        keys.sort();
+        for uri in keys {
+            let Some(raw_edits) = changes.get(uri).and_then(Value::as_array) else {
+                continue;
+            };
+            let edits = parse_lsp_text_edits(raw_edits)?;
+            if edits.is_empty() {
+                continue;
+            }
+            let path = file_uri_to_path(uri)
+                .ok_or_else(|| format!("LSP `changes` contained invalid file URI `{uri}`"))?;
+            seen_files.insert(path.clone());
+            if seen_files.len() > MAX_LSP_WORKSPACE_EDIT_FILES {
+                return Err(format!(
+                    "LSP WorkspaceEdit exceeded maximum of {MAX_LSP_WORKSPACE_EDIT_FILES} files"
+                ));
+            }
+            total_edits = total_edits.saturating_add(edits.len());
+            if total_edits > MAX_LSP_WORKSPACE_TEXT_EDITS {
+                return Err(format!(
+                    "LSP WorkspaceEdit exceeded maximum of {MAX_LSP_WORKSPACE_TEXT_EDITS} text edits"
+                ));
+            }
+            files.push((path, edits));
+        }
+    }
+
+    Ok(LspWorkspaceEdit { files })
+}
+
+fn parse_lsp_text_edits(arr: &[Value]) -> Result<Vec<LspTextEdit>, String> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let range = item
+            .get("range")
+            .ok_or_else(|| "LSP TextEdit missing `range`".to_string())?;
+        let start = range
+            .get("start")
+            .ok_or_else(|| "LSP TextEdit range missing `start`".to_string())?;
+        let end = range
+            .get("end")
+            .ok_or_else(|| "LSP TextEdit range missing `end`".to_string())?;
+        let start_line = start
+            .get("line")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "LSP TextEdit missing valid `range.start.line`".to_string())?;
+        let start_char = start
+            .get("character")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "LSP TextEdit missing valid `range.start.character`".to_string())?;
+        let end_line = end
+            .get("line")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "LSP TextEdit missing valid `range.end.line`".to_string())?;
+        let end_char = end
+            .get("character")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| "LSP TextEdit missing valid `range.end.character`".to_string())?;
+        let new_text = item
+            .get("newText")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "LSP TextEdit missing `newText`".to_string())?
+            .to_string();
+        out.push(LspTextEdit {
+            start_line,
+            start_char,
+            end_line,
+            end_char,
+            new_text,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_code_actions(val: &Value) -> Result<Vec<LspCodeAction>, String> {
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err("LSP returned malformed codeAction response (expected array)".into());
+    };
+    let mut actions = Vec::new();
+    for item in arr.iter().take(64) {
+        let Some(title) = item.get("title").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let is_preferred = item
+            .get("isPreferred")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let disabled_reason = item
+            .pointer("/disabled/reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let has_command = item.get("command").is_some_and(|v| !v.is_null());
+        let edit = match item.get("edit").filter(|v| !v.is_null()) {
+            Some(edit_val) => Some(parse_workspace_edit(edit_val)?),
+            None => None,
+        };
+        actions.push(LspCodeAction {
+            title: title.to_string(),
+            kind,
+            is_preferred,
+            disabled_reason,
+            edit,
+            has_command,
+            raw: item.clone(),
+        });
+    }
+    Ok(actions)
+}
+
+/// Applies a simultaneous batch of LSP [`LspTextEdit`]s (0-based UTF-16 positions) to `text`.
+///
+/// Rejects out-of-range lines, inverted ranges, and overlapping edits; preserves exact `\r\n`/`\n`
+/// line endings and preserves server order for co-located zero-width insertions.
+pub fn apply_lsp_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String, String> {
+    if edits.is_empty() {
+        return Ok(text.to_string());
+    }
+
+    // Build `(content_start, content_end)` byte spans for each 0-based line (excluding line endings).
+    let mut line_spans: Vec<(usize, usize)> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let end = if idx > start && bytes[idx - 1] == b'\r' {
+                idx - 1
+            } else {
+                idx
+            };
+            line_spans.push((start, end));
+            start = idx + 1;
+        }
+    }
+    line_spans.push((start, bytes.len()));
+
+    let pos_to_byte = |line: u32, utf16_col: u32| -> Result<usize, String> {
+        let line_idx = line as usize;
+        if line_idx == line_spans.len() {
+            return Ok(text.len());
+        }
+        let Some(&(line_start, line_end)) = line_spans.get(line_idx) else {
+            return Err(format!(
+                "LSP edit line {} is out of range (file has {} lines)",
+                line + 1,
+                line_spans.len()
+            ));
+        };
+        let line_str = &text[line_start..line_end];
+        let mut utf16_acc = 0u32;
+        for (byte_rel, ch) in line_str.char_indices() {
+            if utf16_acc >= utf16_col {
+                return Ok(line_start + byte_rel);
+            }
+            utf16_acc = utf16_acc.saturating_add(ch.len_utf16() as u32);
+        }
+        Ok(line_end)
+    };
+
+    let mut resolved: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(edits.len());
+    for (idx, edit) in edits.iter().enumerate() {
+        let s = pos_to_byte(edit.start_line, edit.start_char)?;
+        let e = pos_to_byte(edit.end_line, edit.end_char)?;
+        if s > e {
+            return Err(format!(
+                "LSP edit has inverted range ({}:{}..{}:{})",
+                edit.start_line + 1,
+                edit.start_char + 1,
+                edit.end_line + 1,
+                edit.end_char + 1
+            ));
+        }
+        resolved.push((s, e, idx, edit.new_text.as_str()));
+    }
+
+    resolved.sort_by_key(|&(s, e, idx, _)| (s, e, idx));
+    for pair in resolved.windows(2) {
+        let (_, prev_end, _, _) = pair[0];
+        let (next_start, _, _, _) = pair[1];
+        if next_start < prev_end {
+            return Err("LSP returned overlapping text edits".into());
+        }
+    }
+
+    let mut out = text.to_string();
+    for (s, e, _, new_text) in resolved.into_iter().rev() {
+        out.replace_range(s..e, new_text);
+    }
+    Ok(out)
+}
+
+/// Formats available [`LspCodeAction`]s as a compact numbered list capped to `byte_budget`.
+pub fn format_lsp_code_actions(actions: &[LspCodeAction], byte_budget: usize) -> String {
+    let body_budget = byte_budget.saturating_sub(96).max(256);
+    let mut out = String::new();
+    let mut omitted = 0usize;
+    for (idx, action) in actions.iter().enumerate() {
+        let kind_tag = action
+            .kind
+            .as_deref()
+            .map(|k| format!("[{k}] "))
+            .unwrap_or_default();
+        let mut flags: Vec<String> = Vec::new();
+        if action.is_preferred {
+            flags.push("preferred".into());
+        }
+        if let Some(reason) = &action.disabled_reason {
+            flags.push(format!("disabled: {reason}"));
+        } else if action.edit.is_none()
+            && action.has_command
+            && action.raw.get("command").is_some_and(Value::is_string)
+        {
+            flags.push("command-only".into());
+        }
+        let suffix = if flags.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", flags.join(", "))
+        };
+        let line = format!("{}. {kind_tag}{}{suffix}\n", idx + 1, action.title);
+        if !out.is_empty() && out.len() + line.len() > body_budget {
+            omitted = actions.len() - idx;
+            break;
+        }
+        out.push_str(&line);
+    }
+    if omitted > 0 {
+        out.push_str(&format!("… ({omitted} more code action(s) omitted)\n"));
+    }
+    out
+}
+
+/// Selects one [`LspCodeAction`] by 1-based index, `"preferred"`/`"first"`, or unique case-insensitive
+/// title / substring match.
+pub fn select_code_action<'a>(
+    actions: &'a [LspCodeAction],
+    selector: &str,
+) -> Result<&'a LspCodeAction, String> {
+    if actions.is_empty() {
+        return Err("no code actions available at this location".into());
+    }
+    let trimmed = selector.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("preferred") || trimmed.eq_ignore_ascii_case("first") {
+        if let Some(pref) = actions
+            .iter()
+            .find(|a| a.is_preferred && a.disabled_reason.is_none())
+        {
+            return Ok(pref);
+        }
+        if let Some(enabled) = actions.iter().find(|a| a.disabled_reason.is_none()) {
+            return Ok(enabled);
+        }
+        return Err("all available code actions are disabled".into());
+    }
+    if let Ok(index) = trimmed.parse::<usize>() {
+        if index >= 1 && index <= actions.len() {
+            return Ok(&actions[index - 1]);
+        }
+        return Err(format!(
+            "code action index {index} is out of range (1..={})",
+            actions.len()
+        ));
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let exact: Vec<&LspCodeAction> = actions
+        .iter()
+        .filter(|a| a.title.to_ascii_lowercase() == needle)
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    let partial: Vec<&LspCodeAction> = actions
+        .iter()
+        .filter(|a| a.title.to_ascii_lowercase().contains(&needle))
+        .collect();
+    match partial.len() {
+        1 => Ok(partial[0]),
+        0 => Err(format!(
+            "no code action matching `{trimmed}` (omit `apply` to list available actions)"
+        )),
+        n => Err(format!(
+            "ambiguous code action `{trimmed}` matched {n} actions; pass a 1-based index or exact title"
+        )),
+    }
 }
 
 #[cfg(test)]

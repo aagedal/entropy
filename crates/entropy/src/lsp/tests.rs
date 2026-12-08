@@ -601,3 +601,156 @@ fn foreign_unc_paths_are_rejected_while_same_unc_share_is_allowed() {
         (1, 8)
     );
 }
+
+#[test]
+fn apply_lsp_text_edits_handles_utf16_crlf_colocated_inserts_and_rejects_overlaps() {
+    // 1. UTF-16 surrogate pair (🚀 = 2 UTF-16 code units), CRLF preservation, and multiple edits.
+    let src = "let a = \"🚀\";\r\nlet b = foo(a);\r\n";
+    let updated = apply_lsp_text_edits(
+        src,
+        &[
+            LspTextEdit {
+                start_line: 0,
+                start_char: 11, // right after 🚀 (byte 13, utf-16 col 11)
+                end_line: 0,
+                end_char: 12,
+                new_text: "!\"".into(),
+            },
+            LspTextEdit {
+                start_line: 1,
+                start_char: 8,
+                end_line: 1,
+                end_char: 11,
+                new_text: "bar_fn".into(),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(updated, "let a = \"🚀!\";\r\nlet b = bar_fn(a);\r\n");
+
+    // 2. Co-located zero-width inserts preserve server order, and huge end_char clamps to EOL.
+    let ordered = apply_lsp_text_edits(
+        "ab\n",
+        &[
+            LspTextEdit {
+                start_line: 0,
+                start_char: 1,
+                end_line: 0,
+                end_char: 1,
+                new_text: "X".into(),
+            },
+            LspTextEdit {
+                start_line: 0,
+                start_char: 1,
+                end_line: 0,
+                end_char: 1,
+                new_text: "Y".into(),
+            },
+            LspTextEdit {
+                start_line: 1,
+                start_char: 0,
+                end_line: 1,
+                end_char: u32::MAX,
+                new_text: "tail\n".into(),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(ordered, "aXYb\ntail\n");
+
+    // 3. Overlapping ranges are rejected cleanly.
+    let overlap = apply_lsp_text_edits(
+        "abcdef",
+        &[
+            LspTextEdit {
+                start_line: 0,
+                start_char: 1,
+                end_line: 0,
+                end_char: 4,
+                new_text: "X".into(),
+            },
+            LspTextEdit {
+                start_line: 0,
+                start_char: 3,
+                end_line: 0,
+                end_char: 5,
+                new_text: "Y".into(),
+            },
+        ],
+    );
+    assert!(overlap.unwrap_err().contains("overlapping"));
+
+    // 4. Out-of-range line is rejected cleanly.
+    let oob = apply_lsp_text_edits(
+        "one\n",
+        &[LspTextEdit {
+            start_line: 9,
+            start_char: 0,
+            end_line: 9,
+            end_char: 1,
+            new_text: "x".into(),
+        }],
+    );
+    assert!(oob.unwrap_err().contains("out of range"));
+}
+
+#[test]
+fn parse_workspace_edit_supports_changes_document_changes_and_rejects_resource_ops() {
+    let uri = path_to_file_uri(Path::new("/tmp/demo.rs"));
+    // `documentChanges` takes precedence over `changes` when both are present.
+    let ws_edit = parse_workspace_edit(&json!({
+        "changes": {
+            &uri: [{ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } }, "newText": "IGNORED" }]
+        },
+        "documentChanges": [
+            {
+                "textDocument": { "uri": &uri, "version": 1 },
+                "edits": [
+                    { "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } }, "newText": "bar" }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(ws_edit.files.len(), 1);
+    assert_eq!(ws_edit.files[0].1[0].new_text, "bar");
+
+    // Unsupported resource operations fail explicitly rather than silently dropping.
+    let err = parse_workspace_edit(&json!({
+        "documentChanges": [
+            { "kind": "delete", "uri": &uri }
+        ]
+    }))
+    .unwrap_err();
+    assert!(err.contains("unsupported resource operation `delete`"), "{err}");
+}
+
+#[test]
+fn code_action_selection_and_mutating_arg_detection_work() {
+    let actions = parse_code_actions(&json!([
+        { "title": "Import std::fmt", "kind": "quickfix", "isPreferred": true },
+        { "title": "Extract function", "kind": "refactor.extract" },
+        { "title": "Extract variable", "kind": "refactor.extract" },
+        { "title": "Disabled fix", "kind": "quickfix", "disabled": { "reason": "not applicable" } }
+    ]))
+    .unwrap();
+
+    let formatted = format_lsp_code_actions(&actions, 2048);
+    assert!(formatted.contains("1. [quickfix] Import std::fmt (preferred)"), "{formatted}");
+    assert!(formatted.contains("4. [quickfix] Disabled fix (disabled: not applicable)"), "{formatted}");
+
+    assert_eq!(select_code_action(&actions, "preferred").unwrap().title, "Import std::fmt");
+    assert_eq!(select_code_action(&actions, "2").unwrap().title, "Extract function");
+    assert_eq!(select_code_action(&actions, "import std::fmt").unwrap().title, "Import std::fmt");
+    assert!(select_code_action(&actions, "extract").unwrap_err().contains("ambiguous"));
+    assert!(select_code_action(&actions, "99").unwrap_err().contains("out of range"));
+
+    assert!(is_lsp_mutating_args(r#"{"op":"rename","path":"src/lib.rs","new_name":"foo"}"#));
+    assert!(is_lsp_mutating_args(r#"{"op":"code_action","path":"src/lib.rs","line":1,"apply":"1"}"#));
+    assert!(is_lsp_mutating_args(r#"{"op":"code_action","path":"src/lib.rs","line":1,"apply":1}"#));
+    assert!(is_lsp_mutating_args(r#"{"op":"code_action","path":"src/lib.rs","line":1,"apply":true}"#));
+    assert!(!is_lsp_mutating_args(r#"{"op":"code_action","path":"src/lib.rs","line":1}"#));
+    assert!(!is_lsp_mutating_args(r#"{"op":"code_action","path":"src/lib.rs","line":1,"apply":false}"#));
+    assert!(!is_lsp_mutating_args(r#"{"op":"code_action","path":"src/lib.rs","line":1,"apply":""}"#));
+    assert!(!is_lsp_mutating_args(r#"{"op":"definition","path":"src/lib.rs","line":1}"#));
+}

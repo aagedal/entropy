@@ -80,10 +80,12 @@ pub use import::{
     discover_imports,
 };
 pub use lsp::{
-    DEFAULT_LSP_DIAGNOSTIC_WAIT, DEFAULT_LSP_QUERY_TIMEOUT, LspDiagnostic, LspLocation, LspManager,
-    LspServerConfig, LspSymbol, LspWorkspaceSymbol, builtin_lsp_for_extension, file_uri_to_path,
-    format_lsp_locations, format_lsp_symbols, format_lsp_workspace_symbols, path_to_file_uri,
-    resolve_symbol_position,
+    DEFAULT_LSP_DIAGNOSTIC_WAIT, DEFAULT_LSP_EDIT_TIMEOUT, DEFAULT_LSP_QUERY_TIMEOUT,
+    LspCodeAction, LspDiagnostic, LspLocation, LspManager, LspServerConfig, LspSymbol, LspTextEdit,
+    LspWorkspaceEdit, LspWorkspaceSymbol, apply_lsp_text_edits, builtin_lsp_for_extension,
+    file_uri_to_path, format_lsp_code_actions, format_lsp_locations, format_lsp_symbols,
+    format_lsp_workspace_symbols, is_lsp_mutating_args, lsp_op_from_args, parse_workspace_edit,
+    path_to_file_uri, resolve_symbol_position, select_code_action,
 };
 pub use mcp::{
     LAZY_MCP_THRESHOLD, MCP_STATELESS_PROTOCOL_VERSION, McpAuthOutcome, McpManager,

@@ -693,18 +693,37 @@ impl Workspace {
             ),
         ];
         if self.lsp.is_some() {
-            tools.push(tool(
-                "lsp",
-                "Semantic LSP lookup: definition, references, hover, symbols, workspace_symbol, or diagnostics.",
-                json!({
-                    "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbol", "diagnostics"] },
-                    "path": { "type": "string", "description": "File path (optional for workspace_symbol)" },
-                    "line": { "type": "integer", "description": "1-based line (for definition/references/hover)" },
-                    "col": { "type": "integer", "description": "1-based column (optional if `symbol` given)" },
-                    "symbol": { "type": "string", "description": "Symbol name or workspace_symbol query" }
-                }),
-                &["op"],
-            ));
+            if self.edits {
+                tools.push(tool(
+                    "lsp",
+                    "Semantic LSP lookup/refactor: definition, references, hover, symbols, workspace_symbol, diagnostics, rename, or code_action.",
+                    json!({
+                        "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbol", "diagnostics", "rename", "code_action"] },
+                        "path": { "type": "string", "description": "File path (optional for workspace_symbol)" },
+                        "line": { "type": "integer", "description": "1-based line (start line for code_action)" },
+                        "end_line": { "type": "integer", "description": "Optional 1-based end line for code_action range" },
+                        "col": { "type": "integer", "description": "1-based column (optional if `symbol` given)" },
+                        "symbol": { "type": "string", "description": "Symbol name or workspace_symbol query" },
+                        "new_name": { "type": "string", "description": "New identifier for `rename`" },
+                        "kind": { "type": "string", "description": "Optional `code_action` kind filter (e.g. `quickfix`, `refactor`)" },
+                        "apply": { "type": "string", "description": "For `code_action`: 1-based index, `preferred`, or title to apply (omit to list)" }
+                    }),
+                    &["op"],
+                ));
+            } else {
+                tools.push(tool(
+                    "lsp",
+                    "Semantic LSP lookup: definition, references, hover, symbols, workspace_symbol, or diagnostics.",
+                    json!({
+                        "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbol", "diagnostics"] },
+                        "path": { "type": "string", "description": "File path (optional for workspace_symbol)" },
+                        "line": { "type": "integer", "description": "1-based line (for definition/references/hover)" },
+                        "col": { "type": "integer", "description": "1-based column (optional if `symbol` given)" },
+                        "symbol": { "type": "string", "description": "Symbol name or workspace_symbol query" }
+                    }),
+                    &["op"],
+                ));
+            }
         }
         if self.edits {
             tools.push(tool(
@@ -832,7 +851,10 @@ impl Workspace {
             "read" => self.read(&args, read_budget, cancel.clone()).await,
             "glob" => self.glob(&args).await,
             "grep" => self.grep(&args, cancel.clone()).await,
-            "lsp" if self.lsp.is_some() => self.lsp_query(&args, read_budget, cancel.clone()).await,
+            "lsp" if self.lsp.is_some() => {
+                self.lsp_query(&args, read_budget, defer_post_edit, cancel.clone())
+                    .await
+            }
             "write" if self.edits => self.write(&args).await,
             "edit" if self.edits => self.edit(&args).await,
             "bash" if self.runner.is_some() => self.bash(&args, cancel.clone(), on_output).await,
@@ -1453,6 +1475,7 @@ impl Workspace {
         &self,
         args: &Value,
         byte_budget: usize,
+        defer_post_edit: bool,
         cancel: watch::Receiver<bool>,
     ) -> Result<String, String> {
         let lsp = self
@@ -1509,13 +1532,45 @@ impl Workspace {
                 | "references"
                 | "refs"
                 | "hover"
+                | "rename"
+                | "code_action"
+                | "code_actions"
+                | "fix"
         ) {
-            return Err(format!(
-                "invalid `op` `{op}` (expected `definition`, `references`, `hover`, `symbols`, `workspace_symbol`, or `diagnostics`)"
-            ));
+            let expected = if self.edits {
+                "`definition`, `references`, `hover`, `symbols`, `workspace_symbol`, `diagnostics`, `rename`, or `code_action`"
+            } else {
+                "`definition`, `references`, `hover`, `symbols`, `workspace_symbol`, or `diagnostics`"
+            };
+            return Err(format!("invalid `op` `{op}` (expected {expected})"));
         }
 
-        let needs_text = matches!(op.as_str(), "definition" | "def" | "references" | "refs" | "hover");
+        let apply_selector: Option<String> = if matches!(op.as_str(), "code_action" | "code_actions" | "fix") {
+            match args.get("apply") {
+                Some(Value::Bool(true)) => Some("preferred".to_string()),
+                Some(Value::Bool(false)) | Some(Value::Null) | None => None,
+                Some(Value::Number(n)) => Some(n.to_string()),
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                Some(other) => Some(other.to_string()),
+            }
+        } else {
+            None
+        };
+
+        if (op == "rename" || apply_selector.is_some()) && !self.edits {
+            return Err(
+                "LSP `rename` and applying `code_action` edits are disabled in read-only / Plan mode."
+                    .into(),
+            );
+        }
+
+        let needs_text = matches!(
+            op.as_str(),
+            "definition" | "def" | "references" | "refs" | "hover" | "rename" | "code_action" | "code_actions" | "fix"
+        );
         let raw_path = str_arg(args, "path")?.to_string();
         let resolver = Arc::clone(&self.resolver);
         let (path, shown, text_opt) = tokio::task::spawn_blocking(move || {
@@ -1534,6 +1589,19 @@ impl Workspace {
         })
         .await
         .map_err(|e| format!("lsp read task failed: {e}"))??;
+
+        // If a host editor serves unsaved buffers via `HostFileSystem`, prefer its text for position resolution.
+        let text_opt = if needs_text {
+            if let Some(host_fs) = &self.host_fs
+                && let Ok(Some(host_text)) = host_fs.read_text_file(&path).await
+            {
+                Some(host_text)
+            } else {
+                text_opt
+            }
+        } else {
+            text_opt
+        };
 
         if matches!(op.as_str(), "diagnostics" | "diag") {
             return match lsp.diagnostics_for_paths(&[path], cancel).await {
@@ -1609,8 +1677,271 @@ impl Workspace {
                 }
                 None => Ok(format!("No hover info at {shown}:{resolved_line}:{resolved_col}.")),
             },
+            "rename" => {
+                let new_name = args
+                    .get("new_name")
+                    .or_else(|| args.get("newName"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "`rename` requires `new_name`".to_string())?;
+                match lsp
+                    .rename(&path, resolved_line, resolved_col, new_name, cancel.clone())
+                    .await?
+                {
+                    Some(ws_edit) => {
+                        let label = format!(
+                            "Renamed symbol at {shown}:{resolved_line}:{resolved_col} to `{new_name}`"
+                        );
+                        self.apply_lsp_workspace_edit(&label, &ws_edit, byte_budget, defer_post_edit, cancel)
+                            .await
+                    }
+                    None => Ok(format!(
+                        "LSP rename at {shown}:{resolved_line}:{resolved_col} to `{new_name}` produced no edits."
+                    )),
+                }
+            }
+            "code_action" | "code_actions" | "fix" => {
+                // When only `line` (and optional `end_line`) is supplied without `col` or `symbol`,
+                // cover the full line starting at column 1 so column-1 diagnostics aren't missed.
+                let start_col = if col.is_none() && symbol.is_none() {
+                    1
+                } else {
+                    resolved_col
+                };
+                let total_lines = text.lines().count().max(1) as u32;
+                let end_line = args
+                    .get("end_line")
+                    .or_else(|| args.get("endLine"))
+                    .and_then(Value::as_u64)
+                    .map(|n| u32::try_from(n).unwrap_or(total_lines).clamp(resolved_line, total_lines))
+                    .unwrap_or(resolved_line);
+                let end_col = if end_line == resolved_line {
+                    text.lines()
+                        .nth(resolved_line.saturating_sub(1) as usize)
+                        .map(|l| l.encode_utf16().count() as u32 + 1)
+                        .unwrap_or(start_col)
+                        .max(start_col)
+                } else {
+                    text.lines()
+                        .nth(end_line.saturating_sub(1) as usize)
+                        .map(|l| l.encode_utf16().count() as u32 + 1)
+                        .unwrap_or(1)
+                };
+                let only_kind = args
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let actions = lsp
+                    .code_actions(
+                        &path,
+                        resolved_line,
+                        start_col,
+                        end_line,
+                        end_col,
+                        only_kind,
+                        cancel.clone(),
+                    )
+                    .await?;
+                let range_label = if end_line > resolved_line {
+                    format!("{shown}:{resolved_line}-{end_line}")
+                } else {
+                    format!("{shown}:{resolved_line}:{start_col}")
+                };
+                if let Some(selector) = apply_selector {
+                    let chosen = crate::lsp::select_code_action(&actions, &selector)?;
+                    let Some(ws_edit) = lsp
+                        .resolve_code_action(&path, chosen, cancel.clone())
+                        .await?
+                    else {
+                        return Err(format!(
+                            "code action `{}` has no WorkspaceEdit (command-only action cannot be applied automatically)",
+                            chosen.title
+                        ));
+                    };
+                    let label = format!("Applied LSP code action `{}` at {range_label}", chosen.title);
+                    self.apply_lsp_workspace_edit(&label, &ws_edit, byte_budget, defer_post_edit, cancel)
+                        .await
+                } else if actions.is_empty() {
+                    Ok(format!("No code actions available at {range_label}."))
+                } else {
+                    let count = actions.len();
+                    let body = crate::lsp::format_lsp_code_actions(&actions, byte_budget);
+                    Ok(format!(
+                        "[{range_label} — {count} code action{} (pass `apply` with index or title to apply)]\n{body}",
+                        if count == 1 { "" } else { "s" }
+                    ))
+                }
+            }
             _ => unreachable!(),
         }
+    }
+
+    /// Validates, checkpoints, and applies an [`crate::lsp::LspWorkspaceEdit`] across one or more
+    /// writable workspace files atomically in memory before writing to disk.
+    async fn apply_lsp_workspace_edit(
+        &self,
+        label: &str,
+        ws_edit: &crate::lsp::LspWorkspaceEdit,
+        byte_budget: usize,
+        defer_post_edit: bool,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<String, String> {
+        if !self.edits {
+            return Err("LSP workspace edits are disabled in read-only / Plan mode.".into());
+        }
+        if ws_edit.is_empty() {
+            return Ok(format!("{label} (no changes)."));
+        }
+
+        // Phase 1: resolve every target file against writable workspace folders, verify none are
+        // symlinks, read current contents, and apply all edit batches purely in memory first so a
+        // failure on file N never leaves files 1..N-1 partially mutated on disk.
+        struct PlannedFile {
+            root: PathBuf,
+            path: PathBuf,
+            shown: String,
+            before: String,
+            after: String,
+            edit_count: usize,
+        }
+
+        let mut planned: Vec<PlannedFile> = Vec::new();
+        let mut index_by_path: HashMap<PathBuf, usize> = HashMap::new();
+
+        for (raw_target, edits) in &ws_edit.files {
+            if edits.is_empty() {
+                continue;
+            }
+            let raw_str = raw_target.to_string_lossy().into_owned();
+            let resolver = Arc::clone(&self.resolver);
+            let (root, path, shown) = tokio::task::spawn_blocking(move || {
+                let (root, path, shown) = resolver.resolve_writable(&raw_str)?;
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("{shown} is a symlink"));
+                }
+                Ok::<_, String>((root, path, shown))
+            })
+            .await
+            .map_err(|e| format!("LSP edit resolve task failed: {e}"))??;
+
+            let idx = if let Some(&existing_idx) = index_by_path.get(&path) {
+                existing_idx
+            } else {
+                let before = if let Some(host_fs) = &self.host_fs
+                    && let Ok(Some(host_text)) = host_fs.read_text_file(&path).await
+                {
+                    host_text
+                } else {
+                    let read_path = path.clone();
+                    let read_shown = shown.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let file = open_regular_file_nonblocking(&read_path, true)
+                            .map_err(|e| format!("{read_shown}: {e}"))?;
+                        let bytes = read_bounded_from_file(file, &read_shown)?;
+                        String::from_utf8(bytes).map_err(|e| format!("{read_shown}: {e}"))
+                    })
+                    .await
+                    .map_err(|e| format!("LSP edit read task failed: {e}"))??
+                };
+                let new_idx = planned.len();
+                index_by_path.insert(path.clone(), new_idx);
+                planned.push(PlannedFile {
+                    root,
+                    path,
+                    shown,
+                    after: before.clone(),
+                    before,
+                    edit_count: 0,
+                });
+                new_idx
+            };
+
+            let entry = &mut planned[idx];
+            entry.after = crate::lsp::apply_lsp_text_edits(&entry.after, edits)
+                .map_err(|e| format!("{}: {e}", entry.shown))?;
+            entry.edit_count = entry.edit_count.saturating_add(edits.len());
+        }
+
+        let changed: Vec<PlannedFile> = planned
+            .into_iter()
+            .filter(|p| p.after != p.before)
+            .collect();
+        if changed.is_empty() {
+            return Ok(format!("{label} (no changes)."));
+        }
+
+        // Phase 2: checkpoint every touched file before writing, write via HostFileSystem or
+        // contained atomic write, and update FileReadTracker so subsequent `edit` calls stay fresh.
+        let mut touched_shown: Vec<String> = Vec::with_capacity(changed.len());
+        let mut total_edits = 0usize;
+        for file in &changed {
+            if let Some(ckpt) = &self.checkpoint {
+                let ckpt = Arc::clone(ckpt);
+                let ckpt_path = file.path.clone();
+                let _ = tokio::task::spawn_blocking(move || ckpt.record_before_write(&ckpt_path))
+                    .await;
+            }
+            let wrote_via_host = if let Some(host_fs) = &self.host_fs {
+                host_fs
+                    .write_text_file(&file.path, &file.after)
+                    .await
+                    .map_err(|e| format!("{}: {e}", file.shown))?
+            } else {
+                false
+            };
+            if !wrote_via_host {
+                let root = file.root.clone();
+                let path = file.path.clone();
+                let shown = file.shown.clone();
+                let bytes = file.after.as_bytes().to_vec();
+                tokio::task::spawn_blocking(move || {
+                    write_file_contained(&root, &path, &bytes, true)
+                        .map_err(|e| format!("{shown}: {e}"))
+                })
+                .await
+                .map_err(|e| format!("LSP edit write task failed: {e}"))??;
+            }
+            self.read_tracker
+                .record_write(&file.path, file.after.as_bytes());
+            touched_shown.push(file.shown.clone());
+            total_edits = total_edits.saturating_add(file.edit_count);
+        }
+
+        let file_count = changed.len();
+        let mut out = format!(
+            "{label} ({total_edits} edit{} across {file_count} file{}).",
+            if total_edits == 1 { "" } else { "s" },
+            if file_count == 1 { "" } else { "s" },
+        );
+        let diff_budget = byte_budget.saturating_sub(out.len() + 256).max(512);
+        let per_file_lines = if file_count <= 2 { 60 } else { 24 };
+        let mut diffs_written = 0usize;
+        for (idx, file) in changed.iter().enumerate() {
+            let diff = edit::unified_diff(&file.shown, &file.before, &file.after, 2, per_file_lines);
+            if diff.is_empty() {
+                continue;
+            }
+            let addition = format!("\n\n{diff}");
+            if diffs_written > 0 && out.len() + addition.len() > diff_budget {
+                let remaining = file_count.saturating_sub(idx);
+                out.push_str(&format!(
+                    "\n\n… ({remaining} more modified file diff{} omitted)",
+                    if remaining == 1 { "" } else { "s" }
+                ));
+                break;
+            }
+            out.push_str(&addition);
+            diffs_written += 1;
+        }
+
+        if !defer_post_edit
+            && let Some(tail) = self.run_post_edit_check_batch(&touched_shown, cancel).await
+        {
+            out.push_str(&tail);
+        }
+        Ok(out)
     }
 
     async fn write(&self, args: &Value) -> Result<String, String> {

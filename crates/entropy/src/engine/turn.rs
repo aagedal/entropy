@@ -55,8 +55,12 @@ fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
                 .is_some_and(|sub| !sub.prefers_sequential())
             && SubagentMode::from_args(&call.arguments).is_readonly();
     }
-    if matches!(call.name.as_str(), "read" | "glob" | "grep" | "lsp") {
+    if matches!(call.name.as_str(), "read" | "glob" | "grep") {
         return !cfg.approvals.asks(&call.name);
+    }
+    if call.name == "lsp" {
+        return !crate::lsp::is_lsp_mutating_args(&call.arguments)
+            && !cfg.approvals.asks(&call.name);
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
         return !provider.needs_approval(&call.name, cfg.approvals)
@@ -1576,6 +1580,8 @@ pub async fn run_turn(
 
             let call = &reply.calls[idx];
             let call_path = extract_tool_path(&call.arguments);
+            let is_lsp_mutating =
+                call.name == "lsp" && crate::lsp::is_lsp_mutating_args(&call.arguments);
             let is_edit_call = matches!(call.name.as_str(), "write" | "edit");
             let next_is_edit = reply
                 .calls
@@ -1734,6 +1740,30 @@ pub async fn run_turn(
                     Err(msg) => msg,
                 }
             };
+
+            // Run `post-edit` hooks for mutating `lsp` calls (`rename`, applied `code_action`).
+            // Multi-file `post_edit_check` / LSP diagnostics already ran inside `Workspace` over
+            // every file touched by the `WorkspaceEdit`.
+            if executed
+                && is_lsp_mutating
+                && !result.starts_with("Error:")
+                && !*stopped.borrow()
+                && let Some(hooks) = &cfg.hooks
+                && hooks.has_event(HookEvent::PostEdit)
+            {
+                let hook_paths: Vec<String> = call_path.iter().cloned().collect();
+                if let Some(diag) = hooks
+                    .run_post_edit(&call.name, &hook_paths, stopped.clone())
+                    .await
+                {
+                    result.push_str(&diag);
+                }
+                if !hook_paths.is_empty() {
+                    cfg.workspace
+                        .refresh_tracked_paths_async(&hook_paths)
+                        .await;
+                }
+            }
 
             // Track successful edits in this contiguous run so post-edit hooks and `post_edit_check`
             // execute once when the edit batch completes.
@@ -1928,6 +1958,9 @@ fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolic
             ReplayPolicy::Unsafe
         };
     }
+    if call.name == "lsp" && crate::lsp::is_lsp_mutating_args(&call.arguments) {
+        return ReplayPolicy::Unsafe;
+    }
     replay_policy_for_call(&call.name, cfg)
 }
 
@@ -1945,6 +1978,9 @@ fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {
         }
         return !SubagentMode::from_args(&call.arguments).is_readonly()
             && cfg.approvals != ApprovalPolicy::Never;
+    }
+    if call.name == "lsp" && crate::lsp::is_lsp_mutating_args(&call.arguments) {
+        return cfg.approvals == ApprovalPolicy::Everything;
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
         return provider.needs_approval(&call.name, cfg.approvals);

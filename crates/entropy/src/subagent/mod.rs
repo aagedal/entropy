@@ -957,10 +957,10 @@ pub async fn run_subagent_loop_with_capabilities(
                 }
             }
 
-            let all_readonly = reply
-                .calls
-                .iter()
-                .all(|c| matches!(c.name.as_str(), "read" | "glob" | "grep" | "lsp"));
+            let all_readonly = reply.calls.iter().all(|c| {
+                matches!(c.name.as_str(), "read" | "glob" | "grep")
+                    || (c.name == "lsp" && !crate::lsp::is_lsp_mutating_args(&c.arguments))
+            });
             let outputs: Vec<String> = if all_readonly {
                 let reply_ref = &reply;
                 let futs = reply.calls.iter().map(|sub_call| {
@@ -1484,7 +1484,7 @@ fn record_cancelled_tool_batch(
         let (tool_out, failed) = if let Some(existing) = completed_outputs.get(idx) {
             (existing.clone(), existing.starts_with("Error:"))
         } else {
-            let policy = crate::tools::replay_policy(&sub_call.name);
+            let policy = crate::tools::replay_policy_for_args(&sub_call.name, &sub_call.arguments);
             let receipt = format!(
                 "{} ({cancel_reason})",
                 crate::chat::interrupted_tool_receipt(&sub_call.name, policy)
