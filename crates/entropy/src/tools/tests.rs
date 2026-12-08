@@ -1852,7 +1852,7 @@ async fn lsp_rename_and_code_action_apply_checkpoint_and_enforce_safety() {
     std::fs::write(&outside, "pub fn untouched() {}\n").unwrap();
 
     let mock_script = r#"
-import json, sys, urllib.parse, pathlib
+import json, sys, urllib.parse, urllib.request, pathlib
 
 def read_msg():
     headers = {}
@@ -1901,7 +1901,7 @@ while True:
     elif m == "textDocument/rename":
         uri = msg["params"]["textDocument"]["uri"]
         new_name = msg["params"]["newName"]
-        p = pathlib.Path(urllib.parse.unquote(urllib.parse.urlparse(uri).path))
+        p = pathlib.Path(urllib.request.url2pathname(urllib.parse.urlparse(uri).path))
         caller_uri = path_to_uri(p.parent / "caller.rs")
         if new_name == "escape_attempt":
             outside_uri = path_to_uri(p.parent.parent.parent / "outside.rs")
