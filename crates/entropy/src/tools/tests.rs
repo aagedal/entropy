@@ -1833,3 +1833,299 @@ async fn write_supports_append_and_guards_against_chunked_write_clobber() {
 
     std::fs::remove_dir_all(root).ok();
 }
+
+#[tokio::test]
+async fn lsp_rename_and_code_action_apply_checkpoint_and_enforce_safety() {
+    let (root, ws_base) = workspace("lsp-refactor");
+    let app = root.join("app");
+    std::fs::write(
+        app.join("src/lib.rs"),
+        "pub fn old_name() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/caller.rs"),
+        "use crate::old_name;\npub fn run() -> i32 { old_name() }\n",
+    )
+    .unwrap();
+    let outside = root.join("outside.rs");
+    std::fs::write(&outside, "pub fn untouched() {}\n").unwrap();
+
+    let mock_script = r#"
+import json, sys, urllib.parse, urllib.request, pathlib
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, _, v = line.decode("utf-8").partition(":")
+        headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+def path_to_uri(p):
+    return pathlib.Path(p).resolve().as_uri()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    m = msg.get("method")
+    if m == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"renameProvider": True, "codeActionProvider": {"resolveProvider": True}}}})
+    elif m == "textDocument/didOpen":
+        uri = msg["params"]["textDocument"]["uri"]
+        if uri.endswith("caller.rs"):
+            send_msg({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": uri,
+                    "diagnostics": [{
+                        "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 10}},
+                        "severity": 2,
+                        "code": "unused_fix",
+                        "message": "replace return value"
+                    }]
+                }
+            })
+    elif m == "textDocument/rename":
+        uri = msg["params"]["textDocument"]["uri"]
+        new_name = msg["params"]["newName"]
+        p = pathlib.Path(urllib.request.url2pathname(urllib.parse.urlparse(uri).path))
+        caller_uri = path_to_uri(p.parent / "caller.rs")
+        if new_name == "escape_attempt":
+            outside_uri = path_to_uri(p.parent.parent.parent / "outside.rs")
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "changes": {
+                        uri: [{"range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}, "newText": new_name}],
+                        outside_uri: [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": "pwn"}]
+                    }
+                }
+            })
+        else:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "documentChanges": [
+                        {
+                            "textDocument": {"uri": uri, "version": 1},
+                            "edits": [{"range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}}, "newText": new_name}]
+                        },
+                        {
+                            "textDocument": {"uri": caller_uri, "version": 1},
+                            "edits": [
+                                {"range": {"start": {"line": 0, "character": 11}, "end": {"line": 0, "character": 19}}, "newText": new_name},
+                                {"range": {"start": {"line": 1, "character": 22}, "end": {"line": 1, "character": 30}}, "newText": new_name}
+                            ]
+                        }
+                    ]
+                }
+            })
+    elif m == "textDocument/codeAction":
+        uri = msg["params"]["textDocument"]["uri"]
+        diags = msg["params"]["context"].get("diagnostics", [])
+        actions = [
+            {
+                "title": "Inline helper return",
+                "kind": "quickfix",
+                "isPreferred": True,
+                "data": {"uri": uri, "diag_count": len(diags)}
+            },
+            {
+                "title": "Run server command only",
+                "kind": "source",
+                "command": "server.sideEffect"
+            }
+        ]
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": actions})
+    elif m == "codeAction/resolve":
+        action = msg["params"]
+        uri = action["data"]["uri"]
+        diag_count = action["data"]["diag_count"]
+        action["edit"] = {
+            "changes": {
+                uri: [{
+                    "range": {"start": {"line": 1, "character": 22}, "end": {"line": 1, "character": 34}},
+                    "newText": f"/*diags={diag_count}*/ new_name()"
+                }]
+            }
+        }
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": action})
+"#;
+    let script = root.join("mock_lsp_refactor.py");
+    std::fs::write(&script, mock_script).unwrap();
+
+    let mut servers = std::collections::BTreeMap::new();
+    servers.insert(
+        "mock-rs".into(),
+        crate::lsp::LspServerConfig {
+            command: "python3".into(),
+            args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+            extensions: vec!["rs".into()],
+            env: std::collections::BTreeMap::new(),
+            disabled: false,
+        },
+    );
+    let mgr = Arc::new(crate::lsp::LspManager::new(&app, servers, false));
+
+    // 1. Plan mode (edits = false) hides `rename` from schema and rejects mutating LSP calls.
+    let plan_ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: app.clone(),
+            writable: true,
+        }],
+        None,
+        false,
+    )
+    .unwrap()
+    .with_lsp(Arc::clone(&mgr));
+    let lsp_def_plan = plan_ws
+        .definitions()
+        .into_iter()
+        .find(|t| t["function"]["name"] == "lsp")
+        .unwrap();
+    let plan_ops = lsp_def_plan["function"]["parameters"]["properties"]["op"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(!plan_ops.iter().any(|v| v == "rename"));
+    let plan_rename = run(
+        &plan_ws,
+        "lsp",
+        json!({"op": "rename", "path": "src/lib.rs", "symbol": "old_name", "new_name": "new_name"}),
+    )
+    .await;
+    assert!(plan_rename.starts_with("Error:") && plan_rename.contains("Plan mode"), "{plan_rename}");
+
+    // 2. Build mode with checkpoint recorder: multi-file rename succeeds atomically and records undo checkpoint.
+    let ckpt = Arc::new(crate::checkpoint::CheckpointRecorder::new(0, "lsp refactor"));
+    let ws = ws_base
+        .with_lsp(Arc::clone(&mgr))
+        .with_checkpoint(Arc::clone(&ckpt));
+
+    // Out-of-workspace edit inside a WorkspaceEdit fails atomically without mutating in-workspace files!
+    let escaped = run(
+        &ws,
+        "lsp",
+        json!({"op": "rename", "path": "src/lib.rs", "symbol": "old_name", "new_name": "escape_attempt"}),
+    )
+    .await;
+    assert!(escaped.starts_with("Error:") && escaped.contains("outside the project's folders"), "{escaped}");
+    assert!(std::fs::read_to_string(app.join("src/lib.rs")).unwrap().contains("old_name"));
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "pub fn untouched() {}\n");
+
+    // Valid multi-file rename updates both `src/lib.rs` and `src/caller.rs`.
+    let renamed = run(
+        &ws,
+        "lsp",
+        json!({"op": "rename", "path": "src/lib.rs", "symbol": "old_name", "new_name": "new_name"}),
+    )
+    .await;
+    assert!(renamed.contains("3 edits across 2 files"), "{renamed}");
+    assert_eq!(
+        std::fs::read_to_string(app.join("src/lib.rs")).unwrap(),
+        "pub fn new_name() -> i32 { 42 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(app.join("src/caller.rs")).unwrap(),
+        "use crate::new_name;\npub fn run() -> i32 { new_name() }\n"
+    );
+
+    // 3. `code_action` list mode returns numbered actions, and apply mode resolves lazily with diagnostics context.
+    let listed = run(
+        &ws,
+        "lsp",
+        json!({"op": "code_action", "path": "src/caller.rs", "line": 2}),
+    )
+    .await;
+    assert!(listed.contains("1. [quickfix] Inline helper return (preferred)"), "{listed}");
+    assert!(listed.contains("2. [source] Run server command only (command-only)"), "{listed}");
+
+    let cmd_only = run(
+        &ws,
+        "lsp",
+        json!({"op": "code_action", "path": "src/caller.rs", "line": 2, "apply": "2"}),
+    )
+    .await;
+    assert!(cmd_only.starts_with("Error:") && cmd_only.contains("command-only"), "{cmd_only}");
+
+    let applied = run(
+        &ws,
+        "lsp",
+        json!({"op": "code_action", "path": "src/caller.rs", "line": 2, "apply": "1"}),
+    )
+    .await;
+    assert!(applied.contains("Applied LSP code action `Inline helper return`"), "{applied}");
+    let caller_after = std::fs::read_to_string(app.join("src/caller.rs")).unwrap();
+    assert!(caller_after.contains("/*diags=1*/ new_name()"), "{caller_after}");
+
+    // 4. Turn checkpoint `/undo` restores BOTH files back to their pre-rename content.
+    let turn_ckpt = ckpt.finish().expect("checkpoint should record both mutated files");
+    turn_ckpt.restore().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(app.join("src/lib.rs")).unwrap(),
+        "pub fn old_name() -> i32 { 42 }\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(app.join("src/caller.rs")).unwrap(),
+        "use crate::old_name;\npub fn run() -> i32 { old_name() }\n"
+    );
+
+    // 5. Approval rules & replay policy classify mutating vs read-only LSP calls accurately.
+    assert_eq!(
+        replay_policy_for_args("lsp", r#"{"op":"definition","path":"src/lib.rs"}"#),
+        ReplayPolicy::Safe
+    );
+    assert_eq!(
+        replay_policy_for_args("lsp", r#"{"op":"rename","path":"src/lib.rs","new_name":"x"}"#),
+        ReplayPolicy::Unsafe
+    );
+    assert_eq!(
+        replay_policy_for_args("lsp", r#"{"op":"code_action","path":"src/lib.rs","line":1}"#),
+        ReplayPolicy::Safe
+    );
+    assert_eq!(
+        replay_policy_for_args("lsp", r#"{"op":"code_action","path":"src/lib.rs","line":1,"apply":"1"}"#),
+        ReplayPolicy::Unsafe
+    );
+    let rules = crate::approval::ApprovalRules::default();
+    assert_eq!(
+        rules.evaluate(
+            "lsp",
+            r#"{"op":"definition","path":"src/lib.rs","line":1}"#,
+            crate::engine::ApprovalPolicy::Everything,
+            None,
+            &[],
+            &[],
+            false,
+        ),
+        crate::approval::ApprovalDecision::Allow
+    );
+    assert_eq!(
+        rules.evaluate(
+            "lsp",
+            r#"{"op":"rename","path":"src/lib.rs","line":1,"new_name":"x"}"#,
+            crate::engine::ApprovalPolicy::Everything,
+            None,
+            &[],
+            &["lsp:read".to_string()],
+            false,
+        ),
+        crate::approval::ApprovalDecision::Ask
+    );
+
+    std::fs::remove_dir_all(root).ok();
+}

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::checkpoint::TurnCheckpoint;
 use crate::context::PruneState;
 use crate::engine::ToolCall;
-use crate::tools::{ReplayPolicy, replay_policy};
+use crate::tools::ReplayPolicy;
 
 /// Maximum number of per-turn file checkpoints persisted per chat.
 const MAX_PERSISTED_CHECKPOINTS: usize = 50;
@@ -755,9 +755,12 @@ impl Chat {
         out
     }
 
-    /// Repairs any dangling assistant `tool_calls` using the default built-in [`replay_policy`].
+    /// Repairs any dangling assistant `tool_calls` using the default built-in argument-aware
+    /// [`crate::tools::replay_policy_for_args`].
     pub fn reconcile_interrupted(&mut self) -> ReconcileReport {
-        self.reconcile_interrupted_with(replay_policy)
+        self.reconcile_interrupted_with_call(|call| {
+            crate::tools::replay_policy_for_args(&call.name, &call.arguments)
+        })
     }
 
     /// Repairs any dangling assistant `tool_calls` in `self.messages` by inserting synthetic

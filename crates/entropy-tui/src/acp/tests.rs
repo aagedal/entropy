@@ -4,7 +4,7 @@ use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::TcpListener;
 
-use crate::acp::sink::{acp_tool_kind, extract_tool_locations, format_tool_title};
+use crate::acp::sink::{acp_tool_kind, acp_tool_kind_for_input, extract_tool_locations, format_tool_title};
 
 struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
 
@@ -531,8 +531,28 @@ fn extracts_tool_locations_lsp_titles_and_rfc3339_timestamps() {
     );
     assert_eq!(acp_tool_kind("lsp"), "search");
     assert_eq!(
+        acp_tool_kind_for_input("lsp", &json!({"op": "definition", "path": "src/lib.rs", "line": 12})),
+        "search"
+    );
+    assert_eq!(
+        acp_tool_kind_for_input("lsp", &json!({"op": "rename", "path": "src/lib.rs", "line": 12, "new_name": "bar"})),
+        "edit"
+    );
+    assert_eq!(
+        acp_tool_kind_for_input("lsp", &json!({"op": "code_action", "path": "src/lib.rs", "line": 12})),
+        "search"
+    );
+    assert_eq!(
+        acp_tool_kind_for_input("lsp", &json!({"op": "code_action", "path": "src/lib.rs", "line": 12, "apply": "1"})),
+        "edit"
+    );
+    assert_eq!(
         format_tool_title("lsp", r#"{"action":"definition","path":"src/lib.rs","line":12}"#),
         "LSP definition src/lib.rs:12"
+    );
+    assert_eq!(
+        format_tool_title("lsp", r#"{"op":"rename","path":"src/lib.rs","line":12,"new_name":"bar"}"#),
+        "LSP rename src/lib.rs:12 -> bar"
     );
 
     assert_eq!(format_rfc3339_utc(0), "1970-01-01T00:00:00Z");

@@ -64,6 +64,15 @@ pub fn kind(name: &str) -> Kind {
     }
 }
 
+/// Argument-aware variant of [`kind`] that classifies mutating `lsp` calls (`rename` and
+/// `code_action` with `apply`) as [`Kind::Changes`].
+pub fn kind_for_args(name: &str, raw_args: &str) -> Kind {
+    if name == "lsp" && crate::lsp::is_lsp_mutating_args(raw_args) {
+        return Kind::Changes;
+    }
+    kind(name)
+}
+
 /// Whether an interrupted tool call can be automatically re-executed on crash recovery
 /// (Pi-Durable-style replay policy).
 ///
@@ -92,6 +101,16 @@ pub fn replay_policy(name: &str) -> ReplayPolicy {
         }
         _ => ReplayPolicy::Unsafe,
     }
+}
+
+/// Argument-aware variant of [`replay_policy`] that classifies mutating `lsp` calls (`rename`,
+/// `code_action` with `apply`) as [`ReplayPolicy::Unsafe`], and `subagent` calls according to
+/// whether they are read-only.
+pub fn replay_policy_for_args(name: &str, raw_args: &str) -> ReplayPolicy {
+    if name == "lsp" && crate::lsp::is_lsp_mutating_args(raw_args) {
+        return ReplayPolicy::Unsafe;
+    }
+    replay_policy(name)
 }
 
 

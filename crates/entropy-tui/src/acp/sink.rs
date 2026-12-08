@@ -326,7 +326,7 @@ impl EventSink for AcpEventSink {
                 let mut tool_call_obj = json!({
                     "toolCallId": call,
                     "title": title,
-                    "kind": acp_tool_kind(&name),
+                    "kind": acp_tool_kind_for_input(&name, &raw_input),
                     "status": "pending",
                     "rawInput": raw_input
                 });
@@ -470,7 +470,7 @@ fn build_tool_call_start_update(
         "sessionUpdate": "tool_call",
         "toolCallId": call_id,
         "title": title,
-        "kind": acp_tool_kind(name),
+        "kind": acp_tool_kind_for_input(name, &parsed_input),
         "status": status,
         "rawInput": parsed_input
     });
@@ -747,6 +747,16 @@ pub(super) fn acp_tool_kind(name: &str) -> &'static str {
     }
 }
 
+pub(super) fn acp_tool_kind_for_input(name: &str, input: &Value) -> &'static str {
+    if name == "lsp"
+        && let Ok(serialized) = serde_json::to_string(input)
+        && entropy::is_lsp_mutating_args(&serialized)
+    {
+        return "edit";
+    }
+    acp_tool_kind(name)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn format_tool_title(name: &str, raw_args: &str) -> String {
     let args: Value = serde_json::from_str(raw_args).unwrap_or_default();
@@ -773,12 +783,21 @@ fn format_tool_title_value(name: &str, args: &Value) -> String {
                 .or_else(|| args["action"].as_str())
                 .unwrap_or("query");
             let path = args["path"].as_str().unwrap_or("");
-            if let Some(line) = args["line"].as_u64() {
-                format!("LSP {action} {path}:{line}")
-            } else if !path.is_empty() {
-                format!("LSP {action} {path}")
+            let rename_suffix = if action.eq_ignore_ascii_case("rename") {
+                args["new_name"]
+                    .as_str()
+                    .or_else(|| args["newName"].as_str())
+                    .map(|n| format!(" -> {n}"))
+                    .unwrap_or_default()
             } else {
-                format!("LSP {action}")
+                String::new()
+            };
+            if let Some(line) = args["line"].as_u64() {
+                format!("LSP {action} {path}:{line}{rename_suffix}")
+            } else if !path.is_empty() {
+                format!("LSP {action} {path}{rename_suffix}")
+            } else {
+                format!("LSP {action}{rename_suffix}")
             }
         }
         "bash" => {

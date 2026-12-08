@@ -657,7 +657,7 @@ fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
                         crate::tools::ReplayPolicy::Unsafe
                     }
                 } else {
-                    crate::tools::replay_policy(&call.name)
+                    crate::tools::replay_policy_for_args(&call.name, &call.arguments)
                 };
                 rebuilt.push(json!({
                     "role": "tool",
@@ -788,18 +788,23 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                         "lsp" => {
                             let op = parsed
                                 .as_ref()
-                                .and_then(|v| v.get("op").and_then(Value::as_str))
+                                .and_then(|v| {
+                                    v.get("op")
+                                        .or_else(|| v.get("action"))
+                                        .and_then(Value::as_str)
+                                })
                                 .unwrap_or("query");
+                            let is_write = crate::lsp::is_lsp_mutating_args(raw_args);
                             let summary = match path.as_deref() {
                                 Some(p) => format!("lsp {op} {p}"),
                                 None => format!("lsp {op}"),
                             };
                             ToolCallMeta {
                                 summary,
-                                file_path: None,
+                                file_path: if is_write { path } else { None },
                                 is_read: false,
                                 read_range: None,
-                                is_write: false,
+                                is_write,
                             }
                         }
                         "bash" => {
