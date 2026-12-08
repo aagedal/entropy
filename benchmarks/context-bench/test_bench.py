@@ -769,6 +769,113 @@ class ContextBenchTests(unittest.TestCase):
         self.assertIn("## Baseline Comparison (Recomputed Under Identical Weights)", md)
         self.assertIn("**PROMOTE**", md)
 
+    def test_build_omp_harness_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cmd, env = run_bench.build_harness_command(
+                harness="omp",
+                prompt="Fix bug",
+                proxy_url="http://127.0.0.1:9999",
+                upstream="http://127.0.0.1:8080/v1",
+                model="qwen4-35b-a3b",
+                repo=tmp_path,
+                entropy_bin="entropy",
+                max_steps=25,
+                temp_dir=tmp_path,
+                writable=True,
+                context_window=65536,
+            )
+            self.assertIn("--no-session", cmd)
+            self.assertIn("read,edit,write,bash,grep,glob", cmd)
+            self.assertIn("bench/qwen4-35b-a3b", cmd)
+            agent_dir = Path(env["PI_CODING_AGENT_DIR"])
+            models_cfg = json.loads((agent_dir / "models.json").read_text(encoding="utf-8"))
+            bench = models_cfg["providers"]["bench"]
+            self.assertEqual(bench["baseUrl"], "http://127.0.0.1:9999/v1")
+            self.assertEqual(bench["models"][0]["contextWindow"], 65536)
+
+    def test_summarize_trace_skips_zero_tool_warmup_probes_and_baseline_filters_scenarios(self) -> None:
+        records = [
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 39, "completion_tokens": 12, "cached_tokens": 0, "tool_count": 0, "tools_chars": 0, "system_chars": 0, "latency_ms": 120},
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 3640, "completion_tokens": 90, "cached_tokens": 0, "tool_count": 3, "tools_chars": 3298, "system_chars": 9811, "latency_ms": 900},
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 9200, "completion_tokens": 140, "cached_tokens": 3600, "tool_count": 3, "tools_chars": 3298, "system_chars": 9811, "latency_ms": 1100},
+        ]
+        summary = run_bench.summarize_trace(records, harness="omp", scenario="S1-cold-question")
+        self.assertEqual(summary["step0_prompt_tokens"], 3640)
+        self.assertEqual(summary["tool_count"], 3)
+        self.assertEqual(summary["tools_chars"], 3298)
+        self.assertEqual(summary["system_chars"], 9811)
+        self.assertEqual(summary["cumulative_prompt_tokens"], 39 + 3640 + 9200)
+
+        # Subset baseline comparison compares S4 against S4 only, ignoring S1 baseline rows.
+        base_rows = [
+            {"harness": "entropy", "scenario": "S1-cold-question", "steps": 3, "exit_code": 0, "cumulative_prompt_tokens": 10000, "cumulative_completion_tokens": 200},
+            {"harness": "entropy", "scenario": "S4-multi-turn-fix", "steps": 8, "exit_code": 0, "verified": False, "cumulative_prompt_tokens": 100000, "cumulative_completion_tokens": 2000},
+        ]
+        chal_rows = [
+            {"harness": "entropy", "scenario": "S4-multi-turn-fix", "steps": 7, "exit_code": 0, "verified": True, "cumulative_prompt_tokens": 90000, "cumulative_completion_tokens": 1500},
+        ]
+        cmp = run_bench.compare_against_baseline(chal_rows, base_rows)
+        self.assertEqual(cmp["baseline"]["trials"], 1)
+        self.assertEqual(cmp["baseline"]["passed"], 0)
+        self.assertEqual(cmp["challenger"]["passed"], 1)
+        self.assertEqual(cmp["verdict"], "promote")
+
+    def test_s6_lsp_refactor_workspace_commands_and_verifier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws = run_bench.prepare_s6_workspace(tmp_path)
+            target = tmp_path / "s6-target"
+
+            # Unmodified workspace compiles & passes cargo test, but fails S6 semantic verification.
+            ok_before, note_before = run_bench.verify_s6_workspace(ws, target)
+            self.assertFalse(ok_before, note_before)
+            self.assertIn("SlotEntry", note_before)
+
+            # LSP commands include `--trust-workspace` for entropy and `lsp` tool for omp.
+            ent_cmd, _ = run_bench.build_harness_command(
+                harness="entropy",
+                prompt="Refactor",
+                proxy_url="http://127.0.0.1:9999",
+                upstream="http://127.0.0.1:8080/v1",
+                model="qwen4-35b-a3b",
+                repo=ws,
+                entropy_bin="entropy",
+                max_steps=25,
+                temp_dir=tmp_path,
+                writable=True,
+                enable_lsp=True,
+            )
+            self.assertIn("--trust-workspace", ent_cmd)
+            omp_cmd, _ = run_bench.build_harness_command(
+                harness="omp",
+                prompt="Refactor",
+                proxy_url="http://127.0.0.1:9999",
+                upstream="http://127.0.0.1:8080/v1",
+                model="qwen4-35b-a3b",
+                repo=ws,
+                entropy_bin="entropy",
+                max_steps=25,
+                temp_dir=tmp_path,
+                writable=True,
+                enable_lsp=True,
+            )
+            self.assertNotIn("--no-lsp", omp_cmd)
+            self.assertIn("read,edit,write,bash,grep,glob,lsp", omp_cmd)
+
+            # Applying the exact semantic refactor (preserving LegacyPolicy & BUDGET_METRIC_NAME) passes.
+            for rs_file in (ws / "src").glob("*.rs"):
+                text = rs_file.read_text(encoding="utf-8")
+                text = text.replace("SlotEntry", "CacheSlot")
+                if rs_file.name == "budget.rs":
+                    text = text.replace("pub fn compute_budget(&self, used: u64) -> u64 {\n        self.limit", "pub fn calculate_allowance(&self, used: u64) -> u64 {\n        self.limit", 1)
+                else:
+                    text = text.replace("budget.compute_budget(", "budget.calculate_allowance(")
+                rs_file.write_text(text, encoding="utf-8")
+
+            ok_after, note_after = run_bench.verify_s6_workspace(ws, target)
+            self.assertTrue(ok_after, note_after)
+
 
 if __name__ == "__main__":
     unittest.main()

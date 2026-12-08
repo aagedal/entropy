@@ -17,6 +17,7 @@ Every LLM request passes through [`proxy.py`](proxy.py) on `127.0.0.1` and recor
 3. **`S3-long-context-pressure`**: Broad survey across `crates/entropy/src/` — stresses output offloading and Stage 1 pruning.
 4. **`S4-multi-turn-fix`**: Multi-turn edit & debug scenario running in an isolated temporary copy of the repository with two seeded bugs in `crates/entropy/src/context.rs` — harnesses run `cargo test`, inspect the failures, apply targeted fixes + a new regression unit test, re-run tests, and are verified automatically (`PASS`/`FAIL`) without dirtying the working checkout.
 5. **`S5-compaction-retention`**: Tight-window (`16k` context override) cross-file retention audit across 5 core source files in `crates/entropy/src/` — exercises Stage 1 pruning / Stage 2 compaction and automatically verifies that all 5 exact ground-truth constants survive into the final summary (`PASS`/`FAIL`).
+6. **`S6-lsp-refactor`**: Cross-file semantic refactoring benchmark on an isolated 7-file zero-dependency Rust crate with `rust-analyzer` configured in `.entropy/config.toml` — renames `TokenBudget::compute_budget` → `calculate_allowance` (with decoy `LegacyPolicy::compute_budget` + `"compute_budget"` literal that must remain untouched) and `SlotEntry` → `CacheSlot`, then verifies `cargo test` + semantic AST/text checks (`PASS`/`FAIL`).
 
 ## Quick Start
 
