@@ -1195,7 +1195,6 @@ def build_harness_command(
         cmd = [
             omp_bin,
             "--no-session",
-            "--no-tools",
             "--tools",
             omp_tools,
             "--offline",
@@ -1210,6 +1209,7 @@ def build_harness_command(
             prompt,
         ]
         if not enable_lsp:
+            cmd.insert(cmd.index("--tools"), "--no-tools")
             cmd.insert(cmd.index("--no-title"), "--no-lsp")
         return cmd, env
 

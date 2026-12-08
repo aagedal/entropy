@@ -861,6 +861,7 @@ class ContextBenchTests(unittest.TestCase):
                 enable_lsp=True,
             )
             self.assertNotIn("--no-lsp", omp_cmd)
+            self.assertNotIn("--no-tools", omp_cmd)
             self.assertIn("read,edit,write,bash,grep,glob,lsp", omp_cmd)
 
             # Applying the exact semantic refactor (preserving LegacyPolicy & BUDGET_METRIC_NAME) passes.
