@@ -416,6 +416,7 @@ def prepare(dst_dir: Path) -> Path:
 def verify(workspace: Path, target_dir: Path) -> tuple[bool, str]:
     del target_dir
     hidden_c = workspace / "tests" / "test_hidden_grading.c"
+    hidden_c.parent.mkdir(parents=True, exist_ok=True)
     hidden_c.write_text(HIDDEN_GRADING_TEST, encoding="utf-8")
     hidden_bin = workspace / "build" / "test_hidden_grading"
     hidden_bin.parent.mkdir(parents=True, exist_ok=True)
@@ -429,6 +430,8 @@ def verify(workspace: Path, target_dir: Path) -> tuple[bool, str]:
             text=True,
             timeout=60,
         )
+    except FileNotFoundError:
+        return False, "make binary not found on PATH"
     except subprocess.TimeoutExpired:
         return False, "make test timed out"
     if smoke.returncode != 0:
@@ -451,7 +454,12 @@ def verify(workspace: Path, target_dir: Path) -> tuple[bool, str]:
         "-o",
         str(hidden_bin),
     ]
-    comp = subprocess.run(compile_cmd, cwd=str(workspace), capture_output=True, text=True, timeout=60)
+    try:
+        comp = subprocess.run(compile_cmd, cwd=str(workspace), capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        return False, "gcc binary not found on PATH"
+    except subprocess.TimeoutExpired:
+        return False, "hidden gcc build timed out"
     if comp.returncode != 0:
         tail = (comp.stdout + "\n" + comp.stderr).strip().splitlines()[-6:]
         return False, "hidden gcc build failed: " + " | ".join(tail)[:220]

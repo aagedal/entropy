@@ -495,7 +495,11 @@ def verify_s6_workspace(workspace: Path, cargo_target_dir: Path) -> tuple[bool, 
         )
     except subprocess.TimeoutExpired:
         return False, "cargo test verification timed out"
-    if res.returncode != 0 or "1 passed" not in res.stdout:
+    if (
+        res.returncode != 0
+        or not re.search(r"\b[1-9]\d* passed\b", res.stdout)
+        or "0 failed" not in res.stdout
+    ):
         return False, "cargo test failed"
 
     src_dir = workspace / "src"
@@ -513,11 +517,13 @@ def verify_s6_workspace(workspace: Path, cargo_target_dir: Path) -> tuple[bool, 
         return False, "missing `TokenBudget::calculate_allowance` in src/budget.rs"
     if 'BUDGET_METRIC_NAME: &str = "compute_budget"' not in all_src.get("budget.rs", ""):
         return False, "`BUDGET_METRIC_NAME` literal was clobbered"
-    # LegacyPolicy::compute_budget must still exist untouched.
+    # LegacyPolicy::compute_budget must still exist untouched, while TokenBudget::compute_budget is gone.
     budget_src = all_src.get("budget.rs", "")
     legacy_idx = budget_src.find("impl LegacyPolicy")
     if legacy_idx == -1 or "pub fn compute_budget(" not in budget_src[legacy_idx:]:
         return False, "`LegacyPolicy::compute_budget` was erroneously renamed"
+    if "pub fn compute_budget(" in budget_src[:legacy_idx]:
+        return False, "stale `TokenBudget::compute_budget` definition remains in src/budget.rs"
     # Every caller module must now invoke `.calculate_allowance(`.
     for fname in ("router.rs", "cache.rs", "metrics.rs", "worker.rs", "lib.rs"):
         if ".calculate_allowance(" not in all_src.get(fname, ""):
@@ -664,11 +670,19 @@ def summarize_trace(
     }
 
 
+VALID_HARNESSES: tuple[str, ...] = ("entropy", "claude", "codex", "opencode", "pi", "omp")
 DEFAULT_TOKEN_COST_WEIGHT = 0.005
+
+
+def row_is_skipped(row: dict[str, Any]) -> bool:
+    """Returns True when a verifiable scenario row was skipped (e.g. missing host toolchain)."""
+    return row.get("verified") is None and str(row.get("verify_note") or "").startswith("skipped")
 
 
 def row_passed(row: dict[str, Any]) -> bool:
     """Returns True when a single trial row succeeded (verified pass, or clean non-empty completion)."""
+    if row_is_skipped(row):
+        return False
     if row.get("verified") is not None:
         return bool(row["verified"])
     return int(row.get("exit_code", 0)) == 0 and int(row.get("steps", 0)) > 0
@@ -689,8 +703,10 @@ def compute_blended_score(
 
     Always recomputed from raw stored rows (never trusts a cached derived score) so changes to
     `token_cost_weight` compare baseline and challenger under the exact same formula.
+    Skipped unverified rows are excluded from pass-rate and token scoring.
     """
-    if not rows:
+    scorable = [r for r in rows if not row_is_skipped(r)]
+    if not scorable:
         return {
             "trials": 0,
             "passed": 0,
@@ -700,12 +716,12 @@ def compute_blended_score(
             "token_cost_weight": token_cost_weight,
             "blended_score": 0.0,
         }
-    total = len(rows)
-    passed = sum(1 for r in rows if row_passed(r))
-    catastrophic = sum(1 for r in rows if row_is_catastrophic_failure(r))
+    total = len(scorable)
+    passed = sum(1 for r in scorable if row_passed(r))
+    catastrophic = sum(1 for r in scorable if row_is_catastrophic_failure(r))
     total_tokens = [
         int(r.get("cumulative_prompt_tokens", 0)) + int(r.get("cumulative_completion_tokens", 0))
-        for r in rows
+        for r in scorable
     ]
     mean_tokens = sum(total_tokens) / total
     pass_rate = passed / total
@@ -884,6 +900,22 @@ def compare_against_baseline(
     }
 
 
+def _md_cell(text: str) -> str:
+    """Escapes pipes and collapses newlines so Markdown table cells stay single-line and aligned."""
+    return " ".join(str(text).splitlines()).replace("|", r"\|")
+
+
+def _format_prompt_blockquote(prompt: str) -> list[str]:
+    """Formats a single- or multi-line prompt safely as a Markdown blockquote."""
+    prompt_lines = prompt.splitlines()
+    if len(prompt_lines) == 1 and "`" not in prompt:
+        return [f"> Prompt: `{prompt}`"]
+    out = [f"> **Prompt:** {prompt_lines[0]}"]
+    for extra_line in prompt_lines[1:]:
+        out.append(f"> {extra_line}" if extra_line else ">")
+    return out
+
+
 def render_markdown_report(
     rows: list[dict[str, Any]],
     token_cost_weight: float = DEFAULT_TOKEN_COST_WEIGHT,
@@ -905,7 +937,7 @@ def render_markdown_report(
         meta = SCENARIOS.get(scen_id, {"title": scen_id, "prompt": ""})
         lines.append(f"## {scen_id}: {meta['title']}")
         if meta.get("prompt"):
-            lines.append(f"> Prompt: `{meta['prompt']}`")
+            lines.extend(_format_prompt_blockquote(str(meta["prompt"])))
         lines.append("")
         has_verify = any(
             r.get("verified") is not None
@@ -938,21 +970,21 @@ def render_markdown_report(
                 if r.get("verified") is True:
                     ver_col = "PASS"
                 elif r.get("verified") is False:
-                    ver_col = f"FAIL ({r.get('verify_note') or 'check'})"
+                    ver_col = f"FAIL ({_md_cell(r.get('verify_note') or 'check')})"
                 elif str(r.get("verify_note") or "").startswith("skipped"):
-                    detail = str(r["verify_note"]).removeprefix("skipped").strip()
+                    detail = _md_cell(str(r["verify_note"]).removeprefix("skipped").strip())
                     ver_col = f"SKIP {detail}" if detail else "SKIP"
                 else:
                     ver_col = "—"
                 lines.append(
-                    f"| **{r['harness']}** | `{r['model'] or '—'}` | {r['source']} | "
+                    f"| **{_md_cell(r['harness'])}** | `{_md_cell(r['model'] or '—')}` | {_md_cell(r['source'])} | "
                     f"{r['steps']} | {r['step0_prompt_tokens']:,} | {tools_col} | "
                     f"{r['peak_prompt_tokens']:,} | {r['cumulative_prompt_tokens']:,} | "
                     f"{cache_col} | {ver_col} | {r['elapsed_s']:.1f}s |"
                 )
             else:
                 lines.append(
-                    f"| **{r['harness']}** | `{r['model'] or '—'}` | {r['source']} | "
+                    f"| **{_md_cell(r['harness'])}** | `{_md_cell(r['model'] or '—')}` | {_md_cell(r['source'])} | "
                     f"{r['steps']} | {r['step0_prompt_tokens']:,} | {tools_col} | "
                     f"{r['peak_prompt_tokens']:,} | {r['cumulative_prompt_tokens']:,} | "
                     f"{cache_col} | {r['elapsed_s']:.1f}s |"
@@ -1534,13 +1566,20 @@ def run_one(
                         partial_err, encoding="utf-8"
                     )
                 sys.stderr.write(f"[warn] {harness}/{scenario}{suffix} timed out after {elapsed_s:.1f}s\n")
-            if scenario == "S4-multi-turn-fix" and not mock and exit_code != 124:
+            except FileNotFoundError:
+                elapsed_s = time.monotonic() - t0
+                exit_code = 127
+                verify_note = f"binary not found: {cmd[0]}"
+                if scenario in ("S4-multi-turn-fix", "S5-compaction-retention", "S6-lsp-refactor") or is_capability_scenario(scenario):
+                    verified = False
+                sys.stderr.write(f"[warn] {harness}/{scenario}{suffix}: {verify_note}\n")
+            if scenario == "S4-multi-turn-fix" and not mock and exit_code not in (124, 127):
                 verified, verify_note = verify_s4_workspace(work_repo, cargo_target_dir)
-            elif scenario == "S5-compaction-retention" and not mock and exit_code != 124:
+            elif scenario == "S5-compaction-retention" and not mock and exit_code not in (124, 127):
                 verified, verify_note = verify_s5_output(harness, stdout_text)
-            elif scenario == "S6-lsp-refactor" and not mock and exit_code != 124:
+            elif scenario == "S6-lsp-refactor" and not mock and exit_code not in (124, 127):
                 verified, verify_note = verify_s6_workspace(work_repo, s6_target_dir)
-            elif is_capability_scenario(scenario) and not mock and exit_code != 124:
+            elif is_capability_scenario(scenario) and not mock and exit_code not in (124, 127):
                 verified, verify_note = verify_capability_workspace(scenario, work_repo, cap_target_dir)
     finally:
         server.shutdown()
@@ -1683,6 +1722,9 @@ def main() -> int:
     )
 
     harnesses = [h.strip() for h in args.harnesses.split(",") if h.strip()]
+    for h in harnesses:
+        if h not in VALID_HARNESSES:
+            parser.error(f"Unknown harness `{h}`. Valid: {', '.join(VALID_HARNESSES)}")
     scenarios = select_suite_scenarios(args.suite, args.scenarios)
     for s in scenarios:
         if s not in SCENARIOS:

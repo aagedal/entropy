@@ -52,7 +52,7 @@ FILES: dict[str, str] = {
     "allowImportingTsExtensions": true,
     "erasableSyntaxOnly": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts"]
 }
 """,
     "src/clock.ts": """export interface Clock {
@@ -489,6 +489,7 @@ def prepare(dst_dir: Path) -> Path:
 def verify(workspace: Path, target_dir: Path) -> tuple[bool, str]:
     del target_dir
     hidden_path = workspace / "test" / "hidden_grading.test.ts"
+    hidden_path.parent.mkdir(parents=True, exist_ok=True)
     hidden_path.write_text(HIDDEN_GRADING_TEST, encoding="utf-8")
     try:
         res = subprocess.run(
@@ -498,6 +499,8 @@ def verify(workspace: Path, target_dir: Path) -> tuple[bool, str]:
             text=True,
             timeout=60,
         )
+    except FileNotFoundError:
+        return False, "node binary not found on PATH"
     except subprocess.TimeoutExpired:
         return False, "node --test verification timed out"
     out = res.stdout + "\n" + res.stderr

@@ -351,6 +351,7 @@ def verify(workspace: Path, _target_dir: Path) -> tuple[bool | None, str]:
         return None, "skipped (swift toolchain not installed on this host)"
 
     hidden_path = workspace / "Tests" / "SessionMonitorKitTests" / "HiddenGradingTests.swift"
+    hidden_path.parent.mkdir(parents=True, exist_ok=True)
     hidden_path.write_text(HIDDEN_GRADING_TEST, encoding="utf-8")
     try:
         res = subprocess.run(
@@ -362,8 +363,11 @@ def verify(workspace: Path, _target_dir: Path) -> tuple[bool | None, str]:
         )
     except subprocess.TimeoutExpired:
         return False, "swift test verification timed out"
+    out = res.stdout + "\n" + res.stderr
     if res.returncode != 0:
-        tail = (res.stdout + "\n" + res.stderr).strip().splitlines()[-8:]
+        tail = out.strip().splitlines()[-8:]
         return False, "swift test failed: " + " | ".join(tail)[:220]
+    if "HiddenGradingTests" not in out:
+        return False, "HiddenGradingTests did not execute"
     mode = "macOS Swift+SwiftUI" if platform.system() == "Darwin" else "Linux pure-Swift"
     return True, f"pass ({mode}, smoke + 3/3 hidden tests)"
