@@ -866,3 +866,53 @@ while True:
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn parse_code_actions_preserves_valid_actions_when_sibling_has_unsupported_resource_op() {
+    let uri = path_to_file_uri(Path::new("/tmp/demo.rs"));
+    let actions = parse_code_actions(&json!([
+        {
+            "title": "Import HashMap",
+            "kind": "quickfix",
+            "isPreferred": true,
+            "edit": {
+                "changes": {
+                    &uri: [{ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } }, "newText": "use std::collections::HashMap;\n" }]
+                }
+            }
+        },
+        {
+            "title": "Move to new file",
+            "kind": "refactor.rewrite",
+            "edit": {
+                "documentChanges": [
+                    { "kind": "create", "uri": &uri }
+                ]
+            }
+        }
+    ]))
+    .expect("single unsupported resource op must not abort sibling code actions");
+
+    assert_eq!(actions.len(), 2);
+    assert!(actions[0].edit.is_some());
+    assert!(actions[1].edit.is_none());
+
+    let formatted = format_lsp_code_actions(&actions, 2048);
+    assert!(formatted.contains("1. [quickfix] Import HashMap (preferred)"), "{formatted}");
+    assert!(formatted.contains("2. [refactor.rewrite] Move to new file (unsupported edit)"), "{formatted}");
+
+    let mgr = LspManager::new(Path::new("/tmp"), BTreeMap::new(), false);
+    let (_tx, cancel) = watch::channel(false);
+    let valid_edit = mgr
+        .resolve_code_action(Path::new("/tmp/demo.rs"), &actions[0], cancel.clone())
+        .await
+        .expect("valid action must resolve without error")
+        .expect("expected workspace edit");
+    assert_eq!(valid_edit.files.len(), 1);
+
+    let err = mgr
+        .resolve_code_action(Path::new("/tmp/demo.rs"), &actions[1], cancel)
+        .await
+        .unwrap_err();
+    assert!(err.contains("unsupported resource operation `create`"), "{err}");
+}

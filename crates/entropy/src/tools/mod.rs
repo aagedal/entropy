@@ -105,8 +105,27 @@ pub fn replay_policy(name: &str) -> ReplayPolicy {
 
 /// Argument-aware variant of [`replay_policy`] that classifies mutating `lsp` calls (`rename`,
 /// `code_action` with `apply`) as [`ReplayPolicy::Unsafe`], and `subagent` calls according to
-/// whether they are read-only.
+/// whether they are read-only (excluding `apply_patch`).
 pub fn replay_policy_for_args(name: &str, raw_args: &str) -> ReplayPolicy {
+    if name == "subagent" {
+        let is_apply_patch = serde_json::from_str::<serde_json::Value>(raw_args)
+            .ok()
+            .and_then(|v| {
+                v.get("apply_patch")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|_| ())
+            })
+            .is_some();
+        return if !is_apply_patch
+            && crate::subagent::SubagentMode::from_args(raw_args).is_readonly()
+        {
+            ReplayPolicy::Safe
+        } else {
+            ReplayPolicy::Unsafe
+        };
+    }
     if name == "lsp" && crate::lsp::is_lsp_mutating_args(raw_args) {
         return ReplayPolicy::Unsafe;
     }

@@ -171,6 +171,7 @@ pub struct LspCodeAction {
     pub disabled_reason: Option<String>,
     pub edit: Option<LspWorkspaceEdit>,
     pub has_command: bool,
+    edit_error: Option<String>,
     raw: Value,
 }
 
@@ -1610,6 +1611,9 @@ impl LspManager {
         if let Some(reason) = &action.disabled_reason {
             return Err(format!("code action `{}` is disabled: {reason}", action.title));
         }
+        if let Some(err) = &action.edit_error {
+            return Err(err.clone());
+        }
         if let Some(edit) = &action.edit {
             return Ok((!edit.is_empty()).then(|| edit.clone()));
         }
@@ -2952,9 +2956,12 @@ fn parse_code_actions(val: &Value) -> Result<Vec<LspCodeAction>, String> {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let has_command = item.get("command").is_some_and(|v| !v.is_null());
-        let edit = match item.get("edit").filter(|v| !v.is_null()) {
-            Some(edit_val) => Some(parse_workspace_edit(edit_val)?),
-            None => None,
+        let (edit, edit_error) = match item.get("edit").filter(|v| !v.is_null()) {
+            Some(edit_val) => match parse_workspace_edit(edit_val) {
+                Ok(parsed) => (Some(parsed), None),
+                Err(err) => (None, Some(err)),
+            },
+            None => (None, None),
         };
         actions.push(LspCodeAction {
             title: title.to_string(),
@@ -2963,6 +2970,7 @@ fn parse_code_actions(val: &Value) -> Result<Vec<LspCodeAction>, String> {
             disabled_reason,
             edit,
             has_command,
+            edit_error,
             raw: item.clone(),
         });
     }
@@ -3067,6 +3075,8 @@ pub fn format_lsp_code_actions(actions: &[LspCodeAction], byte_budget: usize) ->
         }
         if let Some(reason) = &action.disabled_reason {
             flags.push(format!("disabled: {reason}"));
+        } else if action.edit_error.is_some() {
+            flags.push("unsupported edit".into());
         } else if action.edit.is_none()
             && action.has_command
             && action.raw.get("command").is_some_and(Value::is_string)

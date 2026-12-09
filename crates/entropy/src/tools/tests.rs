@@ -2127,5 +2127,134 @@ while True:
         crate::approval::ApprovalDecision::Ask
     );
 
+    // Non-scalar `apply` is rejected cleanly instead of bypassing approval classification.
+    let bad_apply = run(
+        &ws,
+        "lsp",
+        json!({"op": "code_action", "path": "src/caller.rs", "line": 2, "apply": {}}),
+    )
+    .await;
+    assert!(bad_apply.starts_with("Error:") && bad_apply.contains("`apply`"), "{bad_apply}");
+
+    // `session_tool_approval_key` normalizes code_action aliases consistently.
+    assert_eq!(
+        crate::approval::session_tool_approval_key("lsp", r#"{"op":"fix","path":"src/lib.rs","apply":"1"}"#),
+        "lsp:code_action"
+    );
+    assert_eq!(
+        crate::approval::session_tool_approval_key("lsp", r#"{"op":"code_actions","path":"src/lib.rs","apply":true}"#),
+        "lsp:code_action"
+    );
+
+    // `replay_policy_for_args` classifies subagent calls according to read-only mode & apply_patch.
+    assert_eq!(
+        replay_policy_for_args("subagent", r#"{"task":"inspect","mode":"read_only"}"#),
+        ReplayPolicy::Safe
+    );
+    assert_eq!(
+        replay_policy_for_args("subagent", r#"{"task":"check","mode":"verify"}"#),
+        ReplayPolicy::Unsafe
+    );
+    assert_eq!(
+        replay_policy_for_args("subagent", r#"{"task":"edit","mode":"worktree"}"#),
+        ReplayPolicy::Unsafe
+    );
+    assert_eq!(
+        replay_policy_for_args("subagent", r#"{"apply_patch":"/tmp/a.patch"}"#),
+        ReplayPolicy::Unsafe
+    );
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn outline_dir_pagination_skips_binary_files_and_module_doc_ignores_empty_comments() {
+    let (root, ws) = workspace("outline-edge-cases");
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+
+    // Empty Python docstring & empty C/TS block comment must not ingest following source lines.
+    std::fs::write(
+        app.join("src/a_empty_doc.py"),
+        "\"\"\"\"\"\"\nimport os\ndef real_fn():\n    pass\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/b_empty_block.ts"),
+        "/**/\nexport function tsFn() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/c_inline_jsdoc.ts"),
+        "/** Inline summary */ export const FOO = 1;\n",
+    )
+    .unwrap();
+    // Binary `.rs` file (contains NUL byte) skipped by `outline_dir` must not skew pagination offsets.
+    std::fs::write(app.join("src/d_binary.rs"), b"\0\x01\x02not utf8 source").unwrap();
+    for i in 0..16 {
+        std::fs::write(
+            app.join(format!("src/e_{i:02}.rs")),
+            format!("//! Module {i:02} documentation line for testing.\npub struct Item{i:02};\n"),
+        )
+        .unwrap();
+    }
+
+    let py_out = run(&ws, "read", json!({"path": "src/a_empty_doc.py", "outline": true})).await;
+    assert!(!py_out.contains("// import os"), "empty python docstring must not ingest code: {py_out}");
+
+    let ts_empty = run(&ws, "read", json!({"path": "src/b_empty_block.ts", "outline": true})).await;
+    assert!(!ts_empty.contains("// /"), "empty /**/ comment must not emit bogus doc: {ts_empty}");
+    assert!(!ts_empty.contains("// export function"), "empty /**/ comment must not ingest code: {ts_empty}");
+
+    let ts_inline = run(&ws, "read", json!({"path": "src/c_inline_jsdoc.ts", "outline": true})).await;
+    assert!(ts_inline.contains("// Inline summary\n"), "inline JSDoc should stop at */: {ts_inline}");
+    assert!(!ts_inline.contains("// Inline summary */ export"), "{ts_inline}");
+
+    // Paginate through `src` with a tight budget and verify `offset=` always advances past shown files.
+    let page1 = ws
+        .run_streaming_for_call(
+            "c_bin_page1",
+            "read",
+            &json!({"path": "src", "outline": true}).to_string(),
+            Some(1024),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    let marker = "offset=";
+    let pos = page1.find(marker).expect("expected pagination offset hint");
+    let next_offset: usize = page1[pos + marker.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap();
+    let page2 = ws
+        .run_streaming_for_call(
+            "c_bin_page2",
+            "read",
+            &json!({"path": "src", "outline": true, "offset": next_offset}).to_string(),
+            Some(1024),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    // The last file shown on page1 must not be repeated on page2 despite `d_binary.rs` being skipped.
+    let page1_files: Vec<&str> = page1
+        .lines()
+        .filter(|l| l.starts_with("src/") && l.ends_with("L)"))
+        .collect();
+    let page2_files: Vec<&str> = page2
+        .lines()
+        .filter(|l| l.starts_with("src/") && l.ends_with("L)"))
+        .collect();
+    assert!(!page1_files.is_empty() && !page2_files.is_empty());
+    for f in &page1_files {
+        assert!(
+            !page2_files.contains(f),
+            "page2 repeated file `{f}` after skipping binary file:\npage1:\n{page1}\npage2:\n{page2}"
+        );
+    }
+
     std::fs::remove_dir_all(root).ok();
 }
