@@ -19,6 +19,26 @@ Every LLM request passes through [`proxy.py`](proxy.py) on `127.0.0.1` and recor
 5. **`S5-compaction-retention`**: Tight-window (`16k` context override) cross-file retention audit across 5 core source files in `crates/entropy/src/` — exercises Stage 1 pruning / Stage 2 compaction and automatically verifies that all 5 exact ground-truth constants survive into the final summary (`PASS`/`FAIL`).
 6. **`S6-lsp-refactor`**: Cross-file semantic refactoring benchmark on an isolated 7-file zero-dependency Rust crate with `rust-analyzer` configured in `.entropy/config.toml` — renames `TokenBudget::compute_budget` → `calculate_allowance` (with decoy `LegacyPolicy::compute_budget` + `"compute_budget"` literal that must remain untouched) and `SlotEntry` → `CacheSlot`, then verifies `cargo test` + semantic AST/text checks (`PASS`/`FAIL`).
 
+## Capability Suite (`--suite capability`, `C1`–`C5`)
+
+Contamination-free, zero-dependency multi-language coding capability benchmarks with **hidden post-run grading suites** injected into the temporary workspace only after the agent finishes (so the agent cannot read or overfit to grading assertions):
+
+1. **`C1-rust-bug-hunt`** (Rust, 10 files, LSP enabled): Multi-file job scheduler (`sched_bench`) with 3 interacting unlocalized bugs — sub-interval token-bucket refill starvation (`bucket.rs`), permit leaks on `cancel`/`fail` (`scheduler.rs`), and low-priority starvation despite aging (`queue.rs`). Graded by 6 hidden integration tests.
+2. **`C2-python-dag-feature`** (Python 3, 8 files): DAG build runner (`dagbuild`) requiring content-addressed SHA-256 caching, transitive invalidation, corrupt-cache miss recovery, failure non-caching + downstream skip, diamond deduplication, and `explain_plan()` / `--dry-run` JSON CLI output. Graded by 5 hidden `unittest` cases.
+3. **`C3-ts-api-refactor`** (TypeScript / Node native `.ts`, 15 files): Strict event pipeline (`eventpipe`) requiring a cascading API refactor of `PipelineEvent` (`correlationId`, `meta: { source, attempt }`) and `HandlerResult` (`ok` | `halt` | `error` discriminated union) across 3 middlewares, 4 handlers, `pipeline.ts`, and `adapters/legacy.ts`. Graded by 5 hidden `node --test` suites (plus `tsc --noEmit` when available).
+4. **`C4-rust-wal-compaction`** (Rust, 9 files, tight `24k` context override): Append-only WAL key-value engine (`miniwal`) requiring IEEE CRC32 framing, truncated/corrupt tail crash recovery, persistent tombstones, automatic segment rotation, compaction byte reclamation without resurrecting deleted keys, and exact `StoreStats`. Graded by 4 hidden crash/compaction tests.
+5. **`C5-swift-swiftui`** (Swift 5.9+ & SwiftUI, 7 files): SwiftPM package (`SessionMonitorKit`) with an `@MainActor` async out-of-order search race bug, undo/redo stack & selection-restore bugs, pinned/archived filtering, `archiveCompleted()`, and SwiftUI `SessionQueueView` (`#if canImport(SwiftUI)`). Graded by 3 hidden `XCTest` cases; automatically skipped on hosts without the `swift` toolchain (and auto-excluded from `--suite capability` unless `swift` is on `PATH`).
+
+```sh
+python3 benchmarks/context-bench/run_bench.py \
+  --harnesses entropy,pi,omp,opencode,codex,claude \
+  --suite capability \
+  --upstream http://127.0.0.1:8080/v1 \
+  --model qwen4-35b-a3b \
+  --entropy-bin target/release/entropy \
+  --out benchmarks/context-bench/out-cap
+```
+
 ## Quick Start
 
 ### 1. Local model (Agent Superviser / `llama-server` / Ollama / LM Studio)
