@@ -27,6 +27,16 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+_BENCH_DIR = str(Path(__file__).resolve().parent)
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+
+from cap_tasks import (
+    CAPABILITY_SCENARIOS,
+    is_capability_scenario,
+    prepare_capability_workspace,
+    verify_capability_workspace,
+)
 from proxy import start_proxy_in_thread
 
 SCENARIOS: dict[str, dict[str, Any]] = {
@@ -100,6 +110,25 @@ SCENARIOS: dict[str, dict[str, Any]] = {
         ),
     },
 }
+
+CORE_SCENARIOS: list[str] = list(SCENARIOS.keys())
+SCENARIOS.update(CAPABILITY_SCENARIOS)
+
+
+def select_suite_scenarios(suite: str, scenarios_arg: str | None = None) -> list[str]:
+    """Resolves scenario IDs from `--scenarios` or `--suite` (`core` | `capability` | `all`)."""
+    if scenarios_arg:
+        return [s.strip() for s in scenarios_arg.split(",") if s.strip()]
+    cap_runnable = [
+        s
+        for s in CAPABILITY_SCENARIOS
+        if s != "C5-swift-swiftui" or shutil.which("swift") is not None
+    ]
+    if suite == "capability":
+        return cap_runnable
+    if suite == "all":
+        return list(CORE_SCENARIOS) + cap_runnable
+    return list(CORE_SCENARIOS)
 
 S5_EXPECTED_FACTS: list[tuple[str, str]] = [
     ("MAX_STEPS", r"\b60\b"),
@@ -577,12 +606,11 @@ def summarize_trace(
     # Skip tiny 0-tool / 0-system warm-up probe requests (e.g. omp startup probes) when computing
     # Step-0 prompt/schema overhead so multi-harness reports reflect real coding turn overhead.
     first = next(
-        (
-            r
-            for r in records
-            if int(r.get("tool_count") or 0) > 0 or int(r.get("system_chars") or 0) > 0
+        (r for r in records if int(r.get("tool_count") or 0) > 0),
+        next(
+            (r for r in records if int(r.get("system_chars") or 0) > 0),
+            records[0],
         ),
-        records[0],
     )
     prompt_list = [int(r.get("prompt_tokens") or 0) for r in records]
     comp_list = [int(r.get("completion_tokens") or 0) for r in records]
@@ -793,7 +821,11 @@ def render_markdown_report(
         if meta.get("prompt"):
             lines.append(f"> Prompt: `{meta['prompt']}`")
         lines.append("")
-        has_verify = any(r.get("verified") is not None for r in scen_rows)
+        has_verify = any(
+            r.get("verified") is not None
+            or str(r.get("verify_note") or "").startswith("skipped")
+            for r in scen_rows
+        )
         if has_verify:
             lines.append(
                 "| Harness | Model | Source | Steps | Step-0 Prompt Tok | Tools (# / KB) | Peak Prompt Tok | Cumulative Prompt Tok | Cache Hit % | Verified | Elapsed |"
@@ -821,6 +853,9 @@ def render_markdown_report(
                     ver_col = "PASS"
                 elif r.get("verified") is False:
                     ver_col = f"FAIL ({r.get('verify_note') or 'check'})"
+                elif str(r.get("verify_note") or "").startswith("skipped"):
+                    detail = str(r["verify_note"]).removeprefix("skipped").strip()
+                    ver_col = f"SKIP {detail}" if detail else "SKIP"
                 else:
                     ver_col = "—"
                 lines.append(
@@ -1250,6 +1285,8 @@ def run_one(
     prompt = str(scen_meta["prompt"])
     writable = bool(scen_meta.get("writable", False))
     enable_lsp = bool(scen_meta.get("enable_lsp", False))
+    min_max_steps = scen_meta.get("min_max_steps")
+    effective_max_steps = max(max_steps, int(min_max_steps)) if min_max_steps else max_steps
     ctx_override = scen_meta.get("context_window_override")
     effective_ctx = (
         min(context_window, int(ctx_override))
@@ -1275,13 +1312,20 @@ def run_one(
                 work_repo = prepare_s4_workspace(repo, tmp_path)
             elif scenario == "S6-lsp-refactor":
                 work_repo = prepare_s6_workspace(tmp_path)
+            elif is_capability_scenario(scenario):
+                work_repo = prepare_capability_workspace(scenario, tmp_path)
             else:
                 work_repo = repo
             s6_target_dir = (tmp_path / "s6-target").resolve()
+            cap_target_dir = (tmp_path / "cap-target").resolve()
             effective_target_dir = (
                 s6_target_dir
                 if scenario == "S6-lsp-refactor"
-                else (cargo_target_dir if writable else None)
+                else (
+                    cap_target_dir
+                    if is_capability_scenario(scenario)
+                    else (cargo_target_dir if writable else None)
+                )
             )
             cmd, env = build_harness_command(
                 harness,
@@ -1291,7 +1335,7 @@ def run_one(
                 model,
                 work_repo,
                 entropy_bin,
-                max_steps,
+                effective_max_steps,
                 temp_dir=tmp_path,
                 writable=writable,
                 context_window=effective_ctx,
@@ -1327,7 +1371,7 @@ def run_one(
                 elapsed_s = time.monotonic() - t0
                 exit_code = 124
                 verify_note = f"timeout ({timeout_s}s)"
-                if scenario in ("S4-multi-turn-fix", "S5-compaction-retention", "S6-lsp-refactor"):
+                if scenario in ("S4-multi-turn-fix", "S5-compaction-retention", "S6-lsp-refactor") or is_capability_scenario(scenario):
                     verified = False
                 out_txt_dir = out_dir / "outputs"
                 out_txt_dir.mkdir(parents=True, exist_ok=True)
@@ -1346,6 +1390,8 @@ def run_one(
                 verified, verify_note = verify_s5_output(harness, stdout_text)
             elif scenario == "S6-lsp-refactor" and not mock and exit_code != 124:
                 verified, verify_note = verify_s6_workspace(work_repo, s6_target_dir)
+            elif is_capability_scenario(scenario) and not mock and exit_code != 124:
+                verified, verify_note = verify_capability_workspace(scenario, work_repo, cap_target_dir)
     finally:
         server.shutdown()
         server.server_close()
@@ -1417,9 +1463,15 @@ def main() -> int:
         help="Comma-separated harnesses to run: entropy,claude,codex,opencode,pi,omp",
     )
     parser.add_argument(
+        "--suite",
+        choices=["core", "capability", "all"],
+        default="core",
+        help="Scenario suite to run when --scenarios is omitted (core=S1-S6, capability=C1-C5, all=both)",
+    )
+    parser.add_argument(
         "--scenarios",
-        default=",".join(SCENARIOS.keys()),
-        help=f"Comma-separated scenarios ({', '.join(SCENARIOS.keys())})",
+        default=None,
+        help=f"Comma-separated scenarios ({', '.join(SCENARIOS.keys())}); overrides --suite",
     )
     parser.add_argument("--upstream", default="http://127.0.0.1:8080/v1", help="Upstream model API URL")
     parser.add_argument("--model", required=True, help="Model ID to pass to harnesses")
@@ -1481,7 +1533,7 @@ def main() -> int:
     )
 
     harnesses = [h.strip() for h in args.harnesses.split(",") if h.strip()]
-    scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
+    scenarios = select_suite_scenarios(args.suite, args.scenarios)
     for s in scenarios:
         if s not in SCENARIOS:
             parser.error(f"Unknown scenario `{s}`. Valid: {', '.join(SCENARIOS.keys())}")

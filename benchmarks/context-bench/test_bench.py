@@ -877,6 +877,76 @@ class ContextBenchTests(unittest.TestCase):
             ok_after, note_after = run_bench.verify_s6_workspace(ws, target)
             self.assertTrue(ok_after, note_after)
 
+    def test_summarize_trace_prefers_tool_bearing_step0_over_title_gen_call(self) -> None:
+        records = [
+            # e.g. opencode title generation call: system_chars > 0, tool_count == 0
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 580, "completion_tokens": 18, "cached_tokens": 0, "tool_count": 0, "tools_chars": 0, "system_chars": 1600, "latency_ms": 200},
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 5800, "completion_tokens": 90, "cached_tokens": 0, "tool_count": 12, "tools_chars": 21000, "system_chars": 7200, "latency_ms": 900},
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 8200, "completion_tokens": 110, "cached_tokens": 5700, "tool_count": 12, "tools_chars": 21000, "system_chars": 7200, "latency_ms": 800},
+        ]
+        summary = run_bench.summarize_trace(records, harness="opencode", scenario="S1-cold-question")
+        self.assertEqual(summary["step0_prompt_tokens"], 5800)
+        self.assertEqual(summary["tool_count"], 12)
+        self.assertEqual(summary["cumulative_prompt_tokens"], 580 + 5800 + 8200)
+
+    def test_capability_suite_selection_preparation_and_unmodified_graders(self) -> None:
+        self.assertEqual(run_bench.select_suite_scenarios("core"), run_bench.CORE_SCENARIOS)
+        cap_with_swift = None
+        with patch.object(run_bench.shutil, "which", return_value="/usr/bin/swift"):
+            cap_with_swift = run_bench.select_suite_scenarios("capability")
+        self.assertIn("C5-swift-swiftui", cap_with_swift)
+        self.assertEqual(len(cap_with_swift), 5)
+
+        with patch.object(run_bench.shutil, "which", return_value=None):
+            cap_no_swift = run_bench.select_suite_scenarios("capability")
+        self.assertNotIn("C5-swift-swiftui", cap_no_swift)
+        self.assertEqual(
+            cap_no_swift,
+            [
+                "C1-rust-bug-hunt",
+                "C2-python-dag-feature",
+                "C3-ts-api-refactor",
+                "C4-rust-wal-compaction",
+            ],
+        )
+        self.assertEqual(
+            run_bench.select_suite_scenarios("core", "C2-python-dag-feature,C3-ts-api-refactor"),
+            ["C2-python-dag-feature", "C3-ts-api-refactor"],
+        )
+
+        # Every capability scenario prepares cleanly and fails its hidden grader unmodified
+        # (except C5 which skips cleanly when swift is not installed).
+        for scen in (
+            "C1-rust-bug-hunt",
+            "C2-python-dag-feature",
+            "C3-ts-api-refactor",
+            "C4-rust-wal-compaction",
+            "C5-swift-swiftui",
+        ):
+            self.assertTrue(run_bench.is_capability_scenario(scen))
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                ws = run_bench.prepare_capability_workspace(scen, tmp_path)
+                self.assertTrue(ws.is_dir())
+                ok, note = run_bench.verify_capability_workspace(scen, ws, tmp_path / "target")
+                if scen == "C5-swift-swiftui" and run_bench.shutil.which("swift") is None:
+                    self.assertIsNone(ok)
+                    self.assertTrue(note.startswith("skipped"), note)
+                else:
+                    self.assertIs(ok, False, f"{scen} should fail unmodified: {note}")
+
+        # Report renders SKIP cleanly for skipped capability rows.
+        skip_row = run_bench.summarize_trace(
+            [{"model": "qwen4-35b-a3b", "prompt_tokens": 1200, "completion_tokens": 40, "tool_count": 5, "tools_chars": 2000, "system_chars": 800}],
+            harness="entropy",
+            scenario="C5-swift-swiftui",
+            verified=None,
+            verify_note="skipped (swift toolchain not installed on this host)",
+            elapsed_s=1.0,
+        )
+        md = run_bench.render_markdown_report([skip_row])
+        self.assertIn("SKIP (swift toolchain not installed on this host)", md)
+
 
 if __name__ == "__main__":
     unittest.main()
