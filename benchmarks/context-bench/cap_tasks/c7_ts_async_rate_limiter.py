@@ -20,7 +20,8 @@ SCENARIO_META = {
         "all entries with `entryTs <= t - windowMs`. Rejected requests MUST NOT consume quota or push "
         "timestamps into the window! `check(tenantId, cost?)` returns `{ allowed, remaining, retryAfterMs }` "
         "where `retryAfterMs` is `0` when allowed, or the exact milliseconds until enough oldest entries "
-        "expire to admit `cost` (with `cost` defaulting to `1`; reject if `cost > maxRequests`).\n"
+        "expire to admit `cost` (with `cost` defaulting to `1`; if `cost > maxRequests`, return "
+        "`{ allowed: false, remaining, retryAfterMs }` without throwing).\n"
         "2. **Circuit breaker state machine & half-open single-probe race (`src/breaker.ts`)**: "
         "States are `\"closed\" | \"open\" | \"half-open\"`. After `failureThreshold` consecutive failures "
         "in `closed`, transition to `open` for `cooldownMs` (fast-failing calls with `CircuitOpenError` "
@@ -35,7 +36,7 @@ SCENARIO_META = {
         "(a failing tenant must NOT open another tenant's circuit!).\n"
         "4. **Metrics accuracy (`src/metrics.ts` + `src/gateway.ts`)**: Track `allowed`, `rateLimited`, "
         "`circuitRejected`, `succeeded`, and `failed` counts per tenant cleanly without double-counting.\n\n"
-        "Ensure `node --test` passes (and `tsc --noEmit` if available) and summarize your fixes."
+        "Ensure `node --test` passes and summarize your fixes."
     ),
 }
 

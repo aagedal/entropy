@@ -1981,7 +1981,7 @@ impl Workspace {
             if let Some(bytes) = &before_bytes {
                 if !self.read_tracker.is_fresh(&path, bytes) {
                     return Err(format!(
-                        "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before overwriting.",
+                        "{shown} changed on disk since you last read it (modified externally or by a shell command). Call the `read` tool (not `bash`) on {shown} first to refresh it before overwriting.",
                     ));
                 }
                 if !append
@@ -2053,7 +2053,7 @@ impl Workspace {
                 if let Some(bytes) = &before_bytes {
                     if !tracker.is_fresh(&path, bytes) {
                         return Err(format!(
-                            "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before overwriting.",
+                            "{shown} changed on disk since you last read it (modified externally or by a shell command). Call the `read` tool (not `bash`) on {shown} first to refresh it before overwriting.",
                         ));
                     }
                     if !append
@@ -2184,7 +2184,7 @@ impl Workspace {
             };
             if !self.read_tracker.is_fresh(&path, text.as_bytes()) {
                 return Err(format!(
-                    "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before editing."
+                    "{shown} changed on disk since you last read it (modified externally or by a shell command). Call the `read` tool (not `bash`) on {shown} first to refresh it before editing."
                 ));
             }
             let outcome = apply_op(&shown, &text, &edit_op)?;
@@ -2225,7 +2225,7 @@ impl Workspace {
                 let text = String::from_utf8(bytes).map_err(|e| format!("{shown}: {e}"))?;
                 if !tracker.is_fresh(&path, text.as_bytes()) {
                     return Err(format!(
-                        "{shown} changed on disk since you last read it (modified externally or by a shell command). Call `read` on {shown} first before editing."
+                        "{shown} changed on disk since you last read it (modified externally or by a shell command). Call the `read` tool (not `bash`) on {shown} first to refresh it before editing."
                     ));
                 }
                 let outcome = apply_op(&shown, &text, &edit_op)?;

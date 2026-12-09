@@ -35,7 +35,7 @@ SCENARIO_META = {
         "the count of tombstones removed.\n"
         "5. **JSON Serialization Round-Trip (`src/codec.ts`)**: `serializeReplica(map)` and `deserializeReplica(json, nodeId)` "
         "preserve all live keys, tombstones, stamps, `originSeq`, and vector clock faithfully.\n\n"
-        "Ensure `node --test` passes (and `tsc --noEmit` if available) and summarize your implementation."
+        "Ensure `node --test` passes and summarize your implementation."
     ),
 }
 

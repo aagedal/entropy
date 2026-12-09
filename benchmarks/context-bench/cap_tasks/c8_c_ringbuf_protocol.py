@@ -8,7 +8,7 @@ from pathlib import Path
 SCENARIO_META = {
     "title": "C99 ring buffer & binary varint framing protocol (gcc -Werror, hidden grading)",
     "writable": True,
-    "min_max_steps": 40,
+    "min_max_steps": 55,
     "prompt": (
         "This C99 library (`ringproto`, built and tested via `make test` with `gcc -std=c99 -Wall -Wextra -Werror`) "
         "implements a byte ring buffer, unsigned LEB128 varint codec, and streaming binary frame parser. "
@@ -28,7 +28,9 @@ SCENARIO_META = {
         "(and advance past the bad magic byte `0xAA` so resync can recover a subsequent valid frame, incrementing "
         "`stats->bad_checksums`) on checksum mismatch, and return `FRAME_OK` (incrementing `stats->frames_ok`) "
         "on a valid frame (reject payloads `> FRAME_MAX_PAYLOAD` as `FRAME_TOO_LARGE` and advance past `0xAA`).\n"
-        "4. **Zero compiler warnings**: Must build cleanly under `gcc -std=c99 -Wall -Wextra -Werror`.\n\n"
+        "4. **Zero compiler warnings & stable public headers**: Keep the public types and struct layouts "
+        "in `include/*.h` unchanged (do not add or rename fields on `RingBuf`, `Frame`, or `FrameStats`), "
+        "and ensure the library builds cleanly under `gcc -std=c99 -Wall -Wextra -Werror`.\n\n"
         "Run `make test` to verify all tests pass, then summarize your changes."
     ),
 }
