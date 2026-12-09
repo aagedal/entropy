@@ -3,4 +3,4 @@
 *.swp
 .cargo/config.toml
 __pycache__/
-benchmarks/context-bench/out/
+benchmarks/context-bench/out*/

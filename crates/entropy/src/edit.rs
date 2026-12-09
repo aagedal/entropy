@@ -771,6 +771,164 @@ pub fn unified_diff(path: &str, before: &str, after: &str, context: usize, max_l
         Insert(usize),
     }
 
+    fn diff_lcs(a: &[&str], b: &[&str], a_off: usize, b_off: usize, ops: &mut Vec<Op>) {
+        let m = a.len();
+        let n = b.len();
+        let mut dp = vec![0u32; (m + 1) * (n + 1)];
+        let idx = |i: usize, j: usize| i * (n + 1) + j;
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[idx(i, j)] = if a[i] == b[j] {
+                    dp[idx(i + 1, j + 1)] + 1
+                } else {
+                    dp[idx(i + 1, j)].max(dp[idx(i, j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < m && j < n {
+            if a[i] == b[j] {
+                ops.push(Op::Equal(a_off + i, b_off + j));
+                i += 1;
+                j += 1;
+            } else if dp[idx(i + 1, j)] >= dp[idx(i, j + 1)] {
+                ops.push(Op::Delete(a_off + i));
+                i += 1;
+            } else {
+                ops.push(Op::Insert(b_off + j));
+                j += 1;
+            }
+        }
+        while i < m {
+            ops.push(Op::Delete(a_off + i));
+            i += 1;
+        }
+        while j < n {
+            ops.push(Op::Insert(b_off + j));
+            j += 1;
+        }
+    }
+
+    /// Finds the longest strictly-increasing sequence of lines occurring exactly once in both `a`
+    /// and `b` (Patience diff anchors), returning `(a_idx, b_idx)` pairs in ascending order.
+    fn patience_anchors(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
+        use std::collections::HashMap;
+        let mut a_counts: HashMap<&str, (usize, usize)> = HashMap::with_capacity(a.len());
+        for (i, &line) in a.iter().enumerate() {
+            a_counts
+                .entry(line)
+                .and_modify(|(c, _)| *c += 1)
+                .or_insert((1, i));
+        }
+        let mut b_counts: HashMap<&str, (usize, usize)> = HashMap::with_capacity(b.len());
+        for (j, &line) in b.iter().enumerate() {
+            b_counts
+                .entry(line)
+                .and_modify(|(c, _)| *c += 1)
+                .or_insert((1, j));
+        }
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (i, &line) in a.iter().enumerate() {
+            if a_counts.get(line).is_some_and(|&(c, _)| c == 1)
+                && let Some(&(1, j)) = b_counts.get(line)
+            {
+                pairs.push((i, j));
+            }
+        }
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        // Longest increasing subsequence on `b_idx` (since `a_idx` is already strictly ascending).
+        let mut tails: Vec<usize> = Vec::new(); // indices into `pairs`
+        let mut prev: Vec<Option<usize>> = vec![None; pairs.len()];
+        for (idx, &(_, bj)) in pairs.iter().enumerate() {
+            let pos = tails.partition_point(|&t_idx| pairs[t_idx].1 < bj);
+            if pos > 0 {
+                prev[idx] = Some(tails[pos - 1]);
+            }
+            if pos == tails.len() {
+                tails.push(idx);
+            } else {
+                tails[pos] = idx;
+            }
+        }
+        let mut anchors = Vec::with_capacity(tails.len());
+        let mut cur = tails.last().copied();
+        while let Some(idx) = cur {
+            anchors.push(pairs[idx]);
+            cur = prev[idx];
+        }
+        anchors.reverse();
+        anchors
+    }
+
+    fn diff_mid_slices(a: &[&str], b: &[&str], a_off: usize, b_off: usize, ops: &mut Vec<Op>) {
+        let mut p = 0;
+        while p < a.len() && p < b.len() && a[p] == b[p] {
+            ops.push(Op::Equal(a_off + p, b_off + p));
+            p += 1;
+        }
+        let a = &a[p..];
+        let b = &b[p..];
+        let a_off = a_off + p;
+        let b_off = b_off + p;
+
+        let mut s = 0;
+        while s < a.len() && s < b.len() && a[a.len() - 1 - s] == b[b.len() - 1 - s] {
+            s += 1;
+        }
+        let a_mid = &a[..a.len() - s];
+        let b_mid = &b[..b.len() - s];
+
+        if a_mid.is_empty() {
+            for j in 0..b_mid.len() {
+                ops.push(Op::Insert(b_off + j));
+            }
+        } else if b_mid.is_empty() {
+            for i in 0..a_mid.len() {
+                ops.push(Op::Delete(a_off + i));
+            }
+        } else if a_mid.len().saturating_mul(b_mid.len()) <= 200_000 {
+            diff_lcs(a_mid, b_mid, a_off, b_off, ops);
+        } else {
+            let anchors = patience_anchors(a_mid, b_mid);
+            if anchors.is_empty() {
+                for i in 0..a_mid.len() {
+                    ops.push(Op::Delete(a_off + i));
+                }
+                for j in 0..b_mid.len() {
+                    ops.push(Op::Insert(b_off + j));
+                }
+            } else {
+                let mut prev_a = 0usize;
+                let mut prev_b = 0usize;
+                for (ai, bi) in anchors {
+                    diff_mid_slices(
+                        &a_mid[prev_a..ai],
+                        &b_mid[prev_b..bi],
+                        a_off + prev_a,
+                        b_off + prev_b,
+                        ops,
+                    );
+                    ops.push(Op::Equal(a_off + ai, b_off + bi));
+                    prev_a = ai + 1;
+                    prev_b = bi + 1;
+                }
+                diff_mid_slices(
+                    &a_mid[prev_a..],
+                    &b_mid[prev_b..],
+                    a_off + prev_a,
+                    b_off + prev_b,
+                    ops,
+                );
+            }
+        }
+
+        for k in 0..s {
+            ops.push(Op::Equal(a_off + a_mid.len() + k, b_off + b_mid.len() + k));
+        }
+    }
+
     let prefix_ctx_start = prefix.saturating_sub(context);
     let suffix_ctx_len = suffix.min(context);
     let mut ops: Vec<Op> = Vec::with_capacity(
@@ -780,51 +938,10 @@ pub fn unified_diff(path: &str, before: &str, after: &str, context: usize, max_l
         ops.push(Op::Equal(i, i));
     }
 
-    // Use LCS when the changed region is reasonably sized; otherwise emit a direct replace block.
-    if a_mid.len().saturating_mul(b_mid.len()) <= 200_000 {
-        let m = a_mid.len();
-        let n = b_mid.len();
-        let mut dp = vec![0u32; (m + 1) * (n + 1)];
-        let idx = |i: usize, j: usize| i * (n + 1) + j;
-        for i in (0..m).rev() {
-            for j in (0..n).rev() {
-                dp[idx(i, j)] = if a_mid[i] == b_mid[j] {
-                    dp[idx(i + 1, j + 1)] + 1
-                } else {
-                    dp[idx(i + 1, j)].max(dp[idx(i, j + 1)])
-                };
-            }
-        }
-        let (mut i, mut j) = (0, 0);
-        while i < m && j < n {
-            if a_mid[i] == b_mid[j] {
-                ops.push(Op::Equal(prefix + i, prefix + j));
-                i += 1;
-                j += 1;
-            } else if dp[idx(i + 1, j)] >= dp[idx(i, j + 1)] {
-                ops.push(Op::Delete(prefix + i));
-                i += 1;
-            } else {
-                ops.push(Op::Insert(prefix + j));
-                j += 1;
-            }
-        }
-        while i < m {
-            ops.push(Op::Delete(prefix + i));
-            i += 1;
-        }
-        while j < n {
-            ops.push(Op::Insert(prefix + j));
-            j += 1;
-        }
-    } else {
-        for i in 0..a_mid.len() {
-            ops.push(Op::Delete(prefix + i));
-        }
-        for j in 0..b_mid.len() {
-            ops.push(Op::Insert(prefix + j));
-        }
-    }
+    // Use LCS directly for modest regions; for widely separated multi-hunk edits in large files,
+    // split recursively on unique matching anchor lines (Patience diff) so unchanged middle lines
+    // never degrade into giant fake delete/insert blocks.
+    diff_mid_slices(a_mid, b_mid, prefix, prefix, &mut ops);
 
     for k in 0..suffix_ctx_len {
         ops.push(Op::Equal(a.len() - suffix + k, b.len() - suffix + k));
@@ -1042,6 +1159,35 @@ mod tests {
         assert_eq!(
             out.updated,
             "fn main() {\r\n    let x = 1;\r\n    let y = 2;\r\n}\r\n"
+        );
+    }
+
+    #[test]
+    fn unified_diff_emits_compact_hunks_for_widely_separated_edits_in_large_file() {
+        let mut lines: Vec<String> = (1..=2_000)
+            .map(|i| format!("fn item_{i}() -> usize {{ {i} }}"))
+            .collect();
+        let before = format!("{}\n", lines.join("\n"));
+        lines[99] = "fn item_100() -> usize { 1000 }".into();
+        lines[999] = "fn item_1000() -> usize { 9999 }".into();
+        lines[1899] = "fn item_1900() -> usize { 19000 }".into();
+        let after = format!("{}\n", lines.join("\n"));
+
+        let diff = unified_diff("src/big.rs", &before, &after, 2, 160);
+        let hunk_count = diff.lines().filter(|l| l.starts_with("@@ ")).count();
+        assert_eq!(hunk_count, 3, "expected 3 crisp hunks, got:\n{diff}");
+        assert!(diff.contains("-fn item_100() -> usize { 100 }"));
+        assert!(diff.contains("+fn item_100() -> usize { 1000 }"));
+        assert!(diff.contains("+fn item_1000() -> usize { 9999 }"));
+        assert!(diff.contains("+fn item_1900() -> usize { 19000 }"));
+        assert!(
+            !diff.contains("-fn item_500()"),
+            "unchanged middle lines must never be emitted as deletions:\n{diff}"
+        );
+        assert!(
+            diff.lines().count() < 35,
+            "diff should stay compact (<35 lines), got {}:\n{diff}",
+            diff.lines().count()
         );
     }
 }

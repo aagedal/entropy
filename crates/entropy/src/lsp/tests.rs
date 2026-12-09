@@ -414,9 +414,12 @@ fn lexical_normalize_and_cached_uri_keys_avoid_redundant_canonicalize() {
         pending: std::sync::Mutex::new(HashMap::new()),
         diagnostics: std::sync::Mutex::new(HashMap::new()),
         diag_notify: Notify::new(),
+        progress_notify: Notify::new(),
         dead_notify: Notify::new(),
         alive: AtomicBool::new(true),
         killed: AtomicBool::new(true),
+        spawned_at: std::time::Instant::now(),
+        active_progress: std::sync::Mutex::new(HashSet::new()),
         child: std::sync::Mutex::new(None),
         #[cfg(unix)]
         child_pid: None,
@@ -753,4 +756,113 @@ fn code_action_selection_and_mutating_arg_detection_work() {
     assert!(!is_lsp_mutating_args(r#"{"op":"code_action","path":"src/lib.rs","line":1,"apply":false}"#));
     assert!(!is_lsp_mutating_args(r#"{"op":"code_action","path":"src/lib.rs","line":1,"apply":""}"#));
     assert!(!is_lsp_mutating_args(r#"{"op":"definition","path":"src/lib.rs","line":1}"#));
+}
+
+#[test]
+fn resolve_symbol_position_corrects_mismatched_col_when_symbol_is_provided() {
+    let src = "impl TokenBudget {\n    pub fn compute_budget(&self, used: u64) -> u64 {\n        used\n    }\n}\n";
+    // Model guessed `col: 9` (which lands on `fn`), while passing `symbol: "compute_budget"`.
+    // Must snap to the real 1-based UTF-16 column of `compute_budget` (col 12).
+    assert_eq!(
+        resolve_symbol_position(src, Some(2), Some(9), Some("compute_budget")).unwrap(),
+        (2, 12)
+    );
+    // When `col` actually lands on a specific occurrence of `symbol` (e.g. second `foo` on the
+    // same line), preserve the caller's exact column.
+    let dup = "let x = foo(foo(1));\n";
+    assert_eq!(
+        resolve_symbol_position(dup, Some(1), Some(13), Some("foo")).unwrap(),
+        (1, 13)
+    );
+}
+
+#[tokio::test]
+async fn lsp_rename_retries_transient_cold_start_indexing_error() {
+    if command_in_path("python3").is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("entropy-lsp-cold-rename-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("demo.rs");
+    std::fs::write(&file, "pub fn old_name() {}\n").unwrap();
+
+    let mock_script = r#"
+import json, sys
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('utf-8', 'replace').strip()
+        if not s:
+            if length is not None:
+                break
+            continue
+        if s.lower().startswith('content-length:'):
+            length = int(s.split(':', 1)[1].strip())
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode('ascii') + data)
+    sys.stdout.buffer.flush()
+
+rename_attempts = 0
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"textDocumentSync": 1, "renameProvider": True}}})
+    elif method == "textDocument/rename":
+        rename_attempts += 1
+        uri = msg["params"]["textDocument"]["uri"]
+        if rename_attempts == 1:
+            send_msg({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "idx", "value": {"kind": "begin", "title": "Indexing"}}})
+            send_msg({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": "No references found at position"}})
+            send_msg({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "idx", "value": {"kind": "end"}}})
+        else:
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "changes": {
+                        uri: [{
+                            "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}},
+                            "newText": "new_name",
+                        }]
+                    }
+                }
+            })
+"#;
+    let script_path = dir.join("mock_lsp.py");
+    std::fs::write(&script_path, mock_script).unwrap();
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "mock".into(),
+        LspServerConfig {
+            command: "python3".into(),
+            args: vec![script_path.to_string_lossy().into_owned()],
+            extensions: vec!["rs".into()],
+            env: BTreeMap::new(),
+            disabled: false,
+        },
+    );
+    let mgr = LspManager::new(&dir, servers, false);
+    let (_tx, cancel) = watch::channel(false);
+    let edit = mgr
+        .rename(&file, 1, 8, "new_name", cancel)
+        .await
+        .expect("cold-start retry must succeed")
+        .expect("workspace edit expected");
+    assert_eq!(edit.files.len(), 1);
+    assert_eq!(edit.files[0].1[0].new_text, "new_name");
+
+    std::fs::remove_dir_all(&dir).ok();
 }

@@ -7,7 +7,7 @@ peak context usage, and KV/prompt cache hit rates across coding agent harnesses 
 coding scenarios (not just "hi").
 
 Supports:
-  - Recording-proxy harnesses: entropy, claude (via ANTHROPIC_BASE_URL), pi, opencode, codex
+  - Recording-proxy harnesses: entropy, claude (via ANTHROPIC_BASE_URL), pi, omp, opencode, codex
   - Native telemetry imports (--import-telemetry): e.g. Antigravity or any closed-source harness
     whose traffic cannot be routed through a plain localhost HTTP proxy.
 """
@@ -27,6 +27,16 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+_BENCH_DIR = str(Path(__file__).resolve().parent)
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+
+from cap_tasks import (
+    CAPABILITY_SCENARIOS,
+    is_capability_scenario,
+    prepare_capability_workspace,
+    verify_capability_workspace,
+)
 from proxy import start_proxy_in_thread
 
 SCENARIOS: dict[str, dict[str, Any]] = {
@@ -85,7 +95,40 @@ SCENARIOS: dict[str, dict[str, Any]] = {
             "Output a concise 5-bullet list with exact `CONSTANT = VALUE` pairs."
         ),
     },
+    "S6-lsp-refactor": {
+        "title": "Cross-file semantic LSP rename refactor (7-file Rust crate)",
+        "writable": True,
+        "enable_lsp": True,
+        "prompt": (
+            "Perform two cross-file semantic refactors in this Rust crate "
+            "(use the `lsp` tool's `rename` op if available, or edit carefully): "
+            "1. Rename `TokenBudget::compute_budget` to `calculate_allowance` across the crate — "
+            "do NOT rename `LegacyPolicy::compute_budget` or change the `\"compute_budget\"` string "
+            "literal in `BUDGET_METRIC_NAME` or metric labels. "
+            "2. Rename struct `SlotEntry` to `CacheSlot` across all files. "
+            "3. Run `cargo test` to verify all tests pass, then summarize your changes briefly."
+        ),
+    },
 }
+
+CORE_SCENARIOS: list[str] = list(SCENARIOS.keys())
+SCENARIOS.update(CAPABILITY_SCENARIOS)
+
+
+def select_suite_scenarios(suite: str, scenarios_arg: str | None = None) -> list[str]:
+    """Resolves scenario IDs from `--scenarios` or `--suite` (`core` | `capability` | `all`)."""
+    if scenarios_arg:
+        return [s.strip() for s in scenarios_arg.split(",") if s.strip()]
+    cap_runnable = [
+        s
+        for s in CAPABILITY_SCENARIOS
+        if s != "C5-swift-swiftui" or shutil.which("swift") is not None
+    ]
+    if suite == "capability":
+        return cap_runnable
+    if suite == "all":
+        return list(CORE_SCENARIOS) + cap_runnable
+    return list(CORE_SCENARIOS)
 
 S5_EXPECTED_FACTS: list[tuple[str, str]] = [
     ("MAX_STEPS", r"\b60\b"),
@@ -212,6 +255,272 @@ def verify_s4_workspace(workspace: Path, cargo_target_dir: Path) -> tuple[bool, 
     return True, "pass (all context::tests + new test)"
 
 
+def prepare_s6_workspace(dst_dir: Path) -> Path:
+    """Creates an isolated zero-dependency 7-file Rust crate for S6 semantic LSP rename benchmarking."""
+    workspace = dst_dir / "lsp_refactor_bench"
+    src_dir = workspace / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+
+    (workspace / "Cargo.toml").write_text(
+        '[package]\nname = "lsp_refactor_bench"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+
+    (src_dir / "budget.rs").write_text(
+        """pub const BUDGET_METRIC_NAME: &str = "compute_budget";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenBudget {
+    pub limit: u64,
+    pub reserve: u64,
+}
+
+impl TokenBudget {
+    pub const fn new(limit: u64, reserve: u64) -> Self {
+        Self { limit, reserve }
+    }
+
+    pub fn compute_budget(&self, used: u64) -> u64 {
+        self.limit.saturating_sub(self.reserve).saturating_sub(used)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyPolicy {
+    pub cap: u64,
+}
+
+impl LegacyPolicy {
+    pub fn compute_budget(&self, used: u64) -> u64 {
+        self.cap.saturating_sub(used)
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    (src_dir / "slot.rs").write_text(
+        """#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotEntry {
+    pub id: u32,
+    pub tokens: u64,
+    pub warm: bool,
+}
+
+impl SlotEntry {
+    pub fn new(id: u32, tokens: u64) -> Self {
+        Self { id, tokens, warm: tokens > 0 }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.warm && self.tokens > 0
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    (src_dir / "router.rs").write_text(
+        """use crate::budget::{BUDGET_METRIC_NAME, LegacyPolicy, TokenBudget};
+use crate::slot::SlotEntry;
+
+pub struct RouteDecision {
+    pub slot: SlotEntry,
+    pub remaining: u64,
+    pub metric: &'static str,
+}
+
+pub fn pick_route(budget: &TokenBudget, slot: SlotEntry) -> RouteDecision {
+    let remaining = budget.compute_budget(slot.tokens);
+    RouteDecision {
+        slot,
+        remaining,
+        metric: BUDGET_METRIC_NAME,
+    }
+}
+
+pub fn legacy_remaining(policy: &LegacyPolicy, used: u64) -> u64 {
+    policy.compute_budget(used)
+}
+""",
+        encoding="utf-8",
+    )
+
+    (src_dir / "cache.rs").write_text(
+        """use crate::budget::TokenBudget;
+use crate::slot::SlotEntry;
+
+#[derive(Default)]
+pub struct SlotCache {
+    entries: Vec<SlotEntry>,
+}
+
+impl SlotCache {
+    pub fn insert(&mut self, entry: SlotEntry) {
+        self.entries.push(entry);
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        self.entries.iter().map(|e| e.tokens).sum()
+    }
+
+    pub fn headroom(&self, budget: &TokenBudget) -> u64 {
+        budget.compute_budget(self.total_tokens())
+    }
+
+    pub fn active_slots(&self) -> Vec<&SlotEntry> {
+        self.entries.iter().filter(|e| e.is_active()).collect()
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    (src_dir / "metrics.rs").write_text(
+        """use crate::budget::{BUDGET_METRIC_NAME, TokenBudget};
+use crate::slot::SlotEntry;
+
+pub fn format_slot_report(budget: &TokenBudget, entry: &SlotEntry) -> String {
+    let rem = budget.compute_budget(entry.tokens);
+    format!(
+        "{label}: slot={} used={} rem={}",
+        entry.id,
+        entry.tokens,
+        rem,
+        label = BUDGET_METRIC_NAME
+    )
+}
+""",
+        encoding="utf-8",
+    )
+
+    (src_dir / "worker.rs").write_text(
+        """use crate::budget::{LegacyPolicy, TokenBudget};
+use crate::slot::SlotEntry;
+
+pub fn dispatch_batch(
+    budget: &TokenBudget,
+    legacy: &LegacyPolicy,
+    slots: &[SlotEntry],
+) -> (u64, u64) {
+    let used: u64 = slots.iter().map(|s| s.tokens).sum();
+    (budget.compute_budget(used), legacy.compute_budget(used))
+}
+
+pub fn make_warm_slot(id: u32, tokens: u64) -> SlotEntry {
+    SlotEntry::new(id, tokens)
+}
+""",
+        encoding="utf-8",
+    )
+
+    (src_dir / "lib.rs").write_text(
+        """pub mod budget;
+pub mod cache;
+pub mod metrics;
+pub mod router;
+pub mod slot;
+pub mod worker;
+
+pub use budget::{BUDGET_METRIC_NAME, LegacyPolicy, TokenBudget};
+pub use cache::SlotCache;
+pub use slot::SlotEntry;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_and_slots_work_across_modules() {
+        let budget = TokenBudget::new(10_000, 1_000);
+        let legacy = LegacyPolicy { cap: 8_000 };
+        let s1 = worker::make_warm_slot(1, 2_500);
+        let s2 = SlotEntry::new(2, 1_500);
+
+        let decision = router::pick_route(&budget, s1.clone());
+        assert_eq!(decision.remaining, 6_500);
+        assert_eq!(decision.metric, "compute_budget");
+        assert_eq!(BUDGET_METRIC_NAME, "compute_budget");
+        assert_eq!(router::legacy_remaining(&legacy, 2_500), 5_500);
+
+        let mut cache = SlotCache::default();
+        cache.insert(s1.clone());
+        cache.insert(s2.clone());
+        assert_eq!(cache.headroom(&budget), 5_000);
+        assert_eq!(cache.active_slots().len(), 2);
+
+        let report = metrics::format_slot_report(&budget, &s1);
+        assert_eq!(report, "compute_budget: slot=1 used=2500 rem=6500");
+
+        let (modern_rem, legacy_rem) = worker::dispatch_batch(&budget, &legacy, &[s1, s2]);
+        assert_eq!(modern_rem, 5_000);
+        assert_eq!(legacy_rem, 4_000);
+        assert_eq!(budget.compute_budget(0), 9_000);
+        assert_eq!(legacy.compute_budget(0), 8_000);
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    if shutil.which("rust-analyzer"):
+        entropy_dir = workspace / ".entropy"
+        entropy_dir.mkdir(parents=True, exist_ok=True)
+        (entropy_dir / "config.toml").write_text(
+            '[lsp.rust]\ncommand = "rust-analyzer"\nextensions = ["rs"]\n',
+            encoding="utf-8",
+        )
+
+    return workspace
+
+
+def verify_s6_workspace(workspace: Path, cargo_target_dir: Path) -> tuple[bool, str]:
+    """Verifies S6 semantic refactor: tests pass, both symbols renamed cleanly, decoys preserved."""
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
+
+    try:
+        res = subprocess.run(
+            ["cargo", "test"],
+            cwd=str(workspace),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "cargo test verification timed out"
+    if res.returncode != 0 or "1 passed" not in res.stdout:
+        return False, "cargo test failed"
+
+    src_dir = workspace / "src"
+    all_src = {
+        p.name: p.read_text(encoding="utf-8")
+        for p in sorted(src_dir.glob("*.rs"))
+    }
+    combined = "\n".join(all_src.values())
+
+    if "SlotEntry" in combined:
+        return False, "stale `SlotEntry` reference remains"
+    if "pub struct CacheSlot" not in all_src.get("slot.rs", ""):
+        return False, "missing `pub struct CacheSlot` in src/slot.rs"
+    if "pub fn calculate_allowance(" not in all_src.get("budget.rs", ""):
+        return False, "missing `TokenBudget::calculate_allowance` in src/budget.rs"
+    if 'BUDGET_METRIC_NAME: &str = "compute_budget"' not in all_src.get("budget.rs", ""):
+        return False, "`BUDGET_METRIC_NAME` literal was clobbered"
+    # LegacyPolicy::compute_budget must still exist untouched.
+    budget_src = all_src.get("budget.rs", "")
+    legacy_idx = budget_src.find("impl LegacyPolicy")
+    if legacy_idx == -1 or "pub fn compute_budget(" not in budget_src[legacy_idx:]:
+        return False, "`LegacyPolicy::compute_budget` was erroneously renamed"
+    # Every caller module must now invoke `.calculate_allowance(`.
+    for fname in ("router.rs", "cache.rs", "metrics.rs", "worker.rs", "lib.rs"):
+        if ".calculate_allowance(" not in all_src.get(fname, ""):
+            return False, f"{fname} missing `.calculate_allowance(`"
+
+    return True, "pass (cargo test + both renames + decoys intact)"
+
+
 def detect_model_context_window(
     upstream: str, model: str, upstream_api_key: str | None = None
 ) -> int | None:
@@ -294,7 +603,15 @@ def summarize_trace(
             **extra,
         }
 
-    first = records[0]
+    # Skip tiny 0-tool / 0-system warm-up probe requests (e.g. omp startup probes) when computing
+    # Step-0 prompt/schema overhead so multi-harness reports reflect real coding turn overhead.
+    first = next(
+        (r for r in records if int(r.get("tool_count") or 0) > 0),
+        next(
+            (r for r in records if int(r.get("system_chars") or 0) > 0),
+            records[0],
+        ),
+    )
     prompt_list = [int(r.get("prompt_tokens") or 0) for r in records]
     comp_list = [int(r.get("completion_tokens") or 0) for r in records]
     cached_list = [int(r.get("cached_tokens") or 0) for r in records]
@@ -319,7 +636,7 @@ def summarize_trace(
         "model": str(first.get("model") or model_fallback),
         "source": measurement_source,
         "steps": len(records),
-        "step0_prompt_tokens": prompt_list[0],
+        "step0_prompt_tokens": int(first.get("prompt_tokens") or 0),
         "peak_prompt_tokens": max(prompt_list),
         "cumulative_prompt_tokens": cum_prompt,
         "cumulative_completion_tokens": sum(comp_list),
@@ -451,7 +768,17 @@ def compare_against_baseline(
     Recomputes both baseline and challenger blended scores from raw trial rows under identical
     `token_cost_weight`, returning deltas and a promotion verdict (`promote` / `noise` / `regress`).
     """
-    base = compute_blended_score(baseline_rows, token_cost_weight=token_cost_weight)
+    challenger_keys = {
+        (str(r.get("harness", "")), str(r.get("scenario", "")))
+        for r in challenger_rows
+    }
+    matched_baseline = [
+        r
+        for r in baseline_rows
+        if (str(r.get("harness", "")), str(r.get("scenario", ""))) in challenger_keys
+    ]
+    effective_baseline = matched_baseline if matched_baseline else baseline_rows
+    base = compute_blended_score(effective_baseline, token_cost_weight=token_cost_weight)
     chal = compute_blended_score(challenger_rows, token_cost_weight=token_cost_weight)
     delta = round(chal["blended_score"] - base["blended_score"], 4)
     if delta >= min_delta:
@@ -494,7 +821,11 @@ def render_markdown_report(
         if meta.get("prompt"):
             lines.append(f"> Prompt: `{meta['prompt']}`")
         lines.append("")
-        has_verify = any(r.get("verified") is not None for r in scen_rows)
+        has_verify = any(
+            r.get("verified") is not None
+            or str(r.get("verify_note") or "").startswith("skipped")
+            for r in scen_rows
+        )
         if has_verify:
             lines.append(
                 "| Harness | Model | Source | Steps | Step-0 Prompt Tok | Tools (# / KB) | Peak Prompt Tok | Cumulative Prompt Tok | Cache Hit % | Verified | Elapsed |"
@@ -522,6 +853,9 @@ def render_markdown_report(
                     ver_col = "PASS"
                 elif r.get("verified") is False:
                     ver_col = f"FAIL ({r.get('verify_note') or 'check'})"
+                elif str(r.get("verify_note") or "").startswith("skipped"):
+                    detail = str(r["verify_note"]).removeprefix("skipped").strip()
+                    ver_col = f"SKIP {detail}" if detail else "SKIP"
                 else:
                     ver_col = "—"
                 lines.append(
@@ -620,6 +954,16 @@ def resolve_pi_bin() -> str:
     return "pi"
 
 
+def resolve_omp_bin() -> str:
+    found = shutil.which("omp")
+    if found:
+        return found
+    local_omp = Path.home() / ".local" / "bin" / "omp"
+    if local_omp.is_file():
+        return str(local_omp)
+    return "omp"
+
+
 def build_harness_command(
     harness: str,
     prompt: str,
@@ -633,6 +977,7 @@ def build_harness_command(
     writable: bool = False,
     context_window: int | None = None,
     cargo_target_dir: Path | None = None,
+    enable_lsp: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     env = os.environ.copy()
     if cargo_target_dir is not None:
@@ -662,6 +1007,8 @@ def build_harness_command(
         ]
         if context_window:
             cmd.extend(["--context", str(context_window)])
+        if enable_lsp:
+            cmd.append("--trust-workspace")
         if not writable:
             cmd.append("--plan")
         cmd.extend(
@@ -840,7 +1187,68 @@ def build_harness_command(
         ]
         return cmd, env
 
-    raise ValueError(f"Unknown harness `{harness}` (expected: entropy, claude, codex, opencode, pi)")
+    if harness == "omp":
+        omp_bin = resolve_omp_bin()
+        up_lower = upstream.lower()
+        is_anthropic = "anthropic.com" in up_lower
+        is_openai = "api.openai.com" in up_lower
+        api_kind = "anthropic-messages" if is_anthropic else "openai-completions"
+        base_url = proxy_url if is_anthropic else f"{proxy_url}/v1"
+        if is_anthropic and env.get("ANTHROPIC_API_KEY"):
+            api_key = "$ANTHROPIC_API_KEY"
+        elif is_openai and env.get("OPENAI_API_KEY"):
+            api_key = "$OPENAI_API_KEY"
+        else:
+            api_key = "bench-proxy"
+        agent_dir = (temp_dir or Path(tempfile.mkdtemp(prefix="entropy-bench-omp-"))) / "omp-agent"
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        omp_model: dict[str, Any] = {"id": model}
+        if context_window:
+            omp_model["contextWindow"] = context_window
+        (agent_dir / "models.json").write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "bench": {
+                            "baseUrl": base_url,
+                            "api": api_kind,
+                            "apiKey": api_key,
+                            "models": [omp_model],
+                        }
+                    }
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        env["PI_CODING_AGENT_DIR"] = str(agent_dir)
+        omp_tools = (
+            "read,edit,write,bash,grep,glob,lsp"
+            if (writable and enable_lsp)
+            else ("read,edit,write,bash,grep,glob" if writable else "read,grep,glob")
+        )
+        cmd = [
+            omp_bin,
+            "--no-session",
+            "--tools",
+            omp_tools,
+            "--offline",
+            "--no-extensions",
+            "--no-skills",
+            "--no-rules",
+            "--no-title",
+            "--auto-approve",
+            "--model",
+            f"bench/{model}",
+            "-p",
+            prompt,
+        ]
+        if not enable_lsp:
+            cmd.insert(cmd.index("--tools"), "--no-tools")
+            cmd.insert(cmd.index("--no-title"), "--no-lsp")
+        return cmd, env
+
+    raise ValueError(f"Unknown harness `{harness}` (expected: entropy, claude, codex, opencode, pi, omp)")
 
 
 def run_one(
@@ -876,6 +1284,9 @@ def run_one(
     scen_meta = SCENARIOS[scenario]
     prompt = str(scen_meta["prompt"])
     writable = bool(scen_meta.get("writable", False))
+    enable_lsp = bool(scen_meta.get("enable_lsp", False))
+    min_max_steps = scen_meta.get("min_max_steps")
+    effective_max_steps = max(max_steps, int(min_max_steps)) if min_max_steps else max_steps
     ctx_override = scen_meta.get("context_window_override")
     effective_ctx = (
         min(context_window, int(ctx_override))
@@ -897,10 +1308,24 @@ def run_one(
     try:
         with tempfile.TemporaryDirectory(prefix=f"entropy-bench-{harness}-") as tmp:
             tmp_path = Path(tmp)
-            work_repo = (
-                prepare_s4_workspace(repo, tmp_path)
-                if scenario == "S4-multi-turn-fix"
-                else repo
+            if scenario == "S4-multi-turn-fix":
+                work_repo = prepare_s4_workspace(repo, tmp_path)
+            elif scenario == "S6-lsp-refactor":
+                work_repo = prepare_s6_workspace(tmp_path)
+            elif is_capability_scenario(scenario):
+                work_repo = prepare_capability_workspace(scenario, tmp_path)
+            else:
+                work_repo = repo
+            s6_target_dir = (tmp_path / "s6-target").resolve()
+            cap_target_dir = (tmp_path / "cap-target").resolve()
+            effective_target_dir = (
+                s6_target_dir
+                if scenario == "S6-lsp-refactor"
+                else (
+                    cap_target_dir
+                    if is_capability_scenario(scenario)
+                    else (cargo_target_dir if writable else None)
+                )
             )
             cmd, env = build_harness_command(
                 harness,
@@ -910,11 +1335,12 @@ def run_one(
                 model,
                 work_repo,
                 entropy_bin,
-                max_steps,
+                effective_max_steps,
                 temp_dir=tmp_path,
                 writable=writable,
                 context_window=effective_ctx,
-                cargo_target_dir=cargo_target_dir if writable else None,
+                cargo_target_dir=effective_target_dir,
+                enable_lsp=enable_lsp,
             )
             try:
                 proc = subprocess.run(
@@ -945,7 +1371,7 @@ def run_one(
                 elapsed_s = time.monotonic() - t0
                 exit_code = 124
                 verify_note = f"timeout ({timeout_s}s)"
-                if scenario in ("S4-multi-turn-fix", "S5-compaction-retention"):
+                if scenario in ("S4-multi-turn-fix", "S5-compaction-retention", "S6-lsp-refactor") or is_capability_scenario(scenario):
                     verified = False
                 out_txt_dir = out_dir / "outputs"
                 out_txt_dir.mkdir(parents=True, exist_ok=True)
@@ -962,6 +1388,10 @@ def run_one(
                 verified, verify_note = verify_s4_workspace(work_repo, cargo_target_dir)
             elif scenario == "S5-compaction-retention" and not mock and exit_code != 124:
                 verified, verify_note = verify_s5_output(harness, stdout_text)
+            elif scenario == "S6-lsp-refactor" and not mock and exit_code != 124:
+                verified, verify_note = verify_s6_workspace(work_repo, s6_target_dir)
+            elif is_capability_scenario(scenario) and not mock and exit_code != 124:
+                verified, verify_note = verify_capability_workspace(scenario, work_repo, cap_target_dir)
     finally:
         server.shutdown()
         server.server_close()
@@ -1030,12 +1460,18 @@ def main() -> int:
     parser.add_argument(
         "--harnesses",
         default="entropy",
-        help="Comma-separated harnesses to run: entropy,claude,codex,opencode,pi",
+        help="Comma-separated harnesses to run: entropy,claude,codex,opencode,pi,omp",
+    )
+    parser.add_argument(
+        "--suite",
+        choices=["core", "capability", "all"],
+        default="core",
+        help="Scenario suite to run when --scenarios is omitted (core=S1-S6, capability=C1-C5, all=both)",
     )
     parser.add_argument(
         "--scenarios",
-        default=",".join(SCENARIOS.keys()),
-        help=f"Comma-separated scenarios ({', '.join(SCENARIOS.keys())})",
+        default=None,
+        help=f"Comma-separated scenarios ({', '.join(SCENARIOS.keys())}); overrides --suite",
     )
     parser.add_argument("--upstream", default="http://127.0.0.1:8080/v1", help="Upstream model API URL")
     parser.add_argument("--model", required=True, help="Model ID to pass to harnesses")
@@ -1097,7 +1533,7 @@ def main() -> int:
     )
 
     harnesses = [h.strip() for h in args.harnesses.split(",") if h.strip()]
-    scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
+    scenarios = select_suite_scenarios(args.suite, args.scenarios)
     for s in scenarios:
         if s not in SCENARIOS:
             parser.error(f"Unknown scenario `{s}`. Valid: {', '.join(SCENARIOS.keys())}")

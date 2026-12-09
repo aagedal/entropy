@@ -2809,8 +2809,12 @@ fn list_dir(resolver: &PathResolver, dir: &Path, byte_budget: usize) -> Result<S
         .collect();
     entries.sort();
     let total = entries.len();
+    let has_outlineable = entries.iter().any(|entry| {
+        entry.ends_with('/') || super::outline::supports_outline(Path::new(entry))
+    });
+    let dir_shown = resolver.show(dir);
     let cap = byte_budget.max(512);
-    let mut out = format!("{}/ ({total} entries)\n", resolver.show(dir));
+    let mut out = format!("{dir_shown}/ ({total} entries)\n");
     let mut shown_count = 0usize;
     for entry in entries.into_iter().take(MAX_LISTED) {
         let line_len = entry.len() + 1;
@@ -2823,6 +2827,11 @@ fn list_dir(resolver: &PathResolver, dir: &Path, byte_budget: usize) -> Result<S
     }
     if total > shown_count {
         out.push_str(&format!("({} more not shown)\n", total - shown_count));
+    }
+    if has_outlineable && out.len() + 120 <= cap {
+        out.push_str(&format!(
+            "[Tip: use read(path={dir_shown:?}, outline=true) for a recursive module/symbol overview.]\n"
+        ));
     }
     Ok(out)
 }

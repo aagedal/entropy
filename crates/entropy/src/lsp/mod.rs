@@ -184,9 +184,12 @@ struct LspShared {
     pending: std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
     diagnostics: std::sync::Mutex<HashMap<String, DiagnosticEntry>>,
     diag_notify: Notify,
+    progress_notify: Notify,
     dead_notify: Notify,
     alive: AtomicBool,
     killed: AtomicBool,
+    spawned_at: std::time::Instant,
+    active_progress: std::sync::Mutex<HashSet<String>>,
     child: std::sync::Mutex<Option<Child>>,
     #[cfg(unix)]
     child_pid: Option<u32>,
@@ -260,6 +263,7 @@ fn mark_client_dead(shared: &LspShared, reason: &str) {
     }
     shared.dead_notify.notify_waiters();
     shared.diag_notify.notify_waiters();
+    shared.progress_notify.notify_waiters();
 }
 
 impl LspClient {
@@ -296,9 +300,12 @@ impl LspClient {
             pending: std::sync::Mutex::new(HashMap::new()),
             diagnostics: std::sync::Mutex::new(HashMap::new()),
             diag_notify: Notify::new(),
+            progress_notify: Notify::new(),
             dead_notify: Notify::new(),
             alive: AtomicBool::new(true),
             killed: AtomicBool::new(false),
+            spawned_at: std::time::Instant::now(),
+            active_progress: std::sync::Mutex::new(HashSet::new()),
             child: std::sync::Mutex::new(Some(child)),
             #[cfg(unix)]
             child_pid,
@@ -493,6 +500,34 @@ impl LspClient {
                         );
                     }
                     reader_shared.diag_notify.notify_waiters();
+                } else if msg["method"].as_str() == Some("$/progress")
+                    && let Some(params) = msg.get("params")
+                {
+                    let token_key = params
+                        .get("token")
+                        .map(|t| t.as_str().map(str::to_string).unwrap_or_else(|| t.to_string()));
+                    let kind = params.pointer("/value/kind").and_then(Value::as_str);
+                    if let (Some(key), Some(kind)) = (token_key, kind) {
+                        let mut active = reader_shared
+                            .active_progress
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match kind {
+                            "begin" => {
+                                active.insert(key);
+                            }
+                            "end" => {
+                                active.remove(&key);
+                                drop(active);
+                                reader_shared.progress_notify.notify_waiters();
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if msg["method"].as_str() == Some("experimental/serverStatus")
+                    && msg.pointer("/params/quiescent").and_then(Value::as_bool) == Some(true)
+                {
+                    reader_shared.progress_notify.notify_waiters();
                 }
             }
         });
@@ -521,6 +556,9 @@ impl LspClient {
             "rootUri": root_uri,
             "workspaceFolders": [{ "uri": root_uri, "name": name }],
             "capabilities": {
+                "window": {
+                    "workDoneProgress": true
+                },
                 "workspace": {
                     "workspaceEdit": {
                         "documentChanges": true
@@ -858,6 +896,48 @@ impl LspClient {
             }
         }
     }
+
+    fn has_active_progress(&self) -> bool {
+        !self
+            .shared
+            .active_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    async fn wait_for_progress_or_delay(
+        &self,
+        delay: Duration,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let prog = self.shared.progress_notify.notified();
+        let diag = self.shared.diag_notify.notified();
+        tokio::pin!(prog);
+        tokio::pin!(diag);
+        prog.as_mut().enable();
+        diag.as_mut().enable();
+        if *cancel.borrow() {
+            return Err("cancelled".into());
+        }
+        tokio::select! {
+            _ = &mut prog => Ok(()),
+            _ = &mut diag => Ok(()),
+            _ = tokio::time::sleep(delay) => Ok(()),
+            _ = wait_cancelled(cancel) => Err("cancelled".into()),
+        }
+    }
+}
+
+fn is_cold_start_retryable_rename_err(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no references found")
+        || lower.contains("content modified")
+        || lower.contains("not yet ready")
+        || lower.contains("still indexing")
+        || lower.contains("still loading")
+        || lower.contains("workspace is loading")
+        || lower.contains("indexing")
 }
 
 const LSP_UNAVAILABLE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
@@ -1391,6 +1471,10 @@ impl LspManager {
 
     /// Requests a semantic symbol rename (`textDocument/rename`) at 1-based `(line, col)` in `path`.
     ///
+    /// When the language server was just spawned and is still indexing the workspace (e.g.
+    /// `rust-analyzer` running initial `cargo metadata` / crate loading), transparently waits and
+    /// retries on transient cold-start errors until indexing completes.
+    ///
     /// Returns `Ok(Some(edit))` when the language server produced a non-empty [`LspWorkspaceEdit`],
     /// `Ok(None)` when the server returned `null` or zero edits, or `Err(msg)` on server/protocol errors.
     pub async fn rename(
@@ -1414,20 +1498,54 @@ impl LspManager {
             },
             "newName": new_name,
         });
-        let resp = tokio::select! {
-            r = client.request("textDocument/rename", params, DEFAULT_LSP_EDIT_TIMEOUT) => {
-                r.map_err(|e| e.to_string())?
+
+        let retry_deadline = std::time::Instant::now() + Duration::from_secs(8);
+        let cold_start_window = Duration::from_secs(12);
+
+        loop {
+            let res = tokio::select! {
+                r = client.request("textDocument/rename", params.clone(), DEFAULT_LSP_EDIT_TIMEOUT) => r,
+                _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
+            };
+            let in_cold_start = client.shared.spawned_at.elapsed() < cold_start_window
+                || client.has_active_progress();
+            match res {
+                Ok(resp) => {
+                    if !resp.is_null() {
+                        let edit = parse_workspace_edit(&resp)?;
+                        if !edit.is_empty() {
+                            return Ok(Some(edit));
+                        }
+                    }
+                    // On cold start while indexing is still active, a `null`/empty rename can occur
+                    // transiently before the server finishes loading the workspace graph.
+                    if in_cold_start
+                        && client.has_active_progress()
+                        && std::time::Instant::now() < retry_deadline
+                        && client.is_alive()
+                    {
+                        client
+                            .wait_for_progress_or_delay(Duration::from_millis(350), &mut cancel)
+                            .await?;
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if in_cold_start
+                        && is_cold_start_retryable_rename_err(&msg)
+                        && std::time::Instant::now() < retry_deadline
+                        && client.is_alive()
+                    {
+                        client
+                            .wait_for_progress_or_delay(Duration::from_millis(350), &mut cancel)
+                            .await?;
+                        continue;
+                    }
+                    return Err(msg);
+                }
             }
-            _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
-        };
-        if resp.is_null() {
-            return Ok(None);
-        }
-        let edit = parse_workspace_edit(&resp)?;
-        if edit.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(edit))
         }
     }
 
@@ -1831,7 +1949,17 @@ pub fn resolve_symbol_position(
         if l == 0 || l > total {
             return Err(format!("line {l} is out of range (file has {total} lines)"));
         }
-        return Ok((l, c.max(1)));
+        let c = c.max(1);
+        // When `symbol` is also provided, verify that the caller's hand-counted `col` actually
+        // lands on `symbol`; if not (e.g. off-by-N column guess), fall through to exact `symbol`
+        // lookup on `line` (and nearby lines) so models never fail on column counting.
+        if let Some(needle) = sym {
+            if col_lands_on_symbol(lines[(l - 1) as usize], c, needle) {
+                return Ok((l, c));
+            }
+        } else {
+            return Ok((l, c));
+        }
     }
 
     if let Some(needle) = sym {
@@ -1891,6 +2019,37 @@ pub fn resolve_symbol_position(
 
 fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn col_lands_on_symbol(line_text: &str, col_1based: u32, symbol: &str) -> bool {
+    let target_u16 = col_1based.saturating_sub(1) as usize;
+    let mut u16_pos = 0usize;
+    let mut target_byte = None;
+    for (byte_idx, ch) in line_text.char_indices() {
+        if u16_pos == target_u16 {
+            target_byte = Some(byte_idx);
+            break;
+        }
+        u16_pos += ch.len_utf16();
+        if u16_pos > target_u16 {
+            target_byte = Some(byte_idx);
+            break;
+        }
+    }
+    let Some(byte_idx) = target_byte else {
+        return false;
+    };
+    let mut start = 0usize;
+    while let Some(rel) = line_text[start..].find(symbol) {
+        let abs = start + rel;
+        let end = abs + symbol.len();
+        if byte_idx >= abs && byte_idx < end {
+            return true;
+        }
+        let step = line_text[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
+    }
+    false
 }
 
 fn find_symbol_utf16_col(line_text: &str, symbol: &str) -> Option<u32> {

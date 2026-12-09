@@ -769,6 +769,184 @@ class ContextBenchTests(unittest.TestCase):
         self.assertIn("## Baseline Comparison (Recomputed Under Identical Weights)", md)
         self.assertIn("**PROMOTE**", md)
 
+    def test_build_omp_harness_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cmd, env = run_bench.build_harness_command(
+                harness="omp",
+                prompt="Fix bug",
+                proxy_url="http://127.0.0.1:9999",
+                upstream="http://127.0.0.1:8080/v1",
+                model="qwen4-35b-a3b",
+                repo=tmp_path,
+                entropy_bin="entropy",
+                max_steps=25,
+                temp_dir=tmp_path,
+                writable=True,
+                context_window=65536,
+            )
+            self.assertIn("--no-session", cmd)
+            self.assertIn("read,edit,write,bash,grep,glob", cmd)
+            self.assertIn("bench/qwen4-35b-a3b", cmd)
+            agent_dir = Path(env["PI_CODING_AGENT_DIR"])
+            models_cfg = json.loads((agent_dir / "models.json").read_text(encoding="utf-8"))
+            bench = models_cfg["providers"]["bench"]
+            self.assertEqual(bench["baseUrl"], "http://127.0.0.1:9999/v1")
+            self.assertEqual(bench["models"][0]["contextWindow"], 65536)
+
+    def test_summarize_trace_skips_zero_tool_warmup_probes_and_baseline_filters_scenarios(self) -> None:
+        records = [
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 39, "completion_tokens": 12, "cached_tokens": 0, "tool_count": 0, "tools_chars": 0, "system_chars": 0, "latency_ms": 120},
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 3640, "completion_tokens": 90, "cached_tokens": 0, "tool_count": 3, "tools_chars": 3298, "system_chars": 9811, "latency_ms": 900},
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 9200, "completion_tokens": 140, "cached_tokens": 3600, "tool_count": 3, "tools_chars": 3298, "system_chars": 9811, "latency_ms": 1100},
+        ]
+        summary = run_bench.summarize_trace(records, harness="omp", scenario="S1-cold-question")
+        self.assertEqual(summary["step0_prompt_tokens"], 3640)
+        self.assertEqual(summary["tool_count"], 3)
+        self.assertEqual(summary["tools_chars"], 3298)
+        self.assertEqual(summary["system_chars"], 9811)
+        self.assertEqual(summary["cumulative_prompt_tokens"], 39 + 3640 + 9200)
+
+        # Subset baseline comparison compares S4 against S4 only, ignoring S1 baseline rows.
+        base_rows = [
+            {"harness": "entropy", "scenario": "S1-cold-question", "steps": 3, "exit_code": 0, "cumulative_prompt_tokens": 10000, "cumulative_completion_tokens": 200},
+            {"harness": "entropy", "scenario": "S4-multi-turn-fix", "steps": 8, "exit_code": 0, "verified": False, "cumulative_prompt_tokens": 100000, "cumulative_completion_tokens": 2000},
+        ]
+        chal_rows = [
+            {"harness": "entropy", "scenario": "S4-multi-turn-fix", "steps": 7, "exit_code": 0, "verified": True, "cumulative_prompt_tokens": 90000, "cumulative_completion_tokens": 1500},
+        ]
+        cmp = run_bench.compare_against_baseline(chal_rows, base_rows)
+        self.assertEqual(cmp["baseline"]["trials"], 1)
+        self.assertEqual(cmp["baseline"]["passed"], 0)
+        self.assertEqual(cmp["challenger"]["passed"], 1)
+        self.assertEqual(cmp["verdict"], "promote")
+
+    def test_s6_lsp_refactor_workspace_commands_and_verifier(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws = run_bench.prepare_s6_workspace(tmp_path)
+            target = tmp_path / "s6-target"
+
+            # Unmodified workspace compiles & passes cargo test, but fails S6 semantic verification.
+            ok_before, note_before = run_bench.verify_s6_workspace(ws, target)
+            self.assertFalse(ok_before, note_before)
+            self.assertIn("SlotEntry", note_before)
+
+            # LSP commands include `--trust-workspace` for entropy and `lsp` tool for omp.
+            ent_cmd, _ = run_bench.build_harness_command(
+                harness="entropy",
+                prompt="Refactor",
+                proxy_url="http://127.0.0.1:9999",
+                upstream="http://127.0.0.1:8080/v1",
+                model="qwen4-35b-a3b",
+                repo=ws,
+                entropy_bin="entropy",
+                max_steps=25,
+                temp_dir=tmp_path,
+                writable=True,
+                enable_lsp=True,
+            )
+            self.assertIn("--trust-workspace", ent_cmd)
+            omp_cmd, _ = run_bench.build_harness_command(
+                harness="omp",
+                prompt="Refactor",
+                proxy_url="http://127.0.0.1:9999",
+                upstream="http://127.0.0.1:8080/v1",
+                model="qwen4-35b-a3b",
+                repo=ws,
+                entropy_bin="entropy",
+                max_steps=25,
+                temp_dir=tmp_path,
+                writable=True,
+                enable_lsp=True,
+            )
+            self.assertNotIn("--no-lsp", omp_cmd)
+            self.assertNotIn("--no-tools", omp_cmd)
+            self.assertIn("read,edit,write,bash,grep,glob,lsp", omp_cmd)
+
+            # Applying the exact semantic refactor (preserving LegacyPolicy & BUDGET_METRIC_NAME) passes.
+            for rs_file in (ws / "src").glob("*.rs"):
+                text = rs_file.read_text(encoding="utf-8")
+                text = text.replace("SlotEntry", "CacheSlot")
+                if rs_file.name == "budget.rs":
+                    text = text.replace("pub fn compute_budget(&self, used: u64) -> u64 {\n        self.limit", "pub fn calculate_allowance(&self, used: u64) -> u64 {\n        self.limit", 1)
+                else:
+                    text = text.replace("budget.compute_budget(", "budget.calculate_allowance(")
+                rs_file.write_text(text, encoding="utf-8")
+
+            ok_after, note_after = run_bench.verify_s6_workspace(ws, target)
+            self.assertTrue(ok_after, note_after)
+
+    def test_summarize_trace_prefers_tool_bearing_step0_over_title_gen_call(self) -> None:
+        records = [
+            # e.g. opencode title generation call: system_chars > 0, tool_count == 0
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 580, "completion_tokens": 18, "cached_tokens": 0, "tool_count": 0, "tools_chars": 0, "system_chars": 1600, "latency_ms": 200},
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 5800, "completion_tokens": 90, "cached_tokens": 0, "tool_count": 12, "tools_chars": 21000, "system_chars": 7200, "latency_ms": 900},
+            {"model": "qwen4-35b-a3b", "prompt_tokens": 8200, "completion_tokens": 110, "cached_tokens": 5700, "tool_count": 12, "tools_chars": 21000, "system_chars": 7200, "latency_ms": 800},
+        ]
+        summary = run_bench.summarize_trace(records, harness="opencode", scenario="S1-cold-question")
+        self.assertEqual(summary["step0_prompt_tokens"], 5800)
+        self.assertEqual(summary["tool_count"], 12)
+        self.assertEqual(summary["cumulative_prompt_tokens"], 580 + 5800 + 8200)
+
+    def test_capability_suite_selection_preparation_and_unmodified_graders(self) -> None:
+        self.assertEqual(run_bench.select_suite_scenarios("core"), run_bench.CORE_SCENARIOS)
+        cap_with_swift = None
+        with patch.object(run_bench.shutil, "which", return_value="/usr/bin/swift"):
+            cap_with_swift = run_bench.select_suite_scenarios("capability")
+        self.assertIn("C5-swift-swiftui", cap_with_swift)
+        self.assertEqual(len(cap_with_swift), 5)
+
+        with patch.object(run_bench.shutil, "which", return_value=None):
+            cap_no_swift = run_bench.select_suite_scenarios("capability")
+        self.assertNotIn("C5-swift-swiftui", cap_no_swift)
+        self.assertEqual(
+            cap_no_swift,
+            [
+                "C1-rust-bug-hunt",
+                "C2-python-dag-feature",
+                "C3-ts-api-refactor",
+                "C4-rust-wal-compaction",
+            ],
+        )
+        self.assertEqual(
+            run_bench.select_suite_scenarios("core", "C2-python-dag-feature,C3-ts-api-refactor"),
+            ["C2-python-dag-feature", "C3-ts-api-refactor"],
+        )
+
+        # Every capability scenario prepares cleanly and fails its hidden grader unmodified
+        # (except C5 which skips cleanly when swift is not installed).
+        for scen in (
+            "C1-rust-bug-hunt",
+            "C2-python-dag-feature",
+            "C3-ts-api-refactor",
+            "C4-rust-wal-compaction",
+            "C5-swift-swiftui",
+        ):
+            self.assertTrue(run_bench.is_capability_scenario(scen))
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                ws = run_bench.prepare_capability_workspace(scen, tmp_path)
+                self.assertTrue(ws.is_dir())
+                ok, note = run_bench.verify_capability_workspace(scen, ws, tmp_path / "target")
+                if scen == "C5-swift-swiftui" and run_bench.shutil.which("swift") is None:
+                    self.assertIsNone(ok)
+                    self.assertTrue(note.startswith("skipped"), note)
+                else:
+                    self.assertIs(ok, False, f"{scen} should fail unmodified: {note}")
+
+        # Report renders SKIP cleanly for skipped capability rows.
+        skip_row = run_bench.summarize_trace(
+            [{"model": "qwen4-35b-a3b", "prompt_tokens": 1200, "completion_tokens": 40, "tool_count": 5, "tools_chars": 2000, "system_chars": 800}],
+            harness="entropy",
+            scenario="C5-swift-swiftui",
+            verified=None,
+            verify_note="skipped (swift toolchain not installed on this host)",
+            elapsed_s=1.0,
+        )
+        md = run_bench.render_markdown_report([skip_row])
+        self.assertIn("SKIP (swift toolchain not installed on this host)", md)
+
 
 if __name__ == "__main__":
     unittest.main()

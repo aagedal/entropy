@@ -473,11 +473,11 @@ pub fn build(cfg: &PromptConfig) -> String {
 
     match (cfg.edits, cfg.subagents) {
         (true, true) => prompt.push_str(
-            "Batch same-file edits in one `edit` (`edits` array); for broad codebase surveys use `read(outline: true)` on directories or `grep` first, and delegate deep multi-file reading to `subagent` so raw reads stay out of main context.\n",
+            "Batch same-file edits in one `edit` (`edits` array); use `grep` for targeted lookups, `read(outline: true)` on directories for broad codebase surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
         ),
         (true, false) => prompt.push_str("Batch same-file edits in one `edit` (`edits` array).\n"),
         (false, true) => prompt.push_str(
-            "For broad codebase surveys use `read(outline: true)` on directories or `grep` first; delegate deep multi-file reading to `subagent` so raw reads stay out of main context.\n",
+            "Use `grep` for targeted lookups, `read(outline: true)` on directories for broad codebase surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
         ),
         (false, false) => {}
     }
