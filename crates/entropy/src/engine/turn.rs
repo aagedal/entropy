@@ -196,6 +196,8 @@ pub async fn run_turn(
     let mut malformed_tool_nudges: usize = 0;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
     let mut stop_hook_retries: usize = 0;
+    let mut soft_step_nudged = false;
+    let mut final_step_nudged = false;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
     struct TurnMetricsGuard {
         chat_id: String,
@@ -1017,6 +1019,7 @@ pub async fn run_turn(
                 {
                     effective_max_steps = effective_max_steps.saturating_add(1);
                     follow_up_extensions += 1;
+                    final_step_nudged = false;
                 }
                 continue;
             }
@@ -1225,6 +1228,7 @@ pub async fn run_turn(
                 if next_step >= effective_max_steps {
                     effective_max_steps = effective_max_steps.saturating_add(1);
                     follow_up_extensions += 1;
+                    final_step_nudged = false;
                 }
                 continue;
             }
@@ -1291,6 +1295,7 @@ pub async fn run_turn(
                     if next_step >= effective_max_steps {
                         effective_max_steps = effective_max_steps.saturating_add(1);
                         follow_up_extensions += 1;
+                        final_step_nudged = false;
                     }
                     continue;
                 }
@@ -1451,7 +1456,7 @@ pub async fn run_turn(
                     });
                     let results = join_all(futs).await;
                     let mut batch_msgs = Vec::with_capacity(slice.len());
-                    for (call, mut result) in slice.iter().zip(results) {
+                    for (offset, (call, mut result)) in slice.iter().zip(results).enumerate() {
                         if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
                             crate::attachments::append_tool_result_note(
                                 &mut result,
@@ -1460,6 +1465,23 @@ pub async fn run_turn(
                             sink.emit(HarnessEvent::Notice {
                                 chat: chat.id.clone(),
                                 text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
+                            });
+                        }
+                        if run_end == total_calls
+                            && offset + 1 == slice.len()
+                            && !*stopped.borrow()
+                            && pending_steers.is_empty()
+                            && let Some((note, notice)) = main_step_budget_note(
+                                step,
+                                effective_max_steps,
+                                &mut soft_step_nudged,
+                                &mut final_step_nudged,
+                            )
+                        {
+                            crate::attachments::append_tool_result_note(&mut result, &note);
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: notice,
                             });
                         }
                         batch_msgs.push(crate::attachments::build_tool_message(&call.id, &result));
@@ -1559,7 +1581,7 @@ pub async fn run_turn(
                     });
                     let results = join_all(futs).await;
                     let mut batch_msgs = Vec::with_capacity(slice.len());
-                    for (call, mut result) in slice.iter().zip(results) {
+                    for (offset, (call, mut result)) in slice.iter().zip(results).enumerate() {
                         if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
                             crate::attachments::append_tool_result_note(
                                 &mut result,
@@ -1568,6 +1590,23 @@ pub async fn run_turn(
                             sink.emit(HarnessEvent::Notice {
                                 chat: chat.id.clone(),
                                 text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
+                            });
+                        }
+                        if run_end == total_calls
+                            && offset + 1 == slice.len()
+                            && !*stopped.borrow()
+                            && pending_steers.is_empty()
+                            && let Some((note, notice)) = main_step_budget_note(
+                                step,
+                                effective_max_steps,
+                                &mut soft_step_nudged,
+                                &mut final_step_nudged,
+                            )
+                        {
+                            crate::attachments::append_tool_result_note(&mut result, &note);
+                            sink.emit(HarnessEvent::Notice {
+                                chat: chat.id.clone(),
+                                text: notice,
                             });
                         }
                         batch_msgs.push(crate::attachments::build_tool_message(&call.id, &result));
@@ -1821,6 +1860,23 @@ pub async fn run_turn(
                 });
             }
 
+            if idx + 1 == total_calls
+                && !*stopped.borrow()
+                && pending_steers.is_empty()
+                && let Some((note, notice)) = main_step_budget_note(
+                    step,
+                    effective_max_steps,
+                    &mut soft_step_nudged,
+                    &mut final_step_nudged,
+                )
+            {
+                crate::attachments::append_tool_result_note(&mut result, &note);
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: notice,
+                });
+            }
+
             append_and_save(
                 sessions,
                 sink.as_ref(),
@@ -1894,6 +1950,53 @@ pub async fn run_turn(
         "The agent took {} steps without finishing; send a message to let it continue.",
         effective_max_steps
     )
+}
+
+/// Computes an optional one-shot step-budget wrap-up note appended to the trailing tool result
+/// of a step so earlier messages remain byte-for-byte stable for KV-cache prefix reuse while
+/// steering the model to converge cleanly before hitting `effective_max_steps`.
+///
+/// - **Soft wrap-up warning** (`effective_max_steps >= 6`, when remaining steps reach
+///   `(effective_max_steps / 6).clamp(2, 5)`): tells the model to stop adding extra tests or
+///   refactors, finish any open fix, verify once, and summarize.
+/// - **Final-step warning** (`effective_max_steps >= 4`, when `remaining == 1`): tells the model
+///   the next step is its last so it should return a concise status summary (what is done,
+///   verification status, and what remains) without calling more tools, letting the user choose
+///   whether to continue.
+pub(super) fn main_step_budget_note(
+    step: usize,
+    effective_max_steps: usize,
+    soft_nudged: &mut bool,
+    final_nudged: &mut bool,
+) -> Option<(String, String)> {
+    let completed_steps = step.saturating_add(1);
+    let remaining = effective_max_steps.saturating_sub(completed_steps);
+    if remaining == 0 {
+        return None;
+    }
+    if remaining == 1 && effective_max_steps >= 4 && !*final_nudged {
+        *final_nudged = true;
+        *soft_nudged = true;
+        let note = format!(
+            "\n\n[Step budget: final step ({completed_steps}/{effective_max_steps} used, 1 step remaining) — do NOT call more tools; return a concise summary of what is completed, verification results, and any remaining work so the user can choose whether to continue.]"
+        );
+        let notice = format!(
+            "Step budget: final step ({completed_steps}/{effective_max_steps}) — asking model to summarize so you can choose whether to continue."
+        );
+        return Some((note, notice));
+    }
+    let soft_threshold = (effective_max_steps / 6).clamp(2, 5);
+    if effective_max_steps >= 6 && remaining <= soft_threshold && !*soft_nudged {
+        *soft_nudged = true;
+        let note = format!(
+            "\n\n[Step budget: step {completed_steps}/{effective_max_steps} ({remaining} steps remaining) — wrap up soon: stop adding extra tests or refactors, finish any remaining fix, run final verification once, and summarize.]"
+        );
+        let notice = format!(
+            "Step budget: {remaining} steps remaining ({completed_steps}/{effective_max_steps}); nudged model to wrap up."
+        );
+        return Some((note, notice));
+    }
+    None
 }
 
 fn ensure_unique_call_ids_in_chat(chat: &Chat, calls: &mut [ToolCall]) {

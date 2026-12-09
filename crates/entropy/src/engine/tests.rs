@@ -2682,3 +2682,123 @@ fn doom_loop_guard_detects_two_and_three_step_ping_pong_cycles_without_false_pos
         assert!(guard_ok.record("edit", &format!(r#"{{"path":"{path}"}}"#), "ok").is_none());
     }
 }
+
+#[test]
+fn main_step_budget_note_fires_soft_and_final_warnings_once_at_thresholds() {
+    // Default 60-step cap: soft nudge at step 54 (55/60, 5 remaining), final nudge at step 58 (59/60, 1 remaining).
+    let (mut soft, mut final_n) = (false, false);
+    for step in 0..54 {
+        assert!(
+            super::turn::main_step_budget_note(step, 60, &mut soft, &mut final_n).is_none(),
+            "unexpected early nudge at step {step}"
+        );
+    }
+    let (soft_note, soft_notice) = super::turn::main_step_budget_note(54, 60, &mut soft, &mut final_n)
+        .expect("expected soft wrap-up nudge at 55/60");
+    assert!(soft_note.contains("5 steps remaining"), "{soft_note}");
+    assert!(soft_notice.contains("5 steps remaining"), "{soft_notice}");
+    assert!(soft && !final_n);
+
+    // Intermediate steps 55..57 stay quiet (no spam).
+    for step in 55..58 {
+        assert!(
+            super::turn::main_step_budget_note(step, 60, &mut soft, &mut final_n).is_none(),
+            "unexpected repeat nudge at step {step}"
+        );
+    }
+    let (final_note, final_notice) = super::turn::main_step_budget_note(58, 60, &mut soft, &mut final_n)
+        .expect("expected final-step nudge at 59/60");
+    assert!(final_note.contains("1 step remaining") && final_note.contains("do NOT call more tools"), "{final_note}");
+    assert!(final_notice.contains("final step"), "{final_notice}");
+    assert!(final_n);
+
+    // Step 59 (60/60, 0 remaining) returns None.
+    assert!(super::turn::main_step_budget_note(59, 60, &mut soft, &mut final_n).is_none());
+
+    // Small cap (max_steps = 3) emits no premature nudge.
+    let (mut s3, mut f3) = (false, false);
+    for step in 0..3 {
+        assert!(super::turn::main_step_budget_note(step, 3, &mut s3, &mut f3).is_none());
+    }
+}
+
+#[tokio::test]
+async fn main_turn_injects_soft_and_final_step_budget_nudges_and_finishes_cleanly() {
+    let dir = std::env::temp_dir().join(format!("entropy-step-nudge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "hello world\n").unwrap();
+
+    // 5 tool-calling steps (steps 0..4) followed by a clean final summary on step 5 (max_steps = 6).
+    let mut replies = Vec::new();
+    for i in 0..5 {
+        replies.push(format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"r{i}\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{\\\"path\\\":\\\"note.txt\\\"}}\"}}}}]}}}}]}}\n\ndata: [DONE]\n\n"
+        ));
+    }
+    replies.push(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Completed summary before cap.\"}}]}\n\ndata: [DONE]\n\n"
+            .to_string(),
+    );
+    let url = spawn_engine_mock_sse(replies).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "inspect note.txt"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let cfg = TurnConfig {
+        store: store.clone(),
+        endpoint: ModelEndpoint::new(url, "", "local", 65_536),
+        system_prompt: "sys".into(),
+        workspace: ws,
+        approvals: ApprovalPolicy::Never,
+        approval_rules: ApprovalRules::default(),
+        non_interactive: false,
+        subagents: None,
+        extra_tools: Vec::new(),
+        hooks: None,
+        compaction: crate::config::CompactionConfig::default(),
+        max_steps: 6,
+    };
+
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .expect("turn should complete cleanly on step 6 after final-step nudge");
+    sessions.end_turn(&chat.id);
+
+    let tool_contents: Vec<&str> = chat
+        .messages
+        .iter()
+        .filter(|m| m["role"].as_str() == Some("tool"))
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(tool_contents.len(), 5);
+    assert!(!tool_contents[0].contains("[Step budget:"));
+    assert!(!tool_contents[1].contains("[Step budget:"));
+    assert!(!tool_contents[2].contains("[Step budget:"));
+    assert!(
+        tool_contents[3].contains("2 steps remaining"),
+        "expected soft wrap-up note on step 4/6: {}",
+        tool_contents[3]
+    );
+    assert!(
+        tool_contents[4].contains("1 step remaining") && tool_contents[4].contains("do NOT call more tools"),
+        "expected final-step note on step 5/6: {}",
+        tool_contents[4]
+    );
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Completed summary before cap.")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
