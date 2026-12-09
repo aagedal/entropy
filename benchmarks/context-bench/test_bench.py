@@ -764,7 +764,7 @@ class ContextBenchTests(unittest.TestCase):
         md = run_bench.render_markdown_report(
             challenger_rows, token_cost_weight=0.005, baseline_comparison=cmp
         )
-        self.assertIn("## Multi-Trial Summary (Mean / Spread / Blended Score)", md)
+        self.assertIn("## Multi-Trial Summary (Min / Avg / Max & Blended Score)", md)
         self.assertIn("3/3 (100%)", md)
         self.assertIn("## Baseline Comparison (Recomputed Under Identical Weights)", md)
         self.assertIn("**PROMOTE**", md)
@@ -895,7 +895,7 @@ class ContextBenchTests(unittest.TestCase):
         with patch.object(run_bench.shutil, "which", return_value="/usr/bin/swift"):
             cap_with_swift = run_bench.select_suite_scenarios("capability")
         self.assertIn("C5-swift-swiftui", cap_with_swift)
-        self.assertEqual(len(cap_with_swift), 5)
+        self.assertEqual(len(cap_with_swift), 11)
 
         with patch.object(run_bench.shutil, "which", return_value=None):
             cap_no_swift = run_bench.select_suite_scenarios("capability")
@@ -907,6 +907,12 @@ class ContextBenchTests(unittest.TestCase):
                 "C2-python-dag-feature",
                 "C3-ts-api-refactor",
                 "C4-rust-wal-compaction",
+                "C6-python-sqlite-migrations",
+                "C7-ts-async-rate-limiter",
+                "C8-c-ringbuf-protocol",
+                "C9-rust-expr-interpreter",
+                "C10-python-http-router",
+                "C11-ts-crdt-merge",
             ],
         )
         self.assertEqual(
@@ -922,6 +928,12 @@ class ContextBenchTests(unittest.TestCase):
             "C3-ts-api-refactor",
             "C4-rust-wal-compaction",
             "C5-swift-swiftui",
+            "C6-python-sqlite-migrations",
+            "C7-ts-async-rate-limiter",
+            "C8-c-ringbuf-protocol",
+            "C9-rust-expr-interpreter",
+            "C10-python-http-router",
+            "C11-ts-crdt-merge",
         ):
             self.assertTrue(run_bench.is_capability_scenario(scen))
             with tempfile.TemporaryDirectory() as tmp:
@@ -946,6 +958,67 @@ class ContextBenchTests(unittest.TestCase):
         )
         md = run_bench.render_markdown_report([skip_row])
         self.assertIn("SKIP (swift toolchain not installed on this host)", md)
+
+    def test_min_avg_max_aggregation_and_range_whisker_charts(self) -> None:
+        rows = []
+        for trial_idx, (el, cache_n, prompt_n) in enumerate(
+            [(10.0, 8000, 10000), (14.0, 8500, 10000), (18.0, 9000, 10000)],
+            start=1,
+        ):
+            rows.append(
+                run_bench.summarize_trace(
+                    [
+                        {
+                            "model": "qwen4-35b-a3b",
+                            "prompt_tokens": prompt_n,
+                            "completion_tokens": 200,
+                            "cached_tokens": cache_n,
+                            "tool_count": 7,
+                            "tools_chars": 2400,
+                            "system_chars": 900,
+                        }
+                    ],
+                    harness="entropy",
+                    scenario="C4-rust-wal-compaction",
+                    verified=True,
+                    elapsed_s=el,
+                    trial=trial_idx,
+                )
+            )
+
+        agg = run_bench.aggregate_trials(rows)
+        self.assertEqual(len(agg), 1)
+        a = agg[0]
+        self.assertEqual(a["min_elapsed_s"], 10.0)
+        self.assertEqual(a["mean_elapsed_s"], 14.0)
+        self.assertEqual(a["max_elapsed_s"], 18.0)
+        self.assertEqual(a["min_cache_hit_pct"], 80.0)
+        self.assertEqual(a["mean_cache_hit_pct"], 85.0)
+        self.assertEqual(a["max_cache_hit_pct"], 90.0)
+        self.assertEqual(a["min_peak_prompt_tokens"], 10000)
+        self.assertEqual(a["mean_peak_prompt_tokens"], 10000.0)
+        self.assertEqual(a["max_peak_prompt_tokens"], 10000)
+
+        h_agg = run_bench.aggregate_by_harness(rows)
+        self.assertEqual(len(h_agg), 1)
+        self.assertEqual(h_agg[0]["min_cache_hit_pct"], 80.0)
+        self.assertEqual(h_agg[0]["mean_cache_hit_pct"], 85.0)
+        self.assertEqual(h_agg[0]["max_cache_hit_pct"], 90.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            md = run_bench.write_report_artifacts(out_dir, rows)
+            self.assertIn("Min / Avg / Max", md)
+            self.assertIn("80.0% / **85.0%** / 90.0%", md)
+            self.assertIn("10.0s / **14.0s** / 18.0s", md)
+            self.assertIn("Visual Range Charts", md)
+            svg = (out_dir / "REPORT.svg").read_text(encoding="utf-8")
+            self.assertIn("<svg", svg)
+            self.assertIn('class="minmax-whisker"', svg)
+            self.assertIn("85.0% (80.0%–90.0%)", svg)
+            html_doc = (out_dir / "REPORT.html").read_text(encoding="utf-8")
+            self.assertIn("<!DOCTYPE html>", html_doc)
+            self.assertIn("Per-Scenario Min / Avg / Max Table", html_doc)
 
 
 if __name__ == "__main__":

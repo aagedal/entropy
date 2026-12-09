@@ -37,6 +37,11 @@ from cap_tasks import (
     prepare_capability_workspace,
     verify_capability_workspace,
 )
+from charts import (
+    render_ascii_range_charts,
+    render_html_report,
+    render_svg_report,
+)
 from proxy import start_proxy_in_thread
 
 SCENARIOS: dict[str, dict[str, Any]] = {
@@ -716,11 +721,21 @@ def compute_blended_score(
     }
 
 
+def _stats_float(vals: list[float], digits: int = 2) -> tuple[float | None, float | None, float | None]:
+    if not vals:
+        return None, None, None
+    return (
+        round(min(vals), digits),
+        round(sum(vals) / len(vals), digits),
+        round(max(vals), digits),
+    )
+
+
 def aggregate_trials(
     rows: list[dict[str, Any]],
     token_cost_weight: float = DEFAULT_TOKEN_COST_WEIGHT,
 ) -> list[dict[str, Any]]:
-    """Groups multi-trial rows by `(scenario, harness, model, source)` with spread & blended score."""
+    """Groups multi-trial rows by `(scenario, harness, model, source)` with min/avg/max spread & blended score."""
     grouped: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
     for row in rows:
         key = (
@@ -735,7 +750,15 @@ def aggregate_trials(
     for (scenario, harness, model, source), group in grouped.items():
         score = compute_blended_score(group, token_cost_weight=token_cost_weight)
         cum_prompts = [int(r.get("cumulative_prompt_tokens", 0)) for r in group]
+        peaks = [int(r.get("peak_prompt_tokens", 0)) for r in group]
+        steps_list = [int(r.get("steps", 0)) for r in group]
         elapsed = [float(r.get("elapsed_s", 0.0)) for r in group]
+        cache_hits = [
+            float(r["cache_hit_pct"])
+            for r in group
+            if r.get("cache_hit_pct") is not None
+        ]
+        min_ch, mean_ch, max_ch = _stats_float(cache_hits, digits=1)
         summary.append(
             {
                 "scenario": scenario,
@@ -746,9 +769,18 @@ def aggregate_trials(
                 "passed": score["passed"],
                 "pass_rate": score["pass_rate"],
                 "catastrophic_failures": score["catastrophic_failures"],
+                "min_steps": min(steps_list),
+                "mean_steps": round(sum(steps_list) / len(steps_list), 1),
+                "max_steps": max(steps_list),
+                "min_peak_prompt_tokens": min(peaks),
+                "mean_peak_prompt_tokens": round(sum(peaks) / len(peaks), 1),
+                "max_peak_prompt_tokens": max(peaks),
                 "mean_cumulative_prompt_tokens": round(sum(cum_prompts) / len(cum_prompts), 1),
                 "min_cumulative_prompt_tokens": min(cum_prompts),
                 "max_cumulative_prompt_tokens": max(cum_prompts),
+                "min_cache_hit_pct": min_ch,
+                "mean_cache_hit_pct": mean_ch,
+                "max_cache_hit_pct": max_ch,
                 "mean_elapsed_s": round(sum(elapsed) / len(elapsed), 2),
                 "min_elapsed_s": round(min(elapsed), 2),
                 "max_elapsed_s": round(max(elapsed), 2),
@@ -756,6 +788,60 @@ def aggregate_trials(
             }
         )
     return summary
+
+
+def aggregate_by_harness(
+    rows: list[dict[str, Any]],
+    token_cost_weight: float = DEFAULT_TOKEN_COST_WEIGHT,
+) -> list[dict[str, Any]]:
+    """Groups all trial rows by `(harness, model, source)` across scenarios with overall min/avg/max."""
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        key = (
+            str(row.get("harness", "")),
+            str(row.get("model", "")),
+            str(row.get("source", "")),
+        )
+        grouped.setdefault(key, []).append(row)
+
+    summary: list[dict[str, Any]] = []
+    for (harness, model, source), group in grouped.items():
+        score = compute_blended_score(group, token_cost_weight=token_cost_weight)
+        cum_prompts = [int(r.get("cumulative_prompt_tokens", 0)) for r in group]
+        peaks = [int(r.get("peak_prompt_tokens", 0)) for r in group]
+        elapsed = [float(r.get("elapsed_s", 0.0)) for r in group]
+        cache_hits = [
+            float(r["cache_hit_pct"])
+            for r in group
+            if r.get("cache_hit_pct") is not None
+        ]
+        min_ch, mean_ch, max_ch = _stats_float(cache_hits, digits=1)
+        summary.append(
+            {
+                "harness": harness,
+                "model": model,
+                "source": source,
+                "scenarios": len({str(r.get("scenario", "")) for r in group}),
+                "trials": score["trials"],
+                "passed": score["passed"],
+                "pass_rate": score["pass_rate"],
+                "catastrophic_failures": score["catastrophic_failures"],
+                "min_peak_prompt_tokens": min(peaks),
+                "mean_peak_prompt_tokens": round(sum(peaks) / len(peaks), 1),
+                "max_peak_prompt_tokens": max(peaks),
+                "min_cumulative_prompt_tokens": min(cum_prompts),
+                "mean_cumulative_prompt_tokens": round(sum(cum_prompts) / len(cum_prompts), 1),
+                "max_cumulative_prompt_tokens": max(cum_prompts),
+                "min_cache_hit_pct": min_ch,
+                "mean_cache_hit_pct": mean_ch,
+                "max_cache_hit_pct": max_ch,
+                "min_elapsed_s": round(min(elapsed), 2),
+                "mean_elapsed_s": round(sum(elapsed) / len(elapsed), 2),
+                "max_elapsed_s": round(max(elapsed), 2),
+                "blended_score": score["blended_score"],
+            }
+        )
+    return sorted(summary, key=lambda x: (-float(x["blended_score"]), str(x["harness"])))
 
 
 def compare_against_baseline(
@@ -874,36 +960,71 @@ def render_markdown_report(
         lines.append("")
 
     agg = aggregate_trials(rows, token_cost_weight=token_cost_weight)
+    harness_agg = aggregate_by_harness(rows, token_cost_weight=token_cost_weight)
     if any(item["trials"] > 1 for item in agg):
-        lines.append("## Multi-Trial Summary (Mean / Spread / Blended Score)")
+        lines.append("## Multi-Trial Summary (Min / Avg / Max & Blended Score)")
         lines.append("")
         lines.append(
             f"Blended score = `pass_rate - {token_cost_weight} * (mean_total_tokens / 1M)`, "
-            "always recomputed from raw trial metrics."
+            "always recomputed from raw trial metrics. Vector range charts: [`REPORT.svg`](REPORT.svg) · [`REPORT.html`](REPORT.html)."
         )
         lines.append("")
         lines.append(
-            "| Scenario | Harness | Model | Pass | Collapses | Mean Cum. Prompt Tok (Min–Max) | Mean Elapsed (Min–Max) | Blended Score |"
+            "| Scenario | Harness | Model | Pass | Collapses | Cache Hit % (Min / Avg / Max) | Elapsed (Min / Avg / Max) | Peak Prompt Tok (Min / Avg / Max) | Cum. Prompt Tok (Min / Avg / Max) | Blended Score |"
         )
         lines.append(
-            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |"
+            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         )
         for item in sorted(agg, key=lambda x: (x["scenario"], -x["blended_score"], x["harness"])):
             pass_col = f"{item['passed']}/{item['trials']} ({item['pass_rate'] * 100:.0f}%)"
-            tok_col = (
-                f"{item['mean_cumulative_prompt_tokens']:,.0f} "
-                f"({item['min_cumulative_prompt_tokens']:,}–{item['max_cumulative_prompt_tokens']:,})"
+            ch_col = (
+                f"{item['min_cache_hit_pct']:.1f}% / **{item['mean_cache_hit_pct']:.1f}%** / {item['max_cache_hit_pct']:.1f}%"
+                if item.get("mean_cache_hit_pct") is not None
+                else "—"
             )
             time_col = (
-                f"{item['mean_elapsed_s']:.1f}s "
-                f"({item['min_elapsed_s']:.1f}–{item['max_elapsed_s']:.1f}s)"
+                f"{item['min_elapsed_s']:.1f}s / **{item['mean_elapsed_s']:.1f}s** / {item['max_elapsed_s']:.1f}s"
+            )
+            peak_col = (
+                f"{item['min_peak_prompt_tokens']:,} / **{item['mean_peak_prompt_tokens']:,.0f}** / {item['max_peak_prompt_tokens']:,}"
+            )
+            tok_col = (
+                f"{item['min_cumulative_prompt_tokens']:,} / **{item['mean_cumulative_prompt_tokens']:,.0f}** / {item['max_cumulative_prompt_tokens']:,}"
             )
             lines.append(
                 f"| {item['scenario']} | **{item['harness']}** | `{item['model'] or '—'}` | "
-                f"{pass_col} | {item['catastrophic_failures']} | {tok_col} | {time_col} | "
-                f"{item['blended_score']:.4f} |"
+                f"{pass_col} | {item['catastrophic_failures']} | {ch_col} | {time_col} | "
+                f"{peak_col} | {tok_col} | {item['blended_score']:.4f} |"
             )
         lines.append("")
+
+        if harness_agg:
+            lines.append("### Overall Harness Rollup (Min / Avg / Max Across All Runs)")
+            lines.append("")
+            lines.append(
+                "| Harness | Model | Pass | Cache Hit % (Min / Avg / Max) | Elapsed (Min / Avg / Max) | Cum. Prompt Tok (Min / Avg / Max) | Blended Score |"
+            )
+            lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: |")
+            for h in harness_agg:
+                pass_col = f"{h['passed']}/{h['trials']} ({h['pass_rate'] * 100:.1f}%)"
+                ch_col = (
+                    f"{h['min_cache_hit_pct']:.1f}% / **{h['mean_cache_hit_pct']:.1f}%** / {h['max_cache_hit_pct']:.1f}%"
+                    if h.get("mean_cache_hit_pct") is not None
+                    else "—"
+                )
+                time_col = (
+                    f"{h['min_elapsed_s']:.1f}s / **{h['mean_elapsed_s']:.1f}s** / {h['max_elapsed_s']:.1f}s"
+                )
+                tok_col = (
+                    f"{h['min_cumulative_prompt_tokens']:,} / **{h['mean_cumulative_prompt_tokens']:,.0f}** / {h['max_cumulative_prompt_tokens']:,}"
+                )
+                lines.append(
+                    f"| **{h['harness']}** | `{h['model'] or '—'}` | {pass_col} | {ch_col} | "
+                    f"{time_col} | {tok_col} | {h['blended_score']:.4f} |"
+                )
+            lines.append("")
+
+        lines.append(render_ascii_range_charts(agg, harness_agg))
 
     if baseline_comparison is not None:
         base = baseline_comparison["baseline"]
@@ -928,6 +1049,35 @@ def render_markdown_report(
         lines.append("")
 
     return "\n".join(lines)
+
+
+def write_report_artifacts(
+    out_dir: Path,
+    rows: list[dict[str, Any]],
+    token_cost_weight: float = DEFAULT_TOKEN_COST_WEIGHT,
+    baseline_comparison: dict[str, Any] | None = None,
+) -> str:
+    """Writes results.json, REPORT.md, REPORT.svg, and REPORT.html into `out_dir`."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "results.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
+    md = render_markdown_report(
+        rows,
+        token_cost_weight=token_cost_weight,
+        baseline_comparison=baseline_comparison,
+    )
+    (out_dir / "REPORT.md").write_text(md, encoding="utf-8")
+    agg = aggregate_trials(rows, token_cost_weight=token_cost_weight)
+    harness_agg = aggregate_by_harness(rows, token_cost_weight=token_cost_weight)
+    svg = render_svg_report(agg, harness_agg)
+    (out_dir / "REPORT.svg").write_text(svg, encoding="utf-8")
+    html_doc = render_html_report(
+        agg,
+        harness_agg,
+        svg,
+        baseline_comparison=baseline_comparison,
+    )
+    (out_dir / "REPORT.html").write_text(html_doc, encoding="utf-8")
+    return md
 
 
 def read_superviser_local_key() -> str | None:
@@ -1466,7 +1616,7 @@ def main() -> int:
         "--suite",
         choices=["core", "capability", "all"],
         default="core",
-        help="Scenario suite to run when --scenarios is omitted (core=S1-S6, capability=C1-C5, all=both)",
+        help="Scenario suite to run when --scenarios is omitted (core=S1-S6, capability=10 Linux tasks C1-C4,C6-C11 + optional C5 Swift, all=both)",
     )
     parser.add_argument(
         "--scenarios",
@@ -1572,12 +1722,11 @@ def main() -> int:
                     trial=trial_num,
                 )
                 rows.append(row)
-                (args.out / "results.json").write_text(
-                    json.dumps(rows, indent=2) + "\n", encoding="utf-8"
-                )
-                (args.out / "REPORT.md").write_text(
-                    render_markdown_report(rows, token_cost_weight=args.token_cost_weight),
-                    encoding="utf-8",
+                write_report_artifacts(
+                    args.out,
+                    rows,
+                    token_cost_weight=args.token_cost_weight,
+                    baseline_comparison=None,
                 )
 
     if args.import_telemetry is not None:
@@ -1595,13 +1744,12 @@ def main() -> int:
             min_delta=args.min_delta,
         )
 
-    (args.out / "results.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
-    md = render_markdown_report(
+    md = write_report_artifacts(
+        args.out,
         rows,
         token_cost_weight=args.token_cost_weight,
         baseline_comparison=baseline_comparison,
     )
-    (args.out / "REPORT.md").write_text(md, encoding="utf-8")
     print("\n" + md)
     return 0
 

@@ -19,7 +19,7 @@ Every LLM request passes through [`proxy.py`](proxy.py) on `127.0.0.1` and recor
 5. **`S5-compaction-retention`**: Tight-window (`16k` context override) cross-file retention audit across 5 core source files in `crates/entropy/src/` — exercises Stage 1 pruning / Stage 2 compaction and automatically verifies that all 5 exact ground-truth constants survive into the final summary (`PASS`/`FAIL`).
 6. **`S6-lsp-refactor`**: Cross-file semantic refactoring benchmark on an isolated 7-file zero-dependency Rust crate with `rust-analyzer` configured in `.entropy/config.toml` — renames `TokenBudget::compute_budget` → `calculate_allowance` (with decoy `LegacyPolicy::compute_budget` + `"compute_budget"` literal that must remain untouched) and `SlotEntry` → `CacheSlot`, then verifies `cargo test` + semantic AST/text checks (`PASS`/`FAIL`).
 
-## Capability Suite (`--suite capability`, `C1`–`C5`)
+## Capability Suite (`--suite capability`, 10 Linux tasks + optional Swift)
 
 Contamination-free, zero-dependency multi-language coding capability benchmarks with **hidden post-run grading suites** injected into the temporary workspace only after the agent finishes (so the agent cannot read or overfit to grading assertions):
 
@@ -27,12 +27,21 @@ Contamination-free, zero-dependency multi-language coding capability benchmarks 
 2. **`C2-python-dag-feature`** (Python 3, 8 files): DAG build runner (`dagbuild`) requiring content-addressed SHA-256 caching, transitive invalidation, corrupt-cache miss recovery, failure non-caching + downstream skip, diamond deduplication, and `explain_plan()` / `--dry-run` JSON CLI output. Graded by 5 hidden `unittest` cases.
 3. **`C3-ts-api-refactor`** (TypeScript / Node native `.ts`, 15 files): Strict event pipeline (`eventpipe`) requiring a cascading API refactor of `PipelineEvent` (`correlationId`, `meta: { source, attempt }`) and `HandlerResult` (`ok` | `halt` | `error` discriminated union) across 3 middlewares, 4 handlers, `pipeline.ts`, and `adapters/legacy.ts`. Graded by 5 hidden `node --test` suites (plus `tsc --noEmit` when available).
 4. **`C4-rust-wal-compaction`** (Rust, 9 files, tight `24k` context override): Append-only WAL key-value engine (`miniwal`) requiring IEEE CRC32 framing, truncated/corrupt tail crash recovery, persistent tombstones, automatic segment rotation, compaction byte reclamation without resurrecting deleted keys, and exact `StoreStats`. Graded by 4 hidden crash/compaction tests.
-5. **`C5-swift-swiftui`** (Swift 5.9+ & SwiftUI, 7 files): SwiftPM package (`SessionMonitorKit`) with an `@MainActor` async out-of-order search race bug, undo/redo stack & selection-restore bugs, pinned/archived filtering, `archiveCompleted()`, and SwiftUI `SessionQueueView` (`#if canImport(SwiftUI)`). Graded by 3 hidden `XCTest` cases; automatically skipped on hosts without the `swift` toolchain (and auto-excluded from `--suite capability` unless `swift` is on `PATH`).
+5. **`C5-swift-swiftui`** (Swift 5.9+ & SwiftUI, 7 files, optional): SwiftPM package (`SessionMonitorKit`) with `@MainActor` async search race, undo/redo, and SwiftUI `SessionQueueView`. Graded by 3 hidden `XCTest` cases; auto-excluded from `--suite capability` unless `swift` is on `PATH`.
+6. **`C6-python-sqlite-migrations`** (Python 3 + `sqlite3`, 9 files): Transactional SQLite schema migration runner & double-entry ledger (`ledgermig`) with SHA-256 checksum drift detection, atomic DDL rollback on mid-migration failure, `-- Down` rollbacks, balanced journal posting, and read-only `--status --json` CLI. Graded by 5 hidden `unittest` cases.
+7. **`C7-ts-async-rate-limiter`** (TypeScript / Node native `.ts`, 9 files): Per-tenant sliding-window rate limiter & async circuit breaker (`ratelimit_kit`) requiring exact expiry/retryAfter accounting without polluting quota on rejected calls, half-open single-probe concurrency guard, and per-tenant breaker isolation. Graded by 5 hidden `node --test` cases.
+8. **`C8-c-ringbuf-protocol`** (C99, `gcc -Wall -Wextra -Werror`, 8 files): Byte ring buffer, LEB128 varint codec, and streaming binary frame parser (`ringproto`) requiring wrap-around FIFO reads/writes, overflow-checked varints, garbage resync, and XOR checksum recovery with zero compiler warnings. Graded by 5 hidden C99 tests.
+9. **`C9-rust-expr-interpreter`** (Rust, 9 files, LSP enabled): Expression language (`minilang`) with lexer, Pratt parser, lexical env, and evaluator — right-associative `^` tighter than unary `-`, lexical closures with recursive `let`, block shadowing, short-circuit `&&`/`||`, and explicit error variants. Graded by 6 hidden tests.
+10. **`C10-python-http-router`** (Python 3, 6 files): Zero-dep HTTP router & middleware stack (`routekit`) requiring static > param > wildcard priority, `HEAD` fallback & sorted `405 Allow`, middleware onion order wrapping errors/404s, scoped route groups, and case-insensitive headers + query parsing. Graded by 5 hidden `unittest` cases.
+11. **`C11-ts-crdt-merge`** (TypeScript / Node native `.ts`, 10 files, tight `24k` context override): Replicated LWW-Map + vector-clock delta-CRDT engine (`crdt_sync`) requiring deterministic `nodeId` tie-breaking, tombstones without resurrection, minimal `diffSince`/`applyDelta` sync, causal tombstone GC, and JSON round-trip. Graded by 5 hidden `node --test` cases.
+
+Multi-trial runs (`--trials 3`) emit explicit **Min / Avg / Max** tables, Unicode range-whisker bars in `REPORT.md`, and vector bar+whisker graphs in **`REPORT.svg`** and **`REPORT.html`**.
 
 ```sh
 python3 benchmarks/context-bench/run_bench.py \
   --harnesses entropy,pi,omp,opencode,codex,claude \
   --suite capability \
+  --trials 3 \
   --upstream http://127.0.0.1:8080/v1 \
   --model qwen4-35b-a3b \
   --entropy-bin target/release/entropy \
