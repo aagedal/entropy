@@ -151,6 +151,30 @@ impl ContextBudget {
         ((self.context_window as f64) * (self.prune_target_ratio.min(self.prune_ratio) as f64)) as u64
     }
 
+    /// Minimum adjusted-token reduction required to open a new Stage 1 pruning epoch when
+    /// pruning cannot drop prompt usage all the way down to [`Self::prune_target`].
+    ///
+    /// Scales with the hysteresis band (`prune_threshold - prune_target`), capped below the
+    /// Stage 1 → Stage 2 gap and at `6,144` tokens on `>= 100k` windows, so tight local windows
+    /// accumulate multiple smaller tool outputs into one discrete pruning epoch instead of
+    /// invalidating the KV prefix cache turn-after-turn for tiny savings.
+    pub fn min_prune_epoch_savings(&self) -> u64 {
+        let band = self.prune_threshold().saturating_sub(self.prune_target());
+        if band == 0 {
+            return 0;
+        }
+        let half_band = band / 2;
+        let compact_gap = self
+            .compact_threshold()
+            .saturating_sub(self.prune_threshold());
+        let gap_cap = if compact_gap > 0 {
+            (compact_gap.saturating_mul(2) / 3).max(1)
+        } else {
+            half_band
+        };
+        half_band.min(gap_cap).min(6_144)
+    }
+
     pub fn compact_threshold(&self) -> u64 {
         ((self.context_window as f64) * (self.compact_ratio as f64)) as u64
     }
@@ -1175,7 +1199,6 @@ pub(crate) fn apply_pruning_epoch_with_observed(
     observed_prompt_tokens: Option<u64>,
 ) -> (PruneReport, u64) {
     let adjust = |raw: u64| calibrator.map_or(raw, |c| c.adjust(raw));
-    let mut call_meta: Option<Vec<Option<ToolCallMeta>>> = None;
 
     let tool_indices: Vec<usize> = messages
         .iter()
@@ -1187,11 +1210,12 @@ pub(crate) fn apply_pruning_epoch_with_observed(
     // 1. Deterministically re-apply already-pruned tool outputs so the prefix never drifts.
     let mut total_stubbed = reapply_existing_pruning_stubs(messages, budget, state);
 
-    // 2. Hysteresis check: only open a new epoch if we crossed the high-water threshold.
-    let mut current_raw_tokens = estimate_request_tokens(system, messages, tools);
+    // 2. Hysteresis check: only open a new epoch if we crossed the high-water threshold
+    //    and have at least one eligible tool message outside the protected recent tail.
+    let current_raw_tokens = estimate_request_tokens(system, messages, tools);
     let effective_before = observed_prompt_tokens
         .map_or_else(|| adjust(current_raw_tokens), |obs| obs.max(adjust(current_raw_tokens)));
-    if effective_before < budget.prune_threshold() {
+    if effective_before < budget.prune_threshold() || cutoff == 0 {
         return (
             PruneReport {
                 epoch_triggered: false,
@@ -1203,9 +1227,10 @@ pub(crate) fn apply_pruning_epoch_with_observed(
         );
     }
 
-    let meta_by_idx = call_meta.get_or_insert_with(|| build_tool_call_meta_by_index(messages));
+    let meta_by_idx = build_tool_call_meta_by_index(messages);
     let target = budget.prune_target();
-    let superseded = find_superseded_tool_indices(&tool_indices, meta_by_idx);
+    let min_savings = budget.min_prune_epoch_savings();
+    let superseded = find_superseded_tool_indices(&tool_indices, &meta_by_idx);
 
     // Order candidates: superseded reads first (oldest→newest), then remaining older tool outputs (oldest→newest).
     let mut ordered_candidates: Vec<usize> = Vec::with_capacity(cutoff);
@@ -1220,8 +1245,18 @@ pub(crate) fn apply_pruning_epoch_with_observed(
         }
     }
 
-    let mut newly_pruned = 0usize;
-    let mut effective_est = effective_before;
+    // 3. Plan the pruning batch before mutating `messages` or `state` so futile / low-yield
+    //    prunes never invalidate the server's KV prefix cache turn-after-turn when non-prunable
+    //    context hovers near `prune_threshold()`.
+    struct PlannedPrune {
+        idx: usize,
+        call_id: Option<String>,
+        new_val: Value,
+    }
+    let mut planned: Vec<PlannedPrune> = Vec::new();
+    let mut planned_raw_tokens = current_raw_tokens;
+    let mut planned_effective = effective_before;
+
     for idx in ordered_candidates {
         let Some((content, has_image)) = tool_content_for_pruning(&messages[idx]["content"]) else {
             continue;
@@ -1229,43 +1264,75 @@ pub(crate) fn apply_pruning_epoch_with_observed(
         if !has_image && content.len() < MIN_PRUNABLE_CHARS {
             continue;
         }
-        let call_id = messages[idx]["tool_call_id"].as_str().map(str::to_string);
         let meta = meta_by_idx[idx].as_ref();
         let stub = format_pruned_stub(meta, &content);
-        if let Some(id) = call_id {
-            state.pruned_call_ids.insert(id);
+        if !has_image && stub.len() >= content.len() {
+            continue;
         }
         let old_tokens = estimate_value_tokens(&messages[idx]["content"]);
         let new_val = Value::String(stub);
         let new_tokens = estimate_value_tokens(&new_val);
-        messages[idx]["content"] = new_val;
+        if !has_image && new_tokens >= old_tokens {
+            continue;
+        }
+        let call_id = messages[idx]["tool_call_id"].as_str().map(str::to_string);
         let saved_raw = old_tokens.saturating_sub(new_tokens);
-        current_raw_tokens = current_raw_tokens
+        planned_raw_tokens = planned_raw_tokens
             .saturating_sub(old_tokens)
             .saturating_add(new_tokens);
-        effective_est = effective_est
+        planned_effective = planned_effective
             .saturating_sub(adjust(saved_raw))
-            .max(adjust(current_raw_tokens));
-        newly_pruned += 1;
-        total_stubbed += 1;
+            .max(adjust(planned_raw_tokens));
+        planned.push(PlannedPrune {
+            idx,
+            call_id,
+            new_val,
+        });
 
-        if effective_est <= target {
+        if planned_effective <= target {
             break;
         }
     }
 
-    if newly_pruned > 0 {
-        state.epoch += 1;
+    let saved_effective = effective_before.saturating_sub(planned_effective);
+    let compact_threshold = budget.compact_threshold();
+    let reached_target = planned_effective <= target;
+    let meets_batch_yield = saved_effective >= min_savings;
+    let averts_compaction = effective_before >= compact_threshold
+        && planned_effective < compact_threshold
+        && saved_effective >= min_savings / 2
+        && compact_threshold.saturating_sub(planned_effective) >= min_savings / 4;
+
+    if planned.is_empty() || !(reached_target || meets_batch_yield || averts_compaction) {
+        return (
+            PruneReport {
+                epoch_triggered: false,
+                newly_pruned: 0,
+                total_stubbed,
+                epoch: state.epoch,
+            },
+            current_raw_tokens,
+        );
     }
+
+    let newly_pruned = planned.len();
+    for item in planned {
+        if let Some(id) = item.call_id {
+            state.pruned_call_ids.insert(id);
+        }
+        messages[item.idx]["content"] = item.new_val;
+    }
+    state.epoch += 1;
+    total_stubbed += newly_pruned;
 
     (
         PruneReport {
-            epoch_triggered: newly_pruned > 0,
+            epoch_triggered: true,
             newly_pruned,
             total_stubbed,
             epoch: state.epoch,
         },
-        current_raw_tokens,
+        planned_raw_tokens,
     )
 }
 
@@ -2546,5 +2613,212 @@ pub const ETA_VALUE: usize = 7007;
         let plan = plan_compaction(&chat, 20_000, 6).expect("fallback must advance past tool batch");
         assert_eq!(plan.split_index, 8);
         assert_eq!(compaction_split_index(&chat, 6), Some(8));
+    }
+
+    #[test]
+    fn min_prune_epoch_savings_scales_between_single_tool_cap_and_compaction_gap() {
+        for window in [16_384u64, 24_576, 32_768, 65_536, 100_000, 200_000] {
+            let b = ContextBudget::for_window(window);
+            let min_save = b.min_prune_epoch_savings();
+            let compact_gap = b.compact_threshold().saturating_sub(b.prune_threshold());
+            assert!(min_save > 0, "window={window}: expected positive min_prune_epoch_savings");
+            assert!(
+                min_save < compact_gap,
+                "window={window}: min_prune_epoch_savings ({min_save}) must stay below compact-prune gap ({compact_gap})"
+            );
+            if window <= 65_536 {
+                let single_cap_tokens = (crate::tools::inline_output_cap(window) as u64).div_ceil(4);
+                assert!(
+                    min_save > single_cap_tokens,
+                    "window={window}: min_prune_epoch_savings ({min_save}) must exceed one capped tool output ({single_cap_tokens}) to prevent 1-message sliding-window thrashing"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pruning_skips_futile_single_message_prune_above_threshold() {
+        let budget = ContextBudget::for_window(24_576); // prune=15,974, target=11,059, min_save=2,457
+        let system = json!({"role": "system", "content": "sys"});
+        // Heavy non-prunable floor (~15,600 tokens) + 1 medium eligible tool (~400 tok) + 4 recent tools.
+        let mut msgs = vec![
+            json!({"role": "user", "content": "implement WAL"}),
+            json!({"role": "assistant", "content": "a".repeat(62_400)}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "t0", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "t0", "content": "out\n".repeat(400)}), // 1,600 chars (~400 tok)
+        ];
+        for i in 1..=4 {
+            msgs.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": format!("r{i}"), "type": "function", "function": {"name": "edit", "arguments": "{}"}}
+                ]
+            }));
+            msgs.push(json!({"role": "tool", "tool_call_id": format!("r{i}"), "content": "edited ok"}));
+        }
+
+        let before = msgs.clone();
+        let mut state = PruneState::default();
+        let est_before = estimate_request_tokens(&system, &msgs, &[]);
+        assert!(est_before >= budget.prune_threshold(), "est_before={est_before}");
+
+        let report = apply_pruning_epoch(&system, &mut msgs, &[], &budget, &mut state);
+        assert!(
+            !report.epoch_triggered,
+            "futile 1-message ~400-token prune must be skipped to preserve KV prefix cache"
+        );
+        assert_eq!(report.newly_pruned, 0);
+        assert_eq!(state.epoch, 0);
+        assert_eq!(state.pruned_count(), 0);
+        assert_eq!(msgs, before, "deferred prune must leave messages byte-for-byte identical");
+    }
+
+    #[test]
+    fn pruning_defers_low_yield_trickle_and_batches_across_discrete_epochs_on_24k_window() {
+        // Reproduces C4-rust-wal-compaction (24k ctx): context hovers at ~16.2k–18.5k while each
+        // step appends one ~800-token tool output, sliding one older output out of `keep_recent_tools = 4`.
+        let budget = ContextBudget::for_window(24_576);
+        let system = json!({"role": "system", "content": "sys"});
+        let mut history = vec![
+            json!({"role": "user", "content": "implement miniwal"}),
+            // Non-prunable assistant code/reasoning baseline (~14,000 tokens).
+            json!({"role": "assistant", "content": "c".repeat(56_000)}),
+        ];
+        // Seed 4 protected recent tool outputs (~800 tokens each -> ~3,200 tok; total ~17.2k > 15,974).
+        let medium_out = "test line output\n".repeat(190); // 3,230 chars ≈ 808 tokens
+        for i in 0..4 {
+            history.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": format!("t{i}"), "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}]
+            }));
+            history.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("t{i}"),
+                "content": medium_out
+            }));
+        }
+
+        let mut state = PruneState::default();
+        let mut epochs_triggered = 0usize;
+        let mut batch_sizes: Vec<usize> = Vec::new();
+        let mut prev_active: Vec<Value> = Vec::new();
+        let mut prefix_hits = 0usize;
+
+        for step in 4..12 {
+            history.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": format!("t{step}"), "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}]
+            }));
+            history.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("t{step}"),
+                "content": medium_out
+            }));
+
+            let mut active = history.clone();
+            let report = apply_pruning_epoch(&system, &mut active, &[], &budget, &mut state);
+            if report.epoch_triggered {
+                epochs_triggered += 1;
+                batch_sizes.push(report.newly_pruned);
+            } else if !prev_active.is_empty() && active[..prev_active.len()] == prev_active[..] {
+                prefix_hits += 1;
+            }
+            prev_active = active;
+        }
+
+        // Without batching, all 8 steps would fire 8 separate 1-message pruning epochs.
+        // With `min_prune_epoch_savings` (~2,457 tok), ~4 medium outputs (~750 tok net each) batch
+        // into one discrete epoch -> at most 2 epochs across 8 hovering steps!
+        assert!(
+            epochs_triggered <= 2,
+            "expected <= 2 batched epochs across 8 hovering steps, got {epochs_triggered} (batches={batch_sizes:?})"
+        );
+        assert!(
+            epochs_triggered >= 1,
+            "expected at least 1 batched epoch once enough prunable outputs accumulated"
+        );
+        assert!(
+            batch_sizes.iter().all(|&n| n >= 3),
+            "each committed epoch should batch multiple medium tool outputs, got {batch_sizes:?}"
+        );
+        assert!(
+            prefix_hits >= 5,
+            "expected >= 5 uninterrupted prefix-cache-hit steps, got {prefix_hits}"
+        );
+    }
+
+    #[test]
+    fn pruning_averts_stage2_compaction_only_when_clearance_is_meaningful() {
+        let budget = ContextBudget::for_window(24_576); // compact=19,660, min_save=2,457
+        let system = json!({"role": "system", "content": "sys"});
+
+        // Case A: At 20,000 tokens, a tiny 400-token prunable output cannot even drop below compact_threshold.
+        let mut msgs_futile = vec![
+            json!({"role": "user", "content": "task"}),
+            json!({"role": "assistant", "content": "x".repeat(78_400)}), // 19,600 tok
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "small_old", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"ls"}"#}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "small_old", "content": "file\n".repeat(320)}), // 1,600 chars (~400 tok)
+        ];
+        for i in 1..=4 {
+            msgs_futile.push(json!({"role": "tool", "tool_call_id": format!("r{i}"), "content": "ok"}));
+        }
+        let mut state_a = PruneState::default();
+        let (rep_a, _) = apply_pruning_epoch_with_observed(
+            &system,
+            &mut msgs_futile,
+            &[],
+            &budget,
+            &mut state_a,
+            None,
+            Some(20_000),
+        );
+        assert!(!rep_a.epoch_triggered, "futile prune at compact_threshold must not fire");
+
+        // Case B: At 20,000 tokens, a 1,700-token prunable output (< 2,457 normal batch threshold,
+        // but >= min_save/2 = 1,228 and clears compact_threshold by >= min_save/4 = 614) SHOULD
+        // fire to avert an expensive Stage 2 compaction LLM call.
+        let mut msgs_rescue = vec![
+            json!({"role": "user", "content": "task"}),
+            json!({"role": "assistant", "content": "x".repeat(73_200)}), // 18,300 tok
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "med_old", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "med_old", "content": "line\n".repeat(1_360)}), // 6,800 chars (~1,700 tok)
+        ];
+        for i in 1..=4 {
+            msgs_rescue.push(json!({"role": "tool", "tool_call_id": format!("r{i}"), "content": "ok"}));
+        }
+        let mut state_b = PruneState::default();
+        let (rep_b, raw_after) = apply_pruning_epoch_with_observed(
+            &system,
+            &mut msgs_rescue,
+            &[],
+            &budget,
+            &mut state_b,
+            None,
+            Some(20_000),
+        );
+        assert!(rep_b.epoch_triggered, "compaction-averting prune should fire");
+        assert_eq!(rep_b.newly_pruned, 1);
+        assert!(
+            raw_after < budget.compact_threshold(),
+            "post-prune tokens ({raw_after}) should drop below compact_threshold ({})",
+            budget.compact_threshold()
+        );
     }
 }
