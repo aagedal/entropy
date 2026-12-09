@@ -662,27 +662,7 @@ fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
         }
         for call in calls {
             if !answered.contains(&call.id) {
-                let policy = if call.name == "subagent" {
-                    let is_apply_patch = serde_json::from_str::<Value>(&call.arguments)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("apply_patch")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(|_| ())
-                        })
-                        .is_some();
-                    if !is_apply_patch
-                        && crate::subagent::SubagentMode::from_args(&call.arguments).is_readonly()
-                    {
-                        crate::tools::ReplayPolicy::Safe
-                    } else {
-                        crate::tools::ReplayPolicy::Unsafe
-                    }
-                } else {
-                    crate::tools::replay_policy_for_args(&call.name, &call.arguments)
-                };
+                let policy = crate::tools::replay_policy_for_args(&call.name, &call.arguments);
                 rebuilt.push(json!({
                     "role": "tool",
                     "tool_call_id": call.id,

@@ -726,6 +726,7 @@ def verify(workspace: Path, target_dir: Path) -> tuple[bool, str]:
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     hidden_path = workspace / "tests" / "hidden_grading.rs"
+    hidden_path.parent.mkdir(parents=True, exist_ok=True)
     hidden_path.write_text(HIDDEN_GRADING_TEST, encoding="utf-8")
     try:
         res = subprocess.run(
@@ -741,6 +742,17 @@ def verify(workspace: Path, target_dir: Path) -> tuple[bool, str]:
     if res.returncode != 0:
         tail = (res.stdout + "\n" + res.stderr).strip().splitlines()[-8:]
         return False, "hidden/smoke tests failed: " + " | ".join(tail)[:220]
-    if "6 passed" not in res.stdout:
+    try:
+        hidden_res = subprocess.run(
+            ["cargo", "test", "--test", "hidden_grading"],
+            cwd=str(workspace),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "cargo hidden_grading verification timed out"
+    if hidden_res.returncode != 0 or "6 passed" not in hidden_res.stdout:
         return False, "hidden_grading.rs did not report 6 passed"
     return True, "pass (smoke + 6/6 hidden Rust interpreter tests)"

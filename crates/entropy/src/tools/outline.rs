@@ -243,9 +243,7 @@ fn extract_python_module_doc(text: &str) -> Option<String> {
         if let Some(after) = first.strip_prefix(quote) {
             if let Some(inner) = after.strip_suffix(quote) {
                 let clean = inner.trim();
-                if !clean.is_empty() {
-                    return Some(clean.to_string());
-                }
+                return (!clean.is_empty()).then(|| clean.to_string());
             }
             let mut parts = Vec::new();
             if !after.trim().is_empty() {
@@ -278,10 +276,8 @@ fn extract_c_style_module_doc(text: &str) -> Option<String> {
     for line in text.lines().take(16) {
         let t = line.trim();
         if in_block {
-            let stripped = t
-                .trim_start_matches('*')
-                .trim_end_matches("*/")
-                .trim();
+            let before_end = t.split("*/").next().unwrap_or(t);
+            let stripped = before_end.trim_start_matches('*').trim();
             if !stripped.is_empty() && !stripped.starts_with('@') {
                 parts.push(stripped);
             }
@@ -293,8 +289,12 @@ fn extract_c_style_module_doc(text: &str) -> Option<String> {
         if t.is_empty() || t.starts_with("#!") {
             continue;
         }
+        if t.starts_with("/**/") {
+            break;
+        }
         if let Some(rest) = t.strip_prefix("/**") {
-            let clean = rest.trim_end_matches("*/").trim();
+            let before_end = rest.split("*/").next().unwrap_or(rest);
+            let clean = before_end.trim_start_matches('*').trim();
             if !clean.is_empty() && !clean.starts_with('@') {
                 parts.push(clean);
             }

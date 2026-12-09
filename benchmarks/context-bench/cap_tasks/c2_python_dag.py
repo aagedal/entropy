@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 SCENARIO_META = {
@@ -369,7 +370,9 @@ if __name__ == "__main__":
 """,
 }
 
-HIDDEN_GRADING_TEST = """import io
+HIDDEN_GRADING_TEST = """from __future__ import annotations
+
+import io
 import json
 import os
 import tempfile
@@ -590,10 +593,11 @@ def prepare(dst_dir: Path) -> Path:
 
 def verify(workspace: Path, _target_dir: Path) -> tuple[bool, str]:
     hidden_path = workspace / "tests" / "test_hidden_grading.py"
+    hidden_path.parent.mkdir(parents=True, exist_ok=True)
     hidden_path.write_text(HIDDEN_GRADING_TEST, encoding="utf-8")
     try:
         res = subprocess.run(
-            ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"],
+            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
             cwd=str(workspace),
             capture_output=True,
             text=True,

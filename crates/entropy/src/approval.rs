@@ -288,7 +288,11 @@ pub fn session_tool_approval_key(tool_name: &str, raw_args: &str) -> String {
         }
         "lsp" => {
             if crate::lsp::is_lsp_mutating_args(raw_args) {
-                let op = crate::lsp::lsp_op_from_args(raw_args).unwrap_or_else(|| "edit".into());
+                let op = match crate::lsp::lsp_op_from_args(raw_args).as_deref() {
+                    Some("code_action" | "code_actions" | "fix") => "code_action".to_string(),
+                    Some(other) => other.to_string(),
+                    None => "edit".to_string(),
+                };
                 format!("lsp:{op}")
             } else {
                 "lsp:read".to_string()

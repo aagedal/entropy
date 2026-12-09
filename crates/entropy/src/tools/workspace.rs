@@ -1554,7 +1554,9 @@ impl Workspace {
                     let t = s.trim();
                     (!t.is_empty()).then(|| t.to_string())
                 }
-                Some(other) => Some(other.to_string()),
+                Some(_) => {
+                    return Err("`apply` must be a 1-based index, action title string, or boolean".into());
+                }
             }
         } else {
             None
@@ -1915,7 +1917,7 @@ impl Workspace {
             if total_edits == 1 { "" } else { "s" },
             if file_count == 1 { "" } else { "s" },
         );
-        let diff_budget = byte_budget.saturating_sub(out.len() + 256).max(512);
+        let diff_budget = byte_budget.saturating_sub(256).max(out.len() + 512);
         let per_file_lines = if file_count <= 2 { 60 } else { 24 };
         let mut diffs_written = 0usize;
         for (idx, file) in changed.iter().enumerate() {
@@ -2870,7 +2872,7 @@ fn outline_dir(
         format!("[{dir_shown}/ — {total} source files (directory outline)]\n")
     };
     let mut shown_files = 0usize;
-    for file in files.iter().skip(start_idx) {
+    for (idx, file) in files.iter().enumerate().skip(start_idx) {
         let shown = resolver.show(file);
         let bytes = match read_bounded_file_bytes(file, &shown) {
             Ok(b) => b,
@@ -2886,8 +2888,8 @@ fn outline_dir(
             entry.push_str(&summary);
         }
         if shown_files > 0 && out.len() + entry.len() + 96 > cap {
-            let next = start_idx + shown_files + 1;
-            let remaining = total.saturating_sub(start_idx + shown_files);
+            let next = idx + 1;
+            let remaining = total.saturating_sub(idx);
             out.push_str(&format!(
                 "… ({remaining} more file(s) omitted — call read(path={dir_shown:?}, outline=true, offset={next}) or narrow to a subdirectory)\n"
             ));

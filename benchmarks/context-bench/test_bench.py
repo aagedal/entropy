@@ -1020,6 +1020,101 @@ class ContextBenchTests(unittest.TestCase):
             self.assertIn("<!DOCTYPE html>", html_doc)
             self.assertIn("Per-Scenario Min / Avg / Max Table", html_doc)
 
+    def test_skipped_rows_markdown_escaping_s6_extra_tests_and_ts_configs(self) -> None:
+        import charts
+
+        # 1. Skipped capability rows must not count as passed in row_passed or compute_blended_score.
+        skip_row = run_bench.summarize_trace(
+            [{"model": "m", "prompt_tokens": 500, "completion_tokens": 50, "tool_count": 1, "tools_chars": 100, "system_chars": 100}],
+            harness="entropy",
+            scenario="C5-swift-swiftui",
+            verified=None,
+            verify_note="skipped (swift toolchain not installed on this host)",
+            elapsed_s=1.0,
+        )
+        fail_row = run_bench.summarize_trace(
+            [{"model": "m", "prompt_tokens": 500, "completion_tokens": 50, "tool_count": 1, "tools_chars": 100, "system_chars": 100}],
+            harness="entropy",
+            scenario="C1-rust-bug-hunt",
+            verified=False,
+            verify_note="failed: line1 | line2\nline3",
+            elapsed_s=2.0,
+        )
+        self.assertTrue(run_bench.row_is_skipped(skip_row))
+        self.assertFalse(run_bench.row_passed(skip_row))
+        skip_only = run_bench.compute_blended_score([skip_row])
+        self.assertEqual(skip_only["trials"], 0)
+        self.assertEqual(skip_only["passed"], 0)
+        mixed = run_bench.compute_blended_score([skip_row, fail_row])
+        self.assertEqual(mixed["trials"], 1)
+        self.assertEqual(mixed["passed"], 0)
+
+        # 2. Markdown report escapes pipes/newlines in verify_note and formats multi-line prompts cleanly.
+        md = run_bench.render_markdown_report([fail_row])
+        table_lines = [line for line in md.splitlines() if line.startswith("| **entropy**")]
+        self.assertEqual(len(table_lines), 1)
+        self.assertIn(r"line1 \| line2 line3", table_lines[0])
+        self.assertNotIn("`This Rust crate", md)
+        self.assertIn("> **Prompt:**", md)
+
+        # 3. HTML pass class requires exact 100% pass (999/1000 must be warn, not pass).
+        html_doc = charts.render_html_report(
+            [
+                {
+                    "scenario": "C1-rust-bug-hunt",
+                    "harness": "entropy",
+                    "model": "m",
+                    "passed": 999,
+                    "trials": 1000,
+                    "pass_rate": 0.999,
+                    "min_cache_hit_pct": None,
+                    "mean_cache_hit_pct": None,
+                    "max_cache_hit_pct": None,
+                    "min_elapsed_s": 1.0,
+                    "mean_elapsed_s": 1.0,
+                    "max_elapsed_s": 1.0,
+                    "min_peak_prompt_tokens": 100,
+                    "mean_peak_prompt_tokens": 100.0,
+                    "max_peak_prompt_tokens": 100,
+                    "min_cumulative_prompt_tokens": 100,
+                    "mean_cumulative_prompt_tokens": 100.0,
+                    "max_cumulative_prompt_tokens": 100,
+                    "blended_score": 0.998,
+                }
+            ],
+            [],
+            "<svg/>",
+        )
+        self.assertIn('<td class="warn">999/1000', html_doc)
+
+        # 4. TS capability workspaces scope tsconfig.json include to src/**/*.ts so tsc --noEmit works without @types/node.
+        for scen in ("C3-ts-api-refactor", "C7-ts-async-rate-limiter", "C11-ts-crdt-merge"):
+            with tempfile.TemporaryDirectory() as tmp:
+                ws = run_bench.prepare_capability_workspace(scen, Path(tmp))
+                cfg = json.loads((ws / "tsconfig.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg["include"], ["src/**/*.ts"])
+
+        # 5. verify_s6_workspace accepts valid refactors even when extra unit tests are added.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws = run_bench.prepare_s6_workspace(tmp_path)
+            for p in (ws / "src").glob("*.rs"):
+                text = p.read_text(encoding="utf-8")
+                text = text.replace("SlotEntry", "CacheSlot")
+                if p.name == "budget.rs":
+                    text = text.replace("pub fn compute_budget(&self, used: u64)", "pub fn calculate_allowance(&self, used: u64)", 1)
+                elif p.name == "lib.rs":
+                    text = text.replace("budget.compute_budget(", "budget.calculate_allowance(")
+                    text = text.replace(
+                        "    }\n}",
+                        "    }\n\n    #[test]\n    fn extra_regression_test() {\n        assert_eq!(TokenBudget::new(10, 2).calculate_allowance(3), 5);\n    }\n}",
+                    )
+                else:
+                    text = text.replace("budget.compute_budget(", "budget.calculate_allowance(")
+                p.write_text(text, encoding="utf-8")
+            ok, note = run_bench.verify_s6_workspace(ws, tmp_path / "s6-target")
+            self.assertTrue(ok, note)
+
 
 if __name__ == "__main__":
     unittest.main()

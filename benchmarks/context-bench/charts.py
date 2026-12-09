@@ -455,7 +455,9 @@ def render_html_report(
     table_rows: list[str] = []
     for item in sorted(agg, key=lambda x: (str(x["scenario"]), -float(x["blended_score"]), str(x["harness"]))):
         pass_pct = float(item["pass_rate"]) * 100.0
-        pass_cls = "pass" if pass_pct >= 99.9 else ("warn" if pass_pct > 0 else "fail")
+        trials_n = int(item["trials"])
+        passed_n = int(item["passed"])
+        pass_cls = "pass" if trials_n > 0 and passed_n == trials_n else ("warn" if passed_n > 0 else "fail")
         ch_str = (
             f"{float(item['min_cache_hit_pct']):.1f}% / "
             f"<strong>{float(item['mean_cache_hit_pct']):.1f}%</strong> / "

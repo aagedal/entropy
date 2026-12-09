@@ -47,7 +47,7 @@ FILES: dict[str, str] = {
     "allowImportingTsExtensions": true,
     "erasableSyntaxOnly": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts"]
 }
 """,
     "src/types.ts": """export interface PipelineEvent {
@@ -577,6 +577,7 @@ def prepare(dst_dir: Path) -> Path:
 
 def verify(workspace: Path, _target_dir: Path) -> tuple[bool, str]:
     hidden_path = workspace / "test" / "hidden_grading.test.ts"
+    hidden_path.parent.mkdir(parents=True, exist_ok=True)
     hidden_path.write_text(HIDDEN_GRADING_TEST, encoding="utf-8")
     try:
         res = subprocess.run(
@@ -586,6 +587,8 @@ def verify(workspace: Path, _target_dir: Path) -> tuple[bool, str]:
             text=True,
             timeout=60,
         )
+    except FileNotFoundError:
+        return False, "node binary not found on PATH"
     except subprocess.TimeoutExpired:
         return False, "node --test verification timed out"
     if res.returncode != 0:
@@ -595,16 +598,21 @@ def verify(workspace: Path, _target_dir: Path) -> tuple[bool, str]:
         return False, "hidden_grading.test.ts did not run"
 
     # Optional strict typecheck if `tsc` is installed.
-    if shutil.which("tsc"):
-        tc = subprocess.run(
-            ["tsc", "--noEmit"],
-            cwd=str(workspace),
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+    tsc_bin = shutil.which("tsc")
+    if tsc_bin:
+        try:
+            tc = subprocess.run(
+                [tsc_bin, "--noEmit"],
+                cwd=str(workspace),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            return False, "tsc --noEmit timed out"
         if tc.returncode != 0:
-            return False, "tsc --noEmit failed: " + (tc.stdout + tc.stderr).strip()[:200]
+            tail = (tc.stdout + "\n" + tc.stderr).strip().splitlines()[-5:]
+            return False, "tsc --noEmit failed: " + " | ".join(tail)[:220]
         return True, "pass (node --test + 5/5 hidden + tsc --noEmit)"
 
     return True, "pass (node --test + 5/5 hidden grading tests)"
