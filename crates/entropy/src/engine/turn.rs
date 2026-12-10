@@ -169,14 +169,7 @@ pub async fn run_turn(
     mut steer_rx: mpsc::UnboundedReceiver<Value>,
     mut follow_up_rx: mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
-    let mut tools = cfg.workspace.definitions();
-    tools.push(super::tasks_tool_definition());
-    if let Some(sub) = &cfg.subagents {
-        tools.push(sub.tool_definition());
-    }
-    for provider in &cfg.extra_tools {
-        tools.extend(provider.definitions());
-    }
+    let tools = cfg.tool_definitions();
     let system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
     let wire = cfg.endpoint.wire_protocol();
@@ -1821,7 +1814,7 @@ pub async fn run_turn(
                         .run_post_edit(&call.name, &pending_edited_paths, stopped.clone())
                         .await
                     {
-                        result.push_str(&diag);
+                        crate::attachments::append_tool_result_note(&mut result, &diag);
                     }
                     // Refresh tracked file stamps in case a `post-edit` auto-formatter modified disk.
                     cfg.workspace
@@ -1833,7 +1826,7 @@ pub async fn run_turn(
                     .run_post_edit_check_batch(&pending_edited_paths, stopped.clone())
                     .await
                 {
-                    result.push_str(&diag);
+                    crate::attachments::append_tool_result_note(&mut result, &diag);
                 }
                 pending_edited_paths.clear();
             }
@@ -2288,7 +2281,7 @@ async fn apply_subagent_worktree_patch(
                     .run_post_edit_check_batch(&touched, cancel)
                     .await
             {
-                out.push_str(&diag);
+                crate::attachments::append_tool_result_note(&mut out, &diag);
             }
             out
         }

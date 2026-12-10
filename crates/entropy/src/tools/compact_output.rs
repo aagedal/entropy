@@ -23,10 +23,16 @@ pub fn compact_command_output(raw: &str) -> String {
     if let Some(compacted) = compact_pytest_output(&cleaned) {
         return compacted;
     }
+    if let Some(compacted) = compact_unittest_output(&cleaned) {
+        return compacted;
+    }
     if let Some(compacted) = compact_go_test_output(&cleaned) {
         return compacted;
     }
     if let Some(compacted) = compact_js_test_output(&cleaned) {
+        return compacted;
+    }
+    if let Some(compacted) = compact_node_tap_output(&cleaned) {
         return compacted;
     }
     cleaned
@@ -323,6 +329,119 @@ fn compact_js_test_output(text: &str) -> Option<String> {
     Some(out.join("\n"))
 }
 
+fn is_unittest_passing_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.ends_with(" ... ok") && trimmed.contains(" (") && !trimmed.starts_with("test ")
+}
+
+fn compact_unittest_output(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let passing = lines.iter().filter(|l| is_unittest_passing_line(l)).count();
+    if passing < 6 {
+        return None;
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        if is_unittest_passing_line(lines[i]) {
+            let start = i;
+            while i < lines.len() && is_unittest_passing_line(lines[i]) {
+                i += 1;
+            }
+            let count = i - start;
+            if count >= 6 {
+                out.push(format!("[unittest: {count} passing tests omitted]"));
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    Some(out.join("\n"))
+}
+
+fn is_tap_ok_line(line: &str) -> bool {
+    let Some(rest) = line.trim().strip_prefix("ok ") else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let after = &rest[digits..];
+    after.is_empty() || after.starts_with(" - ") || after.starts_with(' ')
+}
+
+fn is_tap_metadata_only_yaml_block(lines: &[&str], start: usize) -> Option<usize> {
+    if start >= lines.len() || lines[start].trim() != "---" {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < lines.len() {
+        let t = lines[j].trim();
+        if t == "..." {
+            return Some(j + 1);
+        }
+        if t.starts_with("duration_ms:") || t.starts_with("type:") {
+            j += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn compact_node_tap_output(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let ok_count = lines.iter().filter(|l| is_tap_ok_line(l)).count();
+    if ok_count < 6 {
+        return None;
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let start = i;
+        let mut run_ok = 0usize;
+        let mut last_ok_end = start;
+        let mut cursor = i;
+        while cursor < lines.len() {
+            let trimmed = lines[cursor].trim();
+            if trimmed.starts_with("# Subtest: ") {
+                cursor += 1;
+                continue;
+            }
+            if is_tap_ok_line(lines[cursor]) {
+                run_ok += 1;
+                cursor += 1;
+                if let Some(after_yaml) = is_tap_metadata_only_yaml_block(&lines, cursor) {
+                    cursor = after_yaml;
+                }
+                last_ok_end = cursor;
+                continue;
+            }
+            break;
+        }
+        if run_ok >= 6 {
+            out.push(format!("[node test: {run_ok} passing tests omitted]"));
+            // Preserve any trailing `# Subtest:` headers that precede a non-passing entry.
+            for l in &lines[last_ok_end..cursor] {
+                out.push((*l).to_string());
+            }
+            i = cursor;
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    Some(out.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +527,36 @@ mod tests {
         assert!(compacted.contains("[go test: 8 passing tests omitted]"), "{compacted}");
         assert!(compacted.contains("=== RUN   TestPanics"), "must not swallow panicking test header:\n{compacted}");
         assert!(compacted.contains("panic: runtime error"), "{compacted}");
+    }
+
+    #[test]
+    fn compacts_unittest_and_node_tap_passing_runs_while_preserving_failures() {
+        let mut unittest = String::new();
+        for i in 1..=10 {
+            unittest.push_str(&format!(
+                "test_case_{i:02} (tests.test_router.RouterTests.test_case_{i:02}) ... ok\n"
+            ));
+        }
+        unittest.push_str("test_broken (tests.test_router.RouterTests.test_broken) ... FAIL\n");
+        unittest.push_str("AssertionError: 404 != 200\nRan 11 tests in 0.012s\nFAILED (failures=1)\n");
+        let py_out = compact_command_output(&unittest);
+        assert!(py_out.contains("[unittest: 10 passing tests omitted]"), "{py_out}");
+        assert!(py_out.contains("test_broken"), "{py_out}");
+        assert!(py_out.contains("AssertionError: 404 != 200"), "{py_out}");
+
+        let mut tap = String::from("TAP version 13\n");
+        for i in 1..=8 {
+            tap.push_str(&format!(
+                "# Subtest: case {i}\nok {i} - case {i}\n  ---\n  duration_ms: 0.42\n  ...\n"
+            ));
+        }
+        tap.push_str("# Subtest: broken case\nnot ok 9 - broken case\n  ---\n  duration_ms: 1.1\n  error: 'expected 2'\n  ...\n");
+        tap.push_str("# tests 9\n# pass 8\n# fail 1\n");
+        let tap_out = compact_command_output(&tap);
+        assert!(tap_out.contains("[node test: 8 passing tests omitted]"), "{tap_out}");
+        assert!(tap_out.contains("# Subtest: broken case"), "{tap_out}");
+        assert!(tap_out.contains("not ok 9 - broken case"), "{tap_out}");
+        assert!(tap_out.contains("error: 'expected 2'"), "{tap_out}");
+        assert!(tap_out.contains("# fail 1"), "{tap_out}");
     }
 }

@@ -1567,7 +1567,10 @@ fn capture_non_sse(dst: &mut Vec<u8>, bytes: &[u8], cap: usize) {
 /// Pushes an OpenAI Chat Completions message, merging adjacent `role: "user"` messages cleanly
 /// (string+string, string+array, array+string, and array+array multimodal contents) so strict
 /// chat templates and gateways never reject consecutive user turns.
-fn push_openai_message(out: &mut Vec<Value>, msg: Value) {
+fn push_openai_message(out: &mut Vec<Value>, mut msg: Value) {
+    if let Some(obj) = msg.as_object_mut() {
+        obj.remove("entropy_display");
+    }
     if msg["role"].as_str() == Some("user")
         && let Some(prev) = out.last_mut()
         && prev["role"].as_str() == Some("user")

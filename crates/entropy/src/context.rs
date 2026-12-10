@@ -495,6 +495,7 @@ fn for_model_with_wire_options(
             object.remove("reasoning_content");
             object.remove("reasoning_blocks");
         }
+        object.remove("entropy_display");
         if let Some(parts) = object.get_mut("content").and_then(Value::as_array_mut) {
             for part in parts {
                 if let Some(part_obj) = part.as_object_mut() {
@@ -695,6 +696,13 @@ struct ToolCallMeta {
     read_range: Option<(Option<u64>, Option<u64>)>,
     /// True if this call mutates `file_path` (`edit` or `write`).
     is_write: bool,
+    /// Normalized shell command string for `bash` calls (used to prioritize repeated test/build runs).
+    bash_command: Option<String>,
+}
+
+fn normalize_meta_path(raw: &str) -> String {
+    let slash = raw.trim().replace('\\', "/");
+    slash.strip_prefix("./").unwrap_or(&slash).to_string()
 }
 
 /// Maps each message index `i` (for `role == "tool"`) to the metadata of the nearest preceding
@@ -719,9 +727,8 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                     let path = parsed
                         .as_ref()
                         .and_then(|v| v.get("path").and_then(Value::as_str))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                        .map(normalize_meta_path)
+                        .filter(|s| !s.is_empty());
 
                     let meta = match name {
                         "read" => {
@@ -746,6 +753,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                                 is_read: true,
                                 read_range: Some((offset, limit)),
                                 is_write: false,
+                                bash_command: None,
                             }
                         }
                         "edit" | "write" => {
@@ -756,6 +764,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                                 is_read: false,
                                 read_range: None,
                                 is_write: true,
+                                bash_command: None,
                             }
                         }
                         "grep" => {
@@ -774,6 +783,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                                 is_read: false,
                                 read_range: None,
                                 is_write: false,
+                                bash_command: None,
                             }
                         }
                         "glob" => {
@@ -787,6 +797,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                                 is_read: false,
                                 read_range: None,
                                 is_write: false,
+                                bash_command: None,
                             }
                         }
                         "lsp" => {
@@ -809,6 +820,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                                 is_read: false,
                                 read_range: None,
                                 is_write,
+                                bash_command: None,
                             }
                         }
                         "bash" => {
@@ -817,6 +829,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                                 .and_then(|v| v.get("command").and_then(Value::as_str))
                                 .unwrap_or("")
                                 .trim();
+                            let norm_cmd = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
                             let cmd_clip: String = cmd.chars().take(60).collect();
                             ToolCallMeta {
                                 summary: format!("bash {cmd_clip:?}"),
@@ -824,6 +837,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                                 is_read: false,
                                 read_range: None,
                                 is_write: false,
+                                bash_command: (!norm_cmd.is_empty()).then_some(norm_cmd),
                             }
                         }
                         "subagent" => {
@@ -837,6 +851,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                                 is_read: false,
                                 read_range: None,
                                 is_write: false,
+                                bash_command: None,
                             }
                         }
                         other => ToolCallMeta {
@@ -845,6 +860,7 @@ fn build_tool_call_meta_by_index(messages: &[Value]) -> Vec<Option<ToolCallMeta>
                             is_read: false,
                             read_range: None,
                             is_write: false,
+                            bash_command: None,
                         },
                     };
                     latest_by_id.insert(id.to_string(), meta);
@@ -1025,32 +1041,52 @@ fn format_pruned_stub(meta: Option<&ToolCallMeta>, content: &str) -> String {
     )
 }
 
+/// Converts an optional `(offset, limit)` pair into a closed `[start, end]` line span.
+fn read_line_span(range: (Option<u64>, Option<u64>)) -> (u64, u64) {
+    let start = range.0.unwrap_or(1).max(1);
+    let end = match range.1 {
+        Some(lim) => start.saturating_add(lim.max(1)).saturating_sub(1),
+        None => u64::MAX,
+    };
+    (start, end)
+}
+
 /// Identifies indices of older `read` tool messages whose file/range was superseded by a later
-/// `read` of the same file/range or a later `edit`/`write` of that file.
+/// overlapping/superset `read` or `edit`/`write` of that file, as well as repeated identical `bash`
+/// commands (e.g. earlier `cargo test` / `make test` runs).
 fn find_superseded_tool_indices(
     tool_indices: &[usize],
     call_meta: &[Option<ToolCallMeta>],
 ) -> BTreeSet<usize> {
     let mut superseded = BTreeSet::new();
     let mut seen_writes: BTreeSet<String> = BTreeSet::new();
-    let mut seen_reads: BTreeSet<(String, Option<u64>, Option<u64>)> = BTreeSet::new();
+    let mut seen_reads: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+    let mut seen_bash: BTreeSet<String> = BTreeSet::new();
 
     for &idx in tool_indices.iter().rev() {
         let Some(meta) = call_meta.get(idx).and_then(Option::as_ref) else {
             continue;
         };
+        if let Some(cmd) = meta.bash_command.as_ref() {
+            if !seen_bash.insert(cmd.clone()) {
+                superseded.insert(idx);
+            }
+            continue;
+        }
         let Some(path) = meta.file_path.as_ref() else {
             continue;
         };
         if meta.is_write {
             seen_writes.insert(path.clone());
         } else if meta.is_read {
-            let (off, lim) = meta.read_range.unwrap_or((None, None));
-            let key = (path.clone(), off, lim);
-            if seen_writes.contains(path) || seen_reads.contains(&key) {
+            let span = read_line_span(meta.read_range.unwrap_or((None, None)));
+            let covered_by_later_read = seen_reads
+                .get(path)
+                .is_some_and(|later| later.iter().any(|&(ls, le)| ls <= span.0 && span.1 <= le));
+            if seen_writes.contains(path) || covered_by_later_read {
                 superseded.insert(idx);
             } else {
-                seen_reads.insert(key);
+                seen_reads.entry(path.clone()).or_default().push(span);
             }
         }
     }
@@ -1280,8 +1316,8 @@ pub(crate) fn apply_pruning_epoch_with_observed(
     let meets_batch_yield = saved_effective >= min_savings;
     let averts_compaction = effective_before >= compact_threshold
         && planned_effective < compact_threshold
-        && saved_effective >= min_savings / 2
-        && compact_threshold.saturating_sub(planned_effective) >= min_savings / 4;
+        && saved_effective >= (min_savings.saturating_mul(3)) / 4
+        && compact_threshold.saturating_sub(planned_effective) >= min_savings / 2;
 
     if planned.is_empty() || !(reached_target || meets_batch_yield || averts_compaction) {
         return (
@@ -2767,38 +2803,94 @@ pub const ETA_VALUE: usize = 7007;
         );
         assert!(!rep_a.epoch_triggered, "futile prune at compact_threshold must not fire");
 
-        // Case B: At 20,000 tokens, a 1,700-token prunable output (< 2,457 normal batch threshold,
-        // but >= min_save/2 = 1,228 and clears compact_threshold by >= min_save/4 = 614) SHOULD
-        // fire to avert an expensive Stage 2 compaction LLM call.
-        let mut msgs_rescue = vec![
+        // Case B: At 20,000 tokens, a 1,500-token prunable output only clears compact_threshold
+        // by ~1,160 (< min_save/2 = 1,228) and saves < 3/4 * min_save (1,842) — must NOT fire,
+        // avoiding a wasted KV-cache bust right before Stage 2 compacts on the next step.
+        let mut msgs_thin = vec![
             json!({"role": "user", "content": "task"}),
-            json!({"role": "assistant", "content": "x".repeat(73_200)}), // 18,300 tok
+            json!({"role": "assistant", "content": "x".repeat(74_000)}), // 18,500 tok
             json!({
                 "role": "assistant",
                 "content": "",
-                "tool_calls": [{"id": "med_old", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}]
+                "tool_calls": [{"id": "thin_old", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}]
             }),
-            json!({"role": "tool", "tool_call_id": "med_old", "content": "line\n".repeat(1_360)}), // 6,800 chars (~1,700 tok)
+            json!({"role": "tool", "tool_call_id": "thin_old", "content": "line\n".repeat(1_200)}), // 6,000 chars (~1,500 tok)
         ];
         for i in 1..=4 {
-            msgs_rescue.push(json!({"role": "tool", "tool_call_id": format!("r{i}"), "content": "ok"}));
+            msgs_thin.push(json!({"role": "tool", "tool_call_id": format!("r{i}"), "content": "ok"}));
         }
         let mut state_b = PruneState::default();
-        let (rep_b, raw_after) = apply_pruning_epoch_with_observed(
+        let (rep_b, _) = apply_pruning_epoch_with_observed(
             &system,
-            &mut msgs_rescue,
+            &mut msgs_thin,
             &[],
             &budget,
             &mut state_b,
             None,
             Some(20_000),
         );
-        assert!(rep_b.epoch_triggered, "compaction-averting prune should fire");
-        assert_eq!(rep_b.newly_pruned, 1);
         assert!(
-            raw_after < budget.compact_threshold(),
-            "post-prune tokens ({raw_after}) should drop below compact_threshold ({})",
+            !rep_b.epoch_triggered,
+            "thin-clearance prune right at compact_threshold must not double-bust KV cache"
+        );
+
+        // Case C: At 20,000 tokens, a 2,100-token prunable output (< 2,457 normal batch threshold,
+        // but >= 3/4 * min_save = 1,842 and clears compact_threshold by >= min_save/2 = 1,228)
+        // SHOULD fire to meaningfully avert Stage 2 compaction with multi-step runway.
+        let mut msgs_rescue = vec![
+            json!({"role": "user", "content": "task"}),
+            json!({"role": "assistant", "content": "x".repeat(71_600)}), // 17,900 tok
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "med_old", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "med_old", "content": "line\n".repeat(1_680)}), // 8,400 chars (~2,100 tok)
+        ];
+        for i in 1..=4 {
+            msgs_rescue.push(json!({"role": "tool", "tool_call_id": format!("r{i}"), "content": "ok"}));
+        }
+        let mut state_c = PruneState::default();
+        let (rep_c, raw_after) = apply_pruning_epoch_with_observed(
+            &system,
+            &mut msgs_rescue,
+            &[],
+            &budget,
+            &mut state_c,
+            None,
+            Some(20_000),
+        );
+        assert!(rep_c.epoch_triggered, "meaningful compaction-averting prune should fire");
+        assert_eq!(rep_c.newly_pruned, 1);
+        assert!(
+            raw_after <= budget.compact_threshold() - budget.min_prune_epoch_savings() / 2,
+            "post-prune tokens ({raw_after}) should leave meaningful runway below compact_threshold ({})",
             budget.compact_threshold()
         );
+    }
+
+    #[test]
+    fn superseded_detection_handles_normalized_paths_range_supersets_and_repeated_bash() {
+        // Range superset + normalized `./` path + repeated bash commands are all marked superseded.
+        let msgs = vec![
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "r1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"./src/lib.rs","offset":1,"limit":100}"#}},
+                {"id": "b1", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo   test"}"#}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "r1", "content": "small slice"}),
+            json!({"role": "tool", "tool_call_id": "b1", "content": "old test failure"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "r2", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"src/lib.rs","offset":1,"limit":300}"#}},
+                {"id": "b2", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "r2", "content": "wider slice"}),
+            json!({"role": "tool", "tool_call_id": "b2", "content": "new test pass"}),
+        ];
+        let tool_indices = vec![1, 2, 4, 5];
+        let meta = build_tool_call_meta_by_index(&msgs);
+        let sup = find_superseded_tool_indices(&tool_indices, &meta);
+        assert!(sup.contains(&1), "earlier narrower ./src/lib.rs read should be superseded: {sup:?}");
+        assert!(sup.contains(&2), "earlier repeated cargo test should be superseded: {sup:?}");
+        assert!(!sup.contains(&4) && !sup.contains(&5));
     }
 }

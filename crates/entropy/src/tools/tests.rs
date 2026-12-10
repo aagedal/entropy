@@ -32,11 +32,12 @@ async fn run(ws: &Workspace, name: &str, args: Value) -> String {
 async fn reads_only_inside_the_project() {
     let (root, ws) = workspace("read");
     let full = run(&ws, "read", json!({"path": "src/lib.rs"})).await;
-    assert!(full.starts_with("[src/lib.rs — lines 1–2 of 2 (complete file)]\n"), "{full}");
-    assert!(full.contains("  2 | fn two() {}"), "{full}");
+    assert!(full.starts_with("[src/lib.rs: lines 1–2 of 2 (complete file)]\n"), "{full}");
+    assert!(full.contains("fn two() {}"), "{full}");
+    assert!(!full.contains("  2 | "), "raw read should not prepend line-number gutters:\n{full}");
 
     let slice = run(&ws, "read", json!({"path": "src/lib.rs", "offset": 2})).await;
-    assert!(slice.starts_with("[src/lib.rs — lines 2–2 of 2 (end of file)]\n"), "{slice}");
+    assert!(slice.starts_with("[src/lib.rs: lines 2–2 of 2 (end of file)]\n"), "{slice}");
     assert!(run(&ws, "read", json!({"path": root.join("docs/guide.md")})).await.contains("# Guide"));
     assert!(run(&ws, "read", json!({"path": "../secret.txt"})).await.contains("outside the project's folders"));
     assert!(run(&ws, "read", json!({"path": "src"})).await.contains("lib.rs"));
@@ -62,13 +63,13 @@ async fn read_stops_at_line_boundary_with_continuation_and_inline_line_truncatio
             None,
         )
         .await;
-    assert!(page1.starts_with("[presentation.html — lines 1–"), "{page1}");
-    assert!(page1.contains("truncated at byte budget; call read(path=\"presentation.html\", offset="), "{page1}");
+    assert!(page1.starts_with("[presentation.html: lines 1–"), "{page1}");
+    assert!(page1.contains("truncated at byte budget; use offset="), "{page1}");
     // Must NEVER middle-chop via `clip()` or offload to temp file.
     assert!(!page1.contains("characters cut"), "{page1}");
     assert!(!page1.contains("entropy-out-"), "{page1}");
-    // Delimiter keeps HTML indentation clean and distinct from line numbers.
-    assert!(page1.contains("  1 |     <div class=\"row-001\">"), "{page1}");
+    // Raw lines preserve exact HTML indentation without per-line number gutters.
+    assert!(page1.contains("\n    <div class=\"row-001\">"), "{page1}");
 
     // Extract exact continuation offset from header and verify seamless resume.
     let next_offset: usize = page1
@@ -90,7 +91,7 @@ async fn read_stops_at_line_boundary_with_continuation_and_inline_line_truncatio
             None,
         )
         .await;
-    assert!(page2.starts_with(&format!("[presentation.html — lines {next_offset}–")), "{page2}");
+    assert!(page2.starts_with(&format!("[presentation.html: lines {next_offset}–")), "{page2}");
     assert!(page2.contains(&format!("row-{next_offset:03}")), "{page2}");
 
     // Overlong single line must be truncated inline with NO embedded newline.
@@ -101,7 +102,7 @@ async fn read_stops_at_line_boundary_with_continuation_and_inline_line_truncatio
     // Header + 2 lines = exactly 3 lines total (no embedded newline from single-line truncation!).
     assert_eq!(out_lines.len(), 3, "unexpected newlines in:\n{long_read}");
     assert!(out_lines[1].contains(" … [") && out_lines[1].contains(" chars omitted] … "), "{}", out_lines[1]);
-    assert!(out_lines[2].contains("  2 | second"), "{}", out_lines[2]);
+    assert_eq!(out_lines[2], "second");
 
     std::fs::remove_dir_all(root).ok();
 }
@@ -905,8 +906,8 @@ async fn read_deduplicates_unchanged_rereads_with_escape_hatch_and_invalidation(
 
     // 1. First read delivers the full 60 lines.
     let first = run(&ws, "read", json!({"path": "src/big.rs"})).await;
-    assert!(first.starts_with("[src/big.rs — lines 1–60 of 60 (complete file)]\n"), "{first}");
-    assert!(first.contains(" 60 | pub fn item_60()"), "{first}");
+    assert!(first.starts_with("[src/big.rs: lines 1–60 of 60 (complete file)]\n"), "{first}");
+    assert!(first.contains("pub fn item_60()"), "{first}");
 
     // 2. Redundant unchanged re-read of the same range (or a sub-range) returns a compact stub.
     let dup = run(&ws, "read", json!({"path": "src/big.rs", "offset": 10, "limit": 20})).await;
@@ -915,15 +916,15 @@ async fn read_deduplicates_unchanged_rereads_with_escape_hatch_and_invalidation(
 
     // 3. Escape hatch: immediately calling the same range again re-reads in full.
     let reread = run(&ws, "read", json!({"path": "src/big.rs", "offset": 10, "limit": 20})).await;
-    assert!(reread.starts_with("[src/big.rs — lines 10–29 of 60"), "{reread}");
-    assert!(reread.contains(" 10 | pub fn item_10()"), "{reread}");
+    assert!(reread.starts_with("[src/big.rs: lines 10–29 of 60"), "{reread}");
+    assert!(reread.contains("pub fn item_10()"), "{reread}");
 
     // 4. `clear_read_cache()` (pruning/compaction) invalidates read dedup while preserving stale-edit guard!
     let full_again = run(&ws, "read", json!({"path": "src/big.rs"})).await;
-    assert!(full_again.contains(" 60 | pub fn item_60()"), "{full_again}");
+    assert!(full_again.contains("pub fn item_60()"), "{full_again}");
     ws.clear_read_cache();
     let post_prune = run(&ws, "read", json!({"path": "src/big.rs"})).await;
-    assert!(post_prune.starts_with("[src/big.rs — lines 1–60 of 60 (complete file)]\n"), "{post_prune}");
+    assert!(post_prune.starts_with("[src/big.rs: lines 1–60 of 60 (complete file)]\n"), "{post_prune}");
 
     // External disk modification must still be caught by `edit` AND return fresh content on `read`.
     std::fs::write(root.join("app/src/big.rs"), format!("{content}pub fn item_61() {{}}\n")).unwrap();
@@ -935,7 +936,7 @@ async fn read_deduplicates_unchanged_rereads_with_escape_hatch_and_invalidation(
     .await;
     assert!(stale_err.contains("changed on disk since you last read it"), "{stale_err}");
     let fresh = run(&ws, "read", json!({"path": "src/big.rs"})).await;
-    assert!(fresh.contains(" 61 | pub fn item_61()"), "{fresh}");
+    assert!(fresh.contains("pub fn item_61()"), "{fresh}");
 
     std::fs::remove_dir_all(root).ok();
 }
@@ -2353,6 +2354,117 @@ async fn edit_multi_hunk_reports_skipped_unchanged_hunks() {
         std::fs::read_to_string(app.join("src/demo.rs")).unwrap(),
         "let x = 10;\nlet y = 2;\nlet z = 30;\n"
     );
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn exact_edit_strips_diff_from_llm_content_while_preserving_tui_display_and_fuzzy_diffs() {
+    let (root, ws) = workspace("edit-display-split");
+    let app = root.join("app");
+    std::fs::write(app.join("src/sample.rs"), "fn alpha() {\n    let v = 1;\n}\n").unwrap();
+
+    // Exact match: compact 1-line LLM content, full unified diff preserved in `entropy_display`.
+    let raw_exact = run(
+        &ws,
+        "edit",
+        json!({
+            "path": "src/sample.rs",
+            "old_string": "let v = 1;",
+            "new_string": "let v = 2;"
+        }),
+    )
+    .await;
+    let msg_exact = crate::attachments::build_tool_message("c_exact", &raw_exact);
+    assert_eq!(
+        msg_exact["content"].as_str(),
+        Some("Edited src/sample.rs (1 replacement).")
+    );
+    let display = msg_exact["entropy_display"].as_str().unwrap_or("");
+    assert!(display.contains("-    let v = 1;") && display.contains("+    let v = 2;"), "{display}");
+    // Wire preparation must strip `entropy_display` completely.
+    let wire_msg = crate::context::for_model(&msg_exact);
+    assert!(wire_msg.get("entropy_display").is_none(), "{wire_msg}");
+    assert_eq!(wire_msg["content"].as_str(), Some("Edited src/sample.rs (1 replacement)."));
+
+    // Post-edit notes must append to BOTH the LLM payload and the UI display payload.
+    let mut with_note = raw_exact.clone();
+    crate::attachments::append_tool_result_note(&mut with_note, "\n\n[Post-edit check failed]");
+    let msg_note = crate::attachments::build_tool_message("c_note", &with_note);
+    assert!(msg_note["content"].as_str().unwrap().ends_with("[Post-edit check failed]"));
+    assert!(msg_note["entropy_display"].as_str().unwrap().contains("+    let v = 2;"));
+    assert!(msg_note["entropy_display"].as_str().unwrap().ends_with("[Post-edit check failed]"));
+
+    // Fuzzy (indentation-adjusted) match keeps the diff inline in LLM `content` for verification.
+    let raw_fuzzy = run(
+        &ws,
+        "edit",
+        json!({
+            "path": "src/sample.rs",
+            "old_string": "let v = 2;",
+            "new_string": "let v = 3;\nlet w = 4;"
+        }),
+    )
+    .await;
+    let _ = raw_fuzzy;
+    std::fs::write(app.join("src/indent.rs"), "fn f() {\n        let a = 1;\n        let b = 2;\n}\n").unwrap();
+    let fuzzy = run(
+        &ws,
+        "edit",
+        json!({
+            "path": "src/indent.rs",
+            "old_string": "let a = 1;\nlet b = 2;",
+            "new_string": "let a = 10;\nlet b = 20;"
+        }),
+    )
+    .await;
+    let msg_fuzzy = crate::attachments::build_tool_message("c_fuzzy", &fuzzy);
+    assert!(msg_fuzzy.get("entropy_display").is_none());
+    assert!(msg_fuzzy["content"].as_str().unwrap().contains("[indentation-adjusted]"));
+    assert!(msg_fuzzy["content"].as_str().unwrap().contains("+        let a = 10;"));
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn grep_caps_default_page_at_60_and_bash_offload_biases_toward_tail() {
+    let (root, ws) = workspace("grep-cap-and-bash-tail");
+    let app = root.join("app");
+    let many_lines: String = (1..=90)
+        .map(|i| format!("let hit_{i:03} = \"needle\";\n"))
+        .collect();
+    std::fs::write(app.join("src/many.rs"), &many_lines).unwrap();
+
+    let page1 = run(&ws, "grep", json!({"pattern": "needle"})).await;
+    assert!(page1.contains("hit_001"), "{page1}");
+    assert!(page1.contains("hit_060"), "{page1}");
+    assert!(!page1.contains("hit_061"), "default grep page should stop at 60 matches:\n{page1}");
+    assert!(page1.contains("files_only=true") && page1.contains("offset=60"), "{page1}");
+
+    let page2 = run(&ws, "grep", json!({"pattern": "needle", "offset": 60})).await;
+    assert!(page2.contains("hit_061") && page2.contains("hit_090"), "{page2}");
+
+    // Tail-biased offload (20% head / 80% tail) preserves long trailing error output.
+    let big_log = format!(
+        "{}\n{}\n",
+        "HEAD_NOISE_".repeat(400),
+        "TAIL_ERROR_LINE_".repeat(120)
+    );
+    let offloaded = super::offload_if_large_for_workspace_with_head_pct(
+        &big_log,
+        "bash_tail_test",
+        2_000,
+        Some(ws.main()),
+        20,
+    );
+    let (head_part, tail_part) = offloaded.split_once("chars omitted").unwrap();
+    assert!(
+        tail_part.len() > head_part.len() * 2,
+        "expected tail-heavy split (20/80): head={} vs tail={}",
+        head_part.len(),
+        tail_part.len()
+    );
+    assert!(tail_part.contains("TAIL_ERROR_LINE_"));
 
     std::fs::remove_dir_all(root).ok();
 }

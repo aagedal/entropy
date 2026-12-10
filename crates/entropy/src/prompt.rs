@@ -453,33 +453,18 @@ pub fn build(cfg: &PromptConfig) -> String {
         }
     }
 
-    prompt.push_str("\nTools: `read`, `glob`, and `grep` to inspect code");
-    if cfg.edits {
-        prompt.push_str("; `edit` (read first) and `write` for files");
-    }
-    if cfg.commands {
-        prompt.push_str(&format!("; `bash` ({}) for commands", cfg.shell_label));
-    }
-    if cfg.subagents {
-        if cfg.edits && cfg.commands {
-            prompt.push_str("; `subagent` (research/`verify`/`worktree`)");
-        } else if cfg.commands {
-            prompt.push_str("; `subagent` (research/`verify`)");
-        } else {
-            prompt.push_str("; `subagent` for isolated read-only research");
-        }
-    }
-    prompt.push_str(".\n");
-
+    prompt.push('\n');
     match (cfg.edits, cfg.subagents) {
         (true, true) => prompt.push_str(
-            "Batch same-file edits in one `edit` (`edits` array); use `grep` for targeted lookups, `read(outline: true)` on directories for broad codebase surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
+            "Batch independent tool calls in parallel and same-file edits in one `edit` (`edits` array); read files before editing. Use `grep` for targeted lookups, `read(outline: true)` on directories/files for broad surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
         ),
-        (true, false) => prompt.push_str("Batch same-file edits in one `edit` (`edits` array).\n"),
+        (true, false) => prompt.push_str(
+            "Batch independent tool calls in parallel and same-file edits in one `edit` (`edits` array); read files before editing.\n",
+        ),
         (false, true) => prompt.push_str(
-            "Use `grep` for targeted lookups, `read(outline: true)` on directories for broad codebase surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
+            "Batch independent tool calls in parallel; use `grep` for targeted lookups, `read(outline: true)` on directories/files for broad surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
         ),
-        (false, false) => {}
+        (false, false) => prompt.push_str("Batch independent tool calls in parallel.\n"),
     }
 
     if !cfg.edits {
@@ -578,7 +563,12 @@ mod tests {
         let p = build(&cfg);
         assert!(p.contains("Also read-only: /a/docs"));
         assert!(p.contains("`edit`") && !p.contains("`bash`"));
-        assert!(p.contains("Batch same-file edits") && p.contains("read(outline: true)") && p.contains("subagent"));
+        assert!(
+            p.contains("Batch independent tool calls in parallel")
+                && p.contains("same-file edits")
+                && p.contains("read(outline: true)")
+                && p.contains("subagent")
+        );
         assert!(p.contains("Run `cargo test` before finishing."));
         // Base prompt + short AGENTS.md should stay well under 2000 chars (~500 tokens).
         assert!(p.len() < 2000, "prompt too long: {} chars", p.len());

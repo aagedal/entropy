@@ -18,7 +18,8 @@ use super::process::{
 };
 use super::{
     HostFileSystem, MAX_RESULT, PathMapper, WorkspaceFolder, clip, clip_inline,
-    is_offloaded_output_file_for_workspace, offload_if_large_for_workspace_async, tail_diagnostic,
+    is_offloaded_output_file_for_workspace, offload_if_large_for_workspace_with_head_pct_async,
+    tail_diagnostic,
 };
 
 const POST_EDIT_TAIL_LINES: usize = 30;
@@ -26,6 +27,7 @@ const POST_EDIT_TAIL_CHARS: usize = 2_000;
 const MAX_READ_LINES: usize = 2000;
 const MAX_LINE: usize = 2000;
 const MAX_MATCHES: usize = 200;
+const DEFAULT_GREP_MATCHES: usize = 60;
 const MAX_LISTED: usize = 500;
 const MAX_READ_FILE: u64 = 16 << 20;
 const MAX_SEARCHED_FILE: u64 = 2 << 20;
@@ -871,22 +873,34 @@ impl Workspace {
                     && matches!(name, "write" | "edit")
                     && let Some(tail) = self.run_post_edit_check(&args, cancel).await
                 {
-                    text.push_str(&tail);
+                    crate::attachments::append_tool_result_note(&mut text, &tail);
                 }
+                let head_pct = if name == "bash" { 20 } else { 60 };
                 if let Some(cap) = max_inline_chars {
                     if !call_id.is_empty() {
-                        offload_if_large_for_workspace_async(
+                        offload_if_large_for_workspace_with_head_pct_async(
                             text,
                             call_id.to_string(),
                             cap,
                             Some(self.main().to_path_buf()),
+                            head_pct,
                         )
                         .await
                     } else {
-                        clip(&text, cap)
+                        let (llm, disp) = crate::attachments::split_tool_display(&text);
+                        let clipped = clip(llm, cap);
+                        match disp {
+                            Some(d) => crate::attachments::encode_tool_with_display(&clipped, d),
+                            None => clipped,
+                        }
                     }
                 } else {
-                    clip(&text, MAX_RESULT)
+                    let (llm, disp) = crate::attachments::split_tool_display(&text);
+                    let clipped = clip(llm, MAX_RESULT);
+                    match disp {
+                        Some(d) => crate::attachments::encode_tool_with_display(&clipped, d),
+                        None => clipped,
+                    }
                 }
             }
             Err(e) => format!("Error: {e}"),
@@ -1111,13 +1125,12 @@ impl Workspace {
             ));
         }
 
-        let num_width = total.to_string().len().max(3);
-        // Reserve headroom for the header line (and an optional remaining-file symbol outline when
-        // a large code/markdown file will hit the byte budget) so the response stays within budget.
-        let header_reserve = shown.len() + 128;
-        let est_formatted_bytes = bytes
-            .len()
-            .saturating_add(total.saturating_mul(num_width + 4));
+        // Reserve headroom for the compact header line (and an optional remaining-file symbol
+        // outline when a large code/markdown file will hit the byte budget) so the response stays
+        // within budget. Emit raw lines without per-line number gutters (like Pi) to save ~20-35%
+        // context tokens and avoid local models copying gutters into `edit.old_string`.
+        let header_reserve = shown.len() + 96;
+        let est_formatted_bytes = bytes.len();
         let outline_reserve = if byte_budget >= MIN_BUDGET_FOR_TRUNCATED_OUTLINE
             && est_formatted_bytes > byte_budget
             && super::outline::supports_outline(&path)
@@ -1136,10 +1149,7 @@ impl Workspace {
 
         for (i, line) in lines[offset - 1..max_end].iter().enumerate() {
             let line_no = offset + i;
-            let formatted = format!(
-                "{line_no:>num_width$} | {}\n",
-                clip_inline(line, MAX_LINE)
-            );
+            let formatted = format!("{}\n", clip_inline(line, MAX_LINE));
             if !body.is_empty() && body.len() + formatted.len() > body_budget {
                 truncated_by_budget = true;
                 break;
@@ -1161,17 +1171,15 @@ impl Workspace {
         let header = if truncated_by_budget {
             let next = end + 1;
             format!(
-                "[{shown} — lines {offset}–{end} of {total} (truncated at byte budget; call read(path={shown:?}, offset={next}) to continue)]\n"
+                "[{shown}: lines {offset}–{end} of {total} (truncated at byte budget; use offset={next})]\n"
             )
         } else if offset == 1 && end == total {
-            format!("[{shown} — lines 1–{total} of {total} (complete file)]\n")
+            format!("[{shown}: lines 1–{total} of {total} (complete file)]\n")
         } else if end < total {
             let next = end + 1;
-            format!(
-                "[{shown} — lines {offset}–{end} of {total} (call read(path={shown:?}, offset={next}) to continue)]\n"
-            )
+            format!("[{shown}: lines {offset}–{end} of {total} (next offset={next})]\n")
         } else {
-            format!("[{shown} — lines {offset}–{end} of {total} (end of file)]\n")
+            format!("[{shown}: lines {offset}–{end} of {total} (end of file)]\n")
         };
 
         let outline_footer = if truncated_by_budget && end < total && outline_reserve > 0 {
@@ -1179,7 +1187,7 @@ impl Workspace {
             super::outline::heuristic_outline_after(&path, &text, end, map_budget).map(|map| {
                 let next = end + 1;
                 format!(
-                    "\n[Remaining outline (lines {next}–{total}) — jump via read(path={shown:?}, offset=<line>)]:\n{map}"
+                    "\n[Remaining outline (lines {next}–{total}) — jump via offset=<line>]:\n{map}"
                 )
             })
         } else {
@@ -1383,7 +1391,7 @@ impl Workspace {
                                 seen_matches += 1;
                                 continue;
                             }
-                            if matches >= MAX_MATCHES {
+                            if matches >= DEFAULT_GREP_MATCHES {
                                 has_more = true;
                                 break 'files;
                             }
@@ -1406,7 +1414,7 @@ impl Workspace {
                                 seen_matches += 1;
                                 continue;
                             }
-                            if matches >= MAX_MATCHES {
+                            if matches >= DEFAULT_GREP_MATCHES {
                                 has_more = true;
                                 break;
                             }
@@ -1461,8 +1469,8 @@ impl Workspace {
             }
             if has_more {
                 out.push_str(&format!(
-                    "(more matches; narrow the search or pass offset={})\n",
-                    match_offset + MAX_MATCHES
+                    "(more matches; narrow the search, pass files_only=true, or offset={})\n",
+                    match_offset + DEFAULT_GREP_MATCHES
                 ));
             }
             Ok(out)
@@ -1912,12 +1920,18 @@ impl Workspace {
         }
 
         let file_count = changed.len();
-        let mut out = format!(
+        let file_list = touched_shown.join(", ");
+        let llm_summary = format!(
+            "{label} ({total_edits} edit{} across {file_count} file{}: {file_list}).",
+            if total_edits == 1 { "" } else { "s" },
+            if file_count == 1 { "" } else { "s" },
+        );
+        let mut display = format!(
             "{label} ({total_edits} edit{} across {file_count} file{}).",
             if total_edits == 1 { "" } else { "s" },
             if file_count == 1 { "" } else { "s" },
         );
-        let diff_budget = byte_budget.saturating_sub(256).max(out.len() + 512);
+        let diff_budget = byte_budget.saturating_sub(256).max(display.len() + 512);
         let per_file_lines = if file_count <= 2 { 60 } else { 24 };
         let mut diffs_written = 0usize;
         for (idx, file) in changed.iter().enumerate() {
@@ -1926,22 +1940,27 @@ impl Workspace {
                 continue;
             }
             let addition = format!("\n\n{diff}");
-            if diffs_written > 0 && out.len() + addition.len() > diff_budget {
+            if diffs_written > 0 && display.len() + addition.len() > diff_budget {
                 let remaining = file_count.saturating_sub(idx);
-                out.push_str(&format!(
+                display.push_str(&format!(
                     "\n\n… ({remaining} more modified file diff{} omitted)",
                     if remaining == 1 { "" } else { "s" }
                 ));
                 break;
             }
-            out.push_str(&addition);
+            display.push_str(&addition);
             diffs_written += 1;
         }
 
+        let mut out = if diffs_written > 0 {
+            crate::attachments::encode_tool_with_display(&llm_summary, &display)
+        } else {
+            llm_summary
+        };
         if !defer_post_edit
             && let Some(tail) = self.run_post_edit_check_batch(&touched_shown, cancel).await
         {
-            out.push_str(&tail);
+            crate::attachments::append_tool_result_note(&mut out, &tail);
         }
         Ok(out)
     }
@@ -2268,6 +2287,14 @@ impl Workspace {
             if outcome.replacements == 1 { "" } else { "s" }
         );
         if !outcome.diff.is_empty() {
+            if outcome.strategy == edit::MatchStrategy::Exact {
+                // Keep the full unified diff for TUI/transcript display while sending only the
+                // concise 1-line confirmation to the LLM (avoiding echoing `old_string`/`new_string`
+                // back into context on exact matches). Fuzzy matches keep the diff inline so the
+                // model can verify what actually changed.
+                let display = format!("{summary}\n\n{}", outcome.diff);
+                return Ok(crate::attachments::encode_tool_with_display(&summary, &display));
+            }
             summary.push_str("\n\n");
             summary.push_str(&outcome.diff);
         }
