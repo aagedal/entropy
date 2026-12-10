@@ -265,6 +265,19 @@ pub(crate) fn offload_if_large_for_workspace(
     max_inline_chars: usize,
     workspace_root: Option<&Path>,
 ) -> String {
+    offload_if_large_for_workspace_with_head_pct(text, call_id, max_inline_chars, workspace_root, 60)
+}
+
+/// Configurable head/tail split variant of [`offload_if_large_for_workspace`]: `head_pct` controls
+/// the fraction of `max_inline_chars` kept from the start (`60` default, `20` for tail-heavy
+/// `bash` build/test logs so errors and summaries at the end remain inline).
+pub(crate) fn offload_if_large_for_workspace_with_head_pct(
+    text: &str,
+    call_id: &str,
+    max_inline_chars: usize,
+    workspace_root: Option<&Path>,
+    head_pct: usize,
+) -> String {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -275,10 +288,14 @@ pub(crate) fn offload_if_large_for_workspace(
         return text.to_string();
     }
 
-    let count = text.chars().count();
+    // If a UI-only display envelope is attached (e.g. exact-match `edit` diff), size and offload
+    // strictly against the compact LLM payload while preserving the UI display payload intact.
+    let (llm_text, display_opt) = crate::attachments::split_tool_display(text);
+    let count = llm_text.chars().count();
     if count <= max_inline_chars {
         return text.to_string();
     }
+    let text = llm_text;
     let safe_id: String = call_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -289,7 +306,8 @@ pub(crate) fn offload_if_large_for_workspace(
     let pid = std::process::id();
     let path = std::env::temp_dir().join(format!("entropy-out-{pid}-{seq}-{safe_id}.txt"));
 
-    let head_len = (max_inline_chars * 3) / 5;
+    let pct = head_pct.clamp(10, 90);
+    let head_len = (max_inline_chars.saturating_mul(pct)) / 100;
     let tail_len = max_inline_chars.saturating_sub(head_len);
     let head: String = text.chars().take(head_len).collect();
     let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
@@ -326,7 +344,7 @@ pub(crate) fn offload_if_large_for_workspace(
     let written = opts
         .open(&path)
         .and_then(|mut f| f.write_all(text.as_bytes()));
-    if written.is_ok() {
+    let offloaded = if written.is_ok() {
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
         offloaded_output_registry()
             .lock()
@@ -348,6 +366,10 @@ pub(crate) fn offload_if_large_for_workspace(
         }
     } else {
         format!("{head}\n… [{omitted} characters cut] …\n{tail}")
+    };
+    match display_opt {
+        Some(display) => crate::attachments::encode_tool_with_display(&offloaded, display),
+        None => offloaded,
     }
 }
 
@@ -366,12 +388,36 @@ pub(crate) async fn offload_if_large_for_workspace_async(
     max_inline_chars: usize,
     workspace_root: Option<PathBuf>,
 ) -> String {
-    if crate::attachments::is_encoded_tool_image(&text) || text.chars().count() <= max_inline_chars
+    offload_if_large_for_workspace_with_head_pct_async(
+        text,
+        call_id,
+        max_inline_chars,
+        workspace_root,
+        60,
+    )
+    .await
+}
+
+pub(crate) async fn offload_if_large_for_workspace_with_head_pct_async(
+    text: String,
+    call_id: String,
+    max_inline_chars: usize,
+    workspace_root: Option<PathBuf>,
+    head_pct: usize,
+) -> String {
+    let (llm_text, _) = crate::attachments::split_tool_display(&text);
+    if crate::attachments::is_encoded_tool_image(&text) || llm_text.chars().count() <= max_inline_chars
     {
         return text;
     }
     tokio::task::spawn_blocking(move || {
-        offload_if_large_for_workspace(&text, &call_id, max_inline_chars, workspace_root.as_deref())
+        offload_if_large_for_workspace_with_head_pct(
+            &text,
+            &call_id,
+            max_inline_chars,
+            workspace_root.as_deref(),
+            head_pct,
+        )
     })
     .await
     .unwrap_or_default()

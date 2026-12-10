@@ -502,6 +502,25 @@ impl TurnConfig {
         self.max_steps = max_steps.max(1);
         self
     }
+
+    /// Builds the exact OpenAI tool schema list offered to the model for this turn.
+    ///
+    /// Omits the interactive `tasks` checklist tool in read-only/Plan mode and headless
+    /// (`non_interactive`) runs so models neither pay its schema tokens nor burn extra steps
+    /// updating an invisible checklist.
+    pub fn tool_definitions(&self) -> Vec<Value> {
+        let mut tools = self.workspace.definitions();
+        if self.workspace.allows_actions() && !self.non_interactive {
+            tools.push(tasks_tool_definition());
+        }
+        if let Some(sub) = &self.subagents {
+            tools.push(sub.tool_definition());
+        }
+        for provider in &self.extra_tools {
+            tools.extend(provider.definitions());
+        }
+        tools
+    }
 }
 
 /// Detects doom loops when the model repeats the exact same `(tool, args)` 3× in a row

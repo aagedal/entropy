@@ -1310,7 +1310,7 @@ async fn tui_event_loop(
                         Some(state.sessions.clone()),
                         None,
                         None,
-                        true,
+                        false,
                         host,
                     ) {
                         state.cache_warm_in_flight = true;
@@ -1319,6 +1319,7 @@ async fn tui_event_loop(
                         let seq = state.warm_seq;
                         warm_handle_seq = seq;
                         let chat_id = state.chat.id.clone();
+                        let tools = turn_cfg.tool_definitions();
                         let ep = turn_cfg.endpoint;
                         let model = ep.model.clone();
                         let completions_url = ep.completions_url.clone();
@@ -1327,14 +1328,6 @@ async fn tui_event_loop(
                             entropy::WireProtocol::AnthropicMessages,
                         );
                         let sys = turn_cfg.system_prompt;
-                        let mut tools = turn_cfg.workspace.definitions();
-                        tools.push(entropy::engine::tasks_tool_definition());
-                        if let Some(sub) = &turn_cfg.subagents {
-                            tools.push(sub.tool_definition());
-                        }
-                        for provider in &turn_cfg.extra_tools {
-                            tools.extend(provider.definitions());
-                        }
                         let tx_warm = tx.clone();
                         warm_handle = Some(tokio::spawn(async move {
                             let client = entropy::http_client();

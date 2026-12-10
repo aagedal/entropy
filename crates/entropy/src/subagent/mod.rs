@@ -731,6 +731,8 @@ pub async fn run_subagent_loop_with_capabilities(
         let wire = endpoint.wire_protocol();
         let budget = ContextBudget::for_subagent(endpoint.context_window);
         let mut prune_state = PruneState::default();
+        let mut calibrator = crate::context::TokenCalibrator::default();
+        let mut last_reported_prompt_tokens: Option<u64> = None;
         let mut doom_guard = DoomLoopGuard::default();
         let system = json!({ "role": "system", "content": system_text });
         let mut messages = if prior_messages.is_empty() {
@@ -748,17 +750,18 @@ pub async fn run_subagent_loop_with_capabilities(
                 return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
             }
             let mut active = context::active_messages_for_wire_slice(&messages, wire);
-            let prune_report = context::apply_pruning_epoch(
+            let (prune_report, mut step_est_prompt) = context::apply_pruning_epoch_with_observed(
                 &system,
                 &mut active,
                 &tools,
                 &budget,
                 &mut prune_state,
+                Some(&calibrator),
+                last_reported_prompt_tokens,
             );
             if prune_report.epoch_triggered {
                 workspace.clear_read_cache();
             }
-            let step_est_prompt = context::estimate_request_tokens(&system, &active, &tools);
 
             let reply = {
                 let mut overflow_retried = false;
@@ -781,6 +784,8 @@ pub async fn run_subagent_loop_with_capabilities(
                             if context::emergency_prune_tool_outputs(&mut active, &mut prune_state) > 0
                             {
                                 workspace.clear_read_cache();
+                                step_est_prompt =
+                                    context::estimate_request_tokens(&system, &active, &tools);
                                 continue;
                             }
                             return Err(err);
@@ -799,12 +804,43 @@ pub async fn run_subagent_loop_with_capabilities(
                 &mut has_usage,
                 observer,
             );
+            if let Some(u) = reply.usage {
+                calibrator.record(step_est_prompt, u.prompt_tokens);
+                let has_valid_reasoning_blocks = wire == crate::WireProtocol::AnthropicMessages
+                    && reply.reasoning_blocks.iter().any(|b| match b["type"].as_str() {
+                        Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
+                        Some("redacted_thinking") => {
+                            b["data"].as_str().is_some_and(|s| !s.is_empty())
+                        }
+                        _ => false,
+                    });
+                let keeps_reasoning = (matches!(
+                    wire,
+                    crate::WireProtocol::AnthropicMessages | crate::WireProtocol::GoogleGenAi
+                ) && (reply.reasoning_signature.as_deref().is_some_and(|s| !s.is_empty())
+                    || has_valid_reasoning_blocks))
+                    || (wire == crate::WireProtocol::OpenAiCompletions && !reply.calls.is_empty());
+                let stripped_reasoning_est = if keeps_reasoning {
+                    0
+                } else if reply.reasoning_tokens > 0 {
+                    reply.reasoning_tokens
+                } else if reply.reasoning.is_empty() {
+                    0
+                } else {
+                    (reply.reasoning.len() as u64).div_ceil(4)
+                };
+                let carried_completion = u.completion_tokens.saturating_sub(stripped_reasoning_est);
+                last_reported_prompt_tokens =
+                    Some(u.prompt_tokens.saturating_add(carried_completion));
+            } else {
+                last_reported_prompt_tokens = None;
+            }
             let step_tokens = reply.usage.map_or_else(
                 || {
                     let out_est = ((reply.content.len() + reply.reasoning.len()) as u64)
                         .div_ceil(4)
                         .max(1);
-                    step_est_prompt.saturating_add(out_est)
+                    calibrator.adjust(step_est_prompt).saturating_add(out_est)
                 },
                 |u| {
                     if u.total_tokens > 0 {

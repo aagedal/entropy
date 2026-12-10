@@ -31,6 +31,25 @@ fn tool_image_marker() -> &'static str {
     })
 }
 
+fn tool_display_marker() -> &'static str {
+    static MARKER: OnceLock<String> = OnceLock::new();
+    MARKER.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        if getrandom::fill(&mut bytes).is_err() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u128, |d| d.as_nanos());
+            let pid = u64::from(std::process::id());
+            let addr = (&bytes as *const [u8; 16] as usize) as u64;
+            let lo = (nanos as u64) ^ pid.wrapping_mul(0x94D0_49BB_1331_11EB);
+            let hi = ((nanos >> 64) as u64) ^ addr.wrapping_mul(0x517C_C1B7_2722_0A95);
+            bytes[..8].copy_from_slice(&lo.to_le_bytes());
+            bytes[8..].copy_from_slice(&hi.to_le_bytes());
+        }
+        format!("\n__ENTROPY_DISPLAY_{}__:", hex::encode(bytes))
+    })
+}
+
 /// A validated image attachment ready to encode into an OpenAI multimodal `image_url` part.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageAttachment {
@@ -168,16 +187,36 @@ pub(crate) fn is_encoded_tool_image(raw_result: &str) -> bool {
         .is_some_and(|(_, data_url)| data_url.starts_with("data:image/"))
 }
 
-/// Returns the human-readable header portion of an encoded tool image envelope, stripping the
-/// per-process anti-forgery marker and raw base64 payload before displaying in UI/observer events.
+/// Returns the human-readable portion of an encoded tool envelope for UI/observer display:
+/// strips raw base64 image payloads and unwraps UI-only display envelopes (e.g. exact-match diffs).
 pub(crate) fn redact_tool_image_for_display(raw_result: &str) -> &str {
-    let marker = tool_image_marker();
-    if let Some((header, data_url)) = raw_result.split_once(marker)
+    let img_marker = tool_image_marker();
+    if let Some((header, data_url)) = raw_result.split_once(img_marker)
         && data_url.starts_with("data:image/")
     {
-        header
-    } else {
-        raw_result
+        return header;
+    }
+    let disp_marker = tool_display_marker();
+    if let Some((_, display)) = raw_result.split_once(disp_marker) {
+        return display;
+    }
+    raw_result
+}
+
+/// Encodes a tool result that carries a compact `llm_text` (sent to the model) alongside a richer
+/// `display_text` (rendered in TUI bubbles/transcripts and stripped on the wire).
+pub(crate) fn encode_tool_with_display(llm_text: &str, display_text: &str) -> String {
+    let marker = tool_display_marker();
+    format!("{llm_text}{marker}{display_text}")
+}
+
+/// Splits an optional UI-only display envelope into `(llm_text, Some(display_text))`, or
+/// `(raw_result, None)` when no display envelope is attached.
+pub(crate) fn split_tool_display(raw_result: &str) -> (&str, Option<&str>) {
+    let marker = tool_display_marker();
+    match raw_result.split_once(marker) {
+        Some((llm, display)) => (llm, Some(display)),
+        None => (raw_result, None),
     }
 }
 
@@ -188,25 +227,34 @@ pub fn encode_tool_image_result(shown: &str, mime: &str, size_bytes: usize, base
     format!("[Image: {shown} ({mime}, {size_bytes} bytes)]{marker}data:{mime};base64,{base64}")
 }
 
-/// Appends diagnostic or steering notes (e.g. `PostTool` hook output or doom-loop nudges) to a
-/// raw tool result without corrupting any encoded multimodal image payload.
+/// Appends diagnostic or steering notes (e.g. `PostTool` hook output, `post_edit_check`, or
+/// doom-loop nudges) to a raw tool result without corrupting encoded image or display envelopes.
 pub fn append_tool_result_note(raw_result: &mut String, note: &str) {
     if note.is_empty() {
         return;
     }
-    let marker = tool_image_marker();
-    if let Some(idx) = raw_result.find(marker) {
+    let img_marker = tool_image_marker();
+    if let Some(idx) = raw_result.find(img_marker) {
         raw_result.insert_str(idx, note);
-    } else {
-        raw_result.push_str(note);
+        return;
     }
+    let disp_marker = tool_display_marker();
+    if let Some(idx) = raw_result.find(disp_marker) {
+        // Append the note to both the compact LLM payload and the richer UI display payload.
+        raw_result.push_str(note);
+        raw_result.insert_str(idx, note);
+        return;
+    }
+    raw_result.push_str(note);
 }
 
-/// Builds a canonical `role: "tool"` message: plain string for normal text outputs, or a multimodal
-/// `[text, image_url]` content array when `raw_result` carries an image read from the workspace.
+/// Builds a canonical `role: "tool"` message: plain string for normal text outputs, a multimodal
+/// `[text, image_url]` content array for workspace images, or a message with compact `content`
+/// plus UI-only `entropy_display` (stripped before sending to any model) when a display envelope
+/// is attached.
 pub fn build_tool_message(call_id: &str, raw_result: &str) -> Value {
-    let marker = tool_image_marker();
-    if let Some((header, data_url)) = raw_result.split_once(marker)
+    let img_marker = tool_image_marker();
+    if let Some((header, data_url)) = raw_result.split_once(img_marker)
         && data_url.starts_with("data:image/")
     {
         let name = header
@@ -224,6 +272,14 @@ pub fn build_tool_message(call_id: &str, raw_result: &str) -> Value {
                     "entropy_image_name": name,
                 }
             ]
+        });
+    }
+    if let Some((llm_text, Some(display_text))) = Some(split_tool_display(raw_result)) {
+        return json!({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": llm_text,
+            "entropy_display": display_text,
         });
     }
     json!({

@@ -2802,3 +2802,61 @@ async fn main_turn_injects_soft_and_final_step_budget_nudges_and_finishes_cleanl
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn turn_config_tool_definitions_gates_tasks_to_interactive_build_mode() {
+    let dir = std::env::temp_dir().join(format!("entropy-tasks-gate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let ep = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "m", 65_536);
+
+    // Interactive Build mode includes `tasks`.
+    let build_ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let interactive_build = TurnConfig::new(store.clone(), ep.clone(), "sys", build_ws);
+    let names_interactive: Vec<String> = interactive_build
+        .tool_definitions()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(names_interactive.iter().any(|n| n == "tasks"), "{names_interactive:?}");
+
+    // Headless (`non_interactive`) Build mode omits `tasks`.
+    let build_ws2 = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let headless_build =
+        TurnConfig::new(store.clone(), ep.clone(), "sys", build_ws2).with_non_interactive(true);
+    let names_headless: Vec<String> = headless_build
+        .tool_definitions()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(!names_headless.iter().any(|n| n == "tasks"), "{names_headless:?}");
+
+    // Interactive Plan (read-only) mode omits `tasks`.
+    let plan_ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: false }],
+        None,
+        false,
+    )
+    .unwrap();
+    let interactive_plan = TurnConfig::new(store, ep, "sys", plan_ws);
+    let names_plan: Vec<String> = interactive_plan
+        .tool_definitions()
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(!names_plan.iter().any(|n| n == "tasks"), "{names_plan:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

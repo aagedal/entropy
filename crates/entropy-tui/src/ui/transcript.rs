@@ -555,7 +555,10 @@ fn render_message_lines(
                 .get(call_id)
                 .map(|(n, a)| (n.as_str(), a.as_str()))
                 .unwrap_or(("tool", ""));
-            let content = msg["content"].as_str().unwrap_or("");
+            let content = msg["entropy_display"]
+                .as_str()
+                .or_else(|| msg["content"].as_str())
+                .unwrap_or("");
             render_tool_card(
                 &mut out,
                 tool_name,
@@ -953,7 +956,10 @@ pub fn render_message_for_scrollback(
                 .get(call_id)
                 .map(|(n, a)| (n.as_str(), a.as_str()))
                 .unwrap_or(("tool", ""));
-            let content = msg["content"].as_str().unwrap_or("");
+            let content = msg["entropy_display"]
+                .as_str()
+                .or_else(|| msg["content"].as_str())
+                .unwrap_or("");
             render_tool_card(&mut out, name, args, content, expand_tools, bot_max_box, width);
             out.push(Line::default());
         }
@@ -983,7 +989,11 @@ pub fn format_plain_transcript(state: &AppState) -> String {
                     out.push_str(reasoning);
                     out.push_str("\n\n");
                 }
-                let content = msg["content"].as_str().unwrap_or("").trim();
+                let content = msg["entropy_display"]
+                    .as_str()
+                    .or_else(|| msg["content"].as_str())
+                    .unwrap_or("")
+                    .trim();
                 if !content.is_empty() {
                     out.push_str("=== Entropy ===\n");
                     out.push_str(content);
@@ -998,7 +1008,11 @@ pub fn format_plain_transcript(state: &AppState) -> String {
                     .unwrap_or(("tool", ""));
                 let summary = summarize_tool_args(name, args);
                 out.push_str(&format!("[tool: {name} {summary}]\n"));
-                let content = msg["content"].as_str().unwrap_or("").trim();
+                let content = msg["entropy_display"]
+                    .as_str()
+                    .or_else(|| msg["content"].as_str())
+                    .unwrap_or("")
+                    .trim();
                 if state.expand_tools {
                     out.push_str(content);
                 } else {
