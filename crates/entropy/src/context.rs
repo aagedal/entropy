@@ -1278,10 +1278,13 @@ pub(crate) fn apply_pruning_epoch_with_observed(
     let compact_threshold = budget.compact_threshold();
     let reached_target = planned_effective <= target;
     let meets_batch_yield = saved_effective >= min_savings;
+    // At the compaction boundary, only avert Stage 2 when pruning reclaims a substantial
+    // fraction of a normal epoch AND leaves at least half an epoch of real runway below
+    // `compact_threshold` — otherwise we pay a 15k+ KV-cache bust right before compacting anyway.
     let averts_compaction = effective_before >= compact_threshold
         && planned_effective < compact_threshold
-        && saved_effective >= min_savings / 2
-        && compact_threshold.saturating_sub(planned_effective) >= min_savings / 4;
+        && saved_effective >= min_savings.saturating_mul(3) / 4
+        && compact_threshold.saturating_sub(planned_effective) >= min_savings / 2;
 
     if planned.is_empty() || !(reached_target || meets_batch_yield || averts_compaction) {
         return (
@@ -2741,44 +2744,49 @@ pub const ETA_VALUE: usize = 7007;
         let budget = ContextBudget::for_window(24_576); // compact=19,660, min_save=2,457
         let system = json!({"role": "system", "content": "sys"});
 
-        // Case A: At 20,000 tokens, a tiny 400-token prunable output cannot even drop below compact_threshold.
-        let mut msgs_futile = vec![
+        // Case A: At 20,000 tokens, a ~1,300-token prunable output leaves only ~960 tokens of
+        // clearance below compact_threshold (< min_save/2 = 1,228) and saves < 3/4 * min_save
+        // (1,842). Must skip so we don't pay a 16k+ KV-cache bust right before Stage 2 compaction.
+        let mut msgs_thin = vec![
             json!({"role": "user", "content": "task"}),
-            json!({"role": "assistant", "content": "x".repeat(78_400)}), // 19,600 tok
+            json!({"role": "assistant", "content": "x".repeat(74_800)}), // 18,700 tok
             json!({
                 "role": "assistant",
                 "content": "",
-                "tool_calls": [{"id": "small_old", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"ls"}"#}}]
+                "tool_calls": [{"id": "thin_old", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}]
             }),
-            json!({"role": "tool", "tool_call_id": "small_old", "content": "file\n".repeat(320)}), // 1,600 chars (~400 tok)
+            json!({"role": "tool", "tool_call_id": "thin_old", "content": "line\n".repeat(1_040)}), // 5,200 chars (~1,300 tok)
         ];
         for i in 1..=4 {
-            msgs_futile.push(json!({"role": "tool", "tool_call_id": format!("r{i}"), "content": "ok"}));
+            msgs_thin.push(json!({"role": "tool", "tool_call_id": format!("r{i}"), "content": "ok"}));
         }
         let mut state_a = PruneState::default();
         let (rep_a, _) = apply_pruning_epoch_with_observed(
             &system,
-            &mut msgs_futile,
+            &mut msgs_thin,
             &[],
             &budget,
             &mut state_a,
             None,
             Some(20_000),
         );
-        assert!(!rep_a.epoch_triggered, "futile prune at compact_threshold must not fire");
+        assert!(
+            !rep_a.epoch_triggered,
+            "thin-clearance prune at compact_threshold must not waste a KV-cache bust right before compaction"
+        );
 
-        // Case B: At 20,000 tokens, a 1,700-token prunable output (< 2,457 normal batch threshold,
-        // but >= min_save/2 = 1,228 and clears compact_threshold by >= min_save/4 = 614) SHOULD
-        // fire to avert an expensive Stage 2 compaction LLM call.
+        // Case B: At 20,000 tokens, a ~2,000-token prunable output (< 2,457 normal batch threshold,
+        // but >= 3/4 * min_save = 1,842 and clears compact_threshold by >= min_save/2 = 1,228)
+        // SHOULD fire to avert an expensive Stage 2 compaction LLM call.
         let mut msgs_rescue = vec![
             json!({"role": "user", "content": "task"}),
-            json!({"role": "assistant", "content": "x".repeat(73_200)}), // 18,300 tok
+            json!({"role": "assistant", "content": "x".repeat(72_000)}), // 18,000 tok
             json!({
                 "role": "assistant",
                 "content": "",
                 "tool_calls": [{"id": "med_old", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}}]
             }),
-            json!({"role": "tool", "tool_call_id": "med_old", "content": "line\n".repeat(1_360)}), // 6,800 chars (~1,700 tok)
+            json!({"role": "tool", "tool_call_id": "med_old", "content": "line\n".repeat(1_600)}), // 8,000 chars (~2,000 tok)
         ];
         for i in 1..=4 {
             msgs_rescue.push(json!({"role": "tool", "tool_call_id": format!("r{i}"), "content": "ok"}));
@@ -2799,6 +2807,12 @@ pub const ETA_VALUE: usize = 7007;
             raw_after < budget.compact_threshold(),
             "post-prune tokens ({raw_after}) should drop below compact_threshold ({})",
             budget.compact_threshold()
+        );
+        assert!(
+            budget.compact_threshold().saturating_sub(raw_after) >= budget.min_prune_epoch_savings() / 2,
+            "expected >= {} tokens of clearance below compact_threshold, got {}",
+            budget.min_prune_epoch_savings() / 2,
+            budget.compact_threshold().saturating_sub(raw_after)
         );
     }
 }
