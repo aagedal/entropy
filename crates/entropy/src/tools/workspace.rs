@@ -2093,28 +2093,30 @@ impl Workspace {
             .map_err(|e| format!("write task failed: {e}"))??
         };
 
-        let mut msg = if append && existed {
+        let final_lines = final_content.lines().count();
+        let msg = if append && existed {
             format!(
                 "Appended to {} (+{} lines, {} total).",
                 shown,
                 content.lines().count(),
-                final_content.lines().count(),
+                final_lines,
             )
-        } else {
-            format!(
-                "{} {} ({} lines).",
-                if existed { "Replaced" } else { "Created" },
-                shown,
-                final_content.lines().count(),
-            )
-        };
-        if let Some(prev) = before {
-            let diff = edit::unified_diff(&shown, &prev, &final_content, 2, 80);
-            if !diff.is_empty() {
-                msg.push_str("\n\n");
-                msg.push_str(&diff);
+        } else if existed {
+            match before.as_deref() {
+                Some(prev) if prev == final_content => {
+                    format!("Replaced {shown} ({final_lines} lines, unchanged).")
+                }
+                Some(prev) => {
+                    format!(
+                        "Replaced {shown} ({final_lines} lines, was {} lines).",
+                        prev.lines().count(),
+                    )
+                }
+                None => format!("Replaced {shown} ({final_lines} lines)."),
             }
-        }
+        } else {
+            format!("Created {shown} ({final_lines} lines).")
+        };
         Ok(msg)
     }
 
@@ -2248,8 +2250,20 @@ impl Workspace {
         } else {
             format!(" [{}]", outcome.strategy.label())
         };
+        let skip_note = match outcome.skipped_unchanged.as_slice() {
+            [] => String::new(),
+            [one] => format!("; skipped unchanged hunk #{one}"),
+            many => {
+                let list = many
+                    .iter()
+                    .map(|n| format!("#{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("; skipped unchanged hunks {list}")
+            }
+        };
         let mut summary = format!(
-            "Edited {shown} ({} replacement{}){note}.",
+            "Edited {shown} ({} replacement{}{skip_note}){note}.",
             outcome.replacements,
             if outcome.replacements == 1 { "" } else { "s" }
         );

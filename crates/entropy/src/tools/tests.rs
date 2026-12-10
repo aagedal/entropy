@@ -222,6 +222,23 @@ async fn offloads_large_output_and_allows_readonly_read_and_grep() {
     let offloaded = offload_if_large(&big, &call_id, 1_000);
     assert!(offloaded.contains("entropy-out-"), "{offloaded}");
     assert!(offloaded.contains("saved to "), "{offloaded}");
+    assert!(
+        offloaded.contains("(lines ") && offloaded.contains("offset=") && offloaded.contains("limit="),
+        "expected omitted line span and read offset hint: {offloaded}"
+    );
+    // Verify the suggested offset points directly to the first omitted line (after the inline head).
+    let off_marker = "offset=";
+    let off_pos = offloaded.find(off_marker).unwrap() + off_marker.len();
+    let suggested_offset: usize = offloaded[off_pos..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap();
+    assert!(
+        suggested_offset > 1 && suggested_offset < 600,
+        "suggested_offset should point into the omitted middle, got {suggested_offset}: {offloaded}"
+    );
 
     let saved_marker = "lines) saved to ";
     let saved_start = offloaded.find(saved_marker).unwrap() + saved_marker.len();
@@ -2255,6 +2272,87 @@ async fn outline_dir_pagination_skips_binary_files_and_module_doc_ignores_empty_
             "page2 repeated file `{f}` after skipping binary file:\npage1:\n{page1}\npage2:\n{page2}"
         );
     }
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn write_replace_and_append_return_compact_confirmation_without_echoing_diff() {
+    let (root, ws) = workspace("write-compact");
+
+    let created = run(
+        &ws,
+        "write",
+        json!({"path": "src/demo.rs", "content": "fn a() {}\nfn b() {}\n"}),
+    )
+    .await;
+    assert_eq!(created, "Created src/demo.rs (2 lines).");
+
+    let replaced = run(
+        &ws,
+        "write",
+        json!({"path": "src/demo.rs", "content": "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n"}),
+    )
+    .await;
+    assert_eq!(replaced, "Replaced src/demo.rs (4 lines, was 2 lines).");
+    assert!(
+        !replaced.contains("@@") && !replaced.contains("--- "),
+        "write replacement should not echo a redundant unified diff: {replaced}"
+    );
+
+    let unchanged = run(
+        &ws,
+        "write",
+        json!({"path": "src/demo.rs", "content": "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n"}),
+    )
+    .await;
+    assert_eq!(unchanged, "Replaced src/demo.rs (4 lines, unchanged).");
+
+    let appended = run(
+        &ws,
+        "write",
+        json!({"path": "src/demo.rs", "content": "fn e() {}\n", "append": true}),
+    )
+    .await;
+    assert_eq!(appended, "Appended to src/demo.rs (+1 lines, 5 total).");
+    assert!(
+        !appended.contains("@@") && !appended.contains("--- "),
+        "write append should not echo a redundant unified diff: {appended}"
+    );
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn edit_multi_hunk_reports_skipped_unchanged_hunks() {
+    let (root, ws) = workspace("edit-skip-noop");
+    let app = root.join("app");
+    std::fs::write(app.join("src/demo.rs"), "let x = 1;\nlet y = 2;\nlet z = 3;\n").unwrap();
+
+    // Read first to satisfy freshness tracker.
+    let _ = run(&ws, "read", json!({"path": "src/demo.rs"})).await;
+
+    let res = run(
+        &ws,
+        "edit",
+        json!({
+            "path": "src/demo.rs",
+            "edits": [
+                {"old_string": "let x = 1;", "new_string": "let x = 10;"},
+                {"old_string": "let y = 2;", "new_string": "let y = 2;"},
+                {"old_string": "let z = 3;", "new_string": "let z = 30;"}
+            ]
+        }),
+    )
+    .await;
+    assert!(
+        res.starts_with("Edited src/demo.rs (2 replacements; skipped unchanged hunk #2)."),
+        "{res}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(app.join("src/demo.rs")).unwrap(),
+        "let x = 10;\nlet y = 2;\nlet z = 30;\n"
+    );
 
     std::fs::remove_dir_all(root).ok();
 }

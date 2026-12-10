@@ -2,7 +2,7 @@
 //!
 //! Sub-agents run in an isolated context window with read-only tools (`read`, `glob`, `grep`),
 //! streaming progress and token usage through [`SubagentObserver`], persisting linked child
-//! transcripts to [`ChatStore`], and performing a final no-tools synthesis pass if they reach
+//! transcripts to [`ChatStore`], and performing a final synthesis pass if they reach
 //! [`MAX_SUBAGENT_STEPS`].
 
 use std::future::Future;
@@ -44,7 +44,7 @@ const NOT_RUN: &str = "Not run: the user stopped the agent.";
 /// Resource guardrails controlling when an isolated sub-agent wraps up and synthesizes findings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubagentBudget {
-    /// Maximum tool-calling steps before forcing a final no-tools synthesis pass.
+    /// Maximum tool-calling steps before forcing a final synthesis pass.
     pub max_steps: usize,
     /// Optional cumulative total-token cap across sub-agent steps before forcing synthesis.
     pub max_tokens: Option<u64>,
@@ -1265,7 +1265,11 @@ pub async fn run_subagent_loop_with_capabilities(
             }
         }
 
-        // Graceful budget-limit synthesis: make 1 final no-tools request summarizing gathered findings.
+        // Graceful budget-limit synthesis: make 1 final request summarizing gathered findings.
+        // Keep the exact same `tools` slice as the preceding steps so prompt-prefix / KV caches
+        // stay byte-identical (dropping `tools` rewrites the Jinja system prompt at token 0 and
+        // forces a full re-prefill). Only if the model ignores "Do not call any more tools" and
+        // emits empty text alongside tool calls do we fall back once to a no-tools request.
         if *parent_cancel.borrow() {
             return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
         }
@@ -1292,14 +1296,16 @@ pub async fn run_subagent_loop_with_capabilities(
         );
 
         let mut active = context::active_messages_for_wire_slice(&messages, wire);
-        context::apply_pruning_epoch(&system, &mut active, &[], &budget, &mut prune_state);
+        context::apply_pruning_epoch(&system, &mut active, &tools, &budget, &mut prune_state);
         const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(60);
         let synth_deadline = tokio::time::Instant::now() + SYNTHESIS_TIMEOUT;
+        let mut synth_tools: &[Value] = &tools;
         let synth_reply = {
             let mut overflow_retried = false;
+            let mut no_tools_fallback_used = false;
             loop {
                 let synth_res = tokio::select! {
-                    r = stream_subagent_reply(&req.id, &client, endpoint, &system_text, &active, &[], observer) => r,
+                    r = stream_subagent_reply(&req.id, &client, endpoint, &system_text, &active, synth_tools, observer) => r,
                     _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                     _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                     _ = tokio::time::sleep_until(synth_deadline) => {
@@ -1307,7 +1313,27 @@ pub async fn run_subagent_loop_with_capabilities(
                     }
                 };
                 match synth_res {
-                    Ok(r) => break r,
+                    Ok(r) => {
+                        if r.content.trim().is_empty()
+                            && !r.calls.is_empty()
+                            && !synth_tools.is_empty()
+                            && !no_tools_fallback_used
+                        {
+                            // Model ignored the stop instruction and emitted only tool calls;
+                            // account for its tokens and retry once with tools omitted.
+                            record_usage(
+                                &req.id,
+                                r.usage,
+                                &mut cumulative_usage,
+                                &mut has_usage,
+                                observer,
+                            );
+                            no_tools_fallback_used = true;
+                            synth_tools = &[];
+                            continue;
+                        }
+                        break r;
+                    }
                     Err(err)
                         if !overflow_retried && crate::wire::is_context_overflow_error(&err) =>
                     {
@@ -1356,7 +1382,7 @@ pub async fn run_subagent_loop_with_capabilities(
             &mut has_usage,
             observer,
         );
-        // Synthesis runs with no tools; omit any hallucinated tool_calls so resuming this child
+        // Synthesis does not execute tool calls; omit any tool_calls so resuming this child
         // chat never starts after an unanswered assistant tool-call message.
         let synth_msg = build_assistant_message(&synth_reply, wire, false);
         save_child_message(
