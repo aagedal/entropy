@@ -147,13 +147,18 @@ async fn synthesizes_findings_at_step_limit_tracks_usage_and_persists_child_chat
 
     assert!(result.contains("Summary: src/main.rs defines fn main()."), "{result}");
 
-    // Verify requests: both included stream_options.include_usage, and request #2 omitted tools!
+    // Verify requests: both included stream_options.include_usage, and request #2 preserved
+    // the identical tool schemas so prompt-prefix / KV caches stay byte-identical!
     let reqs = captured.lock().unwrap();
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0]["stream_options"]["include_usage"], json!(true));
     assert!(reqs[0].get("tools").is_some());
     assert_eq!(reqs[1]["stream_options"]["include_usage"], json!(true));
-    assert!(reqs[1].get("tools").is_none(), "synthesis request must omit tools");
+    assert_eq!(
+        reqs[1].get("tools"),
+        reqs[0].get("tools"),
+        "synthesis request must preserve identical tools for KV-cache reuse"
+    );
 
     // Verify SubagentEvent::Usage emitted with cumulative tokens (125 + 200 = 325).
     let events = observer.0.lock().unwrap();
@@ -430,8 +435,12 @@ async fn subagent_budget_soft_nudges_and_synthesizes_early_on_token_cap() {
     // Request #2 (after 80% token use) must carry the soft wrap-up nudge in the tool result.
     let req2_str = reqs[1].to_string();
     assert!(req2_str.contains("[Sub-agent budget:"), "expected soft budget nudge in req2: {req2_str}");
-    // Request #3 must omit tools and cite the research token budget.
-    assert!(reqs[2].get("tools").is_none(), "synthesis request must omit tools");
+    // Request #3 must preserve identical tool schemas for KV-cache reuse and cite the research token budget.
+    assert_eq!(
+        reqs[2].get("tools"),
+        reqs[0].get("tools"),
+        "synthesis request must preserve identical tools for KV-cache reuse"
+    );
     assert!(
         reqs[2].to_string().contains("research token budget"),
         "expected token budget synthesis prompt: {}",
@@ -1146,4 +1155,91 @@ fn subagent_wire_prep_repairs_dangling_calls_keeps_interleaved_reasoning_and_tag
         .find(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "c2")
         .unwrap();
     assert_eq!(turn2_asst["reasoning_content"], "active reasoning");
+}
+
+#[tokio::test]
+async fn subagent_synthesis_falls_back_to_no_tools_when_model_ignores_stop() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-subagent-synth-fallback-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+
+    // Step 1: normal tool call.
+    let step1_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"sc1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    // Synthesis attempt 1 (tools preserved): stubborn model ignores stop prompt and emits another tool call with empty content.
+    let stubborn_synth_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"sc2\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":15,\"total_tokens\":165}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    // Synthesis fallback (tools omitted): model returns the final summary text.
+    let fallback_synth_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Fallback summary: answer() returns 42.\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":130,\"completion_tokens\":15,\"total_tokens\":145}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+
+    let (url, captured) =
+        spawn_mock_sse_server(vec![step1_sse, stubborn_synth_sse, fallback_synth_sse]).await;
+    let endpoint = ModelEndpoint::new(url, "", "local-qwen", 32_768);
+    let observer = RecordingObserver(Mutex::new(Vec::new()));
+    let req = SubagentRequest {
+        id: "call_sub_fb".into(),
+        role: "Explore".into(),
+        title: "Check lib".into(),
+        prompt: "Inspect src/lib.rs".into(),
+        mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps: None,
+    };
+    let (_ptx, prx) = watch::channel(false);
+    let (_stx, srx) = watch::channel(false);
+
+    let result = run_subagent_loop_with_options(
+        "demo",
+        "parent1",
+        &[WorkspaceFolder { path: dir.clone(), writable: false }],
+        &endpoint,
+        "local-qwen",
+        &req,
+        prx,
+        srx,
+        Some(&observer),
+        None,
+        1,
+    )
+    .await;
+
+    assert!(result.contains("Fallback summary: answer() returns 42."), "{result}");
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "expected 1 tool step + 1 KV-preserving synthesis + 1 no-tools fallback");
+    assert!(reqs[0].get("tools").is_some());
+    assert_eq!(
+        reqs[1].get("tools"),
+        reqs[0].get("tools"),
+        "first synthesis attempt must preserve tools for KV cache"
+    );
+    assert!(
+        reqs[2].get("tools").is_none(),
+        "fallback synthesis attempt must omit tools after model ignored stop instruction"
+    );
+
+    // Cumulative usage must include all 3 calls: 120 + 165 + 145 = 430.
+    let events = observer.0.lock().unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SubagentEvent::Completed { usage: Some(u), .. } if u.total_tokens == 430
+    )));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -53,6 +53,8 @@ pub struct EditOutcome {
     pub replacements: usize,
     pub strategy: MatchStrategy,
     pub diff: String,
+    /// 1-based hunk indices skipped in a multi-hunk batch because `old_string == new_string`.
+    pub skipped_unchanged: Vec<usize>,
 }
 
 /// Default minimum interior-line similarity required for [`MatchStrategy::BlockAnchor`].
@@ -132,7 +134,13 @@ pub fn apply_edit_with_threshold(
         block_anchor_threshold,
     )?;
     let diff = unified_diff(display_path, text, &updated, 3, 120);
-    Ok(EditOutcome { updated, replacements, strategy, diff })
+    Ok(EditOutcome {
+        updated,
+        replacements,
+        strategy,
+        diff,
+        skipped_unchanged: Vec::new(),
+    })
 }
 
 /// Applies multiple edits atomically (each against the result of the previous one).
@@ -154,6 +162,8 @@ pub fn apply_multi_edit_with_threshold(
     let mut current = text.to_string();
     let mut total = 0usize;
     let mut worst_strategy = MatchStrategy::Exact;
+    let mut skipped_unchanged = Vec::new();
+    let mut first_noop_err: Option<String> = None;
     let rank = |s: MatchStrategy| match s {
         MatchStrategy::Exact => 0,
         MatchStrategy::IndentationNormalized => 1,
@@ -161,24 +171,51 @@ pub fn apply_multi_edit_with_threshold(
         MatchStrategy::BlockAnchor => 3,
     };
     for (idx, spec) in specs.iter().enumerate() {
-        let (next, count, strat) = replace_one(
+        if !spec.old_string.is_empty() && spec.old_string == spec.new_string {
+            skipped_unchanged.push(idx + 1);
+            first_noop_err.get_or_insert_with(|| {
+                format!("edit #{}: old_string and new_string are the same", idx + 1)
+            });
+            continue;
+        }
+        match replace_one(
             display_path,
             &current,
             &spec.old_string,
             &spec.new_string,
             spec.replace_all,
             block_anchor_threshold,
-        )
-        .map_err(|e| format!("edit #{}: {e}", idx + 1))?;
-        current = next;
-        total += count;
-        if rank(strat) > rank(worst_strategy) {
-            worst_strategy = strat;
+        ) {
+            Ok((next, count, strat)) => {
+                current = next;
+                total += count;
+                if rank(strat) > rank(worst_strategy) {
+                    worst_strategy = strat;
+                }
+            }
+            Err(e) if e == NOOP_AFTER_EOL_ERR => {
+                skipped_unchanged.push(idx + 1);
+                first_noop_err.get_or_insert_with(|| format!("edit #{}: {e}", idx + 1));
+            }
+            Err(e) => return Err(format!("edit #{}: {e}", idx + 1)),
         }
     }
+    if total == 0 {
+        return Err(first_noop_err.unwrap_or_else(|| {
+            "edit #1: old_string and new_string are the same".into()
+        }));
+    }
     let diff = unified_diff(display_path, text, &current, 3, 160);
-    Ok(EditOutcome { updated: current, replacements: total, strategy: worst_strategy, diff })
+    Ok(EditOutcome {
+        updated: current,
+        replacements: total,
+        strategy: worst_strategy,
+        diff,
+        skipped_unchanged,
+    })
 }
+
+const NOOP_AFTER_EOL_ERR: &str = "old_string and new_string are the same after line-ending normalization";
 
 fn replace_one(
     display_path: &str,
@@ -254,7 +291,7 @@ fn replace_one(
     let old_norm = normalize_eol(old, file_uses_crlf);
     let new_norm = normalize_eol(new, file_uses_crlf);
     if old_norm == new_norm {
-        return Err("old_string and new_string are the same after line-ending normalization".into());
+        return Err(NOOP_AFTER_EOL_ERR.into());
     }
     if old_norm != old
         && let Some(res) = try_exact(&old_norm, &new_norm)
@@ -1189,5 +1226,71 @@ mod tests {
             "diff should stay compact (<35 lines), got {}:\n{diff}",
             diff.lines().count()
         );
+    }
+
+    #[test]
+    fn multi_edit_skips_unchanged_hunk_when_other_hunks_apply() {
+        let src = "let a = 1;\nlet b = 2;\nlet c = 3;\n";
+        let specs = vec![
+            EditSpec {
+                old_string: "let a = 1;".into(),
+                new_string: "let a = 10;".into(),
+                replace_all: false,
+            },
+            EditSpec {
+                old_string: "let b = 2;".into(),
+                new_string: "let b = 2;".into(),
+                replace_all: false,
+            },
+            EditSpec {
+                old_string: "let c = 3;".into(),
+                new_string: "let c = 30;".into(),
+                replace_all: false,
+            },
+        ];
+        let out = apply_multi_edit("src/lib.rs", src, &specs).unwrap();
+        assert_eq!(out.updated, "let a = 10;\nlet b = 2;\nlet c = 30;\n");
+        assert_eq!(out.replacements, 2);
+        assert_eq!(out.skipped_unchanged, vec![2]);
+        assert!(out.diff.contains("+let a = 10;"));
+        assert!(out.diff.contains("+let c = 30;"));
+    }
+
+    #[test]
+    fn multi_edit_errors_when_all_hunks_are_unchanged() {
+        let src = "let a = 1;\nlet b = 2;\n";
+        let specs = vec![
+            EditSpec {
+                old_string: "let a = 1;".into(),
+                new_string: "let a = 1;".into(),
+                replace_all: false,
+            },
+            EditSpec {
+                old_string: "let b = 2;".into(),
+                new_string: "let b = 2;".into(),
+                replace_all: false,
+            },
+        ];
+        let err = apply_multi_edit("src/lib.rs", src, &specs).unwrap_err();
+        assert!(err.contains("edit #1") && err.contains("same"), "{err}");
+    }
+
+    #[test]
+    fn multi_edit_remains_atomic_when_later_hunk_fails_after_skipped_noop() {
+        let src = "let a = 1;\nlet b = 2;\n";
+        let specs = vec![
+            EditSpec {
+                old_string: "let a = 1;".into(),
+                new_string: "let a = 1;".into(),
+                replace_all: false,
+            },
+            EditSpec {
+                old_string: "let missing = 99;".into(),
+                new_string: "let missing = 100;".into(),
+                replace_all: false,
+            },
+        ];
+        let err = apply_multi_edit("src/lib.rs", src, &specs).unwrap_err();
+        assert!(err.contains("edit #2"), "{err}");
     }
 }

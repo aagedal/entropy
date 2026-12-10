@@ -295,6 +295,26 @@ pub(crate) fn offload_if_large_for_workspace(
     let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
     let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
     let total_lines = text.lines().count();
+    let omit_span = if total_lines > 1 {
+        let head_newlines = head.bytes().filter(|&b| b == b'\n').count();
+        let start_line = (head_newlines + 1).min(total_lines);
+        let tail_start_byte = text.len().saturating_sub(tail.len());
+        let tail_newlines = text[..tail_start_byte]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let tail_starts_on_newline =
+            tail_start_byte > 0 && text.as_bytes()[tail_start_byte - 1] == b'\n';
+        let end_line = if tail_starts_on_newline {
+            tail_newlines
+        } else {
+            tail_newlines + 1
+        }
+        .clamp(start_line, total_lines);
+        Some((start_line, end_line))
+    } else {
+        None
+    };
 
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -312,11 +332,20 @@ pub(crate) fn offload_if_large_for_workspace(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(canonical.clone(), workspace_root.map(Path::to_path_buf), true);
-        format!(
-            "{head}\n… [{omitted} chars omitted; full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",
-            text.len(),
-            canonical.display()
-        )
+        if let Some((start_line, end_line)) = omit_span {
+            let suggested_limit = (end_line - start_line + 1).min(200);
+            format!(
+                "{head}\n… [{omitted} chars omitted (lines {start_line}–{end_line}); full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset={start_line}, limit={suggested_limit})` or `grep`] …\n{tail}",
+                text.len(),
+                canonical.display()
+            )
+        } else {
+            format!(
+                "{head}\n… [{omitted} chars omitted; full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",
+                text.len(),
+                canonical.display()
+            )
+        }
     } else {
         format!("{head}\n… [{omitted} characters cut] …\n{tail}")
     }
