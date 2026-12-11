@@ -2531,3 +2531,148 @@ async fn workspace_lazily_injects_subdirectory_agents_md_once_and_resets_after_c
 
     std::fs::remove_dir_all(root).ok();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_bash_auto_backgrounds_preserves_partial_output_and_cleans_up_on_stop_and_drop() {
+    let (root, _) = workspace("idle-autobg");
+    let app = root.join("app");
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&app));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: app.clone(), writable: true }],
+        Some(runner.clone()),
+        true,
+    )
+    .unwrap()
+    .with_idle_background_timeout(Some(Duration::from_millis(250)));
+
+    // 1. Silent command prints initial line, pauses past idle threshold, then prints late line & exits.
+    let res = run(
+        &ws,
+        "bash",
+        json!({"command": "echo 'phase-1-started'; sleep 0.6; echo 'phase-2-finished'"}),
+    )
+    .await;
+    assert!(res.contains("moved to background as `bg_1`"), "{res}");
+    assert!(res.contains("Partial output captured so far:"), "{res}");
+    assert!(res.contains("phase-1-started"), "{res}");
+    assert!(!res.contains("phase-2-finished"), "{res}");
+
+    // Wait for the backgrounded process to complete and verify `bg="output:bg_1"` sees the new output + exit.
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let poll = run(&ws, "bash", json!({"bg": "output:bg_1"})).await;
+    assert!(poll.contains("exited (exit code 0)"), "{poll}");
+    assert!(poll.contains("phase-2-finished"), "{poll}");
+
+    // 2. Hung silent command auto-backgrounds and stops cleanly via `bg="stop:bg_2"`.
+    let hung = run(&ws, "bash", json!({"command": "sleep 30"})).await;
+    assert!(hung.contains("moved to background as `bg_2`"), "{hung}");
+    let stopped = run(&ws, "bash", json!({"bg": "stop:bg_2"})).await;
+    assert!(stopped.contains("Stopped `bg_2`"), "{stopped}");
+
+    // 3. Dropping Workspace kills any remaining auto-backgrounded process group cleanly.
+    let marker = app.join("should_not_exist.txt");
+    let drop_ws = Workspace::new(
+        &[WorkspaceFolder { path: app.clone(), writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_idle_background_timeout(Some(Duration::from_millis(200)));
+    let drop_res = run(
+        &drop_ws,
+        "bash",
+        json!({"command": format!("sleep 1.2; touch '{}'", marker.display())}),
+    )
+    .await;
+    assert!(drop_res.contains("moved to background as `bg_1`"), "{drop_res}");
+    drop(drop_ws);
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    assert!(!marker.exists(), "dropping Workspace must kill auto-backgrounded process group");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_streaming_output_resets_idle_background_timer() {
+    let (root, _) = workspace("idle-reset");
+    let app = root.join("app");
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&app));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: app.clone(), writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_idle_background_timeout(Some(Duration::from_millis(350)));
+
+    // Total runtime ~600ms > 350ms idle threshold, but output arrives every ~120ms so timer resets.
+    let res = run(
+        &ws,
+        "bash",
+        json!({"command": "for i in 1 2 3 4 5; do echo tick-$i; sleep 0.12; done"}),
+    )
+    .await;
+    assert!(!res.contains("moved to background"), "active streaming output must reset idle timer: {res}");
+    assert!(res.contains("tick-5") && res.contains("exit code 0"), "{res}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn explicit_timeout_opts_out_of_idle_auto_backgrounding() {
+    let (root, _) = workspace("idle-optout");
+    let app = root.join("app");
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&app));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: app.clone(), writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_idle_background_timeout(Some(Duration::from_millis(150)));
+
+    // Silent for 450ms (> 150ms idle), but explicit `timeout: 5` opts out of auto-backgrounding.
+    let res = run(
+        &ws,
+        "bash",
+        json!({"command": "sleep 0.45; echo explicit-ok", "timeout": 5}),
+    )
+    .await;
+    assert!(!res.contains("moved to background"), "explicit timeout must opt out: {res}");
+    assert!(res.contains("explicit-ok") && res.contains("exit code 0"), "{res}");
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persistent_shell_preserves_cwd_and_supports_idle_auto_backgrounding() {
+    let (root, _) = workspace("idle-persistent");
+    let app = root.join("app");
+    let local: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&app));
+    let persistent: Arc<dyn CommandRunner> = Arc::new(PersistentShellRunner::new(local, &app));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: app.clone(), writable: true }],
+        Some(persistent),
+        true,
+    )
+    .unwrap()
+    .with_idle_background_timeout(Some(Duration::from_millis(250)));
+
+    // Normal foreground completion persists `cd` across calls.
+    let cd_res = run(&ws, "bash", json!({"command": "cd src && echo moved"})).await;
+    assert!(cd_res.contains("moved") && cd_res.contains("exit code 0"), "{cd_res}");
+    let pwd_res = run(&ws, "bash", json!({"command": "pwd"})).await;
+    assert!(pwd_res.contains("/src"), "persistent cwd should survive idle-monitored completion: {pwd_res}");
+
+    // Silent command auto-backgrounds cleanly and can be stopped.
+    let bg_res = run(&ws, "bash", json!({"command": "echo ps-start; sleep 20"})).await;
+    assert!(bg_res.contains("moved to background as `bg_1`") && bg_res.contains("ps-start"), "{bg_res}");
+    let stop_res = run(&ws, "bash", json!({"bg": "stop:bg_1"})).await;
+    assert!(stop_res.contains("Stopped `bg_1`"), "{stop_res}");
+
+    std::fs::remove_dir_all(root).ok();
+}

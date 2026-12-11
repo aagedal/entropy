@@ -44,6 +44,9 @@ pub struct ContextBudget {
     pub compact_ratio: f32,
     /// Minimum number of most-recent `role: "tool"` messages left verbatim during pruning.
     pub keep_recent_tools: usize,
+    /// Minimum number of most-recent assistant tool-call turns whose `reasoning_content` is
+    /// left intact when a Stage 1 pruning epoch fires.
+    pub keep_recent_reasoning: usize,
     /// Minimum number of trailing messages kept un-compacted during legacy count-based compaction.
     pub keep_recent_messages: usize,
     /// Token budget for retained trailing messages during token-budgeted compaction.
@@ -71,6 +74,7 @@ impl ContextBudget {
                 prune_target_ratio: 0.62f32.min((compact_ratio - 0.20).max(0.35)),
                 compact_ratio,
                 keep_recent_tools: 6,
+                keep_recent_reasoning: 3,
                 keep_recent_messages: 6,
                 keep_recent_tokens,
             }
@@ -81,6 +85,7 @@ impl ContextBudget {
                 prune_target_ratio: 0.45,
                 compact_ratio: 0.80,
                 keep_recent_tools: 4,
+                keep_recent_reasoning: 3,
                 keep_recent_messages: 6,
                 keep_recent_tokens,
             }
@@ -139,6 +144,7 @@ impl ContextBudget {
             b.prune_ratio = 0.55;
             b.prune_target_ratio = 0.35;
             b.keep_recent_tools = 3;
+            b.keep_recent_reasoning = 2;
         }
         b
     }
@@ -287,6 +293,9 @@ pub struct PruneState {
     /// `tool_call_id`s already stubbed in previous epochs.
     #[serde(default)]
     pruned_call_ids: BTreeSet<String>,
+    /// First `tool_call_id`s of assistant messages whose `reasoning_content` was pruned in previous epochs.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pruned_reasoning_call_ids: BTreeSet<String>,
     /// Number of discrete pruning epochs triggered so far.
     #[serde(default)]
     pub epoch: usize,
@@ -295,29 +304,46 @@ pub struct PruneState {
 impl PruneState {
     pub fn reset(&mut self) {
         self.pruned_call_ids.clear();
+        self.pruned_reasoning_call_ids.clear();
         self.epoch = 0;
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pruned_call_ids.is_empty() && self.epoch == 0
+        self.pruned_call_ids.is_empty()
+            && self.pruned_reasoning_call_ids.is_empty()
+            && self.epoch == 0
     }
 
     pub fn pruned_count(&self) -> usize {
-        self.pruned_call_ids.len()
+        self.pruned_call_ids.len() + self.pruned_reasoning_call_ids.len()
     }
 
-    /// Retains only `tool_call_id`s still present in `messages` (used when branching/forking a chat).
+    pub fn pruned_reasoning_count(&self) -> usize {
+        self.pruned_reasoning_call_ids.len()
+    }
+
+    /// Retains only `tool_call_id`s and assistant reasoning keys still present in `messages`
+    /// (used when branching/forking or compacting a chat).
     pub fn retain_existing_calls(&mut self, messages: &[Value]) {
-        if self.pruned_call_ids.is_empty() {
+        if self.pruned_call_ids.is_empty() && self.pruned_reasoning_call_ids.is_empty() {
             return;
         }
-        let present: BTreeSet<&str> = messages
+        let present_tools: BTreeSet<&str> = messages
             .iter()
             .filter(|m| m["role"].as_str() == Some("tool"))
             .filter_map(|m| m["tool_call_id"].as_str())
             .collect();
-        self.pruned_call_ids.retain(|id| present.contains(id.as_str()));
-        if self.pruned_call_ids.is_empty() {
+        self.pruned_call_ids
+            .retain(|id| present_tools.contains(id.as_str()));
+
+        let present_reasoning: BTreeSet<&str> = messages
+            .iter()
+            .filter_map(assistant_reasoning_key)
+            .collect();
+        self.pruned_reasoning_call_ids
+            .retain(|id| present_reasoning.contains(id.as_str()));
+
+        if self.pruned_call_ids.is_empty() && self.pruned_reasoning_call_ids.is_empty() {
             self.epoch = 0;
         }
     }
@@ -332,6 +358,10 @@ pub struct PruneReport {
     pub newly_pruned: usize,
     /// Total number of tool messages stubbed in the outgoing request.
     pub total_stubbed: usize,
+    /// Number of older assistant turns whose `reasoning_content` was cleared in this epoch.
+    pub newly_pruned_reasoning: usize,
+    /// Total number of assistant turns whose `reasoning_content` is stripped in the outgoing request.
+    pub total_pruned_reasoning: usize,
     /// Current epoch number.
     pub epoch: usize,
 }
@@ -689,7 +719,27 @@ fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
 }
 
 const MIN_PRUNABLE_CHARS: usize = 800;
+const MIN_PRUNABLE_REASONING_CHARS: usize = 120;
 const STUB_PREVIEW_CHARS: usize = 160;
+
+/// Stable identifier for an assistant tool-call message whose `reasoning_content` can be pruned
+/// across Stage 1 epochs (uses its first `tool_calls[0].id`, matching how `PruneState` tracks
+/// pruned `role: "tool"` messages).
+fn assistant_reasoning_key(msg: &Value) -> Option<&str> {
+    if msg["role"].as_str() != Some("assistant") {
+        return None;
+    }
+    msg["tool_calls"]
+        .as_array()?
+        .first()?
+        .get("id")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+}
+
+fn estimate_reasoning_entry_tokens(rc: &str) -> u64 {
+    ("reasoning_content".len() as u64).div_ceil(4) + (rc.len() as u64).div_ceil(4).max(1)
+}
 
 fn is_pruned_stub(content: &str) -> bool {
     content.starts_with("[Earlier tool output pruned")
@@ -1281,48 +1331,93 @@ pub(crate) fn apply_pruning_epoch_with_calibrator(
     apply_pruning_epoch_with_observed(system, messages, tools, budget, state, calibrator, None)
 }
 
-/// Deterministically re-applies already-pruned tool output stubs from `state` onto `messages`
-/// without opening a new pruning epoch.
+/// Deterministically re-applies already-pruned tool output stubs and pruned assistant
+/// `reasoning_content` removals from `state` onto `messages` without opening a new pruning epoch.
 pub fn reapply_existing_pruning_stubs(
     messages: &mut [Value],
     budget: &ContextBudget,
     state: &PruneState,
 ) -> usize {
-    if state.pruned_call_ids.is_empty() {
-        return 0;
-    }
-    let tool_indices: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter_map(|(i, m)| (m["role"].as_str() == Some("tool")).then_some(i))
-        .collect();
-    let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
-    let protected_start_idx = tool_indices.get(cutoff).copied().unwrap_or(usize::MAX);
-    let mut id_counts: HashMap<String, usize> = HashMap::new();
-    for &idx in &tool_indices {
-        if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
-            *id_counts.entry(call_id.to_string()).or_insert(0) += 1;
-        }
-    }
-    let meta_by_idx = build_tool_call_meta_by_index(messages);
+    reapply_existing_pruning_stubs_detailed(messages, budget, state).0
+}
+
+fn reapply_existing_pruning_stubs_detailed(
+    messages: &mut [Value],
+    budget: &ContextBudget,
+    state: &PruneState,
+) -> (usize, usize) {
     let mut total_stubbed = 0usize;
-    for &idx in &tool_indices {
-        let Some(call_id) = messages[idx]["tool_call_id"].as_str() else {
-            continue;
-        };
-        if !state.pruned_call_ids.contains(call_id) {
-            continue;
+    if !state.pruned_call_ids.is_empty() {
+        let tool_indices: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m["role"].as_str() == Some("tool")).then_some(i))
+            .collect();
+        let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
+        let protected_start_idx = tool_indices.get(cutoff).copied().unwrap_or(usize::MAX);
+        let mut id_counts: HashMap<String, usize> = HashMap::new();
+        for &idx in &tool_indices {
+            if let Some(call_id) = messages[idx]["tool_call_id"].as_str() {
+                *id_counts.entry(call_id.to_string()).or_insert(0) += 1;
+            }
         }
-        if idx >= protected_start_idx && id_counts.get(call_id).copied().unwrap_or(0) > 1 {
-            continue;
-        }
-        if let Some((content, _)) = tool_content_for_pruning(&messages[idx]["content"]) {
-            let stub = format_pruned_stub(meta_by_idx[idx].as_ref(), &content);
-            messages[idx]["content"] = Value::String(stub);
-            total_stubbed += 1;
+        let meta_by_idx = build_tool_call_meta_by_index(messages);
+        for &idx in &tool_indices {
+            let Some(call_id) = messages[idx]["tool_call_id"].as_str() else {
+                continue;
+            };
+            if !state.pruned_call_ids.contains(call_id) {
+                continue;
+            }
+            if idx >= protected_start_idx && id_counts.get(call_id).copied().unwrap_or(0) > 1 {
+                continue;
+            }
+            if let Some((content, _)) = tool_content_for_pruning(&messages[idx]["content"]) {
+                let stub = format_pruned_stub(meta_by_idx[idx].as_ref(), &content);
+                messages[idx]["content"] = Value::String(stub);
+                total_stubbed += 1;
+            }
         }
     }
-    total_stubbed
+
+    let mut total_pruned_reasoning = 0usize;
+    if !state.pruned_reasoning_call_ids.is_empty() {
+        let asst_indices: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| assistant_reasoning_key(m).map(|_| i))
+            .collect();
+        let asst_cutoff = asst_indices
+            .len()
+            .saturating_sub(budget.keep_recent_reasoning);
+        let protected_asst_start = asst_indices.get(asst_cutoff).copied().unwrap_or(usize::MAX);
+        let mut asst_id_counts: HashMap<String, usize> = HashMap::new();
+        for &idx in &asst_indices {
+            if let Some(key) = assistant_reasoning_key(&messages[idx]) {
+                *asst_id_counts.entry(key.to_string()).or_insert(0) += 1;
+            }
+        }
+        for &idx in &asst_indices {
+            let Some(key) = assistant_reasoning_key(&messages[idx]) else {
+                continue;
+            };
+            if !state.pruned_reasoning_call_ids.contains(key) {
+                continue;
+            }
+            if idx >= protected_asst_start && asst_id_counts.get(key).copied().unwrap_or(0) > 1 {
+                continue;
+            }
+            if messages[idx]
+                .as_object_mut()
+                .and_then(|o| o.remove("reasoning_content"))
+                .is_some()
+            {
+                total_pruned_reasoning += 1;
+            }
+        }
+    }
+
+    (total_stubbed, total_pruned_reasoning)
 }
 
 /// Extended variant accepting the last server-reported prompt token count so Stage 1 pruning
@@ -1346,20 +1441,34 @@ pub(crate) fn apply_pruning_epoch_with_observed(
         .collect();
     let cutoff = tool_indices.len().saturating_sub(budget.keep_recent_tools);
 
-    // 1. Deterministically re-apply already-pruned tool outputs so the prefix never drifts.
-    let mut total_stubbed = reapply_existing_pruning_stubs(messages, budget, state);
+    let asst_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| assistant_reasoning_key(m).map(|_| i))
+        .collect();
+    let asst_cutoff = asst_indices
+        .len()
+        .saturating_sub(budget.keep_recent_reasoning);
+
+    // 1. Deterministically re-apply already-pruned tool outputs and assistant reasoning removals
+    //    so the prefix never drifts between pruning epochs.
+    let (mut total_stubbed, mut total_pruned_reasoning) =
+        reapply_existing_pruning_stubs_detailed(messages, budget, state);
 
     // 2. Hysteresis check: only open a new epoch if we crossed the high-water threshold
-    //    and have at least one eligible tool message outside the protected recent tail.
+    //    and have at least one eligible tool message or older assistant reasoning turn outside
+    //    the protected recent tail.
     let current_raw_tokens = estimate_request_tokens(system, messages, tools);
     let effective_before = observed_prompt_tokens
         .map_or_else(|| adjust(current_raw_tokens), |obs| obs.max(adjust(current_raw_tokens)));
-    if effective_before < budget.prune_threshold() || cutoff == 0 {
+    if effective_before < budget.prune_threshold() || (cutoff == 0 && asst_cutoff == 0) {
         return (
             PruneReport {
                 epoch_triggered: false,
                 newly_pruned: 0,
                 total_stubbed,
+                newly_pruned_reasoning: 0,
+                total_pruned_reasoning,
                 epoch: state.epoch,
             },
             current_raw_tokens,
@@ -1371,65 +1480,113 @@ pub(crate) fn apply_pruning_epoch_with_observed(
     let min_savings = budget.min_prune_epoch_savings();
     let superseded = find_superseded_tool_indices(&tool_indices, &meta_by_idx);
 
-    // Order candidates: superseded reads first (oldest→newest), then remaining older tool outputs (oldest→newest).
-    let mut ordered_candidates: Vec<usize> = Vec::with_capacity(cutoff);
+    let mut superseded_candidates: Vec<usize> = Vec::new();
+    let mut regular_candidates: Vec<usize> = Vec::new();
     for &idx in &tool_indices[..cutoff] {
         if superseded.contains(&idx) {
-            ordered_candidates.push(idx);
-        }
-    }
-    for &idx in &tool_indices[..cutoff] {
-        if !superseded.contains(&idx) {
-            ordered_candidates.push(idx);
+            superseded_candidates.push(idx);
+        } else {
+            regular_candidates.push(idx);
         }
     }
 
     // 3. Plan the pruning batch before mutating `messages` or `state` so futile / low-yield
     //    prunes never invalidate the server's KV prefix cache turn-after-turn when non-prunable
     //    context hovers near `prune_threshold()`.
+    //
+    //    Priority order:
+    //    a) Superseded tool outputs (stale reads of edited/re-read files, earlier repeated `bash`).
+    //    b) Older assistant `reasoning_content` outside the protected recent `K` turns (cleared in
+    //       the same epoch so KV-cache invalidation happens once with maximum hysteresis headroom).
+    //    c) Remaining older non-superseded tool outputs (oldest-first) only if still above `target`.
     struct PlannedPrune {
         idx: usize,
         call_id: Option<String>,
         new_val: Value,
     }
+    struct PlannedReasoningPrune {
+        idx: usize,
+        key: String,
+    }
     let mut planned: Vec<PlannedPrune> = Vec::new();
+    let mut planned_reasoning: Vec<PlannedReasoningPrune> = Vec::new();
     let mut planned_raw_tokens = current_raw_tokens;
     let mut planned_effective = effective_before;
 
-    for idx in ordered_candidates {
+    let plan_tool_idx = |idx: usize,
+                             planned: &mut Vec<PlannedPrune>,
+                             planned_raw_tokens: &mut u64,
+                             planned_effective: &mut u64| {
         let Some((content, has_image)) = tool_content_for_pruning(&messages[idx]["content"]) else {
-            continue;
+            return;
         };
         if !has_image && content.len() < MIN_PRUNABLE_CHARS {
-            continue;
+            return;
         }
         let meta = meta_by_idx[idx].as_ref();
         let stub = format_pruned_stub(meta, &content);
         if !has_image && stub.len() >= content.len() {
-            continue;
+            return;
         }
         let old_tokens = estimate_value_tokens(&messages[idx]["content"]);
         let new_val = Value::String(stub);
         let new_tokens = estimate_value_tokens(&new_val);
         if !has_image && new_tokens >= old_tokens {
-            continue;
+            return;
         }
         let call_id = messages[idx]["tool_call_id"].as_str().map(str::to_string);
         let saved_raw = old_tokens.saturating_sub(new_tokens);
-        planned_raw_tokens = planned_raw_tokens
+        *planned_raw_tokens = planned_raw_tokens
             .saturating_sub(old_tokens)
             .saturating_add(new_tokens);
-        planned_effective = planned_effective
+        *planned_effective = planned_effective
             .saturating_sub(adjust(saved_raw))
-            .max(adjust(planned_raw_tokens));
+            .max(adjust(*planned_raw_tokens));
         planned.push(PlannedPrune {
             idx,
             call_id,
             new_val,
         });
+    };
 
+    // Pass 1: Superseded tool outputs (oldest→newest).
+    for idx in superseded_candidates {
+        plan_tool_idx(idx, &mut planned, &mut planned_raw_tokens, &mut planned_effective);
         if planned_effective <= target {
             break;
+        }
+    }
+
+    // Pass 2: Older assistant `reasoning_content` outside the protected `keep_recent_reasoning` tail.
+    for &idx in &asst_indices[..asst_cutoff] {
+        let Some(rc) = messages[idx]
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() >= MIN_PRUNABLE_REASONING_CHARS)
+        else {
+            continue;
+        };
+        let Some(key) = assistant_reasoning_key(&messages[idx]) else {
+            continue;
+        };
+        let saved_raw = estimate_reasoning_entry_tokens(rc);
+        planned_raw_tokens = planned_raw_tokens.saturating_sub(saved_raw);
+        planned_effective = planned_effective
+            .saturating_sub(adjust(saved_raw))
+            .max(adjust(planned_raw_tokens));
+        planned_reasoning.push(PlannedReasoningPrune {
+            idx,
+            key: key.to_string(),
+        });
+    }
+
+    // Pass 3: Remaining older tool outputs (oldest→newest) if still above `target`.
+    if planned_effective > target {
+        for idx in regular_candidates {
+            plan_tool_idx(idx, &mut planned, &mut planned_raw_tokens, &mut planned_effective);
+            if planned_effective <= target {
+                break;
+            }
         }
     }
 
@@ -1442,12 +1599,16 @@ pub(crate) fn apply_pruning_epoch_with_observed(
         && saved_effective >= (min_savings.saturating_mul(3)) / 4
         && compact_threshold.saturating_sub(planned_effective) >= min_savings / 2;
 
-    if planned.is_empty() || !(reached_target || meets_batch_yield || averts_compaction) {
+    if (planned.is_empty() && planned_reasoning.is_empty())
+        || !(reached_target || meets_batch_yield || averts_compaction)
+    {
         return (
             PruneReport {
                 epoch_triggered: false,
                 newly_pruned: 0,
                 total_stubbed,
+                newly_pruned_reasoning: 0,
+                total_pruned_reasoning,
                 epoch: state.epoch,
             },
             current_raw_tokens,
@@ -1461,14 +1622,24 @@ pub(crate) fn apply_pruning_epoch_with_observed(
         }
         messages[item.idx]["content"] = item.new_val;
     }
+    let newly_pruned_reasoning = planned_reasoning.len();
+    for item in planned_reasoning {
+        state.pruned_reasoning_call_ids.insert(item.key);
+        if let Some(obj) = messages[item.idx].as_object_mut() {
+            obj.remove("reasoning_content");
+        }
+    }
     state.epoch += 1;
     total_stubbed += newly_pruned;
+    total_pruned_reasoning += newly_pruned_reasoning;
 
     (
         PruneReport {
             epoch_triggered: true,
             newly_pruned,
             total_stubbed,
+            newly_pruned_reasoning,
+            total_pruned_reasoning,
             epoch: state.epoch,
         },
         planned_raw_tokens,
@@ -1518,6 +1689,29 @@ pub fn emergency_prune_tool_outputs(messages: &mut [Value], state: &mut PruneSta
             state.pruned_call_ids.insert(id);
         }
         messages[idx]["content"] = Value::String(stub);
+        newly_pruned += 1;
+    }
+
+    let asst_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| assistant_reasoning_key(m).map(|_| i))
+        .collect();
+    let asst_cutoff = asst_indices.len().saturating_sub(1);
+    for &idx in &asst_indices[..asst_cutoff] {
+        let has_rc = messages[idx]
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_rc {
+            continue;
+        }
+        if let Some(key) = assistant_reasoning_key(&messages[idx]).map(str::to_string) {
+            state.pruned_reasoning_call_ids.insert(key);
+        }
+        if let Some(obj) = messages[idx].as_object_mut() {
+            obj.remove("reasoning_content");
+        }
         newly_pruned += 1;
     }
 
@@ -2072,6 +2266,7 @@ mod tests {
             prune_target_ratio: 0.30,
             compact_ratio: 0.80,
             keep_recent_tools: 1,
+            keep_recent_reasoning: 3,
             keep_recent_messages: 4,
             keep_recent_tokens: 2_000,
         };
@@ -2100,6 +2295,7 @@ mod tests {
             prune_target_ratio: 0.45,
             compact_ratio: 0.85,
             keep_recent_tools: 1,
+            keep_recent_reasoning: 3,
             keep_recent_messages: 4,
             keep_recent_tokens: 2_000,
         };
@@ -2268,6 +2464,7 @@ mod tests {
             prune_target_ratio: 0.45,
             compact_ratio: 0.85,
             keep_recent_tools: 1,
+            keep_recent_reasoning: 3,
             keep_recent_messages: 4,
             keep_recent_tokens: 2_000,
         };
@@ -2435,6 +2632,7 @@ mod tests {
             prune_target_ratio: 0.20,
             compact_ratio: 0.85,
             keep_recent_tools: 1,
+            keep_recent_reasoning: 3,
             keep_recent_messages: 2,
             keep_recent_tokens: 500,
         };
@@ -2706,6 +2904,7 @@ mod tests {
             prune_target_ratio: 0.5,
             compact_ratio: 0.95,
             keep_recent_tools: 1,
+            keep_recent_reasoning: 3,
             keep_recent_messages: 4,
             keep_recent_tokens: 4_000,
         };
@@ -3206,5 +3405,120 @@ pub const ETA_VALUE: usize = 7007;
         };
         let err_stub = format_pruned_stub(Some(&edit_meta), &err_out);
         assert!(err_stub.contains("Tail/errors:") && err_stub.contains("failed assertion"), "{err_stub}");
+    }
+
+    #[test]
+    fn epoch_scoped_reasoning_pruning_keeps_recent_k_and_stays_kv_stable_between_epochs() {
+        let system = json!({"role": "system", "content": "sys"});
+        let make_turn = |id: &str, reasoning_len: usize, tool_len: usize| -> [Value; 2] {
+            [
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": format!("plan-{id}: {}", "r".repeat(reasoning_len)),
+                    "tool_calls": [{
+                        "id": id,
+                        "type": "function",
+                        "function": {"name": "read", "arguments": format!(r#"{{"path":"src/{id}.rs"}}"#)}
+                    }]
+                }),
+                json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": "x".repeat(tool_len),
+                }),
+            ]
+        };
+
+        // 5 assistant turns × ~1,000 tokens of reasoning each (small tool outputs so pruning
+        // must come from older `reasoning_content`). Window = 8,000 -> threshold 65% = 5,200,
+        // target 45% = 3,600. With `keep_recent_reasoning = 3`, turns c1 & c2 are eligible while
+        // c3, c4, c5 MUST remain intact.
+        let mut base = vec![json!({"role": "user", "content": "debug wal"})];
+        for id in ["c1", "c2", "c3", "c4", "c5"] {
+            base.extend(make_turn(id, 4_000, 120));
+        }
+
+        let budget = ContextBudget {
+            context_window: 8_000,
+            prune_ratio: 0.65,
+            prune_target_ratio: 0.45,
+            compact_ratio: 0.85,
+            keep_recent_tools: 4,
+            keep_recent_reasoning: 3,
+            keep_recent_messages: 6,
+            keep_recent_tokens: 2_000,
+        };
+        let mut state = PruneState::default();
+
+        // Below threshold (only 3 turns): no epoch fires, no reasoning stripped.
+        let mut small = base[..7].to_vec();
+        let r0 = apply_pruning_epoch(&system, &mut small, &[], &budget, &mut state);
+        assert!(!r0.epoch_triggered);
+        assert_eq!(r0.newly_pruned_reasoning, 0);
+        assert!(small[1].get("reasoning_content").is_some());
+
+        // Crossing threshold with 5 turns: Epoch 1 fires, clearing c1 & c2 reasoning only.
+        let mut step1 = base.clone();
+        let r1 = apply_pruning_epoch(&system, &mut step1, &[], &budget, &mut state);
+        assert!(r1.epoch_triggered);
+        assert_eq!(r1.epoch, 1);
+        assert_eq!(r1.newly_pruned_reasoning, 2);
+        assert_eq!(r1.total_pruned_reasoning, 2);
+        assert!(step1[1].get("reasoning_content").is_none(), "c1 reasoning must be pruned");
+        assert!(step1[3].get("reasoning_content").is_none(), "c2 reasoning must be pruned");
+        assert!(step1[5].get("reasoning_content").is_some(), "c3 (within K=3) must stay intact");
+        assert!(step1[7].get("reasoning_content").is_some(), "c4 (within K=3) must stay intact");
+        assert!(step1[9].get("reasoning_content").is_some(), "c5 (within K=3) must stay intact");
+
+        // Next step adds one modest turn (still below 65% threshold): NO new epoch fires,
+        // and the entire prefix `step2[..base.len()]` is byte-for-byte identical to `step1`!
+        let mut step2 = base.clone();
+        step2.extend(make_turn("c6", 400, 120));
+        let r2 = apply_pruning_epoch(&system, &mut step2, &[], &budget, &mut state);
+        assert!(!r2.epoch_triggered);
+        assert_eq!(r2.epoch, 1);
+        assert_eq!(r2.newly_pruned_reasoning, 0);
+        assert_eq!(r2.total_pruned_reasoning, 2);
+        assert_eq!(step2[..base.len()], step1[..], "prefix must stay KV-cache-stable between epochs");
+        assert!(step2[5].get("reasoning_content").is_some(), "c3 stays intact until next epoch");
+        assert!(step2[11].get("reasoning_content").is_some(), "c6 stays intact");
+
+        // Serde persistence & fork trimming via `retain_existing_calls`.
+        let json_state = serde_json::to_string(&state).unwrap();
+        let mut reloaded: PruneState = serde_json::from_str(&json_state).unwrap();
+        assert_eq!(reloaded.pruned_reasoning_count(), 2);
+        reloaded.retain_existing_calls(&base[..3]); // keeps only c1
+        assert_eq!(reloaded.pruned_reasoning_count(), 1);
+        assert_eq!(reloaded.epoch, 1);
+        reloaded.retain_existing_calls(&base[..1]); // keeps only user msg
+        assert!(reloaded.is_empty());
+    }
+
+    #[test]
+    fn reused_call_id_on_recent_assistant_turn_never_strips_recent_reasoning() {
+        let mut msgs = vec![
+            json!({"role": "user", "content": "turn 1"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "old reasoning ".repeat(30),
+                "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"a.rs"}"#}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_0", "content": "ok"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "reasoning_content": "fresh recent reasoning",
+                "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"b.rs"}"#}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_0", "content": "ok"}),
+        ];
+        let mut state = PruneState::default();
+        state.pruned_reasoning_call_ids.insert("call_0".into());
+        let budget = ContextBudget::for_window(24_576);
+        reapply_existing_pruning_stubs(&mut msgs, &budget, &state);
+        // Both are within K=3 and share reused `call_0`, so the protected recent turn keeps its reasoning.
+        assert!(msgs[3].get("reasoning_content").is_some());
     }
 }
