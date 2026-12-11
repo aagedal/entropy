@@ -136,7 +136,7 @@ def select_suite_scenarios(suite: str, scenarios_arg: str | None = None) -> list
     return list(CORE_SCENARIOS)
 
 S5_EXPECTED_FACTS: list[tuple[str, str]] = [
-    ("MAX_STEPS", r"\b60\b"),
+    ("MAX_STEPS", r"\b100\b"),
     ("MAX_SUBAGENT_STEPS", r"\b12\b"),
     ("DEFAULT_STREAM_IDLE_TIMEOUT", r"\b300\b"),
     ("MAX_READ_LINES", r"\b2,?000\b"),

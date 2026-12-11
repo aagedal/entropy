@@ -251,7 +251,7 @@ class ContextBenchTests(unittest.TestCase):
                 "message": {
                     "role": "assistant",
                     "content": (
-                        "- `MAX_STEPS = 60`\n"
+                        "- `MAX_STEPS = 100`\n"
                         "- `MAX_SUBAGENT_STEPS = 12`\n"
                         "- `DEFAULT_STREAM_IDLE_TIMEOUT = 300` seconds\n"
                         "- `MAX_READ_LINES = 2,000`\n"
@@ -263,7 +263,7 @@ class ContextBenchTests(unittest.TestCase):
         ok, note = run_bench.verify_s5_output("entropy", good_jsonl)
         self.assertTrue(ok, note)
 
-        bad_text = "MAX_STEPS = 60\nMAX_SUBAGENT_STEPS = 99\n"
+        bad_text = "MAX_STEPS = 100\nMAX_SUBAGENT_STEPS = 99\n"
         ok2, note2 = run_bench.verify_s5_output("pi", bad_text)
         self.assertFalse(ok2)
         self.assertIn("MAX_SUBAGENT_STEPS", note2)
