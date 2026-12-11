@@ -1673,6 +1673,19 @@ pub(crate) fn dispatch_action(
                 let _ = tx.send(TuiEvent::LearnMemoryFinished { result: res });
             });
         }
+        CommandAction::ImportSkills { options } => {
+            let root = state.workspace_root.clone();
+            let home_dir = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+            let endpoint = state
+                .connection
+                .is_ready()
+                .then(|| state.connection.endpoint());
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let res = entropy::execute_skill_import(options, root, home_dir, None, endpoint).await;
+                let _ = tx.send(TuiEvent::SkillImportFinished { result: res });
+            });
+        }
         CommandAction::McpAuth { server } => {
             let Some(srv_cfg) = state.config.mcp.get(&server).cloned() else {
                 state.push_notice(format!("Unknown MCP server `{server}`."), true);

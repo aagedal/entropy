@@ -478,7 +478,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             if items.is_empty() {
                 frame.render_widget(
                     Paragraph::new(
-                        "No SKILL.md files found.\nAdd skills in `.entropy/skills/<name>/SKILL.md` or `~/.config/entropy/skills/<name>/SKILL.md`.",
+                        "No SKILL.md files found.\nAdd skills in `.entropy/skills/<name>/SKILL.md` or `~/.config/entropy/skills/<name>/SKILL.md`,\nor run `/import skills` to import from Claude Code, Codex, Pi, OpenCode, Cursor, Gemini, a local path, or Git.",
                     )
                     .style(Style::default().fg(MUTED))
                     .wrap(Wrap { trim: false })
@@ -704,6 +704,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 Line::from("  /think [level]       Set reasoning budget: auto | off | low | medium | high"),
                 Line::from("  /tools · /thinking   Toggle expanded tool output · reasoning blocks"),
                 Line::from("  /mcp [auth <srv>] · /skills  Inspect/OAuth-login MCP servers · browse SKILL.md"),
+                Line::from("  /import [skills] [src]       Migrate MCP servers or skills (--apply / --adapt)"),
                 Line::from("  /keys · /quit        Open keyboard shortcuts viewer · exit Entropy"),
             ];
             let block = Block::default()

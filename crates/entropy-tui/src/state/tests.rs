@@ -1567,3 +1567,102 @@ fn subagent_events_handle_reused_step_ids_and_ignore_spoofed_patch_prose() {
     let _ = std::fs::remove_file(&spoof);
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn import_skills_slash_command_trust_gating_autocomplete_and_refresh() {
+    let mut state = test_state();
+
+    // 1. `/import skills claude deploy --apply` dispatches CommandAction::ImportSkills.
+    match state.handle_slash_command("/import skills claude deploy --apply") {
+        CommandAction::ImportSkills { options } => {
+            assert_eq!(options.source, entropy::SkillImportSource::Claude);
+            assert_eq!(options.only, vec!["deploy"]);
+            assert!(options.apply);
+            assert!(!options.adapt);
+        }
+        other => panic!("expected CommandAction::ImportSkills, got {other:?}"),
+    }
+
+    // 2. `/skills import github:anthropics/skills` alias works identically.
+    match state.handle_slash_command("/skills import github:anthropics/skills") {
+        CommandAction::ImportSkills { options } => {
+            assert_eq!(
+                options.source,
+                entropy::SkillImportSource::GitRepo("github:anthropics/skills".into())
+            );
+            assert!(!options.apply);
+        }
+        other => panic!("expected CommandAction::ImportSkills, got {other:?}"),
+    }
+
+    // 3. Dangerous Git URLs are rejected eagerly before spawning.
+    assert!(matches!(
+        state.handle_slash_command("/import skills ext::sh"),
+        CommandAction::None
+    ));
+    let git_err = &state.notices.last().expect("git url notice").text;
+    assert!(git_err.contains("Unsupported Git repository URL"), "{git_err}");
+
+    // 4. `--project` is blocked while workspace trust is pending.
+    state.workspace_trust = entropy::WorkspaceTrustStatus::Untrusted {
+        config_path: state.workspace_root.join(".entropy/config.toml"),
+        config_sha256: "deadbeef".into(),
+        sensitive_items: vec!["[mcp.demo]".into()],
+        changed_since_trusted: false,
+    };
+    assert!(matches!(
+        state.handle_slash_command("/import skills --project"),
+        CommandAction::None
+    ));
+    let trust_err = &state.notices.last().expect("trust notice").text;
+    assert!(trust_err.contains("/trust"), "{trust_err}");
+
+    // 5. `--adapt` requires a connected model.
+    state.connection.model.clear();
+    assert!(!state.connection.is_ready());
+    assert!(matches!(
+        state.handle_slash_command("/import skills claude --adapt"),
+        CommandAction::None
+    ));
+    let adapt_err = &state.notices.last().expect("adapt notice").text;
+    assert!(adapt_err.contains("--adapt"), "{adapt_err}");
+
+    // 6. Slash suggestions include `/import skills` and sub-options.
+    state.composer.clear();
+    state.composer.insert_str("/import ");
+    let import_sug = state.slash_suggestions();
+    assert!(
+        import_sug.iter().any(|s| s.label == "/import skills"),
+        "expected `/import skills` suggestion, got: {import_sug:?}"
+    );
+    state.composer.clear();
+    state.composer.insert_str("/import skills ");
+    let skill_sug = state.slash_suggestions();
+    assert!(skill_sug.iter().any(|s| s.label == "/import skills claude"));
+    assert!(skill_sug.iter().any(|s| s.label == "/import skills cursor"));
+    assert!(skill_sug.iter().any(|s| s.label == "/import skills --adapt"));
+
+    // 7. `TuiEvent::SkillImportFinished { changed: true }` refreshes `state.skills`.
+    let skill_dir = state.workspace_root.join(".entropy/skills/imported-demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: imported-demo\ndescription: Imported demo\n---\nRun demo.\n",
+    )
+    .unwrap();
+    state.skills.clear();
+    state.apply_event(TuiEvent::SkillImportFinished {
+        result: entropy::SkillImportRunOutcome {
+            message: "Imported /imported-demo".into(),
+            is_error: false,
+            changed: true,
+        },
+    });
+    assert!(
+        state.skills.iter().any(|s| s.name == "imported-demo"),
+        "expected refreshed skills to contain imported-demo: {:?}",
+        state.skills
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

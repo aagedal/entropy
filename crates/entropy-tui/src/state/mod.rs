@@ -199,6 +199,9 @@ pub enum TuiEvent {
     LearnMemoryFinished {
         result: Result<entropy::LearnMemoryResult, String>,
     },
+    SkillImportFinished {
+        result: entropy::SkillImportRunOutcome,
+    },
     CompactFinished {
         seq: u64,
         chat_id: String,
@@ -639,6 +642,9 @@ pub enum CommandAction {
     },
     LearnMemory {
         focus: Option<String>,
+    },
+    ImportSkills {
+        options: entropy::SkillImportOptions,
     },
     McpAuth {
         server: String,

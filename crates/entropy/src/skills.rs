@@ -209,6 +209,22 @@ fn read_bounded_utf8(path: &Path, limit: u64) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+/// Returns `true` when `slug` collides with a reserved built-in slash command name.
+pub fn is_reserved_skill_slug(slug: &str) -> bool {
+    matches!(
+        slug,
+        "new-skill"
+            | "create-skill"
+            | "skills"
+            | "help"
+            | "compact"
+            | "fork"
+            | "model"
+            | "sessions"
+            | "import"
+    )
+}
+
 /// Saves (creates or updates) a skill as `<base_dir>/<slug>/SKILL.md`.
 pub fn save_skill_in(
     base_dir: &Path,
@@ -221,10 +237,7 @@ pub fn save_skill_in(
     if slug.is_empty() {
         bail!("Give the skill a name (letters, numbers, or dashes).");
     }
-    if matches!(
-        slug.as_str(),
-        "new-skill" | "create-skill" | "skills" | "help" | "compact" | "fork" | "model" | "sessions"
-    ) {
+    if is_reserved_skill_slug(&slug) {
         bail!("`/{slug}` is reserved for a built-in command; pick a different name.");
     }
     let body = instructions.trim();
@@ -318,7 +331,7 @@ pub fn save_skill_in(
 ///
 /// For [`SkillScope::Project`], returns the canonical project root anchor when `.entropy`,
 /// `.agents`, or `.opencode` is present in `base_dir` so post-mkdir containment can also be verified.
-fn validate_skill_base_dir(base_dir: &Path, scope: SkillScope) -> anyhow::Result<Option<PathBuf>> {
+pub(crate) fn validate_skill_base_dir(base_dir: &Path, scope: SkillScope) -> anyhow::Result<Option<PathBuf>> {
     if base_dir
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -552,13 +565,13 @@ pub async fn draft_skill(
     Ok((drafted_name, description, instructions))
 }
 
-fn extract_json_object(text: &str) -> Option<&str> {
+pub(crate) fn extract_json_object(text: &str) -> Option<&str> {
     let start = text.find('{')?;
     let end = text.rfind('}')?;
     (end > start).then(|| &text[start..=end])
 }
 
-fn render_skill_md(name: &str, description: &str, instructions: &str) -> String {
+pub(crate) fn render_skill_md(name: &str, description: &str, instructions: &str) -> String {
     let safe_desc = description
         .replace(['\r', '\n'], " ")
         .replace('\\', "\\\\")
