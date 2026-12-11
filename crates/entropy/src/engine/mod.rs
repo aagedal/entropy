@@ -340,6 +340,10 @@ pub struct ModelEndpoint {
     pub context_window: u64,
     /// Optional reasoning/thinking effort override (`Auto` leaves server defaults untouched).
     pub reasoning_effort: ReasoningEffort,
+    /// Optional reasoning effort override applied only to the first inference request of a user
+    /// prompt (e.g. `High` for initial planning/diagnosis, while subsequent tool-followup steps
+    /// use `reasoning_effort`).
+    pub first_step_effort: Option<ReasoningEffort>,
     /// Optional reasoning summary verbosity for OpenAI Responses API (`Auto`, `Concise`, `Detailed`, `None`).
     pub reasoning_summary: ReasoningSummary,
     /// Optional explicit wire protocol override (prevents proxied/custom URLs from falling back
@@ -365,6 +369,7 @@ impl ModelEndpoint {
             model: model.into(),
             context_window,
             reasoning_effort: ReasoningEffort::Auto,
+            first_step_effort: None,
             reasoning_summary: ReasoningSummary::Auto,
             wire: None,
             stream_idle_timeout_secs: None,
@@ -387,6 +392,12 @@ impl ModelEndpoint {
     /// Sets an explicit reasoning/thinking effort override on this endpoint.
     pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning_effort = effort;
+        self
+    }
+
+    /// Sets an optional reasoning effort override for the first inference step of a turn.
+    pub fn with_first_step_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.first_step_effort = Some(effort);
         self
     }
 

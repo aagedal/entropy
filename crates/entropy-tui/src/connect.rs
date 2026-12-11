@@ -28,6 +28,7 @@ pub struct ConnectionSpec {
     pub model: Option<String>,
     pub context_window: Option<u64>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub first_step_effort: Option<ReasoningEffort>,
     pub reasoning_summary: Option<ReasoningSummary>,
     pub cache_warming: Option<CacheWarmingMode>,
     pub stream_idle_timeout_secs: Option<u64>,
@@ -106,6 +107,7 @@ impl ConnectionSpec {
                 model,
                 context_window: cli_context.or(config.context_window),
                 reasoning_effort: cli_think.or(config.reasoning_effort),
+                first_step_effort: config.first_step_effort,
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
@@ -179,6 +181,7 @@ impl ConnectionSpec {
             model,
             context_window,
             reasoning_effort: cli_think.or(resolved.reasoning_effort),
+            first_step_effort: resolved.first_step_effort,
             reasoning_summary: resolved.reasoning_summary,
             cache_warming: resolved.cache_warming,
             stream_idle_timeout_secs: resolved.stream_idle_timeout_secs,
@@ -211,6 +214,7 @@ impl ConnectionSpec {
                 spec
             }
             crate::state::ProviderTarget::AutoLocal => Self {
+                first_step_effort: config.first_step_effort,
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
@@ -249,6 +253,7 @@ impl ConnectionSpec {
             model: preset.default_model.map(str::to_string),
             context_window: None,
             reasoning_effort: None,
+            first_step_effort: config.first_step_effort,
             reasoning_summary: config.reasoning_summary,
             cache_warming: config.cache_warming,
             stream_idle_timeout_secs: config.stream_idle_timeout_secs,
@@ -328,6 +333,7 @@ impl ConnectionSpec {
             model: preset.and_then(|p| p.default_model.map(str::to_string)),
             context_window: None,
             reasoning_effort: None,
+            first_step_effort: config.first_step_effort,
             reasoning_summary: config.reasoning_summary,
             cache_warming: config.cache_warming,
             stream_idle_timeout_secs: config.stream_idle_timeout_secs,
@@ -354,6 +360,8 @@ pub struct Connection {
     pub wire: WireProtocol,
     /// Reasoning/thinking budget override (`Auto` leaves model/server defaults untouched).
     pub reasoning_effort: ReasoningEffort,
+    /// Optional reasoning effort override used only on the first inference request of a turn.
+    pub first_step_effort: Option<ReasoningEffort>,
     /// Reasoning summary verbosity for OpenAI Responses API (`Auto`, `Concise`, `Detailed`, `None`).
     pub reasoning_summary: ReasoningSummary,
     /// Optional idle prompt-cache warming mode for cloud profiles (`Off` or `Idle`).
@@ -401,6 +409,7 @@ impl Connection {
             provider: spec.provider.clone(),
             wire: spec.wire.unwrap_or_default(),
             reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
+            first_step_effort: spec.first_step_effort,
             reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
             cache_warming: spec.cache_warming.unwrap_or_default(),
             stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
@@ -419,6 +428,7 @@ impl Connection {
             model: self.model.clone(),
             context_window: self.context_window,
             reasoning_effort: self.reasoning_effort,
+            first_step_effort: self.first_step_effort,
             reasoning_summary: self.reasoning_summary,
             wire: Some(self.wire),
             stream_idle_timeout_secs: self.stream_idle_timeout_secs,
@@ -469,6 +479,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             .or_else(|| preset.map(|p| p.wire))
             .unwrap_or_default();
         let reasoning_effort = spec.reasoning_effort.unwrap_or_default();
+        let first_step_effort = spec.first_step_effort;
         let reasoning_summary = spec.reasoning_summary.unwrap_or_default();
         let cache_warming = spec.cache_warming.unwrap_or_default();
         let stream_idle_timeout_secs = spec.stream_idle_timeout_secs;
@@ -492,6 +503,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 provider: spec.provider,
                 wire,
                 reasoning_effort,
+                first_step_effort,
                 reasoning_summary,
                 cache_warming,
                 stream_idle_timeout_secs,
@@ -521,6 +533,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             spec.provider.or_else(|| preset.map(|p| p.id.to_string())),
             wire,
             reasoning_effort,
+            first_step_effort,
             reasoning_summary,
             cache_warming,
             stream_idle_timeout_secs,
@@ -616,6 +629,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 provider: Some((*prov_id).to_string()),
                 wire: WireProtocol::OpenAiCompletions,
                 reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
+                first_step_effort: spec.first_step_effort,
                 reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
                 cache_warming: spec.cache_warming.unwrap_or_default(),
                 stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
@@ -643,6 +657,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 provider: Some((*prov_id).to_string()),
                 wire: WireProtocol::OpenAiCompletions,
                 reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
+                first_step_effort: spec.first_step_effort,
                 reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
                 cache_warming: spec.cache_warming.unwrap_or_default(),
                 stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
@@ -670,6 +685,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         provider: None,
         wire: WireProtocol::OpenAiCompletions,
         reasoning_effort: spec.reasoning_effort.unwrap_or_default(),
+        first_step_effort: spec.first_step_effort,
         reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
         cache_warming: spec.cache_warming.unwrap_or_default(),
         stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
@@ -695,6 +711,7 @@ async fn finalize_connection(
     provider: Option<String>,
     wire: WireProtocol,
     reasoning_effort: ReasoningEffort,
+    first_step_effort: Option<ReasoningEffort>,
     reasoning_summary: ReasoningSummary,
     cache_warming: CacheWarmingMode,
     stream_idle_timeout_secs: Option<u64>,
@@ -732,6 +749,7 @@ async fn finalize_connection(
                 provider,
                 wire,
                 reasoning_effort,
+                first_step_effort,
                 reasoning_summary,
                 cache_warming,
                 stream_idle_timeout_secs,
@@ -769,6 +787,7 @@ async fn finalize_connection(
                 provider,
                 wire,
                 reasoning_effort,
+                first_step_effort,
                 reasoning_summary,
                 cache_warming,
                 stream_idle_timeout_secs,

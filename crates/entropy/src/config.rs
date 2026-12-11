@@ -63,6 +63,9 @@ pub struct ProfileConfig {
     /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional reasoning effort override used only on the first inference request of a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_step_effort: Option<ReasoningEffort>,
     /// Reasoning summary verbosity for OpenAI Responses API (`"auto"`, `"concise"`, `"detailed"`, `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_summary: Option<ReasoningSummary>,
@@ -99,6 +102,7 @@ pub struct ResolvedEndpointConfig {
     pub model: Option<String>,
     pub context_window: Option<u64>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub first_step_effort: Option<ReasoningEffort>,
     pub reasoning_summary: Option<ReasoningSummary>,
     pub cache_warming: Option<CacheWarmingMode>,
     pub stream_idle_timeout_secs: Option<u64>,
@@ -148,6 +152,7 @@ impl std::fmt::Debug for ProfileConfig {
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("first_step_effort", &self.first_step_effort)
             .field("reasoning_summary", &self.reasoning_summary)
             .field("cache_warming", &self.cache_warming)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
@@ -172,6 +177,7 @@ impl std::fmt::Debug for ResolvedEndpointConfig {
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("first_step_effort", &self.first_step_effort)
             .field("reasoning_summary", &self.reasoning_summary)
             .field("cache_warming", &self.cache_warming)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
@@ -745,6 +751,9 @@ pub struct EntropyConfig {
     /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional reasoning effort override used only on the first inference request of a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_step_effort: Option<ReasoningEffort>,
     /// Reasoning summary verbosity for OpenAI Responses API (`"auto"`, `"concise"`, `"detailed"`, `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_summary: Option<ReasoningSummary>,
@@ -886,6 +895,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("first_step_effort", &self.first_step_effort)
             .field("reasoning_summary", &self.reasoning_summary)
             .field("cache_warming", &self.cache_warming)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
@@ -1248,6 +1258,7 @@ impl EntropyConfig {
         // Always-safe UI & compaction preferences.
         safe.show_thinking = self.show_thinking;
         safe.expand_tools = self.expand_tools;
+        safe.first_step_effort = self.first_step_effort;
         safe.compaction = self.compaction.clone();
         if let Some(secs) = self.stream_idle_timeout_secs {
             if (30..=600).contains(&secs) {
@@ -1845,6 +1856,7 @@ impl EntropyConfig {
             self.model = None;
             self.context_window = None;
             self.reasoning_effort = None;
+            self.first_step_effort = None;
             self.reasoning_summary = None;
             self.cache_warming = None;
             self.stream_idle_timeout_secs = None;
@@ -1881,6 +1893,9 @@ impl EntropyConfig {
         }
         if other.reasoning_effort.is_some() {
             self.reasoning_effort = other.reasoning_effort;
+        }
+        if other.first_step_effort.is_some() {
+            self.first_step_effort = other.first_step_effort;
         }
         if other.reasoning_summary.is_some() {
             self.reasoning_summary = other.reasoning_summary;
@@ -1999,6 +2014,9 @@ impl EntropyConfig {
                     if let Some(effort) = self.reasoning_effort {
                         out.reasoning_effort = Some(effort);
                     }
+                    if let Some(first_effort) = self.first_step_effort {
+                        out.first_step_effort = Some(first_effort);
+                    }
                     if let Some(summary) = self.reasoning_summary {
                         out.reasoning_summary = Some(summary);
                     }
@@ -2025,6 +2043,9 @@ impl EntropyConfig {
                     }
                     if let Some(effort) = self.reasoning_effort {
                         out.reasoning_effort = Some(effort);
+                    }
+                    if let Some(first_effort) = self.first_step_effort {
+                        out.first_step_effort = Some(first_effort);
                     }
                     if let Some(summary) = self.reasoning_summary {
                         out.reasoning_summary = Some(summary);
@@ -2078,6 +2099,9 @@ impl EntropyConfig {
         }
         if let Some(effort) = self.reasoning_effort {
             out.reasoning_effort = Some(effort);
+        }
+        if let Some(first_effort) = self.first_step_effort {
+            out.first_step_effort = Some(first_effort);
         }
         if let Some(summary) = self.reasoning_summary {
             out.reasoning_summary = Some(summary);
@@ -2222,6 +2246,7 @@ impl EntropyConfig {
             model,
             context_window,
             reasoning_effort,
+            first_step_effort: resolved.first_step_effort,
             reasoning_summary: resolved.reasoning_summary.unwrap_or(parent.reasoning_summary),
             wire: resolved_wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
             stream_idle_timeout_secs: resolved
@@ -2302,6 +2327,9 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
     }
     if let Some(effort) = prof.reasoning_effort {
         out.reasoning_effort = Some(effort);
+    }
+    if let Some(first_effort) = prof.first_step_effort {
+        out.first_step_effort = Some(first_effort);
     }
     if let Some(summary) = prof.reasoning_summary {
         out.reasoning_summary = Some(summary);

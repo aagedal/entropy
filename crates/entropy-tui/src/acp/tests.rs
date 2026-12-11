@@ -94,6 +94,7 @@ fn mock_connection(base_url: String) -> Connection {
         cache_warming: entropy::CacheWarmingMode::Off,
         stream_idle_timeout_secs: None,
         request_overrides: entropy::RequestOverrides::default(),
+        first_step_effort: None,
         api_key_env: None,
         reachable: true,
         connecting: false,

@@ -3153,3 +3153,111 @@ async fn drains_steering_message_queued_during_stage2_compaction_before_next_inf
     assert_eq!(chat.messages.last().unwrap()["content"].as_str(), Some("Switched to C."));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn first_step_effort_applies_only_to_initial_inference_request_of_turn() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-first-step-effort-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "hello world\n").unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let sessions = Arc::new(SessionManager::new());
+
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "Read note.txt"}));
+    store.save(&mut chat).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_efforts: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen_efforts);
+
+    let server = tokio::spawn(async move {
+        let replies = [
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Read note.txt: hello world.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ];
+        for sse in replies {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match tokio::time::timeout(Duration::from_millis(200), sock.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Err(_) => break,
+                    Ok(Ok(n)) => {
+                        req.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&req[..pos]);
+                            let cl = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if req.len() >= pos + 4 + cl {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Err(_)) => break,
+                }
+            }
+            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                && let Ok(val) = serde_json::from_slice::<Value>(&req[pos + 4..])
+            {
+                let eff = val["reasoning_effort"].as_str().map(str::to_string);
+                seen_srv.lock().unwrap().push(eff);
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: false }],
+        None,
+        false,
+    )
+    .unwrap();
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "qwen4-35b-a3b",
+        32_768,
+    )
+    .with_reasoning_effort(crate::models::ReasoningEffort::Low)
+    .with_first_step_effort(crate::models::ReasoningEffort::High);
+    let cfg = TurnConfig::new(store, ep, "sys", ws)
+        .with_approvals(ApprovalPolicy::Never)
+        .with_max_steps(4);
+    let sink = Arc::new(CollectingSink::new());
+    run_turn(&sessions, sink, cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+    server.await.unwrap();
+
+    let recorded = seen_efforts.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![Some("high".to_string()), Some("low".to_string())],
+        "step 0 must use first_step_effort (`high`) and tool follow-up step 1 must drop back to `low`"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

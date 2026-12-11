@@ -192,6 +192,7 @@ pub async fn run_turn(
     let mut soft_step_nudged = false;
     let mut final_step_nudged = false;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
+    let mut is_first_request_of_prompt = true;
     struct TurnMetricsGuard {
         chat_id: String,
         model: String,
@@ -716,13 +717,17 @@ pub async fn run_turn(
             estimated: true,
         });
 
-        let step_endpoint = match next_step_effort_override.take() {
-            Some(effort) => {
+        let effective_step_effort = next_step_effort_override
+            .take()
+            .or_else(|| is_first_request_of_prompt.then_some(cfg.endpoint.first_step_effort).flatten());
+        is_first_request_of_prompt = false;
+        let step_endpoint = match effective_step_effort {
+            Some(effort) if effort != cfg.endpoint.reasoning_effort => {
                 let mut ep = cfg.endpoint.clone();
                 ep.reasoning_effort = effort;
                 std::borrow::Cow::Owned(ep)
             }
-            None => std::borrow::Cow::Borrowed(&cfg.endpoint),
+            _ => std::borrow::Cow::Borrowed(&cfg.endpoint),
         };
 
         let llm_started = Instant::now();
@@ -1079,6 +1084,7 @@ pub async fn run_turn(
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
                 stop_hook_retries = 0;
+                is_first_request_of_prompt = true;
                 if next_step >= effective_max_steps
                     && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
@@ -1307,6 +1313,7 @@ pub async fn run_turn(
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
                 stop_hook_retries = 0;
+                is_first_request_of_prompt = true;
                 if next_step >= effective_max_steps {
                     effective_max_steps = effective_max_steps.saturating_add(1);
                     follow_up_extensions += 1;
