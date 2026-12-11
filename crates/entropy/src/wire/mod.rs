@@ -952,13 +952,14 @@ fn is_transient_status(status: reqwest::StatusCode) -> bool {
     )
 }
 
-/// Returns true when an HTTP 200 SSE/JSON error payload represents a transient upstream failure
-/// (overloaded, rate-limited, gateway/server error, or dropped upstream stream) that is safe to
-/// retry automatically. Never retries context-window overflow or client/auth errors.
-fn is_transient_stream_error_message(msg: &str) -> bool {
-    if is_context_overflow_message(msg) {
-        return false;
-    }
+/// Maximum `Retry-After` duration (in seconds) that we will automatically wait and retry on a
+/// transient HTTP 429/503. Longer values (e.g. multi-minute/hour plan resets) fail fast and
+/// surface the reset window to the user instead of retrying blindly.
+const MAX_AUTO_RETRY_AFTER_SECS: u64 = 120;
+
+/// Returns true when an error message indicates a permanent / non-retryable client, auth,
+/// billing, or hard plan-quota failure that should fail fast instead of retrying.
+fn is_non_retryable_error_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     const NON_RETRYABLE: &[&str] = &[
         "invalid_api_key",
@@ -972,12 +973,28 @@ fn is_transient_stream_error_message(msg: &str) -> bool {
         "bad request",
         "billing",
         "insufficient_quota",
+        "credit balance",
+        "out of credits",
+        "plan limit",
+        "usage limit",
+        "monthly limit",
+        "weekly limit",
+        "daily limit",
+        "hard limit",
         "model_not_found",
         "does not exist",
     ];
-    if NON_RETRYABLE.iter().any(|p| lower.contains(p)) {
+    NON_RETRYABLE.iter().any(|p| lower.contains(p))
+}
+
+/// Returns true when an HTTP 200 SSE/JSON error payload represents a transient upstream failure
+/// (overloaded, rate-limited, gateway/server error, or dropped upstream stream) that is safe to
+/// retry automatically. Never retries context-window overflow or client/auth errors.
+fn is_transient_stream_error_message(msg: &str) -> bool {
+    if is_context_overflow_message(msg) || is_non_retryable_error_message(msg) {
         return false;
     }
+    let lower = msg.to_ascii_lowercase();
     const TRANSIENT: &[&str] = &[
         "overloaded",
         "rate limit",
@@ -1020,10 +1037,73 @@ fn is_transient_stream_error_message(msg: &str) -> bool {
     TRANSIENT.iter().any(|p| lower.contains(p))
 }
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+fn parse_retry_after_raw_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
-    let secs = raw.parse::<u64>().ok()?;
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    if let Ok(secs_f) = raw.parse::<f64>()
+        && secs_f.is_finite()
+        && secs_f >= 0.0
+    {
+        return Some(secs_f.ceil() as u64);
+    }
+    None
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let secs = parse_retry_after_raw_secs(headers)?;
     Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
+fn format_duration_brief(secs: u64) -> String {
+    if secs >= 3_600 {
+        let h = secs / 3_600;
+        let m = (secs % 3_600) / 60;
+        if m > 0 { format!("{h}h {m}m") } else { format!("{h}h") }
+    } else if secs >= 60 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s > 0 { format!("{m}m {s}s") } else { format!("{m}m") }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Extracts a human-readable rate-limit/quota reset hint from response headers when available.
+fn format_rate_limit_reset(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    for name in [
+        "anthropic-ratelimit-unified-reset",
+        "anthropic-ratelimit-requests-reset",
+        "anthropic-ratelimit-tokens-reset",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+        "x-ratelimit-reset",
+    ] {
+        if let Some(val) = headers.get(name).and_then(|h| h.to_str().ok()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                if let Ok(secs) = trimmed.parse::<u64>()
+                    && secs < 1_000_000_000
+                {
+                    return Some(format!("resets in {}", format_duration_brief(secs)));
+                }
+                return Some(format!("resets at {trimmed}"));
+            }
+        }
+    }
+    if let Some(secs) = parse_retry_after_raw_secs(headers) {
+        return Some(format!("resets in {}", format_duration_brief(secs)));
+    }
+    if let Some(raw) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("retry after {raw}"));
+    }
+    None
 }
 
 fn retry_backoff(base: Duration, attempt: usize) -> Duration {
@@ -1178,7 +1258,10 @@ async fn send_request_with_retry<'a, 'b>(
             }
             Ok(Ok(response)) => {
                 let status = response.status();
+                let retry_after_raw_secs = parse_retry_after_raw_secs(response.headers());
                 let retry_after = parse_retry_after(response.headers());
+                let rate_limit_reset =
+                    (status.as_u16() == 429).then(|| format_rate_limit_reset(response.headers())).flatten();
                 let text = tokio::time::timeout(options.idle_timeout, response.text())
                     .await
                     .ok()
@@ -1283,7 +1366,13 @@ async fn send_request_with_retry<'a, 'b>(
                         continue;
                     }
                 }
-                if is_transient_status(status) && attempt < options.max_retries {
+                let long_wait_limit = retry_after_raw_secs
+                    .is_some_and(|secs| secs > MAX_AUTO_RETRY_AFTER_SECS);
+                if is_transient_status(status)
+                    && !is_non_retryable_error_message(&message)
+                    && !long_wait_limit
+                    && attempt < options.max_retries
+                {
                     attempt += 1;
                     let delay = retry_after.unwrap_or_else(|| retry_backoff(options.base_backoff, attempt));
                     let reason = format!("HTTP {status}");
@@ -1292,6 +1381,9 @@ async fn send_request_with_retry<'a, 'b>(
                     }
                     tokio::time::sleep(delay).await;
                     continue;
+                }
+                if let Some(reset) = rate_limit_reset {
+                    bail!("the model server said {status}: {message} ({reset})");
                 }
                 bail!("the model server said {status}: {message}");
             }

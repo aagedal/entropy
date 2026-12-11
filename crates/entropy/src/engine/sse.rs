@@ -58,6 +58,21 @@ impl StopReason {
         matches!(self, Self::Length)
     }
 
+    pub fn is_refusal(&self) -> bool {
+        match self {
+            Self::Other(raw) => matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "refusal"
+                    | "content_filter"
+                    | "safety"
+                    | "prohibited_content"
+                    | "blocklist"
+                    | "spii"
+            ),
+            _ => false,
+        }
+    }
+
     pub fn from_openai_finish_reason(raw: &str) -> Self {
         match raw {
             "stop" => Self::Stop,
@@ -122,6 +137,9 @@ pub struct StreamReply {
     /// Provider-reported reasoning/thinking token count included in `usage.completion_tokens`
     /// (e.g. OpenAI `output_tokens_details.reasoning_tokens`, Gemini `thoughtsTokenCount`).
     pub reasoning_tokens: u64,
+    /// Structured refusal message emitted by providers (e.g. OpenAI Chat Completions
+    /// `delta.refusal` or Responses API `response.refusal.delta` / `refusal` content part).
+    pub refusal: String,
 }
 
 impl StreamReply {
@@ -134,6 +152,12 @@ impl StreamReply {
     pub fn is_repetition_aborted(&self) -> bool {
         self.repetition_abort.is_some()
             || matches!(self.stop_reason, Some(StopReason::RepetitionLoop))
+    }
+
+    /// Returns true when the provider explicitly refused or content-filtered the response.
+    pub fn is_refusal(&self) -> bool {
+        !self.refusal.trim().is_empty()
+            || self.stop_reason.as_ref().is_some_and(StopReason::is_refusal)
     }
 
     /// Returns true when the model ran out of tokens mid-thought (`reasoning_content` or unclosed
@@ -351,6 +375,12 @@ fn read_delta_with_state(
 ) {
     if let Some(text) = delta["content"].as_str() {
         reply.content.push_str(text);
+    }
+    if let Some(refusal) = delta["refusal"].as_str() {
+        reply.refusal.push_str(refusal);
+        if !refusal.trim().is_empty() {
+            reply.stop_reason = Some(StopReason::Other("refusal".into()));
+        }
     }
     if let Some(text) = delta["reasoning_content"]
         .as_str()

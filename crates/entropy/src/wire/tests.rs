@@ -2741,3 +2741,215 @@ fn sse_error_parsers_preserve_structured_codes_for_transient_retry() {
     .unwrap_err();
     assert!(is_transient_stream_error_message(&gem_429.to_string()), "{gem_429}");
 }
+
+#[test]
+fn parses_structured_refusals_across_openai_completions_and_responses() {
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut oai_state = crate::engine::sse::OpenAiStreamState::default();
+    crate::engine::sse::consume_sse_event_with_state(
+        br#"data: {"choices":[{"delta":{"refusal":"I cannot assist with that request."}}]}"#,
+        &mut reply,
+        &mut calls,
+        &mut oai_state,
+    )
+    .unwrap();
+    crate::engine::sse::consume_sse_event_with_state(
+        br#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        &mut reply,
+        &mut calls,
+        &mut oai_state,
+    )
+    .unwrap();
+    assert_eq!(reply.refusal, "I cannot assist with that request.");
+    assert!(reply.is_refusal());
+
+    let mut resp_reply = StreamReply::default();
+    let mut resp_calls = Vec::new();
+    let mut resp_state = ResponsesStreamState::default();
+    consume_responses_sse(
+        br#"data: {"type":"response.refusal.delta","delta":"Blocked by "}"#,
+        &mut resp_reply,
+        &mut resp_calls,
+        &mut resp_state,
+    )
+    .unwrap();
+    consume_responses_sse(
+        br#"data: {"type":"response.refusal.delta","delta":"policy."}"#,
+        &mut resp_reply,
+        &mut resp_calls,
+        &mut resp_state,
+    )
+    .unwrap();
+    consume_responses_sse(
+        br#"data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        &mut resp_reply,
+        &mut resp_calls,
+        &mut resp_state,
+    )
+    .unwrap();
+    assert_eq!(resp_reply.refusal, "Blocked by policy.");
+    assert!(resp_reply.is_refusal());
+    assert_eq!(resp_reply.stop_reason, Some(StopReason::Other("refusal".into())));
+
+    // Also capture refusal parts emitted only on `response.output_item.done`.
+    let mut done_reply = StreamReply::default();
+    let mut done_calls = Vec::new();
+    let mut done_state = ResponsesStreamState::default();
+    consume_responses_sse(
+        br#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","content":[{"type":"refusal","refusal":"Safety filter triggered."}]}}"#,
+        &mut done_reply,
+        &mut done_calls,
+        &mut done_state,
+    )
+    .unwrap();
+    assert_eq!(done_reply.refusal, "Safety filter triggered.");
+    assert!(done_reply.is_refusal());
+}
+
+#[test]
+fn wire_translators_guard_foreign_reasoning_signatures_directly() {
+    let gem_msg = json!({
+        "role": "assistant",
+        "content": "Done.",
+        "reasoning": "gemini thought",
+        "reasoning_signature": "gem_sig_xyz",
+        "reasoning_signature_wire": "google-genai",
+    });
+    let anth_req = build_stream_request(
+        WireProtocol::AnthropicMessages,
+        "claude-sonnet-4-5",
+        "sys",
+        &[json!({"role": "user", "content": "hi"}), gem_msg],
+        &[],
+    );
+    let anth_blocks = anth_req["messages"][1]["content"].as_array().unwrap();
+    assert!(
+        !anth_blocks.iter().any(|b| b["type"] == "thinking"),
+        "Anthropic must ignore Google GenAI reasoning signatures: {anth_blocks:?}"
+    );
+
+    let anth_msg = json!({
+        "role": "assistant",
+        "content": "Done.",
+        "reasoning": "claude thought",
+        "reasoning_signature": "anth_sig_xyz",
+        "reasoning_signature_wire": "anthropic-messages",
+    });
+    let gem_req = build_stream_request(
+        WireProtocol::GoogleGenAi,
+        "gemini-2.5-pro",
+        "sys",
+        &[json!({"role": "user", "content": "hi"}), anth_msg],
+        &[],
+    );
+    let gem_parts = gem_req["contents"][1]["parts"].as_array().unwrap();
+    assert!(
+        !gem_parts.iter().any(|p| p.get("thoughtSignature").is_some()),
+        "Gemini must ignore Anthropic reasoning signatures: {gem_parts:?}"
+    );
+}
+
+#[tokio::test]
+async fn fails_fast_on_quota_429_and_surfaces_reset_header() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"type":"rate_limit_error","message":"Monthly plan limit reached."}}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nanthropic-ratelimit-unified-reset: 2026-12-12T04:00:00Z\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let endpoint = ModelEndpoint::new(format!("http://{addr}/v1/messages"), "test-key", "claude-sonnet-4-5", 200_000)
+        .with_wire_protocol(WireProtocol::AnthropicMessages);
+    let opts = StreamOptions {
+        max_retries: 3,
+        base_backoff: Duration::from_millis(5),
+        ..StreamOptions::default()
+    };
+    let err = stream_chat_with_options(
+        &client,
+        &endpoint,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Duration::from_millis(10),
+        opts,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    server.abort();
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "quota 429 must fail fast without retrying");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("Monthly plan limit reached"), "{msg}");
+    assert!(msg.contains("resets at 2026-12-12T04:00:00Z"), "{msg}");
+}
+
+#[tokio::test]
+async fn fails_fast_on_long_retry_after_429() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"message":"Too many requests."}}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let endpoint = ModelEndpoint::new(format!("http://{addr}/v1/chat/completions"), "test-key", "gpt-5", 128_000);
+    let opts = StreamOptions {
+        max_retries: 3,
+        base_backoff: Duration::from_millis(5),
+        ..StreamOptions::default()
+    };
+    let err = stream_chat_with_options(
+        &client,
+        &endpoint,
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        Duration::from_millis(10),
+        opts,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    server.abort();
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "long Retry-After 429 must fail fast");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("resets in 1h"), "{msg}");
+}

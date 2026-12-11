@@ -312,6 +312,23 @@ pub fn consume_responses_sse(
                     reply.content.push_str(d);
                 }
             }
+            "response.refusal.delta" => {
+                if let Some(d) = value["delta"].as_str() {
+                    reply.refusal.push_str(d);
+                    if !d.trim().is_empty() {
+                        reply.stop_reason = Some(StopReason::Other("refusal".into()));
+                    }
+                }
+            }
+            "response.refusal.done" => {
+                if reply.refusal.is_empty()
+                    && let Some(r) = value["refusal"].as_str()
+                    && !r.trim().is_empty()
+                {
+                    reply.refusal.push_str(r);
+                    reply.stop_reason = Some(StopReason::Other("refusal".into()));
+                }
+            }
             "response.reasoning_summary_part.added" => {
                 if !reply.reasoning.is_empty() && !reply.reasoning.ends_with('\n') {
                     reply.reasoning.push_str("\n\n");
@@ -372,6 +389,22 @@ pub fn consume_responses_sse(
                         calls.push(ToolCall { id, name, arguments });
                         state.output_to_call.insert(out_idx, call_idx);
                     }
+                } else if item["type"].as_str() == Some("message")
+                    && reply.refusal.is_empty()
+                    && let Some(parts) = item["content"].as_array()
+                {
+                    for part in parts {
+                        if part["type"].as_str() == Some("refusal")
+                            && let Some(r) = part["refusal"].as_str()
+                            && !r.trim().is_empty()
+                        {
+                            if !reply.refusal.is_empty() {
+                                reply.refusal.push('\n');
+                            }
+                            reply.refusal.push_str(r);
+                            reply.stop_reason = Some(StopReason::Other("refusal".into()));
+                        }
+                    }
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -403,7 +436,9 @@ pub fn consume_responses_sse(
                 let incomplete_reason = resp["incomplete_details"]["reason"]
                     .as_str()
                     .filter(|s| !s.is_empty());
-                if let Some(reason) =
+                if !reply.refusal.trim().is_empty() {
+                    reply.stop_reason = Some(StopReason::Other("refusal".into()));
+                } else if let Some(reason) =
                     StopReason::from_responses_status(status, incomplete_reason, !calls.is_empty())
                 {
                     reply.stop_reason = Some(reason);

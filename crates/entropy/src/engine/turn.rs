@@ -981,6 +981,10 @@ pub async fn run_turn(
             last_reported_prompt_tokens = None;
         }
 
+        if reply.content.trim().is_empty() && !reply.refusal.trim().is_empty() {
+            reply.content = format!("Provider refused the response: {}", reply.refusal.trim());
+        }
+
         let mut message = json!({ "role": "assistant", "content": reply.content });
         if !reply.reasoning.is_empty() {
             message["reasoning"] = json!(reply.reasoning);
@@ -1037,6 +1041,17 @@ pub async fn run_turn(
                     "Stopped degenerate repetition loop ({}); preserved non-degenerate prefix.",
                     abort.summary()
                 ),
+            });
+        }
+
+        if reply.is_refusal() {
+            let reason = match &reply.stop_reason {
+                Some(crate::engine::StopReason::Other(r)) if !r.trim().is_empty() => r.trim(),
+                _ => "refusal",
+            };
+            sink.emit(HarnessEvent::Notice {
+                chat: chat.id.clone(),
+                text: format!("Provider blocked or refused the response ({reason})."),
             });
         }
 
@@ -1215,6 +1230,7 @@ pub async fn run_turn(
                 && !*stopped.borrow()
                 && !reply.is_truncated()
                 && !reply.is_repetition_aborted()
+                && !reply.is_refusal()
                 && !cut_thought
                 && step + 2 < effective_max_steps
                 && contains_unparsed_tool_call(&reply.content, &tool_names)
@@ -1243,6 +1259,7 @@ pub async fn run_turn(
                 && !*stopped.borrow()
                 && !reply.is_truncated()
                 && !reply.is_repetition_aborted()
+                && !reply.is_refusal()
                 && !cut_thought
                 && step + 2 < effective_max_steps
                 && is_short_intent_without_action(&reply.content)
@@ -1288,6 +1305,7 @@ pub async fn run_turn(
                 && hooks.has_event(HookEvent::Stop)
                 && !*stopped.borrow()
                 && !reply.is_repetition_aborted()
+                && !reply.is_refusal()
                 && let StopHookOutcome::Block { reason } = hooks.run_stop(stopped.clone()).await
             {
                 if stop_hook_retries < MAX_STOP_HOOK_RETRIES && step + 2 < effective_max_steps {
