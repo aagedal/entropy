@@ -3040,3 +3040,75 @@ fn applies_endpoint_sampling_and_extra_body_without_overwriting_structural_keys(
     assert_eq!(gem_body["generationConfig"]["temperature"], json!(0.6));
     assert_eq!(gem_body["generationConfig"]["topP"], json!(0.95));
 }
+
+#[test]
+fn wire_diagnostic_dump_redacts_url_credentials_scrubs_images_and_rotates_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-wire-dump-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let big_img = format!("data:image/png;base64,{}", "A".repeat(4_000));
+    let body = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": big_img}}]}]
+    });
+    let dump_path = write_wire_diagnostic_dump(
+        &dir,
+        "http-400",
+        WireProtocol::AnthropicMessages,
+        "claude-sonnet-4-5",
+        "https://user:secret@api.example.com/v1/messages?api_key=leaked",
+        Some(400),
+        Some("invalid schema"),
+        None,
+        None,
+        &body,
+    )
+    .expect("dump file should be written");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let file_mode = std::fs::metadata(&dump_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+    }
+
+    let raw = std::fs::read_to_string(&dump_path).unwrap();
+    assert!(!raw.contains("secret"), "must redact URL password: {raw}");
+    assert!(!raw.contains("leaked"), "must strip URL query params: {raw}");
+    assert!(raw.contains("redacted inline image"), "must scrub large base64 image: {raw}");
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["status"], 400);
+    assert_eq!(parsed["error"], "invalid schema");
+
+    // Write 30 more dumps and verify rotation caps total files at MAX_WIRE_ERROR_DUMPS (25).
+    for i in 0..30 {
+        let _ = write_wire_diagnostic_dump(
+            &dir,
+            "refusal",
+            WireProtocol::OpenAiResponses,
+            "gpt-5",
+            "https://api.openai.com/v1/responses",
+            Some(200),
+            None,
+            Some(&format!("refusal #{i}")),
+            Some("partial"),
+            &json!({"model": "gpt-5"}),
+        );
+    }
+    let count = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+        .count();
+    assert_eq!(count, MAX_WIRE_ERROR_DUMPS);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

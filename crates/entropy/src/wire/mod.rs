@@ -46,8 +46,10 @@ pub use responses::{
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
@@ -229,6 +231,157 @@ fn is_openai_api_url(url: &str) -> bool {
 }
 
 /// Applies provider-appropriate KV-cache / prompt-cache hints onto an outgoing streaming request body.
+/// Environment variable enabling opt-in diagnostic dumps of failed HTTP 400/422 wire requests
+/// and provider refusals (`"1"`/`"true"` writes to `~/.config/entropy/logs/http-errors/`, or set
+/// to an explicit directory path). Credentials and URL query strings are always stripped.
+pub const DUMP_WIRE_ERRORS_ENV: &str = "ENTROPY_DUMP_WIRE_ERRORS";
+const MAX_WIRE_ERROR_DUMPS: usize = 25;
+const MAX_WIRE_ERROR_DUMP_BYTES: usize = 512 * 1024;
+
+fn resolve_wire_error_dump_dir() -> Option<PathBuf> {
+    let raw = std::env::var(DUMP_WIRE_ERRORS_ENV).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    {
+        return None;
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on") {
+        directories::BaseDirs::new()
+            .map(|b| b.home_dir().join(".config").join("entropy").join("logs").join("http-errors"))
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+fn redact_url_for_dump(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.into()
+        }
+        Err(_) => raw.split('?').next().unwrap_or(raw).to_string(),
+    }
+}
+
+fn scrub_large_base64_for_dump(val: &Value, depth: usize) -> Value {
+    if depth > 24 {
+        return json!("[truncated]");
+    }
+    match val {
+        Value::String(s) if s.len() > 2_048 && s.starts_with("data:image/") => {
+            json!(format!("[redacted inline image ({} chars)]", s.len()))
+        }
+        Value::String(s) if s.len() > 16_384 && !s.contains(' ') && !s.contains('\n') => {
+            json!(format!("[redacted large blob ({} chars)]", s.len()))
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| scrub_large_base64_for_dump(item, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), scrub_large_base64_for_dump(v, depth + 1)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_wire_diagnostic_dump(
+    dir: &Path,
+    kind: &str,
+    wire: WireProtocol,
+    model: &str,
+    url: &str,
+    status: Option<u16>,
+    error: Option<&str>,
+    refusal: Option<&str>,
+    partial_content: Option<&str>,
+    request_body: &Value,
+) -> Option<PathBuf> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if std::fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let safe_kind: String = kind
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    let filename = format!("{ts_ms:016}-{seq:04}-{safe_kind}.json");
+    let path = dir.join(filename);
+    let mut payload_val = json!({
+        "timestamp_ms": ts_ms,
+        "kind": kind,
+        "wire": wire.label(),
+        "model": model,
+        "url": redact_url_for_dump(url),
+        "status": status,
+        "error": error,
+        "refusal": refusal,
+        "partial_content": partial_content,
+        "request_body": scrub_large_base64_for_dump(request_body, 0),
+    });
+    let mut bytes = serde_json::to_vec_pretty(&payload_val).ok()?;
+    if bytes.len() > MAX_WIRE_ERROR_DUMP_BYTES {
+        payload_val["request_body"] = json!(format!(
+            "[request_body omitted: serialized dump exceeded {} KiB]",
+            MAX_WIRE_ERROR_DUMP_BYTES / 1024
+        ));
+        bytes = serde_json::to_vec_pretty(&payload_val).ok()?;
+    }
+    #[cfg(unix)]
+    let write_ok = {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut f| f.write_all(&bytes))
+            .is_ok()
+    };
+    #[cfg(not(unix))]
+    let write_ok = std::fs::write(&path, &bytes).is_ok();
+    if !write_ok {
+        return None;
+    }
+
+    // Rotate oldest `.json` dumps so the directory stays bounded.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        if files.len() > MAX_WIRE_ERROR_DUMPS {
+            files.sort();
+            let drop_count = files.len().saturating_sub(MAX_WIRE_ERROR_DUMPS);
+            for old in files.into_iter().take(drop_count) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+    Some(path)
+}
+
 /// Applies optional per-profile/endpoint sampling overrides (`temperature`, `top_p`) and
 /// `extra_body` JSON parameters onto an outgoing wire request body without overwriting core
 /// structural fields (`model`, `messages`, `input`, `contents`, `system`, `tools`, `stream`).
@@ -758,6 +911,24 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         // Normalize any partial `<think>` tag in the preserved prefix, keep `calls` empty.
         crate::engine::sse::normalize_inline_thinking(&mut reply);
         return Ok(reply);
+    }
+
+    if reply.is_refusal()
+        && let Some(dir) = resolve_wire_error_dump_dir()
+    {
+        let req_url = resolve_request_url(endpoint, wire, true);
+        let _ = write_wire_diagnostic_dump(
+            &dir,
+            "refusal",
+            wire,
+            &endpoint.model,
+            &req_url,
+            Some(200),
+            None,
+            (!reply.refusal.trim().is_empty()).then_some(reply.refusal.as_str()),
+            (!reply.content.trim().is_empty()).then_some(reply.content.as_str()),
+            &body,
+        );
     }
 
     // Separate inline `<think>...</think>` blocks (and detect unclosed `<think>` cut mid-thought)
@@ -1444,6 +1615,22 @@ async fn send_request_with_retry<'a, 'b>(
                     }
                     tokio::time::sleep(delay).await;
                     continue;
+                }
+                if matches!(status.as_u16(), 400 | 422)
+                    && let Some(dir) = resolve_wire_error_dump_dir()
+                {
+                    let _ = write_wire_diagnostic_dump(
+                        &dir,
+                        &format!("http-{}", status.as_u16()),
+                        wire,
+                        &endpoint.model,
+                        &url,
+                        Some(status.as_u16()),
+                        Some(&message),
+                        None,
+                        None,
+                        outgoing.as_ref(),
+                    );
                 }
                 if let Some(reset) = rate_limit_reset {
                     bail!("the model server said {status}: {message} ({reset})");
