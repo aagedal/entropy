@@ -2,6 +2,24 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.9.0] - 2026-12-11
+
+### Tooling, LSP & Context Discovery
+- **LSP `rename` & `code_action` refactoring**: Added workspace-wide `lsp(action: "rename")` and `lsp(action: "code_action")` with atomic workspace-edit application, `/undo` checkpointing, approval gating, readiness retries, and ACP diff previews.
+- **Directory outlines & module doc summaries (`read(outline: true)`)**: Extended `read(outline: true)` to summarize source directories with pagination, compact per-file symbol/doc-comment outlines, and safe in-workspace symlink handling.
+- **Hierarchical & lazy `AGENTS.md` / `CLAUDE.md` discovery**: Loads repository-root-to-cwd instruction chains top-down at startup and lazily injects subdirectory `AGENTS.md`/`CLAUDE.md` files on first `read`/`write`/`edit`, with per-directory symlink containment, canonical deduplication, and cache invalidation on pruning/compaction.
+- **Idle `bash` auto-backgrounding & partial timeout output**: Automatically promotes silent foreground `bash` commands (without an explicit `timeout`) into `BackgroundProcessManager` after 45s of silence with captured partial output and clean orphan process-group teardown, while preserving partial output on explicit timeouts.
+- **Tool ergonomics & output compaction**: Added line-range hints on offloaded outputs, compact `write` confirmations, multi-hunk no-op hunk skipping with fuzzy no-op rejection, `edits: null` handling, tail-biased bash offloading, UI-only `entropy_display` diffs stripped from wire payloads, and hardened ANSI/OSC/test-runner output compaction.
+
+### KV-Cache Stability, Compaction & Agent Loop Reliability
+- **Epoch-scoped Stage 1 pruning & `reasoning_content` pruning**: Eliminated Stage 1 KV-cache prefix thrashing by freezing pruned tool outputs and old `reasoning_content` turns into discrete epochs, while preserving the active KV-cache prefix across sub-agent synthesis and Anthropic tool-choice fallback.
+- **Hardened Stage 2 compaction**: Added cache-reusing prefix compaction (`complete_cached_prefix_text`), pinned original user intent, progressive `100% → 70% → 45%` shrink-retry (including scaled tool clips), wire-token retention budgeting (ignoring UI-only `entropy_display`), and error-preserving pruned stubs.
+- **Expanded loop guards & step budgets**: Raised `MAX_STEPS` to `100`, added main-loop soft/final step-budget wrap-up nudges, clearer stale-read errors, and upgraded `DoomLoopGuard` to detect per-file `edit` failure streaks and repeated normalized `bash`/tool errors (while ignoring passing `"0 failed"` summaries).
+- **Wire, TUI & ACP hardening**: Preserved structured error codes/statuses across Anthropic, OpenAI Responses, and Gemini SSE parsers for reliable transient retries; routed mutating `lsp` `PostEdit` hook diagnostics to the model; fixed TUI raw-mode `entropy_display` and multimodal image tool rendering; fixed ACP `entropy_display` fallback, chained multi-edit diff previews, and post-stream `<think>` deduplication; and replaced prose scraping with harness-recorded `SubagentEvent::Completed.patch_path`.
+
+### Benchmarking
+- **Multi-language capability suite (`C1`–`C11`) & `S6` LSP benchmark**: Added contamination-free capability tasks across Rust, Python, TypeScript, C, and Swift, plus the `S6` LSP refactoring benchmark, Min/Avg/Max whisker charts, and hardened scoring/verifier hygiene.
+
 ## [0.8.1] - 2026-12-07
 
 ### Harness Reliability & Tooling
