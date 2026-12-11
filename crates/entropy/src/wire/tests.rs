@@ -2617,3 +2617,80 @@ fn schema_coercion_handles_whole_floats_and_stringified_arrays_and_objects() {
     assert_eq!(nested_val["edits"][0]["replace_all"], json!(true));
     assert_eq!(nested_val["meta"]["retries"], json!(2));
 }
+
+#[test]
+fn cached_prefix_text_request_preserves_tools_disables_tool_calling_and_sets_cache_hints() {
+    let msgs = vec![
+        json!({"role": "user", "content": "fix bug"}),
+        json!({"role": "assistant", "content": "reading"}),
+        json!({"role": "user", "content": "summarize"}),
+    ];
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+        }
+    })];
+    let hint = CacheHint::main("chat_123");
+
+    // Local OpenAI Completions: stream=false, tool_choice="none", cache_prompt=true, id_slot=0.
+    let local_ep = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "qwen4", 65_536);
+    let local_body = build_cached_prefix_text_request(
+        &local_ep,
+        WireProtocol::OpenAiCompletions,
+        "sys",
+        &msgs,
+        &tools,
+        1_365,
+        Some(&hint),
+    );
+    assert_eq!(local_body["stream"], json!(false));
+    assert_eq!(local_body["tool_choice"], json!("none"));
+    assert_eq!(local_body["cache_prompt"], json!(true));
+    assert_eq!(local_body["id_slot"], json!(MAIN_CACHE_SLOT));
+    assert_eq!(local_body["max_tokens"], json!(1_365));
+    assert!(local_body["tools"].is_array());
+
+    // Anthropic Messages: tool_choice={"type":"none"} and tools retained for prefix cache match.
+    let anth_ep = ModelEndpoint::new("https://api.anthropic.com/v1/messages", "k", "claude-sonnet-4-5", 200_000);
+    let anth_body = build_cached_prefix_text_request(
+        &anth_ep,
+        WireProtocol::AnthropicMessages,
+        "sys",
+        &msgs,
+        &tools,
+        2_048,
+        Some(&hint),
+    );
+    assert_eq!(anth_body["tool_choice"], json!({"type": "none"}));
+    assert!(anth_body["tools"].is_array());
+
+    // OpenAI Responses: tool_choice="none" + prompt_cache_key.
+    let resp_ep = ModelEndpoint::new("https://api.openai.com/v1/responses", "k", "gpt-5", 200_000);
+    let resp_body = build_cached_prefix_text_request(
+        &resp_ep,
+        WireProtocol::OpenAiResponses,
+        "sys",
+        &msgs,
+        &tools,
+        2_048,
+        Some(&hint),
+    );
+    assert_eq!(resp_body["tool_choice"], json!("none"));
+    assert_eq!(resp_body["prompt_cache_key"], json!("entropy:main:chat_123"));
+
+    // Google GenAI: functionCallingConfig.mode = NONE.
+    let gem_ep = ModelEndpoint::new("https://generativelanguage.googleapis.com/v1beta", "k", "gemini-2.5-pro", 200_000);
+    let gem_body = build_cached_prefix_text_request(
+        &gem_ep,
+        WireProtocol::GoogleGenAi,
+        "sys",
+        &msgs,
+        &tools,
+        2_048,
+        Some(&hint),
+    );
+    assert_eq!(gem_body["toolConfig"]["functionCallingConfig"]["mode"], json!("NONE"));
+}

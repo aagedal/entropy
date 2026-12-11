@@ -17,7 +17,7 @@ use crate::tools::{
     OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large_for_workspace,
     offload_if_large_for_workspace_async, replay_policy,
 };
-use super::compact::run_compaction_summary_with_plan;
+use super::compact::{CompactionCacheContext, run_compaction_summary_with_plan};
 use super::sse::is_truncated_tool_call;
 use super::{
     ApprovalPolicy, CONTINUE_CUT_THOUGHT, CONTINUE_TRUNCATED, CONTINUE_TRUNCATED_EMPTY, DECLINED,
@@ -543,6 +543,7 @@ pub async fn run_turn(
                         plan.modified_files,
                     );
                     cfg.workspace.clear_read_cache();
+                    cfg.workspace.clear_loaded_instructions();
                     if !sessions.is_deleted(&chat.id) {
                         cfg.store.save(chat)?;
                     }
@@ -578,8 +579,21 @@ pub async fn run_turn(
                     2,
                 )
             {
+                let cache_ctx = CompactionCacheContext {
+                    system_prompt: &cfg.system_prompt,
+                    tools: &tools,
+                    chat_id: &chat.id,
+                    budget,
+                };
                 let compact_res = tokio::select! {
-                    r = run_compaction_summary_with_plan(&client, &cfg.endpoint, chat, &plan, None) => r,
+                    r = run_compaction_summary_with_plan(
+                        &client,
+                        &cfg.endpoint,
+                        chat,
+                        &plan,
+                        None,
+                        Some(&cache_ctx),
+                    ) => r,
                     _ = stopped.wait_for(|s| *s) => {
                         drain_and_close_pending(
                             sessions,
@@ -611,6 +625,7 @@ pub async fn run_turn(
                     plan.modified_files,
                 );
                 cfg.workspace.clear_read_cache();
+                cfg.workspace.clear_loaded_instructions();
                 if !sessions.is_deleted(&chat.id) {
                     cfg.store.save(chat)?;
                 }
@@ -655,9 +670,25 @@ pub async fn run_turn(
             let bg_endpoint = cfg.endpoint.clone();
             let bg_chat = chat.clone();
             let bg_plan = plan.clone();
+            let bg_system = cfg.system_prompt.clone();
+            let bg_tools = tools.clone();
+            let bg_chat_id = chat.id.clone();
             let handle = tokio::spawn(async move {
-                run_compaction_summary_with_plan(&bg_client, &bg_endpoint, &bg_chat, &bg_plan, None)
-                    .await
+                let cache_ctx = CompactionCacheContext {
+                    system_prompt: &bg_system,
+                    tools: &bg_tools,
+                    chat_id: &bg_chat_id,
+                    budget,
+                };
+                run_compaction_summary_with_plan(
+                    &bg_client,
+                    &bg_endpoint,
+                    &bg_chat,
+                    &bg_plan,
+                    None,
+                    Some(&cache_ctx),
+                )
+                .await
             });
             bg_compact = Some(PendingBackgroundCompaction::new(plan, handle));
         }
@@ -793,6 +824,7 @@ pub async fn run_turn(
                                         chat,
                                         &plan,
                                         None,
+                                        None,
                                     ) => match r {
                                         Ok(s) => s,
                                         Err(_) => context::fallback_extractive_summary(chat, plan.split_index),
@@ -817,6 +849,7 @@ pub async fn run_turn(
                                     plan.modified_files,
                                 );
                                 cfg.workspace.clear_read_cache();
+                                cfg.workspace.clear_loaded_instructions();
                                 if !sessions.is_deleted(&chat.id) {
                                     let _ = cfg.store.save(chat);
                                 }
@@ -1073,6 +1106,7 @@ pub async fn run_turn(
                                         chat,
                                         &plan,
                                         None,
+                                        None,
                                     ) => match r {
                                         Ok(s) => s,
                                         Err(_) => {
@@ -1099,6 +1133,7 @@ pub async fn run_turn(
                                     plan.modified_files,
                                 );
                                 cfg.workspace.clear_read_cache();
+                                cfg.workspace.clear_loaded_instructions();
                                 last_reported_prompt_tokens = None;
                                 if !sessions.is_deleted(&chat.id) {
                                     let _ = cfg.store.save(chat);
@@ -1335,9 +1370,25 @@ pub async fn run_turn(
             let bg_endpoint = cfg.endpoint.clone();
             let bg_chat = chat.clone();
             let bg_plan = plan.clone();
+            let bg_system = cfg.system_prompt.clone();
+            let bg_tools = tools.clone();
+            let bg_chat_id = chat.id.clone();
             let handle = tokio::spawn(async move {
-                run_compaction_summary_with_plan(&bg_client, &bg_endpoint, &bg_chat, &bg_plan, None)
-                    .await
+                let cache_ctx = CompactionCacheContext {
+                    system_prompt: &bg_system,
+                    tools: &bg_tools,
+                    chat_id: &bg_chat_id,
+                    budget,
+                };
+                run_compaction_summary_with_plan(
+                    &bg_client,
+                    &bg_endpoint,
+                    &bg_chat,
+                    &bg_plan,
+                    None,
+                    Some(&cache_ctx),
+                )
+                .await
             });
             bg_compact = Some(PendingBackgroundCompaction::new(plan, handle));
         }

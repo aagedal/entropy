@@ -1,10 +1,19 @@
 //! Explicit and automatic conversation compaction into structured summary checkpoints.
 
 use anyhow::Context;
+use serde_json::{Value, json};
 
 use crate::chat::{Chat, ChatStore};
 use crate::context::{self, CompactionPlan, ContextBudget};
 use super::ModelEndpoint;
+
+/// Optional warm-turn context enabling KV/prompt-cache-reusing compaction calls.
+pub(super) struct CompactionCacheContext<'a> {
+    pub system_prompt: &'a str,
+    pub tools: &'a [Value],
+    pub chat_id: &'a str,
+    pub budget: ContextBudget,
+}
 
 /// Runs an explicit manual compaction (e.g. from `/compact`) on an idle chat.
 pub async fn compact_chat(
@@ -35,8 +44,15 @@ pub async fn compact_chat_with_focus(
         return Ok(None);
     };
     let client = crate::wire::http_client();
-    let summary =
-        run_compaction_summary_with_plan(&client, endpoint, chat, &plan, focus_instructions).await?;
+    let summary = run_compaction_summary_with_plan(
+        &client,
+        endpoint,
+        chat,
+        &plan,
+        focus_instructions,
+        None,
+    )
+    .await?;
     chat.set_compaction_with_files(
         plan.split_index,
         summary.clone(),
@@ -53,25 +69,109 @@ pub(super) async fn run_compaction_summary_with_plan(
     chat: &Chat,
     plan: &CompactionPlan,
     focus_instructions: Option<&str>,
+    cache_ctx: Option<&CompactionCacheContext<'_>>,
 ) -> anyhow::Result<String> {
-    let prompt_msgs = context::build_compaction_prompt_with_options(
-        chat,
-        plan,
-        endpoint.context_window,
-        focus_instructions,
-    );
-    let system_prompt = prompt_msgs
-        .first()
-        .and_then(|m| m["content"].as_str())
-        .unwrap_or("");
-    let user_prompt = prompt_msgs
-        .get(1)
-        .and_then(|m| m["content"].as_str())
-        .unwrap_or("");
-    let summary = crate::wire::complete_text(client, endpoint, system_prompt, user_prompt, 1024, None)
+    let max_tokens = context::compaction_summary_max_tokens(endpoint.context_window);
+
+    // 1. Prefer a KV/prompt-cache-reusing compaction call when warm turn context is available and
+    //    fits comfortably inside the context window. Any error or empty reply falls through cleanly.
+    if let Some(ctx) = cache_ctx {
+        let wire = endpoint.wire_protocol();
+        let cached_msgs = context::build_cached_compaction_messages(
+            chat,
+            plan,
+            wire,
+            &ctx.budget,
+            focus_instructions,
+        );
+        let sys_val = json!({ "role": "system", "content": ctx.system_prompt });
+        let est_tokens = context::estimate_request_tokens(&sys_val, &cached_msgs, ctx.tools)
+            .saturating_add(u64::from(max_tokens));
+        let safe_ceiling = ((endpoint.context_window as f64) * 0.90) as u64;
+        if cached_msgs.len() > 1 && est_tokens < safe_ceiling {
+            let hint = crate::wire::CacheHint::main(ctx.chat_id);
+            match crate::wire::complete_cached_prefix_text(
+                client,
+                endpoint,
+                ctx.system_prompt,
+                &cached_msgs,
+                ctx.tools,
+                max_tokens,
+                Some(&hint),
+            )
+            .await
+            {
+                Ok(summary) if !summary.trim().is_empty() => return Ok(summary),
+                Ok(_) => {
+                    tracing::debug!(
+                        chat = %ctx.chat_id,
+                        "cache-reusing compaction returned empty text; falling back to flattened prompt"
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        chat = %ctx.chat_id,
+                        error = %err,
+                        "cache-reusing compaction failed; falling back to flattened prompt"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Flattened transcript compaction with progressive shrink-retry (`100% → 70% → 45%`) if the
+    //    server rejects the prompt for exceeding its real context window.
+    const SHRINK_SCALES: &[usize] = &[100, 70, 45];
+    let mut last_err: Option<anyhow::Error> = None;
+    for (idx, &scale) in SHRINK_SCALES.iter().enumerate() {
+        let prompt_msgs = context::build_compaction_prompt_with_scale(
+            chat,
+            plan,
+            endpoint.context_window,
+            focus_instructions,
+            scale,
+        );
+        let system_prompt = prompt_msgs
+            .first()
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        let user_prompt = prompt_msgs
+            .get(1)
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        match crate::wire::complete_text(
+            client,
+            endpoint,
+            system_prompt,
+            user_prompt,
+            max_tokens,
+            None,
+        )
         .await
-        .context("compaction summary request failed")?;
-    anyhow::ensure!(!summary.is_empty(), "empty compaction summary");
-    Ok(summary)
+        {
+            Ok(summary) if !summary.trim().is_empty() => return Ok(summary),
+            Ok(_) => {
+                last_err = Some(anyhow::anyhow!("empty compaction summary"));
+                break;
+            }
+            Err(err) => {
+                let is_overflow = crate::wire::is_context_overflow_error(&err);
+                let has_more = idx + 1 < SHRINK_SCALES.len();
+                if is_overflow && has_more {
+                    tracing::warn!(
+                        scale,
+                        next_scale = SHRINK_SCALES[idx + 1],
+                        error = %err,
+                        "compaction prompt overflowed context window; retrying with shrunk transcript"
+                    );
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err).context("compaction summary request failed");
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("empty compaction summary")))
+        .context("compaction summary request failed")
 }
 
