@@ -469,6 +469,7 @@ where
                                         chat = reloaded;
                                     }
                                     sessions.file_tracker().clear_read_ranges();
+                                    sessions.file_tracker().clear_loaded_instructions();
                                 }
                                 write_ok(&writer, req_id, json!({"compacted": true, "summary": summary})).await;
                             }

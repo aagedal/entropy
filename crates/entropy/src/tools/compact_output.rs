@@ -84,19 +84,34 @@ fn strip_ansi(input: &str) -> String {
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
             match chars.peek().copied() {
-                // CSI sequence: `ESC [ ... <final byte 0x40..=0x7E>`
+                // CSI sequence: `ESC [ <0x20..=0x3F>* <final byte 0x40..=0x7E>`.
+                // Stop immediately if a newline/control or non-CSI byte appears (e.g. when a 64 KiB
+                // head/tail cut slices mid-sequence) so subsequent output lines are never swallowed.
                 Some('[') => {
                     chars.next();
-                    for c in chars.by_ref() {
+                    while let Some(&c) = chars.peek() {
                         if ('@'..='~').contains(&c) {
+                            chars.next();
                             break;
                         }
+                        if (' '..='?').contains(&c) {
+                            chars.next();
+                            continue;
+                        }
+                        break;
                     }
                 }
-                // OSC sequence: `ESC ] ... (BEL | ESC \)`
+                // OSC sequence: `ESC ] ... (BEL | ESC \)`, bounded so an unterminated OSC split by
+                // head/tail truncation never eats across newlines into the error/summary tail.
                 Some(']') => {
                     chars.next();
-                    while let Some(c) = chars.next() {
+                    let mut consumed = 0usize;
+                    while let Some(&c) = chars.peek() {
+                        if c == '\n' || c == '\r' || consumed >= 512 {
+                            break;
+                        }
+                        chars.next();
+                        consumed += 1;
                         if c == '\x07' {
                             break;
                         }
@@ -106,10 +121,10 @@ fn strip_ansi(input: &str) -> String {
                         }
                     }
                 }
-                Some(_) => {
+                Some(c) if c != '\n' && c != '\r' => {
                     chars.next();
                 }
-                None => {}
+                _ => {}
             }
         } else {
             out.push(ch);
@@ -131,7 +146,38 @@ fn is_cargo_progress_line(line: &str) -> bool {
         "Fresh ",
         "Blocking waiting for file lock ",
     ];
-    PREFIXES.iter().any(|p| trimmed.starts_with(p))
+    let Some(prefix) = PREFIXES.iter().find(|p| trimmed.starts_with(**p)) else {
+        return false;
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("error")
+        || lower.contains("fail")
+        || lower.contains("panic")
+        || lower.contains("warning")
+    {
+        return false;
+    }
+    if *prefix == "Blocking waiting for file lock " {
+        return true;
+    }
+    // Cargo progress lines are either indented right-aligned status lines or follow Cargo's
+    // `Verb <crate> v<ver>` / `crates.io` / `packages` / `lockfile` shapes.
+    let rest = &trimmed[prefix.len()..];
+    let has_leading_indent = line.len() > trimmed.len();
+    has_leading_indent
+        || rest.contains(" v0.")
+        || rest.contains(" v1.")
+        || rest.contains(" v2.")
+        || rest.contains(" v3.")
+        || rest.contains(" v4.")
+        || rest.contains(" v5.")
+        || rest.contains(" v6.")
+        || rest.contains(" v7.")
+        || rest.contains(" v8.")
+        || rest.contains(" v9.")
+        || rest.contains("crates.io")
+        || rest.contains("packages")
+        || rest.contains("lockfile")
 }
 
 fn is_cargo_passing_test_line(line: &str) -> bool {
@@ -153,6 +199,7 @@ fn compact_cargo_output(text: &str) -> Option<String> {
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
     let mut in_failure_stdout = false;
+    let mut compacted_any = false;
 
     while i < lines.len() {
         let line = lines[i];
@@ -177,6 +224,7 @@ fn compact_cargo_output(text: &str) -> Option<String> {
             let count = i - start;
             if count >= 4 {
                 out.push(format!("[cargo: {count} build/check progress lines omitted]"));
+                compacted_any = true;
             } else {
                 for l in &lines[start..i] {
                     out.push((*l).to_string());
@@ -193,6 +241,7 @@ fn compact_cargo_output(text: &str) -> Option<String> {
             let count = i - start;
             if count >= 6 {
                 out.push(format!("[cargo test: {count} passing tests omitted]"));
+                compacted_any = true;
             } else {
                 for l in &lines[start..i] {
                     out.push((*l).to_string());
@@ -205,7 +254,7 @@ fn compact_cargo_output(text: &str) -> Option<String> {
         i += 1;
     }
 
-    Some(out.join("\n"))
+    compacted_any.then(|| out.join("\n"))
 }
 
 fn is_pytest_passing_line(line: &str) -> bool {
@@ -222,6 +271,7 @@ fn compact_pytest_output(text: &str) -> Option<String> {
 
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
+    let mut compacted_any = false;
     while i < lines.len() {
         if is_pytest_passing_line(lines[i]) {
             let start = i;
@@ -231,6 +281,7 @@ fn compact_pytest_output(text: &str) -> Option<String> {
             let count = i - start;
             if count >= 6 {
                 out.push(format!("[pytest: {count} passing tests omitted]"));
+                compacted_any = true;
             } else {
                 for l in &lines[start..i] {
                     out.push((*l).to_string());
@@ -241,7 +292,7 @@ fn compact_pytest_output(text: &str) -> Option<String> {
         out.push(lines[i].to_string());
         i += 1;
     }
-    Some(out.join("\n"))
+    compacted_any.then(|| out.join("\n"))
 }
 
 fn is_go_passing_line(line: &str) -> bool {
@@ -261,6 +312,7 @@ fn compact_go_test_output(text: &str) -> Option<String> {
 
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
+    let mut compacted_any = false;
     while i < lines.len() {
         if is_go_passing_line(lines[i]) {
             let start = i;
@@ -275,6 +327,7 @@ fn compact_go_test_output(text: &str) -> Option<String> {
             }
             if passes >= 6 {
                 out.push(format!("[go test: {passes} passing tests omitted]"));
+                compacted_any = true;
                 // Never swallow trailing `=== RUN <Test>` lines after the last `--- PASS:`
                 // (e.g. a subsequent failing, panicking, or timed-out test).
                 for l in &lines[last_pass_end..i] {
@@ -290,7 +343,7 @@ fn compact_go_test_output(text: &str) -> Option<String> {
         out.push(lines[i].to_string());
         i += 1;
     }
-    Some(out.join("\n"))
+    compacted_any.then(|| out.join("\n"))
 }
 
 fn is_js_passing_line(line: &str) -> bool {
@@ -307,6 +360,7 @@ fn compact_js_test_output(text: &str) -> Option<String> {
 
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
+    let mut compacted_any = false;
     while i < lines.len() {
         if is_js_passing_line(lines[i]) {
             let start = i;
@@ -316,6 +370,7 @@ fn compact_js_test_output(text: &str) -> Option<String> {
             let count = i - start;
             if count >= 8 {
                 out.push(format!("[test runner: {count} passing tests omitted]"));
+                compacted_any = true;
             } else {
                 for l in &lines[start..i] {
                     out.push((*l).to_string());
@@ -326,7 +381,7 @@ fn compact_js_test_output(text: &str) -> Option<String> {
         out.push(lines[i].to_string());
         i += 1;
     }
-    Some(out.join("\n"))
+    compacted_any.then(|| out.join("\n"))
 }
 
 fn is_unittest_passing_line(line: &str) -> bool {
@@ -343,6 +398,7 @@ fn compact_unittest_output(text: &str) -> Option<String> {
 
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
+    let mut compacted_any = false;
     while i < lines.len() {
         if is_unittest_passing_line(lines[i]) {
             let start = i;
@@ -352,6 +408,7 @@ fn compact_unittest_output(text: &str) -> Option<String> {
             let count = i - start;
             if count >= 6 {
                 out.push(format!("[unittest: {count} passing tests omitted]"));
+                compacted_any = true;
             } else {
                 for l in &lines[start..i] {
                     out.push((*l).to_string());
@@ -362,7 +419,7 @@ fn compact_unittest_output(text: &str) -> Option<String> {
         out.push(lines[i].to_string());
         i += 1;
     }
-    Some(out.join("\n"))
+    compacted_any.then(|| out.join("\n"))
 }
 
 fn is_tap_ok_line(line: &str) -> bool {
@@ -405,6 +462,7 @@ fn compact_node_tap_output(text: &str) -> Option<String> {
 
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut i = 0usize;
+    let mut compacted_any = false;
     while i < lines.len() {
         let start = i;
         let mut run_ok = 0usize;
@@ -429,6 +487,7 @@ fn compact_node_tap_output(text: &str) -> Option<String> {
         }
         if run_ok >= 6 {
             out.push(format!("[node test: {run_ok} passing tests omitted]"));
+            compacted_any = true;
             // Preserve any trailing `# Subtest:` headers that precede a non-passing entry.
             for l in &lines[last_ok_end..cursor] {
                 out.push((*l).to_string());
@@ -439,7 +498,7 @@ fn compact_node_tap_output(text: &str) -> Option<String> {
         out.push(lines[i].to_string());
         i += 1;
     }
-    Some(out.join("\n"))
+    compacted_any.then(|| out.join("\n"))
 }
 
 #[cfg(test)]
@@ -558,5 +617,41 @@ mod tests {
         assert!(tap_out.contains("not ok 9 - broken case"), "{tap_out}");
         assert!(tap_out.contains("error: 'expected 2'"), "{tap_out}");
         assert!(tap_out.contains("# fail 1"), "{tap_out}");
+    }
+
+    #[test]
+    fn unterminated_osc_or_csi_before_newline_never_swallows_tail_errors() {
+        // Simulates a 64 KiB head/tail cut landing inside an OSC 8 hyperlink or CSI SGR code.
+        let raw_osc = "prefix \x1b]8;;file:///src/lib.rs\n… [1024 bytes cut] …\nerror[E0308]: mismatched types\ntest result: FAILED.\n";
+        let cleaned_osc = clean_ansi_and_cr(raw_osc);
+        assert!(cleaned_osc.contains("error[E0308]: mismatched types"), "{cleaned_osc}");
+        assert!(cleaned_osc.contains("test result: FAILED."), "{cleaned_osc}");
+
+        let raw_csi = "prefix \x1b[38;5\n… [512 bytes cut] …\nAssertionError: boom\n";
+        let cleaned_csi = clean_ansi_and_cr(raw_csi);
+        assert!(cleaned_csi.contains("AssertionError: boom"), "{cleaned_csi}");
+    }
+
+    #[test]
+    fn non_cargo_checking_errors_are_preserved_and_zero_omission_does_not_block_pytest() {
+        let mut custom = String::new();
+        for i in 1..=10 {
+            custom.push_str(&format!("Checking module_{i}.rs: ERROR invalid token\n"));
+        }
+        let custom_out = compact_command_output(&custom);
+        assert!(custom_out.contains("Checking module_1.rs: ERROR invalid token"), "{custom_out}");
+        assert!(!custom_out.contains("progress lines omitted"), "{custom_out}");
+
+        // Scattered indented Cargo-like lines (runs < 4) must not prevent pytest compaction.
+        let mut pytest = String::new();
+        for i in 1..=4 {
+            pytest.push_str(&format!("   Checking dep_{i} v0.1.0\nstep {i}\n"));
+        }
+        for i in 1..=8 {
+            pytest.push_str(&format!("tests/test_api.py::test_case_{i} PASSED [ 12%]\n"));
+        }
+        pytest.push_str("8 passed in 0.10s\n");
+        let py_out = compact_command_output(&pytest);
+        assert!(py_out.contains("[pytest: 8 passing tests omitted]"), "{py_out}");
     }
 }

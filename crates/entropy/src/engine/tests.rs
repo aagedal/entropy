@@ -3016,3 +3016,17 @@ async fn compaction_retries_with_shrunk_transcript_on_context_overflow() {
     server.await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn doom_loop_guard_ignores_passing_zero_failed_summary_lines() {
+    let mut guard = super::DoomLoopGuard::default();
+    let run1 = "test result: ok. 10 passed; 0 failed; 0 ignored\nerror[E0308]: mismatched types\n(exit code 101)";
+    let run2 = "test result: ok. 10 passed; 0 failed; 0 ignored\nerror[E0425]: cannot find value `x`\n(exit code 101)";
+    let run3 = "test result: ok. 10 passed; 0 failed; 0 ignored\nerror[E0599]: no method named `foo`\n(exit code 101)";
+    assert!(guard.record("bash", r#"{"command":"cargo test"}"#, run1).is_none());
+    assert!(guard.record("bash", r#"{"command":"cargo test --all"}"#, run2).is_none());
+    assert!(
+        guard.record("bash", r#"{"command":"cargo test --workspace"}"#, run3).is_none(),
+        "distinct failures preceded by `0 failed` passing suites must not trigger doom loop"
+    );
+}

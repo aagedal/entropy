@@ -1243,3 +1243,73 @@ async fn subagent_synthesis_falls_back_to_no_tools_when_model_ignores_stop() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn subagent_synthesis_preserves_prior_reasoning_content_for_kv_cache() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-subagent-synth-reasoning-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub const K: u32 = 7;\n").unwrap();
+
+    // Step 1 emits reasoning_content alongside a tool call.
+    let step1_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"inspecting src/lib.rs\",\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"total_tokens\":120}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let synth_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"K is 7 in src/lib.rs.\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":150,\"completion_tokens\":10,\"total_tokens\":160}}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+
+    let (url, captured) = spawn_mock_sse_server(vec![step1_sse, synth_sse]).await;
+    let endpoint = ModelEndpoint::new(url, "", "local-qwen", 32_768);
+    let req = SubagentRequest {
+        id: "sub_rc_1".into(),
+        role: "Explore".into(),
+        title: "Check K".into(),
+        prompt: "Find K".into(),
+        mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps: None,
+    };
+    let (_ptx, prx) = watch::channel(false);
+    let (_stx, srx) = watch::channel(false);
+
+    let out = run_subagent_loop_with_options(
+        "demo",
+        "parent1",
+        &[WorkspaceFolder { path: dir.clone(), writable: false }],
+        &endpoint,
+        "local-qwen",
+        &req,
+        prx,
+        srx,
+        None,
+        None,
+        1,
+    )
+    .await;
+    assert!(out.contains("K is 7"), "{out}");
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let synth_msgs = reqs[1]["messages"].as_array().unwrap();
+    let step1_asst = synth_msgs
+        .iter()
+        .find(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
+        .expect("step1 assistant message in synthesis request");
+    assert_eq!(
+        step1_asst["reasoning_content"],
+        json!("inspecting src/lib.rs"),
+        "synthesis must preserve prior step's reasoning_content for KV-cache prefix match: {step1_asst}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

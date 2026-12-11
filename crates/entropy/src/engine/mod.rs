@@ -734,7 +734,8 @@ fn extract_normalized_error_signature(tool: &str, result: &str) -> Option<String
         return None;
     }
 
-    // Prefer the first specific compiler/test/runtime diagnostic line over generic exit-code lines.
+    // Prefer high-specificity compiler/test/runtime diagnostic lines before falling back to
+    // generic `failed` matches (skipping passing summaries such as `0 failed` / `test result: ok.`).
     const SPECIFIC_MARKERS: &[&str] = &[
         "error[",
         "error:",
@@ -751,8 +752,8 @@ fn extract_normalized_error_signature(tool: &str, result: &str) -> Option<String
         "nameerror",
         "importerror",
         "modulenotfounderror",
-        "failed",
     ];
+    let mut generic_failed: Option<String> = None;
     for line in trimmed.lines() {
         let l = line.trim();
         if l.is_empty() || l.starts_with("(exit code ") {
@@ -764,6 +765,16 @@ fn extract_normalized_error_signature(tool: &str, result: &str) -> Option<String
         {
             return Some(sig);
         }
+        if generic_failed.is_none()
+            && lower.contains("failed")
+            && !lower.contains("0 failed")
+            && !lower.starts_with("test result: ok.")
+        {
+            generic_failed = normalize_error_line(l);
+        }
+    }
+    if let Some(sig) = generic_failed {
+        return Some(sig);
     }
     let fallback = trimmed
         .lines()

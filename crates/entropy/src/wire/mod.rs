@@ -405,6 +405,36 @@ pub async fn stream_chat_with_cache(
     delta_every: Duration,
     options: StreamOptions,
     cache_hint: Option<&CacheHint>,
+    on_delta: Option<DeltaCallback<'_>>,
+    on_retry: Option<RetryCallback<'_>>,
+) -> anyhow::Result<StreamReply> {
+    stream_chat_with_cache_and_tool_choice(
+        client,
+        endpoint,
+        system_prompt,
+        messages,
+        tools,
+        delta_every,
+        options,
+        cache_hint,
+        false,
+        on_delta,
+        on_retry,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_chat_with_cache_and_tool_choice(
+    client: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    delta_every: Duration,
+    options: StreamOptions,
+    cache_hint: Option<&CacheHint>,
+    disable_tool_calls: bool,
     mut on_delta: Option<DeltaCallback<'_>>,
     mut on_retry: Option<RetryCallback<'_>>,
 ) -> anyhow::Result<StreamReply> {
@@ -426,6 +456,21 @@ pub async fn stream_chat_with_cache(
         endpoint.reasoning_summary,
         remaining_window,
     );
+    if disable_tool_calls && !tools.is_empty() {
+        match wire {
+            WireProtocol::OpenAiCompletions | WireProtocol::OpenAiResponses => {
+                body["tool_choice"] = json!("none");
+            }
+            WireProtocol::AnthropicMessages => {
+                body["tool_choice"] = json!({ "type": "none" });
+            }
+            WireProtocol::GoogleGenAi => {
+                body["toolConfig"] = json!({
+                    "functionCallingConfig": { "mode": "NONE" }
+                });
+            }
+        }
+    }
     // `chat_template_kwargs` is a local-server extension (llama.cpp / vLLM / SGLang); strict cloud
     // OpenAI-compatible APIs reject unknown top-level parameters (and `"reasoning_effort": "none"`)
     // with HTTP 400.
@@ -937,9 +982,11 @@ fn is_transient_stream_error_message(msg: &str) -> bool {
         "overloaded",
         "rate limit",
         "rate_limit",
+        "resource_exhausted",
         "too many requests",
         "service unavailable",
         "temporarily unavailable",
+        "unavailable",
         "bad gateway",
         "gateway timeout",
         "internal server error",
@@ -953,11 +1000,13 @@ fn is_transient_stream_error_message(msg: &str) -> bool {
         "broken pipe",
         "unexpected eof",
         "stream closed",
+        "status 429",
         "status 500",
         "status 502",
         "status 503",
         "status 504",
         "status 529",
+        "http 429",
         "http 500",
         "http 502",
         "http 503",

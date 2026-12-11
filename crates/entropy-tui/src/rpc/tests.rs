@@ -488,6 +488,11 @@ async fn rpc_worktree_patches_list_apply_and_discard() {
     ));
     let patch_body = "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-v1\n+v2\n";
     std::fs::write(&patch_path, patch_body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&patch_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let store = ChatStore::at(dir.join("chats"));
     let project_id = project_id_for_path(&dir);
