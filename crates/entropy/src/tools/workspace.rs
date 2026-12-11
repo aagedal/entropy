@@ -97,6 +97,9 @@ struct TrackedFile {
 #[derive(Debug)]
 pub struct FileReadTracker {
     files: Mutex<HashMap<PathBuf, TrackedFile>>,
+    /// Subdirectories already inspected for lazy `AGENTS.md` / `CLAUDE.md` injection this session
+    /// (persists across turns when shared via `Workspace::with_read_tracker`, reset on compaction).
+    loaded_instruction_dirs: Mutex<HashSet<PathBuf>>,
     read_seq: AtomicU64,
     dedup_window: AtomicU64,
 }
@@ -105,6 +108,7 @@ impl Default for FileReadTracker {
     fn default() -> Self {
         Self {
             files: Mutex::new(HashMap::new()),
+            loaded_instruction_dirs: Mutex::new(HashSet::new()),
             read_seq: AtomicU64::new(0),
             dedup_window: AtomicU64::new(DEFAULT_READ_DEDUP_WINDOW),
         }
@@ -556,6 +560,14 @@ impl Workspace {
         self.read_tracker.clear_read_ranges();
     }
 
+    /// Clears the set of lazily-loaded subdirectory instruction directories (call after Stage 2
+    /// compaction so nested `AGENTS.md`/`CLAUDE.md` files re-inject if compacted away).
+    pub fn clear_loaded_instructions(&self) {
+        if let Ok(mut guard) = self.read_tracker.loaded_instruction_dirs.lock() {
+            guard.clear();
+        }
+    }
+
     /// Refreshes tracked file stamps from disk for `raw_paths` (call after `post-edit` auto-formatters).
     pub fn refresh_tracked_paths(&self, raw_paths: &[String]) {
         for raw in raw_paths {
@@ -864,6 +876,11 @@ impl Workspace {
         };
         match result {
             Ok(mut text) => {
+                if matches!(name, "read" | "write" | "edit")
+                    && let Some(instr_note) = self.collect_lazy_subdir_instructions(&args).await
+                {
+                    crate::attachments::append_tool_result_note(&mut text, &instr_note);
+                }
                 // `read` and `lsp` enforce their own structured byte budget — never middle-chop
                 // them with `clip()` or offload them to temp files.
                 if matches!(name, "read" | "lsp") {
@@ -974,6 +991,49 @@ impl Workspace {
     async fn run_post_edit_check(&self, args: &Value, cancel: watch::Receiver<bool>) -> Option<String> {
         let raw_path = args.get("path").and_then(Value::as_str).unwrap_or("");
         self.run_post_edit_check_batch(&[raw_path.to_string()], cancel).await
+    }
+
+    async fn collect_lazy_subdir_instructions(&self, args: &Value) -> Option<String> {
+        let raw_path = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let resolver = Arc::clone(&self.resolver);
+        let main_root = self.main().to_path_buf();
+        let tracker = Arc::clone(&self.read_tracker);
+        tokio::task::spawn_blocking(move || {
+            let resolved = resolver.resolve(&raw_path, Access::Read).ok()?;
+            if !resolved.starts_with(&main_root) || resolved == main_root {
+                return None;
+            }
+            let leaf_dir = if resolved.is_dir() {
+                resolved.as_path()
+            } else {
+                resolved.parent()?
+            };
+            if leaf_dir == main_root {
+                return None;
+            }
+            {
+                let guard = tracker
+                    .loaded_instruction_dirs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.contains(leaf_dir) {
+                    return None;
+                }
+            }
+            let mut guard = tracker
+                .loaded_instruction_dirs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::prompt::load_subdirectory_instructions(&main_root, &resolved, &mut guard)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn resolve_async(&self, raw_path: &str, access: Access) -> Result<(PathBuf, String), String> {

@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use crate::skills::{Skill, format_skill_index};
 use crate::tools::{WorkspaceFolder, clip};
 
-/// Maximum characters of a project instruction file injected into the prompt.
+/// Maximum characters of project instruction files injected into the system prompt.
 const MAX_INSTRUCTIONS: usize = 8_000;
+/// Maximum characters of a single lazily-loaded subdirectory `AGENTS.md` / `CLAUDE.md` file.
+const MAX_SUBDIR_INSTRUCTIONS: usize = 3_000;
 /// Relative path of the compact persistent project memory file.
 pub const PROJECT_MEMORY_FILE: &str = ".entropy/MEMORY.md";
 /// Hard character cap for `.entropy/MEMORY.md` injected into the system prompt (~750 tokens)
@@ -25,13 +27,12 @@ const SYSTEM_APPEND_FILES: &[&str] = &[".entropy/APPEND_SYSTEM.md", ".pi/APPEND_
 /// Maximum bytes read from project instruction / prompt override / memory files.
 const MAX_PROJECT_PROMPT_FILE_BYTES: usize = 256 * 1024;
 
-/// Safely reads a relative project file only if it is a regular file whose canonical path stays
-/// strictly inside `workspace_root` (blocking symlink exfiltration & FIFO/OOM reads).
-fn read_contained_project_file(workspace_root: &Path, rel: &str) -> Option<String> {
+/// Safely reads a regular file only if its canonical path stays strictly inside `allowed_root`
+/// (blocking symlink exfiltration & FIFO/OOM reads).
+fn read_contained_file(allowed_root: &Path, target: &Path) -> Option<String> {
     use std::io::Read as _;
-    let canon_root = std::fs::canonicalize(workspace_root).ok()?;
-    let target = workspace_root.join(rel);
-    let canon_target = std::fs::canonicalize(&target).ok()?;
+    let canon_root = std::fs::canonicalize(allowed_root).ok()?;
+    let canon_target = std::fs::canonicalize(target).ok()?;
     if !canon_target.starts_with(&canon_root) {
         return None;
     }
@@ -55,6 +56,106 @@ fn read_contained_project_file(workspace_root: &Path, rel: &str) -> Option<Strin
             String::from_utf8(bytes).ok()
         }
         Err(_) => None,
+    }
+}
+
+/// Safely reads a relative project file only if it is a regular file whose canonical path stays
+/// strictly inside `workspace_root` (blocking symlink exfiltration & FIFO/OOM reads).
+fn read_contained_project_file(workspace_root: &Path, rel: &str) -> Option<String> {
+    read_contained_file(workspace_root, &workspace_root.join(rel))
+}
+
+/// Walks upward from `start` to find the nearest enclosing Git repository root (directory
+/// containing `.git`). Returns `None` if `start` is not inside a Git repository.
+fn find_enclosing_git_root(start: &Path) -> Option<PathBuf> {
+    let mut cur = std::fs::canonicalize(start).ok()?;
+    loop {
+        if cur.join(".git").exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+/// Lazily discovers any `AGENTS.md` / `CLAUDE.md` files in subdirectories strictly between
+/// `workspace_root` (excluded, since root instructions are already in the system prompt) and
+/// `target_path` (inclusive), recording visited directories in `loaded_dirs` so each directory is
+/// inspected at most once per session.
+pub fn load_subdirectory_instructions(
+    workspace_root: &Path,
+    target_path: &Path,
+    loaded_dirs: &mut std::collections::HashSet<PathBuf>,
+) -> Option<String> {
+    let canon_root = std::fs::canonicalize(workspace_root).ok()?;
+    let canon_target = std::fs::canonicalize(target_path).ok()?;
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        return None;
+    }
+    let leaf_dir = if canon_target.is_dir() {
+        canon_target.as_path()
+    } else {
+        canon_target.parent()?
+    };
+    if leaf_dir == canon_root {
+        return None;
+    }
+
+    // Build top-down directory chain strictly inside `canon_root` down to `leaf_dir`.
+    let mut chain = Vec::new();
+    let mut cur = leaf_dir;
+    while cur != canon_root && cur.starts_with(&canon_root) {
+        chain.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    chain.reverse();
+
+    let mut sections = Vec::new();
+    for dir in chain {
+        if !loaded_dirs.insert(dir.clone()) {
+            continue;
+        }
+        for name in INSTRUCTION_FILES {
+            let candidate = dir.join(name);
+            let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            if !canon_cand.starts_with(&canon_root) {
+                continue;
+            }
+            if !std::fs::metadata(&canon_cand).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            // If the model is directly reading/editing this instruction file itself, don't
+            // duplicate its body as an appended note.
+            if canon_cand == canon_target {
+                break;
+            }
+            if let Some(raw) = read_contained_file(&canon_root, &canon_cand) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let rel = canon_cand
+                        .strip_prefix(&canon_root)
+                        .unwrap_or(&canon_cand)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    sections.push(format!(
+                        "[Directory instructions ({rel}):]\n{}",
+                        clip(trimmed, MAX_SUBDIR_INSTRUCTIONS)
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    if sections.is_empty() {
+        None
+    } else {
+        Some(format!("\n\n{}", sections.join("\n\n")))
     }
 }
 
@@ -529,12 +630,56 @@ fn append_override_guards(cfg: &PromptConfig, prompt: &mut String) {
 }
 
 fn append_project_instructions(main: &Path, prompt: &mut String) {
-    for name in INSTRUCTION_FILES {
-        if let Some(text) = read_contained_project_file(main, name) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                prompt.push_str(&format!("\nProject instructions ({name}):\n\n{}\n", clip(trimmed, MAX_INSTRUCTIONS)));
-                break;
+    let Ok(canon_main) = std::fs::canonicalize(main) else {
+        return;
+    };
+    // When launched inside a subdirectory of a Git repository, walk top-down from the Git root to
+    // `main` so repo-wide `AGENTS.md`/`CLAUDE.md` rules apply alongside package-level ones.
+    let (containment_root, dirs) = match find_enclosing_git_root(&canon_main) {
+        Some(git_root) if git_root != canon_main && canon_main.starts_with(&git_root) => {
+            let mut chain = Vec::new();
+            let mut cur = canon_main.as_path();
+            loop {
+                chain.push(cur.to_path_buf());
+                if cur == git_root {
+                    break;
+                }
+                match cur.parent() {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+            chain.reverse();
+            (git_root, chain)
+        }
+        _ => (canon_main.clone(), vec![canon_main.clone()]),
+    };
+
+    let mut remaining = MAX_INSTRUCTIONS;
+    for dir in dirs {
+        if remaining < 120 {
+            break;
+        }
+        for name in INSTRUCTION_FILES {
+            let candidate = dir.join(name);
+            if let Some(text) = read_contained_file(&containment_root, &candidate) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let clipped = clip(trimmed, remaining);
+                    let label = if dir == canon_main {
+                        name.to_string()
+                    } else if dir == containment_root {
+                        format!("repo root: {name}")
+                    } else if let Ok(rel) = candidate.strip_prefix(&containment_root) {
+                        let rel_s = rel.to_string_lossy().replace('\\', "/");
+                        format!("repo: {rel_s}")
+                    } else {
+                        name.to_string()
+                    };
+                    prompt.push_str(&format!("\nProject instructions ({label}):\n\n{clipped}\n"));
+                    remaining = remaining.saturating_sub(clipped.len());
+                    break;
+                }
             }
         }
     }
@@ -794,5 +939,44 @@ mod tests {
         assert!(updated.contains("- fresh note"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prompt_discovers_hierarchical_git_root_to_cwd_and_lazy_subdir_instructions() {
+        let base = std::env::temp_dir().join(format!("entropy-hier-agents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let pkg = repo.join("crates/pkg");
+        let nested = pkg.join("sub");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+
+        std::fs::write(repo.join("AGENTS.md"), "REPO_ROOT_RULE").unwrap();
+        std::fs::write(pkg.join("CLAUDE.md"), "PKG_CWD_RULE").unwrap();
+        std::fs::write(nested.join("AGENTS.md"), "NESTED_SUBDIR_RULE").unwrap();
+        std::fs::write(nested.join("mod.rs"), "pub fn f() {}\n").unwrap();
+
+        // Launched in subdirectory `crates/pkg`, prompt loads repo-root AGENTS.md then pkg CLAUDE.md.
+        let cfg = PromptConfig::new("Pkg", pkg.clone());
+        let built = build(&cfg);
+        let root_pos = built.find("REPO_ROOT_RULE").expect("missing repo root AGENTS.md");
+        let pkg_pos = built.find("PKG_CWD_RULE").expect("missing pkg CLAUDE.md");
+        assert!(root_pos < pkg_pos, "expected top-down ordering:\n{built}");
+        assert!(
+            !built.contains("NESTED_SUBDIR_RULE"),
+            "child subdir instructions must stay lazy:\n{built}"
+        );
+
+        // Lazy discovery loads `sub/AGENTS.md` once when touching `sub/mod.rs`.
+        let mut loaded = std::collections::HashSet::new();
+        let note = load_subdirectory_instructions(&pkg, &nested.join("mod.rs"), &mut loaded)
+            .expect("expected nested subdir instructions");
+        assert!(note.contains("NESTED_SUBDIR_RULE"), "{note}");
+        assert!(
+            load_subdirectory_instructions(&pkg, &nested.join("mod.rs"), &mut loaded).is_none(),
+            "second lookup must be deduplicated"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

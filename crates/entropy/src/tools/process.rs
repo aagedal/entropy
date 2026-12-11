@@ -1633,57 +1633,94 @@ pub async fn run_process_streaming(
             kill_process_group(self.0);
         }
     }
-    let collect = async {
-        let mut head = Vec::new();
-        let mut tail = VecDeque::new();
-        let mut total = 0usize;
-        let mut push = |bytes: &[u8]| {
-            total += bytes.len();
-            if let Some(cb) = &on_output {
-                cb(&String::from_utf8_lossy(bytes));
-            }
-            let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-            if head_rem > 0 {
-                let take = head_rem.min(bytes.len());
-                head.extend_from_slice(&bytes[..take]);
-                if take < bytes.len() {
-                    push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                }
-            } else {
-                push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-            }
-        };
-        let mut out_buf = vec![0u8; 8192];
-        let mut err_buf = vec![0u8; 8192];
-        let (mut out_done, mut err_done) = (false, false);
-        while !(out_done && err_done) {
-            tokio::select! {
-                res = stdout.read(&mut out_buf), if !out_done => match res {
-                    Ok(0) | Err(_) => out_done = true,
-                    Ok(n) => push(&out_buf[..n]),
-                },
-                res = stderr.read(&mut err_buf), if !err_done => match res {
-                    Ok(0) | Err(_) => err_done = true,
-                    Ok(n) => push(&err_buf[..n]),
-                },
-            }
-        }
-        let status = child.wait().await;
-        (head, tail, total, status)
-    };
-    // Declare `group_guard` AFTER `collect` so external cancellation/drop runs `GroupGuard::drop`
-    // (signaling `-pgid`) before `collect` drops and queues `child` for reaping.
-    let mut group_guard = GroupGuard(pid);
+    let mut head = Vec::new();
+    let mut tail = VecDeque::new();
+    let mut total = 0usize;
+    let mut out_buf = vec![0u8; 8192];
+    let mut err_buf = vec![0u8; 8192];
+    let (mut out_done, mut err_done) = (false, false);
 
-    let (head, tail, total, status) = tokio::select! {
-        done = collect => {
-            group_guard.0 = None;
-            done
+    // Declare `group_guard` AFTER `child` so external cancellation/drop runs `GroupGuard::drop`
+    // (signaling `-pgid`) before `child` is dropped and queued for reaping.
+    let mut group_guard = GroupGuard(pid);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    let format_timeout_err = |head: Vec<u8>, tail: VecDeque<u8>, total: usize| -> String {
+        let partial = format_head_tail_output(head, tail, total);
+        let trimmed = partial.trim();
+        if trimmed.is_empty() {
+            format!("the command was stopped after {} s", timeout.as_secs())
+        } else {
+            format!(
+                "the command was stopped after {} s\n\nPartial output before timeout:\n{}",
+                timeout.as_secs(),
+                clip(trimmed, 3_000)
+            )
         }
-        _ = tokio::time::sleep(timeout) => {
-            // Signal the process group before `collect` (and `child`) are dropped and reaped.
+    };
+
+    while !(out_done && err_done) {
+        tokio::select! {
+            res = stdout.read(&mut out_buf), if !out_done => match res {
+                Ok(0) | Err(_) => out_done = true,
+                Ok(n) => {
+                    let bytes = &out_buf[..n];
+                    total += bytes.len();
+                    if let Some(cb) = &on_output {
+                        cb(&String::from_utf8_lossy(bytes));
+                    }
+                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
+                    if head_rem > 0 {
+                        let take = head_rem.min(bytes.len());
+                        head.extend_from_slice(&bytes[..take]);
+                        if take < bytes.len() {
+                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
+                        }
+                    } else {
+                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
+                    }
+                }
+            },
+            res = stderr.read(&mut err_buf), if !err_done => match res {
+                Ok(0) | Err(_) => err_done = true,
+                Ok(n) => {
+                    let bytes = &err_buf[..n];
+                    total += bytes.len();
+                    if let Some(cb) = &on_output {
+                        cb(&String::from_utf8_lossy(bytes));
+                    }
+                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
+                    if head_rem > 0 {
+                        let take = head_rem.min(bytes.len());
+                        head.extend_from_slice(&bytes[..take]);
+                        if take < bytes.len() {
+                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
+                        }
+                    } else {
+                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
+                    }
+                }
+            },
+            _ = &mut deadline => {
+                kill_process_group(group_guard.0.take());
+                return Err(format_timeout_err(head, tail, total));
+            }
+            _ = wait_cancelled(&mut cancel) => {
+                kill_process_group(group_guard.0.take());
+                return Err("the user stopped the command".to_string());
+            }
+        }
+    }
+
+    let status = tokio::select! {
+        status = child.wait() => {
+            group_guard.0 = None;
+            status
+        }
+        _ = &mut deadline => {
             kill_process_group(group_guard.0.take());
-            return Err(format!("the command was stopped after {} s", timeout.as_secs()));
+            return Err(format_timeout_err(head, tail, total));
         }
         _ = wait_cancelled(&mut cancel) => {
             kill_process_group(group_guard.0.take());
