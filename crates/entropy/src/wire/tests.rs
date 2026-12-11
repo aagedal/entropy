@@ -2953,3 +2953,49 @@ async fn fails_fast_on_long_retry_after_429() {
     let msg = format!("{err:#}");
     assert!(msg.contains("resets in 1h"), "{msg}");
 }
+
+#[test]
+fn responses_schema_sanitizer_preserves_properties_param_and_normalizes_mcp_schemas() {
+    let mcp_tool = json!({
+        "type": "function",
+        "function": {
+            "name": "mcp_notion_update_page",
+            "description": "Update page properties",
+            "parameters": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "$id": "https://example.com/update.json",
+                "type": "object",
+                "properties": {
+                    "page_id": { "type": "string" },
+                    "properties": {
+                        "type": "object",
+                        "description": "Page properties map"
+                    },
+                    "tags": {
+                        "type": "array"
+                    }
+                },
+                "required": ["page_id", "properties"]
+            }
+        }
+    });
+    let req = build_stream_request(
+        WireProtocol::OpenAiResponses,
+        "gpt-5",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[mcp_tool],
+    );
+    let params = &req["tools"][0]["parameters"];
+    assert!(params.get("$schema").is_none(), "top-level $schema should be stripped");
+    assert!(params.get("$id").is_none(), "top-level $id should be stripped");
+    assert_eq!(params["type"], "object");
+    // Parameter literally named `"properties"` must stay intact with its own nested object schema.
+    let prop_param = &params["properties"]["properties"];
+    assert_eq!(prop_param["type"], "object", "parameter named `properties` must be preserved: {params}");
+    assert_eq!(prop_param["description"], "Page properties map");
+    assert!(prop_param["properties"].is_object(), "nested object schema should get `properties: {{}}`: {params}");
+    // Array without `items` gets an empty `{}` items schema.
+    assert!(params["properties"]["tags"]["items"].is_object(), "array should get `items`: {params}");
+    assert_eq!(params["required"], json!(["page_id", "properties"]));
+}

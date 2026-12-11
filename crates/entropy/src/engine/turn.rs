@@ -554,6 +554,8 @@ pub async fn run_turn(
                     if !sessions.is_deleted(&chat.id) {
                         cfg.store.save(chat)?;
                     }
+                    // Drain any steering message that arrived while waiting on background compaction.
+                    let _ = drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
                     active = context::active_messages_for_wire(chat, wire);
                     let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
                         &system,
@@ -636,6 +638,9 @@ pub async fn run_turn(
                 if !sessions.is_deleted(&chat.id) {
                     cfg.store.save(chat)?;
                 }
+                // Drain any steering message that arrived during synchronous Stage 2 compaction so
+                // the very next inference call reflects the user's updated direction immediately.
+                let _ = drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
                 active = context::active_messages_for_wire(chat, wire);
                 let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
                     &system,
@@ -861,6 +866,14 @@ pub async fn run_turn(
                                 if !sessions.is_deleted(&chat.id) {
                                     let _ = cfg.store.save(chat);
                                 }
+                                // Drain any steering message that arrived during overflow compaction.
+                                let _ = drain_messages(
+                                    sessions,
+                                    sink.as_ref(),
+                                    &cfg.store,
+                                    chat,
+                                    &mut steer_rx,
+                                )?;
                                 active = context::active_messages_for_wire(chat, wire);
                                 // Re-apply any retained prune stubs (and allow one emergency prune pass
                                 // on the compacted tail if it still overflows).

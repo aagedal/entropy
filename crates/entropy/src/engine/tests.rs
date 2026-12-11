@@ -3030,3 +3030,126 @@ fn doom_loop_guard_ignores_passing_zero_failed_summary_lines() {
         "distinct failures preceded by `0 failed` passing suites must not trigger doom loop"
     );
 }
+
+#[tokio::test]
+async fn drains_steering_message_queued_during_stage2_compaction_before_next_inference() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-steer-compact-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let sessions = Arc::new(SessionManager::new());
+
+    let mut chat = Chat::new("p1");
+    // Exceed 80% of a 4,096-token window so Stage 2 compaction fires on step 0.
+    chat.messages = vec![
+        json!({"role": "user", "content": "Investigate module A."}),
+        json!({"role": "assistant", "content": "a".repeat(6_000)}),
+        json!({"role": "user", "content": "Now investigate module B."}),
+        json!({"role": "assistant", "content": "b".repeat(6_000)}),
+        json!({"role": "user", "content": "Summarize both."}),
+    ];
+    store.save(&mut chat).unwrap();
+    let chat_id = chat.id.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sessions_srv = Arc::clone(&sessions);
+    let chat_id_srv = chat_id.clone();
+    let saw_steer_in_inference = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_steer_srv = Arc::clone(&saw_steer_in_inference);
+
+    let server = tokio::spawn(async move {
+        // Request 1: Stage 2 compaction call (non-streaming JSON). Queue a steering message
+        // while compaction is executing.
+        let (mut sock1, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 65536];
+        let _ = sock1.read(&mut buf).await;
+        assert!(
+            sessions_srv.steer(&chat_id_srv, json!({"role": "user", "content": "STEER_SWITCH_TO_C"})),
+            "steer should enqueue during compaction"
+        );
+        let compact_body = r#"{"choices":[{"message":{"content":"Compacted summary of A and B."}}]}"#;
+        let resp1 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            compact_body.len(),
+            compact_body
+        );
+        let _ = sock1.write_all(resp1.as_bytes()).await;
+
+        // Request 2: Immediate post-compaction inference call (SSE). Must already contain the steer!
+        let (mut sock2, _) = listener.accept().await.unwrap();
+        let mut req2 = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(Duration::from_millis(200), sock2.read(&mut tmp)).await {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    req2.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = req2.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&req2[..pos]);
+                        let cl = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if req2.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(_)) => break,
+            }
+        }
+        let body2 = String::from_utf8_lossy(&req2);
+        if body2.contains("STEER_SWITCH_TO_C") {
+            saw_steer_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Switched to C.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let resp2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let _ = sock2.write_all(resp2.as_bytes()).await;
+    });
+
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: false }],
+        None,
+        false,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(format!("http://{addr}/v1/chat/completions"), "", "local-model", 4_096),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_max_steps(4);
+    let sink = Arc::new(CollectingSink::new());
+    run_turn(&sessions, sink, cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+    server.await.unwrap();
+
+    assert!(
+        saw_steer_in_inference.load(std::sync::atomic::Ordering::SeqCst),
+        "steering message queued during Stage 2 compaction must appear in the immediate next inference call"
+    );
+    assert_eq!(chat.messages.last().unwrap()["content"].as_str(), Some("Switched to C."));
+    let _ = std::fs::remove_dir_all(&dir);
+}
