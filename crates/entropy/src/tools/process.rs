@@ -19,6 +19,9 @@ pub const OUTPUT_HEAD: usize = 64 << 10;
 pub const OUTPUT_TAIL: usize = 64 << 10;
 pub const DEFAULT_TIMEOUT: u64 = 120;
 pub const MAX_TIMEOUT: u64 = 600;
+/// Default silent-output duration (seconds) before a foreground `bash` command without an explicit
+/// `timeout` is automatically promoted to [`BackgroundProcessManager`] instead of blocking.
+pub const DEFAULT_IDLE_BACKGROUND_SECS: u64 = 45;
 /// Rolling byte buffer retained per managed background process.
 const BG_OUTPUT_CAP: usize = 128 << 10;
 /// Brief startup settle window when spawning a background process to capture early logs / immediate crashes.
@@ -40,6 +43,21 @@ impl CommandOutput {
             format!("{}\n({})", self.output.trim_end(), self.exit_summary)
         }
     }
+}
+
+/// Outcome of a foreground `bash` execution that may auto-promote silent commands to background.
+#[derive(Debug, Clone)]
+pub enum ForegroundOutcome {
+    /// The command finished normally in the foreground.
+    Completed(CommandOutput),
+    /// The command emitted zero stdout/stderr for the idle threshold and was handed off alive
+    /// to [`BackgroundProcessManager`].
+    AutoBackgrounded {
+        bg_id: String,
+        pid: Option<u32>,
+        idle_secs: u64,
+        partial_output: String,
+    },
 }
 
 /// Callback receiving live stdout/stderr chunks while a tool command is executing.
@@ -73,6 +91,47 @@ pub trait CommandRunner: Send + Sync {
         _on_output: Option<OutputCallback>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
         self.run(command, timeout, cancel)
+    }
+
+    /// Runs `command` in the foreground while monitoring for silent hangs: if the child emits zero
+    /// stdout/stderr for `idle_timeout` (and this runner supports [`Self::build_command`]), the
+    /// live child process is adopted into `bg_manager` instead of killing it or blocking for the
+    /// full `timeout`.
+    ///
+    /// Runners without `build_command` fall back transparently to [`Self::run_streaming`].
+    fn run_streaming_or_background<'a>(
+        &'a self,
+        command: &'a str,
+        timeout: Duration,
+        idle_timeout: Duration,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+        bg_manager: &'a BackgroundProcessManager,
+    ) -> Pin<Box<dyn Future<Output = Result<ForegroundOutcome, String>> + Send + 'a>> {
+        match self.build_command(command) {
+            Ok(cmd) => {
+                let cmd_label = command.to_string();
+                Box::pin(async move {
+                    let mut cleanup_guard: Option<Box<dyn Send + 'static>> = None;
+                    run_process_or_background(
+                        cmd,
+                        cmd_label,
+                        timeout,
+                        idle_timeout,
+                        cancel,
+                        on_output,
+                        bg_manager,
+                        &mut cleanup_guard,
+                    )
+                    .await
+                })
+            }
+            Err(_) => Box::pin(async move {
+                self.run_streaming(command, timeout, cancel, on_output)
+                    .await
+                    .map(ForegroundOutcome::Completed)
+            }),
+        }
     }
 
     /// Optional hook constructing a raw `std::process::Command` for managed background execution.
@@ -1145,6 +1204,98 @@ impl CommandRunner for PersistentShellRunner {
         }
     }
 
+    fn run_streaming_or_background<'a>(
+        &'a self,
+        command: &'a str,
+        timeout: Duration,
+        idle_timeout: Duration,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+        bg_manager: &'a BackgroundProcessManager,
+    ) -> Pin<Box<dyn Future<Output = Result<ForegroundOutcome, String>> + Send + 'a>> {
+        #[cfg(unix)]
+        {
+            let Some(guard) = self.create_state_file() else {
+                let mut wrapped = String::with_capacity(command.len() + 128);
+                self.prefix_with_state(command, &mut wrapped);
+                let cmd_res = self.inner.build_command(&wrapped);
+                let cmd_label = command.to_string();
+                return Box::pin(async move {
+                    match cmd_res {
+                        Ok(cmd) => {
+                            let mut cleanup_guard: Option<Box<dyn Send + 'static>> = None;
+                            run_process_or_background(
+                                cmd,
+                                cmd_label,
+                                timeout,
+                                idle_timeout,
+                                cancel,
+                                on_output,
+                                bg_manager,
+                                &mut cleanup_guard,
+                            )
+                            .await
+                        }
+                        Err(_) => self
+                            .inner
+                            .run_streaming(&wrapped, timeout, cancel, on_output)
+                            .await
+                            .map(ForegroundOutcome::Completed),
+                    }
+                });
+            };
+            let wrapped = self.wrap_command(command, &guard.0);
+            let state_path = guard.0.clone();
+            let cmd_res = self.inner.build_command(&wrapped);
+            let cmd_label = command.to_string();
+            Box::pin(async move {
+                match cmd_res {
+                    Ok(cmd) => {
+                        let mut cleanup_guard: Option<Box<dyn Send + 'static>> =
+                            Some(Box::new(guard));
+                        let res = run_process_or_background(
+                            cmd,
+                            cmd_label,
+                            timeout,
+                            idle_timeout,
+                            cancel,
+                            on_output,
+                            bg_manager,
+                            &mut cleanup_guard,
+                        )
+                        .await;
+                        if cleanup_guard.is_some() {
+                            self.absorb_state_file(&state_path);
+                            drop(cleanup_guard);
+                        }
+                        res
+                    }
+                    Err(_) => {
+                        let res = self
+                            .inner
+                            .run_streaming(&wrapped, timeout, cancel, on_output)
+                            .await
+                            .map(ForegroundOutcome::Completed);
+                        self.absorb_state_file(&state_path);
+                        drop(guard);
+                        res
+                    }
+                }
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            self.inner.run_streaming_or_background(
+                command,
+                timeout,
+                idle_timeout,
+                cancel,
+                on_output,
+                bg_manager,
+            )
+        }
+    }
+
     fn build_command(&self, command: &str) -> Result<std::process::Command, String> {
         #[cfg(unix)]
         {
@@ -1186,73 +1337,70 @@ pub struct BackgroundProcessManager {
     order: Mutex<Vec<String>>,
 }
 
+const MAX_RUNNING_BG: usize = 16;
+const MAX_RETAINED_BG: usize = 32;
+
 impl BackgroundProcessManager {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Spawns `command` in the background using `runner.build_command`, waits briefly to catch
-    /// immediate output or startup errors, and returns a concise status report with handle ID.
-    pub async fn start(
-        &self,
-        runner: &dyn CommandRunner,
-        command: &str,
-    ) -> Result<String, String> {
-        const MAX_RUNNING_BG: usize = 16;
-        const MAX_RETAINED_BG: usize = 32;
-
-        // Enforce concurrent running cap and evict oldest exited entries when over retention cap.
-        {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
-            let running = entries
-                .values()
-                .filter(|e| e.state.lock().map(|g| g.exit_summary.is_none()).unwrap_or(false))
-                .count();
-            if running >= MAX_RUNNING_BG {
-                return Err(format!(
-                    "too many running background processes (max {MAX_RUNNING_BG}); stop one with `bash(bg=\"stop:<id>\")` first"
-                ));
-            }
-            while order.len() >= MAX_RETAINED_BG {
-                let Some(pos) = order.iter().position(|id| {
-                    entries
-                        .get(id)
-                        .and_then(|e| e.state.lock().ok())
-                        .is_some_and(|g| g.exit_summary.is_some())
-                }) else {
-                    break;
-                };
-                let evicted = order.remove(pos);
-                entries.remove(&evicted);
-            }
+    /// Checks whether there is room for another concurrent background process and evicts oldest
+    /// exited entries above `MAX_RETAINED_BG`.
+    fn prepare_slot(&self) -> Result<(), String> {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let running = entries
+            .values()
+            .filter(|e| e.state.lock().map(|g| g.exit_summary.is_none()).unwrap_or(false))
+            .count();
+        if running >= MAX_RUNNING_BG {
+            return Err(format!(
+                "too many running background processes (max {MAX_RUNNING_BG}); stop one with `bash(bg=\"stop:<id>\")` first"
+            ));
         }
+        while order.len() >= MAX_RETAINED_BG {
+            let Some(pos) = order.iter().position(|id| {
+                entries
+                    .get(id)
+                    .and_then(|e| e.state.lock().ok())
+                    .is_some_and(|g| g.exit_summary.is_some())
+            }) else {
+                break;
+            };
+            let evicted = order.remove(pos);
+            entries.remove(&evicted);
+        }
+        Ok(())
+    }
 
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut std_cmd = runner.build_command(command)?;
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
-
-        let mut child = tokio::process::Command::from(std_cmd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("couldn't start background command: {e}"))?;
-
+    #[allow(clippy::too_many_arguments)]
+    fn register_and_monitor(
+        &self,
+        command: String,
+        mut child: tokio::process::Child,
+        mut stdout: tokio::process::ChildStdout,
+        mut stderr: tokio::process::ChildStderr,
+        mut out_done: bool,
+        mut err_done: bool,
+        initial_output: Vec<u8>,
+        total_bytes: usize,
+        read_offset: usize,
+        started_at: Instant,
+        cleanup_guard: Option<Box<dyn Send + 'static>>,
+    ) -> (String, Option<u32>, Arc<Mutex<BgProcessState>>) {
         let pid = child.id();
-        let mut stdout = child.stdout.take().expect("piped");
-        let mut stderr = child.stderr.take().expect("piped");
         let id = format!("bg_{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
+        let mut output = VecDeque::new();
+        push_ring_bytes(&mut output, &initial_output, BG_OUTPUT_CAP);
 
         let state = Arc::new(Mutex::new(BgProcessState {
-            command: command.to_string(),
+            command,
             pid,
-            started_at: Instant::now(),
-            output: VecDeque::new(),
-            total_bytes: 0,
-            read_offset: 0,
+            started_at,
+            output,
+            total_bytes,
+            read_offset,
             exit_summary: None,
         }));
         let (kill_tx, mut kill_rx) = watch::channel(false);
@@ -1273,9 +1421,9 @@ impl BackgroundProcessManager {
 
         let state_task = state.clone();
         tokio::spawn(async move {
+            let _cleanup_guard = cleanup_guard;
             let mut out_buf = vec![0u8; 4096];
             let mut err_buf = vec![0u8; 4096];
-            let (mut out_done, mut err_done) = (false, false);
 
             let push_bytes = |st: &Arc<Mutex<BgProcessState>>, bytes: &[u8]| {
                 let mut g = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -1359,6 +1507,47 @@ impl BackgroundProcessManager {
                 }
             }
         });
+
+        (id, pid, state)
+    }
+
+    /// Spawns `command` in the background using `runner.build_command`, waits briefly to catch
+    /// immediate output or startup errors, and returns a concise status report with handle ID.
+    pub async fn start(
+        &self,
+        runner: &dyn CommandRunner,
+        command: &str,
+    ) -> Result<String, String> {
+        self.prepare_slot()?;
+
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut std_cmd = runner.build_command(command)?;
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
+
+        let mut child = tokio::process::Command::from(std_cmd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("couldn't start background command: {e}"))?;
+
+        let stdout = child.stdout.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
+        let (id, pid, state) = self.register_and_monitor(
+            command.to_string(),
+            child,
+            stdout,
+            stderr,
+            false,
+            false,
+            Vec::new(),
+            0,
+            0,
+            Instant::now(),
+            None,
+        );
 
         tokio::time::sleep(BG_STARTUP_SETTLE).await;
 
@@ -1736,6 +1925,259 @@ pub async fn run_process_streaming(
         Err(e) => format!("unknown exit ({e})"),
     };
     Ok(CommandOutput { output, exit_summary })
+}
+
+/// Runs `std_command` in the foreground, resetting an `idle_timeout` timer on every stdout/stderr
+/// chunk. If the command produces zero output for `idle_timeout` while still running (and
+/// `bg_manager` has capacity), hands ownership of the live child process and pipes to `bg_manager`
+/// and returns [`ForegroundOutcome::AutoBackgrounded`] with all partial output captured so far.
+#[allow(clippy::too_many_arguments)]
+async fn run_process_or_background(
+    mut std_command: std::process::Command,
+    command_label: String,
+    timeout: Duration,
+    idle_timeout: Duration,
+    mut cancel: watch::Receiver<bool>,
+    on_output: Option<OutputCallback>,
+    bg_manager: &BackgroundProcessManager,
+    cleanup_guard: &mut Option<Box<dyn Send + 'static>>,
+) -> Result<ForegroundOutcome, String> {
+    if *cancel.borrow() {
+        return Err("the user stopped the command".to_string());
+    }
+    apply_noninteractive_env(&mut std_command);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut std_command, 0);
+
+    let started_at = Instant::now();
+    let mut child = tokio::process::Command::from(std_command)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("couldn't start the shell: {e}"))?;
+
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let pid = child.id();
+
+    struct GroupGuard(Option<u32>);
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            kill_process_group(self.0);
+        }
+    }
+
+    let mut head = Vec::new();
+    let mut tail = VecDeque::new();
+    let mut total = 0usize;
+    let mut out_buf = vec![0u8; 8192];
+    let mut err_buf = vec![0u8; 8192];
+    let (mut out_done, mut err_done) = (false, false);
+
+    // Declare `group_guard` AFTER `child` so external cancellation/drop runs `GroupGuard::drop`
+    // before `child` is dropped. Disarmed (`group_guard.0 = None`) on normal exit OR handoff.
+    let mut group_guard = GroupGuard(pid);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let idle_deadline = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle_deadline);
+    let mut idle_armed = !idle_timeout.is_zero() && idle_timeout < timeout;
+    let mut reaped_status: Option<std::process::ExitStatus> = None;
+
+    let format_timeout_err = |head: Vec<u8>, tail: VecDeque<u8>, total: usize| -> String {
+        let partial = format_head_tail_output(head, tail, total);
+        let trimmed = partial.trim();
+        if trimmed.is_empty() {
+            format!("the command was stopped after {} s", timeout.as_secs())
+        } else {
+            format!(
+                "the command was stopped after {} s\n\nPartial output before timeout:\n{}",
+                timeout.as_secs(),
+                clip(trimmed, 3_000)
+            )
+        }
+    };
+
+    let build_bg_seed_bytes = |head: &[u8], tail: &VecDeque<u8>, total: usize| -> Vec<u8> {
+        if tail.is_empty() {
+            head.to_vec()
+        } else if total == head.len() + tail.len() {
+            let mut combined = Vec::with_capacity(total);
+            combined.extend_from_slice(head);
+            combined.extend(tail.iter().copied());
+            combined
+        } else {
+            tail.iter().copied().collect()
+        }
+    };
+
+    while !(out_done && err_done) {
+        tokio::select! {
+            res = stdout.read(&mut out_buf), if !out_done => match res {
+                Ok(0) | Err(_) => out_done = true,
+                Ok(n) => {
+                    if idle_armed {
+                        idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                    }
+                    let bytes = &out_buf[..n];
+                    total += bytes.len();
+                    if let Some(cb) = &on_output {
+                        cb(&String::from_utf8_lossy(bytes));
+                    }
+                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
+                    if head_rem > 0 {
+                        let take = head_rem.min(bytes.len());
+                        head.extend_from_slice(&bytes[..take]);
+                        if take < bytes.len() {
+                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
+                        }
+                    } else {
+                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
+                    }
+                }
+            },
+            res = stderr.read(&mut err_buf), if !err_done => match res {
+                Ok(0) | Err(_) => err_done = true,
+                Ok(n) => {
+                    if idle_armed {
+                        idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                    }
+                    let bytes = &err_buf[..n];
+                    total += bytes.len();
+                    if let Some(cb) = &on_output {
+                        cb(&String::from_utf8_lossy(bytes));
+                    }
+                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
+                    if head_rem > 0 {
+                        let take = head_rem.min(bytes.len());
+                        head.extend_from_slice(&bytes[..take]);
+                        if take < bytes.len() {
+                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
+                        }
+                    } else {
+                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
+                    }
+                }
+            },
+            _ = &mut idle_deadline, if idle_armed => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    group_guard.0 = None;
+                    reaped_status = Some(status);
+                    idle_armed = false;
+                    continue;
+                }
+                if bg_manager.prepare_slot().is_ok() {
+                    let seed = build_bg_seed_bytes(&head, &tail, total);
+                    let partial_output = format_head_tail_output(head, tail, total);
+                    // Disarm `group_guard` before transferring ownership of `child`.
+                    group_guard.0 = None;
+                    let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
+                        command_label,
+                        child,
+                        stdout,
+                        stderr,
+                        out_done,
+                        err_done,
+                        seed,
+                        total,
+                        total,
+                        started_at,
+                        cleanup_guard.take(),
+                    );
+                    return Ok(ForegroundOutcome::AutoBackgrounded {
+                        bg_id,
+                        pid: bg_pid,
+                        idle_secs: idle_timeout.as_secs(),
+                        partial_output,
+                    });
+                }
+                // Background manager at capacity; stay in foreground until `timeout`.
+                idle_armed = false;
+            },
+            _ = &mut deadline => {
+                kill_process_group(group_guard.0.take());
+                return Err(format_timeout_err(head, tail, total));
+            }
+            _ = wait_cancelled(&mut cancel) => {
+                kill_process_group(group_guard.0.take());
+                return Err("the user stopped the command".to_string());
+            }
+        }
+    }
+
+    let status = if let Some(status) = reaped_status {
+        Ok(status)
+    } else {
+        tokio::select! {
+            status = child.wait() => {
+                group_guard.0 = None;
+                status
+            }
+            _ = &mut idle_deadline, if idle_armed => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    group_guard.0 = None;
+                    Ok(status)
+                } else if bg_manager.prepare_slot().is_ok() {
+                    let seed = build_bg_seed_bytes(&head, &tail, total);
+                    let partial_output = format_head_tail_output(head, tail, total);
+                    group_guard.0 = None;
+                    let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
+                        command_label,
+                        child,
+                        stdout,
+                        stderr,
+                        true,
+                        true,
+                        seed,
+                        total,
+                        total,
+                        started_at,
+                        cleanup_guard.take(),
+                    );
+                    return Ok(ForegroundOutcome::AutoBackgrounded {
+                        bg_id,
+                        pid: bg_pid,
+                        idle_secs: idle_timeout.as_secs(),
+                        partial_output,
+                    });
+                } else {
+                    tokio::select! {
+                        status = child.wait() => {
+                            group_guard.0 = None;
+                            status
+                        }
+                        _ = &mut deadline => {
+                            kill_process_group(group_guard.0.take());
+                            return Err(format_timeout_err(head, tail, total));
+                        }
+                        _ = wait_cancelled(&mut cancel) => {
+                            kill_process_group(group_guard.0.take());
+                            return Err("the user stopped the command".to_string());
+                        }
+                    }
+                }
+            }
+            _ = &mut deadline => {
+                kill_process_group(group_guard.0.take());
+                return Err(format_timeout_err(head, tail, total));
+            }
+            _ = wait_cancelled(&mut cancel) => {
+                kill_process_group(group_guard.0.take());
+                return Err("the user stopped the command".to_string());
+            }
+        }
+    };
+
+    let output = format_head_tail_output(head, tail, total);
+    let exit_summary = match status {
+        Ok(status) => status
+            .code()
+            .map_or("killed by a signal".into(), |c| format!("exit code {c}")),
+        Err(e) => format!("unknown exit ({e})"),
+    };
+    Ok(ForegroundOutcome::Completed(CommandOutput { output, exit_summary }))
 }
 
 /// Returns the number of trailing bytes (0..=3) that form an incomplete UTF-8 codepoint at the

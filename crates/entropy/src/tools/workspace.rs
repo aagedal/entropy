@@ -13,8 +13,8 @@ use tokio::sync::watch;
 use crate::checkpoint::CheckpointRecorder;
 use crate::edit::{self, EditSpec};
 use super::process::{
-    BackgroundProcessManager, CommandRunner, DEFAULT_TIMEOUT, MAX_TIMEOUT, OutputCallback,
-    interpolate_shell_template,
+    BackgroundProcessManager, CommandRunner, DEFAULT_IDLE_BACKGROUND_SECS, DEFAULT_TIMEOUT,
+    ForegroundOutcome, MAX_TIMEOUT, OutputCallback, interpolate_shell_template,
 };
 use super::{
     HostFileSystem, MAX_RESULT, PathMapper, WorkspaceFolder, clip, clip_inline,
@@ -470,8 +470,11 @@ pub struct Workspace {
     lsp: Option<Arc<crate::lsp::LspManager>>,
     /// Session file-read tracker guarding against clobbering externally modified files.
     read_tracker: Arc<FileReadTracker>,
-    /// Managed background shell processes started via `bash(background: true)`.
+    /// Managed background shell processes started via `bash(background: true)` or idle auto-backgrounding.
     background_processes: Arc<BackgroundProcessManager>,
+    /// Silent-output threshold before a foreground `bash` command without an explicit `timeout`
+    /// is promoted to `background_processes` (`None` disables idle auto-backgrounding).
+    idle_background_timeout: Option<Duration>,
     /// Minimum interior similarity required for `edit`'s `BlockAnchor` fuzzy fallback.
     block_anchor_threshold: f32,
     edits: bool,
@@ -514,6 +517,7 @@ impl Workspace {
             lsp: None,
             read_tracker: Arc::new(FileReadTracker::new()),
             background_processes: Arc::new(BackgroundProcessManager::new()),
+            idle_background_timeout: Some(Duration::from_secs(DEFAULT_IDLE_BACKGROUND_SECS)),
             block_anchor_threshold: edit::DEFAULT_BLOCK_ANCHOR_THRESHOLD,
             edits,
         })
@@ -530,6 +534,13 @@ impl Workspace {
     /// across turns and clean up cleanly on session exit.
     pub fn with_background_processes(mut self, mgr: Arc<BackgroundProcessManager>) -> Self {
         self.background_processes = mgr;
+        self
+    }
+
+    /// Configures (or disables with `None`) automatic promotion of silent foreground `bash`
+    /// commands into `background_processes` when no explicit `timeout` is supplied.
+    pub fn with_idle_background_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.idle_background_timeout = timeout.filter(|d| !d.is_zero());
         self
     }
 
@@ -2436,18 +2447,59 @@ impl Workspace {
                 .start(runner.as_ref(), &effective_command)
                 .await;
         }
-        let timeout = args
-            .get("timeout")
-            .and_then(Value::as_u64)
+        let explicit_timeout = args.get("timeout").and_then(Value::as_u64);
+        let timeout = explicit_timeout
             .unwrap_or(DEFAULT_TIMEOUT)
             .clamp(1, MAX_TIMEOUT);
+        let timeout_dur = Duration::from_secs(timeout);
+        if explicit_timeout.is_none()
+            && let Some(idle_timeout) = self.idle_background_timeout
+            && idle_timeout < timeout_dur
+        {
+            match runner
+                .run_streaming_or_background(
+                    &effective_command,
+                    timeout_dur,
+                    idle_timeout,
+                    cancel,
+                    on_output,
+                    self.background_processes.as_ref(),
+                )
+                .await?
+            {
+                ForegroundOutcome::Completed(mut output) => {
+                    output.output = super::compact_command_output(&output.output);
+                    return Ok(output.format());
+                }
+                ForegroundOutcome::AutoBackgrounded {
+                    bg_id,
+                    pid,
+                    idle_secs,
+                    partial_output,
+                } => {
+                    let pid_note = pid.map_or(String::new(), |p| format!("pid {p}, "));
+                    let compacted = super::compact_command_output(&partial_output);
+                    let trimmed = compacted.trim();
+                    let wait_label = if idle_secs > 0 {
+                        format!("{idle_secs}s")
+                    } else {
+                        format!("{}ms", idle_timeout.as_millis())
+                    };
+                    let mut msg = format!(
+                        "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` ({pid_note}still running).\n\
+                         If it may be hung or in an infinite loop, stop it with `bash(bg=\"stop:{bg_id}\")` and inspect the code; \
+                         if it is a legitimately slow build/test, check progress with `bash(bg=\"output:{bg_id}\")`."
+                    );
+                    if !trimmed.is_empty() {
+                        msg.push_str("\n\nPartial output captured so far:\n");
+                        msg.push_str(&clip(trimmed, 4_000));
+                    }
+                    return Ok(msg);
+                }
+            }
+        }
         let mut output = runner
-            .run_streaming(
-                &effective_command,
-                Duration::from_secs(timeout),
-                cancel,
-                on_output,
-            )
+            .run_streaming(&effective_command, timeout_dur, cancel, on_output)
             .await?;
         output.output = super::compact_command_output(&output.output);
         Ok(output.format())
