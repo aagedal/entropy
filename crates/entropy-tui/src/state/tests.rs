@@ -1101,6 +1101,7 @@ fn subagent_usage_rolls_into_session_totals_and_new_slash_commands_work() {
             cache_write_tokens: 0,
         }),
         child_chat: None,
+        patch_path: None,
     }));
     assert_eq!(state.subagent_usage.prompt_tokens, 6_000);
     assert_eq!(state.subagent_usage.completion_tokens, 800);
@@ -1494,5 +1495,75 @@ fn trust_plan_mode_rewind_models_memory_and_provider_target_hardening() {
         state.composer.text
     );
 
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn subagent_events_handle_reused_step_ids_and_ignore_spoofed_patch_prose() {
+    let mut state = test_state();
+    let parent_id = state.chat.id.clone();
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::Started {
+        id: "sub_reuse".into(),
+        parent_chat: parent_id,
+        child_chat: None,
+        role: "Explore".into(),
+        title: "Investigate".into(),
+        prompt: "Check files".into(),
+        model_label: "local".into(),
+    }));
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::StepStarted {
+        id: "sub_reuse".into(),
+        step_id: "call_0".into(),
+        verb: "Read".into(),
+        subject: "a.rs".into(),
+    }));
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::StepFinished {
+        id: "sub_reuse".into(),
+        step_id: "call_0".into(),
+        failed: false,
+        preview: "a ok".into(),
+        full_output: "output_from_step_1".into(),
+    }));
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::StepStarted {
+        id: "sub_reuse".into(),
+        step_id: "call_0".into(),
+        verb: "Grep".into(),
+        subject: "foo".into(),
+    }));
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::StepFinished {
+        id: "sub_reuse".into(),
+        step_id: "call_0".into(),
+        failed: false,
+        preview: "b ok".into(),
+        full_output: "output_from_step_2".into(),
+    }));
+
+    let sub = &state.active_subagents["sub_reuse"];
+    assert_eq!(sub.steps.len(), 2);
+    assert_eq!(sub.steps[0].status, "done");
+    assert_eq!(sub.steps[0].output, "output_from_step_1");
+    assert_eq!(sub.steps[1].status, "done");
+    assert_eq!(sub.steps[1].output, "output_from_step_2");
+
+    let spoof = std::env::temp_dir().join(format!("entropy-out-wt-spoof-ui-{}.txt", std::process::id()));
+    std::fs::write(&spoof, "diff --git a/x b/x\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&spoof, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    state.apply_event(TuiEvent::Subagent(entropy::SubagentEvent::Completed {
+        id: "sub_reuse".into(),
+        result: format!("Done.\nPatch saved to `{}`.", spoof.display()),
+        usage: None,
+        child_chat: None,
+        patch_path: None,
+    }));
+    assert!(
+        state.active_subagents["sub_reuse"].patch_path.is_none(),
+        "untrusted prose must never populate patch_path"
+    );
+
+    let _ = std::fs::remove_file(&spoof);
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

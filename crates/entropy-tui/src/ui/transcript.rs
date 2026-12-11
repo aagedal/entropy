@@ -555,15 +555,12 @@ fn render_message_lines(
                 .get(call_id)
                 .map(|(n, a)| (n.as_str(), a.as_str()))
                 .unwrap_or(("tool", ""));
-            let content = msg["entropy_display"]
-                .as_str()
-                .or_else(|| msg["content"].as_str())
-                .unwrap_or("");
+            let content = tool_display_text(msg);
             render_tool_card(
                 &mut out,
                 tool_name,
                 tool_args,
-                content,
+                &content,
                 state.expand_tools,
                 bot_max_box,
                 width,
@@ -807,8 +804,8 @@ fn push_raw_message_lines(
                 truncate_display(&format!("[{name} {summary}]"), width),
                 Style::default().fg(WARN),
             )));
-            let content = msg["content"].as_str().unwrap_or("").trim();
-            for line in content.lines().take(12) {
+            let content = tool_display_text(msg);
+            for line in content.trim().lines().take(12) {
                 out.push(Line::from(Span::styled(
                     truncate_display(line, width),
                     Style::default().fg(MUTED),
@@ -818,6 +815,19 @@ fn push_raw_message_lines(
         }
         _ => {}
     }
+}
+
+/// Returns the display text for a `role: "tool"` message, preferring UI-only `entropy_display`
+/// (e.g. colored diffs stripped on the wire) and extracting text parts from multimodal arrays
+/// (e.g. `[Image: ...]` results) instead of rendering `(no output)`.
+fn tool_display_text(msg: &Value) -> std::borrow::Cow<'_, str> {
+    if let Some(display) = msg["entropy_display"].as_str() {
+        return std::borrow::Cow::Borrowed(display);
+    }
+    if let Some(text) = msg["content"].as_str() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(extract_text(&msg["content"]))
 }
 
 /// Renders one finalized chat message (plus any inline notices attached before it) as clean lines
@@ -956,11 +966,8 @@ pub fn render_message_for_scrollback(
                 .get(call_id)
                 .map(|(n, a)| (n.as_str(), a.as_str()))
                 .unwrap_or(("tool", ""));
-            let content = msg["entropy_display"]
-                .as_str()
-                .or_else(|| msg["content"].as_str())
-                .unwrap_or("");
-            render_tool_card(&mut out, name, args, content, expand_tools, bot_max_box, width);
+            let content = tool_display_text(msg);
+            render_tool_card(&mut out, name, args, &content, expand_tools, bot_max_box, width);
             out.push(Line::default());
         }
         _ => {}
@@ -1008,11 +1015,8 @@ pub fn format_plain_transcript(state: &AppState) -> String {
                     .unwrap_or(("tool", ""));
                 let summary = summarize_tool_args(name, args);
                 out.push_str(&format!("[tool: {name} {summary}]\n"));
-                let content = msg["entropy_display"]
-                    .as_str()
-                    .or_else(|| msg["content"].as_str())
-                    .unwrap_or("")
-                    .trim();
+                let content_cow = tool_display_text(msg);
+                let content = content_cow.trim();
                 if state.expand_tools {
                     out.push_str(content);
                 } else {

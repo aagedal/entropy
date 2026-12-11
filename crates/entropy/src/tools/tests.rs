@@ -2676,3 +2676,63 @@ async fn persistent_shell_preserves_cwd_and_supports_idle_auto_backgrounding() {
 
     std::fs::remove_dir_all(root).ok();
 }
+
+#[tokio::test]
+async fn edit_accepts_explicit_null_edits_field() {
+    let (root, ws) = workspace("edit-null-edits");
+    let res = run(
+        &ws,
+        "edit",
+        json!({
+            "path": "src/lib.rs",
+            "old_string": "fn one() {}",
+            "new_string": "fn one_updated() {}",
+            "edits": null
+        }),
+    )
+    .await;
+    assert!(!res.starts_with("Error:"), "null edits field should fall back to single edit: {res}");
+    let disk = std::fs::read_to_string(root.join("app/src/lib.rs")).unwrap();
+    assert!(disk.contains("fn one_updated() {}"), "{disk}");
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn outline_dir_includes_in_workspace_symlinked_source_files() {
+    let (root, ws) = workspace("outline-symlink");
+    let app = root.join("app");
+    std::os::unix::fs::symlink(app.join("src/lib.rs"), app.join("src/linked.rs")).unwrap();
+
+    let res = run(&ws, "read", json!({"path": "src", "outline": true})).await;
+    assert!(res.contains("src/lib.rs"), "{res}");
+    assert!(res.contains("src/linked.rs"), "symlinked in-workspace file must be outlined: {res}");
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_monitor_does_not_hang_when_child_exits_with_open_grandchild_pipe() {
+    let (root, _) = workspace("idle-orphan-pipe");
+    let app = root.join("app");
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&app));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: app.clone(), writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_idle_background_timeout(Some(Duration::from_millis(150)));
+
+    let started = std::time::Instant::now();
+    // Shell exits immediately while a grandchild (`sleep 30`) inherits stdout silently.
+    let res = run(&ws, "bash", json!({"command": "echo parent-done; sleep 30 &"})).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "exited parent with silent grandchild should not block until full timeout ({elapsed:?}): {res}"
+    );
+    assert!(res.contains("parent-done") && res.contains("exit code 0"), "{res}");
+
+    std::fs::remove_dir_all(root).ok();
+}

@@ -348,6 +348,7 @@ pub(super) async fn try_handle_acp_slash_command(
                     Some(_) if cancelled.load(Ordering::SeqCst) => ("cancelled", None, None),
                     Some(Ok(Some(_))) => {
                         file_tracker.clear_read_ranges();
+                        file_tracker.clear_loaded_instructions();
                         emit_text_chunk(
                             &writer,
                             &sid,

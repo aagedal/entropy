@@ -441,11 +441,16 @@ pub fn consume_anthropic_sse(
     for value in super::extract_sse_json_values(raw) {
         match value["type"].as_str().unwrap_or("") {
             "error" => {
+                let err_type = value["error"]["type"].as_str().unwrap_or("");
                 let msg = value["error"]["message"]
                     .as_str()
                     .or_else(|| value["error"].as_str())
                     .unwrap_or("Anthropic stream error");
-                bail!("the model server said: {msg}");
+                if err_type.is_empty() {
+                    bail!("the model server said: {msg}");
+                } else {
+                    bail!("the model server said ({err_type}): {msg}");
+                }
             }
             "message_start" => {
                 if let Some(usage) = value["message"]["usage"].as_object() {

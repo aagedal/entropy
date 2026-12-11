@@ -507,11 +507,18 @@ pub fn consume_gemini_sse(
 ) -> anyhow::Result<()> {
     for chunk in super::extract_sse_json_values(raw) {
         if let Some(err) = chunk.get("error").filter(|v| !v.is_null()) {
+            let code = err["code"].as_u64();
+            let status = err["status"].as_str().unwrap_or("");
             let msg = err["message"]
                 .as_str()
                 .map(str::to_string)
                 .unwrap_or_else(|| err.to_string());
-            bail!("Gemini stream error: {msg}");
+            match (code, status.is_empty()) {
+                (Some(c), false) => bail!("Gemini stream error (status {c} {status}): {msg}"),
+                (Some(c), true) => bail!("Gemini stream error (status {c}): {msg}"),
+                (None, false) => bail!("Gemini stream error ({status}): {msg}"),
+                (None, true) => bail!("Gemini stream error: {msg}"),
+            }
         }
 
         if chunk["candidates"].as_array().is_none_or(|c| c.is_empty())

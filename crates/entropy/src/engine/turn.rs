@@ -418,7 +418,13 @@ pub async fn run_turn(
         }
 
         // Drain any Pi-style mid-turn steering messages queued before this step.
-        drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
+        if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0
+            && wire == crate::WireProtocol::OpenAiCompletions
+        {
+            // A new user boundary strips prior turns' interleaved `reasoning_content` on
+            // OpenAI-compatible endpoints, so invalidate any stale pre-boundary prompt count.
+            last_reported_prompt_tokens = None;
+        }
 
         // Build active request history and apply Stage 1 KV-cache-friendly pruning epochs FIRST
         // using the same TokenCalibrator + observed prompt tokens as Stage 2 so compaction never bypasses pruning.
@@ -437,6 +443,7 @@ pub async fn run_turn(
             // and invalidate cached read-dedup ranges so pruned files can always be re-read in full.
             last_reported_prompt_tokens = None;
             cfg.workspace.clear_read_cache();
+            cfg.workspace.clear_loaded_instructions();
             if !sessions.is_deleted(&chat.id)
                 && let Err(err) = cfg.store.save(chat)
             {
@@ -780,6 +787,7 @@ pub async fn run_turn(
                             );
                             if pruned > 0 {
                                 cfg.workspace.clear_read_cache();
+                                cfg.workspace.clear_loaded_instructions();
                                 if !sessions.is_deleted(&chat.id) {
                                     let _ = cfg.store.save(chat);
                                 }
@@ -1036,6 +1044,9 @@ pub async fn run_turn(
             // Drain any steering message first, then handle single-shot mid-text/cut-thought
             // truncation recovery, short-intent-without-action nudge, then queued follow-ups.
             if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    last_reported_prompt_tokens = None;
+                }
                 truncation_recovered = false;
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
@@ -1077,6 +1088,7 @@ pub async fn run_turn(
                         if pruned > 0 {
                             last_reported_prompt_tokens = None;
                             cfg.workspace.clear_read_cache();
+                            cfg.workspace.clear_loaded_instructions();
                             if !sessions.is_deleted(&chat.id) {
                                 let _ = cfg.store.save(chat);
                             }
@@ -1185,6 +1197,9 @@ pub async fn run_turn(
                         chat,
                         json!({ "role": "user", "content": prompt }),
                     )?;
+                    if wire == crate::WireProtocol::OpenAiCompletions {
+                        last_reported_prompt_tokens = None;
+                    }
                     continue;
                 } else {
                     sink.emit(HarnessEvent::Notice {
@@ -1201,7 +1216,7 @@ pub async fn run_turn(
                 && !reply.is_truncated()
                 && !reply.is_repetition_aborted()
                 && !cut_thought
-                && step + 1 < effective_max_steps
+                && step + 2 < effective_max_steps
                 && contains_unparsed_tool_call(&reply.content, &tool_names)
             {
                 malformed_tool_nudges += 1;
@@ -1217,6 +1232,9 @@ pub async fn run_turn(
                     chat,
                     json!({ "role": "user", "content": MALFORMED_TOOL_CALL_NUDGE }),
                 )?;
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    last_reported_prompt_tokens = None;
+                }
                 continue;
             }
             if intent_nudges < MAX_INTENT_NUDGES
@@ -1226,7 +1244,7 @@ pub async fn run_turn(
                 && !reply.is_truncated()
                 && !reply.is_repetition_aborted()
                 && !cut_thought
-                && step + 1 < effective_max_steps
+                && step + 2 < effective_max_steps
                 && is_short_intent_without_action(&reply.content)
             {
                 intent_nudges += 1;
@@ -1242,6 +1260,9 @@ pub async fn run_turn(
                     chat,
                     json!({ "role": "user", "content": INTENT_WITHOUT_ACTION_NUDGE }),
                 )?;
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    last_reported_prompt_tokens = None;
+                }
                 continue;
             }
             let can_continue_for_queued = next_step < effective_max_steps
@@ -1249,6 +1270,9 @@ pub async fn run_turn(
             if can_continue_for_queued
                 && drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)? > 0
             {
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    last_reported_prompt_tokens = None;
+                }
                 truncation_recovered = false;
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
@@ -1266,7 +1290,7 @@ pub async fn run_turn(
                 && !reply.is_repetition_aborted()
                 && let StopHookOutcome::Block { reason } = hooks.run_stop(stopped.clone()).await
             {
-                if stop_hook_retries < MAX_STOP_HOOK_RETRIES && step + 1 < effective_max_steps {
+                if stop_hook_retries < MAX_STOP_HOOK_RETRIES && step + 2 < effective_max_steps {
                     stop_hook_retries += 1;
                     sink.emit(HarnessEvent::Notice {
                         chat: chat.id.clone(),
@@ -1286,6 +1310,9 @@ pub async fn run_turn(
                             )
                         }),
                     )?;
+                    if wire == crate::WireProtocol::OpenAiCompletions {
+                        last_reported_prompt_tokens = None;
+                    }
                     continue;
                 }
                 sink.emit(HarnessEvent::Notice {
@@ -1313,6 +1340,9 @@ pub async fn run_turn(
             let late_messages = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
             if !late_messages.is_empty() {
                 append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)?;
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    last_reported_prompt_tokens = None;
+                }
                 if next_step < effective_max_steps
                     || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
@@ -1839,7 +1869,7 @@ pub async fn run_turn(
                     .run_post_edit(&call.name, &hook_paths, stopped.clone())
                     .await
                 {
-                    result.push_str(&diag);
+                    crate::attachments::append_tool_result_note(&mut result, &diag);
                 }
                 if !hook_paths.is_empty() {
                     cfg.workspace
@@ -1932,6 +1962,9 @@ pub async fn run_turn(
         }
 
         // Persist any mid-batch steering messages immediately after the tool results.
+        if !pending_steers.is_empty() && wire == crate::WireProtocol::OpenAiCompletions {
+            last_reported_prompt_tokens = None;
+        }
         for steer_msg in pending_steers {
             append_and_save(sessions, sink.as_ref(), &cfg.store, chat, steer_msg)?;
         }

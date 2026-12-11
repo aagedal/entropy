@@ -332,6 +332,11 @@ fn agents_overlay_displays_worktree_patch_and_roundtrips_diff_and_discard() {
         "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&patch_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let store = ChatStore::at(root.join("chats"));
     let chat = Chat::new("proj");
@@ -1071,6 +1076,68 @@ fn inline_viewport_popups_shortcuts_scroll_skills_sanitization_and_cjk_approval_
         !models_frame.contains('\x1b') && !models_frame.contains('\x07'),
         "control chars leaked into Models overlay title:\n{models_frame:?}"
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn transcript_renders_entropy_display_in_raw_mode_and_multimodal_image_tools() {
+    let root = std::env::temp_dir().join(format!("entropy-ui-tool-disp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let mut chat = Chat::new("proj");
+    chat.messages = vec![
+        serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "t_edit", "type": "function", "function": {"name": "edit", "arguments": r#"{"path":"a.rs"}"#}},
+                {"id": "t_img", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"shot.png"}"#}}
+            ]
+        }),
+        serde_json::json!({
+            "role": "tool",
+            "tool_call_id": "t_edit",
+            "content": "Edited a.rs (1 replacement).",
+            "entropy_display": "Edited a.rs (1 replacement).\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new"
+        }),
+        serde_json::json!({
+            "role": "tool",
+            "tool_call_id": "t_img",
+            "content": [
+                {"type": "text", "text": "[Image: shot.png (image/png, 42 bytes)]"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+            ]
+        }),
+    ];
+    let conn = Connection::pending(&crate::connect::ConnectionSpec {
+        model: Some("local".into()),
+        context_window: Some(32_768),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat,
+    );
+
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let card_screen = render_buf_text(term.backend().buffer());
+    assert!(card_screen.contains("[Image: shot.png"), "card mode missing image text:\n{card_screen}");
+    assert!(!card_screen.contains("(no output)"), "image tool should not render as (no output):\n{card_screen}");
+
+    state.raw_mode = true;
+    state.invalidate_transcript_cache();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let raw_screen = render_buf_text(term.backend().buffer());
+    assert!(raw_screen.contains("+new"), "raw mode missing entropy_display diff:\n{raw_screen}");
+    assert!(raw_screen.contains("[Image: shot.png"), "raw mode missing image text:\n{raw_screen}");
 
     let _ = std::fs::remove_dir_all(&root);
 }

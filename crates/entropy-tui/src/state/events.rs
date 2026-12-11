@@ -165,8 +165,13 @@ impl AppState {
                     ..
                 } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id)
-                        && let Some(step) = sub.steps.iter_mut().find(|s| s.step_id == step_id)
+                        && let Some(idx) = sub
+                            .steps
+                            .iter()
+                            .rposition(|s| s.step_id == step_id && s.status == "running")
+                            .or_else(|| sub.steps.iter().rposition(|s| s.step_id == step_id))
                     {
+                        let step = &mut sub.steps[idx];
                         step.status = if failed { "failed" } else { "done" }.into();
                         step.output = entropy::clip(&full_output, MAX_SUBAGENT_STEP_OUTPUT_BYTES);
                     }
@@ -184,13 +189,14 @@ impl AppState {
                     result,
                     usage,
                     child_chat,
+                    patch_path,
                 } => {
                     if let Some(sub) = self.active_subagents.get_mut(&id) {
                         sub.elapsed_ms = sub.elapsed_ms_now();
                         sub.started_at = None;
                         sub.status = "done".into();
                         sub.live_text = None;
-                        sub.patch_path = entropy::extract_worktree_patch_path(&result)
+                        sub.patch_path = patch_path
                             .filter(|p| entropy::is_worktree_patch_file(p));
                         sub.refresh_patch_exists();
                         sub.result = Some(result);
@@ -533,6 +539,7 @@ impl AppState {
                             self.invalidate_transcript_cache();
                         }
                         self.sessions.file_tracker().clear_read_ranges();
+                        self.sessions.file_tracker().clear_loaded_instructions();
                         self.push_notice("Compacted earlier turns into a summary checkpoint.", false);
                     }
                     Ok(None) => {

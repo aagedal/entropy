@@ -24,7 +24,9 @@ use super::{
 
 struct DeltaCursor {
     sent_content: usize,
+    sent_content_text: String,
     sent_reasoning: usize,
+    sent_reasoning_text: String,
     last_used: u64,
     last_size: u64,
 }
@@ -95,7 +97,9 @@ impl AcpEventSink {
                 cancelled,
                 cursor: Mutex::new(DeltaCursor {
                     sent_content: 0,
+                    sent_content_text: String::new(),
                     sent_reasoning: 0,
+                    sent_reasoning_text: String::new(),
                     last_used: 0,
                     last_size: 0,
                 }),
@@ -146,20 +150,24 @@ impl EventSink for AcpEventSink {
                     || !reasoning.is_char_boundary(cur.sent_reasoning)
                 {
                     cur.sent_reasoning = 0;
+                    cur.sent_reasoning_text.clear();
                 }
                 if reasoning.len() > cur.sent_reasoning {
                     let chunk = &reasoning[cur.sent_reasoning..];
                     if try_emit_text_chunk(&self.writer, &self.session_id, "agent_thought_chunk", chunk) {
                         cur.sent_reasoning = reasoning.len();
+                        cur.sent_reasoning_text.push_str(chunk);
                     }
                 }
                 if content.len() < cur.sent_content || !content.is_char_boundary(cur.sent_content) {
                     cur.sent_content = 0;
+                    cur.sent_content_text.clear();
                 }
                 if content.len() > cur.sent_content {
                     let chunk = &content[cur.sent_content..];
                     if try_emit_text_chunk(&self.writer, &self.session_id, "agent_message_chunk", chunk) {
                         cur.sent_content = content.len();
+                        cur.sent_content_text.push_str(chunk);
                     }
                 }
             }
@@ -168,32 +176,48 @@ impl EventSink for AcpEventSink {
                     Some("assistant") => {
                         let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(reasoning) = message.get("reasoning").and_then(Value::as_str) {
-                            if reasoning.len() < cur.sent_reasoning
-                                || !reasoning.is_char_boundary(cur.sent_reasoning)
-                            {
-                                cur.sent_reasoning = 0;
-                            }
-                            if reasoning.len() > cur.sent_reasoning {
-                                let tail = &reasoning[cur.sent_reasoning..];
-                                self.enqueue_durable_text("agent_thought_chunk", tail);
+                            let already_emitted = !cur.sent_reasoning_text.is_empty()
+                                && (cur.sent_reasoning_text.ends_with(reasoning)
+                                    || cur.sent_reasoning_text.starts_with(reasoning));
+                            if !already_emitted {
+                                if reasoning.len() < cur.sent_reasoning
+                                    || !reasoning.is_char_boundary(cur.sent_reasoning)
+                                {
+                                    cur.sent_reasoning = 0;
+                                }
+                                if reasoning.len() > cur.sent_reasoning {
+                                    let tail = &reasoning[cur.sent_reasoning..];
+                                    self.enqueue_durable_text("agent_thought_chunk", tail);
+                                }
                             }
                         }
                         if let Some(content) = message.get("content").and_then(Value::as_str) {
-                            if content.len() < cur.sent_content
-                                || !content.is_char_boundary(cur.sent_content)
-                            {
-                                cur.sent_content = 0;
-                            }
-                            if content.len() > cur.sent_content {
-                                let tail = &content[cur.sent_content..];
-                                self.enqueue_durable_text("agent_message_chunk", tail);
+                            // Post-stream normalization (stripping inline `<think>`/`<tool_call>`
+                            // tags or repetition-abort truncation) can shrink `content` below
+                            // `cur.sent_content`; avoid re-emitting text already sent in deltas.
+                            let already_emitted = !cur.sent_content_text.is_empty()
+                                && (cur.sent_content_text.ends_with(content)
+                                    || cur.sent_content_text.starts_with(content));
+                            if !already_emitted {
+                                if content.len() < cur.sent_content
+                                    || !content.is_char_boundary(cur.sent_content)
+                                {
+                                    cur.sent_content = 0;
+                                }
+                                if content.len() > cur.sent_content {
+                                    let tail = &content[cur.sent_content..];
+                                    self.enqueue_durable_text("agent_message_chunk", tail);
+                                }
                             }
                         }
                         cur.sent_content = 0;
+                        cur.sent_content_text.clear();
                         cur.sent_reasoning = 0;
+                        cur.sent_reasoning_text.clear();
                         drop(cur);
 
                         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                            let mut virtual_files: HashMap<PathBuf, String> = HashMap::new();
                             for call in calls {
                                 let call_id = call["id"].as_str().unwrap_or("");
                                 let name = call["function"]["name"].as_str().unwrap_or("tool");
@@ -203,8 +227,12 @@ impl EventSink for AcpEventSink {
                                 if matches!(name, "edit" | "write")
                                     && !call_id.is_empty()
                                     && parsed_input.is_object()
-                                    && let Some(diff_block) =
-                                        build_acp_diff_content(&self.cwd, name, &parsed_input)
+                                    && let Some(diff_block) = build_acp_diff_content_with_cache(
+                                        &self.cwd,
+                                        name,
+                                        &parsed_input,
+                                        Some(&mut virtual_files),
+                                    )
                                 {
                                     self.pending_diffs
                                         .lock()
@@ -509,16 +537,27 @@ pub(super) fn build_tool_call_result_update(message: &Value, diff_block: Option<
         "completed"
     };
     let mut content = Vec::new();
+    let has_diff_block = status == "completed" && diff_block.is_some();
     if status == "completed"
         && let Some(diff) = diff_block
     {
         content.push(diff);
     }
+    // When no structured ACP diff block is attached (e.g. `session/load` replay, `lsp` edits, or
+    // edits over `MAX_DIFF_PREVIEW_BYTES`), prefer UI-only `entropy_display` so unified diffs stay visible.
+    let display_text = if !has_diff_block {
+        message["entropy_display"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| out.clone())
+    } else {
+        out.clone()
+    };
     content.push(json!({
         "type": "content",
         "content": {
             "type": "text",
-            "text": out
+            "text": display_text
         }
     }));
     json!({
@@ -526,7 +565,7 @@ pub(super) fn build_tool_call_result_update(message: &Value, diff_block: Option<
         "toolCallId": call_id,
         "status": status,
         "content": content,
-        "rawOutput": out
+        "rawOutput": display_text
     })
 }
 
@@ -634,6 +673,15 @@ pub(super) fn extract_tool_locations(cwd: &Path, name: &str, args: &Value) -> Ve
 /// `edit` and `write` tool calls so host editors can render rich inline diff previews during
 /// `session/request_permission` and `tool_call_update`.
 pub(super) fn build_acp_diff_content(cwd: &Path, name: &str, args: &Value) -> Option<Value> {
+    build_acp_diff_content_with_cache(cwd, name, args, None)
+}
+
+fn build_acp_diff_content_with_cache(
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+    virtual_files: Option<&mut HashMap<PathBuf, String>>,
+) -> Option<Value> {
     if !matches!(name, "edit" | "write") {
         return None;
     }
@@ -668,10 +716,16 @@ pub(super) fn build_acp_diff_content(cwd: &Path, name: &str, args: &Value) -> Op
     if !target_inside_ws {
         return None;
     }
-    let existing = std::fs::metadata(&resolved)
-        .ok()
-        .filter(|m| m.is_file() && m.len() <= MAX_DIFF_PREVIEW_BYTES)
-        .and_then(|_| std::fs::read_to_string(&resolved).ok());
+    let cache_key = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    let existing = virtual_files
+        .as_deref()
+        .and_then(|cache| cache.get(&cache_key).cloned())
+        .or_else(|| {
+            std::fs::metadata(&resolved)
+                .ok()
+                .filter(|m| m.is_file() && m.len() <= MAX_DIFF_PREVIEW_BYTES)
+                .and_then(|_| std::fs::read_to_string(&resolved).ok())
+        });
 
     match name {
         "write" => {
@@ -685,6 +739,11 @@ pub(super) fn build_acp_diff_content(cwd: &Path, name: &str, args: &Value) -> Op
             } else {
                 new_text.to_string()
             };
+            if let Some(cache) = virtual_files
+                && (final_text.len() as u64) <= MAX_DIFF_PREVIEW_BYTES
+            {
+                cache.insert(cache_key, final_text.clone());
+            }
             Some(json!({
                 "type": "diff",
                 "path": resolved.display().to_string(),
@@ -694,7 +753,7 @@ pub(super) fn build_acp_diff_content(cwd: &Path, name: &str, args: &Value) -> Op
         }
         "edit" => {
             if let Some(old_file) = existing {
-                let updated = if let Some(raw_edits) = args.get("edits") {
+                let updated = if let Some(raw_edits) = args.get("edits").filter(|v| !v.is_null()) {
                     serde_json::from_value::<Vec<EditSpec>>(raw_edits.clone())
                         .ok()
                         .and_then(|specs| apply_multi_edit(raw_path, &old_file, &specs).ok())
@@ -714,6 +773,11 @@ pub(super) fn build_acp_diff_content(cwd: &Path, name: &str, args: &Value) -> Op
                     None
                 };
                 if let Some(new_file) = updated {
+                    if let Some(cache) = virtual_files
+                        && (new_file.len() as u64) <= MAX_DIFF_PREVIEW_BYTES
+                    {
+                        cache.insert(cache_key, new_file.clone());
+                    }
                     return Some(json!({
                         "type": "diff",
                         "path": resolved.display().to_string(),

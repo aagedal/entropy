@@ -353,11 +353,21 @@ impl FileReadTracker {
         }
     }
 
+    /// Clears the set of lazily-loaded subdirectory instruction directories (call after pruning
+    /// or compaction so nested `AGENTS.md`/`CLAUDE.md` files re-inject if evicted from context).
+    pub fn clear_loaded_instructions(&self) {
+        self.loaded_instruction_dirs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     pub fn clear(&self) {
         self.files
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.clear_loaded_instructions();
     }
 }
 
@@ -571,12 +581,10 @@ impl Workspace {
         self.read_tracker.clear_read_ranges();
     }
 
-    /// Clears the set of lazily-loaded subdirectory instruction directories (call after Stage 2
-    /// compaction so nested `AGENTS.md`/`CLAUDE.md` files re-inject if compacted away).
+    /// Clears the set of lazily-loaded subdirectory instruction directories (call after pruning
+    /// or Stage 2 compaction so nested `AGENTS.md`/`CLAUDE.md` files re-inject if evicted).
     pub fn clear_loaded_instructions(&self) {
-        if let Ok(mut guard) = self.read_tracker.loaded_instruction_dirs.lock() {
-            guard.clear();
-        }
+        self.read_tracker.clear_loaded_instructions();
     }
 
     /// Refreshes tracked file stamps from disk for `raw_paths` (call after `post-edit` auto-formatters).
@@ -2221,7 +2229,7 @@ impl Workspace {
         }
 
         let raw_path = str_arg(args, "path")?.to_string();
-        let edit_op = if let Some(raw_edits) = args.get("edits") {
+        let edit_op = if let Some(raw_edits) = args.get("edits").filter(|v| !v.is_null()) {
             let specs: Vec<EditSpec> = serde_json::from_value(raw_edits.clone())
                 .map_err(|e| format!("invalid `edits` array: {e}"))?;
             EditOp::Multi(specs)
@@ -3027,9 +3035,8 @@ fn outline_dir(
     let mut shown_files = 0usize;
     for (idx, file) in files.iter().enumerate().skip(start_idx) {
         let shown = resolver.show(file);
-        let bytes = match read_bounded_file_bytes(file, &shown) {
-            Ok(b) => b,
-            Err(_) => continue,
+        let Some(bytes) = read_bounded_contained_file(file, &allowed_roots, MAX_READ_FILE) else {
+            continue;
         };
         if bytes[..bytes.len().min(8000)].contains(&0) {
             continue;

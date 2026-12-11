@@ -278,17 +278,34 @@ pub fn consume_responses_sse(
     for value in super::extract_sse_json_values(raw) {
         match value["type"].as_str().unwrap_or("") {
             "error" => {
+                let code = value["error"]["code"]
+                    .as_str()
+                    .or_else(|| value["error"]["type"].as_str())
+                    .or_else(|| value["code"].as_str())
+                    .unwrap_or("");
                 let msg = value["error"]["message"]
                     .as_str()
                     .or_else(|| value["message"].as_str())
                     .unwrap_or("Responses stream error");
-                bail!("the model server said: {msg}");
+                if code.is_empty() {
+                    bail!("the model server said: {msg}");
+                } else {
+                    bail!("the model server said ({code}): {msg}");
+                }
             }
             "response.failed" => {
+                let code = value["response"]["error"]["code"]
+                    .as_str()
+                    .or_else(|| value["response"]["error"]["type"].as_str())
+                    .unwrap_or("");
                 let msg = value["response"]["error"]["message"]
                     .as_str()
                     .unwrap_or("Response failed");
-                bail!("the model server said: {msg}");
+                if code.is_empty() {
+                    bail!("the model server said: {msg}");
+                } else {
+                    bail!("the model server said ({code}): {msg}");
+                }
             }
             "response.output_text.delta" => {
                 if let Some(d) = value["delta"].as_str() {

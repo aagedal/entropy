@@ -1064,11 +1064,10 @@ pub fn extract_key_fact_lines(content: &str, max_chars: usize) -> Vec<String> {
 
 fn is_diagnostic_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    const MARKERS: &[&str] = &[
+    const SPECIFIC_MARKERS: &[&str] = &[
         "error:",
         "error[",
         "fatal:",
-        "failed",
         "fail:",
         "fail ",
         "panic",
@@ -1082,7 +1081,13 @@ fn is_diagnostic_line(line: &str) -> bool {
         "timed out",
         "command was stopped",
     ];
-    if MARKERS.iter().any(|m| lower.contains(m)) {
+    if SPECIFIC_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    if lower.contains("failed")
+        && !lower.contains("0 failed")
+        && !lower.trim_start().starts_with("test result: ok.")
+    {
         return true;
     }
     if let Some(rest) = lower.strip_prefix("(exit code ") {
@@ -1844,6 +1849,30 @@ pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>,
     )
 }
 
+/// Estimates wire-facing tokens for a persisted chat message, excluding UI-only metadata
+/// (`entropy_display`, `entropy_meta`, `superviser_meta`, etc.) and stripped `reasoning`
+/// so compaction retention budgets reflect actual model context rather than display diffs.
+fn estimate_wire_message_tokens(msg: &Value) -> u64 {
+    let Some(map) = msg.as_object() else {
+        return estimate_value_tokens(msg);
+    };
+    map.iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "entropy_display"
+                    | "entropy_meta"
+                    | "entropy_image_name"
+                    | "superviser_meta"
+                    | "reasoning_signature_wire"
+                    | "reasoning"
+            )
+        })
+        .map(|(k, v)| (k.len() as u64).div_ceil(4) + estimate_value_tokens(v))
+        .sum::<u64>()
+        + 2
+}
+
 /// Chooses a token-budgeted compaction cut point in `chat.messages` keeping roughly
 /// `keep_recent_tokens` (and at least `min_keep_messages` when possible) in the retained tail.
 ///
@@ -1874,7 +1903,7 @@ pub fn plan_compaction(
     let mut split = total;
 
     for idx in (start..total).rev() {
-        let msg_tokens = estimate_value_tokens(&chat.messages[idx]);
+        let msg_tokens = estimate_wire_message_tokens(&chat.messages[idx]);
         let would_exceed = kept_msgs >= min_keep && kept_tokens.saturating_add(msg_tokens) > keep_recent_tokens;
         if would_exceed {
             break;
@@ -1897,7 +1926,7 @@ pub fn plan_compaction(
     if split < orig_split {
         let back_tokens: u64 = chat.messages[split..total]
             .iter()
-            .map(estimate_value_tokens)
+            .map(estimate_wire_message_tokens)
             .sum();
         if back_tokens > keep_recent_tokens {
             let mut fwd = orig_split;
@@ -2007,7 +2036,11 @@ pub fn compaction_split_index(chat: &Chat, keep_recent_messages: usize) -> Optio
     Some(split)
 }
 
-fn format_messages_for_compaction(messages: &[Value], per_msg_clip: usize) -> String {
+fn format_messages_for_compaction(
+    messages: &[Value],
+    per_msg_clip: usize,
+    tool_clip: usize,
+) -> String {
     let mut out = String::new();
     for msg in messages {
         let role = msg["role"].as_str().unwrap_or("unknown");
@@ -2022,7 +2055,7 @@ fn format_messages_for_compaction(messages: &[Value], per_msg_clip: usize) -> St
         };
         let trimmed = content.trim();
         let effective_clip = if role == "tool" {
-            per_msg_clip.max(2_400)
+            per_msg_clip.max(tool_clip)
         } else {
             per_msg_clip
         };
@@ -2082,6 +2115,7 @@ pub fn build_compaction_prompt_with_scale(
 ) -> Vec<Value> {
     let scale = scale_pct.clamp(20, 100);
     let msg_clip = (1_200 * scale / 100).max(240);
+    let tool_clip = (2_400 * scale / 100).max(480);
     let user_clip = (3_000 * scale / 100).max(600);
     let split_end = plan.split_index.min(chat.messages.len());
     let start = chat
@@ -2107,6 +2141,7 @@ pub fn build_compaction_prompt_with_scale(
             transcript.push_str(&format_messages_for_compaction(
                 &chat.messages[start..turn_user],
                 msg_clip,
+                tool_clip,
             ));
             transcript.push('\n');
         }
@@ -2115,11 +2150,13 @@ pub fn build_compaction_prompt_with_scale(
         transcript.push_str(&format_messages_for_compaction(
             &chat.messages[turn_user..=turn_user],
             user_clip,
+            tool_clip,
         ));
         if turn_user + 1 < split_end {
             transcript.push_str(&format_messages_for_compaction(
                 &chat.messages[turn_user + 1..split_end],
                 msg_clip,
+                tool_clip,
             ));
         }
     } else {
@@ -2129,6 +2166,7 @@ pub fn build_compaction_prompt_with_scale(
         transcript.push_str(&format_messages_for_compaction(
             &chat.messages[start..split_end],
             msg_clip,
+            tool_clip,
         ));
     }
 
@@ -3520,5 +3558,75 @@ pub const ETA_VALUE: usize = 7007;
         reapply_existing_pruning_stubs(&mut msgs, &budget, &state);
         // Both are within K=3 and share reused `call_0`, so the protected recent turn keeps its reasoning.
         assert!(msgs[3].get("reasoning_content").is_some());
+    }
+
+    #[test]
+    fn compaction_scale_shrinks_tool_outputs_and_plan_ignores_entropy_display() {
+        // 1. `build_compaction_prompt_with_scale` must shrink large `role: "tool"` outputs too.
+        let mut chat = Chat::new("proj");
+        chat.messages.push(json!({"role": "user", "content": "inspect"}));
+        for i in 0..6 {
+            chat.messages.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": format!("c{i}"), "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+            }));
+            chat.messages.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("c{i}"),
+                "content": format!("line_{i} ").repeat(400)
+            }));
+        }
+        chat.messages.push(json!({"role": "assistant", "content": "done"}));
+        let plan = plan_compaction(&chat, 200, 2).expect("compaction plan");
+        let p100 = build_compaction_prompt_with_scale(&chat, &plan, 32_768, None, 100)[1]["content"]
+            .as_str()
+            .unwrap()
+            .len();
+        let p70 = build_compaction_prompt_with_scale(&chat, &plan, 32_768, None, 70)[1]["content"]
+            .as_str()
+            .unwrap()
+            .len();
+        let p45 = build_compaction_prompt_with_scale(&chat, &plan, 32_768, None, 45)[1]["content"]
+            .as_str()
+            .unwrap()
+            .len();
+        assert!(p70 < p100 && p45 < p70, "expected strict shrink: {p100} -> {p70} -> {p45}");
+
+        // 2. `plan_compaction` must not count huge UI-only `entropy_display` diffs against `keep_recent_tokens`.
+        let mut c_plain = Chat::new("proj");
+        let mut c_disp = Chat::new("proj");
+        for c in [&mut c_plain, &mut c_disp] {
+            c.messages.push(json!({"role": "user", "content": "old ".repeat(200)}));
+            c.messages.push(json!({"role": "assistant", "content": "reply ".repeat(200)}));
+            c.messages.push(json!({"role": "user", "content": "recent edit"}));
+            c.messages.push(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "e1", "type": "function", "function": {"name": "edit", "arguments": r#"{"path":"a.rs"}"#}}]
+            }));
+        }
+        c_plain.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": "e1",
+            "content": "Edited a.rs (1 replacement)."
+        }));
+        c_disp.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": "e1",
+            "content": "Edited a.rs (1 replacement).",
+            "entropy_display": "+diff line\n".repeat(1_500)
+        }));
+        let plan_plain = plan_compaction(&c_plain, 400, 1).unwrap();
+        let plan_disp = plan_compaction(&c_disp, 400, 1).unwrap();
+        assert_eq!(plan_plain.split_index, plan_disp.split_index);
+
+        // 3. `is_diagnostic_line` ignores passing `0 failed` test summaries.
+        assert!(!is_diagnostic_line(
+            "test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+        ));
+        assert!(is_diagnostic_line(
+            "test result: FAILED. 11 passed; 1 failed; 0 ignored"
+        ));
     }
 }

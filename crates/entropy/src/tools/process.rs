@@ -937,8 +937,9 @@ impl PersistentShellRunner {
         let mut new_cwd: Option<PathBuf> = None;
         if let Ok(pwd_rec) = std::str::from_utf8(&buf[..first_nul])
             && let Some(pwd_str) = pwd_rec.strip_prefix("__ENTROPY_PWD__=")
+            && !pwd_str.is_empty()
         {
-            let candidate = PathBuf::from(pwd_str.trim());
+            let candidate = PathBuf::from(pwd_str);
             if candidate.is_dir()
                 && let Ok(canon) = std::fs::canonicalize(&candidate)
             {
@@ -2063,10 +2064,64 @@ async fn run_process_or_background(
             },
             _ = &mut idle_deadline, if idle_armed => {
                 if let Ok(Some(status)) = child.try_wait() {
-                    group_guard.0 = None;
+                    // Direct child already exited while stdout/stderr stayed open and silent for
+                    // `idle_timeout` (e.g. an orphaned background grandchild kept the pipes open).
+                    // Briefly drain any buffered output, then tear down remaining processes in the
+                    // group so we neither hang until `timeout` nor leak grandchildren.
+                    let drain_deadline = tokio::time::sleep(Duration::from_millis(50));
+                    tokio::pin!(drain_deadline);
+                    while !(out_done && err_done) {
+                        tokio::select! {
+                            res = stdout.read(&mut out_buf), if !out_done => match res {
+                                Ok(0) | Err(_) => out_done = true,
+                                Ok(n) => {
+                                    let bytes = &out_buf[..n];
+                                    total += bytes.len();
+                                    if let Some(cb) = &on_output {
+                                        cb(&String::from_utf8_lossy(bytes));
+                                    }
+                                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
+                                    if head_rem > 0 {
+                                        let take = head_rem.min(bytes.len());
+                                        head.extend_from_slice(&bytes[..take]);
+                                        if take < bytes.len() {
+                                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
+                                        }
+                                    } else {
+                                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
+                                    }
+                                }
+                            },
+                            res = stderr.read(&mut err_buf), if !err_done => match res {
+                                Ok(0) | Err(_) => err_done = true,
+                                Ok(n) => {
+                                    let bytes = &err_buf[..n];
+                                    total += bytes.len();
+                                    if let Some(cb) = &on_output {
+                                        cb(&String::from_utf8_lossy(bytes));
+                                    }
+                                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
+                                    if head_rem > 0 {
+                                        let take = head_rem.min(bytes.len());
+                                        head.extend_from_slice(&bytes[..take]);
+                                        if take < bytes.len() {
+                                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
+                                        }
+                                    } else {
+                                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
+                                    }
+                                }
+                            },
+                            _ = &mut drain_deadline => break,
+                        }
+                    }
+                    if !(out_done && err_done) {
+                        kill_process_group(group_guard.0.take());
+                    } else {
+                        group_guard.0 = None;
+                    }
                     reaped_status = Some(status);
-                    idle_armed = false;
-                    continue;
+                    break;
                 }
                 if bg_manager.prepare_slot().is_ok() {
                     let seed = build_bg_seed_bytes(&head, &tail, total);

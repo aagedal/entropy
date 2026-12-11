@@ -897,6 +897,11 @@ async fn acp_worktree_patches_list_apply_and_discard() {
     ));
     let patch_body = "diff --git a/demo.txt b/demo.txt\n--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-before\n+after\n";
     std::fs::write(&patch_path, patch_body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&patch_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let store = ChatStore::at(root.join("chats"));
     let canon_root = std::fs::canonicalize(&root).unwrap_or(root.clone());
@@ -1534,4 +1539,114 @@ async fn acp_terminal_runner_cancels_promptly_during_terminal_output() {
 
     drop(writer);
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_done).await;
+}
+
+#[tokio::test]
+async fn acp_sink_preserves_entropy_display_chains_diffs_and_avoids_think_duplication() {
+    use entropy::{EventSink, HarnessEvent};
+
+    let dir = std::env::temp_dir().join(format!("entropy-acp-sink-fixes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("f.rs"), "let a = 1;\nlet b = 2;\n").unwrap();
+
+    let tool_msg = json!({
+        "role": "tool",
+        "tool_call_id": "c_lsp",
+        "content": "Applied 1 edit to f.rs.",
+        "entropy_display": "Applied 1 edit to f.rs.\n--- a/f.rs\n+++ b/f.rs\n-let a = 1;\n+let a = 10;"
+    });
+    let update = sink::build_tool_call_result_update(&tool_msg, None);
+    assert!(
+        update["rawOutput"].as_str().unwrap_or("").contains("+let a = 10;"),
+        "expected entropy_display diff when diff_block is None: {update}"
+    );
+
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (closed_tx, _closed_rx) = watch::channel(false);
+    let (writer, _closed_rx2, writer_done) =
+        AsyncFrameWriter::spawn(Box::new(SharedBuffer(out_buf.clone())), 64, closed_tx);
+    let sessions = Arc::new(SessionManager::new());
+    let pending_reqs = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (acp_sink, flusher) = sink::AcpEventSink::new(
+        "s1".into(),
+        dir.clone(),
+        writer.clone(),
+        sessions,
+        pending_reqs,
+        next_id,
+        cancelled,
+    );
+
+    acp_sink.emit(HarnessEvent::Delta {
+        chat: "s1".into(),
+        content: "<think>plan</think>Answer.".into(),
+        reasoning: String::new(),
+    });
+    acp_sink.emit(HarnessEvent::Message {
+        chat: "s1".into(),
+        message: json!({
+            "role": "assistant",
+            "content": "Answer.",
+            "tool_calls": [
+                {
+                    "id": "e1",
+                    "type": "function",
+                    "function": {
+                        "name": "edit",
+                        "arguments": r#"{"path":"f.rs","old_string":"let a = 1;","new_string":"let a = 10;","edits":null}"#
+                    }
+                },
+                {
+                    "id": "e2",
+                    "type": "function",
+                    "function": {
+                        "name": "edit",
+                        "arguments": r#"{"path":"f.rs","old_string":"let b = 2;","new_string":"let b = 20;"}"#
+                    }
+                }
+            ]
+        }),
+    });
+    acp_sink.emit(HarnessEvent::Message {
+        chat: "s1".into(),
+        message: json!({"role": "tool", "tool_call_id": "e1", "content": "Edited f.rs."}),
+    });
+    acp_sink.emit(HarnessEvent::Message {
+        chat: "s1".into(),
+        message: json!({"role": "tool", "tool_call_id": "e2", "content": "Edited f.rs."}),
+    });
+
+    drop(acp_sink);
+    let _ = flusher.await;
+    drop(writer);
+    let _ = writer_done.await;
+
+    let emitted = read_emitted_json(&out_buf);
+    let msg_chunks: String = emitted
+        .iter()
+        .filter(|m| m["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|m| m["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        msg_chunks.matches("Answer.").count(),
+        1,
+        "post-stream <think> stripping must not duplicate Answer.: {msg_chunks:?}"
+    );
+
+    let e2_update = emitted
+        .iter()
+        .find(|m| {
+            m["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && m["params"]["update"]["toolCallId"] == "e2"
+        })
+        .expect("e2 tool_call_update");
+    let e2_diff = e2_update["params"]["update"]["content"][0].clone();
+    assert_eq!(e2_diff["type"], "diff");
+    assert_eq!(e2_diff["oldText"], "let a = 10;\nlet b = 2;\n");
+    assert_eq!(e2_diff["newText"], "let a = 10;\nlet b = 20;\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

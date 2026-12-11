@@ -365,6 +365,7 @@ pub enum SubagentEvent {
         result: String,
         usage: Option<TokenUsage>,
         child_chat: Option<String>,
+        patch_path: Option<std::path::PathBuf>,
     },
     Cancelled {
         id: String,
@@ -1322,6 +1323,11 @@ pub async fn run_subagent_loop_with_capabilities(
             "role": "user",
             "content": format!("You reached your {limit_label}. Do not call any more tools. Synthesize all findings gathered so far (exact file paths, symbols, line numbers, and direct answers) into a concise final summary.")
         });
+        // Prepare the wire prefix BEFORE pushing `synthesis_prompt` so `active_messages_for_wire_slice`
+        // keeps prior steps' `reasoning_content` intact (preserving the warm KV cache prefix on
+        // OpenAI-compatible thinking models) instead of stripping every prior turn's reasoning.
+        let mut active = context::active_messages_for_wire_slice(&messages, wire);
+        active.push(synthesis_prompt.clone());
         messages.push(synthesis_prompt.clone());
         save_child_message(
             persistence,
@@ -1332,17 +1338,17 @@ pub async fn run_subagent_loop_with_capabilities(
             started_at,
         );
 
-        let mut active = context::active_messages_for_wire_slice(&messages, wire);
         context::apply_pruning_epoch(&system, &mut active, &tools, &budget, &mut prune_state);
         const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(60);
         let synth_deadline = tokio::time::Instant::now() + SYNTHESIS_TIMEOUT;
         let mut synth_tools: &[Value] = &tools;
+        let mut disable_tool_calls = false;
         let synth_reply = {
             let mut overflow_retried = false;
             let mut no_tools_fallback_used = false;
             loop {
                 let synth_res = tokio::select! {
-                    r = stream_subagent_reply(&req.id, &client, endpoint, &system_text, &active, synth_tools, observer) => r,
+                    r = stream_subagent_reply_with_options(&req.id, &client, endpoint, &system_text, &active, synth_tools, disable_tool_calls, observer) => r,
                     _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                     _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                     _ = tokio::time::sleep_until(synth_deadline) => {
@@ -1357,7 +1363,10 @@ pub async fn run_subagent_loop_with_capabilities(
                             && !no_tools_fallback_used
                         {
                             // Model ignored the stop instruction and emitted only tool calls;
-                            // account for its tokens and retry once with tools omitted.
+                            // account for its tokens and retry once with tools disabled. On
+                            // Anthropic, keep `tools` defined and set `tool_choice: { type: "none" }`
+                            // because omitting `tools` when history has `tool_use`/`tool_result`
+                            // blocks triggers HTTP 400.
                             record_usage(
                                 &req.id,
                                 r.usage,
@@ -1366,7 +1375,11 @@ pub async fn run_subagent_loop_with_capabilities(
                                 observer,
                             );
                             no_tools_fallback_used = true;
-                            synth_tools = &[];
+                            if wire == crate::WireProtocol::AnthropicMessages {
+                                disable_tool_calls = true;
+                            } else {
+                                synth_tools = &[];
+                            }
                             continue;
                         }
                         break r;
@@ -1453,7 +1466,7 @@ pub async fn run_subagent_loop_with_capabilities(
 
     match outcome {
         Ok(SubagentOutcome::Completed(mut text)) => {
-            if let Some(patch) = saved_patch_path
+            if let Some(patch) = saved_patch_path.as_ref()
                 && let Some(chat) = child_chat.as_mut()
                 && let Some(meta) = chat.subagent.as_mut()
             {
@@ -1466,6 +1479,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     result: text.clone(),
                     usage: final_usage,
                     child_chat: child_chat_id.clone(),
+                    patch_path: saved_patch_path.clone(),
                 });
             }
             if let Some(cid) = &child_chat_id
@@ -2392,6 +2406,30 @@ async fn stream_subagent_reply(
     tools: &[Value],
     observer: Option<&dyn SubagentObserver>,
 ) -> anyhow::Result<StreamReply> {
+    stream_subagent_reply_with_options(
+        sub_id,
+        client,
+        endpoint,
+        system_prompt,
+        messages,
+        tools,
+        false,
+        observer,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_subagent_reply_with_options(
+    sub_id: &str,
+    client: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    disable_tool_calls: bool,
+    observer: Option<&dyn SubagentObserver>,
+) -> anyhow::Result<StreamReply> {
     let mut on_delta = |content: &str, _reasoning: &str| {
         if !content.is_empty()
             && let Some(obs) = observer
@@ -2403,7 +2441,7 @@ async fn stream_subagent_reply(
         }
     };
     let cache_hint = crate::wire::CacheHint::subagent(sub_id);
-    crate::wire::stream_chat_with_cache(
+    crate::wire::stream_chat_with_cache_and_tool_choice(
         client,
         endpoint,
         system_prompt,
@@ -2412,6 +2450,7 @@ async fn stream_subagent_reply(
         Duration::from_millis(120),
         crate::wire::StreamOptions::for_endpoint(endpoint),
         Some(&cache_hint),
+        disable_tool_calls,
         Some(&mut on_delta),
         None,
     )

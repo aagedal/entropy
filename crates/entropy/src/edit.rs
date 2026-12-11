@@ -193,14 +193,14 @@ pub fn apply_multi_edit_with_threshold(
                     worst_strategy = strat;
                 }
             }
-            Err(e) if e == NOOP_AFTER_EOL_ERR => {
+            Err(e) if e == NOOP_AFTER_EOL_ERR || e == NOOP_AFTER_NORMALIZATION_ERR => {
                 skipped_unchanged.push(idx + 1);
                 first_noop_err.get_or_insert_with(|| format!("edit #{}: {e}", idx + 1));
             }
             Err(e) => return Err(format!("edit #{}: {e}", idx + 1)),
         }
     }
-    if total == 0 {
+    if total == 0 || current == text {
         return Err(first_noop_err.unwrap_or_else(|| {
             "edit #1: old_string and new_string are the same".into()
         }));
@@ -216,6 +216,7 @@ pub fn apply_multi_edit_with_threshold(
 }
 
 const NOOP_AFTER_EOL_ERR: &str = "old_string and new_string are the same after line-ending normalization";
+const NOOP_AFTER_NORMALIZATION_ERR: &str = "old_string and new_string produce no change after indentation normalization";
 
 fn replace_one(
     display_path: &str,
@@ -319,6 +320,9 @@ fn replace_one(
         }
         let target_matches = if replace_all { &indent_matches[..] } else { &indent_matches[..1] };
         let updated = apply_indented_spans(text, target_matches, &old_norm, &new_norm, file_uses_crlf);
+        if updated == text {
+            return Err(NOOP_AFTER_NORMALIZATION_ERR.into());
+        }
         return Ok((updated, target_matches.len(), MatchStrategy::IndentationNormalized));
     }
 
@@ -336,6 +340,9 @@ fn replace_one(
             }
             let target_matches = if replace_all { &trimmed_matches[..] } else { &trimmed_matches[..1] };
             let updated = apply_indented_spans(text, target_matches, &old_norm, &new_norm, file_uses_crlf);
+            if updated == text {
+                return Err(NOOP_AFTER_NORMALIZATION_ERR.into());
+            }
             return Ok((updated, target_matches.len(), MatchStrategy::LineTrimmed));
         }
     }
@@ -352,6 +359,9 @@ fn replace_one(
         )
     {
         let updated = apply_indented_spans(text, &[span], &old_norm, &new_norm, file_uses_crlf);
+        if updated == text {
+            return Err(NOOP_AFTER_NORMALIZATION_ERR.into());
+        }
         return Ok((updated, 1, MatchStrategy::BlockAnchor));
     }
 
@@ -1292,5 +1302,32 @@ mod tests {
         ];
         let err = apply_multi_edit("src/lib.rs", src, &specs).unwrap_err();
         assert!(err.contains("edit #2"), "{err}");
+    }
+
+    #[test]
+    fn fuzzy_indentation_match_rejects_noop_and_multi_edit_skips_it() {
+        let src = "    let x = 1;\n    let y = 2;\n";
+        // Different indentation in old_string vs new_string, but after indentation normalization
+        // the replacement produces byte-identical output.
+        let err = apply_edit("src/lib.rs", src, "        let x = 1;", "    let x = 1;", false)
+            .unwrap_err();
+        assert!(err.contains("no change"), "{err}");
+
+        // In multi-edit, the fuzzy no-op hunk is skipped cleanly when another hunk applies.
+        let specs = vec![
+            EditSpec {
+                old_string: "        let x = 1;".into(),
+                new_string: "    let x = 1;".into(),
+                replace_all: false,
+            },
+            EditSpec {
+                old_string: "    let y = 2;".into(),
+                new_string: "    let y = 20;".into(),
+                replace_all: false,
+            },
+        ];
+        let outcome = apply_multi_edit("src/lib.rs", src, &specs).unwrap();
+        assert_eq!(outcome.skipped_unchanged, vec![1]);
+        assert_eq!(outcome.updated, "    let x = 1;\n    let y = 20;\n");
     }
 }

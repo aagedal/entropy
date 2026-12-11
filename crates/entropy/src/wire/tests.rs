@@ -2694,3 +2694,50 @@ fn cached_prefix_text_request_preserves_tools_disables_tool_calling_and_sets_cac
     );
     assert_eq!(gem_body["toolConfig"]["functionCallingConfig"]["mode"], json!("NONE"));
 }
+
+#[test]
+fn sse_error_parsers_preserve_structured_codes_for_transient_retry() {
+    // Anthropic `api_error`
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut anth_state = AnthropicStreamState::default();
+    let anth_err = consume_anthropic_sse(
+        b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"An unexpected error occurred\"}}\n",
+        &mut reply,
+        &mut calls,
+        &mut anth_state,
+    )
+    .unwrap_err();
+    assert!(anth_err.to_string().contains("api_error"), "{anth_err}");
+    assert!(is_transient_stream_error_message(&anth_err.to_string()), "{anth_err}");
+
+    // OpenAI Responses `response.failed` with `server_error`
+    let mut resp_state = ResponsesStreamState::default();
+    let resp_err = consume_responses_sse(
+        b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"An error occurred while processing your request.\"}}}\n",
+        &mut reply,
+        &mut calls,
+        &mut resp_state,
+    )
+    .unwrap_err();
+    assert!(resp_err.to_string().contains("server_error"), "{resp_err}");
+    assert!(is_transient_stream_error_message(&resp_err.to_string()), "{resp_err}");
+
+    // Gemini `503 UNAVAILABLE` and `429 RESOURCE_EXHAUSTED`
+    let gem_503 = consume_gemini_sse(
+        b"data: {\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"Try again later.\"}}\n",
+        &mut reply,
+        &mut calls,
+    )
+    .unwrap_err();
+    assert!(gem_503.to_string().contains("503") && gem_503.to_string().contains("UNAVAILABLE"), "{gem_503}");
+    assert!(is_transient_stream_error_message(&gem_503.to_string()), "{gem_503}");
+
+    let gem_429 = consume_gemini_sse(
+        b"data: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Quota exceeded.\"}}\n",
+        &mut reply,
+        &mut calls,
+    )
+    .unwrap_err();
+    assert!(is_transient_stream_error_message(&gem_429.to_string()), "{gem_429}");
+}

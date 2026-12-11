@@ -342,10 +342,18 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
     }
-    let written = opts
-        .open(&path)
-        .and_then(|mut f| f.write_all(text.as_bytes()));
-    let offloaded = if written.is_ok() {
+    let written = match opts.open(&path) {
+        Ok(mut f) => match f.write_all(text.as_bytes()) {
+            Ok(()) => true,
+            Err(_) => {
+                drop(f);
+                let _ = std::fs::remove_file(&path);
+                false
+            }
+        },
+        Err(_) => false,
+    };
+    let offloaded = if written {
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
         offloaded_output_registry()
             .lock()

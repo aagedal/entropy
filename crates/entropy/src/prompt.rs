@@ -115,6 +115,7 @@ pub fn load_subdirectory_instructions(
     chain.reverse();
 
     let mut sections = Vec::new();
+    let mut seen_files = std::collections::HashSet::new();
     for dir in chain {
         if !loaded_dirs.insert(dir.clone()) {
             continue;
@@ -124,7 +125,9 @@ pub fn load_subdirectory_instructions(
             let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
                 continue;
             };
-            if !canon_cand.starts_with(&canon_root) {
+            // Keep each subdirectory's instruction file contained within that directory so a
+            // symlink cannot escape upward/sideways (or duplicate the workspace root `AGENTS.md`).
+            if !canon_cand.starts_with(&dir) {
                 continue;
             }
             if !std::fs::metadata(&canon_cand).is_ok_and(|m| m.is_file()) {
@@ -135,7 +138,10 @@ pub fn load_subdirectory_instructions(
             if canon_cand == canon_target {
                 break;
             }
-            if let Some(raw) = read_contained_file(&canon_root, &canon_cand) {
+            if !seen_files.insert(canon_cand.clone()) {
+                break;
+            }
+            if let Some(raw) = read_contained_file(&dir, &canon_cand) {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
                     let rel = canon_cand
@@ -656,13 +662,24 @@ fn append_project_instructions(main: &Path, prompt: &mut String) {
     };
 
     let mut remaining = MAX_INSTRUCTIONS;
+    let mut seen_files = std::collections::HashSet::new();
     for dir in dirs {
         if remaining < 120 {
             break;
         }
         for name in INSTRUCTION_FILES {
             let candidate = dir.join(name);
-            if let Some(text) = read_contained_file(&containment_root, &candidate) {
+            let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
+                continue;
+            };
+            // Contain each directory's instruction file strictly within its own directory so an
+            // untrusted subdirectory symlink can never read files upward/sideways outside `dir`
+            // (e.g. sibling packages or `$HOME` secrets when an enclosing `.git` exists), and
+            // skip duplicate canonical targets.
+            if !canon_cand.starts_with(&dir) || !seen_files.insert(canon_cand.clone()) {
+                continue;
+            }
+            if let Some(text) = read_contained_file(&dir, &canon_cand) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     let clipped = clip(trimmed, remaining);
@@ -975,6 +992,43 @@ mod tests {
         assert!(
             load_subdirectory_instructions(&pkg, &nested.join("mod.rs"), &mut loaded).is_none(),
             "second lookup must be deduplicated"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_blocks_symlink_escape_and_duplicates_in_hierarchical_instructions() {
+        let base = std::env::temp_dir().join(format!("entropy-hier-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let pkg_a = repo.join("packages/a");
+        let pkg_b = repo.join("packages/b");
+        let sub = pkg_a.join("sub");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+
+        std::fs::write(repo.join("AGENTS.md"), "REPO_WIDE_RULE").unwrap();
+        std::fs::write(pkg_b.join("secret.txt"), "TOP_SECRET_CREDENTIAL").unwrap();
+        std::os::unix::fs::symlink(pkg_b.join("secret.txt"), pkg_a.join("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink(repo.join("AGENTS.md"), sub.join("AGENTS.md")).unwrap();
+        std::fs::write(sub.join("lib.rs"), "pub fn f() {}\n").unwrap();
+
+        // Package symlink escaping upward/sideways into sibling package must NOT be read.
+        let built = build(&PromptConfig::new("PkgA", pkg_a.clone()));
+        assert!(built.contains("REPO_WIDE_RULE"), "{built}");
+        assert!(
+            !built.contains("TOP_SECRET_CREDENTIAL"),
+            "symlinked AGENTS.md escaped package dir:\n{built}"
+        );
+
+        // Subdirectory symlink pointing upward to repo root AGENTS.md must NOT be re-injected.
+        let mut loaded = std::collections::HashSet::new();
+        assert!(
+            load_subdirectory_instructions(&pkg_a, &sub.join("lib.rs"), &mut loaded).is_none(),
+            "upward symlinked subdir AGENTS.md must be ignored"
         );
 
         let _ = std::fs::remove_dir_all(&base);
