@@ -353,6 +353,12 @@ impl AppState {
                     self.session_metrics.accumulate(&metrics);
                 }
             }
+            TuiEvent::SkillImportFinished { result } => {
+                if result.changed {
+                    self.refresh_skills();
+                }
+                self.push_notice(result.message, result.is_error);
+            }
             TuiEvent::LearnMemoryFinished { result } => match result {
                 Ok(res) => {
                     if res.added.is_empty() {

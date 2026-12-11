@@ -1,9 +1,20 @@
-//! Cross-harness configuration importer (`/import`) for migrating MCP servers from
-//! **Claude Code** (`~/.claude.json`, `.mcp.json`), **Codex CLI** (`~/.codex/config.toml`),
-//! **Pi** (`~/.pi/agent/mcp.json`, `.pi/mcp.json`), and **OpenCode** (`~/.config/opencode/opencode.json`,
-//! `opencode.json`) into Entropy's `config.toml`.
+//! Cross-harness configuration & skill importer (`/import`) for migrating MCP servers and
+//! skills from **Claude Code**, **Codex CLI**, **Pi**, **OpenCode**, **Agents**, **Gemini /
+//! Antigravity**, **Cursor**, local folders, and Git repositories into Entropy.
 //!
-//! Zero runtime or prompt-token overhead; operates strictly on local config files when invoked.
+//! Zero runtime or prompt-token overhead; operates strictly on local files (or an explicit git
+//! URL) when invoked.
+
+pub mod skills;
+
+pub use skills::{
+    ImportedSkill, ImportedSkillFormat, ImportedSkillOutcome, SKILL_IMPORT_USAGE,
+    SkillImportApplyResult, SkillImportOptions, SkillImportReport, SkillImportRunOutcome,
+    SkillImportSource, TempGitClone, adapt_skill_for_entropy, apply_skill_imports,
+    default_global_skill_dest, detect_adaptation_hints, discover_skill_imports,
+    discover_skill_imports_from_git, execute_skill_import, filter_skill_imports,
+    normalize_and_validate_git_url, parse_skill_import_args, project_skill_dest,
+};
 
 use std::collections::BTreeMap;
 use std::io::Read as _;

@@ -359,10 +359,10 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("detach", "", "Clear pending image attachments", false),
     ("tools", "", "Toggle expanded vs compact tool output (Ctrl+E)", false),
     ("mcp", "[auth <server>|reconnect]", "Inspect, OAuth-login, or reconnect MCP servers", false),
-    ("import", "[claude|codex|pi|opencode] [--apply]", "Import MCP servers from Claude Code, Codex, Pi, or OpenCode", false),
+    ("import", "[skills] [source] [--apply|--adapt]", "Import MCP servers or skills from other harnesses, local paths, or Git", false),
     ("config", "[save|project|show]", "Save defaults globally or pin provider/model to .entropy/config.toml", false),
     ("trust", "[status|revoke]", "Review, trust, or revoke sensitive .entropy/config.toml settings", false),
-    ("skills", "", "Browse discovered SKILL.md skills", false),
+    ("skills", "[import ...]", "Browse discovered SKILL.md skills or import from other harnesses", false),
     ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high", true),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
     ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
@@ -403,12 +403,28 @@ const THINK_OPTIONS: &[(&str, &str)] = &[
 ];
 
 const IMPORT_OPTIONS: &[(&str, &str)] = &[
-    ("all", "Scan Claude Code, Codex CLI, Pi, and OpenCode configs (dry run)"),
-    ("claude", "Scan Claude Code (~/.claude.json, .mcp.json)"),
-    ("codex", "Scan Codex CLI (~/.codex/config.toml)"),
-    ("pi", "Scan Pi (~/.pi/agent/mcp.json, .pi/mcp.json)"),
-    ("opencode", "Scan OpenCode (~/.config/opencode/opencode.json)"),
+    ("skills", "Scan skills from Claude, Codex, Pi, OpenCode, Agents, Gemini, Cursor, path, or Git (dry run)"),
+    ("all", "Scan Claude Code, Codex CLI, Pi, and OpenCode MCP configs (dry run)"),
+    ("claude", "Scan Claude Code MCP servers (~/.claude.json, .mcp.json)"),
+    ("codex", "Scan Codex CLI MCP servers (~/.codex/config.toml)"),
+    ("pi", "Scan Pi MCP servers (~/.pi/agent/mcp.json, .pi/mcp.json)"),
+    ("opencode", "Scan OpenCode MCP servers (~/.config/opencode/opencode.json)"),
     ("--apply", "Scan all harnesses and save discovered MCP servers to config.toml"),
+];
+
+const SKILL_IMPORT_OPTIONS: &[(&str, &str, bool)] = &[
+    ("all", "Scan all harnesses for skills (dry run)", false),
+    ("claude", "Scan Claude Code (~/.claude/skills, ~/.claude/commands)", false),
+    ("codex", "Scan Codex CLI (~/.codex/skills)", false),
+    ("pi", "Scan Pi (~/.pi/agent/skills)", false),
+    ("opencode", "Scan OpenCode (~/.config/opencode/skills, commands)", false),
+    ("agents", "Scan Agents standard (~/.agents/skills)", false),
+    ("gemini", "Scan Gemini / Antigravity (~/.gemini/antigravity/skills)", false),
+    ("cursor", "Scan Cursor (~/.cursor/skills, rules/*.mdc)", false),
+    ("--apply", "Copy discovered skills into ~/.config/entropy/skills/", false),
+    ("--adapt", "Adapt harness-specific skills for Entropy with the active model and save", false),
+    ("--project", "Scan & import workspace-local skills into .entropy/skills/", false),
+    ("--only", "Filter to specific skill slug(s) (e.g. --only deploy)", true),
 ];
 
 const REVIEW_OPTIONS: &[(&str, &str)] = &[
@@ -542,6 +558,31 @@ impl AppState {
                         .collect();
                 }
                 "import" => {
+                    if let Some(skill_sub) = arg_q
+                        .strip_prefix("skills ")
+                        .or_else(|| arg_q.strip_prefix("skill "))
+                    {
+                        let sub_q = skill_sub.trim_start();
+                        if sub_q.contains(' ') {
+                            return Vec::new();
+                        }
+                        return SKILL_IMPORT_OPTIONS
+                            .iter()
+                            .filter(|(opt, _, _)| sub_q.is_empty() || opt.contains(sub_q))
+                            .map(|(opt, desc, needs_more)| SlashSuggestion {
+                                insert: if *needs_more {
+                                    format!("/import skills {opt} ")
+                                } else {
+                                    format!("/import skills {opt}")
+                                },
+                                label: format!("/import skills {opt}"),
+                                arg_hint: if *needs_more { "<name>".into() } else { String::new() },
+                                description: (*desc).to_string(),
+                                badge: Some("Skill".into()),
+                                needs_more_input: *needs_more,
+                            })
+                            .collect();
+                    }
                     return IMPORT_OPTIONS
                         .iter()
                         .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
@@ -550,10 +591,49 @@ impl AppState {
                             label: format!("/import {opt}"),
                             arg_hint: String::new(),
                             description: (*desc).to_string(),
-                            badge: Some("Import".into()),
+                            badge: Some(if *opt == "skills" {
+                                "Skills".into()
+                            } else {
+                                "Import".into()
+                            }),
                             needs_more_input: false,
                         })
                         .collect();
+                }
+                "skills" => {
+                    if let Some(sub) = arg_q.strip_prefix("import ") {
+                        let sub_q = sub.trim_start();
+                        if sub_q.contains(' ') {
+                            return Vec::new();
+                        }
+                        return SKILL_IMPORT_OPTIONS
+                            .iter()
+                            .filter(|(opt, _, _)| sub_q.is_empty() || opt.contains(sub_q))
+                            .map(|(opt, desc, needs_more)| SlashSuggestion {
+                                insert: if *needs_more {
+                                    format!("/skills import {opt} ")
+                                } else {
+                                    format!("/skills import {opt}")
+                                },
+                                label: format!("/skills import {opt}"),
+                                arg_hint: if *needs_more { "<name>".into() } else { String::new() },
+                                description: (*desc).to_string(),
+                                badge: Some("Skill".into()),
+                                needs_more_input: *needs_more,
+                            })
+                            .collect();
+                    }
+                    if arg_q.is_empty() || "import".contains(&arg_q) {
+                        return vec![SlashSuggestion {
+                            insert: "/skills import ".into(),
+                            label: "/skills import".into(),
+                            arg_hint: "[source] [--apply|--adapt]".into(),
+                            description: "Import skills from Claude, Codex, Pi, OpenCode, Cursor, Gemini, path, or Git".into(),
+                            badge: Some("Import".into()),
+                            needs_more_input: true,
+                        }];
+                    }
+                    return Vec::new();
                 }
                 "think" | "effort" => {
                     return THINK_OPTIONS

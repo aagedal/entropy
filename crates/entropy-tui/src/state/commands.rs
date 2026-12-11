@@ -393,6 +393,15 @@ impl AppState {
                 CommandAction::None
             }
             "import" => {
+                // Support `/import skills ...` alongside MCP server import (`/import [claude|...]`).
+                let (first_tok, rest_after_first) = match rest.split_once(char::is_whitespace) {
+                    Some((a, b)) => (a.trim(), b.trim()),
+                    None => (rest.trim(), ""),
+                };
+                if matches!(first_tok.to_ascii_lowercase().as_str(), "skills" | "skill") {
+                    return self.handle_import_skills(rest_after_first);
+                }
+
                 let tokens: Vec<&str> = rest.split_whitespace().collect();
                 let mut source = ImportSource::All;
                 let mut apply = false;
@@ -411,7 +420,7 @@ impl AppState {
                                 source = parsed;
                             } else {
                                 self.push_notice(
-                                    format!("Unknown `/import` option `{tok}`. Usage: `/import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite]`."),
+                                    format!("Unknown `/import` option `{tok}`. Usage: `/import [claude|codex|pi|opencode] [--project] [--apply] [--overwrite]` or `/import skills ...`."),
                                     true,
                                 );
                                 return CommandAction::None;
@@ -1569,6 +1578,13 @@ impl AppState {
                 CommandAction::None
             }
             "skills" => {
+                let (sub, sub_rest) = match rest.split_once(char::is_whitespace) {
+                    Some((a, b)) => (a.trim(), b.trim()),
+                    None => (rest.trim(), ""),
+                };
+                if sub.eq_ignore_ascii_case("import") {
+                    return self.handle_import_skills(sub_rest);
+                }
                 self.open_skills_overlay();
                 CommandAction::None
             }
@@ -1587,5 +1603,48 @@ impl AppState {
                 }
             }
         }
+    }
+
+    fn handle_import_skills(&mut self, args: &str) -> CommandAction {
+        let opts = match entropy::parse_skill_import_args(args) {
+            Ok(o) => o,
+            Err(msg) => {
+                self.push_notice(msg, true);
+                return CommandAction::None;
+            }
+        };
+        if opts.include_project && self.workspace_trust.is_untrusted() {
+            self.push_notice(
+                "Refusing to import workspace-local skills while workspace trust is pending. Run `/trust` first, or omit `--project` to import into your user-global ~/.config/entropy/skills/.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        if let entropy::SkillImportSource::GitRepo(ref url) = opts.source
+            && let Err(err) = entropy::normalize_and_validate_git_url(url)
+        {
+            self.push_notice(format!("{err:#}"), true);
+            return CommandAction::None;
+        }
+        if opts.adapt && !self.connection.is_ready() {
+            self.push_notice(
+                "No model selected for `--adapt`. Run `/model` or `/provider` first, or use `--apply` for a deterministic import.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        if matches!(opts.source, entropy::SkillImportSource::GitRepo(_)) {
+            self.push_notice(
+                format!(
+                    "Cloning {} to scan skills{}…",
+                    opts.source.label(),
+                    if opts.adapt { " and adapt for Entropy" } else { "" }
+                ),
+                false,
+            );
+        } else if opts.adapt {
+            self.push_notice("Scanning and adapting skills for Entropy…", false);
+        }
+        CommandAction::ImportSkills { options: opts }
     }
 }

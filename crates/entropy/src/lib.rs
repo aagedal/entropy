@@ -76,8 +76,13 @@ pub use hooks::{
     is_lsp_post_edit_mode, resolve_post_edit_check, resolve_post_edit_check_with_trust,
 };
 pub use import::{
-    ImportApplyResult, ImportReport, ImportSource, ImportedMcpServer, apply_imports_to_config,
-    discover_imports,
+    ImportApplyResult, ImportReport, ImportSource, ImportedMcpServer, ImportedSkill,
+    ImportedSkillFormat, ImportedSkillOutcome, SKILL_IMPORT_USAGE, SkillImportApplyResult,
+    SkillImportOptions, SkillImportReport, SkillImportRunOutcome, SkillImportSource, TempGitClone,
+    adapt_skill_for_entropy, apply_imports_to_config, apply_skill_imports,
+    default_global_skill_dest, detect_adaptation_hints, discover_imports, discover_skill_imports,
+    discover_skill_imports_from_git, execute_skill_import, filter_skill_imports,
+    normalize_and_validate_git_url, parse_skill_import_args, project_skill_dest,
 };
 pub use lsp::{
     DEFAULT_LSP_DIAGNOSTIC_WAIT, DEFAULT_LSP_EDIT_TIMEOUT, DEFAULT_LSP_QUERY_TIMEOUT,
