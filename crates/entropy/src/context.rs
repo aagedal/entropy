@@ -530,23 +530,28 @@ pub fn active_messages(chat: &Chat) -> Vec<Value> {
     active_messages_for_wire(chat, WireProtocol::OpenAiCompletions)
 }
 
-/// Wire-aware variant of [`active_messages`] that preserves Anthropic/Gemini signed `thinking`
-/// blocks and replays DeepSeek/interleaved `reasoning_content` on assistant `tool_calls` within
-/// the active user turn while stripping reasoning from earlier completed turns.
-pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
-    let (start, summary_msg) = match &chat.compaction {
+fn build_compaction_summary_message(chat: &Chat) -> (usize, Option<Value>) {
+    match &chat.compaction {
         Some(Compaction {
             before_index,
             summary,
             read_files,
             modified_files,
             tasks,
+            pinned_user_prompt,
             ..
         }) => {
             let start = (*before_index).min(chat.messages.len());
-            let mut body = format!(
-                "[Conversation summary of earlier turns — continue from here]\n\n{summary}"
-            );
+            let mut body = String::from("[Conversation summary of earlier turns — continue from here]");
+            if let Some(pinned) = pinned_user_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && !summary.contains("<user_request>")
+            {
+                body.push_str("\n\n<user_request>\n");
+                body.push_str(pinned);
+                body.push_str("\n</user_request>");
+            }
+            body.push_str("\n\n");
+            body.push_str(summary);
             if !read_files.is_empty() && !summary.contains("<read_files>") {
                 body.push_str("\n\n<read_files>\n");
                 body.push_str(&read_files.join("\n"));
@@ -571,7 +576,14 @@ pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
             )
         }
         None => (0, None),
-    };
+    }
+}
+
+/// Wire-aware variant of [`active_messages`] that preserves Anthropic/Gemini signed `thinking`
+/// blocks and replays DeepSeek/interleaved `reasoning_content` on assistant `tool_calls` within
+/// the active user turn while stripping reasoning from earlier completed turns.
+pub fn active_messages_for_wire(chat: &Chat, wire: WireProtocol) -> Vec<Value> {
+    let (start, summary_msg) = build_compaction_summary_message(chat);
     let tail = &chat.messages[start..];
     // Find the latest real user prompt boundary so interleaved `reasoning_content` is replayed
     // only for assistant tool-call steps inside the active user turn.
@@ -1000,6 +1012,97 @@ pub fn extract_key_fact_lines(content: &str, max_chars: usize) -> Vec<String> {
     out
 }
 
+fn is_diagnostic_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "error:",
+        "error[",
+        "fatal:",
+        "failed",
+        "fail:",
+        "fail ",
+        "panic",
+        "panicked at",
+        "traceback",
+        "assertionerror",
+        "assertion failed",
+        "exception:",
+        "undefined reference",
+        "segmentation fault",
+        "timed out",
+        "command was stopped",
+    ];
+    if MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("(exit code ") {
+        return !rest.starts_with("0)");
+    }
+    false
+}
+
+/// Extracts high-signal error/failure lines and trailing summary lines from a `bash` or error
+/// tool output so Stage 1 pruning preserves what failed (compiler errors, failing test names,
+/// exit status) instead of only keeping the uninformative first line.
+fn extract_bash_or_error_tail(content: &str, max_chars: usize) -> Option<String> {
+    let lines: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+
+    let mut picked: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut push_line = |raw: &str| {
+        let clipped: String = raw.chars().take(110).collect();
+        let entry = clipped.trim_end().to_string();
+        if !entry.is_empty() && seen.insert(entry.clone()) {
+            picked.push(entry);
+        }
+    };
+
+    // Prioritize up to 3 diagnostic/error lines (scanning from the end first catches final failure
+    // summaries, then earlier compiler errors if room remains).
+    let mut diag_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| is_diagnostic_line(l).then_some(i))
+        .collect();
+    if diag_indices.len() > 3 {
+        let first = diag_indices[0];
+        let last_two = [
+            diag_indices[diag_indices.len() - 2],
+            diag_indices[diag_indices.len() - 1],
+        ];
+        diag_indices = vec![first, last_two[0], last_two[1]];
+    }
+    let had_diag = !diag_indices.is_empty();
+    for idx in diag_indices {
+        push_line(lines[idx]);
+    }
+
+    // Always include the trailing 1–2 non-empty lines (typically exit status / test summary).
+    let tail_take = if had_diag { 2 } else { 3 };
+    let tail_start = lines.len().saturating_sub(tail_take);
+    for &line in &lines[tail_start..] {
+        push_line(line);
+    }
+
+    let mut out = String::new();
+    for item in picked {
+        let sep = if out.is_empty() { "" } else { " | " };
+        if !out.is_empty() && out.len() + sep.len() + item.len() > max_chars {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&item);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn format_pruned_stub(meta: Option<&ToolCallMeta>, content: &str) -> String {
     let preview: String = content
         .lines()
@@ -1010,6 +1113,15 @@ fn format_pruned_stub(meta: Option<&ToolCallMeta>, content: &str) -> String {
         .collect();
     if let Some(m) = meta {
         if let Some(offload) = extract_offload_path(content) {
+            if m.bash_command.is_some()
+                && let Some(tail) = extract_bash_or_error_tail(content, 200)
+            {
+                return format!(
+                    "[Earlier tool output pruned: {} ({} chars; full output at {offload}). Tail/errors: {tail}. Re-run or `read` if needed.]",
+                    m.summary,
+                    content.len()
+                );
+            }
             return format!(
                 "[Earlier tool output pruned: {} ({} chars; full output at {offload}). Re-run or `read` if needed.]",
                 m.summary,
@@ -1026,6 +1138,17 @@ fn format_pruned_stub(meta: Option<&ToolCallMeta>, content: &str) -> String {
                     facts.join(" ; ")
                 );
             }
+        }
+        let looks_like_error = content.starts_with("Error:")
+            || content.lines().any(is_diagnostic_line);
+        if (m.bash_command.is_some() || looks_like_error)
+            && let Some(tail) = extract_bash_or_error_tail(content, 340)
+        {
+            return format!(
+                "[Earlier tool output pruned: {} ({} chars). Tail/errors: {tail}. Re-run if needed.]",
+                m.summary,
+                content.len(),
+            );
         }
         return format!(
             "[Earlier tool output pruned: {} ({} chars). First line: {:?}. Re-run if needed.]",
@@ -1735,6 +1858,12 @@ fn format_messages_for_compaction(messages: &[Value], per_msg_clip: usize) -> St
     out
 }
 
+/// Scales the compaction summary `max_tokens` output cap to the model's context window
+/// (`1,024` on tight `<= 48k` local windows, up to `2,048` on `>= 100k` windows).
+pub fn compaction_summary_max_tokens(context_window: u64) -> u32 {
+    (context_window / 48).clamp(1_024, 2_048) as u32
+}
+
 /// Builds the OpenAI chat-completions messages for summarizing `chat.messages[..plan.split_index]`,
 /// scaling transcript capacity to `context_window`, preserving split-turn user intent, and
 /// optionally incorporating user-provided focus instructions (`/compact <focus>`).
@@ -1744,6 +1873,22 @@ pub fn build_compaction_prompt_with_options(
     context_window: u64,
     focus_instructions: Option<&str>,
 ) -> Vec<Value> {
+    build_compaction_prompt_with_scale(chat, plan, context_window, focus_instructions, 100)
+}
+
+/// Progressive shrink-retry variant of [`build_compaction_prompt_with_options`] where `scale_pct`
+/// (`100`, `70`, `45`, …) scales both the overall transcript budget and per-message clip limits
+/// when a server rejects an earlier compaction prompt for exceeding its context window.
+pub fn build_compaction_prompt_with_scale(
+    chat: &Chat,
+    plan: &CompactionPlan,
+    context_window: u64,
+    focus_instructions: Option<&str>,
+    scale_pct: usize,
+) -> Vec<Value> {
+    let scale = scale_pct.clamp(20, 100);
+    let msg_clip = (1_200 * scale / 100).max(240);
+    let user_clip = (3_000 * scale / 100).max(600);
     let split_end = plan.split_index.min(chat.messages.len());
     let start = chat
         .compaction
@@ -1767,7 +1912,7 @@ pub fn build_compaction_prompt_with_options(
             transcript.push_str("## Earlier conversation history\n");
             transcript.push_str(&format_messages_for_compaction(
                 &chat.messages[start..turn_user],
-                1_200,
+                msg_clip,
             ));
             transcript.push('\n');
         }
@@ -1775,12 +1920,12 @@ pub fn build_compaction_prompt_with_options(
         // Preserve the originating user prompt generously so smaller models stay anchored.
         transcript.push_str(&format_messages_for_compaction(
             &chat.messages[turn_user..=turn_user],
-            3_000,
+            user_clip,
         ));
         if turn_user + 1 < split_end {
             transcript.push_str(&format_messages_for_compaction(
                 &chat.messages[turn_user + 1..split_end],
-                1_200,
+                msg_clip,
             ));
         }
     } else {
@@ -1789,7 +1934,7 @@ pub fn build_compaction_prompt_with_options(
         }
         transcript.push_str(&format_messages_for_compaction(
             &chat.messages[start..split_end],
-            1_200,
+            msg_clip,
         ));
     }
 
@@ -1800,8 +1945,9 @@ pub fn build_compaction_prompt_with_options(
     }
 
     // Scale compaction transcript budget to the model's context window (leaving room for system + output).
-    let char_cap = ((context_window as usize).saturating_sub(1_500).saturating_mul(2))
+    let base_char_cap = ((context_window as usize).saturating_sub(1_500).saturating_mul(2))
         .clamp(3_000, 96_000);
+    let char_cap = (base_char_cap * scale / 100).max(1_500);
     let split_turn_clause = if plan.is_split_turn {
         "\n- Current in-progress turn: exact user request and work already completed before this cut"
     } else {
@@ -1827,6 +1973,70 @@ pub fn build_compaction_prompt_with_options(
             "content": crate::tools::clip(&transcript, char_cap)
         }),
     ]
+}
+
+/// Builds a KV/prompt-cache-reusing compaction message list consisting of the exact active prefix
+/// already sent to the model up to `plan.split_index` (with existing `chat.prune_state` stubs
+/// re-applied) plus a trailing `role: "user"` summarization directive.
+///
+/// Sending this with the conversation's existing `system_prompt` and `tools` (and `tool_choice: none`)
+/// lets Anthropic, OpenAI, Gemini, and local `llama-server` reuse ~90%+ of the warm prefix cache
+/// instead of cold-prefilling a separate flattened transcript.
+pub fn build_cached_compaction_messages(
+    chat: &Chat,
+    plan: &CompactionPlan,
+    wire: WireProtocol,
+    budget: &ContextBudget,
+    focus_instructions: Option<&str>,
+) -> Vec<Value> {
+    let split_end = plan.split_index.min(chat.messages.len());
+    let (start, summary_msg) = build_compaction_summary_message(chat);
+    let start = start.min(split_end);
+    let tail = &chat.messages[start..];
+    let last_user_pos = tail
+        .iter()
+        .rposition(|m| m["role"].as_str() == Some("user"));
+    let has_summary = summary_msg.is_some();
+    let prefix_slice = &chat.messages[start..split_end];
+    let mut prefix = Vec::with_capacity(prefix_slice.len() + usize::from(has_summary) + 1);
+    if let Some(msg) = summary_msg {
+        prefix.push(msg);
+    }
+    for (idx, m) in prefix_slice.iter().enumerate() {
+        let in_active_turn = match last_user_pos {
+            Some(u) => idx > u,
+            None => has_summary,
+        };
+        prefix.push(for_model_with_wire_options(m, wire, in_active_turn));
+    }
+    // Re-apply already-pruned stubs deterministically so the prefix stays byte-for-byte identical
+    // to what the server cached on the previous step.
+    reapply_existing_pruning_stubs(&mut prefix, budget, &chat.prune_state);
+    repair_dangling_wire_tool_calls(&mut prefix);
+
+    let split_turn_clause = if plan.is_split_turn {
+        "\n- Current in-progress turn: exact user request and work already completed so far"
+    } else {
+        ""
+    };
+    let mut instruction = format!(
+        "[Context compaction request — do NOT call any tools]\n\
+         Summarize our conversation above tightly so you can continue seamlessly from this point. \
+         Keep ONLY high-signal facts in short bullet points:\n\
+         - Goal & user constraints\n\
+         - Key findings (exact file paths, symbols, exact numeric constants/values, errors)\n\
+         - Changes already made\n\
+         - Remaining work / next steps{split_turn_clause}\n\
+         Be concise (under 400 words). Do not invent facts. Read/modified file paths are tracked separately."
+    );
+    if let Some(focus) = focus_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        instruction.push_str(&format!("\n\nPrioritize preserving: {focus}"));
+    }
+    prefix.push(json!({
+        "role": "user",
+        "content": instruction
+    }));
+    prefix
 }
 
 /// Builds the OpenAI chat-completions messages for summarizing `chat.messages[..split_index]`.
@@ -2892,5 +3102,109 @@ pub const ETA_VALUE: usize = 7007;
         assert!(sup.contains(&1), "earlier narrower ./src/lib.rs read should be superseded: {sup:?}");
         assert!(sup.contains(&2), "earlier repeated cargo test should be superseded: {sup:?}");
         assert!(!sup.contains(&4) && !sup.contains(&5));
+    }
+
+    #[test]
+    fn compaction_pins_original_user_prompt_scales_budget_and_builds_cached_prefix() {
+        let mut chat = Chat::new("p1");
+        let original_goal = "Implement WAL compaction WITHOUT breaking public API signatures.";
+        chat.messages = vec![
+            json!({"role": "user", "content": original_goal}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"src/wal.rs"}"#}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "pub fn open() {}\n".repeat(120)}),
+            json!({"role": "user", "content": "Your previous response was cut off at the token limit. Continue concisely."}),
+            json!({"role": "assistant", "content": "Working on WAL."}),
+            json!({"role": "assistant", "content": "Almost done."}),
+        ];
+        // Mid-turn split at index 4 should pin the genuine original user request (skipping the synthetic nudge).
+        chat.set_compaction(4, "WAL inspected; edits pending.".into());
+        let active = active_messages(&chat);
+        let summary_text = active[0]["content"].as_str().unwrap();
+        assert!(summary_text.contains("<user_request>"), "{summary_text}");
+        assert!(summary_text.contains(original_goal), "{summary_text}");
+        assert!(!summary_text.contains("cut off at the token limit"), "{summary_text}");
+
+        // Window-scaled summary max_tokens.
+        assert_eq!(compaction_summary_max_tokens(16_384), 1_024);
+        assert!(compaction_summary_max_tokens(65_536) > 1_024);
+        assert_eq!(compaction_summary_max_tokens(200_000), 2_048);
+
+        // Progressive shrink-retry shrinks transcript strictly.
+        let mut chat2 = Chat::new("p2");
+        chat2.messages = vec![
+            json!({"role": "user", "content": "Fix everything"}),
+            json!({"role": "assistant", "content": "x".repeat(4_000)}),
+            json!({"role": "assistant", "content": "y".repeat(4_000)}),
+            json!({"role": "user", "content": "next"}),
+        ];
+        let plan = CompactionPlan {
+            split_index: 3,
+            is_split_turn: false,
+            turn_user_index: None,
+            read_files: Vec::new(),
+            modified_files: Vec::new(),
+        };
+        let p100 = build_compaction_prompt_with_scale(&chat2, &plan, 16_384, None, 100);
+        let p70 = build_compaction_prompt_with_scale(&chat2, &plan, 16_384, None, 70);
+        let p45 = build_compaction_prompt_with_scale(&chat2, &plan, 16_384, None, 45);
+        assert!(p70[1]["content"].as_str().unwrap().len() < p100[1]["content"].as_str().unwrap().len());
+        assert!(p45[1]["content"].as_str().unwrap().len() < p70[1]["content"].as_str().unwrap().len());
+
+        // Cached compaction messages reuse the exact prefix up to split_index + trailing directive.
+        let budget = ContextBudget::for_window(65_536);
+        let cached = build_cached_compaction_messages(
+            &chat2,
+            &plan,
+            WireProtocol::OpenAiCompletions,
+            &budget,
+            Some("preserve API constraints"),
+        );
+        assert_eq!(cached.len(), 4); // 3 prefix messages + 1 trailing compaction instruction
+        assert_eq!(cached[0]["content"], "Fix everything");
+        let last = cached.last().unwrap()["content"].as_str().unwrap();
+        assert!(last.contains("Context compaction request") && last.contains("preserve API constraints"));
+    }
+
+    #[test]
+    fn pruned_bash_and_error_stubs_preserve_diagnostics_and_exit_tail() {
+        let mut bash_out = "Compiling app v0.1.0\n".to_string();
+        for i in 0..80 {
+            bash_out.push_str(&format!("   Compiling dep_{i} v0.1.0\n"));
+        }
+        bash_out.push_str("error[E0308]: mismatched types in src/wal.rs:42\n");
+        bash_out.push_str("test result: FAILED. 12 passed; 1 failed\n");
+        bash_out.push_str("(exit code 101)\n");
+
+        let meta = ToolCallMeta {
+            summary: "bash \"cargo test\"".into(),
+            file_path: None,
+            is_read: false,
+            read_range: None,
+            is_write: false,
+            bash_command: Some("cargo test".into()),
+        };
+        let stub = format_pruned_stub(Some(&meta), &bash_out);
+        assert!(stub.contains("Tail/errors:"), "{stub}");
+        assert!(stub.contains("error[E0308]: mismatched types"), "{stub}");
+        assert!(stub.contains("exit code 101"), "{stub}");
+        assert!(stub.len() < bash_out.len() / 2, "stub too large: {}", stub.len());
+
+        // Non-bash Error output also retains its diagnostic tail rather than only line 1.
+        let err_out = format!(
+            "Error: patch rejected\n{}\nfailed assertion: expected 42 got 0\n",
+            "context line\n".repeat(80)
+        );
+        let edit_meta = ToolCallMeta {
+            summary: "edit src/wal.rs".into(),
+            file_path: Some("src/wal.rs".into()),
+            is_read: false,
+            read_range: None,
+            is_write: true,
+            bash_command: None,
+        };
+        let err_stub = format_pruned_stub(Some(&edit_meta), &err_out);
+        assert!(err_stub.contains("Tail/errors:") && err_stub.contains("failed assertion"), "{err_stub}");
     }
 }

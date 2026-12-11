@@ -81,6 +81,10 @@ pub struct Compaction {
     /// byte-for-byte immutable across subsequent task updates (preserving prompt/KV caches).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<TaskItem>,
+    /// Verbatim (bounded) originating user request pinned across compactions so core constraints
+    /// never drift or vanish in lossy summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_user_prompt: Option<String>,
 }
 
 /// Status of one item in a session's shared task checklist.
@@ -703,6 +707,13 @@ impl Chat {
         modified_files: Vec<String>,
     ) {
         let clamped = before_index.min(self.messages.len());
+        let pinned_user_prompt = extract_pinned_user_prompt(
+            &self.messages,
+            clamped,
+            self.compaction
+                .as_ref()
+                .and_then(|c| c.pinned_user_prompt.as_deref()),
+        );
         self.compaction = Some(Compaction {
             before_index: clamped,
             summary,
@@ -710,6 +721,7 @@ impl Chat {
             read_files,
             modified_files,
             tasks: self.tasks.clone(),
+            pinned_user_prompt,
         });
         // Preserve already-pruned call IDs still present in the retained tail so compaction never
         // un-prunes large tool outputs; reset cleanly when no pruned calls remain in the tail.
@@ -1020,6 +1032,69 @@ pub fn project_id_for_path(path: &Path) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("p{hash:016x}")
+}
+
+/// Maximum characters preserved verbatim for a pinned originating user prompt across compactions.
+const MAX_PINNED_USER_PROMPT_CHARS: usize = 1_500;
+
+fn is_synthetic_harness_user_message(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with("Your previous response ")
+        || trimmed.starts_with("Your previous message wrote a tool call")
+        || trimmed.starts_with("You stated your next action without invoking a tool")
+        || trimmed.starts_with("[Previous reasoning ended here")
+        || trimmed.starts_with("A project `stop` verification hook failed")
+}
+
+/// Extracts the verbatim (bounded) originating user prompt to pin across compactions:
+/// - For a mid-turn split (`messages[clamped]` is not `user`), pins the most recent genuine user
+///   prompt before `clamped` so the active task's exact constraints stay anchored.
+/// - For a clean turn boundary, pins the first genuine user prompt before `clamped` (falling back
+///   to any previously pinned prompt).
+fn extract_pinned_user_prompt(
+    messages: &[Value],
+    clamped: usize,
+    previous_pinned: Option<&str>,
+) -> Option<String> {
+    let end = clamped.min(messages.len());
+    let is_split_turn = end < messages.len() && messages[end]["role"].as_str() != Some("user");
+    let extract_text = |msg: &Value| -> Option<String> {
+        if msg["role"].as_str() != Some("user") {
+            return None;
+        }
+        let text = match &msg["content"] {
+            Value::String(s) => s.trim().to_string(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter(|p| {
+                    !p.get("entropy_meta").and_then(Value::as_bool).unwrap_or(false)
+                        && !p.get("superviser_meta").and_then(Value::as_bool).unwrap_or(false)
+                        && matches!(p.get("type").and_then(Value::as_str), Some("text" | "input_text"))
+                })
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        if text.is_empty() || is_synthetic_harness_user_message(&text) {
+            return None;
+        }
+        Some(crate::tools::clip(&text, MAX_PINNED_USER_PROMPT_CHARS))
+    };
+
+    let found = if is_split_turn {
+        messages[..end].iter().rev().find_map(extract_text)
+    } else {
+        messages[..end].iter().find_map(extract_text)
+    };
+    found.or_else(|| {
+        previous_pinned
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::tools::clip(s, MAX_PINNED_USER_PROMPT_CHARS))
+    })
 }
 
 /// Extracts the human-readable title seed from a user message's `content` (string or multimodal array).
@@ -1377,6 +1452,7 @@ mod tests {
             read_files: Vec::new(),
             modified_files: Vec::new(),
             tasks: Vec::new(),
+            pinned_user_prompt: None,
         });
         store.save(&mut c3).unwrap();
 

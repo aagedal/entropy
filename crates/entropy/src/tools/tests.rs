@@ -2468,3 +2468,66 @@ async fn grep_caps_default_page_at_60_and_bash_offload_biases_toward_tail() {
 
     std::fs::remove_dir_all(root).ok();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_process_streaming_timeout_preserves_partial_output() {
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", "echo 'running test_hung_case'; sleep 5"]);
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+    let err = super::process::run_process_streaming(
+        cmd,
+        std::time::Duration::from_millis(300),
+        cancel,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("the command was stopped after"), "{err}");
+    assert!(err.contains("Partial output before timeout:"), "{err}");
+    assert!(err.contains("running test_hung_case"), "{err}");
+}
+
+#[tokio::test]
+async fn workspace_lazily_injects_subdirectory_agents_md_once_and_resets_after_clear() {
+    let (root, ws) = workspace("lazy-subdir-agents");
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join("packages/ui/src")).unwrap();
+    std::fs::write(
+        app.join("packages/ui/AGENTS.md"),
+        "Use strict TypeScript checks in packages/ui.",
+    )
+    .unwrap();
+    std::fs::write(app.join("packages/ui/src/btn.ts"), "export const Btn = 1;\n").unwrap();
+    std::fs::write(app.join("packages/ui/src/card.ts"), "export const Card = 2;\n").unwrap();
+
+    // First read into packages/ui/src injects packages/ui/AGENTS.md.
+    let first = run(&ws, "read", json!({"path": "packages/ui/src/btn.ts"})).await;
+    assert!(
+        first.contains("[Directory instructions (packages/ui/AGENTS.md):]")
+            && first.contains("Use strict TypeScript checks"),
+        "{first}"
+    );
+
+    // Second read in the same subdirectory does not duplicate the instructions.
+    let second = run(&ws, "read", json!({"path": "packages/ui/src/card.ts"})).await;
+    assert!(
+        !second.contains("[Directory instructions (packages/ui/AGENTS.md):]"),
+        "should inject once per session:\n{second}"
+    );
+
+    // Reading the instruction file directly after clearing cache does not duplicate its own body.
+    ws.clear_loaded_instructions();
+    let direct = run(&ws, "read", json!({"path": "packages/ui/AGENTS.md", "force": true})).await;
+    assert!(!direct.contains("[Directory instructions"), "{direct}");
+
+    // Clearing loaded instructions again re-enables lazy injection (e.g. after Stage 2 compaction).
+    ws.clear_loaded_instructions();
+    let after_compact = run(&ws, "read", json!({"path": "packages/ui/src/btn.ts", "force": true})).await;
+    assert!(
+        after_compact.contains("[Directory instructions (packages/ui/AGENTS.md):]"),
+        "{after_compact}"
+    );
+
+    std::fs::remove_dir_all(root).ok();
+}

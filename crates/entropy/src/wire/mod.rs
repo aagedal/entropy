@@ -742,6 +742,164 @@ pub async fn complete_text(
     Ok(extract_text_response(wire, &payload))
 }
 
+/// Builds a non-streaming text completion payload that preserves the conversation's exact
+/// `system_prompt`, `tools`, and message prefix (with tool calling disabled via `tool_choice: none`)
+/// so prompt-caching cloud APIs and local `llama-server` KV caches hit on the warm prefix during
+/// compaction.
+pub fn build_cached_prefix_text_request(
+    endpoint: &ModelEndpoint,
+    wire: WireProtocol,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_tokens: u32,
+    cache_hint: Option<&CacheHint>,
+) -> Value {
+    let lower_model = endpoint.model.to_ascii_lowercase();
+    let is_openai_reasoning = lower_model.starts_with("gpt-5")
+        || lower_model.starts_with("o1")
+        || lower_model.starts_with("o3")
+        || lower_model.starts_with("o4");
+    match wire {
+        WireProtocol::OpenAiCompletions => {
+            let mut body = build_stream_request_for_window_with_summary(
+                wire,
+                &endpoint.model,
+                system_prompt,
+                messages,
+                tools,
+                ReasoningEffort::Auto,
+                ReasoningSummary::Auto,
+                None,
+            );
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("stream".into(), json!(false));
+                obj.remove("stream_options");
+                if is_openai_reasoning {
+                    obj.insert("max_completion_tokens".into(), json!(max_tokens.saturating_add(1_024)));
+                } else {
+                    obj.insert("max_tokens".into(), json!(max_tokens));
+                }
+                if !tools.is_empty() {
+                    obj.insert("tool_choice".into(), json!("none"));
+                }
+            }
+            apply_cache_hints(&mut body, endpoint, wire, cache_hint);
+            if is_local_url(&endpoint.completions_url) {
+                body["reasoning_effort"] = json!("none");
+                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            }
+            body
+        }
+        WireProtocol::AnthropicMessages => {
+            let mut body = build_anthropic_request(
+                &endpoint.model,
+                system_prompt,
+                messages,
+                tools,
+                false,
+                max_tokens,
+            );
+            if !tools.is_empty() {
+                body["tool_choice"] = json!({ "type": "none" });
+            }
+            body
+        }
+        WireProtocol::OpenAiResponses => {
+            let effective_max = if is_openai_reasoning {
+                max_tokens.saturating_add(1_024)
+            } else {
+                max_tokens
+            };
+            let mut body = build_responses_request(
+                &endpoint.model,
+                system_prompt,
+                messages,
+                tools,
+                false,
+                Some(effective_max),
+            );
+            if is_openai_reasoning {
+                body["reasoning"] = json!({ "effort": "low" });
+            }
+            if !tools.is_empty() {
+                body["tool_choice"] = json!("none");
+            }
+            apply_cache_hints(&mut body, endpoint, wire, cache_hint);
+            body
+        }
+        WireProtocol::GoogleGenAi => {
+            let effective_max = if lower_model.contains("2.5") || lower_model.contains("gemini-3") {
+                max_tokens.saturating_add(1_024)
+            } else {
+                max_tokens
+            };
+            let mut body = build_gemini_request_with_effort(
+                system_prompt,
+                messages,
+                tools,
+                Some(effective_max),
+                None,
+                ReasoningEffort::Auto,
+            );
+            if !tools.is_empty() {
+                body["toolConfig"] = json!({
+                    "functionCallingConfig": { "mode": "NONE" }
+                });
+            }
+            body
+        }
+    }
+}
+
+/// Executes a non-streaming text completion reusing an existing conversation's warm KV/prompt cache
+/// prefix (`system_prompt + tools + messages`, with tool calling disabled).
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_cached_prefix_text(
+    client: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    max_tokens: u32,
+    cache_hint: Option<&CacheHint>,
+) -> anyhow::Result<String> {
+    let wire = endpoint.wire_protocol();
+    let body = build_cached_prefix_text_request(
+        endpoint,
+        wire,
+        system_prompt,
+        messages,
+        tools,
+        max_tokens,
+        cache_hint,
+    );
+    let opts = StreamOptions {
+        idle_timeout: endpoint
+            .stream_idle_timeout_secs
+            .map(Duration::from_secs)
+            .unwrap_or_else(|| {
+                crate::models::default_stream_idle_timeout(
+                    &endpoint.completions_url,
+                    &endpoint.model,
+                )
+            }),
+        ..StreamOptions::default()
+    };
+    let response =
+        send_request_with_retry(client, endpoint, wire, &body, false, opts, None).await?;
+    let payload: Value = tokio::time::timeout(opts.idle_timeout, response.json())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "timed out reading completion response after {}s",
+                opts.idle_timeout.as_secs().max(1)
+            )
+        })?
+        .context("invalid JSON response from model")?;
+    Ok(extract_text_response(wire, &payload))
+}
+
 fn is_transient_status(status: reqwest::StatusCode) -> bool {
     matches!(
         status.as_u16(),
