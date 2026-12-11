@@ -2860,3 +2860,159 @@ fn turn_config_tool_definitions_gates_tasks_to_interactive_build_mode() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn doom_loop_guard_catches_per_file_edit_failure_streaks_and_repeated_error_signatures() {
+    // 1. Varying `edit` args failing 3x on the same file (even with `read` in between) triggers nudge,
+    //    and a successful edit resets the streak.
+    let mut guard = DoomLoopGuard::default();
+    assert!(guard.record("edit", r#"{"path":"./src/a.rs","old_string":"v1"}"#, "Error: not found").is_none());
+    assert!(guard.record("read", r#"{"path":"src/a.rs"}"#, "fn main() {}").is_none());
+    assert!(guard.record("edit", r#"{"path":"src/a.rs","old_string":"v2"}"#, "Error: ambiguous").is_none());
+    let edit_nudge = guard
+        .record("edit", r#"{"path":"src/a.rs","old_string":"v3"}"#, "Error: not found")
+        .expect("expected per-file edit failure streak nudge");
+    assert!(edit_nudge.contains("failed 3× on `src/a.rs`"), "{edit_nudge}");
+    // Success clears the streak for src/a.rs.
+    assert!(guard.record("edit", r#"{"path":"src/a.rs","old_string":"v4"}"#, "Updated src/a.rs").is_none());
+    assert!(guard.record("edit", r#"{"path":"src/a.rs","old_string":"v5"}"#, "Error: not found").is_none());
+
+    // 2. Repeated normalized `bash` error signature across edits and shifting line numbers triggers nudge.
+    let mut bash_guard = DoomLoopGuard::default();
+    assert!(
+        bash_guard
+            .record(
+                "bash",
+                r#"{"command":"cargo test"}"#,
+                "error[E0308]: mismatched types at src/wal.rs:42:10\n(exit code 101)"
+            )
+            .is_none()
+    );
+    assert!(bash_guard.record("edit", r#"{"path":"src/wal.rs"}"#, "Updated src/wal.rs").is_none());
+    assert!(
+        bash_guard
+            .record(
+                "bash",
+                r#"{"command":"cargo test --lib"}"#,
+                "error[E0308]: mismatched types at src/wal.rs:58:14\n(exit code 101)"
+            )
+            .is_none()
+    );
+    assert!(bash_guard.record("edit", r#"{"path":"src/wal.rs"}"#, "Updated src/wal.rs").is_none());
+    let bash_nudge = bash_guard
+        .record(
+            "bash",
+            r#"{"command":"cargo test wal"}"#,
+            "error[E0308]: mismatched types at src/wal.rs:61:5\n(exit code 101)",
+        )
+        .expect("expected repeated bash error signature nudge");
+    assert!(bash_nudge.contains("same error 3× in a row"), "{bash_nudge}");
+
+    // Passing `bash` run resets the streak cleanly.
+    assert!(bash_guard.record("bash", r#"{"command":"cargo test"}"#, "ok\n(exit code 0)").is_none());
+    assert!(
+        bash_guard
+            .record(
+                "bash",
+                r#"{"command":"cargo test"}"#,
+                "error[E0308]: mismatched types at src/wal.rs:61:5\n(exit code 101)"
+            )
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn compaction_retries_with_shrunk_transcript_on_context_overflow() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_lengths = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let seen_clone = Arc::clone(&seen_lengths);
+
+    let server = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&buf[..pos]);
+                    let content_len: usize = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                        })
+                        .unwrap_or(0);
+                    let body_start = pos + 4;
+                    while buf.len() < body_start + content_len {
+                        let m = sock.read(&mut tmp).await.unwrap();
+                        if m == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..m]);
+                    }
+                    let body: Value = serde_json::from_slice(&buf[body_start..body_start + content_len]).unwrap();
+                    let user_len = body["messages"][1]["content"].as_str().unwrap_or("").len();
+                    seen_clone.lock().unwrap().push(user_len);
+                    break;
+                }
+            }
+            if attempt == 0 {
+                let err_body = r#"{"error":{"message":"prompt exceeds maximum context length"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            } else {
+                let ok_body = r#"{"choices":[{"message":{"content":"- Goal: fix WAL\n- Next: run tests"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok_body.len(),
+                    ok_body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("entropy-compact-shrink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages = vec![
+        json!({"role": "user", "content": "Fix WAL corruption bug"}),
+        json!({"role": "assistant", "content": "a".repeat(2_000)}),
+        json!({"role": "assistant", "content": "b".repeat(2_000)}),
+        json!({"role": "user", "content": "continue"}),
+        json!({"role": "assistant", "content": "ok"}),
+    ];
+
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "local-model",
+        16_384,
+    );
+    let summary = super::compact_chat(&store, &ep, &mut chat, 2)
+        .await
+        .unwrap()
+        .expect("compaction should succeed on shrink retry");
+    assert!(summary.contains("Fix WAL") || summary.contains("fix WAL"), "{summary}");
+    let lens = seen_lengths.lock().unwrap().clone();
+    assert_eq!(lens.len(), 2);
+    assert!(lens[1] < lens[0], "second attempt should send shrunk prompt: {lens:?}");
+
+    server.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

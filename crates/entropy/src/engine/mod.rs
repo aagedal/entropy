@@ -33,7 +33,7 @@ use crate::models::{ReasoningEffort, ReasoningSummary};
 use crate::tools::{Kind, ToolProvider, Workspace, kind};
 
 /// Model replies in one turn before the agent pauses and hands back to the user.
-pub const MAX_STEPS: usize = 60;
+pub const MAX_STEPS: usize = 100;
 /// How often streamed reply deltas are flushed to the UI.
 pub(super) const DELTA_EVERY: Duration = Duration::from_millis(50);
 
@@ -523,15 +523,25 @@ impl TurnConfig {
     }
 }
 
-/// Detects doom loops when the model repeats the exact same `(tool, args)` 3× in a row
-/// OR gets stuck in a 2- or 3-step ping-pong cycle (`A → B → A → B → A → B` or `A → B → C` × 3)
-/// and injects a concise corrective nudge.
+/// Detects doom loops when the model:
+/// 1. Repeats the exact same `(tool, args)` 3× in a row;
+/// 2. Gets stuck in a 2- or 3-step ping-pong cycle (`A → B → A → B → A → B` or `A → B → C` × 3);
+/// 3. Fails `edit` 3× on the same file without succeeding (even with varying `old_string`/`new_string`);
+/// 4. Hits the same normalized error signature 3× across `bash` runs (even with edits/varying flags
+///    in between) or consecutively on the same tool.
+///
+/// Injects a concise corrective nudge when triggered.
 #[derive(Debug, Default, Clone)]
 pub struct DoomLoopGuard {
     last_signature: Option<(String, String)>,
     streak: usize,
     recent: std::collections::VecDeque<(String, String)>,
     cycle_cooldown: usize,
+    edit_fail_streaks: std::collections::HashMap<String, usize>,
+    last_bash_error_sig: Option<String>,
+    bash_error_streak: usize,
+    last_consec_error: Option<(String, String)>,
+    consec_error_streak: usize,
 }
 
 impl DoomLoopGuard {
@@ -554,6 +564,69 @@ impl DoomLoopGuard {
         }
         self.cycle_cooldown = self.cycle_cooldown.saturating_sub(1);
 
+        // Track per-file `edit` failure streaks (cleared on any successful `edit`/`write` to that path).
+        let mut edit_fail_hit: Option<(String, usize)> = None;
+        if matches!(tool, "edit" | "write")
+            && let Some(path) = extract_normalized_path(raw_args)
+        {
+            if tool == "edit" && result.starts_with("Error:") {
+                let count = self.edit_fail_streaks.entry(path.clone()).or_insert(0);
+                *count += 1;
+                if *count >= Self::THRESHOLD && (*count).is_multiple_of(Self::THRESHOLD) {
+                    edit_fail_hit = Some((path, *count));
+                }
+            } else if !result.starts_with("Error:") {
+                self.edit_fail_streaks.remove(&path);
+            }
+        }
+
+        // Track repeated normalized `bash` error signatures across edit/test cycles.
+        let mut bash_err_hit: Option<(String, usize)> = None;
+        if tool == "bash" {
+            if let Some(err_sig) = extract_normalized_error_signature(tool, result) {
+                if self.last_bash_error_sig.as_deref() == Some(err_sig.as_str()) {
+                    self.bash_error_streak += 1;
+                } else {
+                    self.last_bash_error_sig = Some(err_sig.clone());
+                    self.bash_error_streak = 1;
+                }
+                if self.bash_error_streak >= Self::THRESHOLD
+                    && self.bash_error_streak.is_multiple_of(Self::THRESHOLD)
+                {
+                    bash_err_hit = Some((err_sig, self.bash_error_streak));
+                }
+            } else {
+                self.last_bash_error_sig = None;
+                self.bash_error_streak = 0;
+            }
+        }
+
+        // Track consecutive identical normalized errors from the same non-`bash` tool with varying args.
+        let mut consec_err_hit: Option<(String, usize)> = None;
+        if tool != "bash" {
+            if let Some(err_sig) = extract_normalized_error_signature(tool, result) {
+                let key = (tool.to_string(), err_sig.clone());
+                if self.last_consec_error.as_ref() == Some(&key) {
+                    self.consec_error_streak += 1;
+                } else {
+                    self.last_consec_error = Some(key);
+                    self.consec_error_streak = 1;
+                }
+                if self.consec_error_streak >= Self::THRESHOLD
+                    && self.consec_error_streak.is_multiple_of(Self::THRESHOLD)
+                {
+                    consec_err_hit = Some((err_sig, self.consec_error_streak));
+                }
+            } else {
+                self.last_consec_error = None;
+                self.consec_error_streak = 0;
+            }
+        } else {
+            self.last_consec_error = None;
+            self.consec_error_streak = 0;
+        }
+
+        // 1. Exact identical `(tool, args)` repeat.
         if self.streak >= Self::THRESHOLD && self.streak.is_multiple_of(Self::THRESHOLD) {
             let failed = result.starts_with("Error:");
             let kind_note = if failed { "failed" } else { "repeated identically" };
@@ -563,6 +636,7 @@ impl DoomLoopGuard {
             ));
         }
 
+        // 2. 2- or 3-step ping-pong cycle with identical arguments.
         if self.cycle_cooldown == 0 {
             for period in [2usize, 3usize] {
                 let needed = period * Self::THRESHOLD;
@@ -590,6 +664,25 @@ impl DoomLoopGuard {
                 }
             }
         }
+
+        // 3. Per-file `edit` failure streak (varying `old_string`/`new_string`).
+        if let Some((path, count)) = edit_fail_hit {
+            return Some(format!(
+                "[Harness notice: `edit` failed {count}× on `{path}` without succeeding. Re-read the target region of `{path}` with `read` (use `force: true` if needed) to verify exact lines/indentation, or use `write` for a larger rewrite.]"
+            ));
+        }
+
+        // 4. Repeated normalized error signature from `bash` (across edits/flags) or consecutive same-tool failures.
+        if let Some((err_sig, count)) = bash_err_hit {
+            return Some(format!(
+                "[Harness notice: `bash` hit the same error {count}× in a row (`{err_sig}`). Stop making minor tweaks — re-read the failing code and root cause, try a different approach, or explain the blocker to the user.]"
+            ));
+        }
+        if let Some((err_sig, count)) = consec_err_hit {
+            return Some(format!(
+                "[Harness notice: `{tool}` returned the same error {count}× in a row (`{err_sig}`). Stop retrying similar arguments — inspect different context, change strategy, or explain the blocker to the user.]"
+            ));
+        }
         None
     }
 }
@@ -602,6 +695,118 @@ fn canonicalize_args(raw: &str) -> String {
     serde_json::from_str::<Value>(trimmed)
         .map(|v| v.to_string())
         .unwrap_or_else(|_| trimmed.to_string())
+}
+
+fn extract_normalized_path(raw_args: &str) -> Option<String> {
+    let parsed = serde_json::from_str::<Value>(raw_args).ok()?;
+    let raw = parsed.get("path").and_then(Value::as_str)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let slash = raw.replace('\\', "/");
+    Some(slash.strip_prefix("./").unwrap_or(&slash).to_string())
+}
+
+/// Normalizes a tool failure into a short diagnostic signature (stripping volatile line/column
+/// numbers and whitespace variations) so repeated identical failures are detected even when
+/// command flags or line numbers shift slightly.
+fn extract_normalized_error_signature(tool: &str, result: &str) -> Option<String> {
+    let trimmed = result.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if tool != "bash" {
+        if !trimmed.starts_with("Error:") {
+            return None;
+        }
+        let first = trimmed.lines().next().unwrap_or(trimmed).trim();
+        return normalize_error_line(first);
+    }
+
+    // For `bash`, treat non-zero exit codes or explicit `Error:` results as failures.
+    let is_failure = trimmed.starts_with("Error:")
+        || trimmed.lines().rev().take(3).any(|line| {
+            let l = line.trim().to_ascii_lowercase();
+            (l.starts_with("(exit code ") && !l.starts_with("(exit code 0)"))
+                || l.contains("killed by a signal")
+        });
+    if !is_failure {
+        return None;
+    }
+
+    // Prefer the first specific compiler/test/runtime diagnostic line over generic exit-code lines.
+    const SPECIFIC_MARKERS: &[&str] = &[
+        "error[",
+        "error:",
+        "fatal:",
+        "assertionerror",
+        "assertion failed",
+        "panicked at",
+        "undefined reference",
+        "cannot find",
+        "no such file",
+        "command not found",
+        "syntaxerror",
+        "typeerror",
+        "nameerror",
+        "importerror",
+        "modulenotfounderror",
+        "failed",
+    ];
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with("(exit code ") {
+            continue;
+        }
+        let lower = l.to_ascii_lowercase();
+        if SPECIFIC_MARKERS.iter().any(|m| lower.contains(m))
+            && let Some(sig) = normalize_error_line(l)
+        {
+            return Some(sig);
+        }
+    }
+    let fallback = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    normalize_error_line(fallback)
+}
+
+fn normalize_error_line(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    // Collapse numeric runs (`src/lib.rs:42:10` -> `src/lib.rs:#:#`, `after 120 s` -> `after # s`)
+    // and whitespace so minor line shifts or timing differences still produce the same signature.
+    let mut out = String::with_capacity(lower.len().min(120));
+    let mut in_digits = false;
+    let mut last_space = false;
+    for ch in lower.chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+                in_digits = true;
+                last_space = false;
+            }
+        } else if ch.is_whitespace() {
+            in_digits = false;
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            in_digits = false;
+            last_space = false;
+            out.push(ch);
+        }
+        if out.len() >= 120 {
+            break;
+        }
+    }
+    let cleaned = out.trim().to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 /// Returns `true` when a short assistant reply with zero tool calls narrates an immediate
