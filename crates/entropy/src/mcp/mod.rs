@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, RwLock, watch};
 
 use crate::config::{McpOAuthConfig, McpServerConfig};
 use crate::engine::ApprovalPolicy;
@@ -1623,10 +1623,130 @@ impl McpTransportClient {
     }
 }
 
+/// Maximum number of cached remote MCP servers stored in the on-disk tool manifest cache.
+const MAX_CACHED_MCP_SERVERS: usize = 64;
+/// Maximum byte size read from the on-disk MCP tool manifest cache.
+const MAX_MCP_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Cached tool manifest for a single remote HTTP MCP server so transient network outages or
+/// offline startups keep previously discovered tools visible and lazily reconnect on next call.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedMcpServerTools {
+    url: String,
+    tools: Vec<McpToolInfo>,
+}
+
+/// On-disk manifest cache (`~/.config/entropy/mcp-tool-cache.json`) for remote HTTP MCP servers.
+/// Never stores credentials or headers—only public tool definitions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct McpToolCache {
+    #[serde(default)]
+    servers: BTreeMap<String, CachedMcpServerTools>,
+}
+
+impl McpToolCache {
+    fn default_path() -> Option<PathBuf> {
+        directories::BaseDirs::new()
+            .map(|b| b.home_dir().join(".config").join("entropy").join("mcp-tool-cache.json"))
+    }
+
+    fn cache_key(server_name: &str, url: &str) -> String {
+        format!("{server_name}::{}", url.trim().trim_end_matches('/'))
+    }
+
+    fn load(path: &Path) -> Self {
+        use std::io::Read as _;
+        let Ok(file) = std::fs::File::open(path) else {
+            return Self::default();
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_MCP_CACHE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_MCP_CACHE_BYTES
+        {
+            return Self::default();
+        }
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    fn save(&mut self, path: &Path) {
+        while self.servers.len() > MAX_CACHED_MCP_SERVERS {
+            let Some(first_key) = self.servers.keys().next().cloned() else {
+                break;
+            };
+            self.servers.remove(&first_key);
+        }
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let Ok(payload) = serde_json::to_vec_pretty(self) else {
+            return;
+        };
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        #[cfg(unix)]
+        let write_res = {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .and_then(|mut f| f.write_all(&payload))
+        };
+        #[cfg(not(unix))]
+        let write_res = std::fs::write(&tmp, &payload);
+        if write_res.is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    fn get_tools(&self, server_name: &str, url: &str) -> Option<Vec<McpToolInfo>> {
+        let entry = self.servers.get(&Self::cache_key(server_name, url))?;
+        if entry.tools.is_empty() {
+            return None;
+        }
+        Some(
+            entry
+                .tools
+                .iter()
+                .map(|t| McpToolInfo {
+                    qualified_name: qualify_tool_name(server_name, &t.remote_name),
+                    server: server_name.to_string(),
+                    remote_name: t.remote_name.clone(),
+                    description: t.description.clone(),
+                    input_schema: t.input_schema.clone(),
+                })
+                .collect(),
+        )
+    }
+
+    fn put_tools(&mut self, server_name: &str, url: &str, tools: &[McpToolInfo]) {
+        let key = Self::cache_key(server_name, url);
+        self.servers.insert(
+            key,
+            CachedMcpServerTools {
+                url: url.trim().trim_end_matches('/').to_string(),
+                tools: tools.to_vec(),
+            },
+        );
+    }
+}
+
 /// Manages a set of connected stdio and Streamable HTTP MCP servers and exposes their tools,
 /// resources, and prompts via [`ToolProvider`] and direct API methods.
 pub struct McpManager {
-    clients: HashMap<String, Arc<McpTransportClient>>,
+    clients: RwLock<HashMap<String, Arc<McpTransportClient>>>,
+    server_configs: HashMap<String, McpServerConfig>,
+    cwd: PathBuf,
     tools: Vec<McpToolInfo>,
     resources: Vec<McpResourceInfo>,
     prompts: Vec<McpPromptInfo>,
@@ -1649,16 +1769,41 @@ impl McpManager {
     /// key ordering in [`McpManager::statuses`] and discovered lists). Individual server failures
     /// are recorded without aborting startup.
     pub async fn connect_all(servers: &BTreeMap<String, McpServerConfig>, cwd: &Path) -> Self {
+        Self::connect_all_with_cache(servers, cwd, McpToolCache::default_path().as_deref()).await
+    }
+
+    /// Connects to all enabled MCP servers in parallel, reading/updating an optional remote HTTP
+    /// tool manifest cache so offline remote servers keep their last-known tools registered and
+    /// reconnect lazily on the next tool call.
+    pub async fn connect_all_with_cache(
+        servers: &BTreeMap<String, McpServerConfig>,
+        cwd: &Path,
+        cache_path: Option<&Path>,
+    ) -> Self {
+        let mut tool_cache = cache_path.map(McpToolCache::load).unwrap_or_default();
         let entries: Vec<(String, McpServerConfig)> = servers
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        let mut server_configs = HashMap::with_capacity(entries.len());
+        for (name, cfg) in &entries {
+            if cfg.enabled {
+                server_configs.insert(name.clone(), cfg.clone());
+            }
+        }
 
         let futs = entries.into_iter().map(|(name, cfg)| async move {
             let target = cfg.target_display();
+            let remote_url = cfg
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if !cfg.enabled {
                 return (
                     name.clone(),
+                    remote_url,
                     None,
                     Vec::new(),
                     Vec::new(),
@@ -1712,6 +1857,7 @@ impl McpManager {
                             };
                             (
                                 name,
+                                remote_url,
                                 Some(Arc::new(client)),
                                 server_tools,
                                 server_resources,
@@ -1730,7 +1876,7 @@ impl McpManager {
                                 protocol: cfg.protocol.clone(),
                                 error: Some(format!("{e:#}")),
                             };
-                            (name, None, Vec::new(), Vec::new(), Vec::new(), status)
+                            (name, remote_url, None, Vec::new(), Vec::new(), Vec::new(), status)
                         }
                     }
                 }
@@ -1745,7 +1891,7 @@ impl McpManager {
                         protocol: cfg.protocol.clone(),
                         error: Some(format!("{e:#}")),
                     };
-                    (name, None, Vec::new(), Vec::new(), Vec::new(), status)
+                    (name, remote_url, None, Vec::new(), Vec::new(), Vec::new(), status)
                 }
             }
         });
@@ -1756,13 +1902,29 @@ impl McpManager {
         let mut resources = Vec::new();
         let mut prompts = Vec::new();
         let mut statuses = Vec::with_capacity(results.len());
+        let mut cache_dirty = false;
 
         let mut used_tool_names: HashSet<String> = HashSet::new();
-        for (name, client_opt, mut server_tools, server_resources, server_prompts, mut status) in
+        for (name, remote_url, client_opt, mut server_tools, server_resources, server_prompts, mut status) in
             results
         {
             if let Some(client) = client_opt {
+                if let Some(url) = remote_url.as_deref() {
+                    tool_cache.put_tools(&name, url, &server_tools);
+                    cache_dirty = true;
+                }
                 clients.insert(name, client);
+            } else if status.error.as_deref() != Some("disabled")
+                && let Some(url) = remote_url.as_deref()
+                && let Some(cached) = tool_cache.get_tools(&name, url)
+            {
+                let count = cached.len();
+                server_tools = cached;
+                let base_err = status.error.take().unwrap_or_else(|| "offline".into());
+                status.error = Some(format!(
+                    "{base_err} (using {count} cached tool{}; will reconnect on call)",
+                    if count == 1 { "" } else { "s" }
+                ));
             }
             for tool in &mut server_tools {
                 if !used_tool_names.insert(tool.qualified_name.clone()) {
@@ -1784,13 +1946,39 @@ impl McpManager {
             statuses.push(status);
         }
 
+        if cache_dirty
+            && let Some(path) = cache_path
+        {
+            tool_cache.save(path);
+        }
+
         Self {
-            clients,
+            clients: RwLock::new(clients),
+            server_configs,
+            cwd: cwd.to_path_buf(),
             tools,
             resources,
             prompts,
             statuses,
         }
+    }
+
+    /// Returns a connected client for `server_name`, lazily connecting once if the server was
+    /// offline during startup (e.g. using cached remote HTTP tools) and is now reachable.
+    async fn ensure_client(&self, server_name: &str) -> anyhow::Result<Arc<McpTransportClient>> {
+        if let Some(client) = self.clients.read().await.get(server_name).cloned() {
+            return Ok(client);
+        }
+        let cfg = self
+            .server_configs
+            .get(server_name)
+            .with_context(|| format!("MCP server `{server_name}` is not connected"))?;
+        let connected = Arc::new(McpTransportClient::connect(server_name, cfg, &self.cwd).await?);
+        let mut guard = self.clients.write().await;
+        let entry = guard
+            .entry(server_name.to_string())
+            .or_insert_with(|| Arc::clone(&connected));
+        Ok(Arc::clone(entry))
     }
 
     pub fn statuses(&self) -> &[McpServerStatus] {
@@ -1816,10 +2004,7 @@ impl McpManager {
     /// Reads an MCP resource (`resources/read`) from `server` (or infers the server if `uri` is unique).
     pub async fn read_resource(&self, server: Option<&str>, uri: &str) -> anyhow::Result<String> {
         let server_name = self.resolve_resource_server(server, uri)?;
-        let client = self
-            .clients
-            .get(&server_name)
-            .with_context(|| format!("MCP server `{server_name}` is not connected"))?;
+        let client = self.ensure_client(&server_name).await?;
         client.read_resource(uri).await
     }
 
@@ -1831,10 +2016,7 @@ impl McpManager {
         arguments: Value,
     ) -> anyhow::Result<Vec<McpPromptMessage>> {
         let server_name = self.resolve_prompt_server(server, name)?;
-        let client = self
-            .clients
-            .get(&server_name)
-            .with_context(|| format!("MCP server `{server_name}` is not connected"))?;
+        let client = self.ensure_client(&server_name).await?;
         client.get_prompt(name, arguments).await
     }
 
@@ -1850,7 +2032,9 @@ impl McpManager {
             .collect();
         match matches.as_slice() {
             [only] => Ok((*only).to_string()),
-            [] if self.clients.len() == 1 => Ok(self.clients.keys().next().unwrap().clone()),
+            [] if self.server_configs.len() == 1 => {
+                Ok(self.server_configs.keys().next().unwrap().clone())
+            }
             [] => bail!("unknown MCP resource URI `{uri}`; pass `server` explicitly"),
             _ => bail!("ambiguous MCP resource URI `{uri}` across multiple servers; pass `server`"),
         }
@@ -1868,7 +2052,9 @@ impl McpManager {
             .collect();
         match matches.as_slice() {
             [only] => Ok((*only).to_string()),
-            [] if self.clients.len() == 1 => Ok(self.clients.keys().next().unwrap().clone()),
+            [] if self.server_configs.len() == 1 => {
+                Ok(self.server_configs.keys().next().unwrap().clone())
+            }
             [] => bail!("unknown MCP prompt `{name}`; pass `server` explicitly"),
             _ => bail!("ambiguous MCP prompt `{name}` across multiple servers; pass `server`"),
         }
@@ -2347,9 +2533,6 @@ impl ToolProvider for McpManager {
                     "Error: unknown MCP tool `{target_name}`. Use `mcp_discover` to inspect available tools."
                 );
             };
-            let Some(client) = self.clients.get(&info.server) else {
-                return format!("Error: MCP server `{}` is not connected", info.server);
-            };
             if *cancel.borrow() {
                 return "Not run: the user stopped the agent.".into();
             }
@@ -2357,7 +2540,10 @@ impl ToolProvider for McpManager {
             tokio::select! {
                 biased;
                 _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
-                res = client.call_tool(&info.remote_name, call_args) => match res {
+                res = async {
+                    let client = self.ensure_client(&info.server).await?;
+                    client.call_tool(&info.remote_name, call_args).await
+                } => match res {
                     Ok(out) => clip(&out, MCP_MAX_TOOL_OUTPUT_CHARS),
                     Err(e) => format!("Error: {e:#}"),
                 },
