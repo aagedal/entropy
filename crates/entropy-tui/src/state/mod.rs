@@ -1133,6 +1133,9 @@ impl AppState {
             if let Some(secs) = resolved.stream_idle_timeout_secs {
                 self.connection.stream_idle_timeout_secs = Some(secs);
             }
+            if !resolved.request_overrides.is_empty() {
+                self.connection.request_overrides.merge_from(&resolved.request_overrides);
+            }
         }
         self.config = merged;
         self.approvals = approvals;

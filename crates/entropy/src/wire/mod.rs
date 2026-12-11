@@ -229,6 +229,68 @@ fn is_openai_api_url(url: &str) -> bool {
 }
 
 /// Applies provider-appropriate KV-cache / prompt-cache hints onto an outgoing streaming request body.
+/// Applies optional per-profile/endpoint sampling overrides (`temperature`, `top_p`) and
+/// `extra_body` JSON parameters onto an outgoing wire request body without overwriting core
+/// structural fields (`model`, `messages`, `input`, `contents`, `system`, `tools`, `stream`).
+pub(crate) fn apply_endpoint_request_overrides(
+    body: &mut Value,
+    endpoint: &ModelEndpoint,
+    wire: WireProtocol,
+) {
+    let ov = &endpoint.request_overrides;
+    if ov.is_empty() {
+        return;
+    }
+    const RESERVED_KEYS: &[&str] = &[
+        "model",
+        "messages",
+        "input",
+        "contents",
+        "system",
+        "systemInstruction",
+        "instructions",
+        "tools",
+        "stream",
+        "stream_options",
+    ];
+    if let Some(temp) = ov.temperature.filter(|t| t.is_finite()) {
+        match wire {
+            WireProtocol::GoogleGenAi => {
+                if !body["generationConfig"].is_object() {
+                    body["generationConfig"] = json!({});
+                }
+                body["generationConfig"]["temperature"] = json!(temp);
+            }
+            _ => {
+                body["temperature"] = json!(temp);
+            }
+        }
+    }
+    if let Some(top_p) = ov.top_p.filter(|p| p.is_finite()) {
+        match wire {
+            WireProtocol::GoogleGenAi => {
+                if !body["generationConfig"].is_object() {
+                    body["generationConfig"] = json!({});
+                }
+                body["generationConfig"]["topP"] = json!(top_p);
+            }
+            _ => {
+                body["top_p"] = json!(top_p);
+            }
+        }
+    }
+    if !ov.extra_body.is_empty()
+        && let Some(obj) = body.as_object_mut()
+    {
+        for (k, v) in &ov.extra_body {
+            if RESERVED_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 pub fn apply_cache_hints(
     body: &mut Value,
     endpoint: &ModelEndpoint,
@@ -484,6 +546,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         }
     }
     apply_cache_hints(&mut body, endpoint, wire, cache_hint);
+    apply_endpoint_request_overrides(&mut body, endpoint, wire);
 
     let mut stream_attempt = 0usize;
     let (mut reply, mut calls) = loop {

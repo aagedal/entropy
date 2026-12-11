@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use entropy::{
     CacheWarmingMode, EntropyConfig, ModelEndpoint, ModelInfo, ModelLoadStatus, ReasoningEffort,
-    ReasoningSummary, WireProtocol, endpoint_url, find_provider_by_url, find_provider_preset,
-    infer_context_window, models,
+    ReasoningSummary, RequestOverrides, WireProtocol, endpoint_url, find_provider_by_url,
+    find_provider_preset, infer_context_window, models,
 };
 
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 65_536;
@@ -31,6 +31,7 @@ pub struct ConnectionSpec {
     pub reasoning_summary: Option<ReasoningSummary>,
     pub cache_warming: Option<CacheWarmingMode>,
     pub stream_idle_timeout_secs: Option<u64>,
+    pub request_overrides: RequestOverrides,
 }
 
 impl ConnectionSpec {
@@ -108,6 +109,7 @@ impl ConnectionSpec {
                 reasoning_summary: config.reasoning_summary,
                 cache_warming: config.cache_warming,
                 stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+                request_overrides: config.top_level_request_overrides(),
             };
         }
 
@@ -180,6 +182,7 @@ impl ConnectionSpec {
             reasoning_summary: resolved.reasoning_summary,
             cache_warming: resolved.cache_warming,
             stream_idle_timeout_secs: resolved.stream_idle_timeout_secs,
+            request_overrides: resolved.request_overrides,
         }
     }
 
@@ -249,6 +252,7 @@ impl ConnectionSpec {
             reasoning_summary: config.reasoning_summary,
             cache_warming: config.cache_warming,
             stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+            request_overrides: config.top_level_request_overrides(),
         }
     }
 
@@ -327,6 +331,7 @@ impl ConnectionSpec {
             reasoning_summary: config.reasoning_summary,
             cache_warming: config.cache_warming,
             stream_idle_timeout_secs: config.stream_idle_timeout_secs,
+            request_overrides: config.top_level_request_overrides(),
         }
     }
 }
@@ -355,6 +360,8 @@ pub struct Connection {
     pub cache_warming: CacheWarmingMode,
     /// Optional SSE idle timeout override in seconds.
     pub stream_idle_timeout_secs: Option<u64>,
+    /// Optional per-profile sampling (`temperature`, `top_p`) and `extra_body` overrides.
+    pub request_overrides: RequestOverrides,
     /// Environment variable name used for auth (kept so `/config save-project` never writes raw keys).
     pub api_key_env: Option<String>,
     /// Whether the last `/v1/models` probe reached this server.
@@ -397,6 +404,7 @@ impl Connection {
             reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
             cache_warming: spec.cache_warming.unwrap_or_default(),
             stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
+            request_overrides: spec.request_overrides.clone(),
             api_key_env: spec.api_key_env.clone(),
             reachable: false,
             connecting: true,
@@ -414,6 +422,7 @@ impl Connection {
             reasoning_summary: self.reasoning_summary,
             wire: Some(self.wire),
             stream_idle_timeout_secs: self.stream_idle_timeout_secs,
+            request_overrides: self.request_overrides.clone(),
         }
     }
 
@@ -446,6 +455,8 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             .or_else(|| {
                 if is_local_superviser_url(&base_url) {
                     read_superviser_local_key()
+                } else if is_local_unsloth_url(&base_url) {
+                    read_unsloth_env_key()
                 } else {
                     None
                 }
@@ -461,6 +472,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         let reasoning_summary = spec.reasoning_summary.unwrap_or_default();
         let cache_warming = spec.cache_warming.unwrap_or_default();
         let stream_idle_timeout_secs = spec.stream_idle_timeout_secs;
+        let request_overrides = spec.request_overrides;
 
         // If a cloud provider preset needs an API key and none is set, return fast with a clear hint.
         if !is_local && api_key.trim().is_empty() && let Some(env_name) = &spec.api_key_env {
@@ -483,6 +495,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 reasoning_summary,
                 cache_warming,
                 stream_idle_timeout_secs,
+                request_overrides,
                 api_key_env: spec.api_key_env.clone(),
                 reachable: false,
                 connecting: false,
@@ -511,6 +524,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
             reasoning_summary,
             cache_warming,
             stream_idle_timeout_secs,
+            request_overrides,
             spec.api_key_env,
             timeout,
         )
@@ -527,6 +541,12 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         .filter(|s| !s.trim().is_empty())
         .or_else(read_superviser_local_key)
         .unwrap_or_default();
+    let unsloth_key = spec
+        .api_key
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(read_unsloth_env_key)
+        .unwrap_or_default();
     let generic_key = spec.api_key.unwrap_or_default();
 
     let candidates: Vec<(&'static str, &'static str, String, &'static str)> = vec![
@@ -535,6 +555,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         ("lmstudio", "http://127.0.0.1:1234/v1", generic_key.clone(), "LM Studio"),
         ("ollama", "http://127.0.0.1:11434/v1", generic_key.clone(), "Ollama"),
         ("omlx", "http://127.0.0.1:8000/v1", generic_key, "oMLX"),
+        ("unsloth", "http://127.0.0.1:8888/v1", unsloth_key, "Unsloth Studio"),
     ];
 
     let total = candidates.len();
@@ -598,6 +619,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
                 cache_warming: spec.cache_warming.unwrap_or_default(),
                 stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
+                request_overrides: spec.request_overrides,
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
@@ -624,6 +646,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
                 cache_warming: spec.cache_warming.unwrap_or_default(),
                 stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
+                request_overrides: spec.request_overrides,
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
@@ -650,11 +673,12 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         reasoning_summary: spec.reasoning_summary.unwrap_or_default(),
         cache_warming: spec.cache_warming.unwrap_or_default(),
         stream_idle_timeout_secs: spec.stream_idle_timeout_secs,
+        request_overrides: spec.request_overrides,
         api_key_env: None,
         reachable: false,
         connecting: false,
         startup_warning: Some(format!(
-            "No local model server detected (probed :8787, :8080, :1234, :11434, :8000). Start a local server and run `/connect`, or press {} (`/provider`) to use an API provider.",
+            "No local model server detected (probed :8787, :8080, :1234, :11434, :8000, :8888). Start a local server and run `/connect`, or press {} (`/provider`) to use an API provider.",
             crate::ui::ALT_P_LABEL,
         )),
     }
@@ -674,6 +698,7 @@ async fn finalize_connection(
     reasoning_summary: ReasoningSummary,
     cache_warming: CacheWarmingMode,
     stream_idle_timeout_secs: Option<u64>,
+    request_overrides: RequestOverrides,
     api_key_env: Option<String>,
     timeout: Duration,
 ) -> Connection {
@@ -710,6 +735,7 @@ async fn finalize_connection(
                 reasoning_summary,
                 cache_warming,
                 stream_idle_timeout_secs,
+                request_overrides,
                 api_key_env,
                 reachable: true,
                 connecting: false,
@@ -746,6 +772,7 @@ async fn finalize_connection(
                 reasoning_summary,
                 cache_warming,
                 stream_idle_timeout_secs,
+                request_overrides,
                 api_key_env,
                 reachable: false,
                 connecting: false,
@@ -794,9 +821,38 @@ fn label_for_url(base_url: &str) -> String {
         "Ollama".into()
     } else if base_url.contains(":8000") {
         "oMLX".into()
+    } else if base_url.contains(":8888") {
+        "Unsloth Studio".into()
     } else {
         "configured".into()
     }
+}
+
+fn is_local_unsloth_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let Some(after_scheme) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    authority.eq_ignore_ascii_case("127.0.0.1:8888")
+        || authority.eq_ignore_ascii_case("localhost:8888")
+        || authority.eq_ignore_ascii_case("[::1]:8888")
+}
+
+fn read_unsloth_env_key() -> Option<String> {
+    std::env::var("UNSLOTH_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn pick_model(requested: Option<&str>, available: &[ModelInfo]) -> String {

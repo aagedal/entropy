@@ -2999,3 +2999,44 @@ fn responses_schema_sanitizer_preserves_properties_param_and_normalizes_mcp_sche
     assert!(params["properties"]["tags"]["items"].is_object(), "array should get `items`: {params}");
     assert_eq!(params["required"], json!(["page_id", "properties"]));
 }
+
+#[test]
+fn applies_endpoint_sampling_and_extra_body_without_overwriting_structural_keys() {
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert("top_k".into(), json!(20));
+    extra.insert("min_p".into(), json!(0.05));
+    extra.insert("model".into(), json!("hijacked-model"));
+    extra.insert("messages".into(), json!([]));
+    let ep = ModelEndpoint::new("http://127.0.0.1:8888/v1/chat/completions", "", "qwen4-35b-a3b", 65_536)
+        .with_request_overrides(crate::models::RequestOverrides {
+            temperature: Some(0.6),
+            top_p: Some(0.95),
+            extra_body: extra.clone(),
+        });
+    let mut oai_body = build_stream_request(
+        WireProtocol::OpenAiCompletions,
+        "qwen4-35b-a3b",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+    );
+    apply_endpoint_request_overrides(&mut oai_body, &ep, WireProtocol::OpenAiCompletions);
+    assert_eq!(oai_body["temperature"], json!(0.6));
+    assert_eq!(oai_body["top_p"], json!(0.95));
+    assert_eq!(oai_body["top_k"], json!(20));
+    assert_eq!(oai_body["min_p"], json!(0.05));
+    assert_eq!(oai_body["model"], json!("qwen4-35b-a3b"));
+    assert!(!oai_body["messages"].as_array().unwrap().is_empty());
+
+    // On Gemini, temperature and top_p land inside `generationConfig`.
+    let mut gem_body = build_stream_request(
+        WireProtocol::GoogleGenAi,
+        "gemini-2.5-pro",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+    );
+    apply_endpoint_request_overrides(&mut gem_body, &ep, WireProtocol::GoogleGenAi);
+    assert_eq!(gem_body["generationConfig"]["temperature"], json!(0.6));
+    assert_eq!(gem_body["generationConfig"]["topP"], json!(0.95));
+}

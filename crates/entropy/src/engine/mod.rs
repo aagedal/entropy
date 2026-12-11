@@ -347,6 +347,8 @@ pub struct ModelEndpoint {
     pub wire: Option<crate::models::WireProtocol>,
     /// Optional SSE idle timeout override in seconds (defaults to provider-aware 180s or 600s for DeepSeek/Gemini).
     pub stream_idle_timeout_secs: Option<u64>,
+    /// Optional sampling parameters (`temperature`, `top_p`) and provider-specific `extra_body` fields.
+    pub request_overrides: crate::models::RequestOverrides,
 }
 
 impl ModelEndpoint {
@@ -366,6 +368,7 @@ impl ModelEndpoint {
             reasoning_summary: ReasoningSummary::Auto,
             wire: None,
             stream_idle_timeout_secs: None,
+            request_overrides: crate::models::RequestOverrides::default(),
         }
     }
 
@@ -396,6 +399,12 @@ impl ModelEndpoint {
     /// Sets an explicit SSE idle timeout override in seconds.
     pub fn with_stream_idle_timeout_secs(mut self, secs: u64) -> Self {
         self.stream_idle_timeout_secs = Some(secs.max(10));
+        self
+    }
+
+    /// Sets optional sampling (`temperature`, `top_p`) and `extra_body` overrides on this endpoint.
+    pub fn with_request_overrides(mut self, overrides: crate::models::RequestOverrides) -> Self {
+        self.request_overrides = overrides;
         self
     }
 
