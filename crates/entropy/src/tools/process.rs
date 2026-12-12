@@ -1651,7 +1651,12 @@ impl BackgroundProcessManager {
             } else {
                 0
             };
-            String::from_utf8_lossy(&new_bytes[start..]).trim_end().to_string()
+            let text = super::compact_command_output(
+                &String::from_utf8_lossy(&new_bytes[start..]),
+            )
+            .trim_end()
+            .to_string();
+            text
         } else {
             let skip = g.output.len().saturating_sub(4_000);
             let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
@@ -1660,7 +1665,9 @@ impl BackgroundProcessManager {
             } else {
                 0
             };
-            String::from_utf8_lossy(&tail[start..]).trim_end().to_string()
+            super::compact_command_output(&String::from_utf8_lossy(&tail[start..]))
+                .trim_end()
+                .to_string()
         };
 
         if text.is_empty() {
@@ -1672,32 +1679,95 @@ impl BackgroundProcessManager {
         }
     }
 
-    /// Terminates background process `id` (and its process group) and returns its trailing output.
+    /// Waits up to `timeout` for background process `id` to finish (or until cancelled) and returns
+    /// its status + compacted output, avoiding repeated polling loops.
+    pub async fn wait(
+        &self,
+        id: &str,
+        timeout: Duration,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<String, String> {
+        let state = {
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(id)
+                .map(|e| e.state.clone())
+                .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .exit_summary
+                .is_some()
+            {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let step = (deadline - now).min(Duration::from_millis(120));
+            tokio::select! {
+                _ = tokio::time::sleep(step) => {}
+                _ = wait_cancelled(&mut cancel) => break,
+            }
+        }
+        self.output(id)
+    }
+
+    /// Terminates background process `id` (sending `SIGTERM` briefly before `SIGKILL` on Unix) and
+    /// returns its trailing compacted output.
     pub async fn stop(&self, id: &str) -> Result<String, String> {
         let (state, kill_tx, pid) = {
             let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard
                 .get(id)
                 .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?;
-            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            let pid = if st.exit_summary.is_none() {
-                st.pid.take()
-            } else {
-                None
-            };
-            // On Unix, signal the process group WHILE holding `st` so the reaper task cannot
-            // call `try_wait()` and release the PID before `kill(-pgid, SIGKILL)` runs.
+            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let pid = if st.exit_summary.is_none() { st.pid } else { None };
             #[cfg(unix)]
-            kill_process_group(pid);
+            terminate_process_group(pid);
             drop(st);
             (entry.state.clone(), entry.kill_tx.clone(), pid)
         };
 
-        #[cfg(not(unix))]
-        kill_process_group(pid);
+        // Give the process group a short grace window to handle SIGTERM cleanly before SIGKILL.
+        #[cfg(unix)]
+        if pid.is_some() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            while tokio::time::Instant::now() < deadline {
+                if state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .exit_summary
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let remaining_pid = if st.exit_summary.is_none() {
+                st.pid.take()
+            } else {
+                None
+            };
+            #[cfg(unix)]
+            kill_process_group(remaining_pid);
+            #[cfg(not(unix))]
+            {
+                let _ = remaining_pid;
+                kill_process_group(pid);
+            }
+        }
         let _ = pid;
         let _ = kill_tx.send(true);
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
 
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         if g.exit_summary.is_none() {
@@ -1711,7 +1781,9 @@ impl BackgroundProcessManager {
         } else {
             0
         };
-        let text = String::from_utf8_lossy(&tail[start..]).trim_end().to_string();
+        let text = super::compact_command_output(&String::from_utf8_lossy(&tail[start..]))
+            .trim_end()
+            .to_string();
         if text.is_empty() {
             Ok(format!("Stopped `{id}` ({summary})."))
         } else {
@@ -1768,6 +1840,18 @@ impl BackgroundProcessManager {
 impl Drop for BackgroundProcessManager {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+#[cfg(unix)]
+fn terminate_process_group(pid: Option<u32>) {
+    if let Some(pid) = pid
+        && let Ok(raw) = i32::try_from(pid)
+        && raw > 0
+    {
+        unsafe {
+            libc::kill(-raw, libc::SIGTERM);
+        }
     }
 }
 

@@ -2843,7 +2843,7 @@ fn turn_config_tool_definitions_gates_tasks_to_interactive_build_mode() {
         .collect();
     assert!(!names_headless.iter().any(|n| n == "tasks"), "{names_headless:?}");
 
-    // Interactive Plan (read-only) mode omits `tasks`.
+    // Interactive Plan (read-only) mode ALSO includes `tasks` so the model can track a plan.
     let plan_ws = Workspace::new(
         &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: false }],
         None,
@@ -2856,7 +2856,7 @@ fn turn_config_tool_definitions_gates_tasks_to_interactive_build_mode() {
         .iter()
         .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
         .collect();
-    assert!(!names_plan.iter().any(|n| n == "tasks"), "{names_plan:?}");
+    assert!(names_plan.iter().any(|n| n == "tasks"), "{names_plan:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

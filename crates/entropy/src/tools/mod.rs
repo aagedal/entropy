@@ -305,7 +305,12 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
     let safe_id = if safe_id.is_empty() { "call".to_string() } else { safe_id };
     let seq = OFFLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let path = std::env::temp_dir().join(format!("entropy-out-{pid}-{seq}-{safe_id}.txt"));
+    let mut nonce = [0u8; 4];
+    let _ = getrandom::fill(&mut nonce);
+    let nonce_hex = hex::encode(nonce);
+    let path = std::env::temp_dir().join(format!(
+        "entropy-out-{pid}-{seq}-{nonce_hex}-{safe_id}.txt"
+    ));
 
     let pct = head_pct.clamp(10, 90);
     let head_len = (max_inline_chars.saturating_mul(pct)) / 100;

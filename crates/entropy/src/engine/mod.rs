@@ -178,7 +178,7 @@ pub fn tasks_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "tasks",
-            "description": "Track a concise multi-step checklist visible to the user (survives compaction). Omit `items` to view.",
+            "description": "Track a multi-step checklist (survives compaction). Pass `items` to replace, `update` to patch by id, `clear: true` to clear, or omit to view.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -187,12 +187,25 @@ pub fn tasks_tool_definition() -> Value {
                         "items": {
                             "type": "object",
                             "properties": {
+                                "id": { "type": "string" },
                                 "title": { "type": "string" },
                                 "status": { "type": "string", "enum": ["pending", "in_progress", "done", "blocked"] }
                             },
                             "required": ["title", "status"]
                         }
-                    }
+                    },
+                    "update": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "title": { "type": "string" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "done", "blocked"] }
+                            }
+                        }
+                    },
+                    "clear": { "type": "boolean" }
                 }
             }
         }
@@ -208,7 +221,8 @@ pub(crate) fn run_tasks_tool(
     const MAX_TASKS: usize = 32;
     const MAX_TITLE_CHARS: usize = 160;
 
-    let parsed: Value = match serde_json::from_str(arguments) {
+    let repaired = crate::wire::repair_tool_arguments(arguments);
+    let parsed: Value = match serde_json::from_str(&repaired) {
         Ok(v) => v,
         Err(_) if arguments.trim().is_empty() => json!({}),
         Err(e) => return format!("Error: invalid `tasks` arguments: {e}"),
@@ -221,6 +235,68 @@ pub(crate) fn run_tasks_tool(
             tasks: Vec::new(),
         });
         return "Cleared task list.".into();
+    }
+
+    if let Some(updates) = parsed.get("update").and_then(Value::as_array) {
+        for upd in updates {
+            let id_opt = upd
+                .get("id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let title_opt = upd
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|raw| {
+                    raw.split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(MAX_TITLE_CHARS)
+                        .collect::<String>()
+                })
+                .filter(|s| !s.is_empty());
+            let status_opt: Option<crate::chat::TaskStatus> = upd
+                .get("status")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+            if let Some(id) = id_opt {
+                if let Some(existing) = chat.tasks.iter_mut().find(|t| t.id == id) {
+                    if let Some(t) = title_opt {
+                        existing.title = t;
+                    }
+                    if let Some(s) = status_opt {
+                        existing.status = s;
+                    }
+                } else if let Some(title) = title_opt
+                    && chat.tasks.len() < MAX_TASKS
+                {
+                    chat.tasks.push(crate::chat::TaskItem {
+                        id,
+                        title,
+                        status: status_opt.unwrap_or(crate::chat::TaskStatus::Pending),
+                    });
+                }
+            } else if let Some(title) = title_opt
+                && chat.tasks.len() < MAX_TASKS
+            {
+                let next_id = (chat.tasks.len() + 1).to_string();
+                chat.tasks.push(crate::chat::TaskItem {
+                    id: next_id,
+                    title,
+                    status: status_opt.unwrap_or(crate::chat::TaskStatus::Pending),
+                });
+            }
+        }
+        sink.emit(HarnessEvent::Tasks {
+            chat: chat.id.clone(),
+            tasks: chat.tasks.clone(),
+        });
+        return crate::chat::format_task_list(&chat.tasks);
     }
 
     let Some(items_val) = parsed.get("items") else {
@@ -300,9 +376,9 @@ pub trait SubagentHandler: Send + Sync {
                         "description": { "type": "string" },
                         "prompt": { "type": "string" },
                         "mode": { "type": "string", "enum": ["read_only", "verify", "worktree"] },
-                        "resume": { "type": "string" },
+                        "resume": { "type": "string", "description": "Prior id" },
                         "max_steps": { "type": "integer" },
-                        "apply_patch": { "type": "string" }
+                        "apply_patch": { "type": "string", "description": "Patch path" }
                     },
                     "required": []
                 }
@@ -526,12 +602,11 @@ impl TurnConfig {
 
     /// Builds the exact OpenAI tool schema list offered to the model for this turn.
     ///
-    /// Omits the interactive `tasks` checklist tool in read-only/Plan mode and headless
-    /// (`non_interactive`) runs so models neither pay its schema tokens nor burn extra steps
-    /// updating an invisible checklist.
+    /// Includes the interactive `tasks` checklist tool in both Build and Plan modes, while omitting
+    /// it in headless (`non_interactive`) runs so scripts don't burn steps on an invisible checklist.
     pub fn tool_definitions(&self) -> Vec<Value> {
         let mut tools = self.workspace.definitions();
-        if self.workspace.allows_actions() && !self.non_interactive {
+        if !self.non_interactive {
             tools.push(tasks_tool_definition());
         }
         if let Some(sub) = &self.subagents {

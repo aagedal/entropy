@@ -689,13 +689,15 @@ impl Workspace {
         let mut tools = vec![
             tool(
                 "read",
-                "Read file (text/image), directory, or symbol outline (`outline: true` on file or dir).",
+                "Read file (text/image), dir, or symbol outline (`outline: true`).",
                 json!({
                     "path": { "type": "string" },
-                    "offset": { "type": "integer" },
+                    "offset": { "type": "integer", "description": "1-based line" },
                     "limit": { "type": "integer" },
                     "outline": { "type": "boolean" },
-                    "force": { "type": "boolean" }
+                    "line_numbers": { "type": "boolean", "description": "Prefix line nums" },
+                    "full_lines": { "type": "boolean", "description": "No line clip" },
+                    "force": { "type": "boolean", "description": "Skip dedup" }
                 }),
                 &["path"],
             ),
@@ -718,9 +720,9 @@ impl Workspace {
                     "exclude": { "type": "string" },
                     "fixed_strings": { "type": "boolean" },
                     "case_insensitive": { "type": "boolean" },
-                    "context": { "type": "integer" },
+                    "context": { "type": "integer", "description": "0..10" },
                     "files_only": { "type": "boolean" },
-                    "offset": { "type": "integer" }
+                    "offset": { "type": "integer", "description": "0-based skip" }
                 }),
                 &["pattern"],
             ),
@@ -805,9 +807,9 @@ impl Workspace {
                 json!({
                     "command": { "type": "string" },
                     "cwd": { "type": "string" },
-                    "timeout": { "type": "integer" },
+                    "timeout": { "type": "integer", "description": "Secs (1..600)" },
                     "background": { "type": "boolean" },
-                    "bg": { "type": "string", "description": "`list`, `output:<id>`, or `stop:<id>`" }
+                    "bg": { "type": "string", "description": "`list|output:<id>|wait:<id>|stop:<id>`" }
                 }),
                 &[],
             ));
@@ -1187,7 +1189,17 @@ impl Workspace {
         }
         let max_end = (offset - 1 + limit).min(total);
 
-        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let line_numbers = args
+            .get("line_numbers")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let full_lines = args
+            .get("full_lines")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false)
+            || line_numbers
+            || full_lines;
         if !force
             && let Some((covered_start, covered_end)) =
                 self.read_tracker
@@ -1205,11 +1217,15 @@ impl Workspace {
         }
 
         // Reserve headroom for the compact header line (and an optional remaining-file symbol
-        // outline when a large code/markdown file will hit the byte budget) so the response stays
-        // within budget. Emit raw lines without per-line number gutters (like Pi) to save ~20-35%
-        // context tokens and avoid local models copying gutters into `edit.old_string`.
+        // outline when the requested slice will actually hit the byte budget).
         let header_reserve = shown.len() + 96;
-        let est_formatted_bytes = bytes.len();
+        let est_formatted_bytes: usize = lines[offset - 1..max_end]
+            .iter()
+            .map(|l| {
+                let len = if full_lines { l.len() } else { l.len().min(MAX_LINE + 48) };
+                len + if line_numbers { 8 } else { 1 }
+            })
+            .sum();
         let outline_reserve = if byte_budget >= MIN_BUDGET_FOR_TRUNCATED_OUTLINE
             && est_formatted_bytes > byte_budget
             && super::outline::supports_outline(&path)
@@ -1228,7 +1244,16 @@ impl Workspace {
 
         for (i, line) in lines[offset - 1..max_end].iter().enumerate() {
             let line_no = offset + i;
-            let formatted = format!("{}\n", clip_inline(line, MAX_LINE));
+            let content = if full_lines {
+                std::borrow::Cow::Borrowed(*line)
+            } else {
+                std::borrow::Cow::Owned(clip_inline(line, MAX_LINE))
+            };
+            let formatted = if line_numbers {
+                format!("{line_no}: {content}\n")
+            } else {
+                format!("{content}\n")
+            };
             if !body.is_empty() && body.len() + formatted.len() > body_budget {
                 truncated_by_budget = true;
                 break;
@@ -2366,11 +2391,21 @@ impl Workspace {
             if outcome.replacements == 1 { "" } else { "s" }
         );
         if !outcome.diff.is_empty() {
-            if outcome.strategy == edit::MatchStrategy::Exact {
-                // Keep the full unified diff for TUI/transcript display while sending only the
-                // concise 1-line confirmation to the LLM (avoiding echoing `old_string`/`new_string`
-                // back into context on exact matches). Fuzzy matches keep the diff inline so the
-                // model can verify what actually changed.
+            // Keep exact single-site edits compact for the LLM (UI still receives the full diff).
+            // For fuzzy matches OR multi-site `replace_all` edits, keep the diff inline so the
+            // model can verify every modified site.
+            let is_replace_all = args
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || args
+                    .get("edits")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|e| e.get("replace_all").and_then(Value::as_bool).unwrap_or(false))
+                    });
+            if outcome.strategy == edit::MatchStrategy::Exact && !is_replace_all {
                 let display = format!("{summary}\n\n{}", outcome.diff);
                 return Ok(crate::attachments::encode_tool_with_display(&summary, &display));
             }
@@ -2401,11 +2436,19 @@ impl Workspace {
                 Ok(self.background_processes.list())
             } else if let Some(id) = bg.strip_prefix("output:").map(str::trim).filter(|s| !s.is_empty()) {
                 self.background_processes.output(id)
+            } else if let Some(id) = bg.strip_prefix("wait:").map(str::trim).filter(|s| !s.is_empty()) {
+                let wait_secs = args
+                    .get("timeout")
+                    .and_then(Value::as_u64)
+                    .map_or(30, |s| s.clamp(1, 300));
+                self.background_processes
+                    .wait(id, Duration::from_secs(wait_secs), cancel)
+                    .await
             } else if let Some(id) = bg.strip_prefix("stop:").map(str::trim).filter(|s| !s.is_empty()) {
                 self.background_processes.stop(id).await
             } else {
                 Err(format!(
-                    "invalid `bg` action `{bg}` (expected `list`, `output:<id>`, or `stop:<id>`)"
+                    "invalid `bg` action `{bg}` (expected `list`, `output:<id>`, `wait:<id>`, or `stop:<id>`)"
                 ))
             };
         }

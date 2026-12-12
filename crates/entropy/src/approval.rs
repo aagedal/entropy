@@ -325,7 +325,10 @@ fn is_bg_job_management(raw_args: &str) -> bool {
     let Some(bg) = val.get("bg").and_then(Value::as_str).map(str::trim) else {
         return false;
     };
-    bg.eq_ignore_ascii_case("list") || bg.starts_with("output:") || bg.starts_with("stop:")
+    bg.eq_ignore_ascii_case("list")
+        || bg.starts_with("output:")
+        || bg.starts_with("wait:")
+        || bg.starts_with("stop:")
 }
 
 /// Suggests a clean session-allow prefix for a `bash` command (e.g. `"git add"`, `"cargo fmt"`,
