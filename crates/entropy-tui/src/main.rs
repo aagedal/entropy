@@ -664,13 +664,15 @@ pub(crate) fn build_turn_config_with_host(
         .iter()
         .filter_map(|raw| entropy::expand_sandbox_path(raw, workspace_root))
         .collect();
+    let config_secret_env_vars = entropy::collect_config_secret_env_vars(config);
     let (shell_runner, shell_label): (Arc<dyn CommandRunner>, String) = if let Some(host_runner) =
         host.runner
     {
         if sandbox.is_enabled() && !host_runner.is_sandboxed() {
             let sb = Arc::new(
                 SandboxedShellRunner::new(workspace_root, sandbox)
-                    .with_extra_writable_paths(extra_sandbox_paths.clone()),
+                    .with_extra_writable_paths(extra_sandbox_paths.clone())
+                    .with_stripped_env(config_secret_env_vars.clone()),
             );
             let runner: Arc<dyn CommandRunner> = if config.persistent_shell == Some(true) {
                 Arc::new(entropy::PersistentShellRunner::new(sb, workspace_root))
@@ -686,7 +688,8 @@ pub(crate) fn build_turn_config_with_host(
     } else if sandbox.is_enabled() {
         let sb = Arc::new(
             SandboxedShellRunner::new(workspace_root, sandbox)
-                .with_extra_writable_paths(extra_sandbox_paths.clone()),
+                .with_extra_writable_paths(extra_sandbox_paths.clone())
+                .with_stripped_env(config_secret_env_vars.clone()),
         );
         let runner: Arc<dyn CommandRunner> = if config.persistent_shell == Some(true) {
             Arc::new(entropy::PersistentShellRunner::new(sb, workspace_root))
@@ -696,7 +699,10 @@ pub(crate) fn build_turn_config_with_host(
         let label = runner.shell_description().to_string();
         (runner, label)
     } else {
-        let local = Arc::new(LocalShellRunner::new(workspace_root));
+        let local = Arc::new(
+            LocalShellRunner::new(workspace_root)
+                .with_stripped_env(config_secret_env_vars.clone()),
+        );
         let runner: Arc<dyn CommandRunner> = if config.persistent_shell == Some(true) {
             Arc::new(entropy::PersistentShellRunner::new(local, workspace_root))
         } else {
@@ -726,7 +732,8 @@ pub(crate) fn build_turn_config_with_host(
     let endpoint = connection.endpoint();
     let runtime_profile = entropy::RuntimeProfile::detect(&endpoint);
     let mut workspace = Workspace::new(&folders, runner.clone(), capabilities.edits)?
-        .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32);
+        .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
+        .with_secret_env_vars(config_secret_env_vars);
     if let Some(host_fs) = host.host_fs {
         workspace = workspace.with_host_fs(host_fs);
     }

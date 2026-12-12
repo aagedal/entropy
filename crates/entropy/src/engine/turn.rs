@@ -175,6 +175,15 @@ pub async fn run_turn(
     let system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
     let wire = cfg.endpoint.wire_protocol();
+    let direct_keys: Vec<(&str, &str)> = if cfg.endpoint.api_key.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![("ENDPOINT_API_KEY", cfg.endpoint.api_key.as_str())]
+    };
+    let secret_masker = Arc::new(crate::secrets::SecretMasker::from_provider_env(
+        cfg.workspace.secret_env_vars(),
+        &direct_keys,
+    ));
     let budget = ContextBudget::for_window_and_wire(cfg.endpoint.context_window, wire)
         .with_compaction_buffer(cfg.compaction.buffer.as_deref());
     let bg_compact_enabled = cfg.compaction.background_enabled();
@@ -334,6 +343,7 @@ pub async fn run_turn(
                             &item.call,
                             inline_cap,
                             stopped.clone(),
+                            secret_masker.clone(),
                         )
                         .await;
                         metrics_guard.tool_ms += t0.elapsed().as_millis() as u64;
@@ -347,12 +357,14 @@ pub async fn run_turn(
                     }
                     interrupted_tool_receipt(&item.call.name, policy)
                 };
+                let mut tool_msg = crate::attachments::build_tool_message(&item.call.id, &content);
+                secret_masker.mask_tool_message(&mut tool_msg);
                 append_and_save(
                     sessions,
                     sink.as_ref(),
                     &cfg.store,
                     chat,
-                    crate::attachments::build_tool_message(&item.call.id, &content),
+                    tool_msg,
                 )?;
             }
             let mut parts = Vec::new();
@@ -1655,6 +1667,7 @@ pub async fn run_turn(
                         let stopped = stopped.clone();
                         let cfg_ref = &cfg;
                         let sub_sem = sub_sem.clone();
+                        let masker = secret_masker.clone();
                         async move {
                             let _permit = if call.name == "subagent"
                                 && let Some(sem) = sub_sem
@@ -1663,8 +1676,16 @@ pub async fn run_turn(
                             } else {
                                 None
                             };
-                            execute_readonly_call(cfg_ref, sink, &chat_id, call, inline_cap, stopped)
-                                .await
+                            execute_readonly_call(
+                                cfg_ref,
+                                sink,
+                                &chat_id,
+                                call,
+                                inline_cap,
+                                stopped,
+                                masker,
+                            )
+                            .await
                         }
                     });
                     let results = join_all(futs).await;
@@ -1685,7 +1706,9 @@ pub async fn run_turn(
                             &mut soft_step_nudged,
                             &mut final_step_nudged,
                         );
-                        batch_msgs.push(crate::attachments::build_tool_message(&call.id, &result));
+                        let mut tool_msg = crate::attachments::build_tool_message(&call.id, &result);
+                        secret_masker.mask_tool_message(&mut tool_msg);
+                        batch_msgs.push(tool_msg);
                     }
                     append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, batch_msgs)?;
                     idx = run_end;
@@ -1798,7 +1821,9 @@ pub async fn run_turn(
                             &mut soft_step_nudged,
                             &mut final_step_nudged,
                         );
-                        batch_msgs.push(crate::attachments::build_tool_message(&call.id, &result));
+                        let mut tool_msg = crate::attachments::build_tool_message(&call.id, &result);
+                        secret_masker.mask_tool_message(&mut tool_msg);
+                        batch_msgs.push(tool_msg);
                     }
                     append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, batch_msgs)?;
                     idx = run_end;
@@ -1819,12 +1844,13 @@ pub async fn run_turn(
                 let sink = sink.clone();
                 let chat_id = chat.id.clone();
                 let call_id = call.id.clone();
+                let masker = secret_masker.clone();
                 Arc::new(move |chunk: &str| {
                     if !chunk.is_empty() {
                         sink.emit(HarnessEvent::ToolOutput {
                             chat: chat_id.clone(),
                             call: call_id.clone(),
-                            chunk: chunk.to_string(),
+                            chunk: masker.mask(chunk).into_owned(),
                         });
                     }
                 })
@@ -2076,12 +2102,14 @@ pub async fn run_turn(
                 &mut final_step_nudged,
             );
 
+            let mut tool_msg = crate::attachments::build_tool_message(&call.id, &result);
+            secret_masker.mask_tool_message(&mut tool_msg);
             append_and_save(
                 sessions,
                 sink.as_ref(),
                 &cfg.store,
                 chat,
-                crate::attachments::build_tool_message(&call.id, &result),
+                tool_msg,
             )?;
             idx += 1;
         }
@@ -2443,6 +2471,7 @@ async fn execute_readonly_call(
     call: &ToolCall,
     inline_cap: usize,
     stopped: watch::Receiver<bool>,
+    secret_masker: Arc<crate::secrets::SecretMasker>,
 ) -> String {
     if *stopped.borrow() {
         return NOT_RUN.to_string();
@@ -2468,7 +2497,7 @@ async fn execute_readonly_call(
                 cb_sink.emit(HarnessEvent::ToolOutput {
                     chat: cb_chat.clone(),
                     call: cb_call.clone(),
-                    chunk: chunk.to_string(),
+                    chunk: secret_masker.mask(chunk).into_owned(),
                 });
             }
         });

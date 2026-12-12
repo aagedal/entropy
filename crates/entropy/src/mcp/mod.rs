@@ -273,8 +273,7 @@ impl StdioMcpClient {
         for (k, v) in &self.cfg.env {
             cmd.env(k, v);
         }
-        let mut child = cmd
-            .spawn()
+        let mut child = crate::tools::spawn_tokio_command(&mut cmd)
             .with_context(|| format!("spawning MCP server `{}` ({})", self.name, self.cfg.command))?;
         #[cfg(unix)]
         let pid = child.id();

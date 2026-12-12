@@ -795,8 +795,7 @@ async fn run_cmd(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd
-        .spawn()
+    let mut child = crate::tools::spawn_tokio_command(&mut cmd)
         .with_context(|| format!("starting `{program}`"))?;
 
     #[cfg(unix)]
