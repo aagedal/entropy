@@ -3124,7 +3124,7 @@ fn responses_encrypted_reasoning_roundtrips_and_tool_arg_repetition_guard_trigge
     assert_eq!(reply.reasoning_blocks.len(), 1);
     assert_eq!(reply.reasoning_blocks[0]["encrypted_content"], "enc_blob_xyz");
 
-    let history = vec![
+    let history = [
         json!({"role": "user", "content": "hi"}),
         json!({
             "role": "assistant",

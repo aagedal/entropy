@@ -987,6 +987,7 @@ fn tool_display_text(msg: &Value) -> std::borrow::Cow<'_, str> {
 
 /// Renders one finalized chat message (plus any inline notices attached before it) as clean lines
 /// suitable for `terminal.insert_before` in `--inline` mode.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_message_for_scrollback(
     msg: &Value,

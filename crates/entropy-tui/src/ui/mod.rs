@@ -10,10 +10,9 @@ mod transcript;
 mod tests;
 
 pub use theme::{active_theme_name, set_theme_by_name, theme, theme_generation};
-pub use transcript::{
-    format_plain_transcript, render_message_for_scrollback,
-    render_message_for_scrollback_with_completed,
-};
+#[cfg(test)]
+pub use transcript::render_message_for_scrollback;
+pub use transcript::{format_plain_transcript, render_message_for_scrollback_with_completed};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
