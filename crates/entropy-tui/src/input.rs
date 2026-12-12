@@ -39,6 +39,7 @@ pub(crate) enum AltShortcut {
     WordLeft,
     WordRight,
     DeleteWordBack,
+    DeleteWordForward,
     FollowUpEnter,
 }
 
@@ -53,6 +54,7 @@ pub(crate) fn match_alt_shortcut(key: KeyEvent) -> Option<AltShortcut> {
             KeyCode::Char('r' | 'R') => return Some(AltShortcut::RawScrollback),
             KeyCode::Left | KeyCode::Char('b' | 'B') => return Some(AltShortcut::WordLeft),
             KeyCode::Right | KeyCode::Char('f' | 'F') => return Some(AltShortcut::WordRight),
+            KeyCode::Char('d' | 'D') => return Some(AltShortcut::DeleteWordForward),
             KeyCode::Backspace => return Some(AltShortcut::DeleteWordBack),
             KeyCode::Enter => return Some(AltShortcut::FollowUpEnter),
             _ => {}
@@ -104,22 +106,36 @@ pub(crate) fn handle_key_event(
         return LoopEffect::None;
     }
 
-    // Ctrl+C: stop running turn if busy; clear non-empty composer draft if idle; otherwise
-    // require double-tap within ~1.6s to quit.
+    // Ctrl+C: close overlays/search/feedback first; stop running turn if busy; clear non-empty
+    // composer draft if idle; otherwise require double-tap within ~1.6s to quit.
     if is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('c') {
+        if state.overlay.is_some() {
+            state.overlay = None;
+            state.overlay_scroll = 0;
+            state.confirm_delete_session = None;
+            state.last_ctrl_c_at = None;
+            return LoopEffect::None;
+        }
+        if state.transcript_search.is_some() {
+            state.close_transcript_search();
+            state.last_ctrl_c_at = None;
+            return LoopEffect::None;
+        }
+        if state.approval_feedback.is_some() {
+            state.cancel_approval_feedback();
+            state.last_ctrl_c_at = None;
+            return LoopEffect::None;
+        }
         if state.busy {
             state.sessions.stop(&state.chat.id);
             state.push_notice("Stopping current turn…", false);
             return LoopEffect::None;
         }
-        if state.overlay.is_none()
-            && state.pending_approval.is_none()
-            && !state.composer.text.is_empty()
-        {
+        if state.pending_approval.is_none() && !state.composer.text.is_empty() {
             state.composer.clear();
             state.on_composer_edited();
             state.last_ctrl_c_at = None;
-            state.set_toast("Cleared prompt draft. Press Ctrl+C twice to quit.");
+            state.set_info_toast("Cleared prompt draft. Press Ctrl+C twice to quit.");
             return LoopEffect::None;
         }
         if let Some(prev) = state.last_ctrl_c_at
@@ -129,7 +145,7 @@ pub(crate) fn handle_key_event(
             return LoopEffect::None;
         }
         state.last_ctrl_c_at = Some(std::time::Instant::now());
-        state.set_toast("Press Ctrl+C again (or Ctrl+Q) to quit.");
+        state.set_warn_toast("Press Ctrl+C again (or Ctrl+Q) to quit.");
         return LoopEffect::None;
     }
 
@@ -224,6 +240,57 @@ pub(crate) fn handle_key_event(
         return LoopEffect::None;
     }
 
+    // In-transcript search bar (`Ctrl+F`) captures typing and match navigation until `Esc`.
+    if state.transcript_search.is_some() {
+        match key.code {
+            KeyCode::Esc => {
+                state.close_transcript_search();
+            }
+            KeyCode::Char('f') if is_ctrl_shortcut(key.modifiers) => {
+                state.jump_transcript_search(1);
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                state.jump_transcript_search(-1);
+            }
+            KeyCode::Enter | KeyCode::Down => {
+                state.jump_transcript_search(1);
+            }
+            KeyCode::Up => {
+                state.jump_transcript_search(-1);
+            }
+            KeyCode::PageUp => state.scroll_up(10),
+            KeyCode::PageDown => state.scroll_down(10),
+            KeyCode::Backspace => {
+                if let Some(search) = state.transcript_search.as_mut() {
+                    search.query.pop();
+                    search.current = 0;
+                }
+            }
+            KeyCode::Char('u') if is_ctrl_shortcut(key.modifiers) => {
+                if let Some(search) = state.transcript_search.as_mut() {
+                    search.query.clear();
+                    search.current = 0;
+                }
+            }
+            KeyCode::Char('w') if is_ctrl_shortcut(key.modifiers) => {
+                if let Some(search) = state.transcript_search.as_mut() {
+                    let trimmed = search.query.trim_end();
+                    let cut = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                    search.query.truncate(cut);
+                    search.current = 0;
+                }
+            }
+            KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                if let Some(search) = state.transcript_search.as_mut() {
+                    search.query.push(ch);
+                    search.current = 0;
+                }
+            }
+            _ => {}
+        }
+        return LoopEffect::None;
+    }
+
     // Alt / macOS Option shortcuts when composer is focused.
     if let Some(shortcut) = match_alt_shortcut(key) {
         match shortcut {
@@ -249,8 +316,13 @@ pub(crate) fn handle_key_event(
                 state.on_composer_edited();
                 return LoopEffect::None;
             }
+            AltShortcut::DeleteWordForward => {
+                state.composer.delete_word_forward();
+                state.on_composer_edited();
+                return LoopEffect::None;
+            }
             AltShortcut::FollowUpEnter if state.busy => {
-                let text = state.composer.text.trim().to_string();
+                let text = state.composer.expanded_text().trim().to_string();
                 if !text.is_empty() {
                     if state.queue_follow_up(&text) {
                         let _ = state.composer.take_and_record();
@@ -283,8 +355,22 @@ pub(crate) fn handle_key_event(
                 }
                 return LoopEffect::None;
             }
+            KeyCode::Char('f') => {
+                state.open_transcript_search();
+                return LoopEffect::None;
+            }
             KeyCode::Char('g') => {
                 return LoopEffect::OpenEditor;
+            }
+            KeyCode::Backspace => {
+                state.composer.delete_word_back();
+                state.on_composer_edited();
+                return LoopEffect::None;
+            }
+            KeyCode::Delete => {
+                state.composer.delete_word_forward();
+                state.on_composer_edited();
+                return LoopEffect::None;
             }
             KeyCode::Char('j') => {
                 state.composer.insert_char('\n');
@@ -465,7 +551,7 @@ pub(crate) fn handle_key_event(
         KeyCode::PageUp => state.scroll_up(10),
         KeyCode::PageDown => state.scroll_down(10),
         KeyCode::Home if is_ctrl_shortcut(key.modifiers) || state.composer.text.is_empty() => {
-            state.scroll_up(state.max_scroll.get().max(10_000));
+            state.scroll_to_top();
         }
         KeyCode::End if is_ctrl_shortcut(key.modifiers) || state.composer.text.is_empty() => {
             state.scroll_to_bottom();
@@ -600,8 +686,11 @@ pub(crate) fn handle_key_event(
                 state.move_at_selection(-1);
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.scroll_up(3);
-            } else if !state.composer.move_visual_up(state.composer_width.get()) {
+            } else if state.composer.history_idx.is_some()
+                || !state.composer.move_visual_up(state.composer_width.get())
+            {
                 state.composer.history_prev();
+                state.slash_dismissed = true;
             }
         }
         KeyCode::Down => {
@@ -613,8 +702,11 @@ pub(crate) fn handle_key_event(
                 state.move_at_selection(1);
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.scroll_down(3);
-            } else if !state.composer.move_visual_down(state.composer_width.get()) {
+            } else if state.composer.history_idx.is_some()
+                || !state.composer.move_visual_down(state.composer_width.get())
+            {
                 state.composer.history_next();
+                state.slash_dismissed = true;
             }
         }
         KeyCode::F(1) => {
@@ -777,7 +869,7 @@ fn handle_overlay_key(
                     KeyCode::PageDown => {
                         state.overlay_scroll = state.overlay_scroll.saturating_add(10).min(max_scroll);
                     }
-                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
                         state.overlay_scroll = 0;
                         let action = state.approve_workspace_trust(true);
                         let _ = dispatch_action(state, action, tx);

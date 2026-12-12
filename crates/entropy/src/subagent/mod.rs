@@ -739,7 +739,10 @@ pub async fn run_subagent_loop_with_capabilities(
                     path: wt.workspace_path.clone(),
                     writable: true,
                 }];
-                let ws = Workspace::new(&wt_folders, wt_runner, true)?;
+                let runtime_profile = crate::profile::RuntimeProfile::detect(endpoint);
+                let ws = Workspace::new(&wt_folders, wt_runner, true)?
+                    .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
+                    .with_read_dedup_window(runtime_profile.read_dedup_window);
                 let prompt = format!(
                     "You are an isolated implementation sub-agent working in a dedicated git worktree of \"{project_name}\". \
                      Inspect relevant files, apply focused edits (`edit`/`write`), verify with `bash` when available, and return a concise summary of what changed and what was verified. Your worktree diff will be captured automatically for the parent agent."
@@ -1015,6 +1018,9 @@ pub async fn run_subagent_loop_with_capabilities(
                             "content": "Your previous response hit the token limit before producing a final answer. Provide your concise final summary directly."
                         });
                         messages.push(retry_prompt.clone());
+                        if wire == crate::WireProtocol::OpenAiCompletions {
+                            last_reported_prompt_tokens = None;
+                        }
                         save_child_message(
                             persistence,
                             &mut child_chat,
@@ -1047,6 +1053,9 @@ pub async fn run_subagent_loop_with_capabilities(
                         "content": crate::engine::MALFORMED_TOOL_CALL_NUDGE
                     });
                     messages.push(retry_prompt.clone());
+                    if wire == crate::WireProtocol::OpenAiCompletions {
+                        last_reported_prompt_tokens = None;
+                    }
                     save_child_message(
                         persistence,
                         &mut child_chat,
@@ -1072,6 +1081,9 @@ pub async fn run_subagent_loop_with_capabilities(
                         "content": "Proceed immediately with the tool call(s) you just described rather than only announcing them."
                     });
                     messages.push(retry_prompt.clone());
+                    if wire == crate::WireProtocol::OpenAiCompletions {
+                        last_reported_prompt_tokens = None;
+                    }
                     save_child_message(
                         persistence,
                         &mut child_chat,
@@ -1894,7 +1906,9 @@ impl SubagentHandler for DefaultSubagentHandler {
         if modes.len() > 1 {
             props.insert("mode".into(), json!({ "type": "string", "enum": modes }));
         }
-        props.insert("resume".into(), json!({ "type": "string", "description": "Prior id" }));
+        if self.persistence.is_some() {
+            props.insert("resume".into(), json!({ "type": "string", "description": "Prior id" }));
+        }
         props.insert("max_steps".into(), json!({ "type": "integer" }));
         if self.capabilities.allow_worktree {
             props.insert(
@@ -1902,12 +1916,13 @@ impl SubagentHandler for DefaultSubagentHandler {
                 json!({ "type": "string", "description": "Patch path" }),
             );
         }
-        let desc = if self.capabilities.allow_worktree {
-            "Delegate a task to an isolated sub-agent, resume one, or apply a worktree patch."
-        } else if self.capabilities.runner.is_some() {
-            "Delegate a read-only or verification task to an isolated sub-agent, or resume one."
-        } else {
-            "Delegate a read-only exploration task to an isolated sub-agent, or resume one."
+        let desc = match (self.capabilities.allow_worktree, self.capabilities.runner.is_some(), self.persistence.is_some()) {
+            (true, _, true) => "Delegate a task to an isolated sub-agent, resume one, or apply a worktree patch.",
+            (true, _, false) => "Delegate a task to an isolated sub-agent, or apply a worktree patch.",
+            (false, true, true) => "Delegate a read-only or verification task to an isolated sub-agent, or resume one.",
+            (false, true, false) => "Delegate a read-only or verification task to an isolated sub-agent.",
+            (false, false, true) => "Delegate a read-only exploration task to an isolated sub-agent, or resume one.",
+            (false, false, false) => "Delegate a read-only exploration task to an isolated sub-agent.",
         };
         json!({
             "type": "function",

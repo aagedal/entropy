@@ -168,10 +168,13 @@ fn is_cargo_progress_line(line: &str) -> bool {
         return false;
     };
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("error")
-        || lower.contains("fail")
-        || lower.contains("panic")
-        || lower.contains("warning")
+    // Avoid rejecting benign crate names such as `thiserror`, `quick-error`, or `fail`;
+    // only exclude lines carrying actual diagnostic markers.
+    if lower.contains("error:")
+        || lower.contains("error[")
+        || lower.contains("warning:")
+        || lower.contains("panicked")
+        || lower.contains("failed")
     {
         return false;
     }
@@ -318,13 +321,23 @@ fn is_go_passing_line(line: &str) -> bool {
     trimmed.starts_with("=== RUN ") || trimmed.starts_with("--- PASS: ")
 }
 
+fn is_go_pkg_ok_or_notest_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    (trimmed.starts_with("ok  \t") || trimmed.starts_with("ok\t"))
+        || (trimmed.starts_with("?   \t") && trimmed.ends_with("[no test files]"))
+}
+
 fn compact_go_test_output(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let pass_lines = lines
         .iter()
         .filter(|l| l.trim().starts_with("--- PASS: "))
         .count();
-    if pass_lines < 6 {
+    let pkg_lines = lines
+        .iter()
+        .filter(|l| is_go_pkg_ok_or_notest_line(l))
+        .count();
+    if pass_lines < 6 && pkg_lines < 6 {
         return None;
     }
 
@@ -351,6 +364,22 @@ fn compact_go_test_output(text: &str) -> Option<String> {
                 for l in &lines[last_pass_end..i] {
                     out.push((*l).to_string());
                 }
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+        if is_go_pkg_ok_or_notest_line(lines[i]) {
+            let start = i;
+            while i < lines.len() && is_go_pkg_ok_or_notest_line(lines[i]) {
+                i += 1;
+            }
+            let count = i - start;
+            if count >= 6 {
+                out.push(format!("[go test: {count} passing/empty packages omitted]"));
+                compacted_any = true;
             } else {
                 for l in &lines[start..i] {
                     out.push((*l).to_string());
@@ -901,5 +930,37 @@ mod tests {
         pytest.push_str("8 passed in 0.10s\n");
         let py_out = compact_command_output(&pytest);
         assert!(py_out.contains("[pytest: 8 passing tests omitted]"), "{py_out}");
+    }
+
+    #[test]
+    fn cargo_thiserror_crate_and_go_pkg_summary_compact_cleanly() {
+        let cargo = "   Compiling serde v1.0.200\n\
+   Compiling syn v2.0.90\n\
+   Compiling quote v1.0.37\n\
+   Compiling thiserror-impl v2.0.0\n\
+   Compiling thiserror v2.0.0\n\
+   Compiling quick-error v2.0.1\n\
+   Compiling fail v0.5.1\n\
+   Compiling app v0.1.0 (/tmp/app)\n\
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.23s\n";
+        let out = compact_command_output(cargo);
+        assert!(
+            out.contains("[cargo: 8 build/check progress lines omitted]"),
+            "benign crate names like thiserror/fail must not split cargo runs:\n{out}"
+        );
+        assert!(out.contains("Finished `dev` profile"), "{out}");
+
+        let mut go = String::new();
+        for i in 1..=7 {
+            go.push_str(&format!("ok  \texample.com/pkg{i}\t0.01{i}s\n"));
+        }
+        go.push_str("?   \texample.com/empty\t[no test files]\n");
+        go.push_str("FAIL\texample.com/broken [build failed]\n");
+        let go_out = compact_command_output(&go);
+        assert!(
+            go_out.contains("[go test: 8 passing/empty packages omitted]"),
+            "{go_out}"
+        );
+        assert!(go_out.contains("FAIL\texample.com/broken"), "{go_out}");
     }
 }

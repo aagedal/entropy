@@ -618,10 +618,10 @@ pub fn build(cfg: &PromptConfig) -> String {
     prompt.push('\n');
     match (cfg.edits, cfg.subagents) {
         (true, true) => prompt.push_str(
-            "Batch independent tool calls in parallel and same-file edits in one `edit` (`edits` array); read files before editing. Use `grep` for targeted lookups, `read(outline: true)` on directories/files for broad surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
+            "Batch independent tool calls in parallel and same-file edits in one `edit` (`edits` array). Use `grep` for targeted lookups, `read(outline: true)` on directories/files for broad surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
         ),
         (true, false) => prompt.push_str(
-            "Batch independent tool calls in parallel and same-file edits in one `edit` (`edits` array); read files before editing.\n",
+            "Batch independent tool calls in parallel and same-file edits in one `edit` (`edits` array).\n",
         ),
         (false, true) => prompt.push_str(
             "Batch independent tool calls in parallel; use `grep` for targeted lookups, `read(outline: true)` on directories/files for broad surveys, and `subagent` for deep multi-file traces so raw reads stay out of main context.\n",
@@ -629,7 +629,9 @@ pub fn build(cfg: &PromptConfig) -> String {
         (false, false) => prompt.push_str("Batch independent tool calls in parallel.\n"),
     }
 
-    if !cfg.edits {
+    if !cfg.edits && !cfg.commands {
+        prompt.push_str("This session is read-only (Plan mode): file edits and shell commands are disabled; suggest changes instead.\n");
+    } else if !cfg.edits {
         prompt.push_str("This project is read-only: suggest changes instead of editing files.\n");
     }
 

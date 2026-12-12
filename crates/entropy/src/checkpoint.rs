@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum single-file snapshot size persisted in a checkpoint (4 MiB).
 /// Larger files are skipped during snapshot recording to avoid bloating disk/RAM.
-const MAX_CHECKPOINT_FILE_BYTES: u64 = 4 << 20;
+pub(crate) const MAX_CHECKPOINT_FILE_BYTES: u64 = 4 << 20;
 
 /// Immutable snapshot of all files touched during a single agent turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,8 +528,8 @@ impl CheckpointRecorder {
 
     /// Captures the current on-disk state of `path` if not already captured during this turn.
     pub fn record_before_write(&self, path: &Path) {
-        let mut guard = self.files.lock().unwrap();
-        let mut skipped = self.skipped.lock().unwrap();
+        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
         if guard.contains_key(path) || skipped.contains(path) {
             return;
         }
@@ -562,8 +562,8 @@ impl CheckpointRecorder {
     /// Records an explicit pre-change snapshot for `path` (e.g. `HEAD` bytes or `None` for newly
     /// created untracked files detected after a `bash` command) if not already recorded this turn.
     pub fn record_initial_bytes(&self, path: &Path, original: Option<Vec<u8>>) {
-        let mut guard = self.files.lock().unwrap();
-        let mut skipped = self.skipped.lock().unwrap();
+        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut skipped = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
         if guard.contains_key(path) || skipped.contains(path) {
             return;
         }
@@ -579,7 +579,7 @@ impl CheckpointRecorder {
 
     /// Consumes the recorded snapshots into a [`TurnCheckpoint`], or `None` if no files changed.
     pub fn finish(&self) -> Option<TurnCheckpoint> {
-        let files = self.files.lock().unwrap().clone();
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if files.is_empty() {
             return None;
         }

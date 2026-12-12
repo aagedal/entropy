@@ -16,9 +16,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::state::{AppState, NoticeEntry, TranscriptLayoutKey};
 use super::{
-    ALT_P_LABEL, SPINNER, c_accent, c_accent_alt, c_border_subtle, c_branch, c_code_bg, c_code_fg,
-    c_diff_add_bg, c_diff_del_bg, c_err, c_err_bg, c_muted, c_ok, c_surface_bg, c_surface_fg,
-    c_text_fg, c_tool_border, c_user_bg, c_user_border, c_user_fg, c_warn,
+    ALT_P_LABEL, SPINNER, c_accent, c_accent_alt, c_badge_fg, c_border_subtle, c_branch, c_code_bg,
+    c_code_fg, c_diff_add_bg, c_diff_del_bg, c_err, c_err_bg, c_muted, c_ok, c_sel_bg,
+    c_surface_bg, c_surface_fg, c_text_fg, c_tool_border, c_user_bg, c_user_border, c_user_fg,
+    c_warn,
 };
 use super::format::{
     extract_image_names, extract_text, sanitize_terminal_multiline, sanitize_terminal_text,
@@ -182,13 +183,61 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
     let max_scroll = total_lines.saturating_sub(visible);
     state.max_scroll.set(max_scroll);
 
-    let clamped_from_bottom = if state.auto_follow || max_scroll == 0 {
-        0
+    // Anchor to `scroll_top` when scrolled up (`!auto_follow`) so live streaming at the bottom
+    // never shifts what the user is actively reading off the top of the screen.
+    let scroll_top = if state.auto_follow || max_scroll == 0 {
+        state.scroll_top_anchor.set(None);
+        max_scroll
     } else {
-        state.scroll_from_bottom.min(max_scroll)
+        let anchored = state
+            .scroll_top_anchor
+            .get()
+            .unwrap_or_else(|| max_scroll.saturating_sub(state.scroll_from_bottom.min(max_scroll)))
+            .min(max_scroll);
+        state.scroll_top_anchor.set(Some(anchored));
+        anchored
     };
-    let scroll_top = max_scroll.saturating_sub(clamped_from_bottom);
+    let lines_below = max_scroll.saturating_sub(scroll_top);
     let end = (scroll_top + visible).min(total_lines);
+
+    // If in-transcript search (`Ctrl+F`) is active, scan rendered lines for case-insensitive
+    // matches so we can highlight hits and support `Enter`/`Shift+Enter` jumping.
+    let search_needle = state
+        .transcript_search
+        .as_ref()
+        .map(|s| s.query.trim().to_ascii_lowercase())
+        .filter(|q| !q.is_empty());
+    let active_match_line: Option<usize> = if let Some(ref needle) = search_needle {
+        let mut match_lines = Vec::new();
+        let mut line_idx = 0usize;
+        for seg in &segments {
+            let slice: &[Line<'static>] = match seg {
+                Segment::Cached(idx) => cache.rendered_messages[*idx].as_deref().unwrap_or(&[]),
+                Segment::Owned(v) => v.as_slice(),
+            };
+            for line in slice {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                if text.to_ascii_lowercase().contains(needle.as_str()) {
+                    match_lines.push(line_idx);
+                }
+                line_idx += 1;
+            }
+        }
+        let chosen = if match_lines.is_empty() {
+            None
+        } else {
+            let cur = state
+                .transcript_search
+                .as_ref()
+                .map_or(0, |s| s.current % match_lines.len());
+            Some(match_lines[cur])
+        };
+        *state.transcript_search_matches.borrow_mut() = match_lines;
+        chosen
+    } else {
+        state.transcript_search_matches.borrow_mut().clear();
+        None
+    };
 
     // Clone ONLY the lines inside the visible viewport (`scroll_top..end`).
     let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(scroll_top));
@@ -202,7 +251,34 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
         if seg_end > scroll_top && cursor < end {
             let local_start = scroll_top.saturating_sub(cursor);
             let local_end = end.min(seg_end).saturating_sub(cursor);
-            visible_lines.extend(slice[local_start..local_end].iter().cloned());
+            for (off, raw_line) in slice[local_start..local_end].iter().enumerate() {
+                let abs_line = cursor + local_start + off;
+                let mut line = raw_line.clone();
+                if let Some(ref needle) = search_needle {
+                    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    if plain.to_ascii_lowercase().contains(needle.as_str()) {
+                        let is_current = active_match_line == Some(abs_line);
+                        let tint = if is_current {
+                            Style::default()
+                                .bg(c_warn())
+                                .fg(c_badge_fg())
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().bg(c_sel_bg())
+                        };
+                        line = Line::from(
+                            line.spans
+                                .into_iter()
+                                .map(|mut sp| {
+                                    sp.style = sp.style.patch(tint);
+                                    sp
+                                })
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+                visible_lines.push(line);
+            }
         }
         cursor = seg_end;
         if cursor >= end {
@@ -223,6 +299,28 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             .thumb_symbol("┃")
             .thumb_style(Style::default().fg(c_border_subtle()));
         frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+    }
+
+    // Floating scroll-to-bottom pill when scrolled up so users immediately see unread output.
+    if !state.auto_follow && lines_below > 0 && inner.width >= 26 && inner.height >= 4 {
+        let pill = format!(" ↓ +{lines_below} lines · End ");
+        let pill_w = (pill.width() as u16).min(inner.width.saturating_sub(2));
+        let pill_area = Rect {
+            x: inner.x + inner.width.saturating_sub(pill_w + 2),
+            y: inner.y + inner.height.saturating_sub(1),
+            width: pill_w,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                pill,
+                Style::default()
+                    .fg(c_badge_fg())
+                    .bg(c_warn())
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            pill_area,
+        );
     }
 }
 
@@ -729,15 +827,31 @@ fn render_message_lines(
                 .map(|(n, a)| (n.as_str(), a.as_str()))
                 .unwrap_or(("tool", ""));
             let content = tool_display_text(msg);
-            render_tool_card(
+            let duration_ms = state.tool_durations_ms.get(call_id).copied();
+            let compact_ro = render_tool_card(
                 &mut out,
                 tool_name,
                 tool_args,
                 &content,
                 state.expand_tools,
+                duration_ms,
                 width,
             );
-            out.push(Line::default());
+            // Stack consecutive compact read-only exploration lines (`read`/`glob`/`grep`)
+            // tightly without double-spacing bursts of file reads.
+            let next_is_compact_ro = compact_ro
+                && state.chat.messages.get(idx + 1).is_some_and(|next_msg| {
+                    if next_msg["role"].as_str() != Some("tool") {
+                        return false;
+                    }
+                    let next_id = next_msg["tool_call_id"].as_str().unwrap_or("");
+                    call_meta
+                        .get(next_id)
+                        .is_some_and(|(n, _)| matches!(n.as_str(), "read" | "glob" | "grep"))
+                });
+            if !next_is_compact_ro {
+                out.push(Line::default());
+            }
         }
         _ => {}
     }
@@ -856,10 +970,26 @@ fn render_thinking(
 ) {
     if !expanded {
         let chars = reasoning.chars().count();
-        let label = if live {
-            format!("  ▸ thinking… ({chars} chars · Ctrl+T to expand)")
+        let preview = if live {
+            reasoning
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(sanitize_terminal_text)
         } else {
-            format!("  ▸ thought ({chars} chars · Ctrl+T to expand)")
+            None
+        };
+        let label = match preview {
+            Some(snip) => {
+                let budget = width.saturating_sub(34).max(16);
+                format!(
+                    "  ▸ thinking… {} ({chars}c · Ctrl+T)",
+                    truncate_display(&snip, budget)
+                )
+            }
+            None if live => format!("  ▸ thinking… ({chars} chars · Ctrl+T to expand)"),
+            None => format!("  ▸ thought ({chars} chars · Ctrl+T to expand)"),
         };
         out.push(Line::from(Span::styled(label, Style::default().fg(c_muted()))));
         return;
@@ -1141,7 +1271,7 @@ pub fn render_message_for_scrollback_with_completed(
                 .map(|(n, a)| (n.as_str(), a.as_str()))
                 .unwrap_or(("tool", ""));
             let content = tool_display_text(msg);
-            render_tool_card(&mut out, name, args, &content, expand_tools, width);
+            render_tool_card(&mut out, name, args, &content, expand_tools, None, width);
             out.push(Line::default());
         }
         _ => {}
@@ -1318,14 +1448,16 @@ fn compact_readonly_tool_note(tool_name: &str, trimmed: &str) -> String {
     }
 }
 
+/// Renders a tool result card. Returns `true` when rendered as a compact 1-line read-only summary.
 fn render_tool_card(
     out: &mut Vec<Line<'static>>,
     tool_name: &str,
     tool_args: &str,
     content: &str,
     expand_tools: bool,
+    duration_ms: Option<u64>,
     width: usize,
-) {
+) -> bool {
     let trimmed = content.trim();
     let is_error = trimmed.starts_with("Error:")
         || trimmed.starts_with("Not run:")
@@ -1335,7 +1467,17 @@ fn render_tool_card(
     let inner_max = width.saturating_sub(5).max(16);
     let clean_name = sanitize_terminal_text(tool_name);
     let summary = summarize_tool_args(tool_name, tool_args);
-    let has_diff = matches!(tool_name, "edit" | "write" | "lsp") && trimmed.contains("\n@@");
+    let has_diff = matches!(tool_name, "edit" | "write" | "lsp")
+        && (trimmed.contains("\n@@") || trimmed.starts_with("@@"));
+    let dur_label = duration_ms.and_then(|ms| {
+        if ms >= 1_000 {
+            Some(format!("{:.1}s", ms as f64 / 1_000.0))
+        } else if ms >= 200 {
+            Some(format!("{ms}ms"))
+        } else {
+            None
+        }
+    });
 
     // Compute `+N -M` diff stats when rendering a unified diff card.
     let diff_stats = if has_diff {
@@ -1361,7 +1503,11 @@ fn render_tool_card(
         && matches!(tool_name, "read" | "glob" | "grep")
     {
         let note = sanitize_terminal_text(&compact_readonly_tool_note(tool_name, trimmed));
-        let budget = inner_max.saturating_sub(clean_name.width() + note.width() + 9);
+        let dur_suffix = dur_label
+            .as_deref()
+            .map(|d| format!(" · {d}"))
+            .unwrap_or_default();
+        let budget = inner_max.saturating_sub(clean_name.width() + note.width() + dur_suffix.width() + 9);
         let mut line = vec![
             Span::raw("  "),
             Span::styled("✓ ", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
@@ -1377,11 +1523,11 @@ fn render_tool_card(
             ));
         }
         line.push(Span::styled(
-            format!(" · {}", truncate_display(&note, inner_max.saturating_sub(10))),
-            Style::default().fg(c_border_subtle()),
+            format!(" · {}{dur_suffix}", truncate_display(&note, inner_max.saturating_sub(10))),
+            Style::default().fg(c_muted()),
         ));
         out.push(Line::from(line));
-        return;
+        return true;
     }
 
     let status_icon = if is_error { "✗ " } else { "✓ " };
@@ -1400,10 +1546,14 @@ fn render_tool_card(
     ];
     if !summary.is_empty() {
         let stats_w = diff_stats.map_or(0, |(a, d)| format!(" +{a} -{d}").len());
+        let dur_w = dur_label.as_deref().map_or(0, |d| d.len() + 3);
         label_spans.push(Span::styled(
             format!(
                 " {}",
-                truncate_display(&summary, inner_max.saturating_sub(clean_name.width() + stats_w + 6))
+                truncate_display(
+                    &summary,
+                    inner_max.saturating_sub(clean_name.width() + stats_w + dur_w + 6),
+                )
             ),
             Style::default().fg(c_muted()),
         ));
@@ -1426,6 +1576,12 @@ fn render_tool_card(
             ));
         }
     }
+    if let Some(d) = dur_label {
+        label_spans.push(Span::styled(
+            format!(" · {d}"),
+            Style::default().fg(c_muted()),
+        ));
+    }
 
     if trimmed.is_empty() {
         render_left_bar_block(
@@ -1437,7 +1593,7 @@ fn render_tool_card(
             c_tool_border(),
             None,
         );
-        return;
+        return false;
     }
 
     let mut body: Vec<Vec<Span<'static>>> = Vec::new();
@@ -1473,7 +1629,7 @@ fn render_tool_card(
             )]);
         }
         render_left_bar_block(out, label_spans, body, width, "┃ ", c_tool_border(), None);
-        return;
+        return false;
     }
 
     let max_lines = if expand_tools {
@@ -1511,6 +1667,7 @@ fn render_tool_card(
         if is_error { c_err() } else { c_tool_border() },
         is_error.then(c_err_bg),
     );
+    false
 }
 
 fn inner_w_pad(text: &str, target_w: usize, should_pad: bool) -> String {
@@ -2194,6 +2351,34 @@ fn has_closing_backticks(chars: &[char], start: usize, ticks: usize) -> bool {
     false
 }
 
+/// Skips over an inline backtick code span starting at `chars[pos] == '`'`, returning the index
+/// immediately after the matching closing backtick run (or `None` if unclosed).
+fn skip_backtick_span(chars: &[char], pos: usize) -> Option<usize> {
+    let mut ticks = 0usize;
+    while pos + ticks < chars.len() && chars[pos + ticks] == '`' {
+        ticks += 1;
+    }
+    if ticks == 0 {
+        return None;
+    }
+    let mut j = pos + ticks;
+    while j < chars.len() {
+        if chars[j] == '`' {
+            let mut count = 0usize;
+            while j + count < chars.len() && chars[j + count] == '`' {
+                count += 1;
+            }
+            if count == ticks {
+                return Some(j + count);
+            }
+            j += count;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
 fn has_closing_pair(chars: &[char], start: usize, delim: char) -> bool {
     if start >= chars.len() || chars[start].is_whitespace() {
         return false;
@@ -2201,6 +2386,10 @@ fn has_closing_pair(chars: &[char], start: usize, delim: char) -> bool {
     let mut j = start;
     while j + 1 < chars.len() {
         if chars[j] == '`' {
+            if let Some(after) = skip_backtick_span(chars, j) {
+                j = after;
+                continue;
+            }
             return false;
         }
         if chars[j] == delim && chars[j + 1] == delim && j > start && !chars[j - 1].is_whitespace() {
@@ -2215,13 +2404,19 @@ fn has_closing_delim(chars: &[char], start: usize, delim: char) -> bool {
     if start >= chars.len() || chars[start].is_whitespace() {
         return false;
     }
-    for j in start..chars.len() {
+    let mut j = start;
+    while j < chars.len() {
         if chars[j] == '`' {
+            if let Some(after) = skip_backtick_span(chars, j) {
+                j = after;
+                continue;
+            }
             return false;
         }
         if chars[j] == delim && j > start && !chars[j - 1].is_whitespace() {
             return true;
         }
+        j += 1;
     }
     false
 }

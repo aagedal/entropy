@@ -1294,10 +1294,40 @@ fn markdown_italic_closes_fence_info_strings_block_comments_and_paste_chips() {
     assert!(!in_comment);
     assert!(l2[0].style.add_modifier.contains(Modifier::ITALIC));
 
-    // 4. Large-paste chips collapse in composer and expand cleanly on submit.
+    // 4. Large-paste chips collapse in composer, survive clear()+undo(), delete atomically on Backspace, and expand on submit.
     let mut comp = crate::state::Composer::default();
     let big_paste = (1..=10).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
     comp.insert_paste(&big_paste);
     assert!(comp.text.contains("[Pasted #1 · 10 lines]"), "{}", comp.text);
+    comp.clear();
+    assert!(comp.text.is_empty());
+    assert!(comp.undo());
+    assert_eq!(comp.expanded_text(), big_paste, "undo after clear must retain collapsed paste payload");
+    comp.backspace();
+    assert!(comp.text.is_empty(), "backspace at chip end must remove chip atomically: {:?}", comp.text);
+    assert!(comp.undo());
     assert_eq!(comp.take_and_record(), big_paste);
+
+    // 5. Bold/italic spans containing inline backtick code render styled instead of raw `**`.
+    let bold_code = super::transcript::render_markdown_rows("**Fix `src/main.rs`:** now", 80);
+    let rendered_bc: String = bold_code[0].iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(rendered_bc, "Fix src/main.rs: now", "{bold_code:?}");
+    let fix_span = bold_code[0].iter().find(|s| s.content.contains("Fix")).unwrap();
+    assert!(fix_span.style.add_modifier.contains(Modifier::BOLD));
+
+    // 6. `// ... */` inside a multi-line C/Rust block comment closes the block comment cleanly.
+    let mut in_blk = false;
+    let _ = crate::highlight::highlight_line_stateful(
+        crate::highlight::Lang::Rust,
+        "/* start",
+        &mut in_blk,
+    );
+    assert!(in_blk);
+    let after_close = crate::highlight::highlight_line_stateful(
+        crate::highlight::Lang::Rust,
+        "// close inside block */ let y = 2;",
+        &mut in_blk,
+    );
+    assert!(!in_blk, "block comment must close even when line starts with `//`: {after_close:?}");
+    assert!(after_close.iter().any(|s| s.content.contains("let")));
 }

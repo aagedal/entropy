@@ -254,10 +254,11 @@ impl ApprovalRules {
         false
     }
 
-    /// Auto-allows simple Unix pipelines (e.g. `git log --oneline | head -20` or
-    /// `cargo test 2>&1 | tail -n 30`) where every segment is individually allowed, no other
-    /// shell metacharacters/substitutions/file-redirections appear, and only bare `2>&1`
-    /// stderr-to-stdout merging is stripped from segments.
+    /// Auto-allows simple Unix pipelines (e.g. `git log --oneline | head -20`,
+    /// `cargo test 2>&1 | tail -n 30`) and `&&` chains of individually safe commands/pipelines
+    /// (e.g. `cargo check && cargo test`, `git status && git diff --stat`) where every segment is
+    /// individually allowed, no other shell metacharacters/substitutions/file-redirections appear,
+    /// and only bare `2>&1` stderr-to-stdout merging is stripped from segments.
     fn is_safe_pipeline_allowed(
         &self,
         trimmed: &str,
@@ -267,15 +268,23 @@ impl ApprovalRules {
         if cfg!(windows) || policy == ApprovalPolicy::Everything {
             return false;
         }
-        let Some(segments) = split_safe_unix_pipeline(trimmed) else {
+        let Some(chains) = split_safe_unix_and_chains(trimmed) else {
             return false;
         };
-        if segments.len() > 6 {
+        if chains.len() > 6 {
             return false;
         }
-        segments.iter().enumerate().all(|(idx, seg)| {
-            self.is_simple_command_allowed(seg, policy, session_prefixes)
-                || (idx > 0 && self.default_allow_safe && is_safe_stdin_pipeline_filter(seg))
+        chains.iter().all(|chain_part| {
+            let Some(segments) = split_safe_unix_pipeline(chain_part) else {
+                return false;
+            };
+            if segments.len() > 6 {
+                return false;
+            }
+            segments.iter().enumerate().all(|(idx, seg)| {
+                self.is_simple_command_allowed(seg, policy, session_prefixes)
+                    || (idx > 0 && self.default_allow_safe && is_safe_stdin_pipeline_filter(seg))
+            })
         })
     }
 }
@@ -486,6 +495,72 @@ fn is_safe_stdin_pipeline_filter(seg: &str) -> bool {
 fn is_signed_digits(s: &str) -> bool {
     let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Splits a Unix command on unquoted `&&` chains while rejecting single background `&` (except
+/// inside `2>&1`), `||`, `;`, subshells, and unbalanced quotes.
+fn split_safe_unix_and_chains(command: &str) -> Option<Vec<&str>> {
+    let bytes = command.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            if matches!(bytes.get(i + 1), Some(&b'\n') | Some(&b'\r')) {
+                return None;
+            }
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && matches!(b, b'`' | b'$') {
+            return None;
+        }
+        if !in_single && !in_double && b == b'&' && bytes.get(i + 1) == Some(&b'&') {
+            // Reject `&&&` or empty segments.
+            if bytes.get(i + 2) == Some(&b'&') {
+                return None;
+            }
+            let part = command[start..i].trim();
+            if part.is_empty() {
+                return None;
+            }
+            parts.push(part);
+            i += 2;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    if in_single || in_double || escaped {
+        return None;
+    }
+    let tail = command[start..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    parts.push(tail);
+    Some(parts)
 }
 
 /// Splits a Unix command on unquoted single `|` pipes (rejecting `||`, `;`, `&`, subshells,
@@ -940,6 +1015,7 @@ const BUILTIN_READONLY_PREFIXES: &[&str] = &[
 /// the workspace is trusted or OS sandboxing is active (`ApprovalRules::allow_trusted_verify`).
 const BUILTIN_VERIFY_PREFIXES: &[&str] = &[
     "cargo check",
+    "cargo build",
     "cargo test",
     "cargo nextest",
     "cargo clippy",
@@ -951,6 +1027,7 @@ const BUILTIN_VERIFY_PREFIXES: &[&str] = &[
     "python3 -m pytest",
     "python3 -m unittest",
     "uv run pytest",
+    "uv run ruff check",
     "ruff check",
     "ruff format --check",
     "mypy",
@@ -958,12 +1035,20 @@ const BUILTIN_VERIFY_PREFIXES: &[&str] = &[
     "basedpyright",
     "tsc --noEmit",
     "npx --no-install tsc --noEmit",
+    "node --test",
     "npm test",
+    "npm run test",
+    "npm run typecheck",
+    "npm run lint",
     "pnpm test",
+    "pnpm run test",
+    "pnpm run typecheck",
     "yarn test",
     "bun test",
     "vitest run",
     "jest",
+    "eslint",
+    "biome check",
     "swift test",
     "swift build",
 ];

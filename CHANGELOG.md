@@ -2,6 +2,22 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.10.0] - 2026-12-12
+
+### TUI Overhaul & Daily-Driver UX
+- **Full-width left-accent layout & live `/theme` switcher**: Overhauled the TUI with a calm left-accent transcript layout, adaptive dark/light/ANSI-16/`NO_COLOR` palettes with live `/theme` switching, high-contrast selection indicators (`▸ ` + `REVERSED` mono fallback), rich parse-before-wrap Markdown (including `**bold with \`code\`**`), and highlight-before-wrap syntax highlighting (fixing `// ... */` inside multi-line block comments).
+- **In-transcript search (`Ctrl+F`), history search (`Ctrl+R`) & scroll anchoring**: Added live in-transcript search with match highlighting and `Enter`/`Shift+Enter` jumping, reverse prompt-history search (`Ctrl+R`), scroll-top anchoring when scrolled up during live streaming, and a floating `↓ +N lines · End` indicator.
+- **Composer, queue & tool-card polish**: Added collapsible large-paste chips (preserved across undo/redo, atomic Backspace/Delete, expanded on `Alt+Enter` follow-up), persistent mid-turn steer/follow-up queue strip, `Ctrl+Backspace`/`Alt+D` word deletion, compact stacked read-only tool summaries with per-tool durations, collapsed live thinking previews, accurate per-step live `tok/s`, inline approval denial feedback (`[f]`), true split-pane `/diff` chat reflow, async clipboard image paste (`Ctrl+V`), typed toast severities with one-shot expiry timers, and startup config parse warnings.
+
+### Core Harness, Local Models & Reliability
+- **KV-cache stability, thinking headroom & local discovery**: Added Unsloth Studio local discovery, Qwen4 window defaults, front-loaded `/think first` (`first_step_effort`), per-profile sampling/`extra_body` overrides, OpenAI Responses encrypted reasoning, `<think>` stripping in non-streaming responses, KV-cache-aligned `chat_template_kwargs` + thinking output headroom during cached-prefix compaction, and opt-in redacted wire error diagnostic dumps (`ENTROPY_DUMP_WIRE_ERRORS`).
+- **Leaner schemas & forgiving local-model tool loops**: Tightened `tasks`, `lsp` (`4.3 KB` → `3.9 KB`), and `subagent` schemas (~200+ tokens saved per turn), removed `{line_no:>6}\t` gutters from `edit` `Closest lines` hints, ignored empty optional `"edits": []` / `"update": []` arrays, invalidated read-dedup ranges on failed `edit`, added LCS edit matching, and added tool-argument repetition & doom-loop circuit-breaker guards.
+- **Safe `bash` git checkpoints, approvals & output compaction**: Added Git-backed `bash` checkpoints that capture pre-dirty/untracked files asynchronously without clobbering untouched user edits on `/undo`; added safe Unix pipelines and `&&` verification chains + common verifiers (`cargo build`, `node --test`, `npm/pnpm run test|typecheck|lint`, `eslint`, `biome check`, `uv run ruff check`); and upgraded Cargo (`thiserror`/`fail` crate-safe) and `go test ./...` output compaction.
+- **Skills, MCP & extensibility**: Added cross-harness `/import skills` (with optional LLM adaptation), resilient remote HTTP MCP tool manifest caching with lazy reconnect, MCP `readOnlyHint` + `tasks remove`, cloud env auto-connect, global memory, persisted session cost, and per-tool hook parallelism.
+
+### Benchmarking
+- **Full 16-scenario `Qwen4-35B-A3B` benchmark & harness isolation**: Hardened `opencode`, `omp`, and `claude` isolation in `benchmarks/context-bench/run_bench.py` and verified all 16 Linux scenarios (`S1`–`S6` + `C1`–`C4`, `C6`–`C11`) against `pi 1.8.0`, `omp 19.4.9`, `opencode 2.5.0`, and `claude 2.1.340` on `llama-server` (0 timeouts, lowest cumulative tokens at 1.84M, fastest total wall-clock at 13.5m, only harness passing tight-24k `C4-rust-wal-compaction`).
+
 ## [0.9.0] - 2026-12-11
 
 ### Tooling, LSP & Context Discovery

@@ -25,6 +25,13 @@ fn history_file_path() -> Option<PathBuf> {
     })
 }
 
+#[derive(Debug, Clone)]
+struct ComposerSnapshot {
+    text: String,
+    cursor: usize,
+    pasted_blocks: Vec<(String, String)>,
+}
+
 /// Multi-line text composer with cursor, undo/redo stack, large-paste chips & prompt history.
 #[derive(Debug, Default)]
 pub struct Composer {
@@ -34,8 +41,8 @@ pub struct Composer {
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
     pub draft_before_history: String,
-    undo_stack: Vec<(String, usize)>,
-    redo_stack: Vec<(String, usize)>,
+    undo_stack: Vec<ComposerSnapshot>,
+    redo_stack: Vec<ComposerSnapshot>,
     /// Collapsed large-paste chips (`[Pasted #1 · 42 lines]` -> full text), expanded on submit or `$EDITOR`.
     pasted_blocks: Vec<(String, String)>,
     next_paste_id: usize,
@@ -46,43 +53,57 @@ impl Composer {
         if self
             .undo_stack
             .last()
-            .is_some_and(|(prev, _)| prev == &self.text)
+            .is_some_and(|prev| prev.text == self.text)
         {
             return;
         }
         if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
             self.undo_stack.remove(0);
         }
-        self.undo_stack.push((self.text.clone(), self.cursor));
+        self.undo_stack.push(ComposerSnapshot {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            pasted_blocks: self.pasted_blocks.clone(),
+        });
         self.redo_stack.clear();
     }
 
     /// Reverts the last composer edit (`Ctrl+Z`). Returns `true` if state changed.
     pub fn undo(&mut self) -> bool {
-        let Some((prev_text, prev_cursor)) = self.undo_stack.pop() else {
+        let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
         if self.redo_stack.len() >= MAX_UNDO_SNAPSHOTS {
             self.redo_stack.remove(0);
         }
-        self.redo_stack.push((self.text.clone(), self.cursor));
-        self.text = prev_text;
-        self.cursor = prev_cursor.min(self.text.len());
+        self.redo_stack.push(ComposerSnapshot {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            pasted_blocks: self.pasted_blocks.clone(),
+        });
+        self.text = prev.text;
+        self.cursor = prev.cursor.min(self.text.len());
+        self.pasted_blocks = prev.pasted_blocks;
         self.history_idx = None;
         true
     }
 
     /// Re-applies the last undone composer edit (`Ctrl+Y`). Returns `true` if state changed.
     pub fn redo(&mut self) -> bool {
-        let Some((next_text, next_cursor)) = self.redo_stack.pop() else {
+        let Some(next) = self.redo_stack.pop() else {
             return false;
         };
         if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
             self.undo_stack.remove(0);
         }
-        self.undo_stack.push((self.text.clone(), self.cursor));
-        self.text = next_text;
-        self.cursor = next_cursor.min(self.text.len());
+        self.undo_stack.push(ComposerSnapshot {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            pasted_blocks: self.pasted_blocks.clone(),
+        });
+        self.text = next.text;
+        self.cursor = next.cursor.min(self.text.len());
+        self.pasted_blocks = next.pasted_blocks;
         self.history_idx = None;
         true
     }
@@ -90,8 +111,8 @@ impl Composer {
     pub fn insert_char(&mut self, ch: char) {
         let should_checkpoint = ch == '\n'
             || self.text.is_empty()
-            || self.undo_stack.last().is_none_or(|(prev, _)| {
-                self.text.len().abs_diff(prev.len()) >= 16
+            || self.undo_stack.last().is_none_or(|prev| {
+                self.text.len().abs_diff(prev.text.len()) >= 16
             });
         if should_checkpoint {
             self.push_undo_snapshot();
@@ -182,14 +203,44 @@ impl Composer {
             .collect()
     }
 
+    /// Finds the byte span `(start, end)` of any collapsed `[Pasted #...]` chip touched by `pos`
+    /// (`is_backspace = true` matches when `pos` is inside or immediately at the end of a chip;
+    /// `is_backspace = false` matches when `pos` is at the start or inside a chip).
+    fn paste_chip_span_at(&self, pos: usize, is_backspace: bool) -> Option<(usize, usize)> {
+        for (chip, _) in &self.pasted_blocks {
+            let mut search_from = 0usize;
+            while let Some(rel) = self.text[search_from..].find(chip.as_str()) {
+                let start = search_from + rel;
+                let end = start + chip.len();
+                let hit = if is_backspace {
+                    pos > start && pos <= end
+                } else {
+                    pos >= start && pos < end
+                };
+                if hit {
+                    return Some((start, end));
+                }
+                search_from = end;
+            }
+        }
+        None
+    }
+
     pub fn backspace(&mut self) {
         if self.cursor == 0 {
+            return;
+        }
+        if let Some((start, end)) = self.paste_chip_span_at(self.cursor, true) {
+            self.push_undo_snapshot();
+            self.text.drain(start..end);
+            self.cursor = start;
+            self.history_idx = None;
             return;
         }
         if self
             .undo_stack
             .last()
-            .is_none_or(|(prev, _)| self.text.len().abs_diff(prev.len()) >= 12)
+            .is_none_or(|prev| self.text.len().abs_diff(prev.text.len()) >= 12)
         {
             self.push_undo_snapshot();
         }
@@ -203,10 +254,17 @@ impl Composer {
         if self.cursor >= self.text.len() {
             return;
         }
+        if let Some((start, end)) = self.paste_chip_span_at(self.cursor, false) {
+            self.push_undo_snapshot();
+            self.text.drain(start..end);
+            self.cursor = start;
+            self.history_idx = None;
+            return;
+        }
         if self
             .undo_stack
             .last()
-            .is_none_or(|(prev, _)| self.text.len().abs_diff(prev.len()) >= 12)
+            .is_none_or(|prev| self.text.len().abs_diff(prev.text.len()) >= 12)
         {
             self.push_undo_snapshot();
         }
@@ -365,6 +423,30 @@ impl Composer {
         }
         self.text.drain(idx..self.cursor);
         self.cursor = idx;
+        self.history_idx = None;
+    }
+
+    pub fn delete_word_forward(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        self.push_undo_snapshot();
+        let mut idx = self.cursor;
+        while idx < self.text.len() {
+            let n = next_char_boundary(&self.text, idx);
+            if !is_word_separator(&self.text[idx..n]) {
+                break;
+            }
+            idx = n;
+        }
+        while idx < self.text.len() {
+            let n = next_char_boundary(&self.text, idx);
+            if is_word_separator(&self.text[idx..n]) {
+                break;
+            }
+            idx = n;
+        }
+        self.text.drain(self.cursor..idx);
         self.history_idx = None;
     }
 

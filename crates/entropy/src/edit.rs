@@ -896,10 +896,14 @@ fn closest_snippet_hint(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> O
     }
     let start_line = best_idx.saturating_sub(1);
     let end_line = (best_idx + window + 1).min(spans.len());
-    let mut hint = format!("Closest lines ({}–{}):\n", start_line + 1, end_line);
-    for (idx, span) in spans[start_line..end_line].iter().enumerate() {
-        let line_no = start_line + idx + 1;
-        hint.push_str(&format!("{line_no:>6}\t{}\n", &text[span.start..span.content_end]));
+    let mut hint = format!(
+        "Closest lines ({}–{}, copy verbatim):\n",
+        start_line + 1,
+        end_line
+    );
+    for span in &spans[start_line..end_line] {
+        hint.push_str(&text[span.start..span.content_end]);
+        hint.push('\n');
     }
     Some(hint)
 }
@@ -1464,5 +1468,19 @@ mod tests {
         let err = apply_edit("src/lib.rs", dup_src, "1: let a = 1;\n2: let b = 2;", "x", false)
             .unwrap_err();
         assert!(err.contains("line-number prefixes"), "{err}");
+
+        // Closest-lines hint emits verbatim code without `{line_no:>6}\t` gutters that poison retries.
+        let miss_src = "fn compute_total(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+        let err = apply_edit(
+            "src/lib.rs",
+            miss_src,
+            "fn compute_total(a: i32, b: i32) -> i64 {\n    a * b\n}",
+            "x",
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("Closest lines"), "{err}");
+        assert!(err.contains("fn compute_total(a: i32, b: i32) -> i32 {"), "{err}");
+        assert!(!err.contains("\tfn compute_total"), "closest snippet must not include tab line-number gutter: {err}");
     }
 }

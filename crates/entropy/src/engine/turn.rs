@@ -1479,9 +1479,12 @@ pub async fn run_turn(
                     || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
                     truncation_recovered = false;
+                    repetition_recovered = false;
                     intent_nudges = 0;
                     malformed_tool_nudges = 0;
                     stop_hook_retries = 0;
+                    is_first_request_of_prompt = true;
+                    doom_guard.reset_nudges();
                     if next_step >= effective_max_steps {
                         effective_max_steps = effective_max_steps.saturating_add(1);
                         follow_up_extensions += 1;
@@ -1562,6 +1565,7 @@ pub async fn run_turn(
         let tool_batch_started = Instant::now();
         let mut pending_steers: Vec<Value> = Vec::new();
         let mut pending_edited_paths: Vec<String> = Vec::new();
+        let mut pending_edited_by_tool: Vec<(String, Vec<String>)> = Vec::new();
         let mut idx = 0usize;
         let total_calls = reply.calls.len();
 
@@ -1576,11 +1580,13 @@ pub async fn run_turn(
                     if let Some(hooks) = &cfg.hooks
                         && hooks.has_event(HookEvent::PostEdit)
                     {
-                        if let Some(diag) = hooks
-                            .run_post_edit("edit", &pending_edited_paths, stopped.clone())
-                            .await
-                        {
-                            steer_diag.push_str(&diag);
+                        for (tool_name, paths) in &pending_edited_by_tool {
+                            if let Some(diag) = hooks
+                                .run_post_edit(tool_name, paths, stopped.clone())
+                                .await
+                            {
+                                steer_diag.push_str(&diag);
+                            }
                         }
                         cfg.workspace
                             .refresh_tracked_paths_async(&pending_edited_paths)
@@ -1594,6 +1600,7 @@ pub async fn run_turn(
                         steer_diag.push_str(&diag);
                     }
                     pending_edited_paths.clear();
+                    pending_edited_by_tool.clear();
                 }
                 let skipped_count = total_calls - idx;
                 let skipped_msgs: Vec<Value> = reply.calls[idx..]
@@ -1998,7 +2005,17 @@ pub async fn run_turn(
             if executed && is_edit_call && !result.starts_with("Error:") {
                 let p = call_path.clone().unwrap_or_default();
                 if !pending_edited_paths.contains(&p) {
-                    pending_edited_paths.push(p);
+                    pending_edited_paths.push(p.clone());
+                }
+                if let Some((_, tool_paths)) = pending_edited_by_tool
+                    .iter_mut()
+                    .find(|(name, _)| name == &call.name)
+                {
+                    if !tool_paths.contains(&p) {
+                        tool_paths.push(p);
+                    }
+                } else {
+                    pending_edited_by_tool.push((call.name.clone(), vec![p]));
                 }
             }
 
@@ -2006,11 +2023,13 @@ pub async fn run_turn(
                 if let Some(hooks) = &cfg.hooks
                     && hooks.has_event(HookEvent::PostEdit)
                 {
-                    if let Some(diag) = hooks
-                        .run_post_edit(&call.name, &pending_edited_paths, stopped.clone())
-                        .await
-                    {
-                        crate::attachments::append_tool_result_note(&mut result, &diag);
+                    for (tool_name, paths) in &pending_edited_by_tool {
+                        if let Some(diag) = hooks
+                            .run_post_edit(tool_name, paths, stopped.clone())
+                            .await
+                        {
+                            crate::attachments::append_tool_result_note(&mut result, &diag);
+                        }
                     }
                     // Refresh tracked file stamps in case a `post-edit` auto-formatter modified disk.
                     cfg.workspace
@@ -2025,6 +2044,7 @@ pub async fn run_turn(
                     crate::attachments::append_tool_result_note(&mut result, &diag);
                 }
                 pending_edited_paths.clear();
+                pending_edited_by_tool.clear();
             }
 
             if executed
@@ -2117,6 +2137,14 @@ pub async fn run_turn(
                     "content": format!("Stopped automatically after repeated tool-call loops ({} nudges). Please provide guidance or clarify the next step.", doom_guard.total_nudges())
                 }),
             )?;
+            drain_and_close_pending(
+                sessions,
+                sink.as_ref(),
+                &cfg.store,
+                chat,
+                &mut steer_rx,
+                &mut follow_up_rx,
+            );
             metrics_guard.emit_now(true);
             return Ok(());
         }

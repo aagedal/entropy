@@ -26,6 +26,18 @@ use super::format::{
 use super::format::sanitize_terminal_text;
 use super::transcript::{render_markdown_rows, wrap_with_continuation_prefix};
 
+/// Highlight style for selected rows in list overlays (uses `REVERSED` in `mono`/`NO_COLOR` mode
+/// so the active row always remains clearly visible even with no background color).
+fn list_highlight_style() -> Style {
+    if c_sel_bg() == ratatui::style::Color::Reset {
+        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else {
+        Style::default()
+            .bg(c_sel_bg())
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
 pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overlay) {
     let split_active = area.width >= 110 && area.height >= 8;
     let popup = match overlay {
@@ -101,12 +113,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .collect();
             let list = List::new(list_items)
                 .block(block)
-                .highlight_style(
-                    Style::default()
-                        .fg(c_user_fg())
-                        .bg(c_sel_bg())
-                        .add_modifier(Modifier::BOLD),
-                );
+                .highlight_style(list_highlight_style())
+                .highlight_symbol("▸ ");
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(turns.len().saturating_sub(1))));
             frame.render_stateful_widget(list, popup, &mut list_state);
@@ -201,11 +209,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     ListItem::new(Line::from(spans))
                 })
                 .collect();
-            let list = List::new(list_items).highlight_style(
-                Style::default()
-                    .bg(c_sel_bg())
-                    .add_modifier(Modifier::BOLD),
-            );
+            let list = List::new(list_items)
+                .highlight_style(list_highlight_style())
+                .highlight_symbol("▸ ");
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(rows.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
@@ -336,11 +342,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     ListItem::new(vec![header, snippet])
                 })
                 .collect();
-            let list = List::new(list_items).highlight_style(
-                Style::default()
-                    .bg(c_sel_bg())
-                    .add_modifier(Modifier::BOLD),
-            );
+            let list = List::new(list_items)
+                .highlight_style(list_highlight_style())
+                .highlight_symbol("▸ ");
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(hits.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
@@ -422,7 +426,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(matches.len().saturating_sub(1))));
             let list = List::new(list_items)
-                .highlight_style(Style::default().bg(c_sel_bg()).add_modifier(Modifier::BOLD))
+                .highlight_style(list_highlight_style())
                 .highlight_symbol("▸ ");
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
@@ -504,11 +508,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     ListItem::new(Line::from(spans))
                 })
                 .collect();
-            let list = List::new(list_items).highlight_style(
-                Style::default()
-                    .bg(c_sel_bg())
-                    .add_modifier(Modifier::BOLD),
-            );
+            let list = List::new(list_items)
+                .highlight_style(list_highlight_style())
+                .highlight_symbol("▸ ");
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(filtered.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
@@ -570,11 +572,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     ]))
                 })
                 .collect();
-            let list = List::new(list_items).highlight_style(
-                Style::default()
-                    .bg(c_sel_bg())
-                    .add_modifier(Modifier::BOLD),
-            );
+            let list = List::new(list_items)
+                .highlight_style(list_highlight_style())
+                .highlight_symbol("▸ ");
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(filtered.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
@@ -612,12 +612,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .collect();
             let list = List::new(list_items)
                 .block(block)
-                .highlight_style(
-                    Style::default()
-                        .fg(c_user_fg())
-                        .bg(c_sel_bg())
-                        .add_modifier(Modifier::BOLD),
-                );
+                .highlight_style(list_highlight_style())
+                .highlight_symbol("▸ ");
             let mut list_state = ListState::default();
             list_state.select(Some(*selected));
             frame.render_stateful_widget(list, popup, &mut list_state);
@@ -881,21 +877,23 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
         (
             "Transcript & History",
             &[
+                ("Ctrl+F", "Search inside current transcript (Enter / Shift+Enter to jump)"),
+                ("Ctrl+R", "Reverse search prompt history"),
                 ("Esc × 2", "Rewind or fork from any prior user turn (restores checkpoints)"),
                 ("Ctrl+T", "Collapse / expand model reasoning blocks"),
-                ("Ctrl+E", "Toggle compact vs. full tool output (when composer empty)"),
+                ("Ctrl+E", "Toggle compact vs. full tool output (when composer empty; else line end)"),
                 ("Ctrl+O", "Copy last assistant response to clipboard (OSC 52 + OS)"),
                 (ALT_R_LABEL, "Toggle borderless raw native scrollback for text selection"),
-                ("PgUp / PgDn", "Scroll transcript (also Ctrl+U / Ctrl+D / mouse wheel / Home / End)"),
+                ("PgUp / PgDn", "Scroll transcript (also Shift+↑/↓, Ctrl+U/D, mouse wheel, Home/End)"),
             ],
         ),
         (
             "Composer & Quick Prefixes",
             &[
-                ("Shift+Enter / ^J", "Insert newline (Up/Down moves across wrapped rows, then history)"),
+                ("Shift+Enter / ^J", "Insert newline (or trailing `\\` + Enter; Up/Down moves rows then history)"),
                 (ALT_ARROWS_LABEL, "Jump backward / forward by word (also Ctrl+← / Ctrl+→)"),
-                ("Ctrl+W / ^K / ^U", "Delete previous word · kill to end · kill to start of line"),
-                ("Ctrl+Z / Ctrl+Y", "Undo / redo composer edits (recovers accidental Esc clear)"),
+                ("Ctrl+W / Alt+D", "Delete previous / next word (also Ctrl+Backspace, Ctrl+K, Ctrl+U)"),
+                ("Ctrl+Z / Ctrl+Y", "Undo / redo composer edits (recovers accidental Esc clear + pastes)"),
                 ("Ctrl+V", "Paste image directly from OS clipboard (also drag-and-drop path)"),
                 ("Ctrl+G", "Edit current draft in external $VISUAL / $EDITOR"),
                 ("/ · @ · !", "Slash command autocomplete · @file fuzzy attach · !local shell"),
@@ -1124,7 +1122,8 @@ fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, se
 
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::default().bg(c_user_bg()).add_modifier(Modifier::BOLD));
+        .highlight_style(list_highlight_style())
+        .highlight_symbol("▸ ");
     let mut list_state = ListState::default();
     list_state.select(Some(selected.min(state.subagent_order.len().saturating_sub(1))));
     frame.render_stateful_widget(list, popup, &mut list_state);
@@ -1317,7 +1316,7 @@ fn draw_agent_detail_overlay(
                 } else if let Some(first) = all.first() {
                     lines.push(Line::from(Span::styled(
                         format!("    {}", truncate_display(first, width.saturating_sub(4))),
-                        Style::default().fg(c_border_subtle()),
+                        Style::default().fg(c_muted()),
                     )));
                 }
             }
@@ -1867,7 +1866,7 @@ fn draw_status_overlay(
         .skip(scroll_top)
         .take(visible_end - scroll_top)
         .collect();
-    frame.render_widget(Paragraph::new(visible), chunks[1]);
+    frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), chunks[1]);
     if max_scroll > 0 && chunks[1].width > 2 {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)

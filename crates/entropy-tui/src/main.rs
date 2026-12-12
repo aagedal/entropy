@@ -353,6 +353,7 @@ async fn main() -> anyhow::Result<()> {
         trust_store_path.as_deref(),
         cli.trust_workspace,
     );
+    let config_warnings = loaded.warnings;
     let mut config = loaded.config;
     // Apply persisted TUI theme choice unless overridden by `ENTROPY_THEME` or `NO_COLOR`.
     if std::env::var_os("ENTROPY_THEME").is_none()
@@ -507,6 +508,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if let Some(prompt_text) = cli.prompt {
+        for warn in &config_warnings {
+            eprintln!("Warning: {warn}");
+        }
         warn_untrusted_non_interactive(&loaded.trust);
         let connection = resolve_connection_spec(spec).await;
         let res = run_headless(
@@ -567,6 +571,7 @@ async fn main() -> anyhow::Result<()> {
         pending_connection,
         spec,
         config,
+        config_warnings,
         loaded.trust,
         pending_trust,
         cli_overrides,
@@ -879,6 +884,7 @@ async fn run_tui(
     connection: connect::Connection,
     initial_spec: ConnectionSpec,
     config: EntropyConfig,
+    config_warnings: Vec<String>,
     workspace_trust: WorkspaceTrustStatus,
     pending_trust: Option<Box<PendingWorkspaceTrust>>,
     cli_overrides: state::CliConfigOverrides,
@@ -1009,6 +1015,9 @@ async fn run_tui(
     .with_workspace_trust(workspace_trust, pending_trust);
     app_state.pending_images = initial_images;
     app_state.inline_mode = inline_mode;
+    for warn in config_warnings {
+        app_state.push_notice(warn, true);
+    }
     if let Some(wt) = worktree_info {
         let verb = if wt.reused { "Attached to" } else { "Created" };
         app_state.push_notice(
@@ -1193,8 +1202,13 @@ async fn tui_event_loop(
         let needs_animation = state.busy
             || state.connection.connecting
             || state.queued_prompt.is_some()
-            || state.toast.is_some()
+            || !state.queued_turn_items.is_empty()
             || state.active_subagents.values().any(|s| s.is_running());
+        let toast_expiry = if !needs_animation {
+            state.toast_remaining()
+        } else {
+            None
+        };
 
         tokio::select! {
             biased;
@@ -1361,6 +1375,12 @@ async fn tui_event_loop(
                 }
                 state.tick = state.tick.wrapping_add(1);
                 dirty = true;
+            }
+            _ = tokio::time::sleep(toast_expiry.unwrap_or(Duration::from_secs(3600))), if toast_expiry.is_some() => {
+                if state.toast.is_some() && state.active_toast().is_none() {
+                    state.toast = None;
+                    dirty = true;
+                }
             }
             _ = idle_check.tick() => {
                 let can_warm = state.connection.cache_warming == entropy::CacheWarmingMode::Idle
@@ -1873,6 +1893,13 @@ fn try_attach_dropped_image(state: &mut AppState, pasted: &str) -> bool {
     }
     match ImageAttachment::from_path(candidate) {
         Ok(img) => {
+            if state.pending_images.len() >= entropy::MAX_IMAGES_PER_MESSAGE {
+                state.set_warn_toast(format!(
+                    "Maximum {} image attachments per message reached.",
+                    entropy::MAX_IMAGES_PER_MESSAGE
+                ));
+                return true;
+            }
             let label = img.name.clone();
             state.pending_images.push(img);
             state.push_notice(format!("Attached dropped image `{label}`."), false);

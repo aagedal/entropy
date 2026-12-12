@@ -172,13 +172,13 @@ pub enum HarnessEvent {
     State { chat: String, busy: bool, error: Option<String> },
 }
 
-/// Built-in schema for the lightweight `tasks` checklist tool (~55 tokens).
+/// Built-in schema for the lightweight `tasks` checklist tool (~105 tokens).
 pub fn tasks_tool_definition() -> Value {
     json!({
         "type": "function",
         "function": {
             "name": "tasks",
-            "description": "Track a multi-step checklist (survives compaction). Pass `items` to replace, `update` to patch by id, `remove` to delete ids, `clear: true` to clear, or omit to view.",
+            "description": "Manage session checklist: `items` (replace), `update` (patch by id), `remove` (ids), `clear`, or omit to view.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -196,14 +196,7 @@ pub fn tasks_tool_definition() -> Value {
                     },
                     "update": {
                         "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string" },
-                                "title": { "type": "string" },
-                                "status": { "type": "string", "enum": ["pending", "in_progress", "done", "blocked"] }
-                            }
-                        }
+                        "items": { "type": "object" }
                     },
                     "remove": {
                         "type": "array",
@@ -241,7 +234,20 @@ pub(crate) fn run_tasks_tool(
         return "Cleared task list.".into();
     }
 
-    if let Some(removes) = parsed.get("remove").and_then(Value::as_array) {
+    let has_nonempty_update = parsed
+        .get("update")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_items = parsed
+        .get("items")
+        .and_then(Value::as_array)
+        .is_some();
+
+    if let Some(removes) = parsed
+        .get("remove")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
         let remove_ids: std::collections::HashSet<String> = removes
             .iter()
             .filter_map(|v| {
@@ -253,7 +259,7 @@ pub(crate) fn run_tasks_tool(
             .filter(|s| !s.is_empty())
             .collect();
         chat.tasks.retain(|t| !remove_ids.contains(&t.id));
-        if parsed.get("update").is_none() && parsed.get("items").is_none() {
+        if !has_nonempty_update && !has_items {
             sink.emit(HarnessEvent::Tasks {
                 chat: chat.id.clone(),
                 tasks: chat.tasks.clone(),
@@ -262,7 +268,11 @@ pub(crate) fn run_tasks_tool(
         }
     }
 
-    if let Some(updates) = parsed.get("update").and_then(Value::as_array) {
+    if let Some(updates) = parsed
+        .get("update")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
         let mut unknown_ids = Vec::new();
         for upd in updates {
             let id_opt = upd
