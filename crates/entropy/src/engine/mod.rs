@@ -340,6 +340,10 @@ pub struct ModelEndpoint {
     pub context_window: u64,
     /// Optional reasoning/thinking effort override (`Auto` leaves server defaults untouched).
     pub reasoning_effort: ReasoningEffort,
+    /// Optional reasoning effort override applied only to the first inference request of a user
+    /// prompt (e.g. `High` for initial planning/diagnosis, while subsequent tool-followup steps
+    /// use `reasoning_effort`).
+    pub first_step_effort: Option<ReasoningEffort>,
     /// Optional reasoning summary verbosity for OpenAI Responses API (`Auto`, `Concise`, `Detailed`, `None`).
     pub reasoning_summary: ReasoningSummary,
     /// Optional explicit wire protocol override (prevents proxied/custom URLs from falling back
@@ -347,6 +351,8 @@ pub struct ModelEndpoint {
     pub wire: Option<crate::models::WireProtocol>,
     /// Optional SSE idle timeout override in seconds (defaults to provider-aware 180s or 600s for DeepSeek/Gemini).
     pub stream_idle_timeout_secs: Option<u64>,
+    /// Optional sampling parameters (`temperature`, `top_p`) and provider-specific `extra_body` fields.
+    pub request_overrides: crate::models::RequestOverrides,
 }
 
 impl ModelEndpoint {
@@ -363,9 +369,11 @@ impl ModelEndpoint {
             model: model.into(),
             context_window,
             reasoning_effort: ReasoningEffort::Auto,
+            first_step_effort: None,
             reasoning_summary: ReasoningSummary::Auto,
             wire: None,
             stream_idle_timeout_secs: None,
+            request_overrides: crate::models::RequestOverrides::default(),
         }
     }
 
@@ -387,6 +395,12 @@ impl ModelEndpoint {
         self
     }
 
+    /// Sets an optional reasoning effort override for the first inference step of a turn.
+    pub fn with_first_step_effort(mut self, effort: ReasoningEffort) -> Self {
+        self.first_step_effort = Some(effort);
+        self
+    }
+
     /// Sets an explicit reasoning summary verbosity for OpenAI Responses API.
     pub fn with_reasoning_summary(mut self, summary: ReasoningSummary) -> Self {
         self.reasoning_summary = summary;
@@ -396,6 +410,12 @@ impl ModelEndpoint {
     /// Sets an explicit SSE idle timeout override in seconds.
     pub fn with_stream_idle_timeout_secs(mut self, secs: u64) -> Self {
         self.stream_idle_timeout_secs = Some(secs.max(10));
+        self
+    }
+
+    /// Sets optional sampling (`temperature`, `top_p`) and `extra_body` overrides on this endpoint.
+    pub fn with_request_overrides(mut self, overrides: crate::models::RequestOverrides) -> Self {
+        self.request_overrides = overrides;
         self
     }
 

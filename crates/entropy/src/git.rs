@@ -958,8 +958,91 @@ fn is_allowed_working_diff_flag(arg: &str) -> bool {
     false
 }
 
+/// Maximum number of untracked files rendered with full unified diff hunks in [`working_diff`].
+const MAX_UNTRACKED_DIFF_FILES: usize = 32;
+/// Maximum byte size of a single untracked file rendered in [`working_diff`].
+const MAX_UNTRACKED_FILE_BYTES: usize = 64 * 1024;
+/// Maximum cumulative bytes appended for untracked file diffs in [`working_diff`].
+const MAX_UNTRACKED_TOTAL_BYTES: usize = 256 * 1024;
+
+/// Formats a single untracked regular file (or symlink) as a git-style unified diff hunk without
+/// touching the git index. Enforces containment under `repo_root` and detects binary files safely.
+fn format_untracked_file_diff(repo_root: &Path, rel_path: &str) -> Option<String> {
+    use std::io::Read as _;
+
+    let rel_norm = rel_path.replace('\\', "/");
+    let full = repo_root.join(rel_path);
+    let sym_meta = std::fs::symlink_metadata(&full).ok()?;
+    if sym_meta.file_type().is_symlink() {
+        let target = std::fs::read_link(&full).ok()?;
+        let target_str = target.to_string_lossy();
+        return Some(format!(
+            "diff --git a/{rel_norm} b/{rel_norm}\nnew file mode 120000\n--- /dev/null\n+++ b/{rel_norm}\n@@ -0,0 +1 @@\n+{target_str}\n\\ No newline at end of file\n"
+        ));
+    }
+    if !sym_meta.is_file() {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(repo_root).ok()?;
+    let canon_file = std::fs::canonicalize(&full).ok()?;
+    if !canon_file.starts_with(&canon_root) {
+        return None;
+    }
+    if sym_meta.len() > MAX_UNTRACKED_FILE_BYTES as u64 {
+        return Some(format!(
+            "diff --git a/{rel_norm} b/{rel_norm}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_norm}\n@@ -0,0 +0,0 @@\n (untracked file is {} KiB; diff omitted)\n",
+            sym_meta.len().div_ceil(1024)
+        ));
+    }
+    let file = std::fs::File::open(&canon_file).ok()?;
+    let mut bytes = Vec::with_capacity(sym_meta.len() as usize);
+    file.take(MAX_UNTRACKED_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_UNTRACKED_FILE_BYTES {
+        return Some(format!(
+            "diff --git a/{rel_norm} b/{rel_norm}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_norm}\n@@ -0,0 +0,0 @@\n (untracked file exceeds {} KiB; diff omitted)\n",
+            MAX_UNTRACKED_FILE_BYTES / 1024
+        ));
+    }
+    if bytes.is_empty() {
+        return Some(format!(
+            "diff --git a/{rel_norm} b/{rel_norm}\nnew file mode 100644\n"
+        ));
+    }
+    let probe_len = bytes.len().min(8_192);
+    if bytes[..probe_len].contains(&0) {
+        return Some(format!(
+            "diff --git a/{rel_norm} b/{rel_norm}\nnew file mode 100644\nBinary files /dev/null and b/{rel_norm} differ\n"
+        ));
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return Some(format!(
+                "diff --git a/{rel_norm} b/{rel_norm}\nnew file mode 100644\nBinary files /dev/null and b/{rel_norm} differ\n"
+            ));
+        }
+    };
+    let trailing_newline = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = format!(
+        "diff --git a/{rel_norm} b/{rel_norm}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_norm}\n@@ -0,0 +1,{} @@\n",
+        lines.len()
+    );
+    for line in lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !trailing_newline {
+        out.push_str("\\ No newline at end of file\n");
+    }
+    Some(out)
+}
+
 /// Returns the working tree unified diff (`git diff HEAD`, or with custom `extra_args`),
-/// plus a list of untracked files when no custom args are passed.
+/// plus bounded unified diffs for untracked files when no custom args are passed.
 pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<String> {
     let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
     if extra_args.is_empty() {
@@ -988,7 +1071,7 @@ pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<S
     let mut diff = if out.status.success() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     } else if extra_args.is_empty() {
-        // Fallback for repos with no commits yet (`git diff` without HEAD).
+        // Fallback for repos with no commits yet: combine unstaged + staged diff.
         let fallback = run_cmd(
             "git",
             &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
@@ -1000,23 +1083,74 @@ pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<S
             let stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
             bail!("git diff failed: {stderr}");
         }
-        String::from_utf8_lossy(&fallback.stdout).into_owned()
+        let mut combined = String::from_utf8_lossy(&fallback.stdout).into_owned();
+        if let Ok(cached) = run_cmd(
+            "git",
+            &["diff", "--no-ext-diff", "--no-textconv", "--cached", "--no-color"],
+            dir,
+            Duration::from_secs(15),
+        )
+        .await
+            && cached.status.success()
+        {
+            let staged = String::from_utf8_lossy(&cached.stdout);
+            if !staged.is_empty() {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&staged);
+            }
+        }
+        combined
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!("git diff failed: {stderr}");
     };
 
     if extra_args.is_empty()
-        && let Ok(short) = status_short(dir).await
+        && let Ok(untracked) = untracked_files(dir).await
+        && !untracked.is_empty()
     {
-        let untracked: Vec<&String> = short.iter().filter(|l| l.starts_with("?? ")).collect();
-        if !untracked.is_empty() {
+        // Resolve repository root so `/diff` invoked from a subdirectory finds every untracked
+        // file across the worktree accurately.
+        let repo_root = run_cmd(
+            "git",
+            &["rev-parse", "--show-toplevel"],
+            dir,
+            Duration::from_secs(5),
+        )
+        .await
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .unwrap_or_else(|| dir.to_path_buf());
+
+        let mut appended_bytes = 0usize;
+        let mut omitted: Vec<&str> = Vec::new();
+        for (idx, rel) in untracked.iter().enumerate() {
+            if idx >= MAX_UNTRACKED_DIFF_FILES || appended_bytes >= MAX_UNTRACKED_TOTAL_BYTES {
+                omitted.push(rel.as_str());
+                continue;
+            }
+            if let Some(chunk) = format_untracked_file_diff(&repo_root, rel) {
+                if appended_bytes > 0 && appended_bytes + chunk.len() > MAX_UNTRACKED_TOTAL_BYTES {
+                    omitted.push(rel.as_str());
+                    continue;
+                }
+                if !diff.is_empty() && !diff.ends_with('\n') {
+                    diff.push('\n');
+                }
+                appended_bytes += chunk.len();
+                diff.push_str(&chunk);
+            }
+        }
+        if !omitted.is_empty() {
             if !diff.is_empty() && !diff.ends_with('\n') {
                 diff.push('\n');
             }
-            diff.push_str("\nUntracked files:\n");
-            for f in untracked {
-                diff.push_str(&format!("  {}\n", f.trim_start_matches("?? ")));
+            diff.push_str("\nAdditional untracked files (diff budget reached):\n");
+            for rel in omitted {
+                diff.push_str(&format!("  {rel}\n"));
             }
         }
     }
@@ -2089,6 +2223,44 @@ mod tests {
         );
 
         let _ = wt.cleanup().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn working_diff_renders_untracked_text_and_binary_files_including_from_subdir() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-working-diff-untracked-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("crates").join("app");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        run_cmd("git", &["init"], &dir, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.name", "Entropy Test"], &dir, Duration::from_secs(5))
+            .await
+            .unwrap();
+        run_cmd("git", &["config", "user.email", "test@example.com"], &dir, Duration::from_secs(5))
+            .await
+            .unwrap();
+        std::fs::write(dir.join("README.md"), "# demo\n").unwrap();
+        commit(&dir, "Initial", true).await.unwrap();
+
+        // Untracked text file at repo root + binary file + invoked from nested subdirectory.
+        std::fs::write(dir.join("new_note.txt"), "hello\nworld\n").unwrap();
+        std::fs::write(sub.join("blob.bin"), [0u8, 1, 2, 3, 255]).unwrap();
+
+        let diff = working_diff(&sub, &[]).await.unwrap();
+        assert!(diff.contains("diff --git a/new_note.txt b/new_note.txt"), "{diff}");
+        assert!(diff.contains("+++ b/new_note.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n"), "{diff}");
+        assert!(
+            diff.contains("Binary files /dev/null and b/crates/app/blob.bin differ"),
+            "{diff}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

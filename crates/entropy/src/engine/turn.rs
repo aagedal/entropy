@@ -192,6 +192,7 @@ pub async fn run_turn(
     let mut soft_step_nudged = false;
     let mut final_step_nudged = false;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
+    let mut is_first_request_of_prompt = true;
     struct TurnMetricsGuard {
         chat_id: String,
         model: String,
@@ -554,6 +555,8 @@ pub async fn run_turn(
                     if !sessions.is_deleted(&chat.id) {
                         cfg.store.save(chat)?;
                     }
+                    // Drain any steering message that arrived while waiting on background compaction.
+                    let _ = drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
                     active = context::active_messages_for_wire(chat, wire);
                     let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
                         &system,
@@ -636,6 +639,9 @@ pub async fn run_turn(
                 if !sessions.is_deleted(&chat.id) {
                     cfg.store.save(chat)?;
                 }
+                // Drain any steering message that arrived during synchronous Stage 2 compaction so
+                // the very next inference call reflects the user's updated direction immediately.
+                let _ = drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
                 active = context::active_messages_for_wire(chat, wire);
                 let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
                     &system,
@@ -711,13 +717,17 @@ pub async fn run_turn(
             estimated: true,
         });
 
-        let step_endpoint = match next_step_effort_override.take() {
-            Some(effort) => {
+        let effective_step_effort = next_step_effort_override
+            .take()
+            .or_else(|| is_first_request_of_prompt.then_some(cfg.endpoint.first_step_effort).flatten());
+        is_first_request_of_prompt = false;
+        let step_endpoint = match effective_step_effort {
+            Some(effort) if effort != cfg.endpoint.reasoning_effort => {
                 let mut ep = cfg.endpoint.clone();
                 ep.reasoning_effort = effort;
                 std::borrow::Cow::Owned(ep)
             }
-            None => std::borrow::Cow::Borrowed(&cfg.endpoint),
+            _ => std::borrow::Cow::Borrowed(&cfg.endpoint),
         };
 
         let llm_started = Instant::now();
@@ -861,6 +871,14 @@ pub async fn run_turn(
                                 if !sessions.is_deleted(&chat.id) {
                                     let _ = cfg.store.save(chat);
                                 }
+                                // Drain any steering message that arrived during overflow compaction.
+                                let _ = drain_messages(
+                                    sessions,
+                                    sink.as_ref(),
+                                    &cfg.store,
+                                    chat,
+                                    &mut steer_rx,
+                                )?;
                                 active = context::active_messages_for_wire(chat, wire);
                                 // Re-apply any retained prune stubs (and allow one emergency prune pass
                                 // on the compacted tail if it still overflows).
@@ -981,6 +999,10 @@ pub async fn run_turn(
             last_reported_prompt_tokens = None;
         }
 
+        if reply.content.trim().is_empty() && !reply.refusal.trim().is_empty() {
+            reply.content = format!("Provider refused the response: {}", reply.refusal.trim());
+        }
+
         let mut message = json!({ "role": "assistant", "content": reply.content });
         if !reply.reasoning.is_empty() {
             message["reasoning"] = json!(reply.reasoning);
@@ -1040,6 +1062,17 @@ pub async fn run_turn(
             });
         }
 
+        if reply.is_refusal() {
+            let reason = match &reply.stop_reason {
+                Some(crate::engine::StopReason::Other(r)) if !r.trim().is_empty() => r.trim(),
+                _ => "refusal",
+            };
+            sink.emit(HarnessEvent::Notice {
+                chat: chat.id.clone(),
+                text: format!("Provider blocked or refused the response ({reason})."),
+            });
+        }
+
         if reply.calls.is_empty() {
             // Drain any steering message first, then handle single-shot mid-text/cut-thought
             // truncation recovery, short-intent-without-action nudge, then queued follow-ups.
@@ -1051,6 +1084,7 @@ pub async fn run_turn(
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
                 stop_hook_retries = 0;
+                is_first_request_of_prompt = true;
                 if next_step >= effective_max_steps
                     && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
@@ -1215,6 +1249,7 @@ pub async fn run_turn(
                 && !*stopped.borrow()
                 && !reply.is_truncated()
                 && !reply.is_repetition_aborted()
+                && !reply.is_refusal()
                 && !cut_thought
                 && step + 2 < effective_max_steps
                 && contains_unparsed_tool_call(&reply.content, &tool_names)
@@ -1243,6 +1278,7 @@ pub async fn run_turn(
                 && !*stopped.borrow()
                 && !reply.is_truncated()
                 && !reply.is_repetition_aborted()
+                && !reply.is_refusal()
                 && !cut_thought
                 && step + 2 < effective_max_steps
                 && is_short_intent_without_action(&reply.content)
@@ -1277,6 +1313,7 @@ pub async fn run_turn(
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
                 stop_hook_retries = 0;
+                is_first_request_of_prompt = true;
                 if next_step >= effective_max_steps {
                     effective_max_steps = effective_max_steps.saturating_add(1);
                     follow_up_extensions += 1;
@@ -1288,6 +1325,7 @@ pub async fn run_turn(
                 && hooks.has_event(HookEvent::Stop)
                 && !*stopped.borrow()
                 && !reply.is_repetition_aborted()
+                && !reply.is_refusal()
                 && let StopHookOutcome::Block { reason } = hooks.run_stop(stopped.clone()).await
             {
                 if stop_hook_retries < MAX_STOP_HOOK_RETRIES && step + 2 < effective_max_steps {

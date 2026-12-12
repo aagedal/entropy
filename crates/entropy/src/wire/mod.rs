@@ -46,8 +46,10 @@ pub use responses::{
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
@@ -229,6 +231,219 @@ fn is_openai_api_url(url: &str) -> bool {
 }
 
 /// Applies provider-appropriate KV-cache / prompt-cache hints onto an outgoing streaming request body.
+/// Environment variable enabling opt-in diagnostic dumps of failed HTTP 400/422 wire requests
+/// and provider refusals (`"1"`/`"true"` writes to `~/.config/entropy/logs/http-errors/`, or set
+/// to an explicit directory path). Credentials and URL query strings are always stripped.
+pub const DUMP_WIRE_ERRORS_ENV: &str = "ENTROPY_DUMP_WIRE_ERRORS";
+const MAX_WIRE_ERROR_DUMPS: usize = 25;
+const MAX_WIRE_ERROR_DUMP_BYTES: usize = 512 * 1024;
+
+fn resolve_wire_error_dump_dir() -> Option<PathBuf> {
+    let raw = std::env::var(DUMP_WIRE_ERRORS_ENV).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    {
+        return None;
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on") {
+        directories::BaseDirs::new()
+            .map(|b| b.home_dir().join(".config").join("entropy").join("logs").join("http-errors"))
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+fn redact_url_for_dump(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.into()
+        }
+        Err(_) => raw.split('?').next().unwrap_or(raw).to_string(),
+    }
+}
+
+fn scrub_large_base64_for_dump(val: &Value, depth: usize) -> Value {
+    if depth > 24 {
+        return json!("[truncated]");
+    }
+    match val {
+        Value::String(s) if s.len() > 2_048 && s.starts_with("data:image/") => {
+            json!(format!("[redacted inline image ({} chars)]", s.len()))
+        }
+        Value::String(s) if s.len() > 16_384 && !s.contains(' ') && !s.contains('\n') => {
+            json!(format!("[redacted large blob ({} chars)]", s.len()))
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| scrub_large_base64_for_dump(item, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), scrub_large_base64_for_dump(v, depth + 1)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_wire_diagnostic_dump(
+    dir: &Path,
+    kind: &str,
+    wire: WireProtocol,
+    model: &str,
+    url: &str,
+    status: Option<u16>,
+    error: Option<&str>,
+    refusal: Option<&str>,
+    partial_content: Option<&str>,
+    request_body: &Value,
+) -> Option<PathBuf> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if std::fs::create_dir_all(dir).is_err() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let safe_kind: String = kind
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    let filename = format!("{ts_ms:016}-{seq:04}-{safe_kind}.json");
+    let path = dir.join(filename);
+    let mut payload_val = json!({
+        "timestamp_ms": ts_ms,
+        "kind": kind,
+        "wire": wire.label(),
+        "model": model,
+        "url": redact_url_for_dump(url),
+        "status": status,
+        "error": error,
+        "refusal": refusal,
+        "partial_content": partial_content,
+        "request_body": scrub_large_base64_for_dump(request_body, 0),
+    });
+    let mut bytes = serde_json::to_vec_pretty(&payload_val).ok()?;
+    if bytes.len() > MAX_WIRE_ERROR_DUMP_BYTES {
+        payload_val["request_body"] = json!(format!(
+            "[request_body omitted: serialized dump exceeded {} KiB]",
+            MAX_WIRE_ERROR_DUMP_BYTES / 1024
+        ));
+        bytes = serde_json::to_vec_pretty(&payload_val).ok()?;
+    }
+    #[cfg(unix)]
+    let write_ok = {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut f| f.write_all(&bytes))
+            .is_ok()
+    };
+    #[cfg(not(unix))]
+    let write_ok = std::fs::write(&path, &bytes).is_ok();
+    if !write_ok {
+        return None;
+    }
+
+    // Rotate oldest `.json` dumps so the directory stays bounded.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        if files.len() > MAX_WIRE_ERROR_DUMPS {
+            files.sort();
+            let drop_count = files.len().saturating_sub(MAX_WIRE_ERROR_DUMPS);
+            for old in files.into_iter().take(drop_count) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+    Some(path)
+}
+
+/// Applies optional per-profile/endpoint sampling overrides (`temperature`, `top_p`) and
+/// `extra_body` JSON parameters onto an outgoing wire request body without overwriting core
+/// structural fields (`model`, `messages`, `input`, `contents`, `system`, `tools`, `stream`).
+pub(crate) fn apply_endpoint_request_overrides(
+    body: &mut Value,
+    endpoint: &ModelEndpoint,
+    wire: WireProtocol,
+) {
+    let ov = &endpoint.request_overrides;
+    if ov.is_empty() {
+        return;
+    }
+    const RESERVED_KEYS: &[&str] = &[
+        "model",
+        "messages",
+        "input",
+        "contents",
+        "system",
+        "systemInstruction",
+        "instructions",
+        "tools",
+        "stream",
+        "stream_options",
+    ];
+    if let Some(temp) = ov.temperature.filter(|t| t.is_finite()) {
+        match wire {
+            WireProtocol::GoogleGenAi => {
+                if !body["generationConfig"].is_object() {
+                    body["generationConfig"] = json!({});
+                }
+                body["generationConfig"]["temperature"] = json!(temp);
+            }
+            _ => {
+                body["temperature"] = json!(temp);
+            }
+        }
+    }
+    if let Some(top_p) = ov.top_p.filter(|p| p.is_finite()) {
+        match wire {
+            WireProtocol::GoogleGenAi => {
+                if !body["generationConfig"].is_object() {
+                    body["generationConfig"] = json!({});
+                }
+                body["generationConfig"]["topP"] = json!(top_p);
+            }
+            _ => {
+                body["top_p"] = json!(top_p);
+            }
+        }
+    }
+    if !ov.extra_body.is_empty()
+        && let Some(obj) = body.as_object_mut()
+    {
+        for (k, v) in &ov.extra_body {
+            if RESERVED_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 pub fn apply_cache_hints(
     body: &mut Value,
     endpoint: &ModelEndpoint,
@@ -484,6 +699,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         }
     }
     apply_cache_hints(&mut body, endpoint, wire, cache_hint);
+    apply_endpoint_request_overrides(&mut body, endpoint, wire);
 
     let mut stream_attempt = 0usize;
     let (mut reply, mut calls) = loop {
@@ -695,6 +911,24 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         // Normalize any partial `<think>` tag in the preserved prefix, keep `calls` empty.
         crate::engine::sse::normalize_inline_thinking(&mut reply);
         return Ok(reply);
+    }
+
+    if reply.is_refusal()
+        && let Some(dir) = resolve_wire_error_dump_dir()
+    {
+        let req_url = resolve_request_url(endpoint, wire, true);
+        let _ = write_wire_diagnostic_dump(
+            &dir,
+            "refusal",
+            wire,
+            &endpoint.model,
+            &req_url,
+            Some(200),
+            None,
+            (!reply.refusal.trim().is_empty()).then_some(reply.refusal.as_str()),
+            (!reply.content.trim().is_empty()).then_some(reply.content.as_str()),
+            &body,
+        );
     }
 
     // Separate inline `<think>...</think>` blocks (and detect unclosed `<think>` cut mid-thought)
@@ -952,13 +1186,14 @@ fn is_transient_status(status: reqwest::StatusCode) -> bool {
     )
 }
 
-/// Returns true when an HTTP 200 SSE/JSON error payload represents a transient upstream failure
-/// (overloaded, rate-limited, gateway/server error, or dropped upstream stream) that is safe to
-/// retry automatically. Never retries context-window overflow or client/auth errors.
-fn is_transient_stream_error_message(msg: &str) -> bool {
-    if is_context_overflow_message(msg) {
-        return false;
-    }
+/// Maximum `Retry-After` duration (in seconds) that we will automatically wait and retry on a
+/// transient HTTP 429/503. Longer values (e.g. multi-minute/hour plan resets) fail fast and
+/// surface the reset window to the user instead of retrying blindly.
+const MAX_AUTO_RETRY_AFTER_SECS: u64 = 120;
+
+/// Returns true when an error message indicates a permanent / non-retryable client, auth,
+/// billing, or hard plan-quota failure that should fail fast instead of retrying.
+fn is_non_retryable_error_message(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     const NON_RETRYABLE: &[&str] = &[
         "invalid_api_key",
@@ -972,12 +1207,28 @@ fn is_transient_stream_error_message(msg: &str) -> bool {
         "bad request",
         "billing",
         "insufficient_quota",
+        "credit balance",
+        "out of credits",
+        "plan limit",
+        "usage limit",
+        "monthly limit",
+        "weekly limit",
+        "daily limit",
+        "hard limit",
         "model_not_found",
         "does not exist",
     ];
-    if NON_RETRYABLE.iter().any(|p| lower.contains(p)) {
+    NON_RETRYABLE.iter().any(|p| lower.contains(p))
+}
+
+/// Returns true when an HTTP 200 SSE/JSON error payload represents a transient upstream failure
+/// (overloaded, rate-limited, gateway/server error, or dropped upstream stream) that is safe to
+/// retry automatically. Never retries context-window overflow or client/auth errors.
+fn is_transient_stream_error_message(msg: &str) -> bool {
+    if is_context_overflow_message(msg) || is_non_retryable_error_message(msg) {
         return false;
     }
+    let lower = msg.to_ascii_lowercase();
     const TRANSIENT: &[&str] = &[
         "overloaded",
         "rate limit",
@@ -1020,10 +1271,73 @@ fn is_transient_stream_error_message(msg: &str) -> bool {
     TRANSIENT.iter().any(|p| lower.contains(p))
 }
 
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+fn parse_retry_after_raw_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
-    let secs = raw.parse::<u64>().ok()?;
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    if let Ok(secs_f) = raw.parse::<f64>()
+        && secs_f.is_finite()
+        && secs_f >= 0.0
+    {
+        return Some(secs_f.ceil() as u64);
+    }
+    None
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let secs = parse_retry_after_raw_secs(headers)?;
     Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
+fn format_duration_brief(secs: u64) -> String {
+    if secs >= 3_600 {
+        let h = secs / 3_600;
+        let m = (secs % 3_600) / 60;
+        if m > 0 { format!("{h}h {m}m") } else { format!("{h}h") }
+    } else if secs >= 60 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s > 0 { format!("{m}m {s}s") } else { format!("{m}m") }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Extracts a human-readable rate-limit/quota reset hint from response headers when available.
+fn format_rate_limit_reset(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    for name in [
+        "anthropic-ratelimit-unified-reset",
+        "anthropic-ratelimit-requests-reset",
+        "anthropic-ratelimit-tokens-reset",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+        "x-ratelimit-reset",
+    ] {
+        if let Some(val) = headers.get(name).and_then(|h| h.to_str().ok()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                if let Ok(secs) = trimmed.parse::<u64>()
+                    && secs < 1_000_000_000
+                {
+                    return Some(format!("resets in {}", format_duration_brief(secs)));
+                }
+                return Some(format!("resets at {trimmed}"));
+            }
+        }
+    }
+    if let Some(secs) = parse_retry_after_raw_secs(headers) {
+        return Some(format!("resets in {}", format_duration_brief(secs)));
+    }
+    if let Some(raw) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|h| h.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(format!("retry after {raw}"));
+    }
+    None
 }
 
 fn retry_backoff(base: Duration, attempt: usize) -> Duration {
@@ -1178,7 +1492,10 @@ async fn send_request_with_retry<'a, 'b>(
             }
             Ok(Ok(response)) => {
                 let status = response.status();
+                let retry_after_raw_secs = parse_retry_after_raw_secs(response.headers());
                 let retry_after = parse_retry_after(response.headers());
+                let rate_limit_reset =
+                    (status.as_u16() == 429).then(|| format_rate_limit_reset(response.headers())).flatten();
                 let text = tokio::time::timeout(options.idle_timeout, response.text())
                     .await
                     .ok()
@@ -1283,7 +1600,13 @@ async fn send_request_with_retry<'a, 'b>(
                         continue;
                     }
                 }
-                if is_transient_status(status) && attempt < options.max_retries {
+                let long_wait_limit = retry_after_raw_secs
+                    .is_some_and(|secs| secs > MAX_AUTO_RETRY_AFTER_SECS);
+                if is_transient_status(status)
+                    && !is_non_retryable_error_message(&message)
+                    && !long_wait_limit
+                    && attempt < options.max_retries
+                {
                     attempt += 1;
                     let delay = retry_after.unwrap_or_else(|| retry_backoff(options.base_backoff, attempt));
                     let reason = format!("HTTP {status}");
@@ -1292,6 +1615,25 @@ async fn send_request_with_retry<'a, 'b>(
                     }
                     tokio::time::sleep(delay).await;
                     continue;
+                }
+                if matches!(status.as_u16(), 400 | 422)
+                    && let Some(dir) = resolve_wire_error_dump_dir()
+                {
+                    let _ = write_wire_diagnostic_dump(
+                        &dir,
+                        &format!("http-{}", status.as_u16()),
+                        wire,
+                        &endpoint.model,
+                        &url,
+                        Some(status.as_u16()),
+                        Some(&message),
+                        None,
+                        None,
+                        outgoing.as_ref(),
+                    );
+                }
+                if let Some(reset) = rate_limit_reset {
+                    bail!("the model server said {status}: {message} ({reset})");
                 }
                 bail!("the model server said {status}: {message}");
             }

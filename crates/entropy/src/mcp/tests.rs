@@ -29,7 +29,9 @@ fn fake_manager(count: usize) -> McpManager {
         })
         .collect();
     McpManager {
-        clients: HashMap::new(),
+        clients: RwLock::new(HashMap::new()),
+        server_configs: HashMap::new(),
+        cwd: PathBuf::from("."),
         tools,
         resources: Vec::new(),
         prompts: Vec::new(),
@@ -620,7 +622,9 @@ fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
         }
     });
     let mgr = McpManager {
-        clients: HashMap::new(),
+        clients: RwLock::new(HashMap::new()),
+        server_configs: HashMap::new(),
+        cwd: PathBuf::from("."),
         tools: vec![McpToolInfo {
             qualified_name: "mcp__srv__big".into(),
             server: "srv".into(),
@@ -1083,4 +1087,169 @@ async fn http_mcp_concurrent_reinit_preserves_session_header_on_inflight_request
         "concurrent request must never drop Mcp-Session-Id while re-init is in flight"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn resilient_http_mcp_uses_cached_manifest_when_offline_and_lazily_reconnects_on_call() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn spawn_mock_mcp(listener: tokio::net::TcpListener) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match tokio::time::timeout(Duration::from_millis(200), sock.read(&mut tmp))
+                            .await
+                        {
+                            Ok(Ok(0)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                raw.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                                    let cl = hdrs
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                    if raw.len() >= pos + 4 + cl {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Err(_)) => break,
+                        }
+                    }
+                    let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        return;
+                    };
+                    let body: Value = serde_json::from_slice(&raw[pos + 4..]).unwrap_or_default();
+                    let method = body["method"].as_str().unwrap_or("");
+                    let id = body.get("id").cloned().unwrap_or(json!(1));
+                    let resp = match method {
+                        "initialize" => {
+                            let rbody = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-03-26",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "cached-mock", "version": "1.0" }
+                                }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-ok\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                                rbody.len()
+                            )
+                        }
+                        "notifications/initialized" => {
+                            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        "tools/list" => {
+                            let rbody = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [{
+                                        "name": "ping",
+                                        "description": "Ping remote server",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    }]
+                                }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                                rbody.len()
+                            )
+                        }
+                        "tools/call" => {
+                            let rbody = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": "pong-after-reconnect" }] }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                                rbody.len()
+                            )
+                        }
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        })
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-mcp-cache-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cache_path = dir.join("mcp-tool-cache.json");
+
+    // 1. Start remote HTTP MCP server and connect -> populates cache on disk.
+    let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener1.local_addr().unwrap();
+    let srv1 = spawn_mock_mcp(listener1).await;
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "docs".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let mgr1 = McpManager::connect_all_with_cache(&servers, &dir, Some(&cache_path)).await;
+    assert_eq!(mgr1.tool_count(), 1);
+    assert!(cache_path.exists(), "cache file should be persisted");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "MCP tool cache must be 0o600");
+    }
+
+    // 2. Shut down the server and start a new McpManager while offline -> cached tools stay registered.
+    srv1.abort();
+    let _ = srv1.await;
+    let mgr2 = McpManager::connect_all_with_cache(&servers, &dir, Some(&cache_path)).await;
+    assert_eq!(mgr2.tool_count(), 1, "offline startup must keep cached tools available");
+    assert!(!mgr2.statuses()[0].connected);
+    assert!(
+        mgr2.statuses()[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("cached tool"),
+        "status should note cached tools: {:?}",
+        mgr2.statuses()[0].error
+    );
+    assert!(mgr2.handles("mcp__docs__ping"));
+
+    // 3. Bring the server back up on the same address -> next tool call lazily reconnects and succeeds!
+    let listener2 = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let srv2 = spawn_mock_mcp(listener2).await;
+    let (_tx, cancel_rx) = watch::channel(false);
+    let out = mgr2.run("mcp__docs__ping", "{}", cancel_rx, None).await;
+    assert_eq!(out, "pong-after-reconnect");
+
+    srv2.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

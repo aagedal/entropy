@@ -219,7 +219,11 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
             }
             "assistant" => {
                 let mut blocks: Vec<Value> = Vec::new();
-                if let Some(saved_blocks) = msg["reasoning_blocks"].as_array()
+                let sig_wire_matches = msg["reasoning_signature_wire"]
+                    .as_str()
+                    .is_none_or(|w| w == "anthropic-messages");
+                if sig_wire_matches
+                    && let Some(saved_blocks) = msg["reasoning_blocks"].as_array()
                     && !saved_blocks.is_empty()
                 {
                     for b in saved_blocks {
@@ -249,7 +253,8 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                             _ => {}
                         }
                     }
-                } else if let Some(thinking) = msg["reasoning"].as_str()
+                } else if sig_wire_matches
+                    && let Some(thinking) = msg["reasoning"].as_str()
                     && !thinking.is_empty()
                     && let Some(sig) = msg["reasoning_signature"].as_str()
                     && !sig.is_empty()

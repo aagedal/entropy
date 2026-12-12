@@ -75,8 +75,12 @@ pub fn build_gemini_request_for_window(
             }
             "assistant" => {
                 let mut parts: Vec<Value> = Vec::new();
-                let sig = msg["reasoning_signature"]
+                let sig_wire_matches = msg["reasoning_signature_wire"]
                     .as_str()
+                    .is_none_or(|w| w == "google-genai");
+                let sig = sig_wire_matches
+                    .then(|| msg["reasoning_signature"].as_str())
+                    .flatten()
                     .filter(|s| !s.is_empty());
                 let has_calls = msg["tool_calls"]
                     .as_array()

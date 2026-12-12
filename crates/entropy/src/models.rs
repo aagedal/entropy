@@ -1,11 +1,49 @@
 //! OpenAI-compatible model endpoint helpers: built-in provider presets, URL normalization,
 //! context-window inference, and `/v1/models` discovery.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Optional per-endpoint/profile sampling parameters and provider-specific extra JSON fields.
+///
+/// Leaving fields unset (`None` / empty) preserves the model server's own recommended defaults
+/// (e.g. Unsloth Studio / `llama-server` / cloud defaults).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RequestOverrides {
+    /// Sampling temperature override (typically `0.0..=2.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Nucleus sampling `top_p` override (typically `0.0..=1.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    /// Additional top-level JSON request fields merged into outgoing model calls (e.g. `top_k`,
+    /// `min_p`, `presence_penalty`, `repeat_penalty`). Structural wire fields (`model`, `messages`,
+    /// `input`, `contents`, `system`, `instructions`, `tools`, `stream`) are never overwritten.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_body: BTreeMap<String, Value>,
+}
+
+impl RequestOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none() && self.top_p.is_none() && self.extra_body.is_empty()
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if let Some(t) = other.temperature.filter(|v| v.is_finite()) {
+            self.temperature = Some(t);
+        }
+        if let Some(p) = other.top_p.filter(|v| v.is_finite()) {
+            self.top_p = Some(p);
+        }
+        for (k, v) in &other.extra_body {
+            self.extra_body.insert(k.clone(), v.clone());
+        }
+    }
+}
 
 /// Desired reasoning / thinking budget for models that support configurable thinking.
 ///
@@ -292,6 +330,15 @@ pub const BUILTIN_PROVIDERS: &[ProviderPreset] = &[
         is_local: true,
     },
     ProviderPreset {
+        id: "unsloth",
+        label: "Unsloth Studio",
+        base_url: "http://127.0.0.1:8888/v1",
+        wire: WireProtocol::OpenAiCompletions,
+        api_key_env: None,
+        default_model: None,
+        is_local: true,
+    },
+    ProviderPreset {
         id: "openai",
         label: "OpenAI",
         base_url: "https://api.openai.com/v1",
@@ -392,6 +439,7 @@ pub fn find_provider_preset(name: &str) -> Option<&'static ProviderPreset> {
         "llama" | "llamacpp" | "llama.cpp" => "llama-server",
         "lm-studio" | "lm_studio" => "lmstudio",
         "agent-superviser" | "agent_superviser" => "superviser",
+        "unsloth-studio" | "unsloth_studio" | "unsloth-desktop" => "unsloth",
         "grok" => "xai",
         other => other,
     };
@@ -444,6 +492,9 @@ pub fn infer_context_window(model_id: &str) -> Option<u64> {
     }
     if m.contains("codestral") || m.contains("devstral") || m.contains("mistral-large") {
         return Some(128_000);
+    }
+    if m.contains("qwen4") || m.contains("qwen-4") {
+        return Some(1_048_576);
     }
     if m.contains("llama-3.3") || m.contains("llama-3.1") || m.contains("qwen3") {
         return Some(128_000);

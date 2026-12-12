@@ -101,9 +101,10 @@ pub use mcp::{
 };
 pub use models::{
     BUILTIN_PROVIDERS, CacheWarmingMode, ModelInfo, ModelLoadStatus, ModelPricing, ProviderPreset,
-    ReasoningEffort, ReasoningSummary, WireProtocol, completions_url, default_stream_idle_timeout,
-    endpoint_url, estimate_cost_usd, estimate_model_pricing, fetch_models, find_provider_by_url,
-    find_provider_preset, format_usd, infer_context_window, is_local_url, normalize_base_url,
+    ReasoningEffort, ReasoningSummary, RequestOverrides, WireProtocol, completions_url,
+    default_stream_idle_timeout, endpoint_url, estimate_cost_usd, estimate_model_pricing,
+    fetch_models, find_provider_by_url, find_provider_preset, format_usd, infer_context_window,
+    is_local_url, normalize_base_url,
 };
 pub use profile::{HostMemorySnapshot, RuntimeProfile, RuntimeTier, probe_host_memory};
 pub use prompt::{

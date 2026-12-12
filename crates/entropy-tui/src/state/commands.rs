@@ -1277,14 +1277,61 @@ impl AppState {
             }
             "think" | "effort" => {
                 if rest.is_empty() {
+                    let first_note = self
+                        .connection
+                        .first_step_effort
+                        .map(|e| format!(" · first-step: `{}`", e.config_value()))
+                        .unwrap_or_default();
                     self.push_notice(
                         format!(
-                            "Reasoning budget: `{}` · Responses summary: `{}`. Use `/think auto|off|low|medium|high` or `/think summary auto|concise|detailed|none`.",
+                            "Reasoning budget: `{}`{first_note} · Responses summary: `{}`. Use `/think auto|off|low|medium|high`, `/think first <effort|clear>`, or `/think summary auto|concise|detailed|none`.",
                             self.connection.reasoning_effort.config_value(),
                             self.connection.reasoning_summary.config_value()
                         ),
                         false,
                     );
+                } else if let Some(first_arg) = rest
+                    .strip_prefix("first")
+                    .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                    .map(str::trim)
+                {
+                    if first_arg.is_empty() {
+                        let cur = self
+                            .connection
+                            .first_step_effort
+                            .map(|e| e.config_value())
+                            .unwrap_or("unset");
+                        self.push_notice(
+                            format!(
+                                "First-step reasoning budget: `{cur}`. Use `/think first auto|off|low|medium|high|clear`."
+                            ),
+                            false,
+                        );
+                    } else if matches!(
+                        first_arg.to_ascii_lowercase().as_str(),
+                        "clear" | "unset" | "reset"
+                    ) {
+                        self.connection.first_step_effort = None;
+                        self.push_notice(
+                            "Cleared first-step reasoning override (all steps use the main reasoning budget).",
+                            false,
+                        );
+                    } else if let Some(effort) = ReasoningEffort::parse(first_arg) {
+                        self.connection.first_step_effort = Some(effort);
+                        self.push_notice(
+                            format!(
+                                "First-step reasoning budget set to `{}` (follow-up tool steps use `{}`).",
+                                effort.config_value(),
+                                self.connection.reasoning_effort.config_value()
+                            ),
+                            false,
+                        );
+                    } else {
+                        self.push_notice(
+                            "Usage: `/think first auto|off|low|medium|high|clear`.",
+                            true,
+                        );
+                    }
                 } else if let Some(sum_arg) = rest
                     .strip_prefix("summary")
                     .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
@@ -1318,7 +1365,7 @@ impl AppState {
                     );
                 } else {
                     self.push_notice(
-                        "Usage: `/think auto|off|low|medium|high` or `/think summary auto|concise|detailed|none`.",
+                        "Usage: `/think auto|off|low|medium|high`, `/think first <effort|clear>`, or `/think summary auto|concise|detailed|none`.",
                         true,
                     );
                 }

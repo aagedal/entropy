@@ -100,10 +100,11 @@ pub fn build_responses_request_with_options(
             let func = t.get("function")?;
             let name = func.get("name")?.as_str()?;
             let description = func.get("description").and_then(Value::as_str).unwrap_or("");
-            let parameters = func
+            let raw_parameters = func
                 .get("parameters")
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let parameters = sanitize_responses_schema(&raw_parameters);
             Some(json!({
                 "type": "function",
                 "name": name,
@@ -116,6 +117,110 @@ pub fn build_responses_request_with_options(
         body["tools"] = Value::Array(resp_tools);
     }
     body
+}
+
+/// Normalizes JSON Schema tool parameter objects for OpenAI Responses (`/v1/responses`),
+/// ensuring root objects always carry `type: "object"` and `properties: {}`, arrays have
+/// `items`, and nested property maps (including parameters literally named `"properties"`,
+/// `"$schema"`, or `"required"`) are preserved verbatim without being mangled as schema keywords.
+pub(crate) fn sanitize_responses_schema(schema: &Value) -> Value {
+    let mut normalized = sanitize_responses_schema_node(schema, 0);
+    let Some(obj) = normalized.as_object_mut() else {
+        return json!({ "type": "object", "properties": {} });
+    };
+    obj.entry("type").or_insert_with(|| json!("object"));
+    if !obj.get("properties").is_some_and(Value::is_object) {
+        obj.insert("properties".into(), json!({}));
+    }
+    normalized
+}
+
+fn sanitize_responses_schema_node(schema: &Value, depth: usize) -> Value {
+    if depth > 24 {
+        return json!({});
+    }
+    match schema {
+        Value::Object(map) => {
+            let mut clean = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                match k.as_str() {
+                    // Top-level JSON Schema meta keywords rejected by strict OpenAI validators.
+                    "$schema" | "$id" => continue,
+                    // Property maps contain user parameter names (which may literally be named
+                    // `"properties"`, `"$schema"`, `"required"`, etc.). Never strip or rewrite
+                    // keys inside the property map; recurse only on each property's schema value.
+                    "properties" | "patternProperties" | "$defs" | "definitions" => {
+                        if let Some(entries) = v.as_object() {
+                            let mut clean_entries = serde_json::Map::with_capacity(entries.len());
+                            for (prop_name, prop_schema) in entries {
+                                clean_entries.insert(
+                                    prop_name.clone(),
+                                    sanitize_responses_schema_node(prop_schema, depth + 1),
+                                );
+                            }
+                            clean.insert(k.clone(), Value::Object(clean_entries));
+                        } else if k == "properties" {
+                            clean.insert(k.clone(), json!({}));
+                        }
+                    }
+                    "required" => {
+                        if let Some(arr) = v.as_array() {
+                            let strings: Vec<Value> = arr
+                                .iter()
+                                .filter_map(|item| item.as_str().map(|s| json!(s)))
+                                .collect();
+                            clean.insert(k.clone(), Value::Array(strings));
+                        }
+                    }
+                    "items" => {
+                        clean.insert(k.clone(), sanitize_responses_schema_node(v, depth + 1));
+                    }
+                    "anyOf" | "oneOf" | "allOf" => {
+                        if let Some(arr) = v.as_array() {
+                            let branches: Vec<Value> = arr
+                                .iter()
+                                .map(|b| sanitize_responses_schema_node(b, depth + 1))
+                                .collect();
+                            clean.insert(k.clone(), Value::Array(branches));
+                        }
+                    }
+                    "additionalProperties" => {
+                        if v.is_boolean() {
+                            clean.insert(k.clone(), v.clone());
+                        } else if v.is_object() {
+                            clean.insert(k.clone(), sanitize_responses_schema_node(v, depth + 1));
+                        }
+                    }
+                    _ => {
+                        clean.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            let is_object_type = clean.get("type").and_then(Value::as_str) == Some("object")
+                || clean
+                    .get("type")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some("object")));
+            if is_object_type && !clean.get("properties").is_some_and(Value::is_object) {
+                clean.insert("properties".into(), json!({}));
+            }
+            let is_array_type = clean.get("type").and_then(Value::as_str) == Some("array")
+                || clean
+                    .get("type")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some("array")));
+            if is_array_type && !clean.contains_key("items") {
+                clean.insert("items".into(), json!({}));
+            }
+            Value::Object(clean)
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| sanitize_responses_schema_node(v, depth + 1))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
@@ -312,6 +417,23 @@ pub fn consume_responses_sse(
                     reply.content.push_str(d);
                 }
             }
+            "response.refusal.delta" => {
+                if let Some(d) = value["delta"].as_str() {
+                    reply.refusal.push_str(d);
+                    if !d.trim().is_empty() {
+                        reply.stop_reason = Some(StopReason::Other("refusal".into()));
+                    }
+                }
+            }
+            "response.refusal.done" => {
+                if reply.refusal.is_empty()
+                    && let Some(r) = value["refusal"].as_str()
+                    && !r.trim().is_empty()
+                {
+                    reply.refusal.push_str(r);
+                    reply.stop_reason = Some(StopReason::Other("refusal".into()));
+                }
+            }
             "response.reasoning_summary_part.added" => {
                 if !reply.reasoning.is_empty() && !reply.reasoning.ends_with('\n') {
                     reply.reasoning.push_str("\n\n");
@@ -372,6 +494,22 @@ pub fn consume_responses_sse(
                         calls.push(ToolCall { id, name, arguments });
                         state.output_to_call.insert(out_idx, call_idx);
                     }
+                } else if item["type"].as_str() == Some("message")
+                    && reply.refusal.is_empty()
+                    && let Some(parts) = item["content"].as_array()
+                {
+                    for part in parts {
+                        if part["type"].as_str() == Some("refusal")
+                            && let Some(r) = part["refusal"].as_str()
+                            && !r.trim().is_empty()
+                        {
+                            if !reply.refusal.is_empty() {
+                                reply.refusal.push('\n');
+                            }
+                            reply.refusal.push_str(r);
+                            reply.stop_reason = Some(StopReason::Other("refusal".into()));
+                        }
+                    }
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -403,7 +541,9 @@ pub fn consume_responses_sse(
                 let incomplete_reason = resp["incomplete_details"]["reason"]
                     .as_str()
                     .filter(|s| !s.is_empty());
-                if let Some(reason) =
+                if !reply.refusal.trim().is_empty() {
+                    reply.stop_reason = Some(StopReason::Other("refusal".into()));
+                } else if let Some(reason) =
                     StopReason::from_responses_status(status, incomplete_reason, !calls.is_empty())
                 {
                     reply.stop_reason = Some(reason);

@@ -1099,6 +1099,7 @@ fn subagent_wire_prep_repairs_dangling_calls_keeps_interleaved_reasoning_and_tag
         cut_mid_thought: false,
         reasoning_tokens: 0,
         repetition_abort: None,
+        refusal: String::new(),
     };
     let anth_msg = build_assistant_message(&reply, crate::WireProtocol::AnthropicMessages, true);
     assert_eq!(anth_msg["reasoning_signature_wire"], "anthropic-messages");

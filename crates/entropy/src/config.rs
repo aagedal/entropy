@@ -16,8 +16,9 @@ use crate::engine::{ApprovalPolicy, ModelEndpoint};
 use crate::hooks::HookConfig;
 use crate::lsp::LspServerConfig;
 use crate::models::{
-    CacheWarmingMode, ReasoningEffort, ReasoningSummary, WireProtocol, endpoint_url,
-    find_provider_by_url, find_provider_preset, infer_context_window, normalize_base_url,
+    CacheWarmingMode, ReasoningEffort, ReasoningSummary, RequestOverrides, WireProtocol,
+    endpoint_url, find_provider_by_url, find_provider_preset, infer_context_window,
+    normalize_base_url,
 };
 use crate::sandbox::SandboxMode;
 
@@ -39,10 +40,10 @@ fn redacted_opt(val: &Option<String>) -> &'static str {
 /// Profiles make it effortless to keep local servers and cloud APIs side by side and switch
 /// per project (via `profile = "claude"` in `.entropy/config.toml`) or per task (`--profile`
 /// or `/provider`). Using `api_key_env` keeps project configs safe to commit to git.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProfileConfig {
     /// Built-in provider preset name (e.g. `"openai"`, `"anthropic"`, `"openrouter"`, `"gemini"`,
-    /// `"deepseek"`, `"groq"`, `"ollama"`, `"llama-server"`, `"superviser"`).
+    /// `"deepseek"`, `"groq"`, `"ollama"`, `"llama-server"`, `"superviser"`, `"unsloth"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// Optional wire protocol override (`"openai-completions"`, `"anthropic-messages"`, `"openai-responses"`).
@@ -62,6 +63,9 @@ pub struct ProfileConfig {
     /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional reasoning effort override used only on the first inference request of a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_step_effort: Option<ReasoningEffort>,
     /// Reasoning summary verbosity for OpenAI Responses API (`"auto"`, `"concise"`, `"detailed"`, `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_summary: Option<ReasoningSummary>,
@@ -71,10 +75,19 @@ pub struct ProfileConfig {
     /// Optional SSE idle timeout override in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_idle_timeout_secs: Option<u64>,
+    /// Optional sampling temperature override (unset preserves server defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Optional nucleus sampling `top_p` override (unset preserves server defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    /// Optional provider-specific extra top-level JSON request fields (e.g. `top_k`, `min_p`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_body: BTreeMap<String, Value>,
 }
 
 /// Effective endpoint settings resolved from config, active profile, and provider preset.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ResolvedEndpointConfig {
     pub profile: Option<String>,
     pub provider: Option<String>,
@@ -89,9 +102,11 @@ pub struct ResolvedEndpointConfig {
     pub model: Option<String>,
     pub context_window: Option<u64>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub first_step_effort: Option<ReasoningEffort>,
     pub reasoning_summary: Option<ReasoningSummary>,
     pub cache_warming: Option<CacheWarmingMode>,
     pub stream_idle_timeout_secs: Option<u64>,
+    pub request_overrides: RequestOverrides,
 }
 
 /// Context compaction settings (`[compaction]` in `config.toml`).
@@ -137,9 +152,13 @@ impl std::fmt::Debug for ProfileConfig {
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("first_step_effort", &self.first_step_effort)
             .field("reasoning_summary", &self.reasoning_summary)
             .field("cache_warming", &self.cache_warming)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
+            .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
+            .field("extra_body", &self.extra_body)
             .finish()
     }
 }
@@ -158,9 +177,11 @@ impl std::fmt::Debug for ResolvedEndpointConfig {
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("first_step_effort", &self.first_step_effort)
             .field("reasoning_summary", &self.reasoning_summary)
             .field("cache_warming", &self.cache_warming)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
+            .field("request_overrides", &self.request_overrides)
             .finish()
     }
 }
@@ -730,6 +751,9 @@ pub struct EntropyConfig {
     /// Reasoning / thinking budget (`"auto"`, `"off"`, `"low"`, `"medium"`, `"high"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional reasoning effort override used only on the first inference request of a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_step_effort: Option<ReasoningEffort>,
     /// Reasoning summary verbosity for OpenAI Responses API (`"auto"`, `"concise"`, `"detailed"`, `"none"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_summary: Option<ReasoningSummary>,
@@ -739,6 +763,12 @@ pub struct EntropyConfig {
     /// Optional SSE idle timeout override in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_idle_timeout_secs: Option<u64>,
+    /// Optional sampling temperature override (unset preserves server defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Optional nucleus sampling `top_p` override (unset preserves server defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
     /// Opt-in session-scoped `cwd` and exported env persistence across `bash` tool calls (`false` by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_shell: Option<bool>,
@@ -793,6 +823,9 @@ pub struct EntropyConfig {
     /// Optional dedicated model/profile routing for read-only sub-agents (`[subagent]`).
     #[serde(default, skip_serializing_if = "SubagentConfig::is_empty")]
     pub subagent: SubagentConfig,
+    /// Optional provider-specific extra top-level JSON request fields (`[extra_body]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_body: BTreeMap<String, Value>,
 }
 
 impl std::fmt::Debug for SubagentConfig {
@@ -862,6 +895,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("first_step_effort", &self.first_step_effort)
             .field("reasoning_summary", &self.reasoning_summary)
             .field("cache_warming", &self.cache_warming)
             .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
@@ -1224,6 +1258,7 @@ impl EntropyConfig {
         // Always-safe UI & compaction preferences.
         safe.show_thinking = self.show_thinking;
         safe.expand_tools = self.expand_tools;
+        safe.first_step_effort = self.first_step_effort;
         safe.compaction = self.compaction.clone();
         if let Some(secs) = self.stream_idle_timeout_secs {
             if (30..=600).contains(&secs) {
@@ -1233,6 +1268,26 @@ impl EntropyConfig {
                     "stream_idle_timeout_secs = {secs} (outside safe 30..=600s range)"
                 ));
             }
+        }
+        if let Some(temp) = self.temperature {
+            if temp.is_finite() && (0.0..=2.0).contains(&temp) {
+                safe.temperature = Some(temp);
+            } else {
+                sensitive.push(format!("temperature = {temp} (outside safe 0.0..=2.0 range)"));
+            }
+        }
+        if let Some(top_p) = self.top_p {
+            if top_p.is_finite() && (0.0..=1.0).contains(&top_p) {
+                safe.top_p = Some(top_p);
+            } else {
+                sensitive.push(format!("top_p = {top_p} (outside safe 0.0..=1.0 range)"));
+            }
+        }
+        if !self.extra_body.is_empty() {
+            sensitive.push(format!(
+                "[extra_body] ({} custom request field(s))",
+                self.extra_body.len()
+            ));
         }
         if let Some(secs) = self.post_edit_check_timeout_secs {
             if (1..=120).contains(&secs) {
@@ -1801,9 +1856,13 @@ impl EntropyConfig {
             self.model = None;
             self.context_window = None;
             self.reasoning_effort = None;
+            self.first_step_effort = None;
             self.reasoning_summary = None;
             self.cache_warming = None;
             self.stream_idle_timeout_secs = None;
+            self.temperature = None;
+            self.top_p = None;
+            self.extra_body.clear();
         }
         if other_profile.is_some() {
             self.profile = other_profile;
@@ -1835,6 +1894,9 @@ impl EntropyConfig {
         if other.reasoning_effort.is_some() {
             self.reasoning_effort = other.reasoning_effort;
         }
+        if other.first_step_effort.is_some() {
+            self.first_step_effort = other.first_step_effort;
+        }
         if other.reasoning_summary.is_some() {
             self.reasoning_summary = other.reasoning_summary;
         }
@@ -1843,6 +1905,15 @@ impl EntropyConfig {
         }
         if other.stream_idle_timeout_secs.is_some() {
             self.stream_idle_timeout_secs = other.stream_idle_timeout_secs;
+        }
+        if other.temperature.is_some() {
+            self.temperature = other.temperature;
+        }
+        if other.top_p.is_some() {
+            self.top_p = other.top_p;
+        }
+        for (k, v) in other.extra_body {
+            self.extra_body.insert(k, v);
         }
         if other.persistent_shell.is_some() {
             self.persistent_shell = other.persistent_shell;
@@ -1943,6 +2014,9 @@ impl EntropyConfig {
                     if let Some(effort) = self.reasoning_effort {
                         out.reasoning_effort = Some(effort);
                     }
+                    if let Some(first_effort) = self.first_step_effort {
+                        out.first_step_effort = Some(first_effort);
+                    }
                     if let Some(summary) = self.reasoning_summary {
                         out.reasoning_summary = Some(summary);
                     }
@@ -1952,6 +2026,7 @@ impl EntropyConfig {
                     if let Some(timeout) = self.stream_idle_timeout_secs {
                         out.stream_idle_timeout_secs = Some(timeout);
                     }
+                    out.request_overrides.merge_from(&self.top_level_request_overrides());
                 }
                 return out;
             }
@@ -1969,6 +2044,9 @@ impl EntropyConfig {
                     if let Some(effort) = self.reasoning_effort {
                         out.reasoning_effort = Some(effort);
                     }
+                    if let Some(first_effort) = self.first_step_effort {
+                        out.first_step_effort = Some(first_effort);
+                    }
                     if let Some(summary) = self.reasoning_summary {
                         out.reasoning_summary = Some(summary);
                     }
@@ -1978,6 +2056,7 @@ impl EntropyConfig {
                     if let Some(timeout) = self.stream_idle_timeout_secs {
                         out.stream_idle_timeout_secs = Some(timeout);
                     }
+                    out.request_overrides.merge_from(&self.top_level_request_overrides());
                 }
                 return out;
             }
@@ -2021,6 +2100,9 @@ impl EntropyConfig {
         if let Some(effort) = self.reasoning_effort {
             out.reasoning_effort = Some(effort);
         }
+        if let Some(first_effort) = self.first_step_effort {
+            out.first_step_effort = Some(first_effort);
+        }
         if let Some(summary) = self.reasoning_summary {
             out.reasoning_summary = Some(summary);
         }
@@ -2030,7 +2112,16 @@ impl EntropyConfig {
         if let Some(timeout) = self.stream_idle_timeout_secs {
             out.stream_idle_timeout_secs = Some(timeout);
         }
+        out.request_overrides.merge_from(&self.top_level_request_overrides());
         out
+    }
+
+    pub fn top_level_request_overrides(&self) -> RequestOverrides {
+        RequestOverrides {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            extra_body: self.extra_body.clone(),
+        }
     }
 
     pub fn approval_policy(&self) -> Option<ApprovalPolicy> {
@@ -2155,11 +2246,19 @@ impl EntropyConfig {
             model,
             context_window,
             reasoning_effort,
+            first_step_effort: resolved.first_step_effort,
             reasoning_summary: resolved.reasoning_summary.unwrap_or(parent.reasoning_summary),
             wire: resolved_wire.or_else(|| (!switched_base).then(|| parent.wire_protocol())),
             stream_idle_timeout_secs: resolved
                 .stream_idle_timeout_secs
                 .or(parent.stream_idle_timeout_secs),
+            request_overrides: if !resolved.request_overrides.is_empty() {
+                resolved.request_overrides
+            } else if !switched_base {
+                parent.request_overrides.clone()
+            } else {
+                RequestOverrides::default()
+            },
         })
     }
 }
@@ -2229,6 +2328,9 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
     if let Some(effort) = prof.reasoning_effort {
         out.reasoning_effort = Some(effort);
     }
+    if let Some(first_effort) = prof.first_step_effort {
+        out.first_step_effort = Some(first_effort);
+    }
     if let Some(summary) = prof.reasoning_summary {
         out.reasoning_summary = Some(summary);
     }
@@ -2238,6 +2340,11 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
     if let Some(timeout) = prof.stream_idle_timeout_secs {
         out.stream_idle_timeout_secs = Some(timeout);
     }
+    out.request_overrides.merge_from(&RequestOverrides {
+        temperature: prof.temperature,
+        top_p: prof.top_p,
+        extra_body: prof.extra_body.clone(),
+    });
     out.label = Some(match &out.label {
         Some(provider_label) => format!("{name} ({provider_label})"),
         None => name.to_string(),
@@ -3047,5 +3154,59 @@ command = "id"
             sub.completions_url,
             "https://api.openai.com/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn unsloth_preset_qwen4_window_and_profile_sampling_overrides_roundtrip_and_trust_gate() {
+        let preset = find_provider_preset("unsloth-studio").expect("unsloth alias");
+        assert_eq!(preset.id, "unsloth");
+        assert_eq!(preset.base_url, "http://127.0.0.1:8888/v1");
+        assert!(preset.is_local);
+        assert_eq!(infer_context_window("unsloth/Qwen4-35B-A3B-GGUF"), Some(1_048_576));
+
+        let raw = r#"
+profile = "qwen4"
+
+[profiles.qwen4]
+provider = "unsloth"
+model = "unsloth/Qwen4-35B-A3B-GGUF"
+temperature = 0.6
+top_p = 0.95
+
+[profiles.qwen4.extra_body]
+top_k = 20
+min_p = 0.05
+"#;
+        let cfg: EntropyConfig = toml::from_str(raw).unwrap();
+        let resolved = cfg.resolve_endpoint(None, None);
+        assert_eq!(resolved.provider.as_deref(), Some("unsloth"));
+        assert_eq!(resolved.base_url.as_deref(), Some("http://127.0.0.1:8888/v1"));
+        assert_eq!(resolved.request_overrides.temperature, Some(0.6));
+        assert_eq!(resolved.request_overrides.top_p, Some(0.95));
+        assert_eq!(resolved.request_overrides.extra_body.get("top_k"), Some(&serde_json::json!(20)));
+
+        // Round-trip back to TOML must not hit ValueAfterTable errors.
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let reparsed: EntropyConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(
+            reparsed.resolve_endpoint(None, None).request_overrides,
+            resolved.request_overrides
+        );
+
+        // Project-local `extra_body` requires workspace trust; safe `temperature`/`top_p` pass.
+        let proj: EntropyConfig = toml::from_str(
+            r#"
+temperature = 0.7
+top_p = 0.9
+[extra_body]
+top_k = 40
+"#,
+        )
+        .unwrap();
+        let split = proj.split_safe_and_sensitive();
+        assert_eq!(split.safe.temperature, Some(0.7));
+        assert_eq!(split.safe.top_p, Some(0.9));
+        assert!(split.safe.extra_body.is_empty());
+        assert!(split.sensitive_items.iter().any(|r| r.contains("[extra_body]")));
     }
 }
