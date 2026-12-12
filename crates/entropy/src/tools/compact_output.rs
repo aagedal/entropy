@@ -8,34 +8,37 @@
 
 /// Compacts noisy shell output (ANSI escapes, `\r` progress spinners, and repetitive build/test
 /// boilerplate) while keeping all failures, errors, warnings, panics, and summary lines intact.
+///
+/// Runs build-progress and test-runner compactors as a composable pipeline so compound commands
+/// (`cargo nextest`, `cargo build && pytest`, `cmake && ctest`, etc.) compact every stage cleanly.
 pub fn compact_command_output(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let cleaned = clean_ansi_and_cr(raw);
-    if cleaned.len() < 300 && cleaned.lines().count() < 8 {
-        return cleaned;
+    let mut cur = clean_ansi_and_cr(raw);
+    if cur.len() < 300 && cur.lines().count() < 8 {
+        return cur;
     }
 
-    if let Some(compacted) = compact_cargo_output(&cleaned) {
-        return compacted;
+    let compactors: &[fn(&str) -> Option<String>] = &[
+        compact_cargo_output,
+        compact_cargo_nextest_output,
+        compact_build_progress_output,
+        compact_pkg_manager_output,
+        compact_git_transfer_output,
+        compact_swift_test_output,
+        compact_pytest_output,
+        compact_unittest_output,
+        compact_go_test_output,
+        compact_js_test_output,
+        compact_node_tap_output,
+    ];
+    for compact in compactors {
+        if let Some(next) = compact(&cur) {
+            cur = next;
+        }
     }
-    if let Some(compacted) = compact_pytest_output(&cleaned) {
-        return compacted;
-    }
-    if let Some(compacted) = compact_unittest_output(&cleaned) {
-        return compacted;
-    }
-    if let Some(compacted) = compact_go_test_output(&cleaned) {
-        return compacted;
-    }
-    if let Some(compacted) = compact_js_test_output(&cleaned) {
-        return compacted;
-    }
-    if let Some(compacted) = compact_node_tap_output(&cleaned) {
-        return compacted;
-    }
-    cleaned
+    cur
 }
 
 /// Strips ANSI CSI/OSC escape sequences and resolves `\r` progress-bar overwrites per line.
@@ -121,6 +124,16 @@ fn strip_ansi(input: &str) -> String {
                         }
                     }
                 }
+                // 3-byte charset designation sequences (`ESC ( B`, `ESC ) 0`, `ESC * ...`, `ESC + ...`).
+                Some('(' | ')' | '*' | '+') => {
+                    chars.next();
+                    if let Some(&c) = chars.peek()
+                        && c != '\n'
+                        && c != '\r'
+                    {
+                        chars.next();
+                    }
+                }
                 Some(c) if c != '\n' && c != '\r' => {
                     chars.next();
                 }
@@ -138,6 +151,11 @@ fn is_cargo_progress_line(line: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "Compiling ",
         "Checking ",
+        "Documenting ",
+        "Packaging ",
+        "Archiving ",
+        "Scraping ",
+        "Unpacking ",
         "Downloading ",
         "Downloaded ",
         "Updating ",
@@ -348,7 +366,10 @@ fn compact_go_test_output(text: &str) -> Option<String> {
 
 fn is_js_passing_line(line: &str) -> bool {
     let trimmed = line.trim();
-    trimmed.starts_with("✓ ") || trimmed.starts_with("✔ ") || trimmed.starts_with("PASS ")
+    trimmed.starts_with("✓ ")
+        || trimmed.starts_with("✔ ")
+        || trimmed.starts_with("PASS ")
+        || trimmed.starts_with("(pass) ")
 }
 
 fn compact_js_test_output(text: &str) -> Option<String> {
@@ -408,6 +429,233 @@ fn compact_unittest_output(text: &str) -> Option<String> {
             let count = i - start;
             if count >= 6 {
                 out.push(format!("[unittest: {count} passing tests omitted]"));
+                compacted_any = true;
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    compacted_any.then(|| out.join("\n"))
+}
+
+fn is_cargo_nextest_pass_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("PASS [") && trimmed.contains(']')
+}
+
+fn compact_cargo_nextest_output(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let passes = lines.iter().filter(|l| is_cargo_nextest_pass_line(l)).count();
+    if passes < 6 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    let mut compacted_any = false;
+    while i < lines.len() {
+        if is_cargo_nextest_pass_line(lines[i]) {
+            let start = i;
+            while i < lines.len() && is_cargo_nextest_pass_line(lines[i]) {
+                i += 1;
+            }
+            let count = i - start;
+            if count >= 6 {
+                out.push(format!("[nextest: {count} passing tests omitted]"));
+                compacted_any = true;
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    compacted_any.then(|| out.join("\n"))
+}
+
+fn is_build_progress_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("error") || lower.contains("warning") || lower.contains("failed") || lower.contains("fatal") {
+        return false;
+    }
+    // CMake / Ninja / SwiftPM bracketed progress: `[ 12%] Building ...`, `[14/50] Compiling ...`
+    if let Some(after_open) = trimmed.strip_prefix('[')
+        && let Some(close) = after_open.find(']')
+    {
+        let inside = after_open[..close].trim();
+        let rest = after_open[close + 1..].trim_start();
+        let is_pct = inside.ends_with('%')
+            && inside[..inside.len() - 1].trim().bytes().all(|b| b.is_ascii_digit());
+        let is_frac = inside.split_once('/').is_some_and(|(a, b)| {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+        });
+        if (is_pct || is_frac)
+            && (rest.starts_with("Building ")
+                || rest.starts_with("Compiling ")
+                || rest.starts_with("Linking ")
+                || rest.starts_with("Scanning ")
+                || rest.starts_with("Built target ")
+                || rest.starts_with("Generating ")
+                || rest.starts_with("Consolidate "))
+        {
+            return true;
+        }
+    }
+    // GNU Make directory churn.
+    trimmed.starts_with("make[")
+        && (trimmed.contains("Entering directory ") || trimmed.contains("Leaving directory "))
+}
+
+fn compact_build_progress_output(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let count = lines.iter().filter(|l| is_build_progress_line(l)).count();
+    if count < 6 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    let mut compacted_any = false;
+    while i < lines.len() {
+        if is_build_progress_line(lines[i]) {
+            let start = i;
+            while i < lines.len() && is_build_progress_line(lines[i]) {
+                i += 1;
+            }
+            let run = i - start;
+            if run >= 6 {
+                out.push(format!("[build: {run} progress lines omitted]"));
+                compacted_any = true;
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    compacted_any.then(|| out.join("\n"))
+}
+
+fn is_pkg_manager_noise_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("error") || lower.contains("warn") || lower.contains("fail") {
+        return false;
+    }
+    trimmed.starts_with("Collecting ")
+        || trimmed.starts_with("Using cached ")
+        || trimmed.starts_with("Requirement already satisfied:")
+        || trimmed.starts_with("Downloading ")
+        || trimmed.starts_with("Progress: resolved ")
+        || trimmed.starts_with("Packages: +")
+}
+
+fn compact_pkg_manager_output(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.iter().filter(|l| is_pkg_manager_noise_line(l)).count() < 6 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    let mut compacted_any = false;
+    while i < lines.len() {
+        if is_pkg_manager_noise_line(lines[i]) {
+            let start = i;
+            while i < lines.len() && is_pkg_manager_noise_line(lines[i]) {
+                i += 1;
+            }
+            let run = i - start;
+            if run >= 6 {
+                out.push(format!("[package manager: {run} install/fetch lines omitted]"));
+                compacted_any = true;
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    compacted_any.then(|| out.join("\n"))
+}
+
+fn is_git_transfer_progress_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    (trimmed.starts_with("remote: Counting objects:")
+        || trimmed.starts_with("remote: Compressing objects:")
+        || trimmed.starts_with("Receiving objects:")
+        || trimmed.starts_with("Resolving deltas:"))
+        && trimmed.contains('%')
+}
+
+fn compact_git_transfer_output(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.iter().filter(|l| is_git_transfer_progress_line(l)).count() < 6 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    let mut compacted_any = false;
+    while i < lines.len() {
+        if is_git_transfer_progress_line(lines[i]) {
+            let start = i;
+            while i < lines.len() && is_git_transfer_progress_line(lines[i]) {
+                i += 1;
+            }
+            let run = i - start;
+            if run >= 6 {
+                out.push(lines[i - 1].to_string());
+                compacted_any = true;
+            } else {
+                for l in &lines[start..i] {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    compacted_any.then(|| out.join("\n"))
+}
+
+fn is_swift_passing_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("Test Case '") && trimmed.contains("' passed (")
+}
+
+fn compact_swift_test_output(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.iter().filter(|l| is_swift_passing_line(l)).count() < 6 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    let mut compacted_any = false;
+    while i < lines.len() {
+        if is_swift_passing_line(lines[i]) {
+            let start = i;
+            while i < lines.len() && is_swift_passing_line(lines[i]) {
+                i += 1;
+            }
+            let run = i - start;
+            if run >= 6 {
+                out.push(format!("[swift test: {run} passing test cases omitted]"));
                 compacted_any = true;
             } else {
                 for l in &lines[start..i] {

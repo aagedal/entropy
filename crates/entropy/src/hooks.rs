@@ -528,7 +528,8 @@ fn interpolate_hook_template(template: &str, tool: &str, path: &str, args: &str)
 }
 
 fn hook_tail(output: &str) -> String {
-    let trimmed = output.trim();
+    let cleaned = crate::clean_ansi_and_cr(output);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return String::new();
     }

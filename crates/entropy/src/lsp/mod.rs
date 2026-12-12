@@ -1045,9 +1045,28 @@ impl LspManager {
         self
     }
 
-    /// Returns whether any explicit server is enabled or auto-detection is active.
+    /// Returns whether any explicit server is enabled or (when `auto_detect` is on) at least one
+    /// built-in LSP server binary is resolvable in `PATH`, keeping idle `lsp` schema overhead at 0
+    /// tokens on machines without installed language servers.
     pub fn is_active(&self) -> bool {
-        self.auto_detect || self.configured.values().any(|s| !s.disabled)
+        if self.configured.values().any(|s| !s.disabled) {
+            return true;
+        }
+        if !self.auto_detect {
+            return false;
+        }
+        const BUILTIN_BINS: &[(&str, &str)] = &[
+            ("rust-analyzer", "rust-analyzer"),
+            ("typescript-language-server", "typescript-language-server"),
+            ("pyright", "pyright-langserver"),
+            ("ruff", "ruff"),
+            ("gopls", "gopls"),
+            ("clangd", "clangd"),
+        ];
+        BUILTIN_BINS.iter().any(|(name, bin)| {
+            !self.configured.get(*name).is_some_and(|c| c.disabled)
+                && self.resolve_command_in_path(bin).is_some()
+        })
     }
 
     fn resolve_command_in_path(&self, bin: &str) -> Option<PathBuf> {
@@ -1294,17 +1313,6 @@ impl LspManager {
         format_lsp_diagnostics(&mut collected)
     }
 
-    async fn client_and_synced_uri(
-        &self,
-        path: &Path,
-        cancel: &watch::Receiver<bool>,
-    ) -> Option<(Arc<LspClient>, String)> {
-        self.client_and_synced_uri_with_rev(path, cancel)
-            .await
-            .ok()
-            .map(|(client, uri, _)| (client, uri))
-    }
-
     async fn client_and_synced_uri_with_rev(
         &self,
         path: &Path,
@@ -1335,32 +1343,69 @@ impl LspManager {
         Ok((client, uri, prev_rev))
     }
 
+    /// Queries diagnostics for a single file, surfacing explicit errors when no LSP server is
+    /// available or failed to start instead of silently claiming `0 diagnostics`.
+    pub async fn diagnostics_for_path_checked(
+        &self,
+        path: &Path,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Option<String>, String> {
+        let (client, uri, prev_rev) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
+        let tracked = vec![(uri.clone(), prev_rev)];
+        // If diagnostics were already published for this unchanged file, skip an unnecessary wait.
+        if client.diagnostics_of(&uri).is_empty() {
+            client
+                .wait_for_updates(&tracked, self.wait, cancel.clone())
+                .await;
+        }
+        let rel = display_rel_path_cached(&self.canonical_workspace_root, path);
+        let mut collected: Vec<(String, LspDiagnostic)> = client
+            .diagnostics_of(&uri)
+            .into_iter()
+            .filter(|diag| diag.severity <= 2)
+            .map(|diag| (rel.clone(), diag))
+            .collect();
+        Ok(format_lsp_diagnostics(&mut collected))
+    }
+
+    /// Queries `textDocument/documentSymbol` for `path`, distinguishing missing/failing servers
+    /// from an empty symbol list.
+    pub async fn document_symbols_checked(
+        &self,
+        path: &Path,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Option<Vec<LspSymbol>>, String> {
+        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _)| (c, u))?;
+        let params = json!({ "textDocument": { "uri": uri } });
+        let resp = tokio::select! {
+            r = client.request("textDocument/documentSymbol", params, DEFAULT_LSP_QUERY_TIMEOUT) => {
+                r.map_err(|e| format!("LSP `documentSymbol` failed: {e}"))?
+            }
+            _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
+        };
+        let symbols = parse_document_symbols(&resp);
+        Ok((!symbols.is_empty()).then_some(symbols))
+    }
+
     /// Queries `textDocument/documentSymbol` for `path`, returning normalized hierarchical or flat
     /// symbols when an active language server supports it.
     pub async fn document_symbols(
         &self,
         path: &Path,
-        mut cancel: watch::Receiver<bool>,
+        cancel: watch::Receiver<bool>,
     ) -> Option<Vec<LspSymbol>> {
-        let (client, uri) = self.client_and_synced_uri(path, &cancel).await?;
-        let params = json!({ "textDocument": { "uri": uri } });
-        let resp = tokio::select! {
-            r = client.request("textDocument/documentSymbol", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok()?,
-            _ = wait_cancelled(&mut cancel) => return None,
-        };
-        let symbols = parse_document_symbols(&resp);
-        (!symbols.is_empty()).then_some(symbols)
+        self.document_symbols_checked(path, cancel).await.ok().flatten()
     }
 
-    /// Queries `textDocument/definition` at 1-based `(line, col)` in `path`.
-    pub async fn definition(
+    /// Queries `textDocument/definition` at 1-based `(line, col)` in `path`, surfacing server/timeout errors.
+    pub async fn definition_checked(
         &self,
         path: &Path,
         line: u32,
         col: u32,
         mut cancel: watch::Receiver<bool>,
-    ) -> Option<Vec<LspLocation>> {
-        let (client, uri) = self.client_and_synced_uri(path, &cancel).await?;
+    ) -> Result<Option<Vec<LspLocation>>, String> {
+        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _)| (c, u))?;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": {
@@ -1369,23 +1414,36 @@ impl LspManager {
             }
         });
         let resp = tokio::select! {
-            r = client.request("textDocument/definition", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok()?,
-            _ = wait_cancelled(&mut cancel) => return None,
+            r = client.request("textDocument/definition", params, DEFAULT_LSP_QUERY_TIMEOUT) => {
+                r.map_err(|e| format!("LSP `definition` failed: {e}"))?
+            }
+            _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
         };
         let locs = parse_lsp_locations(&resp, &self.canonical_workspace_root);
-        (!locs.is_empty()).then_some(locs)
+        Ok((!locs.is_empty()).then_some(locs))
     }
 
-    /// Queries `textDocument/references` at 1-based `(line, col)` in `path`.
-    pub async fn references(
+    /// Queries `textDocument/definition` at 1-based `(line, col)` in `path`.
+    pub async fn definition(
+        &self,
+        path: &Path,
+        line: u32,
+        col: u32,
+        cancel: watch::Receiver<bool>,
+    ) -> Option<Vec<LspLocation>> {
+        self.definition_checked(path, line, col, cancel).await.ok().flatten()
+    }
+
+    /// Queries `textDocument/references` at 1-based `(line, col)` in `path`, surfacing server/timeout errors.
+    pub async fn references_checked(
         &self,
         path: &Path,
         line: u32,
         col: u32,
         include_declaration: bool,
         mut cancel: watch::Receiver<bool>,
-    ) -> Option<Vec<LspLocation>> {
-        let (client, uri) = self.client_and_synced_uri(path, &cancel).await?;
+    ) -> Result<Option<Vec<LspLocation>>, String> {
+        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _)| (c, u))?;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": {
@@ -1397,11 +1455,53 @@ impl LspManager {
             }
         });
         let resp = tokio::select! {
-            r = client.request("textDocument/references", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok()?,
-            _ = wait_cancelled(&mut cancel) => return None,
+            r = client.request("textDocument/references", params, DEFAULT_LSP_QUERY_TIMEOUT) => {
+                r.map_err(|e| format!("LSP `references` failed: {e}"))?
+            }
+            _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
         };
         let locs = parse_lsp_locations(&resp, &self.canonical_workspace_root);
-        (!locs.is_empty()).then_some(locs)
+        Ok((!locs.is_empty()).then_some(locs))
+    }
+
+    /// Queries `textDocument/references` at 1-based `(line, col)` in `path`.
+    pub async fn references(
+        &self,
+        path: &Path,
+        line: u32,
+        col: u32,
+        include_declaration: bool,
+        cancel: watch::Receiver<bool>,
+    ) -> Option<Vec<LspLocation>> {
+        self.references_checked(path, line, col, include_declaration, cancel)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Queries `textDocument/hover` at 1-based `(line, col)` in `path`, surfacing server/timeout errors.
+    pub async fn hover_checked(
+        &self,
+        path: &Path,
+        line: u32,
+        col: u32,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Option<String>, String> {
+        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _)| (c, u))?;
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": {
+                "line": line.saturating_sub(1),
+                "character": col.saturating_sub(1),
+            }
+        });
+        let resp = tokio::select! {
+            r = client.request("textDocument/hover", params, DEFAULT_LSP_QUERY_TIMEOUT) => {
+                r.map_err(|e| format!("LSP `hover` failed: {e}"))?
+            }
+            _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
+        };
+        Ok(parse_lsp_hover(&resp))
     }
 
     /// Queries `textDocument/hover` at 1-based `(line, col)` in `path`, returning normalized
@@ -1411,42 +1511,28 @@ impl LspManager {
         path: &Path,
         line: u32,
         col: u32,
-        mut cancel: watch::Receiver<bool>,
+        cancel: watch::Receiver<bool>,
     ) -> Option<String> {
-        let (client, uri) = self.client_and_synced_uri(path, &cancel).await?;
-        let params = json!({
-            "textDocument": { "uri": uri },
-            "position": {
-                "line": line.saturating_sub(1),
-                "character": col.saturating_sub(1),
-            }
-        });
-        let resp = tokio::select! {
-            r = client.request("textDocument/hover", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok()?,
-            _ = wait_cancelled(&mut cancel) => return None,
-        };
-        parse_lsp_hover(&resp)
+        self.hover_checked(path, line, col, cancel).await.ok().flatten()
     }
 
-    /// Queries `workspace/symbol` across active (or project-detected) language servers.
-    ///
-    /// When `hint_path` is supplied, queries the server matching that file; otherwise queries all
-    /// currently running servers (or auto-detects servers from top-level project markers if none
-    /// have started yet).
-    pub async fn workspace_symbols(
+    /// Queries `workspace/symbol`, surfacing server availability and timeout errors explicitly.
+    pub async fn workspace_symbols_checked(
         &self,
         query: &str,
         hint_path: Option<&Path>,
         mut cancel: watch::Receiver<bool>,
-    ) -> Option<Vec<LspWorkspaceSymbol>> {
-        if !self.is_active() || *cancel.borrow() {
-            return None;
+    ) -> Result<Option<Vec<LspWorkspaceSymbol>>, String> {
+        if !self.is_active() {
+            return Err("no active LSP server available".into());
+        }
+        if *cancel.borrow() {
+            return Err("cancelled".into());
         }
         let mut clients: Vec<Arc<LspClient>> = Vec::new();
         if let Some(p) = hint_path {
-            if let Some((client, _)) = self.client_and_synced_uri(p, &cancel).await {
-                clients.push(client);
-            }
+            let (client, _, _) = self.client_and_synced_uri_with_rev(p, &cancel).await?;
+            clients.push(client);
         } else {
             {
                 let guard = self.clients.lock().await;
@@ -1471,6 +1557,8 @@ impl LspManager {
                         ("pyproject.toml", "py"),
                         ("requirements.txt", "py"),
                         ("go.mod", "go"),
+                        ("compile_commands.json", "c"),
+                        ("CMakeLists.txt", "c"),
                     ];
                     let mut seen_names: HashSet<String> = HashSet::new();
                     for (marker, ext) in marker_exts {
@@ -1484,12 +1572,12 @@ impl LspManager {
                 }
                 for (name, cfg) in candidates.into_iter().take(2) {
                     if *cancel.borrow() {
-                        break;
+                        return Err("cancelled".into());
                     }
                     let mut cancel_spawn = cancel.clone();
                     let client = tokio::select! {
                         c = self.get_or_spawn(&name, &cfg) => c,
-                        _ = wait_cancelled(&mut cancel_spawn) => None,
+                        _ = wait_cancelled(&mut cancel_spawn) => return Err("cancelled".into()),
                     };
                     if let Some(c) = client {
                         clients.push(c);
@@ -1498,23 +1586,45 @@ impl LspManager {
             }
         }
         if clients.is_empty() {
-            return None;
+            return Err("no LSP server running or detected for this workspace (use `grep` instead)".into());
         }
         let mut out: Vec<LspWorkspaceSymbol> = Vec::new();
+        let mut last_err: Option<String> = None;
+        let mut any_ok = false;
         for client in clients {
             if *cancel.borrow() {
-                break;
+                return Err("cancelled".into());
             }
             let params = json!({ "query": query });
             let resp = tokio::select! {
-                r = client.request("workspace/symbol", params, DEFAULT_LSP_QUERY_TIMEOUT) => r.ok(),
-                _ = wait_cancelled(&mut cancel) => return None,
+                r = client.request("workspace/symbol", params, DEFAULT_LSP_QUERY_TIMEOUT) => r,
+                _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
             };
-            if let Some(val) = resp {
-                out.extend(parse_workspace_symbols(&val, &self.canonical_workspace_root));
+            match resp {
+                Ok(val) => {
+                    any_ok = true;
+                    out.extend(parse_workspace_symbols(&val, &self.canonical_workspace_root));
+                }
+                Err(e) => last_err = Some(e.to_string()),
             }
         }
-        (!out.is_empty()).then_some(out)
+        if !any_ok && let Some(err) = last_err {
+            return Err(format!("LSP `workspace/symbol` failed: {err}"));
+        }
+        Ok((!out.is_empty()).then_some(out))
+    }
+
+    /// Queries `workspace/symbol` across active (or project-detected) language servers.
+    pub async fn workspace_symbols(
+        &self,
+        query: &str,
+        hint_path: Option<&Path>,
+        cancel: watch::Receiver<bool>,
+    ) -> Option<Vec<LspWorkspaceSymbol>> {
+        self.workspace_symbols_checked(query, hint_path, cancel)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Requests a semantic symbol rename (`textDocument/rename`) at 1-based `(line, col)` in `path`.

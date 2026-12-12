@@ -326,25 +326,159 @@ fn is_safe_stdin_pipeline_filter(seg: &str) -> bool {
             !expect_num
         }
         "wc" => args.iter().all(|a| {
-            a.starts_with('-')
-                && !a.starts_with("--files0-from")
-                && (a.starts_with("--")
-                    || a[1..].chars().all(|c| matches!(c, 'l' | 'w' | 'c' | 'm' | 'L')))
+            matches!(
+                a.as_str(),
+                "--lines" | "--words" | "--bytes" | "--chars" | "--max-line-length"
+            ) || (a.starts_with('-')
+                && !a.starts_with("--")
+                && a.len() > 1
+                && a[1..].chars().all(|c| matches!(c, 'l' | 'w' | 'c' | 'm' | 'L')))
         }),
         "sort" => args.iter().all(|a| {
-            a.starts_with('-')
-                && !matches!(a.as_str(), "-o" | "-T" | "-S")
-                && !a.starts_with("-o")
-                && !a.starts_with("--output")
-                && !a.starts_with("--files0-from")
-                && !a.starts_with("--compress-program")
-                && !a.starts_with("--temporary-directory")
+            matches!(
+                a.as_str(),
+                "--ignore-leading-blanks"
+                    | "--dictionary-order"
+                    | "--ignore-case"
+                    | "--general-numeric-sort"
+                    | "--ignore-nonprinting"
+                    | "--month-sort"
+                    | "--human-numeric-sort"
+                    | "--numeric-sort"
+                    | "--reverse"
+                    | "--stable"
+                    | "--unique"
+                    | "--version-sort"
+                    | "--zero-terminated"
+            ) || (a.starts_with('-')
+                && !a.starts_with("--")
+                && a.len() > 1
+                && a[1..].chars().all(|c| {
+                    matches!(c, 'b' | 'd' | 'f' | 'g' | 'h' | 'i' | 'M' | 'n' | 'r' | 's' | 'u' | 'V' | 'z')
+                }))
         }),
         "uniq" => args.iter().all(|a| {
-            a.starts_with('-')
-                && (a.starts_with("--")
-                    || a[1..].chars().all(|c| matches!(c, 'c' | 'd' | 'D' | 'i' | 'u' | 'z')))
+            matches!(
+                a.as_str(),
+                "--count"
+                    | "--repeated"
+                    | "--all-repeated"
+                    | "--ignore-case"
+                    | "--unique"
+                    | "--zero-terminated"
+            ) || (a.starts_with('-')
+                && !a.starts_with("--")
+                && a.len() > 1
+                && a[1..].chars().all(|c| matches!(c, 'c' | 'd' | 'D' | 'i' | 'u' | 'z')))
         }),
+        "cut" => {
+            let mut expect_val = false;
+            let mut ok = true;
+            for a in args {
+                if expect_val {
+                    expect_val = false;
+                    continue;
+                }
+                if matches!(a.as_str(), "-b" | "-c" | "-d" | "-f" | "--bytes" | "--characters" | "--delimiter" | "--fields") {
+                    expect_val = true;
+                } else if a.starts_with("-b")
+                    || a.starts_with("-c")
+                    || a.starts_with("-d")
+                    || a.starts_with("-f")
+                    || a.starts_with("--bytes=")
+                    || a.starts_with("--characters=")
+                    || a.starts_with("--delimiter=")
+                    || a.starts_with("--fields=")
+                    || matches!(a.as_str(), "-s" | "--only-delimited" | "--complement" | "-z" | "--zero-terminated")
+                {
+                    continue;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            ok && !expect_val
+        }
+        "tr" => {
+            // `tr` only reads stdin and writes stdout (never takes file paths); allow standard flags + 1-2 sets.
+            let mut positionals = 0usize;
+            let mut ok = true;
+            for a in args {
+                if a.starts_with('-') && a.len() > 1 {
+                    let valid_flag = matches!(
+                        a.as_str(),
+                        "--complement" | "--delete" | "--squeeze-repeats" | "--truncate-set1"
+                    ) || (!a.starts_with("--")
+                        && a[1..].chars().all(|c| matches!(c, 'c' | 'C' | 'd' | 's' | 't')));
+                    if !valid_flag {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    positionals += 1;
+                }
+            }
+            ok && (1..=2).contains(&positionals)
+        }
+        "grep" => {
+            // Allow stdin-only `grep` with at most one positional pattern (reject `-f`/`--file` and file paths).
+            let mut expect_val = false;
+            let mut has_explicit_pat = false;
+            let mut positionals = 0usize;
+            let mut end_flags = false;
+            let mut ok = true;
+            for a in args {
+                if expect_val {
+                    expect_val = false;
+                    continue;
+                }
+                if !end_flags && a == "--" {
+                    end_flags = true;
+                    continue;
+                }
+                if !end_flags && a.starts_with('-') && a.len() > 1 {
+                    if a == "-e" || a == "--regexp" {
+                        has_explicit_pat = true;
+                        expect_val = true;
+                    } else if a.starts_with("--regexp=") {
+                        has_explicit_pat = true;
+                    } else if matches!(a.as_str(), "-A" | "-B" | "-C" | "-m" | "--after-context" | "--before-context" | "--context" | "--max-count") {
+                        expect_val = true;
+                    } else if a.starts_with("--after-context=")
+                        || a.starts_with("--before-context=")
+                        || a.starts_with("--context=")
+                        || a.starts_with("--max-count=")
+                        || matches!(
+                            a.as_str(),
+                            "--extended-regexp"
+                                | "--fixed-strings"
+                                | "--ignore-case"
+                                | "--invert-match"
+                                | "--line-number"
+                                | "--count"
+                                | "--only-matching"
+                                | "--quiet"
+                                | "--silent"
+                                | "--word-regexp"
+                                | "--line-regexp"
+                                | "--color=never"
+                        )
+                        || (!a.starts_with("--")
+                            && a[1..].chars().all(|c| {
+                                matches!(c, 'E' | 'F' | 'i' | 'v' | 'n' | 'c' | 'o' | 'q' | 'w' | 'x' | 'H' | 'h' | 's')
+                            }))
+                    {
+                        continue;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    positionals += 1;
+                }
+            }
+            ok && !expect_val && ((has_explicit_pat && positionals == 0) || (!has_explicit_pat && positionals == 1))
+        }
         _ => false,
     }
 }
@@ -784,8 +918,21 @@ const BUILTIN_READONLY_PREFIXES: &[&str] = &[
     "git show",
     "git rev-parse",
     "git remote -v",
+    "git branch --show-current",
+    "git branch -a",
+    "git branch -v",
+    "git ls-files",
+    "git blame",
+    "git merge-base",
+    "git describe",
+    "git stash list",
+    "git worktree list",
+    "git grep",
     "cargo --version",
     "rustc --version",
+    "node --version",
+    "python3 --version",
+    "go version",
 ];
 
 /// Built-in local build/test verification prefixes that execute repository code (e.g. `build.rs`,
@@ -794,13 +941,31 @@ const BUILTIN_READONLY_PREFIXES: &[&str] = &[
 const BUILTIN_VERIFY_PREFIXES: &[&str] = &[
     "cargo check",
     "cargo test",
+    "cargo nextest",
     "cargo clippy",
+    "cargo fmt --check",
     "cargo metadata",
     "go test",
     "go vet",
     "pytest",
+    "python3 -m pytest",
+    "python3 -m unittest",
+    "uv run pytest",
     "ruff check",
+    "ruff format --check",
+    "mypy",
+    "pyright",
+    "basedpyright",
     "tsc --noEmit",
+    "npx --no-install tsc --noEmit",
+    "npm test",
+    "pnpm test",
+    "yarn test",
+    "bun test",
+    "vitest run",
+    "jest",
+    "swift test",
+    "swift build",
 ];
 
 /// Minimal POSIX/Bash/Zsh shell word splitter that strips single, ANSI-C (`$'...'`), and double
@@ -1336,6 +1501,10 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
         "rg" => !args
             .iter()
             .any(|t| t == "--pre" || t.starts_with("--pre=")),
+        "wc" => !args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            flag.starts_with("--") && flag.len() >= 3 && "--files0-from".starts_with(flag)
+        }),
         "tree" => !args.iter().any(|t| {
             t == "-o"
                 || t.starts_with("-o=")
@@ -2528,11 +2697,7 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
         return Some("excessively nested shell command substitution/wrapper");
     }
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("--no-preserve-root") {
-        return Some("destructive recursive delete of root/home (`rm -rf`)");
-    }
-
-    if lower.contains("mkfs.") || lower.contains("dd if=") || lower.contains(":(){:|:&};:") {
+    if lower.contains(":(){:|:&};:") {
         return Some("dangerous low-level disk/fork operation");
     }
 
@@ -3621,12 +3786,16 @@ mod tests {
             ApprovalDecision::Allow
         );
 
-        // Unsafe second segment, file redirects, `||`, subshells, or Everything policy must NOT auto-allow.
+        // Unsafe second segment, file redirects, abbreviated GNU long flags, `||`, subshells, or Everything policy must NOT auto-allow.
         for unsafe_cmd in [
             "git status | bash",
             "git status | tee /tmp/out",
             "git status | head /etc/passwd",
             "git status | sort -o /tmp/out",
+            "git status | sort --out=/tmp/pwn",
+            "git status | sort --comp=sh",
+            "git status | wc --files=/etc/passwd",
+            "git status | grep -f /etc/passwd",
             "git status > /tmp/out | head -n 5",
             "git status || ls",
             "git status | head -n 5; touch pwn",
@@ -3639,6 +3808,20 @@ mod tests {
                 "expected `{unsafe_cmd}` NOT to auto-allow"
             );
         }
+        // Safe stdin-only `grep`, `cut`, `tr` filters ARE allowed, and benign strings mentioning
+        // `dd if=` / `mkfs.` in commit messages or searches are NOT hard-denied.
+        assert_eq!(
+            rules.evaluate("bash", &bash_args("git status 2>&1 | grep -i modified"), ApprovalPolicy::Commands, None, &[], &[], false),
+            ApprovalDecision::Allow
+        );
+        assert_eq!(
+            rules.evaluate("bash", &bash_args("git commit -m \"fix dd if= check\""), ApprovalPolicy::Never, None, &[], &[], false),
+            ApprovalDecision::Allow
+        );
+        assert_eq!(
+            rules.evaluate("bash", &bash_args("rg \"mkfs.\""), ApprovalPolicy::Commands, None, &[], &[], false),
+            ApprovalDecision::Allow
+        );
         assert_eq!(
             rules.evaluate(
                 "bash",

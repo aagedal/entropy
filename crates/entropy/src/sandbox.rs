@@ -567,7 +567,15 @@ fn is_sensitive_sandbox_env_var(key: &str) -> bool {
             | "AWS_SESSION_TOKEN"
             | "AWS_SECURITY_TOKEN"
             | "AZURE_CLIENT_SECRET"
+            | "AZURE_STORAGE_KEY"
             | "GOOGLE_APPLICATION_CREDENTIALS"
+            | "KUBECONFIG"
+            | "VAULT_TOKEN"
+            | "NPM_CONFIG__AUTHTOKEN"
+            | "DOPPLER_TOKEN"
+            | "FIGMA_TOKEN"
+            | "SNYK_TOKEN"
+            | "DIGITALOCEAN_ACCESS_TOKEN"
     ) || upper.ends_with("_API_KEY")
         || upper.ends_with("_API_TOKEN")
         || upper.ends_with("_ACCESS_KEY")

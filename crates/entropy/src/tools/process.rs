@@ -752,6 +752,7 @@ type StateAbsorbContext = (PathBuf, bool, Option<PathBuf>, Arc<Mutex<PersistentS
 struct StateFileGuard {
     path: PathBuf,
     absorb: Option<StateAbsorbContext>,
+    absorb_enabled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(unix)]
@@ -766,10 +767,19 @@ impl StateFileGuard {
         Self {
             path,
             absorb: Some((root_cwd, sandboxed, writable_temp, state)),
+            absorb_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
+    fn absorb_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.absorb_enabled)
+    }
+
     fn absorb_now(&mut self) {
+        if !self.absorb_enabled.load(std::sync::atomic::Ordering::Acquire) {
+            self.absorb = None;
+            return;
+        }
         if let Some((root_cwd, sandboxed, writable_temp, state)) = self.absorb.take() {
             absorb_state_file_into(&self.path, &root_cwd, sandboxed, writable_temp.as_deref(), &state);
         }
@@ -1319,6 +1329,7 @@ impl CommandRunner for PersistentShellRunner {
             Box::pin(async move {
                 match cmd_res {
                     Ok(cmd) => {
+                        let absorb_flag = guard.absorb_handle();
                         let mut cleanup_guard: Option<Box<dyn Send + 'static>> =
                             Some(Box::new(guard));
                         let res = run_process_or_background(
@@ -1332,9 +1343,12 @@ impl CommandRunner for PersistentShellRunner {
                             &mut cleanup_guard,
                         )
                         .await;
-                        // Dropping `cleanup_guard` absorbs the state file when finished in the
-                        // foreground; if moved to a background job, its `Drop` absorbs state once
-                        // the background process exits.
+                        // If promoted to a background job, disarm state absorption so its
+                        // eventual exit never overwrites live foreground cwd/env asynchronously
+                        // (the guard still deletes its temp state file on drop).
+                        if matches!(res, Ok(ForegroundOutcome::AutoBackgrounded { .. })) {
+                            absorb_flag.store(false, std::sync::atomic::Ordering::Release);
+                        }
                         drop(cleanup_guard);
                         res
                     }
@@ -1628,7 +1642,10 @@ impl BackgroundProcessManager {
             };
             let bytes: Vec<u8> = g.output.iter().copied().collect();
             g.read_offset = g.total_bytes;
-            let text = String::from_utf8_lossy(&bytes).trim().to_string();
+            let raw_text = String::from_utf8_lossy(&bytes);
+            let text = super::compact_output::compact_command_output(&raw_text)
+                .trim()
+                .to_string();
             (status, text)
         };
 
