@@ -1,10 +1,29 @@
 //! Multi-line text composer and live `/` + `@file` autosuggest logic.
 
+use std::path::PathBuf;
+
 use entropy::files;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::{AppState, SlashSuggestion};
 
 const MAX_UNDO_SNAPSHOTS: usize = 64;
+const MAX_PERSISTED_HISTORY: usize = 200;
+
+/// Returns true for path/identifier separators where word-jump and word-delete stop.
+fn is_word_separator(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '.' | '-' | '_' | ':' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'))
+}
+
+fn history_file_path() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|b| {
+        b.home_dir()
+            .join(".config")
+            .join("entropy")
+            .join("history.txt")
+    })
+}
 
 /// Multi-line text composer with cursor, undo/redo stack & prompt history.
 #[derive(Debug, Default)]
@@ -192,14 +211,14 @@ impl Composer {
         let mut idx = self.cursor;
         while idx > 0 {
             let p = prev_char_boundary(&self.text, idx);
-            if !self.text[p..idx].chars().all(char::is_whitespace) {
+            if !is_word_separator(&self.text[p..idx]) {
                 break;
             }
             idx = p;
         }
         while idx > 0 {
             let p = prev_char_boundary(&self.text, idx);
-            if self.text[p..idx].chars().all(char::is_whitespace) {
+            if is_word_separator(&self.text[p..idx]) {
                 break;
             }
             idx = p;
@@ -211,14 +230,14 @@ impl Composer {
         let mut idx = self.cursor;
         while idx < self.text.len() {
             let n = next_char_boundary(&self.text, idx);
-            if !self.text[idx..n].chars().all(char::is_whitespace) {
+            if !is_word_separator(&self.text[idx..n]) {
                 break;
             }
             idx = n;
         }
         while idx < self.text.len() {
             let n = next_char_boundary(&self.text, idx);
-            if self.text[idx..n].chars().all(char::is_whitespace) {
+            if is_word_separator(&self.text[idx..n]) {
                 break;
             }
             idx = n;
@@ -266,14 +285,14 @@ impl Composer {
         let mut idx = self.cursor;
         while idx > 0 {
             let p = prev_char_boundary(&self.text, idx);
-            if !self.text[p..idx].chars().all(char::is_whitespace) {
+            if !is_word_separator(&self.text[p..idx]) {
                 break;
             }
             idx = p;
         }
         while idx > 0 {
             let p = prev_char_boundary(&self.text, idx);
-            if self.text[p..idx].chars().all(char::is_whitespace) {
+            if is_word_separator(&self.text[p..idx]) {
                 break;
             }
             idx = p;
@@ -292,13 +311,69 @@ impl Composer {
         self.history_idx = None;
     }
 
+    /// Loads persisted single/multiline prompt history from `~/.config/entropy/history.txt`.
+    pub fn load_persisted_history(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(path) = history_file_path() else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let entries: Vec<String> = raw
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                serde_json::from_str::<String>(trimmed).ok()
+            })
+            .collect();
+        let start = entries.len().saturating_sub(MAX_PERSISTED_HISTORY);
+        self.history = entries[start..].to_vec();
+    }
+
+    fn persist_history_entry(&self, entry: &str) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(path) = history_file_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(encoded) = serde_json::to_string(entry) else {
+            return;
+        };
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&path) {
+            let _ = writeln!(f, "{encoded}");
+        }
+    }
+
     pub fn take_and_record(&mut self) -> String {
         let submitted = self.text.trim().to_string();
         if !submitted.is_empty() {
             // Never record plaintext API keys passed to `/connect <target> <key>` in Up-arrow history.
             let history_entry = redact_sensitive_command_for_history(&submitted);
             if self.history.last().map(String::as_str) != Some(history_entry.as_str()) {
-                self.history.push(history_entry);
+                self.history.push(history_entry.clone());
+                if self.history.len() > MAX_PERSISTED_HISTORY {
+                    let excess = self.history.len() - MAX_PERSISTED_HISTORY;
+                    self.history.drain(..excess);
+                }
+                self.persist_history_entry(&history_entry);
             }
         }
         self.clear();
@@ -495,20 +570,26 @@ fn byte_offset_for_col(line: &str, target_col: usize) -> usize {
     line.len()
 }
 
-fn prev_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.saturating_sub(1);
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let clamped = idx.min(s.len());
+    if clamped == 0 {
+        return 0;
     }
-    idx
+    s[..clamped]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(bi, _)| bi)
 }
 
-fn next_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = (idx + 1).min(s.len());
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let clamped = idx.min(s.len());
+    if clamped >= s.len() {
+        return s.len();
     }
-    idx
+    s[clamped..]
+        .graphemes(true)
+        .next()
+        .map_or(s.len(), |g| clamped + g.len())
 }
 
 #[cfg(target_os = "macos")]
@@ -696,6 +777,7 @@ impl AppState {
         let chosen = &items[self.at_selected.min(items.len() - 1)];
         let replacement = format!("@{chosen} ");
         let end = self.composer.cursor;
+        self.composer.push_undo_snapshot();
         self.composer.text.replace_range(start..end, &replacement);
         self.composer.cursor = start + replacement.len();
         self.at_selected = 0;
@@ -1031,6 +1113,7 @@ impl AppState {
         }
         let idx = self.slash_selected.min(items.len() - 1);
         let chosen = items[idx].clone();
+        self.composer.push_undo_snapshot();
         self.composer.text = chosen.insert.clone();
         self.composer.cursor = self.composer.text.len();
         self.composer.history_idx = None;

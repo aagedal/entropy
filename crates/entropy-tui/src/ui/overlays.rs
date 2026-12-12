@@ -101,9 +101,25 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         }
         Overlay::Sessions { items, filter, selected } => {
             let rows = build_session_tree(items, filter);
+            let bottom_hint = if state.confirm_delete_session.is_some() {
+                Span::styled(
+                    " Press Ctrl+D again to confirm delete · any other key cancels ",
+                    Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::styled(
+                    " Enter resume · Ctrl+N new · Ctrl+D delete · Esc close ",
+                    Style::default().fg(c_muted()),
+                )
+            };
+            let title_pos = if rows.is_empty() {
+                " Sessions ".to_string()
+            } else {
+                format!(" Sessions ({}/{}) ", (*selected).min(rows.len() - 1) + 1, rows.len())
+            };
             let block = Block::default()
-                .title(Span::styled(" Sessions ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
-                .title_bottom(Span::styled(" Enter resume · Ctrl+N new · Ctrl+D delete · Esc close ", Style::default().fg(c_muted())))
+                .title(Span::styled(title_pos, Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
+                .title_bottom(bottom_hint)
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
@@ -684,13 +700,18 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 Line::from("  /model [id]          Pick or filter active model"),
                 Line::from("  /connect [tgt] [key] Auto-detect local servers or connect to preset/URL"),
                 Line::from("  /plan · /build       Toggle read-only Plan mode vs Build mode"),
+                Line::from("  /status              Open tabbed live status panel (overview, cost, sandbox, tools)"),
                 Line::from("  /sandbox [mode]      OS shell sandbox: workspace | workspace-net | off"),
                 Line::from("  /approvals <mode>    Approval policy: commands | everything | never"),
+                Line::from("  /trust [status|revoke]  Review or manage trusted .entropy/config.toml settings"),
                 Line::from("  /config [save|edit|project|show]  Save defaults, edit TOML, or pin workspace"),
+                Line::from("  /theme [preset]      Switch TUI palette live: dark | light | ansi | mono | auto"),
                 Line::default(),
                 Line::from(Span::styled("Sessions, History & Context", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
                 Line::from("  /sessions            Browse & filter hierarchical session tree"),
                 Line::from("  /search [query]      Full-text search across saved project sessions"),
+                Line::from("  /continue            Resume an interrupted turn (replays safe read-only calls)"),
+                Line::from("  /tasks [clear]       Show or clear the active session task checklist"),
                 Line::from("  /memory [add|edit|clear] · /learn [focus]  Manage or distill .entropy/MEMORY.md"),
                 Line::from("  /new · /fork         Start a fresh session or branch current chat"),
                 Line::from("  /undo · /redo · /rewind  Revert/re-apply turn edits · rewind/fork any turn"),
@@ -703,6 +724,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 Line::from("  /commit [--all|--staged] [msg]  Commit staged/all changes (previews AI draft)"),
                 Line::from("  /push · /pr [--draft] Push branch · open/view GitHub PR"),
                 Line::from("  /check [cmd|off]     Run post-edit checker (e.g. cargo check)"),
+                Line::from("  /web-search [on|off|status]  Enable, disable, or inspect opt-in web search"),
                 Line::from("  /copy · /attach      Copy last response · attach image (/detach, Ctrl+V)"),
                 Line::from("  /think [level]       Set reasoning budget: auto | off | low | medium | high"),
                 Line::from("  /tools · /thinking   Toggle expanded tool output · reasoning blocks"),

@@ -118,7 +118,7 @@ pub(crate) fn handle_key_event(
             return LoopEffect::None;
         }
         state.last_ctrl_c_at = Some(std::time::Instant::now());
-        state.push_notice("Press Ctrl+C again (or Ctrl+Q) to quit.", false);
+        state.set_toast("Press Ctrl+C again (or Ctrl+Q) to quit.");
         return LoopEffect::None;
     }
 
@@ -143,6 +143,35 @@ pub(crate) fn handle_key_event(
     // trigger `[a]` Auto-Allow All or `[p]` Allow Prefix. Explicit `y` is required (not `Enter`)
     // so mid-turn steering keypresses never accidentally approve a sudden tool call.
     if state.pending_approval.is_some() {
+        // Inline denial-feedback entry: capture user guidance before denying so the model never
+        // races ahead with its next step before reading the denial reason.
+        if state.approval_feedback.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    state.cancel_approval_feedback();
+                }
+                KeyCode::Enter => {
+                    state.submit_approval_feedback();
+                }
+                KeyCode::Backspace => {
+                    if let Some(buf) = state.approval_feedback.as_mut() {
+                        buf.pop();
+                    }
+                }
+                KeyCode::Char('u') if is_ctrl_shortcut(key.modifiers) => {
+                    if let Some(buf) = state.approval_feedback.as_mut() {
+                        buf.clear();
+                    }
+                }
+                KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                    if let Some(buf) = state.approval_feedback.as_mut() {
+                        buf.push(ch);
+                    }
+                }
+                _ => {}
+            }
+            return LoopEffect::None;
+        }
         if is_ctrl_shortcut(key.modifiers) {
             match key.code {
                 KeyCode::Char('u') => state.scroll_up(10),
@@ -169,11 +198,13 @@ pub(crate) fn handle_key_event(
                     state.answer_approval(true, true);
                 }
                 KeyCode::Char('f') | KeyCode::Char('F') => {
-                    state.answer_approval_deny_with_feedback();
+                    state.start_approval_feedback();
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     state.answer_approval(false, false);
                 }
+                KeyCode::Up => state.scroll_up(3),
+                KeyCode::Down => state.scroll_down(3),
                 KeyCode::PageUp => state.scroll_up(10),
                 KeyCode::PageDown => state.scroll_down(10),
                 _ => {}
@@ -428,6 +459,17 @@ pub(crate) fn handle_key_event(
             state.last_esc_at = None;
             if has_at_suggestions {
                 state.apply_at_suggestion();
+                return LoopEffect::None;
+            }
+            // Universal backslash-Enter newline continuation fallback for terminals without Kitty
+            // keyboard protocol (where Shift+Enter sends plain Enter).
+            if !has_slash_suggestions
+                && state.composer.cursor > 0
+                && state.composer.text[..state.composer.cursor].ends_with('\\')
+            {
+                state.composer.backspace();
+                state.composer.insert_char('\n');
+                state.on_composer_edited();
                 return LoopEffect::None;
             }
             if has_slash_suggestions {
@@ -1157,6 +1199,7 @@ fn handle_overlay_key(
             if is_ctrl_shortcut(key.modifiers) {
                 match key.code {
                     KeyCode::Char('n') => {
+                        state.confirm_delete_session = None;
                         state.start_new_chat();
                         return;
                     }
@@ -1165,24 +1208,34 @@ fn handle_overlay_key(
                             .get((*selected).min(filtered_len.saturating_sub(1)))
                             .map(|c| (*c).clone());
                         if let Some(item) = chosen {
-                            state.sessions.stop_and_delete(&item.id);
-                            let _ = state.store.delete(&state.project_id, &item.id);
-                            if item.id == state.chat.id {
-                                state.start_new_chat();
-                            }
-                            *items = state.store.list(&state.project_id);
-                            let new_len = filtered_sessions(items, filter).len();
-                            if *selected >= new_len {
-                                *selected = new_len.saturating_sub(1);
+                            if state.confirm_delete_session.as_deref() == Some(item.id.as_str()) {
+                                state.confirm_delete_session = None;
+                                state.sessions.stop_and_delete(&item.id);
+                                let _ = state.store.delete(&state.project_id, &item.id);
+                                if item.id == state.chat.id {
+                                    state.start_new_chat();
+                                }
+                                *items = state.store.list(&state.project_id);
+                                let new_len = filtered_sessions(items, filter).len();
+                                if *selected >= new_len {
+                                    *selected = new_len.saturating_sub(1);
+                                }
+                                state.set_toast(format!("Deleted session `{}`.", item.title));
+                            } else {
+                                state.confirm_delete_session = Some(item.id.clone());
                             }
                         }
                     }
                     KeyCode::Char('p') => {
+                        state.confirm_delete_session = None;
                         *selected = selected.saturating_sub(1);
                     }
-                    _ => {}
+                    _ => {
+                        state.confirm_delete_session = None;
+                    }
                 }
             } else {
+                state.confirm_delete_session = None;
                 match key.code {
                     KeyCode::Up => {
                         *selected = selected.saturating_sub(1);
@@ -1443,6 +1496,9 @@ fn handle_overlay_key(
                     state.composer.clear();
                     state.composer.insert_str(&format!("/{} ", skill.name));
                 }
+                return;
+            }
+            KeyCode::Char('q') if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 return;
             }
             _ => {}
@@ -1900,6 +1956,8 @@ pub(crate) fn dispatch_action(
                     }
                 };
             state.busy = true;
+            state.busy_label = Some("compacting…".into());
+            state.turn_started_at = Some(std::time::Instant::now());
             state.compact_seq = state.compact_seq.wrapping_add(1);
             let seq = state.compact_seq;
             let tx = tx.clone();

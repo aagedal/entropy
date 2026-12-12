@@ -658,3 +658,93 @@ fn truncate_inline_uses_unicode_display_width() {
     assert!(truncated.width() <= 5, "width was {}: {truncated}", truncated.width());
     assert!(truncated.ends_with('…'));
 }
+
+#[test]
+fn inline_approval_feedback_two_step_session_delete_grapheme_composer_and_backslash_enter() {
+    use crate::state::{Composer, Overlay, PendingApproval};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    // 1. Grapheme-cluster backspace removes a multi-codepoint ZWJ emoji atomically, and
+    // path-aware word deletion stops on `/` boundaries.
+    let mut c = Composer::default();
+    c.insert_str("hi 👨‍👩‍👧‍👦");
+    c.backspace();
+    assert_eq!(c.text, "hi ");
+
+    let mut path_c = Composer::default();
+    path_c.insert_str("crates/entropy/src/lib.rs");
+    path_c.delete_word_back();
+    assert_eq!(path_c.text, "crates/entropy/src/lib.");
+    path_c.delete_word_back();
+    assert_eq!(path_c.text, "crates/entropy/src/");
+
+    // 2. Inline approval feedback keeps pending_approval paused while typing, and Esc cancels.
+    let dir = std::env::temp_dir().join(format!("entropy-tui-g5-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let store = entropy::ChatStore::at(dir.join("chats"));
+    let mut chat = entropy::Chat::new("p1");
+    store.save(&mut chat).unwrap();
+    let conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    let mut state = crate::state::AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        entropy::ApprovalPolicy::Commands,
+        state::WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat.clone(),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // `\` + Enter inserts a newline instead of submitting.
+    state.composer.insert_str("first line\\");
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(state.composer.text, "first line\n");
+    state.composer.clear();
+
+    // `[f]` enters inline feedback mode without immediately denying.
+    state.pending_approval = Some(PendingApproval {
+        chat: chat.id.clone(),
+        call: "c1".into(),
+        name: "bash".into(),
+        arguments: r#"{"command":"rm foo"}"#.into(),
+        diff_preview: Vec::new(),
+    });
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), &tx);
+    assert!(state.pending_approval.is_some());
+    assert_eq!(state.approval_feedback.as_deref(), Some(""));
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), &tx);
+    assert_eq!(state.approval_feedback.as_deref(), Some("no"));
+    assert!(state.pending_approval.is_some(), "must wait for Enter before denying");
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(state.approval_feedback.is_none());
+    assert!(state.pending_approval.is_some());
+
+    // Submit feedback denies & clears pending_approval.
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), &tx);
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &tx);
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(state.pending_approval.is_none());
+    assert!(state.approval_feedback.is_none());
+
+    // 3. Two-step Ctrl+D delete confirmation in Overlay::Sessions.
+    state.open_sessions_overlay();
+    assert!(matches!(state.overlay, Some(Overlay::Sessions { .. })));
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(state.confirm_delete_session.as_deref(), Some(chat.id.as_str()));
+    assert_eq!(state.store.list(&state.project_id).len(), 1, "first Ctrl+D must only arm confirmation");
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), &tx);
+    assert!(state.confirm_delete_session.is_none());
+    assert!(state.store.list(&state.project_id).is_empty(), "second Ctrl+D deletes session");
+    state.overlay = None;
+
+    // 4. `q` closes Overlay::Skills.
+    state.overlay = Some(Overlay::Skills { items: Vec::new(), selected: 0 });
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

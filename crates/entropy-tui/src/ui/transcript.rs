@@ -169,7 +169,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
                     Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
                 )],
                 vec![vec![Span::styled(
-                    "thinking…",
+                    state.busy_label.as_deref().unwrap_or("thinking…").to_string(),
                     Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
                 )]],
                 width,

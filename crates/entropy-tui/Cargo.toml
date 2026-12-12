@@ -25,4 +25,5 @@ directories = "6"
 clap = { version = "4", features = ["derive", "env"] }
 crossterm = { version = "0.28", features = ["event-stream"] }
 ratatui = "0.29"
+unicode-segmentation = "1"
 unicode-width = "0.2"

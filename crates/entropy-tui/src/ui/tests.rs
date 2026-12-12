@@ -157,8 +157,8 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        foot_screen.contains("3.8s · $0.015"),
-        "100-col footer missing compact latency/cost chip:\n{foot_screen}"
+        foot_screen.contains("$0.015") && foot_screen.contains("3.8s · ? shortcuts"),
+        "100-col screen missing header cost or compact footer latency chip:\n{foot_screen}"
     );
     let mut wide_terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
     wide_terminal.draw(|f| draw(f, &state)).unwrap();
@@ -168,8 +168,8 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        wide_screen.contains("3.8s (llm 3.1s · tools 700ms) · $0.015"),
-        "140-col footer missing full latency/cost chip:\n{wide_screen}"
+        wide_screen.contains("$0.015") && wide_screen.contains("3.8s (llm 3.1s · tools 700ms)"),
+        "140-col screen missing header cost or full footer latency chip:\n{wide_screen}"
     );
     state.busy = true;
 

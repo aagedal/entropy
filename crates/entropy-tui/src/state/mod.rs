@@ -255,6 +255,9 @@ pub enum TuiEvent {
         label: String,
         result: Result<String, String>,
     },
+    ClipboardImageLoaded {
+        result: Result<ImageAttachment, String>,
+    },
     TurnFinished {
         chat_id: String,
         turn_id: u64,
@@ -906,6 +909,14 @@ pub struct AppState {
     pub cache_warm_in_flight: bool,
     pub warm_seq: u64,
     pub pending_approval: Option<PendingApproval>,
+    /// Inline denial-feedback draft entered via `[f]` while `pending_approval` remains paused.
+    pub approval_feedback: Option<String>,
+    /// Session ID armed for two-step `Ctrl+D` delete confirmation in `Overlay::Sessions`.
+    pub confirm_delete_session: Option<String>,
+    /// Optional explicit busy phase label (e.g. `"compacting…"`) shown instead of generic `"thinking…"`.
+    pub busy_label: Option<String>,
+    /// Short-lived status toast shown in the footer instead of cluttering the permanent transcript.
+    pub toast: Option<(String, Instant)>,
     pub pending_images: Vec<ImageAttachment>,
     pub active_subagents: HashMap<String, ActiveSubagent>,
     pub subagent_order: Vec<String>,
@@ -1042,6 +1053,10 @@ impl AppState {
             cache_warm_in_flight: false,
             warm_seq: 0,
             pending_approval: None,
+            approval_feedback: None,
+            confirm_delete_session: None,
+            busy_label: None,
+            toast: None,
             pending_images: Vec::new(),
             active_subagents: HashMap::new(),
             subagent_order: Vec::new(),
@@ -1082,7 +1097,19 @@ impl AppState {
         if has_existing_messages {
             state.hydrate_loaded_session();
         }
+        state.composer.load_persisted_history();
         state
+    }
+
+    /// Shows an ephemeral status toast in the footer for 3.5 seconds without polluting the transcript.
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    /// Returns the active toast text if it has not expired yet.
+    pub fn active_toast(&self) -> Option<&str> {
+        let (msg, at) = self.toast.as_ref()?;
+        (at.elapsed() < std::time::Duration::from_millis(3_500)).then_some(msg.as_str())
     }
 
     pub fn with_cli_launch_flags(

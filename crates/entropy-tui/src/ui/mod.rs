@@ -157,7 +157,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         draw_tasks_strip(frame, chunks[3], state);
     }
     if let Some(pending) = &state.pending_approval {
-        draw_approval_bar(frame, chunks[4], pending);
+        draw_approval_bar(frame, chunks[4], pending, state.approval_feedback.as_deref());
     }
     if state.queued_prompt.is_some() {
         draw_queued_prompt_strip(frame, chunks[5], state);
@@ -381,6 +381,20 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
         ));
     }
 
+    if let Some(toast) = state.active_toast() {
+        let max_toast = (area.width as usize).saturating_sub(4).max(16);
+        let spans = vec![
+            Span::raw(" "),
+            Span::styled("✓ ", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                truncate_display(&sanitize_terminal_text(toast), max_toast),
+                Style::default().fg(c_accent()),
+            ),
+        ];
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+
     if state.busy {
         let timer = if let Some(started) = state.turn_started_at {
             format!("  {spin} {:.1}s", started.elapsed().as_secs_f32())
@@ -574,37 +588,57 @@ fn context_meter_bar(pct: u64, slots: usize) -> String {
 }
 
 
-fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
+fn draw_approval_bar(
+    frame: &mut Frame,
+    area: Rect,
+    pending: &PendingApproval,
+    feedback_draft: Option<&str>,
+) {
     let summary = summarize_tool_args(&pending.name, &pending.arguments);
-    let mut action_spans = vec![
-        Span::styled("[y]", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
-        Span::raw(" Allow  "),
-    ];
-    if let Some(prefix) = pending.suggested_prefix() {
-        let short = truncate_inline(&prefix, 16);
-        action_spans.push(Span::styled(
-            "[p]",
-            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-        ));
-        action_spans.push(Span::raw(format!(" Session `{short}`  ")));
-        if pending.name == "bash" {
-            action_spans.push(Span::styled(
-                "[P]",
-                Style::default().fg(c_accent_alt()).add_modifier(Modifier::BOLD),
+    let action_spans = if let Some(draft) = feedback_draft {
+        vec![
+            Span::styled(
+                "Feedback: ",
+                Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}▎", sanitize_terminal_text(draft)),
+                Style::default().fg(c_text_fg()),
+            ),
+            Span::styled("  (Enter send · Esc cancel)", Style::default().fg(c_muted())),
+        ]
+    } else {
+        let mut spans = vec![
+            Span::styled("[y]", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+            Span::raw(" Allow  "),
+        ];
+        if let Some(prefix) = pending.suggested_prefix() {
+            let short = truncate_inline(&prefix, 16);
+            spans.push(Span::styled(
+                "[p]",
+                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
             ));
-            action_spans.push(Span::raw(" Save  "));
+            spans.push(Span::raw(format!(" Session `{short}`  ")));
+            if pending.name == "bash" {
+                spans.push(Span::styled(
+                    "[P]",
+                    Style::default().fg(c_accent_alt()).add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::raw(" Save  "));
+            }
         }
-    }
-    action_spans.extend([
-        Span::styled("[v]", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
-        Span::raw(" Full  "),
-        Span::styled("[a]", Style::default().fg(c_warn()).add_modifier(Modifier::BOLD)),
-        Span::raw(" Auto-all  "),
-        Span::styled("[n]", Style::default().fg(c_err()).add_modifier(Modifier::BOLD)),
-        Span::raw(" Deny  "),
-        Span::styled("[f]", Style::default().fg(c_muted()).add_modifier(Modifier::BOLD)),
-        Span::raw(" Feedback"),
-    ]);
+        spans.extend([
+            Span::styled("[v]", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
+            Span::raw(" Full  "),
+            Span::styled("[a]", Style::default().fg(c_warn()).add_modifier(Modifier::BOLD)),
+            Span::raw(" Auto-all  "),
+            Span::styled("[n]", Style::default().fg(c_err()).add_modifier(Modifier::BOLD)),
+            Span::raw(" Deny  "),
+            Span::styled("[f]", Style::default().fg(c_muted()).add_modifier(Modifier::BOLD)),
+            Span::raw(" Feedback"),
+        ]);
+        spans
+    };
 
     let inner_w = area.width.saturating_sub(4) as usize;
     let clean_name = format::sanitize_terminal_text(&pending.name);
@@ -721,10 +755,24 @@ fn draw_composer(
     } else {
         state.composer.wrapped_layout(inner_w)
     };
+    let total_rows = wrapped_rows.len();
     let scroll_y = if cursor_row >= inner_h {
         cursor_row + 1 - inner_h
     } else {
         0
+    };
+    let block = if total_rows > inner_h {
+        let above = if scroll_y > 0 { "↑" } else { "" };
+        let below = if scroll_y + inner_h < total_rows { "↓" } else { "" };
+        block.title_top(
+            Line::from(Span::styled(
+                format!(" {above}{below} {}/{total_rows} ", cursor_row + 1),
+                Style::default().fg(c_muted()),
+            ))
+            .right_aligned(),
+        )
+    } else {
+        block
     };
     let visible_lines: Vec<Line<'static>> = wrapped_rows
         .into_iter()
@@ -988,6 +1036,20 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         spans.push(Span::styled(format!(" {label}"), Style::default().fg(c_muted())));
     };
 
+    if let Some(toast) = state.active_toast() {
+        let max_toast = (area.width as usize).saturating_sub(4).max(16);
+        let spans = vec![
+            Span::raw(" "),
+            Span::styled("✓ ", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                truncate_display(&sanitize_terminal_text(toast), max_toast),
+                Style::default().fg(c_accent()),
+            ),
+        ];
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+
     if state.busy {
         push_hint(&mut left, "Enter", "steer");
         push_hint(&mut left, ALT_ENTER_LABEL, "follow-up");
@@ -1013,10 +1075,11 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         ));
     }
 
+    // Session USD cost is already displayed in the top header; keep footer focused on turn latency.
     let full_chip = if !state.busy
         && let Some(last) = &state.last_turn_metrics
     {
-        let mut chip = if last.tool_ms > 0 {
+        let chip = if last.tool_ms > 0 {
             format!(
                 "{} (llm {} · tools {})",
                 crate::state::fmt_duration_ms(last.elapsed_ms),
@@ -1026,9 +1089,6 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         } else {
             crate::state::fmt_duration_ms(last.elapsed_ms)
         };
-        if let Some(usd) = state.total_session_cost_usd() {
-            chip.push_str(&format!(" · {}", entropy::format_usd(usd)));
-        }
         Some(chip)
     } else {
         None
@@ -1037,11 +1097,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     let short_chip = if !state.busy
         && let Some(last) = &state.last_turn_metrics
     {
-        let mut chip = crate::state::fmt_duration_ms(last.elapsed_ms);
-        if let Some(usd) = state.total_session_cost_usd() {
-            chip.push_str(&format!(" · {}", entropy::format_usd(usd)));
-        }
-        Some(chip)
+        Some(crate::state::fmt_duration_ms(last.elapsed_ms))
     } else {
         None
     };
