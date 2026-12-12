@@ -197,6 +197,7 @@ struct LspShared {
     canon_workspace_root: PathBuf,
     raw_workspace_root: Option<PathBuf>,
     uri_key_cache: std::sync::Mutex<HashMap<String, String>>,
+    stderr_tail: std::sync::Mutex<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,24 +224,38 @@ struct LspClient {
     doc_versions: Mutex<HashMap<String, SyncedDocState>>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for LspClient {
     fn drop(&mut self) {
         self.reader_task.abort();
         self.writer_task.abort();
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
         mark_client_dead(&self.shared, "LSP client dropped");
     }
 }
 
 fn mark_client_dead(shared: &LspShared, reason: &str) {
+    let full_reason = {
+        let stderr = shared.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+        let trimmed = stderr.trim();
+        if trimmed.is_empty() {
+            reason.to_string()
+        } else {
+            let tail: String = trimmed.chars().take(600).collect();
+            format!("{reason} (stderr: {tail})")
+        }
+    };
     // Flip `alive` while holding `pending` so `request()` cannot race and insert a pending waiter
     // after `drain()` has already run.
     {
         let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
         shared.alive.store(false, Ordering::Release);
         for (_, tx) in pending.drain() {
-            let _ = tx.send(Err(reason.to_string()));
+            let _ = tx.send(Err(full_reason.clone()));
         }
     }
     // Terminate the child process immediately (at most once, before dropping `Child` so the process
@@ -282,7 +297,7 @@ impl LspClient {
             .current_dir(workspace_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
@@ -296,6 +311,7 @@ impl LspClient {
         let child_pid = child.id();
         let mut stdin = child.stdin.take().context("LSP server missing stdin")?;
         let stdout = child.stdout.take().context("LSP server missing stdout")?;
+        let stderr = child.stderr.take();
         let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(LSP_WRITER_QUEUE_CAPACITY);
         let shared = Arc::new(LspShared {
             pending: std::sync::Mutex::new(HashMap::new()),
@@ -313,6 +329,36 @@ impl LspClient {
             canon_workspace_root: lexical_normalize_path(workspace_root),
             raw_workspace_root: raw_workspace_root.map(lexical_normalize_path),
             uri_key_cache: std::sync::Mutex::new(HashMap::new()),
+            stderr_tail: std::sync::Mutex::new(String::new()),
+        });
+
+        let stderr_task = stderr.map(|mut stderr_pipe| {
+            let stderr_shared = shared.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt as _;
+                const MAX_LSP_STDERR_BYTES: usize = 4_096;
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stderr_pipe.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            let mut guard = stderr_shared
+                                .stderr_tail
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard.push_str(&text);
+                            if guard.len() > MAX_LSP_STDERR_BYTES {
+                                let mut cut = guard.len() - MAX_LSP_STDERR_BYTES;
+                                while cut < guard.len() && !guard.is_char_boundary(cut) {
+                                    cut += 1;
+                                }
+                                guard.drain(..cut);
+                            }
+                        }
+                    }
+                }
+            })
         });
 
         let writer_shared = shared.clone();
@@ -540,6 +586,7 @@ impl LspClient {
             doc_versions: Mutex::new(HashMap::new()),
             reader_task,
             writer_task,
+            stderr_task,
         };
         client.initialize(workspace_root).await?;
         Ok(client)

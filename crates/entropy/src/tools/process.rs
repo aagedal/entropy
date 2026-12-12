@@ -170,10 +170,23 @@ pub trait ToolProvider: Send + Sync {
     fn handles(&self, name: &str) -> bool;
     /// Whether calling `name` requires interactive user approval under `policy`.
     fn needs_approval(&self, name: &str, policy: crate::engine::ApprovalPolicy) -> bool;
+    /// Argument-aware variant of [`Self::needs_approval`] (e.g. for lazy `mcp_call` dispatch).
+    fn needs_approval_for_args(
+        &self,
+        name: &str,
+        _arguments: &str,
+        policy: crate::engine::ApprovalPolicy,
+    ) -> bool {
+        self.needs_approval(name, policy)
+    }
     /// Whether `name` is safe to automatically replay if interrupted mid-execution.
     /// Defaults to [`ReplayPolicy::Unsafe`] so side-effecting tools are never duplicated.
     fn replay_policy(&self, _name: &str) -> ReplayPolicy {
         ReplayPolicy::Unsafe
+    }
+    /// Argument-aware variant of [`Self::replay_policy`] (e.g. for lazy `mcp_call` dispatch).
+    fn replay_policy_for_args(&self, name: &str, _arguments: &str) -> ReplayPolicy {
+        self.replay_policy(name)
     }
     /// Executes the tool call and returns its output string.
     fn run(
@@ -282,19 +295,26 @@ impl ToolProvider for CustomToolRegistry {
                 }
             };
             let body = interpolate_custom_command(&tool.command, &args_val);
+            let args_json = args_val.to_string();
+            let timeout = Duration::from_secs(DEFAULT_TIMEOUT);
             #[cfg(unix)]
-            let cmd = format!(
-                "export ENTROPY_TOOL_ARGS={}; {}",
-                shell_single_quote(&args_val.to_string()),
-                body
-            );
+            let res = {
+                let cmd = format!(
+                    "export ENTROPY_TOOL_ARGS={}; {}",
+                    shell_single_quote(&args_json),
+                    body
+                );
+                self.runner.run_streaming(&cmd, timeout, cancel, on_output).await
+            };
             #[cfg(not(unix))]
-            let cmd = body;
-            match self
-                .runner
-                .run_streaming(&cmd, Duration::from_secs(DEFAULT_TIMEOUT), cancel, on_output)
-                .await
-            {
+            let res = match self.runner.build_command(&body) {
+                Ok(mut cmd) => {
+                    cmd.env("ENTROPY_TOOL_ARGS", &args_json);
+                    run_process_streaming(cmd, timeout, cancel, on_output).await
+                }
+                Err(_) => self.runner.run_streaming(&body, timeout, cancel, on_output).await,
+            };
+            match res {
                 Ok(out) => clip(&out.format(), MAX_RESULT),
                 Err(e) => format!("Error: {e}"),
             }

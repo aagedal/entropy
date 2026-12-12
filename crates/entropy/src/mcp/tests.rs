@@ -1257,3 +1257,43 @@ async fn resilient_http_mcp_uses_cached_manifest_when_offline_and_lazily_reconne
     srv2.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lazy_mcp_call_honors_read_only_hint_for_approval_and_replay_and_formats_images() {
+    let mut mgr = fake_manager(6);
+    mgr.tools[0].read_only_hint = Some(true);
+    mgr.tools[1].read_only_hint = Some(true);
+    mgr.tools[1].destructive_hint = Some(true);
+    assert!(mgr.is_lazy());
+
+    let ro_name = mgr.tools[0].qualified_name.clone();
+    let destr_name = mgr.tools[1].qualified_name.clone();
+    let ro_args = format!(r#"{{"name":"{ro_name}","arguments":{{}}}}"#);
+    let destr_args = format!(r#"{{"name":"{destr_name}","arguments":{{}}}}"#);
+    assert!(!mgr.needs_approval_for_args("mcp_call", &ro_args, ApprovalPolicy::Commands));
+    assert!(mgr.needs_approval_for_args("mcp_call", &ro_args, ApprovalPolicy::Everything));
+    assert!(mgr.needs_approval_for_args("mcp_call", &destr_args, ApprovalPolicy::Commands));
+    assert_eq!(
+        mgr.replay_policy_for_args("mcp_call", &ro_args),
+        crate::tools::ReplayPolicy::Safe
+    );
+    assert_eq!(
+        mgr.replay_policy_for_args("mcp_call", &destr_args),
+        crate::tools::ReplayPolicy::Unsafe
+    );
+    assert_eq!(
+        mgr.replay_policy(&ro_name),
+        crate::tools::ReplayPolicy::Safe
+    );
+
+    let img_res = json!({
+        "content": [
+            { "type": "text", "text": "Captured chart" },
+            { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo=" }
+        ]
+    });
+    let formatted = format_mcp_result(&img_res);
+    assert!(crate::attachments::is_encoded_tool_image(&formatted));
+    assert!(formatted.contains("Captured chart"));
+    assert!(formatted.contains("data:image/png;base64,iVBORw0KGgo="));
+}

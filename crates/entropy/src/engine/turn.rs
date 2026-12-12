@@ -63,8 +63,8 @@ fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
             && !cfg.approvals.asks(&call.name);
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
-        return !provider.needs_approval(&call.name, cfg.approvals)
-            && provider.replay_policy(&call.name) == ReplayPolicy::Safe;
+        return !provider.needs_approval_for_args(&call.name, &call.arguments, cfg.approvals)
+            && provider.replay_policy_for_args(&call.name, &call.arguments) == ReplayPolicy::Safe;
     }
     false
 }
@@ -1830,7 +1830,7 @@ pub async fn run_turn(
                     &cfg,
                     &chat.id,
                     call,
-                    Some(provider.needs_approval(&call.name, cfg.approvals)),
+                    Some(provider.needs_approval_for_args(&call.name, &call.arguments, cfg.approvals)),
                     &mut stopped,
                 )
                 .await
@@ -2199,14 +2199,10 @@ fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolic
     if call.name == "lsp" && crate::lsp::is_lsp_mutating_args(&call.arguments) {
         return ReplayPolicy::Unsafe;
     }
-    replay_policy_for_call(&call.name, cfg)
-}
-
-fn replay_policy_for_call(name: &str, cfg: &TurnConfig) -> ReplayPolicy {
-    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(name)) {
-        return provider.replay_policy(name);
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+        return provider.replay_policy_for_args(&call.name, &call.arguments);
     }
-    replay_policy(name)
+    replay_policy(&call.name)
 }
 
 fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {
@@ -2221,7 +2217,7 @@ fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {
         return cfg.approvals == ApprovalPolicy::Everything;
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
-        return provider.needs_approval(&call.name, cfg.approvals);
+        return provider.needs_approval_for_args(&call.name, &call.arguments, cfg.approvals);
     }
     cfg.approvals.asks(&call.name)
 }

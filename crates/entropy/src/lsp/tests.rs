@@ -426,6 +426,7 @@ fn lexical_normalize_and_cached_uri_keys_avoid_redundant_canonicalize() {
         canon_workspace_root: lexical_normalize_path(Path::new("/private/tmp/proj")),
         raw_workspace_root: Some(lexical_normalize_path(Path::new("/tmp/proj"))),
         uri_key_cache: std::sync::Mutex::new(HashMap::new()),
+        stderr_tail: std::sync::Mutex::new(String::new()),
     };
 
     // Raw workspace prefix maps to canonical workspace prefix without hitting disk.

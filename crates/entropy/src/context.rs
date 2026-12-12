@@ -950,10 +950,12 @@ fn extract_offload_path(content: &str) -> Option<&str> {
     (!path.is_empty()).then_some(path)
 }
 
-/// Strips an optional `read` line-number gutter (`"  34 | code"` → `"code"`).
+/// Strips an optional `read` line-number gutter (`"  34 | code"` or `"34: code"` → `"code"`).
 fn strip_read_gutter(line: &str) -> &str {
     let trimmed = line.trim_start();
-    if let Some((num, rest)) = trimmed.split_once(" | ")
+    if let Some((num, rest)) = trimmed
+        .split_once(" | ")
+        .or_else(|| trimmed.split_once(": "))
         && !num.is_empty()
         && num.bytes().all(|b| b.is_ascii_digit())
     {
@@ -3651,5 +3653,7 @@ pub const ETA_VALUE: usize = 7007;
         assert!(is_diagnostic_line(
             "test result: FAILED. 11 passed; 1 failed; 0 ignored"
         ));
+        assert_eq!(strip_read_gutter("34: pub fn foo() {}"), "pub fn foo() {}");
+        assert_eq!(strip_read_gutter("  34 | pub fn foo() {}"), "pub fn foo() {}");
     }
 }

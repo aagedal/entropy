@@ -2035,7 +2035,7 @@ impl Workspace {
                 .map_err(|e| format!("LSP edit write task failed: {e}"))??;
             }
             self.read_tracker
-                .record_write(&file.path, file.after.as_bytes());
+                .record(&file.path, file.after.as_bytes());
             touched_shown.push(file.shown.clone());
             total_edits = total_edits.saturating_add(file.edit_count);
         }
@@ -2497,7 +2497,7 @@ impl Workspace {
                         "`cwd` `{shown}` contains characters that cannot be safely quoted for cmd.exe"
                     ));
                 }
-                format!("(pushd \"{clean_dir}\" || exit /b 1) & {raw_command}")
+                format!("(pushd \"{clean_dir}\" || exit /b 1) && {raw_command}")
             }
             #[cfg(not(windows))]
             {
@@ -2585,22 +2585,43 @@ impl Workspace {
     }
 }
 
+/// Maximum number of pre-dirty, pre-untracked, or post-changed paths captured per `bash` call.
+const MAX_BASH_CHECKPOINT_FILES: usize = 256;
+
 /// Pre-bash Git working-tree snapshot used to capture file edits, deletions, and creations made
 /// by shell commands into [`CheckpointRecorder`] so `/undo` and `/rewind` revert `bash` changes too.
 struct GitBashSnapshot {
+    git_root: PathBuf,
+    canon_workspace: PathBuf,
     pre_dirty: HashSet<String>,
     pre_untracked: HashSet<String>,
 }
 
-async fn git_porcelain_paths(root: &Path) -> Option<(HashSet<String>, HashSet<String>)> {
-    if !root.join(".git").exists() {
-        return None;
+fn find_enclosing_git_root(start: &Path) -> Option<PathBuf> {
+    let mut cur = std::fs::canonicalize(start).ok()?;
+    loop {
+        if cur.join(".git").exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+async fn git_porcelain_paths(
+    git_root: &Path,
+    canon_workspace: &Path,
+) -> Option<(HashSet<String>, HashSet<String>)> {
+    let scope_rel = canon_workspace.strip_prefix(git_root).ok()?;
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(["status", "--porcelain=v1", "-z", "-uall"]);
+    if !scope_rel.as_os_str().is_empty() {
+        cmd.arg("--").arg(scope_rel);
     }
     let out = tokio::time::timeout(
         Duration::from_secs(3),
-        tokio::process::Command::new("git")
-            .args(["status", "--porcelain=v1", "-z", "-uall"])
-            .current_dir(root)
+        cmd.current_dir(git_root)
             .stdin(std::process::Stdio::null())
             .output(),
     )
@@ -2623,6 +2644,13 @@ async fn git_porcelain_paths(root: &Path) -> Option<(HashSet<String>, HashSet<St
         if path.is_empty() {
             continue;
         }
+        let abs = git_root.join(&path);
+        if !abs.starts_with(canon_workspace) {
+            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+                let _ = entries.next();
+            }
+            continue;
+        }
         if x == b'?' && y == b'?' {
             untracked.insert(path);
         } else {
@@ -2640,38 +2668,54 @@ async fn capture_git_bash_snapshot(
     root: &Path,
     ckpt: &CheckpointRecorder,
 ) -> Option<GitBashSnapshot> {
-    let (pre_dirty, pre_untracked) = git_porcelain_paths(root).await?;
-    // Snapshot any already-dirty files before `bash` runs (capped to avoid stalling huge repos).
-    for rel in pre_dirty.iter().take(64) {
-        ckpt.record_before_write(&root.join(rel));
+    let canon_workspace = std::fs::canonicalize(root).ok()?;
+    let git_root = find_enclosing_git_root(&canon_workspace)?;
+    let (pre_dirty, pre_untracked) = git_porcelain_paths(&git_root, &canon_workspace).await?;
+    // Snapshot already-dirty and pre-existing untracked files before `bash` runs (capped to avoid
+    // stalling huge repos) so modifying or deleting them via `bash` can still be reverted by `/undo`.
+    for rel in pre_dirty.iter().take(MAX_BASH_CHECKPOINT_FILES) {
+        ckpt.record_before_write(&git_root.join(rel));
+    }
+    for rel in pre_untracked.iter().take(MAX_BASH_CHECKPOINT_FILES) {
+        ckpt.record_before_write(&git_root.join(rel));
     }
     Some(GitBashSnapshot {
+        git_root,
+        canon_workspace,
         pre_dirty,
         pre_untracked,
     })
 }
 
 async fn record_git_bash_changes(
-    root: &Path,
+    _root: &Path,
     snap: &GitBashSnapshot,
     ckpt: &CheckpointRecorder,
 ) {
-    let Some((post_dirty, post_untracked)) = git_porcelain_paths(root).await else {
+    let Some((post_dirty, post_untracked)) =
+        git_porcelain_paths(&snap.git_root, &snap.canon_workspace).await
+    else {
         return;
     };
     // Any newly untracked file created by `bash` gets recorded as `None` (delete on `/undo`).
-    for rel in post_untracked.difference(&snap.pre_untracked).take(64) {
-        ckpt.record_initial_bytes(&root.join(rel), None);
+    for rel in post_untracked
+        .difference(&snap.pre_untracked)
+        .take(MAX_BASH_CHECKPOINT_FILES)
+    {
+        ckpt.record_initial_bytes(&snap.git_root.join(rel), None);
     }
     // Any tracked file that was clean at `HEAD` before `bash` and is now modified/deleted gets
     // its exact `HEAD` bytes recorded so `/undo` restores it cleanly.
-    for rel in post_dirty.difference(&snap.pre_dirty).take(64) {
+    for rel in post_dirty
+        .difference(&snap.pre_dirty)
+        .take(MAX_BASH_CHECKPOINT_FILES)
+    {
         let spec = format!("HEAD:{rel}");
         let res = tokio::time::timeout(
             Duration::from_secs(2),
             tokio::process::Command::new("git")
                 .args(["show", &spec])
-                .current_dir(root)
+                .current_dir(&snap.git_root)
                 .stdin(std::process::Stdio::null())
                 .output(),
         )
@@ -2679,7 +2723,7 @@ async fn record_git_bash_changes(
         if let Ok(Ok(out)) = res
             && out.status.success()
         {
-            ckpt.record_initial_bytes(&root.join(rel), Some(out.stdout));
+            ckpt.record_initial_bytes(&snap.git_root.join(rel), Some(out.stdout));
         }
     }
 }

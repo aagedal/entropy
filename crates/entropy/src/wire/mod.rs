@@ -1075,13 +1075,16 @@ pub fn build_cached_prefix_text_request(
             body
         }
         WireProtocol::AnthropicMessages => {
-            let mut body = build_anthropic_request(
+            // Preserve the active turn's `thinking` setting so Anthropic's ephemeral prompt cache
+            // stays warm across cached-prefix compaction requests.
+            let mut body = build_anthropic_request_with_effort(
                 &endpoint.model,
                 system_prompt,
                 messages,
                 tools,
                 false,
                 max_tokens,
+                endpoint.reasoning_effort,
             );
             if !tools.is_empty() {
                 body["tool_choice"] = json!({ "type": "none" });
