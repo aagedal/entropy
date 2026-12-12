@@ -27,7 +27,13 @@ pub enum Lang {
 }
 
 pub fn detect_lang(label: &str) -> Lang {
-    let trimmed = label.trim();
+    // Parse only the leading language token from Markdown fence info strings like
+    // ```rust,no_run or ```ts title="app.ts".
+    let trimmed = label
+        .trim()
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | ';' | ':'))
+        .next()
+        .unwrap_or("");
     if trimmed.eq_ignore_ascii_case("rs") || trimmed.eq_ignore_ascii_case("rust") {
         Lang::Rust
     } else if trimmed.eq_ignore_ascii_case("py") || trimmed.eq_ignore_ascii_case("python") {
@@ -107,9 +113,29 @@ pub fn highlight_line(lang_label: &str, line: &str) -> Vec<Span<'static>> {
 }
 
 /// Highlights a single sanitized line of code for an already-detected [`Lang`].
+#[cfg(test)]
 pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
+    let mut in_block_comment = false;
+    highlight_line_stateful(lang, line, &mut in_block_comment)
+}
+
+/// Highlights a single sanitized line of code while carrying multi-line `/* ... */` block-comment
+/// state across lines of a fenced code block.
+pub fn highlight_line_stateful(
+    lang: Lang,
+    line: &str,
+    in_block_comment: &mut bool,
+) -> Vec<Span<'static>> {
     let t = theme();
     let plain = Style::default().fg(t.syn_plain).bg(t.code_bg);
+    let comment_style = Style::default()
+        .fg(t.syn_comment)
+        .bg(t.code_bg)
+        .add_modifier(Modifier::ITALIC);
+    let supports_c_block_comment = matches!(
+        lang,
+        Lang::Rust | Lang::JsTs | Lang::Go | Lang::CCpp | Lang::Java | Lang::Swift | Lang::HtmlCss | Lang::Sql
+    );
 
     if lang == Lang::Diff {
         let style = if line.starts_with('+') && !line.starts_with("+++") {
@@ -165,6 +191,32 @@ pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
                     .bg(t.code_bg)
                     .add_modifier(Modifier::ITALIC),
             );
+            break;
+        }
+
+        // Active multi-line `/* ... */` block comment continuation.
+        if *in_block_comment && supports_c_block_comment {
+            if let Some(rel_end) = line[i..].find("*/") {
+                let end = i + rel_end + 2;
+                push_span(&mut spans, &line[i..end], comment_style);
+                i = end;
+                *in_block_comment = false;
+                continue;
+            }
+            push_span(&mut spans, &line[i..], comment_style);
+            break;
+        }
+
+        // Start of single-line or multi-line `/* ... */` block comment.
+        if supports_c_block_comment && line[i..].starts_with("/*") {
+            if let Some(rel_end) = line[i + 2..].find("*/") {
+                let end = i + 2 + rel_end + 2;
+                push_span(&mut spans, &line[i..end], comment_style);
+                i = end;
+                continue;
+            }
+            push_span(&mut spans, &line[i..], comment_style);
+            *in_block_comment = true;
             break;
         }
 

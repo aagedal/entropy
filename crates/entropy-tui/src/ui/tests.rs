@@ -157,8 +157,11 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        foot_screen.contains("$0.015") && foot_screen.contains("3.8s · ? shortcuts"),
-        "100-col screen missing header cost or compact footer latency chip:\n{foot_screen}"
+        foot_screen.contains("$0.015")
+            && foot_screen.contains("3.8s")
+            && foot_screen.contains("65 tok/s")
+            && foot_screen.contains("? shortcuts"),
+        "100-col screen missing header cost or compact footer latency/tok/s chip:\n{foot_screen}"
     );
     let mut wide_terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
     wide_terminal.draw(|f| draw(f, &state)).unwrap();
@@ -1251,4 +1254,50 @@ fn inline_scrollback_skips_completed_calls_diff_wrap_keeps_tail_and_code_highlig
     assert!(super::theme_generation() > before_gen);
     assert_eq!(super::active_theme_name(), "light");
     let _ = super::set_theme_by_name(prev_name);
+}
+
+#[test]
+fn markdown_italic_closes_fence_info_strings_block_comments_and_paste_chips() {
+    use ratatui::style::Modifier;
+
+    // 1. `*italic*` closes properly without leaking literal `*` or italicizing the rest of the line.
+    let rows = super::transcript::render_markdown_rows("hello *world* foo", 80);
+    assert_eq!(rows.len(), 1);
+    let rendered: String = rows[0].iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(rendered, "hello world foo");
+    let world_span = rows[0].iter().find(|s| s.content.contains("world")).unwrap();
+    let foo_span = rows[0].iter().find(|s| s.content.contains("foo")).unwrap();
+    assert!(world_span.style.add_modifier.contains(Modifier::ITALIC));
+    assert!(!foo_span.style.add_modifier.contains(Modifier::ITALIC));
+
+    // 2. Unmatched `**` does not bold the rest of the line.
+    let glob_rows = super::transcript::render_markdown_rows("glob **/*.rs works", 80);
+    let glob_text: String = glob_rows[0].iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(glob_text, "glob **/*.rs works");
+
+    // 3. Fence info strings (`rust,no_run`) and multi-line `/* ... */` block comments highlight.
+    assert_eq!(crate::highlight::detect_lang("rust,no_run"), crate::highlight::Lang::Rust);
+    assert_eq!(crate::highlight::detect_lang("ts title=\"a.ts\""), crate::highlight::Lang::JsTs);
+    let mut in_comment = false;
+    let l1 = crate::highlight::highlight_line_stateful(
+        crate::highlight::Lang::Rust,
+        "/* start comment",
+        &mut in_comment,
+    );
+    assert!(in_comment);
+    assert!(l1[0].style.add_modifier.contains(Modifier::ITALIC));
+    let l2 = crate::highlight::highlight_line_stateful(
+        crate::highlight::Lang::Rust,
+        "still comment */ let x = 1;",
+        &mut in_comment,
+    );
+    assert!(!in_comment);
+    assert!(l2[0].style.add_modifier.contains(Modifier::ITALIC));
+
+    // 4. Large-paste chips collapse in composer and expand cleanly on submit.
+    let mut comp = crate::state::Composer::default();
+    let big_paste = (1..=10).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    comp.insert_paste(&big_paste);
+    assert!(comp.text.contains("[Pasted #1 · 10 lines]"), "{}", comp.text);
+    assert_eq!(comp.take_and_record(), big_paste);
 }

@@ -455,8 +455,20 @@ pub async fn distill_project_memory(
     let start = chat.messages.len().saturating_sub(24);
     for msg in &chat.messages[start..] {
         let role = msg["role"].as_str().unwrap_or("");
-        let text = match msg["content"].as_str() {
-            Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+        let text = match &msg["content"] {
+            serde_json::Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+            serde_json::Value::Array(parts) => {
+                let joined: Vec<&str> = parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if joined.is_empty() {
+                    continue;
+                }
+                joined.join("\n")
+            }
             _ => continue,
         };
         let snippet = clip(&text, if role == "tool" { 350 } else { 700 });

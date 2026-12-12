@@ -633,11 +633,11 @@ async fn worktree_subagent_edits_isolated_git_worktree_captures_patch_and_cleans
 }
 
 #[test]
-fn default_subagent_handler_prefers_sequential_only_for_local_endpoints() {
-    let local = DefaultSubagentHandler {
+fn default_subagent_handler_prefers_sequential_matches_runtime_profile() {
+    let constrained_local = DefaultSubagentHandler {
         project_name: "demo".into(),
         folders: vec![],
-        endpoint: ModelEndpoint::new("http://127.0.0.1:8787/v1/chat/completions", "", "qwen3", 65_536),
+        endpoint: ModelEndpoint::new("http://127.0.0.1:8787/v1/chat/completions", "", "qwen3", 32_768),
         observer: None,
         persistence: None,
         sessions: None,
@@ -647,13 +647,24 @@ fn default_subagent_handler_prefers_sequential_only_for_local_endpoints() {
         lsp: None,
         capabilities: SubagentCapabilities::default(),
     };
-    assert!(local.prefers_sequential());
+    assert!(constrained_local.prefers_sequential());
+    assert_eq!(constrained_local.max_concurrency(), 1);
+
+    let capable_local = DefaultSubagentHandler {
+        endpoint: ModelEndpoint::new("http://127.0.0.1:8787/v1/chat/completions", "", "qwen3", 65_536),
+        ..constrained_local
+    };
+    let expected_cap =
+        crate::profile::RuntimeProfile::detect(&capable_local.endpoint).subagent_max_concurrency;
+    assert_eq!(capable_local.max_concurrency(), expected_cap.max(1));
+    assert_eq!(capable_local.prefers_sequential(), expected_cap <= 1);
 
     let cloud = DefaultSubagentHandler {
         endpoint: ModelEndpoint::new("https://api.anthropic.com/v1/messages", "sk-x", "claude", 200_000),
-        ..local
+        ..capable_local
     };
     assert!(!cloud.prefers_sequential());
+    assert!(cloud.max_concurrency() >= 2);
 }
 
 #[test]

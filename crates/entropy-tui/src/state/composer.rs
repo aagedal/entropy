@@ -25,7 +25,7 @@ fn history_file_path() -> Option<PathBuf> {
     })
 }
 
-/// Multi-line text composer with cursor, undo/redo stack & prompt history.
+/// Multi-line text composer with cursor, undo/redo stack, large-paste chips & prompt history.
 #[derive(Debug, Default)]
 pub struct Composer {
     pub text: String,
@@ -36,6 +36,9 @@ pub struct Composer {
     pub draft_before_history: String,
     undo_stack: Vec<(String, usize)>,
     redo_stack: Vec<(String, usize)>,
+    /// Collapsed large-paste chips (`[Pasted #1 · 42 lines]` -> full text), expanded on submit or `$EDITOR`.
+    pasted_blocks: Vec<(String, String)>,
+    next_paste_id: usize,
 }
 
 impl Composer {
@@ -114,6 +117,69 @@ impl Composer {
         self.text.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
         self.history_idx = None;
+    }
+
+    /// Inserts bracketed-paste text, collapsing large pastes (`>= 6` lines or `>= 500` chars) into
+    /// a compact `[Pasted #N · M lines]` chip that expands transparently on submit or `Ctrl+G`.
+    pub fn insert_paste(&mut self, s: &str) {
+        let normalized = s
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+            .map(crate::ui::format::sanitize_terminal_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if normalized.is_empty() {
+            return;
+        }
+        let line_count = normalized.lines().count().max(1);
+        if line_count >= 6 || normalized.chars().count() >= 500 {
+            self.push_undo_snapshot();
+            self.next_paste_id = self.next_paste_id.saturating_add(1);
+            let chip = format!(
+                "[Pasted #{} · {line_count} line{}]",
+                self.next_paste_id,
+                if line_count == 1 { "" } else { "s" }
+            );
+            self.pasted_blocks.push((chip.clone(), normalized));
+            self.text.insert_str(self.cursor, &chip);
+            self.cursor += chip.len();
+            self.history_idx = None;
+        } else {
+            self.insert_str(&normalized);
+        }
+    }
+
+    /// Returns the composer text with all collapsed `[Pasted #...]` chips expanded back to full text.
+    pub fn expanded_text(&self) -> String {
+        let mut out = self.text.clone();
+        for (chip, full) in &self.pasted_blocks {
+            if out.contains(chip.as_str()) {
+                out = out.replacen(chip.as_str(), full, 1);
+            }
+        }
+        out
+    }
+
+    /// Searches prompt history in reverse chronological order (newest first) for entries
+    /// matching all whitespace-separated query tokens (case-insensitive).
+    pub fn filtered_history(&self, query: &str) -> Vec<&str> {
+        let needles: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        self.history
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .filter(|entry| {
+                if needles.is_empty() {
+                    return true;
+                }
+                let lower = entry.to_ascii_lowercase();
+                needles.iter().all(|n| lower.contains(n.as_str()))
+            })
+            .collect()
     }
 
     pub fn backspace(&mut self) {
@@ -309,6 +375,7 @@ impl Composer {
         self.text.clear();
         self.cursor = 0;
         self.history_idx = None;
+        self.pasted_blocks.clear();
     }
 
     /// Loads persisted single/multiline prompt history from `~/.config/entropy/history.txt`.
@@ -363,7 +430,7 @@ impl Composer {
     }
 
     pub fn take_and_record(&mut self) -> String {
-        let submitted = self.text.trim().to_string();
+        let submitted = self.expanded_text().trim().to_string();
         if !submitted.is_empty() {
             // Never record plaintext API keys passed to `/connect <target> <key>` in Up-arrow history.
             let history_entry = redact_sensitive_command_for_history(&submitted);
@@ -638,7 +705,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("tools", "", "Toggle expanded vs compact tool output (Ctrl+E)", false),
     ("mcp", "[auth <server>|reconnect]", "Inspect, OAuth-login, or reconnect MCP servers", false),
     ("import", "[skills] [source] [--apply|--adapt]", "Import MCP servers or skills from other harnesses, local paths, or Git", false),
-    ("config", "[save|project|show]", "Save defaults globally or pin provider/model to .entropy/config.toml", false),
+    ("config", "[save|project|show|edit]", "Save defaults, pin project config, inspect, or edit config.toml", false),
     ("trust", "[status|revoke]", "Review, trust, or revoke sensitive .entropy/config.toml settings", false),
     ("skills", "[import ...]", "Browse discovered SKILL.md skills or import from other harnesses", false),
     ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high", true),
@@ -667,6 +734,7 @@ const CONFIG_OPTIONS: &[(&str, &str)] = &[
     ("save", "Save current defaults to ~/.config/entropy/config.toml"),
     ("project", "Pin active profile/provider/model to .entropy/config.toml (no secrets)"),
     ("show", "Show active endpoint, profile, approvals, and extensions"),
+    ("edit", "Open ~/.config/entropy/config.toml in $EDITOR"),
 ];
 
 const THINK_OPTIONS: &[(&str, &str)] = &[

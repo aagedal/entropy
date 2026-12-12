@@ -2291,12 +2291,21 @@ impl McpManager {
             );
         }
 
-        let mut out = format!(
-            "Found {} of {} MCP tool(s) (invoke with `mcp_call`):\n",
-            matched.len(),
-            self.tools.len()
-        );
-        for t in matched.iter().take(25) {
+        let compact_catalog = query.as_deref().is_none_or(str::is_empty) && matched.len() > 5;
+        let mut out = if compact_catalog {
+            format!(
+                "Found {} of {} MCP tool(s) (pass `query` to inspect full parameter schemas, then invoke with `mcp_call`):\n",
+                matched.len(),
+                self.tools.len()
+            )
+        } else {
+            format!(
+                "Found {} of {} MCP tool(s) (invoke with `mcp_call`):\n",
+                matched.len(),
+                self.tools.len()
+            )
+        };
+        for t in matched.iter().take(40) {
             let desc = if t.description.is_empty() {
                 String::new()
             } else {
@@ -2306,16 +2315,34 @@ impl McpManager {
                     crate::tools::clip_inline(first, MCP_MAX_TOOL_DESC_CHARS)
                 )
             };
-            let schema_str = crate::tools::clip_inline(&t.input_schema.to_string(), 4_096);
-            out.push_str(&format!(
-                "- `{}` [server: {}]{desc}\n  params: {schema_str}\n",
-                t.qualified_name, t.server
-            ));
+            if compact_catalog {
+                let req_keys: Vec<&str> = t
+                    .input_schema
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let req_note = if req_keys.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (req: {})", req_keys.join(", "))
+                };
+                out.push_str(&format!(
+                    "- `{}` [{}]{req_note}{desc}\n",
+                    t.qualified_name, t.server
+                ));
+            } else {
+                let schema_str = crate::tools::clip_inline(&t.input_schema.to_string(), 4_096);
+                out.push_str(&format!(
+                    "- `{}` [server: {}]{desc}\n  params: {schema_str}\n",
+                    t.qualified_name, t.server
+                ));
+            }
         }
-        if matched.len() > 25 {
+        if matched.len() > 40 {
             out.push_str(&format!(
                 "({} more tools; pass `query` or `server` to narrow results)\n",
-                matched.len() - 25
+                matched.len() - 40
             ));
         }
         clip(&out, MCP_MAX_TOOL_OUTPUT_CHARS)
@@ -2358,13 +2385,24 @@ fn bounded_tool_schema(schema: &Value) -> Value {
 impl ToolProvider for McpManager {
     fn definitions(&self) -> Vec<Value> {
         let mut defs = if self.is_lazy() {
-            let server_count = self.statuses.iter().filter(|s| s.connected).count().max(1);
+            let server_names: Vec<&str> = self
+                .statuses
+                .iter()
+                .filter(|s| s.connected)
+                .map(|s| s.name.as_str())
+                .take(8)
+                .collect();
+            let servers_label = if server_names.is_empty() {
+                format!("{} server(s)", self.statuses.len().max(1))
+            } else {
+                format!("servers: {}", server_names.join(", "))
+            };
             vec![
                 json!({
                     "type": "function",
                     "function": {
                         "name": "mcp_discover",
-                        "description": format!("Search {} MCP tools ({} server(s)) and get their schemas.", self.tools.len(), server_count),
+                        "description": format!("Search {} MCP tools ({servers_label}) and get their schemas.", self.tools.len()),
                         "parameters": {
                             "type": "object",
                             "properties": {
@@ -2660,6 +2698,17 @@ impl ToolProvider for McpManager {
                     "Error: unknown MCP tool `{target_name}`. Use `mcp_discover` to inspect available tools."
                 );
             };
+            // Apply schema-aware argument coercion (e.g. `"10"` -> `10`, `"true"` -> `true`)
+            // so local models don't hit avoidable MCP JSON-Schema validation errors.
+            let call_args = {
+                let raw = call_args.to_string();
+                let coerced =
+                    crate::wire::repair_tool_arguments_with_schema(&raw, Some(&info.input_schema));
+                serde_json::from_str::<Value>(&coerced)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or(call_args)
+            };
             if *cancel.borrow() {
                 return "Not run: the user stopped the agent.".into();
             }
@@ -2767,9 +2816,14 @@ fn format_mcp_result(result: &Value) -> String {
                     .map(str::trim)
                     .filter(|s| s.starts_with("image/"))
                     .unwrap_or("image/png");
-                // Estimate decoded byte size from base64 length.
+                // Estimate decoded byte size from base64 length and enforce MAX_IMAGE_BYTES.
                 let approx_bytes = (data.len() * 3) / 4;
-                if !is_error && first_image.is_none() {
+                if approx_bytes > crate::attachments::MAX_IMAGE_BYTES {
+                    text_parts.push(format!(
+                        "[image omitted ({mime}, ~{approx_bytes} bytes exceeds {} byte limit)]",
+                        crate::attachments::MAX_IMAGE_BYTES
+                    ));
+                } else if !is_error && first_image.is_none() {
                     first_image = Some((mime.to_string(), data.to_string(), approx_bytes));
                 } else {
                     extra_images += 1;

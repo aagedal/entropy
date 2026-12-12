@@ -243,10 +243,15 @@ fn replace_one(
         let mut exact_iter = text.match_indices(needle);
         let (first_pos, _) = exact_iter.next()?;
         if !replace_all {
-            if exact_iter.next().is_some() {
-                let exact_count = 2 + exact_iter.count();
+            if let Some((second_pos, _)) = exact_iter.next() {
+                let mut positions = vec![first_pos, second_pos];
+                for (pos, _) in exact_iter {
+                    positions.push(pos);
+                }
+                let exact_count = positions.len();
+                let locs = format_ambiguous_match_locations(text, &positions);
                 return Some(Err(format!(
-                    "old_string appears {exact_count} times in {display_path}; add surrounding lines to pick one, or set replace_all"
+                    "old_string appears {exact_count} times in {display_path} ({locs}); add surrounding lines to pick one, or set replace_all"
                 )));
             }
             let mut updated =
@@ -317,8 +322,10 @@ fn replace_one(
     let indent_matches = find_indentation_matches(text, &line_spans, &old_lines, !replace_all);
     if !indent_matches.is_empty() {
         if indent_matches.len() > 1 && !replace_all {
+            let positions: Vec<usize> = indent_matches.iter().map(|m| m.byte_start).collect();
+            let locs = format_ambiguous_match_locations(text, &positions);
             return Err(format!(
-                "old_string matched {} blocks (ignoring indentation) in {display_path}; add surrounding lines to pick one, or set replace_all",
+                "old_string matched {} blocks (ignoring indentation) in {display_path} ({locs}); add surrounding lines to pick one, or set replace_all",
                 indent_matches.len()
             ));
         }
@@ -337,8 +344,10 @@ fn replace_one(
         let trimmed_matches = find_trimmed_matches(text, &line_spans, &old_lines, !replace_all);
         if !trimmed_matches.is_empty() {
             if trimmed_matches.len() > 1 && !replace_all {
+                let positions: Vec<usize> = trimmed_matches.iter().map(|m| m.byte_start).collect();
+                let locs = format_ambiguous_match_locations(text, &positions);
                 return Err(format!(
-                    "old_string matched {} places (ignoring whitespace) in {display_path}; add surrounding lines to pick one, or set replace_all",
+                    "old_string matched {} places (ignoring whitespace) in {display_path} ({locs}); add surrounding lines to pick one, or set replace_all",
                     trimmed_matches.len()
                 ));
             }
@@ -369,14 +378,19 @@ fn replace_one(
         return Ok((updated, 1, MatchStrategy::BlockAnchor));
     }
 
-    // Miss: provide a targeted closest-snippet hint so the model doesn't need to re-read the whole file.
+    // Miss: provide a targeted closest-snippet hint (and warn if line-number prefixes were pasted).
+    let line_num_note = if looks_like_line_numbered_snippet(&old_lines) {
+        "\nNote: old_string appears to contain line-number prefixes (e.g. `42: ` or `42\\t`) — omit line numbers when calling edit."
+    } else {
+        ""
+    };
     if let Some(hint) = closest_snippet_hint(text, &line_spans, &old_lines) {
         Err(format!(
-            "old_string isn't in {display_path}; check exact text and retry.\n{hint}"
+            "old_string isn't in {display_path}; check exact text and retry.{line_num_note}\n{hint}"
         ))
     } else {
         Err(format!(
-            "old_string isn't in {display_path}; read it again and copy the text exactly"
+            "old_string isn't in {display_path}; read it again and copy the text exactly{line_num_note}"
         ))
     }
 }
@@ -637,18 +651,6 @@ fn apply_indented_spans(
     let old_indent = common_indent(old_norm.lines());
     let new_lines: Vec<&str> = new_norm.lines().collect();
     let new_indent = common_indent(new_lines.iter().copied());
-    // Strip `old_indent` when every non-blank replacement line shares it (preserving deliberate
-    // relative indentation increases); otherwise strip `new_indent` so replacements with smaller
-    // or different indentation are never double-indented when re-indented to `file_indent`.
-    let base_indent = if new_lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .all(|l| l.starts_with(old_indent))
-    {
-        old_indent
-    } else {
-        new_indent
-    };
     let new_has_trailing_nl = new_norm.ends_with('\n');
     let old_has_trailing_nl = old_norm.ends_with('\n');
 
@@ -656,8 +658,29 @@ fn apply_indented_spans(
     let mut cursor = 0usize;
     for m in matches {
         out.push_str(&text[cursor..m.byte_start]);
-        // Re-indent `new_norm` from `base_indent` to the file's matched common indent.
+        // Re-indent `new_norm` to the file's matched common indent:
+        // - When `old_indent` is non-empty and every non-blank replacement line shares it, strip
+        //   `old_indent` to preserve deliberate relative indentation increases.
+        // - When `old_indent` is empty (model omitted outer indent in `old_string`) but wrote
+        //   `new_string` already indented to `file_indent` (e.g. Python/YAML), strip `file_indent`
+        //   so we never double-indent!
+        // - Otherwise strip `new_indent` (when `old_indent` is non-empty) or `""` (top-level).
         let file_indent = m.file_indent.as_str();
+        let base_indent = if old_indent.is_empty() {
+            if !file_indent.is_empty() && new_indent.starts_with(file_indent) {
+                file_indent
+            } else {
+                ""
+            }
+        } else if new_lines
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .all(|l| l.starts_with(old_indent))
+        {
+            old_indent
+        } else {
+            new_indent
+        };
         let mut rendered = Vec::with_capacity(new_lines.len());
         for line in &new_lines {
             if line.trim().is_empty() {
@@ -682,13 +705,81 @@ fn apply_indented_spans(
 }
 
 /// Order-sensitive LCS token similarity (`2 * lcs / (|a| + |b|)`) so transposed expressions
+/// Formats 1-based line numbers (and brief previews when few) for ambiguous edit matches.
+fn format_ambiguous_match_locations(text: &str, byte_positions: &[usize]) -> String {
+    let mut lines = Vec::with_capacity(byte_positions.len().min(6));
+    for &pos in byte_positions.iter().take(6) {
+        let clamped = pos.min(text.len());
+        let line_no = text[..clamped].bytes().filter(|&b| b == b'\n').count() + 1;
+        lines.push(line_no);
+    }
+    let list = lines
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if byte_positions.len() > 6 {
+        format!("lines {list}, …")
+    } else {
+        format!("lines {list}")
+    }
+}
+
+/// Detects when a model accidentally copied `42: ` or `    42\t` line-number prefixes into `old_string`.
+fn looks_like_line_numbered_snippet(old_lines: &[&str]) -> bool {
+    let non_empty: Vec<&str> = old_lines.iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+    let numbered = non_empty
+        .iter()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 || digits > 6 {
+                return false;
+            }
+            let rest = &trimmed[digits..];
+            rest.starts_with(": ") || rest.starts_with('\t') || rest.starts_with(" | ")
+        })
+        .count();
+    numbered == non_empty.len() || (non_empty.len() >= 2 && numbered * 2 >= non_empty.len())
+}
+
+/// Splits a code line into identifier/number tokens and individual punctuation tokens so
+/// punctuation-dense lines (`self.client.request("foo",params)`) score accurately instead of
+/// collapsing to a single whitespace-delimited token.
+fn tokenize_code_line(s: &str, cap: usize) -> Vec<&str> {
+    let mut toks = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && toks.len() < cap {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            toks.push(&s[start..i]);
+        } else {
+            let ch_len = s[i..].chars().next().map_or(1, char::len_utf8);
+            toks.push(&s[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    toks
+}
+
 /// such as `return a - b;` vs `return b - a;` cannot score 1.0 and trigger a silent mis-edit.
 fn token_similarity(a: &str, b: &str) -> f32 {
     if a == b {
         return 1.0;
     }
-    let a_toks: Vec<&str> = a.split_whitespace().collect();
-    let b_toks: Vec<&str> = b.split_whitespace().collect();
+    let a_toks = tokenize_code_line(a, 64);
+    let b_toks = tokenize_code_line(b, 64);
     if a_toks.is_empty() || b_toks.is_empty() {
         return 0.0;
     }
@@ -750,7 +841,7 @@ fn closest_snippet_hint(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> O
     let target_lines = &non_empty_old[..target_count];
     let target_tokens: Vec<Vec<&str>> = target_lines
         .iter()
-        .map(|l| l.split_whitespace().take(64).collect())
+        .map(|l| tokenize_code_line(l, 64))
         .collect();
 
     // Pre-tokenize each file line once instead of up to `window` times inside the inner loop.
@@ -760,26 +851,38 @@ fn closest_snippet_hint(text: &str, spans: &[LineSpan], old_lines: &[&str]) -> O
         .collect();
     let file_tokens: Vec<Vec<&str>> = file_trimmed
         .iter()
-        .map(|l| l.split_whitespace().take(64).collect())
+        .map(|l| tokenize_code_line(l, 64))
         .collect();
 
     let mut used_scratch: Vec<bool> = Vec::with_capacity(64);
     let mut best_score = 0.0f32;
     let mut best_idx = 0usize;
 
-    for i in 0..=spans.len() - window {
+    for i in 0..spans.len() {
+        if file_trimmed[i].is_empty() {
+            continue;
+        }
         let mut score = 0.0f32;
+        let mut f_idx = i;
+        let max_scan = (i + window + 4).min(spans.len());
         for off in 0..target_count {
-            let line = file_trimmed[i + off];
+            while f_idx < max_scan && file_trimmed[f_idx].is_empty() {
+                f_idx += 1;
+            }
+            if f_idx >= max_scan {
+                break;
+            }
+            let line = file_trimmed[f_idx];
             if line == target_lines[off] {
                 score += 1.0;
             } else {
                 score += token_similarity_slices(
-                    &file_tokens[i + off],
+                    &file_tokens[f_idx],
                     &target_tokens[off],
                     &mut used_scratch,
                 );
             }
+            f_idx += 1;
         }
         let avg = score / target_count as f32;
         if avg > best_score {
@@ -1343,5 +1446,23 @@ mod tests {
         let outcome = apply_multi_edit("src/lib.rs", src, &specs).unwrap();
         assert_eq!(outcome.skipped_unchanged, vec![1]);
         assert_eq!(outcome.updated, "    let x = 1;\n    let y = 20;\n");
+    }
+
+    #[test]
+    fn zero_indent_old_string_does_not_double_indent_file_indented_replacement() {
+        let src = "def f():\n    x = 1\n    y = 2\n";
+        // Model omits outer 4-space indent in old_string but writes new_string at file's 4-space indent.
+        let outcome = apply_edit("app.py", src, "x = 1\ny = 2", "    x = 10\n    y = 20", false).unwrap();
+        assert_eq!(outcome.updated, "def f():\n    x = 10\n    y = 20\n");
+
+        // Ambiguous matches report line numbers.
+        let dup_src = "let a = 1;\nlet b = 2;\nlet a = 1;\n";
+        let err = apply_edit("src/lib.rs", dup_src, "let a = 1;", "let a = 3;", false).unwrap_err();
+        assert!(err.contains("lines 1, 3"), "{err}");
+
+        // Pasted line-number prefixes get a clear hint on miss.
+        let err = apply_edit("src/lib.rs", dup_src, "1: let a = 1;\n2: let b = 2;", "x", false)
+            .unwrap_err();
+        assert!(err.contains("line-number prefixes"), "{err}");
     }
 }

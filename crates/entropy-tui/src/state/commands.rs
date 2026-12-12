@@ -402,6 +402,20 @@ impl AppState {
                 } else {
                     match crate::ui::set_theme_by_name(rest) {
                         Ok(applied) => {
+                            let persisted_val = if rest.trim().eq_ignore_ascii_case("auto") {
+                                None
+                            } else {
+                                Some(applied.to_string())
+                            };
+                            self.config.theme = persisted_val.clone();
+                            // Persist theme choice to global `~/.config/entropy/config.toml` (skip in unit tests).
+                            if !cfg!(test)
+                                && let Some(path) = EntropyConfig::global_path()
+                            {
+                                let mut global = EntropyConfig::load_file(&path).unwrap_or_default();
+                                global.theme = persisted_val;
+                                let _ = global.save_file(&path);
+                            }
                             self.push_notice(format!("Switched theme to `{applied}`."), false);
                         }
                         Err(err) => {

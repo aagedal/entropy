@@ -35,7 +35,8 @@ pub async fn compact_chat_with_focus(
     focus_instructions: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     let budget = ContextBudget::for_window_and_wire(endpoint.context_window, endpoint.wire_protocol());
-    let tail_budget = budget.compact_tail_budget(1_000, None);
+    let calibrator = context::load_cached_calibrator(&endpoint.completions_url, &endpoint.model);
+    let tail_budget = budget.compact_tail_budget(1_000, Some(&calibrator));
     let Some(plan) = context::plan_compaction(
         chat,
         tail_budget,
@@ -85,7 +86,11 @@ pub(super) async fn run_compaction_summary_with_plan(
             focus_instructions,
         );
         let sys_val = json!({ "role": "system", "content": ctx.system_prompt });
-        let est_tokens = context::estimate_request_tokens(&sys_val, &cached_msgs, ctx.tools)
+        let calibrator =
+            context::load_cached_calibrator(&endpoint.completions_url, &endpoint.model);
+        let raw_est = context::estimate_request_tokens(&sys_val, &cached_msgs, ctx.tools);
+        let est_tokens = calibrator
+            .adjust(raw_est)
             .saturating_add(u64::from(max_tokens));
         let safe_ceiling = ((endpoint.context_window as f64) * 0.90) as u64;
         if cached_msgs.len() > 1 && est_tokens < safe_ceiling {

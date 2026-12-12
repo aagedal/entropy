@@ -19,7 +19,22 @@ pub fn index_workspace_files(root: &Path) -> Vec<String> {
                 return true;
             }
             let name = e.file_name().to_string_lossy();
-            !matches!(name.as_ref(), ".git" | "target" | "node_modules" | "DerivedData" | ".build")
+            !matches!(
+                name.as_ref(),
+                ".git"
+                    | "target"
+                    | "node_modules"
+                    | "DerivedData"
+                    | ".build"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | ".next"
+                    | "dist"
+                    | "build"
+                    | ".cache"
+                    | "vendor"
+            )
         })
         .build();
 

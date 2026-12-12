@@ -44,7 +44,10 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         Overlay::Agents { .. } | Overlay::Diff { .. } | Overlay::Status { .. } => {
             centered_rect(88, 82, area)
         }
-        Overlay::Providers { .. } | Overlay::Shortcuts { .. } | Overlay::Search { .. } => {
+        Overlay::Providers { .. }
+        | Overlay::Shortcuts { .. }
+        | Overlay::Search { .. }
+        | Overlay::HistorySearch { .. } => {
             centered_rect(82, 76, area)
         }
         _ => centered_rect(74, 68, area),
@@ -64,7 +67,16 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             }
         }
         Overlay::Diff { title, lines, scroll, split_pane, .. } => {
-            draw_diff_overlay(frame, popup, state, title, lines, *scroll, *split_pane && split_active);
+            draw_diff_overlay(
+                frame,
+                popup,
+                state,
+                title,
+                lines,
+                *scroll,
+                *split_pane && split_active,
+                split_active,
+            );
         }
         Overlay::Status { tab, scroll } => {
             draw_status_overlay(frame, popup, state, *tab, *scroll);
@@ -331,6 +343,87 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             );
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(hits.len().saturating_sub(1))));
+            frame.render_stateful_widget(list, chunks[1], &mut list_state);
+        }
+        Overlay::HistorySearch { query, selected } => {
+            let matches = state.composer.filtered_history(query);
+            let block = Block::default()
+                .title(Span::styled(
+                    " Reverse History Search (Ctrl+R) ",
+                    Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(Span::styled(
+                    " Enter load · Ctrl+R/↑↓ cycle · Ctrl+U/W clear · Esc close ",
+                    Style::default().fg(c_muted()),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(c_border_focus()))
+                .style(Style::default().bg(c_surface_bg()));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(inner);
+
+            let bar_spans = if query.is_empty() {
+                vec![
+                    Span::styled(" ⌕ ", Style::default().fg(c_accent())),
+                    Span::styled("▏", Style::default().fg(c_accent())),
+                    Span::styled(
+                        format!("Filter {} past prompts…", matches.len()),
+                        Style::default().fg(c_muted()),
+                    ),
+                ]
+            } else {
+                vec![
+                    Span::styled(" ⌕ ", Style::default().fg(c_accent())),
+                    Span::styled(
+                        query.clone(),
+                        Style::default().fg(c_user_fg()).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("▏", Style::default().fg(c_accent())),
+                    Span::styled(
+                        format!(
+                            "  ({} {})",
+                            matches.len(),
+                            if matches.len() == 1 { "match" } else { "matches" }
+                        ),
+                        Style::default().fg(c_muted()),
+                    ),
+                ]
+            };
+            frame.render_widget(Paragraph::new(Line::from(bar_spans)), chunks[0]);
+
+            if matches.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(format!("No prompt history matching \"{query}\"."))
+                        .style(Style::default().fg(c_muted())),
+                    chunks[1],
+                );
+                return;
+            }
+            let max_w = chunks[1].width.saturating_sub(4).max(16) as usize;
+            let list_items: Vec<ListItem> = matches
+                .iter()
+                .map(|entry| {
+                    let single_line = entry.replace('\n', " ⏎ ");
+                    let clean = sanitize_terminal_text(&single_line);
+                    ListItem::new(Line::from(vec![
+                        Span::styled("  ", Style::default()),
+                        Span::styled(
+                            truncate_display(&clean, max_w),
+                            Style::default().fg(c_surface_fg()),
+                        ),
+                    ]))
+                })
+                .collect();
+            let mut list_state = ListState::default();
+            list_state.select(Some((*selected).min(matches.len().saturating_sub(1))));
+            let list = List::new(list_items)
+                .highlight_style(Style::default().bg(c_sel_bg()).add_modifier(Modifier::BOLD))
+                .highlight_symbol("▸ ");
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
         Overlay::Models { items, filter, selected, loading, error } => {
@@ -1278,6 +1371,7 @@ fn draw_agent_detail_overlay(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_diff_overlay(
     frame: &mut Frame,
     popup: Rect,
@@ -1286,15 +1380,22 @@ fn draw_diff_overlay(
     diff_lines: &[String],
     scroll: usize,
     is_split: bool,
+    split_available: bool,
 ) {
-    let layout_hint = if is_split { "s modal" } else { "s split" };
+    let layout_part = if !split_available {
+        ""
+    } else if is_split {
+        " · s modal"
+    } else {
+        " · s split"
+    };
     let block = Block::default()
         .title(Span::styled(
             format!(" {} ", sanitize_terminal_text(title)),
             Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ))
         .title_bottom(Span::styled(
-            format!(" ↑↓/j/k/PgUp/PgDn scroll · g/G top/end · {layout_hint} · c copy · Esc/q close "),
+            format!(" ↑↓/j/k/PgUp/PgDn scroll · g/G top/end{layout_part} · c copy · Esc/q close "),
             Style::default().fg(c_muted()),
         ))
         .borders(Borders::ALL)
@@ -1322,7 +1423,15 @@ fn draw_diff_overlay(
         };
         let sanitized = sanitize_terminal_text(raw);
         for text in wrap_with_continuation_prefix(&sanitized, width, "↳ ") {
-            wrapped_rendered.push(Line::from(Span::styled(truncate_display(&text, width), style)));
+            let clipped = truncate_display(&text, width);
+            let mut spans = vec![Span::styled(clipped.clone(), style)];
+            if style.bg.is_some() {
+                let w = clipped.width();
+                if w < width {
+                    spans.push(Span::styled(" ".repeat(width - w), style));
+                }
+            }
+            wrapped_rendered.push(Line::from(spans));
         }
     }
 

@@ -698,12 +698,18 @@ fn render_message_lines(
                     }
                     let clean_name = sanitize_terminal_text(name);
                     let summary = summarize_tool_args(name, args);
+                    let icon = if state.busy {
+                        format!("{} ", SPINNER[(state.tick as usize) % SPINNER.len()])
+                    } else {
+                        "⚙ ".to_string()
+                    };
+                    let icon_color = if state.busy { c_accent() } else { c_warn() };
                     out.push(Line::from(vec![
                         Span::raw("  "),
-                        Span::styled("⚙ ", Style::default().fg(c_warn())),
+                        Span::styled(icon, Style::default().fg(icon_color)),
                         Span::styled(
                             clean_name.clone(),
-                            Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+                            Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
                             format!(
@@ -1257,6 +1263,61 @@ fn render_live_tool_card(
     render_left_bar_block(out, label_spans, body, width, "┃ ", c_accent(), None);
 }
 
+fn is_bash_nonzero_exit(trimmed: &str) -> bool {
+    if let Some(pos) = trimmed.rfind("(exit code ") {
+        let rest = &trimmed[pos + "(exit code ".len()..];
+        if let Some(end) = rest.find(')') {
+            let code = rest[..end].trim();
+            if !code.is_empty() && code != "0" {
+                return true;
+            }
+        }
+    }
+    trimmed.ends_with("timed out)") || trimmed.contains("killed by a signal")
+}
+
+/// Extracts a concise 1-line metadata note for completed read-only tool calls (`read`/`glob`/`grep`)
+/// so exploration bursts stay clean until expanded via `Ctrl+E`.
+fn compact_readonly_tool_note(tool_name: &str, trimmed: &str) -> String {
+    let first_line = trimmed.lines().next().unwrap_or("").trim();
+    match tool_name {
+        "read" => {
+            if first_line.starts_with("[Image:") {
+                return first_line.to_string();
+            }
+            if first_line.starts_with('[') && first_line.ends_with(']') {
+                // e.g. `[src/lib.rs: lines 1–120 of 400 (next offset=121)]`
+                if let Some((_, meta)) = first_line[1..first_line.len() - 1].split_once(": ") {
+                    return meta.to_string();
+                }
+                return first_line[1..first_line.len() - 1].to_string();
+            }
+            let n = trimmed.lines().count();
+            format!("{n} line{}", if n == 1 { "" } else { "s" })
+        }
+        "glob" => {
+            let n = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+            if trimmed.eq_ignore_ascii_case("no matches") || trimmed.starts_with("No ") {
+                "0 files".to_string()
+            } else {
+                format!("{n} file{}", if n == 1 { "" } else { "s" })
+            }
+        }
+        "grep" => {
+            if trimmed.eq_ignore_ascii_case("no matches") || trimmed.starts_with("No ") {
+                "0 matches".to_string()
+            } else {
+                let n = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+                format!("{n} line{}", if n == 1 { "" } else { "s" })
+            }
+        }
+        _ => {
+            let n = trimmed.lines().count();
+            format!("{n} line{}", if n == 1 { "" } else { "s" })
+        }
+    }
+}
+
 fn render_tool_card(
     out: &mut Vec<Line<'static>>,
     tool_name: &str,
@@ -1268,32 +1329,103 @@ fn render_tool_card(
     let trimmed = content.trim();
     let is_error = trimmed.starts_with("Error:")
         || trimmed.starts_with("Not run:")
-        || trimmed.starts_with("The user declined");
+        || trimmed.starts_with("The user declined")
+        || (tool_name == "bash" && is_bash_nonzero_exit(trimmed));
 
     let inner_max = width.saturating_sub(5).max(16);
     let clean_name = sanitize_terminal_text(tool_name);
     let summary = summarize_tool_args(tool_name, tool_args);
-    let label_spans = if summary.is_empty() {
-        vec![Span::styled(
-            format!("⚙ {clean_name}"),
+    let has_diff = matches!(tool_name, "edit" | "write" | "lsp") && trimmed.contains("\n@@");
+
+    // Compute `+N -M` diff stats when rendering a unified diff card.
+    let diff_stats = if has_diff {
+        let mut adds = 0usize;
+        let mut dels = 0usize;
+        for line in trimmed.lines() {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                adds += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                dels += 1;
+            }
+        }
+        (adds > 0 || dels > 0).then_some((adds, dels))
+    } else {
+        None
+    };
+
+    // Compact 1-line summary by default for completed read-only exploration calls (`read`/`glob`/`grep`)
+    // when not expanded and not an error, preventing raw reads from burying assistant prose.
+    if !expand_tools
+        && !is_error
+        && !trimmed.is_empty()
+        && matches!(tool_name, "read" | "glob" | "grep")
+    {
+        let note = sanitize_terminal_text(&compact_readonly_tool_note(tool_name, trimmed));
+        let budget = inner_max.saturating_sub(clean_name.width() + note.width() + 9);
+        let mut line = vec![
+            Span::raw("  "),
+            Span::styled("✓ ", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                clean_name,
+                Style::default().fg(c_text_fg()).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if !summary.is_empty() && budget >= 4 {
+            line.push(Span::styled(
+                format!(" {}", truncate_display(&summary, budget)),
+                Style::default().fg(c_muted()),
+            ));
+        }
+        line.push(Span::styled(
+            format!(" · {}", truncate_display(&note, inner_max.saturating_sub(10))),
+            Style::default().fg(c_border_subtle()),
+        ));
+        out.push(Line::from(line));
+        return;
+    }
+
+    let status_icon = if is_error { "✗ " } else { "✓ " };
+    let status_color = if is_error { c_err() } else { c_ok() };
+    let mut label_spans = vec![
+        Span::styled(
+            status_icon,
+            Style::default().fg(status_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            clean_name.clone(),
             Style::default()
                 .fg(if is_error { c_err() } else { c_warn() })
                 .add_modifier(Modifier::BOLD),
-        )]
-    } else {
-        vec![
-            Span::styled(
-                format!("⚙ {clean_name} "),
-                Style::default()
-                    .fg(if is_error { c_err() } else { c_warn() })
-                    .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if !summary.is_empty() {
+        let stats_w = diff_stats.map_or(0, |(a, d)| format!(" +{a} -{d}").len());
+        label_spans.push(Span::styled(
+            format!(
+                " {}",
+                truncate_display(&summary, inner_max.saturating_sub(clean_name.width() + stats_w + 6))
             ),
-            Span::styled(
-                truncate_display(&summary, inner_max.saturating_sub(clean_name.width() + 6)),
-                Style::default().fg(c_muted()),
-            ),
-        ]
-    };
+            Style::default().fg(c_muted()),
+        ));
+    }
+    if let Some((adds, dels)) = diff_stats {
+        label_spans.push(Span::raw(" "));
+        if adds > 0 {
+            label_spans.push(Span::styled(
+                format!("+{adds}"),
+                Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if dels > 0 {
+            if adds > 0 {
+                label_spans.push(Span::raw(" "));
+            }
+            label_spans.push(Span::styled(
+                format!("-{dels}"),
+                Style::default().fg(c_err()).add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
 
     if trimmed.is_empty() {
         render_left_bar_block(
@@ -1310,8 +1442,8 @@ fn render_tool_card(
 
     let mut body: Vec<Vec<Span<'static>>> = Vec::new();
 
-    // Render unified diffs from `edit` with soft-wrapping and full-width tinted green/red rows.
-    if tool_name == "edit" && trimmed.contains("\n@@") {
+    // Render unified diffs from `edit`, `write`, or `lsp` with soft-wrapping and full-width tinted rows.
+    if has_diff {
         let max_lines = if expand_tools { 250 } else { 22 };
         let total_lines = trimmed.lines().count();
         for line in trimmed.lines().take(max_lines) {
@@ -1400,38 +1532,56 @@ pub(super) fn render_markdown_rows(text: &str, width: usize) -> Vec<Vec<Span<'st
     let width = width.max(12);
     let raw_lines: Vec<&str> = text.lines().collect();
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut in_code_block = false;
+    let mut active_fence: Option<(char, usize)> = None;
     let mut code_lang = crate::highlight::Lang::Generic;
+    let mut in_block_comment = false;
     let mut i = 0usize;
 
     while i < raw_lines.len() {
         let raw_line = raw_lines[i];
         let trimmed = raw_line.trim_start();
 
-        // Fenced code blocks.
-        if let Some(fence_rest) = trimmed.strip_prefix("```") {
-            in_code_block = !in_code_block;
-            let label = sanitize_terminal_text(fence_rest.trim());
-            if in_code_block {
+        // Fenced code blocks (supports 3+ backticks ```` ``` ```` / ```` ```` ```` and `~~~`).
+        let fence_marker = if trimmed.starts_with("```") {
+            let count = trimmed.bytes().take_while(|&b| b == b'`').count();
+            Some(('`', count, &trimmed[count..]))
+        } else if trimmed.starts_with("~~~") {
+            let count = trimmed.bytes().take_while(|&b| b == b'~').count();
+            Some(('~', count, &trimmed[count..]))
+        } else {
+            None
+        };
+        if let Some((fch, fcount, fence_rest)) = fence_marker {
+            if let Some((open_ch, open_count)) = active_fence {
+                if fch == open_ch && fcount >= open_count && fence_rest.trim().is_empty() {
+                    active_fence = None;
+                    code_lang = crate::highlight::Lang::Generic;
+                    in_block_comment = false;
+                    rows.push(vec![Span::styled("└─", Style::default().fg(c_muted()))]);
+                    i += 1;
+                    continue;
+                }
+            } else {
+                active_fence = Some((fch, fcount));
+                let label = sanitize_terminal_text(fence_rest.trim());
                 code_lang = crate::highlight::detect_lang(&label);
+                in_block_comment = false;
                 let hdr = if label.is_empty() {
                     "┌─ code".to_string()
                 } else {
                     format!("┌─ {label}")
                 };
                 rows.push(vec![Span::styled(hdr, Style::default().fg(c_muted()))]);
-            } else {
-                code_lang = crate::highlight::Lang::Generic;
-                rows.push(vec![Span::styled("└─", Style::default().fg(c_muted()))]);
+                i += 1;
+                continue;
             }
-            i += 1;
-            continue;
         }
 
-        if in_code_block {
+        if active_fence.is_some() {
             let code_w = width.saturating_sub(2).max(10);
             let clean = sanitize_terminal_text(raw_line);
-            let highlighted = crate::highlight::highlight_line_with_lang(code_lang, &clean);
+            let highlighted =
+                crate::highlight::highlight_line_stateful(code_lang, &clean, &mut in_block_comment);
             let wrapped_rows = wrap_highlighted_code_spans(&highlighted, code_w);
             let bg_style = Style::default().bg(c_code_bg());
             for (chunk_idx, row_spans) in wrapped_rows.into_iter().enumerate() {
@@ -1518,18 +1668,34 @@ pub(super) fn render_markdown_rows(text: &str, width: usize) -> Vec<Vec<Span<'st
             continue;
         }
 
-        // Unordered & ordered lists with hanging indents.
+        // Unordered & ordered lists (including GFM task-list checkboxes `[ ]` / `[x]`).
         if let Some((indent, marker, content)) = parse_list_item(raw_line) {
-            let prefix_w = indent.width() + marker.width();
+            let (display_marker, marker_color, body_text, body_style) =
+                if let Some(rest) = content.strip_prefix("[ ] ") {
+                    ("☐ ".to_string(), c_muted(), rest, Style::default().fg(c_text_fg()))
+                } else if let Some(rest) = content
+                    .strip_prefix("[x] ")
+                    .or_else(|| content.strip_prefix("[X] "))
+                {
+                    (
+                        "☑ ".to_string(),
+                        c_ok(),
+                        rest,
+                        Style::default().fg(c_muted()).add_modifier(Modifier::CROSSED_OUT),
+                    )
+                } else {
+                    (marker, c_accent(), content, Style::default().fg(c_text_fg()))
+                };
+            let prefix_w = indent.width() + display_marker.width();
             let avail = width.saturating_sub(prefix_w).max(10);
-            let styled = parse_inline_spans_with_base(content, Style::default().fg(c_text_fg()));
+            let styled = parse_inline_spans_with_base(body_text, body_style);
             let wrapped = wrap_styled_spans(&styled, avail);
             let cont_pad = " ".repeat(prefix_w);
             for (idx, wrow) in wrapped.into_iter().enumerate() {
                 let mut row = if idx == 0 {
                     vec![
                         Span::raw(indent.to_string()),
-                        Span::styled(marker.clone(), Style::default().fg(c_accent())),
+                        Span::styled(display_marker.clone(), Style::default().fg(marker_color)),
                     ]
                 } else {
                     vec![Span::raw(cont_pad.clone())]
@@ -1710,10 +1876,74 @@ fn split_table_cells(line: &str) -> Vec<String> {
     let t = line.trim();
     let stripped = t.strip_prefix('|').unwrap_or(t);
     let stripped = stripped.strip_suffix('|').unwrap_or(stripped);
-    stripped
-        .split('|')
-        .map(|cell| sanitize_terminal_text(cell.trim()))
-        .collect()
+    // Split on unescaped `|` outside inline backtick code spans so `` `a | b` `` and `\|` stay intact.
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_code = false;
+    let mut escaped = false;
+    for ch in stripped.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+        } else if ch == '\\' && !in_code {
+            escaped = true;
+        } else if ch == '`' {
+            in_code = !in_code;
+            cur.push(ch);
+        } else if ch == '|' && !in_code {
+            cells.push(sanitize_terminal_text(cur.trim()));
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    if escaped {
+        cur.push('\\');
+    }
+    cells.push(sanitize_terminal_text(cur.trim()));
+    cells
+}
+
+fn truncate_styled_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> (Vec<Span<'static>>, usize) {
+    let total_w: usize = spans.iter().map(|s| s.content.width()).sum();
+    if total_w <= max_w {
+        return (spans, total_w);
+    }
+    if max_w == 0 {
+        return (Vec::new(), 0);
+    }
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    let target = max_w.saturating_sub(1);
+    for span in spans {
+        let sw = span.content.width();
+        if used + sw <= target {
+            used += sw;
+            out.push(span);
+        } else {
+            let rem = target.saturating_sub(used);
+            if rem > 0 {
+                let mut part = String::new();
+                let mut pw = 0usize;
+                for ch in span.content.chars() {
+                    let cw = ch.width().unwrap_or(0);
+                    if pw + cw > rem {
+                        break;
+                    }
+                    part.push(ch);
+                    pw += cw;
+                }
+                if !part.is_empty() {
+                    used += pw;
+                    out.push(Span::styled(part, span.style));
+                }
+            }
+            out.push(Span::styled("…".to_string(), span.style));
+            used += 1;
+            break;
+        }
+    }
+    (out, used)
 }
 
 fn render_gfm_table(rows: &mut Vec<Vec<Span<'static>>>, table: &[Vec<String>], width: usize) {
@@ -1721,10 +1951,30 @@ fn render_gfm_table(rows: &mut Vec<Vec<Span<'static>>>, table: &[Vec<String>], w
     if ncols == 0 {
         return;
     }
+    // Parse inline markdown per cell first so column widths reflect visible text (not raw `**`/`).
+    let parsed_rows: Vec<Vec<Vec<Span<'static>>>> = table
+        .iter()
+        .enumerate()
+        .map(|(r_idx, row)| {
+            let base = if r_idx == 0 {
+                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(c_text_fg())
+            };
+            (0..ncols)
+                .map(|c| {
+                    let raw_cell = row.get(c).map(String::as_str).unwrap_or("");
+                    parse_inline_spans_with_base(raw_cell, base)
+                })
+                .collect()
+        })
+        .collect();
+
     let mut col_w = vec![3usize; ncols];
-    for row in table {
-        for (c, cell) in row.iter().enumerate() {
-            col_w[c] = col_w[c].max(cell.width());
+    for row in &parsed_rows {
+        for (c, cell_spans) in row.iter().enumerate() {
+            let w: usize = cell_spans.iter().map(|s| s.content.width()).sum();
+            col_w[c] = col_w[c].max(w);
         }
     }
     // Fit columns inside available width (` │ ` takes 3 cols between each pair of columns).
@@ -1744,21 +1994,18 @@ fn render_gfm_table(rows: &mut Vec<Vec<Span<'static>>>, table: &[Vec<String>], w
     }
 
     let border_style = Style::default().fg(c_border_subtle());
-    for (r_idx, row) in table.iter().enumerate() {
+    for (r_idx, row) in parsed_rows.into_iter().enumerate() {
         let mut line_spans: Vec<Span<'static>> = Vec::new();
-        for (c, &w) in col_w.iter().enumerate() {
+        for (c, cell_spans) in row.into_iter().enumerate() {
+            let w = col_w[c];
             if c > 0 {
                 line_spans.push(Span::styled(" │ ", border_style));
             }
-            let raw_cell = row.get(c).map(String::as_str).unwrap_or("");
-            let cell = truncate_display(raw_cell, w);
-            let pad = " ".repeat(w.saturating_sub(cell.width()));
-            let style = if r_idx == 0 {
-                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(c_text_fg())
-            };
-            line_spans.push(Span::styled(format!("{cell}{pad}"), style));
+            let (clipped, used_w) = truncate_styled_spans_to_width(cell_spans, w);
+            line_spans.extend(clipped);
+            if used_w < w {
+                line_spans.push(Span::raw(" ".repeat(w - used_w)));
+            }
         }
         rows.push(line_spans);
         if r_idx == 0 {
@@ -1810,12 +2057,45 @@ fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'stat
         }
     };
 
+    let mut code_delim_len = 0usize;
+
     while i < len {
         let ch = chars[i];
+        // Backslash escape outside inline code (`\*`, `\_`, `` \` ``, `\\`, `\[`, `\~`).
+        if !in_code
+            && ch == '\\'
+            && i + 1 < len
+            && matches!(chars[i + 1], '*' | '_' | '`' | '~' | '\\' | '[' | ']' | '|')
+        {
+            buf.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        // Inline code spans (supports single `` `...` `` and double `` ``...`` `` backticks, with lookahead).
         if ch == '`' {
-            flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
-            in_code = !in_code;
-            i += 1;
+            let mut ticks = 1usize;
+            while i + ticks < len && chars[i + ticks] == '`' {
+                ticks += 1;
+            }
+            if in_code {
+                if ticks == code_delim_len {
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
+                    in_code = false;
+                    code_delim_len = 0;
+                    i += ticks;
+                    continue;
+                }
+            } else if has_closing_backticks(&chars, i + ticks, ticks) {
+                flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
+                in_code = true;
+                code_delim_len = ticks;
+                i += ticks;
+                continue;
+            }
+            for _ in 0..ticks {
+                buf.push('`');
+            }
+            i += ticks;
             continue;
         }
         if !in_code {
@@ -1836,26 +2116,41 @@ fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'stat
                 i = next_i;
                 continue;
             }
-            // Bold `**`
+            // Bold `**...**` (require closing `**` when opening so `glob **/*.rs` stays literal).
             if ch == '*' && i + 1 < len && chars[i + 1] == '*' {
-                flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
-                in_bold = !in_bold;
+                if in_bold || has_closing_pair(&chars, i + 2, '*') {
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
+                    in_bold = !in_bold;
+                } else {
+                    buf.push_str("**");
+                }
                 i += 2;
                 continue;
             }
-            // Strikethrough `~~`
+            // Strikethrough `~~...~~`
             if ch == '~' && i + 1 < len && chars[i + 1] == '~' {
-                flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
-                in_strike = !in_strike;
+                if in_strike || has_closing_pair(&chars, i + 2, '~') {
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
+                    in_strike = !in_strike;
+                } else {
+                    buf.push_str("~~");
+                }
                 i += 2;
                 continue;
             }
-            // Italic `*...*` or word-bounded `_..._`
-            if ch == '*' && has_closing_delim(&chars, i + 1, '*') {
-                flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
-                in_italic = !in_italic;
-                i += 1;
-                continue;
+            // Italic `*...*` (branch on `in_italic` so the closing `*` properly closes!)
+            if ch == '*' {
+                if in_italic {
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
+                    in_italic = false;
+                    i += 1;
+                    continue;
+                } else if has_closing_delim(&chars, i + 1, '*') {
+                    flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
+                    in_italic = true;
+                    i += 1;
+                    continue;
+                }
             }
             if ch == '_' {
                 let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
@@ -1878,6 +2173,42 @@ fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'stat
     }
     flush(&mut spans, &mut buf, current_style(in_code, in_bold, in_italic, in_strike));
     spans
+}
+
+fn has_closing_backticks(chars: &[char], start: usize, ticks: usize) -> bool {
+    let mut j = start;
+    while j < chars.len() {
+        if chars[j] == '`' {
+            let mut count = 1usize;
+            while j + count < chars.len() && chars[j + count] == '`' {
+                count += 1;
+            }
+            if count == ticks {
+                return true;
+            }
+            j += count;
+        } else {
+            j += 1;
+        }
+    }
+    false
+}
+
+fn has_closing_pair(chars: &[char], start: usize, delim: char) -> bool {
+    if start >= chars.len() || chars[start].is_whitespace() {
+        return false;
+    }
+    let mut j = start;
+    while j + 1 < chars.len() {
+        if chars[j] == '`' {
+            return false;
+        }
+        if chars[j] == delim && chars[j + 1] == delim && j > start && !chars[j - 1].is_whitespace() {
+            return true;
+        }
+        j += 1;
+    }
+    false
 }
 
 fn has_closing_delim(chars: &[char], start: usize, delim: char) -> bool {

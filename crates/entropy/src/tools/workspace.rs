@@ -286,20 +286,25 @@ impl FileReadTracker {
             entry.ranges.clear();
             return None;
         }
+        let req_lines = req_end.saturating_sub(req_start) + 1;
         let idx = entry.ranges.iter().position(|r| {
             if current_seq.saturating_sub(r.recorded_at_seq) > window {
                 return false;
             }
-            let nontrivial = r.end_line.saturating_sub(r.start_line) + 1 >= DEDUP_MIN_LINES
-                || r.delivered_bytes >= DEDUP_MIN_BYTES;
-            if !nontrivial {
-                return false;
-            }
-            let fully_covered = r.start_line <= req_start && req_end <= r.end_line;
             let same_truncated_page = r.budget_truncated
                 && r.start_line == req_start
                 && req_end >= r.end_line
                 && req_budget <= r.byte_budget;
+            let nontrivial_req = req_lines >= 15 || same_truncated_page;
+            if !nontrivial_req {
+                return false;
+            }
+            let nontrivial_recorded = r.end_line.saturating_sub(r.start_line) + 1 >= DEDUP_MIN_LINES
+                || r.delivered_bytes >= DEDUP_MIN_BYTES;
+            if !nontrivial_recorded {
+                return false;
+            }
+            let fully_covered = r.start_line <= req_start && req_end <= r.end_line;
             fully_covered || same_truncated_page
         })?;
         let matched = entry.ranges.remove(idx);
@@ -1258,12 +1263,16 @@ impl Workspace {
         let mut body = String::new();
         let mut end = offset - 1;
         let mut truncated_by_budget = false;
+        let mut any_line_clipped = false;
 
         for (i, line) in lines[offset - 1..max_end].iter().enumerate() {
             let line_no = offset + i;
             let content = if full_lines {
                 std::borrow::Cow::Borrowed(*line)
             } else {
+                if line.len() > MAX_LINE {
+                    any_line_clipped = true;
+                }
                 std::borrow::Cow::Owned(clip_inline(line, MAX_LINE))
             };
             let formatted = if line_numbers {
@@ -1289,18 +1298,23 @@ impl Workspace {
             byte_budget,
         );
 
+        let clip_note = if any_line_clipped {
+            "; long lines clipped, pass full_lines=true"
+        } else {
+            ""
+        };
         let header = if truncated_by_budget {
             let next = end + 1;
             format!(
-                "[{shown}: lines {offset}–{end} of {total} (truncated at byte budget; use offset={next})]\n"
+                "[{shown}: lines {offset}–{end} of {total} (truncated at byte budget; use offset={next}){clip_note}]\n"
             )
         } else if offset == 1 && end == total {
-            format!("[{shown}: lines 1–{total} of {total} (complete file)]\n")
+            format!("[{shown}: lines 1–{total} of {total} (complete file){clip_note}]\n")
         } else if end < total {
             let next = end + 1;
-            format!("[{shown}: lines {offset}–{end} of {total} (next offset={next})]\n")
+            format!("[{shown}: lines {offset}–{end} of {total} (next offset={next}){clip_note}]\n")
         } else {
-            format!("[{shown}: lines {offset}–{end} of {total} (end of file)]\n")
+            format!("[{shown}: lines {offset}–{end} of {total} (end of file){clip_note}]\n")
         };
 
         let outline_footer = if truncated_by_budget && end < total && outline_reserve > 0 {
@@ -1378,7 +1392,9 @@ impl Workspace {
         let regex = regex::RegexBuilder::new(&effective_pattern)
             .case_insensitive(case_insensitive)
             .build()
-            .map_err(|e| format!("bad regular expression: {e}"))?;
+            .map_err(|e| {
+                format!("bad regular expression: {e} (hint: pass `fixed_strings: true` for literal text search)")
+            })?;
         let raw_path = args
             .get("path")
             .and_then(Value::as_str)
@@ -1611,7 +1627,13 @@ impl Workspace {
             .lsp
             .as_ref()
             .ok_or_else(|| "no LSP server is configured for this workspace".to_string())?;
-        let op = str_arg(args, "op")?.trim().to_ascii_lowercase();
+        let op = args
+            .get("op")
+            .or_else(|| args.get("action"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`op` is missing".to_string())?;
         if matches!(op.as_str(), "workspace_symbol" | "workspace_symbols" | "ws_symbol") {
             let query = args
                 .get("symbol")
@@ -1634,10 +1656,10 @@ impl Workspace {
                 None
             };
             return match lsp
-                .workspace_symbols(query, hint_path.as_deref(), cancel)
+                .workspace_symbols_checked(query, hint_path.as_deref(), cancel)
                 .await
             {
-                Some(symbols) => {
+                Ok(Some(symbols)) => {
                     let count = symbols.len();
                     let body =
                         crate::lsp::format_lsp_workspace_symbols(self.main(), &symbols, byte_budget);
@@ -1646,7 +1668,8 @@ impl Workspace {
                         if count == 1 { "" } else { "es" }
                     ))
                 }
-                None => Ok(format!("No workspace symbols matching `{query}`.")),
+                Ok(None) => Ok(format!("No workspace symbols matching `{query}`.")),
+                Err(err) => Err(format!("{err}; fall back to `grep` or `read(outline: true)`")),
             };
         }
 
@@ -1735,15 +1758,16 @@ impl Workspace {
         };
 
         if matches!(op.as_str(), "diagnostics" | "diag") {
-            return match lsp.diagnostics_for_paths(&[path], cancel).await {
-                Some(diag) => Ok(format!("[{shown} — LSP diagnostics]\n{diag}")),
-                None => Ok(format!("[{shown} — 0 LSP diagnostics]")),
+            return match lsp.diagnostics_for_path_checked(&path, cancel).await {
+                Ok(Some(diag)) => Ok(format!("[{shown} — LSP diagnostics]\n{diag}")),
+                Ok(None) => Ok(format!("[{shown} — 0 LSP diagnostics]")),
+                Err(err) => Err(format!("LSP diagnostics unavailable for {shown}: {err}")),
             };
         }
 
         if matches!(op.as_str(), "symbols" | "outline") {
-            return match lsp.document_symbols(&path, cancel).await {
-                Some(symbols) => {
+            return match lsp.document_symbols_checked(&path, cancel).await {
+                Ok(Some(symbols)) => {
                     let body = crate::lsp::format_lsp_symbols(&symbols, byte_budget);
                     if body.is_empty() {
                         Ok(format!("No LSP symbols returned for {shown}."))
@@ -1751,7 +1775,10 @@ impl Workspace {
                         Ok(format!("[{shown} — LSP symbols]\n{body}"))
                     }
                 }
-                None => Ok(format!("No LSP symbols available for {shown}.")),
+                Ok(None) => Ok(format!("No LSP symbols returned for {shown}.")),
+                Err(err) => Err(format!(
+                    "LSP symbols unavailable for {shown}: {err} (use `read(path: \"{shown}\", outline: true)`)"
+                )),
             };
         }
 
@@ -1769,8 +1796,8 @@ impl Workspace {
             crate::lsp::resolve_symbol_position(&text, line, col, symbol)?;
 
         match op.as_str() {
-            "definition" | "def" => match lsp.definition(&path, resolved_line, resolved_col, cancel).await {
-                Some(locs) => {
+            "definition" | "def" => match lsp.definition_checked(&path, resolved_line, resolved_col, cancel).await {
+                Ok(Some(locs)) => {
                     let loc_count = locs.len();
                     let root = self.main().to_path_buf();
                     let body = tokio::task::spawn_blocking(move || {
@@ -1783,10 +1810,11 @@ impl Workspace {
                         if loc_count == 1 { "" } else { "s" }
                     ))
                 }
-                None => Ok(format!("No definition found at {shown}:{resolved_line}:{resolved_col}.")),
+                Ok(None) => Ok(format!("No definition found at {shown}:{resolved_line}:{resolved_col}.")),
+                Err(err) => Err(format!("{err}; fall back to `grep` or `read`")),
             },
-            "references" | "refs" => match lsp.references(&path, resolved_line, resolved_col, true, cancel).await {
-                Some(locs) => {
+            "references" | "refs" => match lsp.references_checked(&path, resolved_line, resolved_col, true, cancel).await {
+                Ok(Some(locs)) => {
                     let loc_count = locs.len();
                     let root = self.main().to_path_buf();
                     let body = tokio::task::spawn_blocking(move || {
@@ -1799,14 +1827,16 @@ impl Workspace {
                         if loc_count == 1 { "" } else { "s" }
                     ))
                 }
-                None => Ok(format!("No references found at {shown}:{resolved_line}:{resolved_col}.")),
+                Ok(None) => Ok(format!("No references found at {shown}:{resolved_line}:{resolved_col}.")),
+                Err(err) => Err(format!("{err}; fall back to `grep` before assuming unused")),
             },
-            "hover" => match lsp.hover(&path, resolved_line, resolved_col, cancel).await {
-                Some(info) => {
+            "hover" => match lsp.hover_checked(&path, resolved_line, resolved_col, cancel).await {
+                Ok(Some(info)) => {
                     let clipped = clip(&info, byte_budget.saturating_sub(shown.len() + 64).max(256));
                     Ok(format!("[{shown}:{resolved_line}:{resolved_col} — hover]\n{clipped}\n"))
                 }
-                None => Ok(format!("No hover info at {shown}:{resolved_line}:{resolved_col}.")),
+                Ok(None) => Ok(format!("No hover info at {shown}:{resolved_line}:{resolved_col}.")),
+                Err(err) => Err(format!("{err}; inspect the definition with `read`/`grep`")),
             },
             "rename" => {
                 let new_name = args
@@ -3275,6 +3305,33 @@ fn outline_dir(
     Ok(out)
 }
 
+fn split_glob_patterns(raw: &str) -> Vec<&str> {
+    // Split top-level commas (outside `{a,b}` brace groups) so models passing `"*.rs,*.toml"`
+    // work intuitively without breaking `"*.{ts,tsx}"`.
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let p = raw[start..idx].trim();
+                if !p.is_empty() {
+                    parts.push(p);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
 fn walk_files_in_workspace(
     root: &Path,
     include: Option<&str>,
@@ -3285,16 +3342,30 @@ fn walk_files_in_workspace(
     builder
         .hidden(false)
         .require_git(false)
-        .filter_entry(|e| e.file_name() != ".git");
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let Some(name) = e.file_name().to_str() else {
+                return true;
+            };
+            !matches!(
+                name,
+                ".git" | "node_modules" | "target" | ".venv" | "venv" | "__pycache__" | "DerivedData" | ".build" | ".next"
+            )
+        });
+    let ws_root = allowed_roots.first().cloned().unwrap_or_else(|| root.to_path_buf());
     // Build the include/exclude glob matchers separately instead of passing them to
     // `builder.overrides(...)`: in the `ignore` crate, positive `OverrideBuilder` rules take
     // precedence over `.gitignore` and would otherwise un-ignore `target/`, `node_modules/`, etc.
     let include_matcher = match include.map(str::trim).filter(|s| !s.is_empty()) {
         Some(pattern) => {
             let mut overrides = ignore::overrides::OverrideBuilder::new(root);
-            overrides
-                .add(pattern)
-                .map_err(|e| format!("bad pattern {pattern}: {e}"))?;
+            for pat in split_glob_patterns(pattern) {
+                overrides
+                    .add(pat)
+                    .map_err(|e| format!("bad pattern {pat}: {e}"))?;
+            }
             Some(overrides.build().map_err(|e| e.to_string())?)
         }
         None => None,
@@ -3302,9 +3373,16 @@ fn walk_files_in_workspace(
     let exclude_matcher = match exclude.map(str::trim).filter(|s| !s.is_empty()) {
         Some(pattern) => {
             let mut overrides = ignore::overrides::OverrideBuilder::new(root);
-            overrides
-                .add(pattern)
-                .map_err(|e| format!("bad exclude pattern {pattern}: {e}"))?;
+            for raw_pat in split_glob_patterns(pattern) {
+                // Strip accidental leading `!` on exclude patterns so `exclude: "!*.test.ts"`
+                // still registers as a positive match inside the exclude matcher.
+                let pat = raw_pat.strip_prefix('!').unwrap_or(raw_pat).trim();
+                if !pat.is_empty() {
+                    overrides
+                        .add(pat)
+                        .map_err(|e| format!("bad exclude pattern {raw_pat}: {e}"))?;
+                }
+            }
             Some(overrides.build().map_err(|e| e.to_string())?)
         }
         None => None,
@@ -3332,19 +3410,24 @@ fn walk_files_in_workspace(
         })
         .filter(move |path| {
             let rel = path.strip_prefix(&root_owned).unwrap_or(path);
-            if let Some(m) = &include_matcher
-                && !m.matched(rel, false).is_whitelist()
-            {
-                return false;
+            let ws_rel = path.strip_prefix(&ws_root).ok();
+            if let Some(m) = &include_matcher {
+                let matches_rel = m.matched(rel, false).is_whitelist();
+                let matches_ws = ws_rel.is_some_and(|wr| wr != rel && m.matched(wr, false).is_whitelist());
+                if !matches_rel && !matches_ws {
+                    return false;
+                }
             }
-            if let Some(m) = &exclude_matcher
-                && (m.matched(rel, false).is_whitelist()
-                    || rel
-                        .ancestors()
-                        .skip(1)
-                        .any(|dir| !dir.as_os_str().is_empty() && m.matched(dir, true).is_whitelist()))
-            {
-                return false;
+            if let Some(m) = &exclude_matcher {
+                let matches_path = |p: &Path| {
+                    m.matched(p, false).is_whitelist()
+                        || p.ancestors()
+                            .skip(1)
+                            .any(|dir| !dir.as_os_str().is_empty() && m.matched(dir, true).is_whitelist())
+                };
+                if matches_path(rel) || ws_rel.is_some_and(|wr| wr != rel && matches_path(wr)) {
+                    return false;
+                }
             }
             true
         }))
@@ -3361,7 +3444,8 @@ async fn exec_post_edit_cmd(
             if out.exit_summary == "exit code 0" {
                 None
             } else {
-                let tail = tail_diagnostic(&out.output, POST_EDIT_TAIL_LINES, POST_EDIT_TAIL_CHARS);
+                let cleaned = super::compact_output::compact_command_output(&out.output);
+                let tail = tail_diagnostic(&cleaned, POST_EDIT_TAIL_LINES, POST_EDIT_TAIL_CHARS);
                 if tail.is_empty() {
                     Some(format!("\n\n[Post-edit check failed ({})]", out.exit_summary))
                 } else {

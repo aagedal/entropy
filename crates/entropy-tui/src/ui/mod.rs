@@ -117,11 +117,25 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let subagent_pill_height = if state.subagent_order.is_empty() { 0 } else { 1 };
     let tasks_strip_height = if state.chat.tasks.is_empty() { 0 } else { 1 };
     let approval_height = match &state.pending_approval {
-        Some(p) if !p.diff_preview.is_empty() => {
-            let max_diff = area.height.saturating_sub(12).min(10) as usize;
-            (5 + p.diff_preview.len().min(max_diff)) as u16
+        Some(p) => {
+            let inner_w = area.width.saturating_sub(2).max(20) as usize;
+            // Action bar is ~95 cols when prefix-allow is shown, ~52 cols otherwise; size
+            // dynamically so `[n] Deny [f] Feedback` never clips on narrow 70-80 col splits.
+            let action_rows = if state.approval_feedback.is_some() {
+                2usize
+            } else if p.suggested_prefix().is_some() {
+                96usize.div_ceil(inner_w).max(1)
+            } else {
+                54usize.div_ceil(inner_w).max(1)
+            };
+            let base = (4 + action_rows) as u16;
+            if !p.diff_preview.is_empty() {
+                let max_diff = area.height.saturating_sub(12).min(10) as usize;
+                base + p.diff_preview.len().min(max_diff) as u16
+            } else {
+                base
+            }
         }
-        Some(_) => 5,
         None => 0,
     };
     let queued_height = if state.queued_prompt.is_some() { 1 } else { 0 };
@@ -380,23 +394,15 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
         ));
     }
 
-    if let Some(toast) = state.active_toast() {
-        let max_toast = (area.width as usize).saturating_sub(4).max(16);
-        let spans = vec![
-            Span::raw(" "),
-            Span::styled("✓ ", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                truncate_display(&sanitize_terminal_text(toast), max_toast),
-                Style::default().fg(c_accent()),
-            ),
-        ];
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
-        return;
-    }
-
     if state.busy {
         let timer = if let Some(started) = state.turn_started_at {
-            format!("  {spin} {:.1}s", started.elapsed().as_secs_f32())
+            let secs = started.elapsed().as_secs_f32();
+            let est_out_toks = ((state.streaming_content.len() + state.streaming_reasoning.len()) as f32) / 4.0;
+            if secs >= 0.8 && est_out_toks >= 8.0 {
+                format!("  {spin} {secs:.1}s · {:.0} tok/s", est_out_toks / secs)
+            } else {
+                format!("  {spin} {secs:.1}s")
+            }
         } else {
             format!("  {spin}")
         };
@@ -568,9 +574,28 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
         combined.push(Span::raw(" ".repeat(pad)));
         combined.extend(right);
     } else {
-        combined.extend(left);
-        combined.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
-        combined.extend(right);
+        // Very narrow split: keep Entropy badge + truncated model + context meter visible instead
+        // of pushing telemetry off the right edge.
+        let usage_span = right.iter().rev().nth(1).cloned();
+        let usage_w = usage_span.as_ref().map_or(0, |s| s.content.width());
+        let brand = left.into_iter().take(2).collect::<Vec<_>>();
+        let brand_w: usize = brand.iter().map(|s| s.content.width()).sum();
+        combined.extend(brand);
+        let mid_budget = total_w.saturating_sub(brand_w + usage_w + 5);
+        if mid_budget >= 4 && let Some(model_span) = right.into_iter().next() {
+            combined.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
+            combined.push(Span::styled(
+                truncate_display(&model_span.content, mid_budget),
+                model_span.style,
+            ));
+        }
+        if let Some(u) = usage_span {
+            let cur_w: usize = combined.iter().map(|s| s.content.width()).sum();
+            let pad = total_w.saturating_sub(cur_w + usage_w + 1).max(1);
+            combined.push(Span::raw(" ".repeat(pad)));
+            combined.push(u);
+            combined.push(Span::raw(" "));
+        }
     }
 
     frame.render_widget(Paragraph::new(Line::from(combined)), area);
@@ -729,8 +754,14 @@ fn draw_composer(
         .border_style(Style::default().fg(border_color));
     let inner = block.inner(area);
 
-    if state.composer.text.is_empty() && !state.busy {
-        let placeholder = if state.plan_mode {
+    if state.composer.text.is_empty() {
+        let placeholder = if state.busy {
+            if cfg!(target_os = "macos") {
+                "Type to steer mid-turn · Opt+Enter to queue follow-up…"
+            } else {
+                "Type to steer mid-turn · Alt+Enter to queue follow-up…"
+            }
+        } else if state.plan_mode {
             "Ask Entropy to inspect, plan, or review…"
         } else {
             "Ask Entropy to inspect, edit, or run tests…"
@@ -775,9 +806,10 @@ fn draw_composer(
     };
     let visible_lines: Vec<Line<'static>> = wrapped_rows
         .into_iter()
+        .enumerate()
         .skip(scroll_y)
         .take(inner_h)
-        .map(Line::from)
+        .map(|(row_idx, row)| style_composer_row(&row, row_idx == 0))
         .collect();
     frame.render_widget(Paragraph::new(visible_lines).block(block), area);
 
@@ -791,6 +823,83 @@ fn draw_composer(
         let y = inner.y + (vis_row as u16).min(inner.height.saturating_sub(1));
         frame.set_cursor_position((x, y));
     }
+}
+
+/// Applies subtle token highlighting in the composer for leading `/commands`, `!shell` prefixes,
+/// `@file` mentions, and `[Pasted text #...]` collapsed paste chips.
+fn style_composer_row(row: &str, is_first_row: bool) -> Line<'static> {
+    if row.is_empty() {
+        return Line::from("");
+    }
+    let plain = Style::default().fg(c_text_fg());
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut cursor = 0usize;
+
+    if is_first_row && row.starts_with('!') {
+        spans.push(Span::styled(
+            "!".to_string(),
+            Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
+        ));
+        cursor = 1;
+    } else if is_first_row && row.starts_with('/') {
+        let cmd_end = row
+            .find(char::is_whitespace)
+            .unwrap_or(row.len());
+        spans.push(Span::styled(
+            row[..cmd_end].to_string(),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ));
+        cursor = cmd_end;
+    }
+
+    let bytes = row.as_bytes();
+    let mut seg_start = cursor;
+    while cursor < bytes.len() {
+        let b = bytes[cursor];
+        // Collapsed large-paste chip `[Pasted #1 · 42 lines]`
+        if b == b'['
+            && row[cursor..].starts_with("[Pasted #")
+            && let Some(rel_end) = row[cursor..].find(']')
+        {
+            if cursor > seg_start {
+                spans.push(Span::styled(row[seg_start..cursor].to_string(), plain));
+            }
+            let chip_end = cursor + rel_end + 1;
+            spans.push(Span::styled(
+                row[cursor..chip_end].to_string(),
+                Style::default()
+                    .fg(c_accent_alt())
+                    .bg(c_surface_bg())
+                    .add_modifier(Modifier::BOLD),
+            ));
+            cursor = chip_end;
+            seg_start = cursor;
+            continue;
+        }
+        // `@file` mention at start or after whitespace.
+        let at_word_start = cursor == 0 || bytes[cursor - 1].is_ascii_whitespace();
+        if b == b'@' && at_word_start && cursor + 1 < bytes.len() && !bytes[cursor + 1].is_ascii_whitespace() {
+            if cursor > seg_start {
+                spans.push(Span::styled(row[seg_start..cursor].to_string(), plain));
+            }
+            let mut end = cursor + 1;
+            while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+                end += 1;
+            }
+            spans.push(Span::styled(
+                row[cursor..end].to_string(),
+                Style::default().fg(c_branch()),
+            ));
+            cursor = end;
+            seg_start = cursor;
+            continue;
+        }
+        cursor += row[cursor..].chars().next().map_or(1, char::len_utf8);
+    }
+    if seg_start < row.len() {
+        spans.push(Span::styled(row[seg_start..].to_string(), plain));
+    }
+    Line::from(spans)
 }
 
 fn draw_slash_popup(
@@ -1074,11 +1183,20 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         ));
     }
 
-    // Session USD cost is already displayed in the top header; keep footer focused on turn latency.
+    // Session USD cost is already displayed in the top header; keep footer focused on turn latency + tok/s.
+    let tok_rate = |last: &entropy::TurnMetrics| -> Option<String> {
+        if last.completion_tokens > 0 && last.llm_ms >= 200 {
+            let tps = (last.completion_tokens as f64) / (last.llm_ms as f64 / 1000.0);
+            if tps >= 0.5 {
+                return Some(format!("{tps:.0} tok/s"));
+            }
+        }
+        None
+    };
     let full_chip = if !state.busy
         && let Some(last) = &state.last_turn_metrics
     {
-        let chip = if last.tool_ms > 0 {
+        let mut chip = if last.tool_ms > 0 {
             format!(
                 "{} (llm {} · tools {})",
                 crate::state::fmt_duration_ms(last.elapsed_ms),
@@ -1088,6 +1206,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         } else {
             crate::state::fmt_duration_ms(last.elapsed_ms)
         };
+        if let Some(rate) = tok_rate(last) {
+            chip.push_str(&format!(" · {rate}"));
+        }
         Some(chip)
     } else {
         None
@@ -1096,7 +1217,11 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     let short_chip = if !state.busy
         && let Some(last) = &state.last_turn_metrics
     {
-        Some(crate::state::fmt_duration_ms(last.elapsed_ms))
+        let mut s = crate::state::fmt_duration_ms(last.elapsed_ms);
+        if let Some(rate) = tok_rate(last) {
+            s.push_str(&format!(" · {rate}"));
+        }
+        Some(s)
     } else {
         None
     };
