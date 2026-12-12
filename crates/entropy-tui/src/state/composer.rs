@@ -562,6 +562,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("skills", "[import ...]", "Browse discovered SKILL.md skills or import from other harnesses", false),
     ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high", true),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
+    ("theme", "[preset]", "Switch TUI palette live: dark | light | ansi | mono | auto", false),
     ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
     ("help", "", "Show slash commands", false),
     ("quit", "", "Exit Entropy", false),
@@ -597,6 +598,14 @@ const THINK_OPTIONS: &[(&str, &str)] = &[
     ("summary concise", "Responses API reasoning summary: concise"),
     ("summary detailed", "Responses API reasoning summary: detailed"),
     ("summary none", "Responses API reasoning summary: disabled"),
+];
+
+const THEME_OPTIONS: &[(&str, &str)] = &[
+    ("dark", "Dark truecolor palette"),
+    ("light", "Light truecolor palette for light terminals"),
+    ("ansi", "ANSI 16-color terminal palette"),
+    ("mono", "Monochrome NO_COLOR-compatible palette"),
+    ("auto", "Auto-detect palette from terminal environment"),
 ];
 
 const IMPORT_OPTIONS: &[(&str, &str)] = &[
@@ -848,6 +857,25 @@ impl AppState {
                                     "Think".into()
                                 },
                             ),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "theme" => {
+                    let active = crate::ui::active_theme_name();
+                    return THEME_OPTIONS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/theme {opt}"),
+                            label: format!("/theme {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some(if *opt == active {
+                                "Active".into()
+                            } else {
+                                "Theme".into()
+                            }),
                             needs_more_input: false,
                         })
                         .collect();

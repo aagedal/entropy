@@ -137,6 +137,10 @@ pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
         }
     }
 
+    if lang == Lang::HtmlCss {
+        return highlight_html_css_line(line, t, plain);
+    }
+
     let bytes = line.as_bytes();
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut i = 0usize;
@@ -164,18 +168,36 @@ pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
             break;
         }
 
-        // Rust attributes (`#[...]`), C/C++ preprocessor (`#include`), or Python/Java/Swift decorators (`@foo`).
-        if (lang == Lang::Rust && line[i..].starts_with("#["))
-            || (lang == Lang::CCpp && bytes[i] == b'#')
+        // Rust attributes (`#[...]` / `#![...]`), C/C++ preprocessor (`#include`), or Python/Java/Swift decorators (`@foo`).
+        if lang == Lang::Rust && (line[i..].starts_with("#[") || line[i..].starts_with("#![")) {
+            let start = i;
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if b == b'[' {
+                    depth += 1;
+                } else if b == b']' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            push_span(
+                &mut spans,
+                &line[start..i],
+                Style::default().fg(t.syn_macro).bg(t.code_bg),
+            );
+            continue;
+        }
+        if (lang == Lang::CCpp && bytes[i] == b'#')
             || (matches!(lang, Lang::Python | Lang::Java | Lang::Swift) && bytes[i] == b'@')
         {
             let start = i;
             i += 1;
             while i < bytes.len() && bytes[i] != b' ' {
                 i += 1;
-                if lang == Lang::Rust && bytes[i - 1] == b']' {
-                    break;
-                }
             }
             push_span(
                 &mut spans,
@@ -412,6 +434,125 @@ fn classify_word(lang: Lang, word: &str, trailing: &str) -> Style {
     Style::default().fg(t.syn_plain).bg(t.code_bg)
 }
 
+fn highlight_html_css_line(line: &str, t: crate::ui::theme::Theme, plain: Style) -> Vec<Span<'static>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    let kw_style = Style::default().fg(t.syn_kw).bg(t.code_bg);
+    let type_style = Style::default().fg(t.syn_type).bg(t.code_bg);
+    let str_style = Style::default().fg(t.syn_str).bg(t.code_bg);
+    let num_style = Style::default().fg(t.syn_num).bg(t.code_bg);
+    let macro_style = Style::default().fg(t.syn_macro).bg(t.code_bg);
+    let comment_style = Style::default()
+        .fg(t.syn_comment)
+        .bg(t.code_bg)
+        .add_modifier(Modifier::ITALIC);
+
+    while i < bytes.len() {
+        // HTML `<!-- ... -->` or CSS `/* ... */` comments on the same line.
+        if line[i..].starts_with("<!--") {
+            let end = line[i + 4..].find("-->").map_or(bytes.len(), |r| i + 4 + r + 3);
+            push_span(&mut spans, &line[i..end], comment_style);
+            i = end;
+            continue;
+        }
+        if line[i..].starts_with("/*") {
+            let end = line[i + 2..].find("*/").map_or(bytes.len(), |r| i + 2 + r + 2);
+            push_span(&mut spans, &line[i..end], comment_style);
+            i = end;
+            continue;
+        }
+        // Quoted strings.
+        if matches!(bytes[i], b'"' | b'\'') {
+            let q = bytes[i];
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            push_span(&mut spans, &line[start..i], str_style);
+            continue;
+        }
+        // HTML tag names (`<div`, `</div`, `<!DOCTYPE`).
+        if bytes[i] == b'<' {
+            push_span(&mut spans, "<", plain);
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b'/' | b'!') {
+                push_span(&mut spans, &line[i..i + 1], plain);
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':'))
+            {
+                i += 1;
+            }
+            if i > start {
+                push_span(&mut spans, &line[start..i], kw_style);
+            }
+            continue;
+        }
+        // CSS `@media` / `@keyframes` / `@import`.
+        if bytes[i] == b'@' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                i += 1;
+            }
+            push_span(&mut spans, &line[start..i], macro_style);
+            continue;
+        }
+        // CSS `#hex` colors / id selectors.
+        if bytes[i] == b'#' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_')) {
+                i += 1;
+            }
+            push_span(&mut spans, &line[start..i], num_style);
+            continue;
+        }
+        // CSS property name (`color:`) or HTML attribute (`class=`).
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'-' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_')) {
+                i += 1;
+            }
+            let next_non_ws = line[i..].trim_start().as_bytes().first().copied();
+            let style = if matches!(next_non_ws, Some(b':' | b'=')) {
+                type_style
+            } else {
+                plain
+            };
+            push_span(&mut spans, &line[start..i], style);
+            continue;
+        }
+        // Numbers & CSS units (`16px`, `1.5rem`, `100%`).
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'%'))
+            {
+                i += 1;
+            }
+            push_span(&mut spans, &line[start..i], num_style);
+            continue;
+        }
+        let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+        push_span(&mut spans, &line[i..i + ch_len], plain);
+        i += ch_len;
+    }
+    spans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,5 +564,24 @@ mod tests {
         assert!(spans.iter().any(|s| s.content == "let" && s.style.fg == Some(t.syn_kw)));
         assert!(spans.iter().any(|s| s.content == "\"hi\"" && s.style.fg == Some(t.syn_str)));
         assert!(spans.iter().any(|s| s.content == "// note" && s.style.fg == Some(t.syn_comment)));
+
+        // Rust attributes containing spaces stay highlighted as a single macro/attribute span.
+        let attr = highlight_line("rust", "#[derive(Debug, Clone)]");
+        assert!(
+            attr.iter()
+                .any(|s| s.content == "#[derive(Debug, Clone)]" && s.style.fg == Some(t.syn_macro)),
+            "expected full attribute span: {attr:?}"
+        );
+
+        // HTML/CSS highlighting covers tags, attributes, strings, colors, and properties.
+        let html = highlight_line("html", "<div class=\"card\">hi</div>");
+        assert!(html.iter().any(|s| s.content == "div" && s.style.fg == Some(t.syn_kw)));
+        assert!(html.iter().any(|s| s.content == "class" && s.style.fg == Some(t.syn_type)));
+        assert!(html.iter().any(|s| s.content == "\"card\"" && s.style.fg == Some(t.syn_str)));
+
+        let css = highlight_line("css", "color: #ff8800; /* accent */");
+        assert!(css.iter().any(|s| s.content == "color" && s.style.fg == Some(t.syn_type)));
+        assert!(css.iter().any(|s| s.content == "#ff8800" && s.style.fg == Some(t.syn_num)));
+        assert!(css.iter().any(|s| s.content == "/* accent */" && s.style.fg == Some(t.syn_comment)));
     }
 }

@@ -643,8 +643,10 @@ impl AppState {
                         );
                     }
                     if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
-                        self.chat = reloaded;
-                        self.invalidate_transcript_cache();
+                        let prev = std::mem::replace(&mut self.chat, reloaded);
+                        self.transcript_cache
+                            .borrow_mut()
+                            .sync_after_reload(&prev.messages, &self.chat.messages);
                     }
                     self.load_persisted_subagents();
                     if let Some(err) = error {

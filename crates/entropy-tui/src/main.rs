@@ -1484,9 +1484,10 @@ fn flush_inline_messages(
             .iter()
             .filter(|n| n.after_message == idx)
             .collect();
-        let lines = ui::render_message_for_scrollback(
+        let lines = ui::render_message_for_scrollback_with_completed(
             &state.chat.messages[idx],
             &cache.call_meta,
+            &cache.completed_calls,
             &leading_notices,
             state.show_thinking,
             state.expand_tools,

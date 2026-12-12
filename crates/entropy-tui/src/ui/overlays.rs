@@ -24,7 +24,7 @@ use super::format::{
     fmt_relative_age, fmt_tokens, sanitize_terminal_multiline, truncate_display, wrap_plain,
 };
 use super::format::sanitize_terminal_text;
-use super::transcript::render_markdown_rows;
+use super::transcript::{render_markdown_rows, wrap_with_continuation_prefix};
 
 pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, overlay: &Overlay) {
     let split_active = area.width >= 110 && area.height >= 8;
@@ -885,22 +885,38 @@ fn render_scrollable_modal_lines(
         state.overlay_max_scroll.set(0);
         return;
     }
-    let wrap_w = inner.width.max(1) as usize;
+    let text_w = if inner.width > 2 {
+        inner.width.saturating_sub(1)
+    } else {
+        inner.width
+    };
+    let wrap_w = (text_w.max(1)) as usize;
     let total_rows: usize = lines
         .iter()
         .map(|line| {
-            let w = line.width();
-            if w == 0 { 1 } else { w.div_ceil(wrap_w) }
+            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if plain.is_empty() {
+                1
+            } else {
+                wrap_plain(&plain, wrap_w).len().max(1)
+            }
         })
         .sum();
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let max_scroll = total_rows.saturating_sub(inner.height as usize);
     state.overlay_max_scroll.set(max_scroll);
     let scroll_top = state.overlay_scroll.min(max_scroll);
+    let text_area = if max_scroll > 0 && inner.width > 2 {
+        Rect {
+            width: inner.width - 1,
+            ..inner
+        }
+    } else {
+        inner
+    };
     frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll_top.min(u16::MAX as usize) as u16, 0)),
-        inner,
+        paragraph.scroll((scroll_top.min(u16::MAX as usize) as u16, 0)),
+        text_area,
     );
     if max_scroll > 0 && inner.width > 2 {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
@@ -1146,7 +1162,7 @@ fn draw_agent_detail_overlay(
                 _ => (SPINNER[(state.tick as usize) % SPINNER.len()], c_accent()),
             };
             let arrow = if expanded { "▾" } else { "▸" };
-            let row_bg = if focused { c_user_bg() } else { Color::Reset };
+            let row_bg = if focused { c_user_bg() } else { c_surface_bg() };
             let out_lines: Vec<&str> = step.output.lines().collect();
             let count_hint = if step.output.is_empty() {
                 String::new()
@@ -1283,9 +1299,7 @@ fn draw_diff_overlay(
             Style::default().fg(c_surface_fg())
         };
         let sanitized = sanitize_terminal_text(raw);
-        let parts = wrap_plain(&sanitized, width);
-        for (idx, part) in parts.into_iter().enumerate() {
-            let text = if idx == 0 { part } else { format!("↳ {part}") };
+        for text in wrap_with_continuation_prefix(&sanitized, width, "↳ ") {
             wrapped_rendered.push(Line::from(Span::styled(truncate_display(&text, width), style)));
         }
     }
@@ -1295,8 +1309,16 @@ fn draw_diff_overlay(
     let scroll_top = scroll.min(max_scroll);
     let visible_end = (scroll_top + inner.height as usize).min(wrapped_rendered.len());
     let rendered: Vec<Line<'static>> = wrapped_rendered[scroll_top..visible_end].to_vec();
+    let text_area = if max_scroll > 0 && inner.width > 2 {
+        Rect {
+            width: inner.width - 1,
+            ..inner
+        }
+    } else {
+        inner
+    };
 
-    frame.render_widget(Paragraph::new(rendered), inner);
+    frame.render_widget(Paragraph::new(rendered), text_area);
     if max_scroll > 0 && inner.width > 2 {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)

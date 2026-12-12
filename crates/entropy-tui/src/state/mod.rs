@@ -45,6 +45,16 @@ pub struct TranscriptLayoutKey {
     pub expand_tools: bool,
     pub raw_mode: bool,
     pub compaction_before: Option<usize>,
+    pub theme_gen: u64,
+}
+
+/// Cached Markdown rows for live streaming assistant text (avoids re-parsing on 80ms spinner ticks).
+#[derive(Debug, Default)]
+pub struct StreamingRenderCache {
+    pub content: String,
+    pub width: usize,
+    pub theme_gen: u64,
+    pub rows: Vec<Vec<ratatui::text::Span<'static>>>,
 }
 
 /// Per-message finalized transcript line cache + incrementally maintained tool-call metadata.
@@ -60,6 +70,8 @@ pub struct TranscriptCache {
     pub completed_calls: HashSet<String>,
     /// Number of messages already reflected in `call_meta` and `completed_calls`.
     pub indexed_messages: usize,
+    /// Cached Markdown rows for the active streaming reply.
+    pub streaming: StreamingRenderCache,
 }
 
 impl TranscriptCache {
@@ -69,6 +81,33 @@ impl TranscriptCache {
         self.call_meta.clear();
         self.completed_calls.clear();
         self.indexed_messages = 0;
+        self.streaming.content.clear();
+        self.streaming.rows.clear();
+    }
+
+    /// Incrementally reconciles the cache after reloading a persisted chat at turn completion:
+    /// preserves cached finalized renders for unchanged prefix messages instead of throwing away
+    /// the entire transcript cache on every turn.
+    pub fn sync_after_reload(&mut self, prev_messages: &[Value], new_messages: &[Value]) {
+        let common = prev_messages
+            .iter()
+            .zip(new_messages.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common == 0 || common < self.indexed_messages {
+            // Earlier history changed (e.g. compaction or rewind): rebuild metadata cleanly.
+            let keep_rendered = common.min(self.rendered_messages.len());
+            self.rendered_messages.truncate(keep_rendered);
+            self.call_meta.clear();
+            self.completed_calls.clear();
+            self.indexed_messages = 0;
+            self.sync_metadata(new_messages);
+        } else {
+            self.rendered_messages.truncate(common);
+            self.sync_metadata(new_messages);
+        }
+        self.streaming.content.clear();
+        self.streaming.rows.clear();
     }
 
     /// Incrementally indexes newly appended chat messages (or resets if messages shrank).
@@ -1398,6 +1437,7 @@ impl AppState {
                 | "sandbox"
                 | "think"
                 | "effort"
+                | "theme"
                 | "check"
                 | "quit"
                 | "exit"

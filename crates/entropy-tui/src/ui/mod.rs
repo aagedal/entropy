@@ -1,6 +1,6 @@
-//! Ratatui rendering for Entropy TUI: chat-window bubble layout (user right-aligned,
-//! Entropy left-aligned) with subtle tinted fills, colored diffs, markdown formatting,
-//! rounded composer & modals, inline approval banner, and live context gauge.
+//! Ratatui rendering for Entropy TUI: full-width left-accent transcript layout, adaptive
+//! dark/light/ANSI/NO_COLOR themes, colored diffs, rich Markdown formatting, rounded composer
+//! & modals, inline approval banner, and live context gauge.
 
 pub(crate) mod format;
 mod overlays;
@@ -9,8 +9,11 @@ mod transcript;
 #[cfg(test)]
 mod tests;
 
-pub use theme::theme;
-pub use transcript::{format_plain_transcript, render_message_for_scrollback};
+pub use theme::{active_theme_name, set_theme_by_name, theme, theme_generation};
+pub use transcript::{
+    format_plain_transcript, render_message_for_scrollback,
+    render_message_for_scrollback_with_completed,
+};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};

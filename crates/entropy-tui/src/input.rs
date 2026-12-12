@@ -1027,8 +1027,8 @@ fn handle_overlay_key(
                 }
             }
         }
-        Overlay::Diff { lines, scroll, split_pane, return_to, .. } => {
-            let max_scroll = state.overlay_max_scroll.get().min(lines.len());
+        Overlay::Diff { scroll, split_pane, return_to, .. } => {
+            let max_scroll = state.overlay_max_scroll.get();
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     *scroll = (*scroll).min(max_scroll).saturating_sub(1);
