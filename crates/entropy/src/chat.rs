@@ -202,6 +202,23 @@ pub struct Chat {
     /// Shared task checklist tracked via the `tasks` tool (persisted & preserved across compaction).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<TaskItem>,
+    /// Cumulative estimated cloud USD cost across turns in this session (persisted across resumes).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub session_cost_usd: f64,
+    /// Cumulative prompt tokens across turns in this session (persisted across resumes).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub session_prompt_tokens: u64,
+    /// Cumulative completion tokens across turns in this session (persisted across resumes).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub session_completion_tokens: u64,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v <= 0.0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -637,6 +654,9 @@ impl Chat {
             forked_at: None,
             subagent: None,
             tasks: Vec::new(),
+            session_cost_usd: 0.0,
+            session_prompt_tokens: 0,
+            session_completion_tokens: 0,
         }
     }
 

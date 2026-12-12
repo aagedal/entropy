@@ -23,11 +23,13 @@ use base64::Engine as _;
 use clap::{Parser, ValueEnum};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement,
 };
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, CommandRunner, CustomToolRegistry,
@@ -46,7 +48,10 @@ use tokio::sync::mpsc;
 
 use crate::connect::{Connection, ConnectionSpec, resolve_connection_spec};
 use crate::headless::run_headless;
-use crate::input::{AltShortcut, LoopEffect, handle_key_event, match_alt_shortcut};
+use crate::input::{
+    AltShortcut, LoopEffect, handle_key_event, handle_overlay_mouse_scroll, handle_overlay_paste,
+    match_alt_shortcut,
+};
 use crate::state::{
     AppState, CliConfigOverrides, PendingWorkspaceTrust, QueuedPrompt, TuiEvent, TuiEventSink,
     TuiSubagentObserver, WorkspaceCapabilities,
@@ -745,6 +750,9 @@ pub(crate) fn build_turn_config_with_host(
         workspace = workspace.with_lsp(lsp_mgr.clone());
     }
 
+    let mut effective_rules = config.permissions.clone();
+    effective_rules.allow_trusted_verify = host.workspace_trusted || sandbox.is_enabled();
+
     let subagent_endpoint = config
         .resolve_subagent_endpoint(&endpoint)
         .unwrap_or_else(|| endpoint.clone());
@@ -770,7 +778,7 @@ pub(crate) fn build_turn_config_with_host(
                 sandbox,
                 sandbox_writable_paths: extra_sandbox_paths,
                 allow_worktree: capabilities.edits,
-                rules: config.permissions.clone(),
+                rules: effective_rules.clone(),
             },
         }) as Arc<dyn SubagentHandler>
     });
@@ -843,7 +851,7 @@ pub(crate) fn build_turn_config_with_host(
         system_prompt: entropy::prompt::build(&prompt_cfg),
         workspace,
         approvals,
-        approval_rules: config.permissions.clone(),
+        approval_rules: effective_rules,
         non_interactive,
         subagents,
         extra_tools,
@@ -853,6 +861,8 @@ pub(crate) fn build_turn_config_with_host(
     })
 }
 
+
+static KBD_ENHANCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[allow(clippy::too_many_arguments)]
 async fn run_tui(
@@ -875,6 +885,8 @@ async fn run_tui(
     inline_mode: bool,
     worktree_info: Option<entropy::SessionWorktreeInfo>,
 ) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
     struct TerminalGuard {
         inline_mode: bool,
         entered_alt: bool,
@@ -883,8 +895,11 @@ async fn run_tui(
     }
     impl TerminalGuard {
         fn restore_raw(inline_mode: bool, entered_alt: bool, enabled_paste: bool) {
-            let _ = disable_raw_mode();
             let mut out = io::stdout();
+            if KBD_ENHANCED.swap(false, Ordering::SeqCst) {
+                let _ = execute!(out, PopKeyboardEnhancementFlags);
+            }
+            let _ = disable_raw_mode();
             if inline_mode {
                 if enabled_paste {
                     let _ = execute!(out, DisableBracketedPaste);
@@ -929,11 +944,21 @@ async fn run_tui(
     };
 
     let mut stdout = io::stdout();
+    let kbd_enhanced = supports_keyboard_enhancement().unwrap_or(false);
     let mut terminal = if inline_mode {
         let (_, rows) = crossterm::terminal::size().unwrap_or((100, 28));
         let inline_h = rows.saturating_sub(4).clamp(10, 18);
         execute!(stdout, EnableBracketedPaste)?;
         term_guard.enabled_paste = true;
+        if kbd_enhanced
+            && execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        {
+            KBD_ENHANCED.store(true, Ordering::SeqCst);
+        }
         let backend = CrosstermBackend::new(stdout);
         Terminal::with_options(
             backend,
@@ -950,6 +975,15 @@ async fn run_tui(
         )?;
         term_guard.entered_alt = true;
         term_guard.enabled_paste = true;
+        if kbd_enhanced
+            && execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        {
+            KBD_ENHANCED.store(true, Ordering::SeqCst);
+        }
         let backend = CrosstermBackend::new(stdout);
         Terminal::new(backend)?
     };
@@ -986,6 +1020,9 @@ async fn run_tui(
 
     // Best-effort restore every terminal mode without short-circuiting so a failure in
     // `disable_raw_mode()` never skips leaving the alternate screen or showing the cursor.
+    if KBD_ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
     let raw_res = disable_raw_mode();
     let exec_res = if inline_mode {
         execute!(terminal.backend_mut(), DisableBracketedPaste)
@@ -1067,10 +1104,11 @@ async fn tui_event_loop(
     }
     {
         let root = state.workspace_root.clone();
+        let trusted = state.is_workspace_trusted();
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || {
             let global_dirs = skills::default_global_dirs();
-            let discovered = skills::discover_in(Some(&root), &global_dirs);
+            let discovered = skills::discover_in_with_trust(Some(&root), &global_dirs, trusted);
             let _ = tx.send(TuiEvent::SkillsLoaded(discovered));
         });
     }
@@ -1138,7 +1176,10 @@ async fn tui_event_loop(
             if state.inline_mode {
                 flush_inline_messages(terminal, &mut state)?;
             }
-            terminal.draw(|f| ui::draw(f, &state))?;
+            let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
+            let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|_| ());
+            let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+            draw_res?;
             dirty = false;
         }
 
@@ -1177,6 +1218,16 @@ async fn tui_event_loop(
                                 }
                                 term_events = EventStream::new();
                             }
+                            LoopEffect::EditConfig => {
+                                drop(term_events);
+                                if let Err(err) = open_config_editor(terminal, &mut state) {
+                                    state.push_notice(format!("Config editor error: {err:#}"), true);
+                                }
+                                term_events = EventStream::new();
+                            }
+                            LoopEffect::PasteClipboardImage => {
+                                attach_clipboard_image(&mut state);
+                            }
                             LoopEffect::RawScrollback => {
                                 if state.inline_mode {
                                     state.raw_mode = !state.raw_mode;
@@ -1204,21 +1255,35 @@ async fn tui_event_loop(
                     }
                     Event::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollUp => {
-                            state.scroll_up(3);
+                            if state.overlay.is_some() {
+                                handle_overlay_mouse_scroll(&mut state, true);
+                            } else {
+                                state.scroll_up(3);
+                            }
                             dirty = true;
                         }
                         MouseEventKind::ScrollDown => {
-                            state.scroll_down(3);
+                            if state.overlay.is_some() {
+                                handle_overlay_mouse_scroll(&mut state, false);
+                            } else {
+                                state.scroll_down(3);
+                            }
                             dirty = true;
                         }
                         _ => {}
                     },
-                    Event::Paste(pasted)
-                        if state.overlay.is_none() && state.pending_approval.is_none() =>
-                    {
-                        state.composer.insert_str(&pasted);
-                        state.on_composer_edited();
-                        dirty = true;
+                    Event::Paste(pasted) => {
+                        if state.overlay.is_some() {
+                            if handle_overlay_paste(&mut state, &pasted, &tx) {
+                                dirty = true;
+                            }
+                        } else if state.pending_approval.is_none() {
+                            if !try_attach_dropped_image(&mut state, &pasted) {
+                                state.composer.insert_str(&pasted);
+                                state.on_composer_edited();
+                            }
+                            dirty = true;
+                        }
                     }
                     Event::Resize(_, _) => {
                         dirty = true;
@@ -1323,9 +1388,19 @@ async fn tui_event_loop(
                         let ep = turn_cfg.endpoint;
                         let model = ep.model.clone();
                         let completions_url = ep.completions_url.clone();
-                        let active = entropy::context::active_messages_for_wire(
+                        let mut active = entropy::context::active_messages_for_wire(
                             &state.chat,
                             entropy::WireProtocol::AnthropicMessages,
+                        );
+                        let warm_budget = entropy::ContextBudget::for_window_and_wire(
+                            ep.context_window,
+                            entropy::WireProtocol::AnthropicMessages,
+                        )
+                        .with_compaction_buffer(state.config.compaction.buffer.as_deref());
+                        let _ = entropy::context::reapply_existing_pruning_stubs(
+                            &mut active,
+                            &warm_budget,
+                            &state.chat.prune_state,
                         );
                         let sys = turn_cfg.system_prompt;
                         let tx_warm = tx.clone();
@@ -1437,6 +1512,11 @@ fn enter_raw_scrollback_view(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     state: &AppState,
 ) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+    let had_kbd = KBD_ENHANCED.swap(false, Ordering::SeqCst);
+    if had_kbd {
+        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -1484,6 +1564,15 @@ fn enter_raw_scrollback_view(
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
+    if had_kbd
+        && execute!(
+            terminal.backend_mut(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KBD_ENHANCED.store(true, Ordering::SeqCst);
+    }
     terminal.clear()?;
     Ok(())
 }
@@ -1506,6 +1595,11 @@ fn run_external_editor_on_path(
             }
         });
 
+    use std::sync::atomic::Ordering;
+    let had_kbd = KBD_ENHANCED.swap(false, Ordering::SeqCst);
+    if had_kbd {
+        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
     disable_raw_mode()?;
     if inline_mode {
         execute!(terminal.backend_mut(), DisableBracketedPaste)?;
@@ -1538,6 +1632,15 @@ fn run_external_editor_on_path(
             EnableMouseCapture,
             EnableBracketedPaste
         )?;
+    }
+    if had_kbd
+        && execute!(
+            terminal.backend_mut(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KBD_ENHANCED.store(true, Ordering::SeqCst);
     }
     terminal.clear()?;
 
@@ -1681,6 +1784,164 @@ fn open_memory_editor(
     Ok(())
 }
 
+/// Suspends the TUI to edit `~/.config/entropy/config.toml` directly in `$VISUAL` / `$EDITOR` (`/config edit`).
+fn open_config_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &mut AppState,
+) -> anyhow::Result<()> {
+    let Some(path) = EntropyConfig::global_path() else {
+        anyhow::bail!("Couldn't determine home directory for config.toml.");
+    };
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(
+            &path,
+            "# Entropy global configuration\n# approvals = \"commands\"\n# sandbox = \"off\"\n# reasoning_effort = \"auto\"\n",
+        )?;
+    }
+    let (editor, status) = run_external_editor_on_path(terminal, state.inline_mode, &path)?;
+    match status {
+        Ok(st) if st.success() => match EntropyConfig::load_file(&path) {
+            Ok(_) => state.push_notice(
+                format!(
+                    "Updated {} (valid TOML; restart Entropy or `/provider` to reload new profiles).",
+                    path.display()
+                ),
+                false,
+            ),
+            Err(e) => state.push_notice(
+                format!("Saved {}, but TOML parse failed: {e:#}", path.display()),
+                true,
+            ),
+        },
+        Ok(st) => state.push_notice(format!("Editor `{editor}` exited with {st}."), true),
+        Err(e) => state.push_notice(format!("Couldn't launch `{editor}`: {e}"), true),
+    }
+    Ok(())
+}
+
+/// Detects a single dragged-and-dropped local image path in a bracketed paste and auto-attaches it.
+fn try_attach_dropped_image(state: &mut AppState, pasted: &str) -> bool {
+    let trimmed = pasted.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let unquoted = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(trimmed)
+        .replace("\\ ", " ");
+    let candidate = std::path::Path::new(&unquoted);
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif")) {
+        return false;
+    }
+    if !candidate.is_file() {
+        return false;
+    }
+    match ImageAttachment::from_path(candidate) {
+        Ok(img) => {
+            let label = img.name.clone();
+            state.pending_images.push(img);
+            state.push_notice(format!("Attached dropped image `{label}`."), false);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Reads a PNG image from the OS clipboard (`wl-paste`, `xclip`, `pngpaste`, or macOS `osascript`)
+/// and attaches it to the pending prompt (`Ctrl+V`).
+fn attach_clipboard_image(state: &mut AppState) {
+    let tmp = std::env::temp_dir().join(format!(
+        "entropy-clip-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    ));
+    let captured = capture_clipboard_png(&tmp);
+    if !captured {
+        let _ = std::fs::remove_file(&tmp);
+        state.push_notice(
+            "No image found in clipboard (requires `wl-paste`, `xclip`, `pngpaste`, or macOS clipboard image).",
+            false,
+        );
+        return;
+    }
+    match ImageAttachment::from_path(&tmp) {
+        Ok(mut img) => {
+            img.name = "clipboard.png".into();
+            state.pending_images.push(img);
+            state.push_notice("Attached image from clipboard (`clipboard.png`).", false);
+        }
+        Err(e) => {
+            state.push_notice(format!("Couldn't attach clipboard image: {e:#}"), true);
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
+fn capture_clipboard_png(dest: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "macos")]
+    {
+        if Command::new("pngpaste")
+            .arg(dest)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+            && dest.is_file()
+        {
+            return true;
+        }
+        let script = format!(
+            "try\nset img to the clipboard as «class PNGf»\nset f to open for access POSIX file \"{}\" with write permission\nwrite img to f\nclose access f\nreturn \"ok\"\non error\nreturn \"err\"\nend try",
+            dest.display()
+        );
+        if let Ok(out) = Command::new("osascript").args(["-e", &script]).output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).trim() == "ok"
+            && dest.is_file()
+        {
+            return true;
+        }
+        false
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (bin, args) in [
+            ("wl-paste", &["--no-newline", "--type", "image/png"][..]),
+            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"][..]),
+        ] {
+            if let Ok(out) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                && out.status.success()
+                && !out.stdout.is_empty()
+                && std::fs::write(dest, &out.stdout).is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dest;
+        false
+    }
+}
+
 /// Copies the last non-empty assistant response to the clipboard (OSC 52 + OS clipboard tool).
 fn copy_last_response(state: &mut AppState) {
     let Some(text) = state.last_assistant_response() else {
@@ -1759,6 +2020,7 @@ fn copy_text_to_clipboard(state: &mut AppState, label: &str, text: &str) {
 pub(crate) fn spawn_quick_shell(
     workspace_root: &std::path::Path,
     sandbox: SandboxMode,
+    sandbox_writable_paths: Vec<String>,
     command: String,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
@@ -1767,7 +2029,12 @@ pub(crate) fn spawn_quick_shell(
     tokio::spawn(async move {
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let result = if sandbox.is_enabled() {
+            let extra: Vec<PathBuf> = sandbox_writable_paths
+                .iter()
+                .filter_map(|raw| entropy::expand_sandbox_path(raw, &root))
+                .collect();
             SandboxedShellRunner::new(&root, sandbox)
+                .with_extra_writable_paths(extra)
                 .run(&command, Duration::from_secs(60), cancel_rx)
                 .await
         } else {

@@ -559,6 +559,24 @@ impl CheckpointRecorder {
         }
     }
 
+    /// Records an explicit pre-change snapshot for `path` (e.g. `HEAD` bytes or `None` for newly
+    /// created untracked files detected after a `bash` command) if not already recorded this turn.
+    pub fn record_initial_bytes(&self, path: &Path, original: Option<Vec<u8>>) {
+        let mut guard = self.files.lock().unwrap();
+        let mut skipped = self.skipped.lock().unwrap();
+        if guard.contains_key(path) || skipped.contains(path) {
+            return;
+        }
+        if original
+            .as_ref()
+            .is_some_and(|b| b.len() as u64 > MAX_CHECKPOINT_FILE_BYTES)
+        {
+            skipped.insert(path.to_path_buf());
+            return;
+        }
+        guard.insert(path.to_path_buf(), original);
+    }
+
     /// Consumes the recorded snapshots into a [`TurnCheckpoint`], or `None` if no files changed.
     pub fn finish(&self) -> Option<TurnCheckpoint> {
         let files = self.files.lock().unwrap().clone();

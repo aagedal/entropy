@@ -1614,7 +1614,11 @@ fn build_acp_session(
         None
     };
 
-    let skills = entropy::skills::discover_in(Some(&cwd), &entropy::skills::default_global_dirs());
+    let skills = entropy::skills::discover_in_with_trust(
+        Some(&cwd),
+        &entropy::skills::default_global_dirs(),
+        workspace_trusted,
+    );
 
     AcpSession {
         chat,

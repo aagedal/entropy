@@ -305,7 +305,12 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
     let safe_id = if safe_id.is_empty() { "call".to_string() } else { safe_id };
     let seq = OFFLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let path = std::env::temp_dir().join(format!("entropy-out-{pid}-{seq}-{safe_id}.txt"));
+    let mut nonce = [0u8; 4];
+    let _ = getrandom::fill(&mut nonce);
+    let nonce_hex = hex::encode(nonce);
+    let path = std::env::temp_dir().join(format!(
+        "entropy-out-{pid}-{seq}-{nonce_hex}-{safe_id}.txt"
+    ));
 
     let pct = head_pct.clamp(10, 90);
     let head_len = (max_inline_chars.saturating_mul(pct)) / 100;
@@ -359,16 +364,21 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(canonical.clone(), workspace_root.map(Path::to_path_buf), true);
+        let saved_label = if text.contains("bytes cut] …") {
+            "captured output (middle truncated during command capture)"
+        } else {
+            "full output"
+        };
         if let Some((start_line, end_line)) = omit_span {
             let suggested_limit = (end_line - start_line + 1).min(200);
             format!(
-                "{head}\n… [{omitted} chars omitted (lines {start_line}–{end_line}); full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset={start_line}, limit={suggested_limit})` or `grep`] …\n{tail}",
+                "{head}\n… [{omitted} chars omitted (lines {start_line}–{end_line}); {saved_label} ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset={start_line}, limit={suggested_limit})` or `grep`] …\n{tail}",
                 text.len(),
                 canonical.display()
             )
         } else {
             format!(
-                "{head}\n… [{omitted} chars omitted; full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",
+                "{head}\n… [{omitted} chars omitted; {saved_label} ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",
                 text.len(),
                 canonical.display()
             )
@@ -429,7 +439,7 @@ pub(crate) async fn offload_if_large_for_workspace_with_head_pct_async(
         )
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_else(|e| format!("Error: failed to offload large tool output ({e})"))
 }
 
 /// Registers a harness-created temp file (such as an offloaded tool output or saved worktree patch)
@@ -496,11 +506,11 @@ pub fn clip(text: &str, max: usize) -> String {
     if count <= max {
         return text.to_string();
     }
-    let head: String = text.chars().take(max * 2 / 3).collect();
-    let tail: String = text.chars().skip(count - max / 3).collect();
-    format!(
-        "{head}\n… [{} characters cut] …\n{tail}",
-        count - head.chars().count() - tail.chars().count()
-    )
+    let head_len = max.saturating_mul(2) / 3;
+    let tail_len = max / 3;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
+    let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
+    format!("{head}\n… [{omitted} characters cut] …\n{tail}")
 }
 

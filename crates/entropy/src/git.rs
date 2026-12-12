@@ -1515,13 +1515,31 @@ pub async fn create_pr(
     })
 }
 
+/// Returns `true` when the Git index currently has staged changes ready to commit.
+pub async fn has_staged_changes(root: &Path) -> bool {
+    run_cmd("git", &["diff", "--cached", "--quiet"], root, Duration::from_secs(5))
+        .await
+        .ok()
+        .is_some_and(|out| out.status.code() == Some(1))
+}
+
 /// Uses `endpoint` (tool-free, non-thinking) to draft a concise imperative Git commit subject line
 /// from the working tree diff.
 pub async fn generate_commit_message(
     endpoint: &ModelEndpoint,
     root: &Path,
 ) -> anyhow::Result<String> {
-    let summary = working_diff_summary(root, MAX_DIFF_CHARS).await?;
+    generate_commit_message_for_scope(endpoint, root, false).await
+}
+
+/// Uses `endpoint` (tool-free, non-thinking) to draft a concise imperative Git commit subject line
+/// from either the staged index diff (`staged_only = true`) or the full working tree diff.
+pub async fn generate_commit_message_for_scope(
+    endpoint: &ModelEndpoint,
+    root: &Path,
+    staged_only: bool,
+) -> anyhow::Result<String> {
+    let summary = working_diff_summary(root, MAX_DIFF_CHARS, staged_only).await?;
     let system = "Write a single concise Git commit message subject line (max 72 characters, imperative mood, no trailing period, no quotes, no markdown fences) describing these changes. Return only the commit message line.";
     let raw = complete_short(endpoint, system, &summary, 96).await?;
     let cleaned = clean_single_line(&raw);
@@ -1575,13 +1593,22 @@ pub async fn generate_pr_draft(endpoint: Option<&ModelEndpoint>, root: &Path) ->
     parse_pr_draft(&raw, &fallback_title, &fallback_body)
 }
 
-async fn working_diff_summary(root: &Path, max_chars: usize) -> anyhow::Result<String> {
+async fn working_diff_summary(
+    root: &Path,
+    max_chars: usize,
+    staged_only: bool,
+) -> anyhow::Result<String> {
     let short_lines = status_short(root).await?;
     if short_lines.is_empty() {
         bail!("There are no uncommitted changes to commit.");
     }
     let short_txt = short_lines.join("\n");
-    let diff = run_cmd("git", &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"], root, Duration::from_secs(10))
+    let diff_args: &[&str] = if staged_only {
+        &["diff", "--cached", "--no-ext-diff", "--no-textconv", "--"]
+    } else {
+        &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "--"]
+    };
+    let diff = run_cmd("git", diff_args, root, Duration::from_secs(10))
         .await
         .ok()
         .filter(|o| o.status.success())

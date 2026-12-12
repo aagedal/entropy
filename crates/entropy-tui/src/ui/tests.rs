@@ -222,22 +222,51 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
     assert!(detail_screen.contains("›") && detail_screen.contains("tests/basic.rs"), "agent detail missing breadcrumb/step output:\n{detail_screen}");
     state.overlay = None;
 
-    // User bubble must be right-aligned; Entropy bubble must be left-aligned.
+    // User message renders full-width with left accent bar `▌`; Entropy renders full-width on open canvas.
     let user_row = rows
         .iter()
         .find(|r| r.contains("Fix the greeting"))
-        .expect("user bubble row missing");
-    let user_col = user_row.find("Fix the greeting").unwrap();
+        .expect("user message row missing");
     assert!(
-        user_col > 40,
-        "expected user message on right side, got col {user_col}:\n{user_row}"
+        user_row.contains("▌ Fix the greeting"),
+        "expected full-width left-accent user block:\n{user_row}"
+    );
+    assert!(
+        !user_row.contains('│'),
+        "user block must not wrap in copy-breaking right box border:\n{user_row}"
     );
 
     let bot_row = rows
         .iter()
         .find(|r| r.contains("Updating"))
-        .expect("entropy bubble row missing");
+        .expect("entropy message row missing");
     let bot_col = bot_row.find("Updating").unwrap();
+    assert!(
+        bot_col < 10 && !bot_row.contains('│'),
+        "expected full-width borderless assistant row, got col {bot_col}:\n{bot_row}"
+    );
+
+    // Markdown table + parse-before-wrap bold across line wraps + list hanging indent.
+    let md = "Here is **bold text that wraps cleanly across lines** and [docs](https://example.com).\n\n\
+              | Tool | Status |\n\
+              | --- | --- |\n\
+              | read | ok |\n\n\
+              - First bullet item that wraps nicely\n\
+              > Quoted note";
+    let md_rows = super::transcript::render_markdown_rows(md, 34);
+    let flat: String = md_rows
+        .iter()
+        .map(|r| r.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!flat.contains("**"), "wrapped bold leaked raw delimiters:\n{flat}");
+    assert!(flat.contains("─┼─"), "GFM table separator missing:\n{flat}");
+    assert!(flat.contains("• First bullet"), "bullet marker missing:\n{flat}");
+    assert!(flat.contains("▎ Quoted note"), "blockquote marker missing:\n{flat}");
+    assert!(
+        flat.contains("docs") && flat.contains("(https://example.com)"),
+        "link rendering missing:\n{flat}"
+    );
     assert!(
         bot_col < 10,
         "expected entropy message on left side, got col {bot_col}:\n{bot_row}"

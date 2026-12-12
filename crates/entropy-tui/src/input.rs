@@ -21,6 +21,8 @@ pub(crate) enum LoopEffect {
     None,
     OpenEditor,
     EditMemory,
+    EditConfig,
+    PasteClipboardImage,
     RawScrollback,
     CopyLastResponse,
     CopyText { label: String, text: String },
@@ -28,7 +30,7 @@ pub(crate) enum LoopEffect {
 
 
 /// Cross-platform Alt/Option shortcuts, including macOS terminals that send composed Unicode
-/// characters (`π`, `µ`/`’`, `®`) or Emacs word-jump chords (`Alt+B` / `Alt+F`) instead of raw Alt.
+/// characters (`π`, `µ`, `®`) or Emacs word-jump chords (`Alt+B` / `Alt+F`) instead of raw Alt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AltShortcut {
     Provider,
@@ -36,6 +38,7 @@ pub(crate) enum AltShortcut {
     RawScrollback,
     WordLeft,
     WordRight,
+    DeleteWordBack,
     FollowUpEnter,
 }
 
@@ -50,18 +53,19 @@ pub(crate) fn match_alt_shortcut(key: KeyEvent) -> Option<AltShortcut> {
             KeyCode::Char('r' | 'R') => return Some(AltShortcut::RawScrollback),
             KeyCode::Left | KeyCode::Char('b' | 'B') => return Some(AltShortcut::WordLeft),
             KeyCode::Right | KeyCode::Char('f' | 'F') => return Some(AltShortcut::WordRight),
+            KeyCode::Backspace => return Some(AltShortcut::DeleteWordBack),
             KeyCode::Enter => return Some(AltShortcut::FollowUpEnter),
             _ => {}
         }
     }
 
     // Default macOS terminals (without "Use Option as Meta") translate Opt+P -> `π`,
-    // Opt+M -> `µ` (US/most layouts) or `’` (Norwegian/Swedish/Finnish layouts), and Opt+R -> `®`
-    // with no ALT modifier flag.
+    // Opt+M -> `µ` (US/most layouts), and Opt+R -> `®` with no ALT modifier flag.
+    // Note: do NOT match `’` (curly apostrophe), as users legitimately type/paste it in prose.
     #[cfg(target_os = "macos")]
     match key.code {
         KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
-        KeyCode::Char('µ' | 'μ' | '’') => return Some(AltShortcut::Model),
+        KeyCode::Char('µ' | 'μ') => return Some(AltShortcut::Model),
         KeyCode::Char('®') => return Some(AltShortcut::RawScrollback),
         _ => {}
     }
@@ -136,22 +140,42 @@ pub(crate) fn handle_key_event(
 
     // Pending approval prompt takes precedence over typing, but ignore modified chords
     // (e.g. `Ctrl+A` for Agents overlay or `Alt+P` for Providers) so they never accidentally
-    // trigger `[a]` Auto-Allow All or `[p]` Allow Prefix.
+    // trigger `[a]` Auto-Allow All or `[p]` Allow Prefix. Explicit `y` is required (not `Enter`)
+    // so mid-turn steering keypresses never accidentally approve a sudden tool call.
     if state.pending_approval.is_some() {
+        if is_ctrl_shortcut(key.modifiers) {
+            match key.code {
+                KeyCode::Char('u') => state.scroll_up(10),
+                KeyCode::Char('d') => state.scroll_down(10),
+                _ => {}
+            }
+            return LoopEffect::None;
+        }
         if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
                     state.answer_approval(true, false);
                 }
-                KeyCode::Char('p') | KeyCode::Char('P') => {
+                KeyCode::Char('p') => {
                     state.answer_approval_allow_prefix();
+                }
+                KeyCode::Char('P') => {
+                    state.answer_approval_allow_prefix_persist();
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') => {
+                    state.open_approval_full_view();
                 }
                 KeyCode::Char('a') | KeyCode::Char('A') => {
                     state.answer_approval(true, true);
                 }
+                KeyCode::Char('f') | KeyCode::Char('F') => {
+                    state.answer_approval_deny_with_feedback();
+                }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     state.answer_approval(false, false);
                 }
+                KeyCode::PageUp => state.scroll_up(10),
+                KeyCode::PageDown => state.scroll_down(10),
                 _ => {}
             }
         }
@@ -176,6 +200,11 @@ pub(crate) fn handle_key_event(
             }
             AltShortcut::WordRight => {
                 state.composer.move_word_right();
+                return LoopEffect::None;
+            }
+            AltShortcut::DeleteWordBack => {
+                state.composer.delete_word_back();
+                state.on_composer_edited();
                 return LoopEffect::None;
             }
             AltShortcut::FollowUpEnter if state.busy => {
@@ -205,11 +234,20 @@ pub(crate) fn handle_key_event(
     if is_ctrl_shortcut(key.modifiers) {
         match key.code {
             KeyCode::Char('a') => {
-                state.open_agents_overlay();
+                if state.composer.text.is_empty() {
+                    state.open_agents_overlay();
+                } else {
+                    state.composer.move_home();
+                }
                 return LoopEffect::None;
             }
             KeyCode::Char('g') => {
                 return LoopEffect::OpenEditor;
+            }
+            KeyCode::Char('j') => {
+                state.composer.insert_char('\n');
+                state.on_composer_edited();
+                return LoopEffect::None;
             }
             KeyCode::Char('k') => {
                 state.composer.kill_to_end();
@@ -236,11 +274,41 @@ pub(crate) fn handle_key_event(
                 return LoopEffect::None;
             }
             KeyCode::Char('u') => {
-                state.scroll_up(10);
+                if state.composer.text.is_empty() {
+                    state.scroll_up(10);
+                } else {
+                    state.composer.kill_to_start();
+                    state.on_composer_edited();
+                }
                 return LoopEffect::None;
             }
             KeyCode::Char('d') => {
-                state.scroll_down(10);
+                if state.composer.text.is_empty() {
+                    state.scroll_down(10);
+                } else {
+                    state.composer.delete();
+                    state.on_composer_edited();
+                }
+                return LoopEffect::None;
+            }
+            KeyCode::Char('z') | KeyCode::Char('_') => {
+                if state.composer.undo() {
+                    state.on_composer_edited();
+                }
+                return LoopEffect::None;
+            }
+            KeyCode::Char('y') => {
+                if state.composer.redo() {
+                    state.on_composer_edited();
+                }
+                return LoopEffect::None;
+            }
+            KeyCode::Left => {
+                state.composer.move_word_left();
+                return LoopEffect::None;
+            }
+            KeyCode::Right => {
+                state.composer.move_word_right();
                 return LoopEffect::None;
             }
             KeyCode::Char('p') => {
@@ -265,6 +333,9 @@ pub(crate) fn handle_key_event(
                 state.composer.delete_word_back();
                 state.on_composer_edited();
                 return LoopEffect::None;
+            }
+            KeyCode::Char('v') => {
+                return LoopEffect::PasteClipboardImage;
             }
             _ => {}
         }
@@ -340,6 +411,9 @@ pub(crate) fn handle_key_event(
         }
         KeyCode::PageUp => state.scroll_up(10),
         KeyCode::PageDown => state.scroll_down(10),
+        KeyCode::Home if is_ctrl_shortcut(key.modifiers) || state.composer.text.is_empty() => {
+            state.scroll_up(state.max_scroll.get().max(10_000));
+        }
         KeyCode::End if is_ctrl_shortcut(key.modifiers) || state.composer.text.is_empty() => {
             state.scroll_to_bottom();
         }
@@ -424,7 +498,13 @@ pub(crate) fn handle_key_event(
                 } else if !state.capabilities.bash {
                     state.push_notice("Shell execution is disabled (`--no-bash`).", true);
                 } else {
-                    spawn_quick_shell(&state.workspace_root, state.sandbox, cmd, tx);
+                    spawn_quick_shell(
+                        &state.workspace_root,
+                        state.sandbox,
+                        state.config.sandbox_writable_paths.clone(),
+                        cmd,
+                        tx,
+                    );
                 }
                 return LoopEffect::None;
             }
@@ -456,7 +536,7 @@ pub(crate) fn handle_key_event(
                 state.move_at_selection(-1);
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.scroll_up(3);
-            } else if !state.composer.move_up() {
+            } else if !state.composer.move_visual_up(state.composer_width.get()) {
                 state.composer.history_prev();
             }
         }
@@ -469,7 +549,7 @@ pub(crate) fn handle_key_event(
                 state.move_at_selection(1);
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.scroll_down(3);
-            } else if !state.composer.move_down() {
+            } else if !state.composer.move_visual_down(state.composer_width.get()) {
                 state.composer.history_next();
             }
         }
@@ -546,41 +626,101 @@ fn handle_overlay_key(
                 return;
             }
             Overlay::TrustWorkspace => {
+                state.overlay_scroll = 0;
                 state.decline_workspace_trust();
                 return;
             }
-            _ => return,
+            _ => {
+                state.overlay_scroll = 0;
+                return;
+            }
         }
     }
 
     match &mut overlay {
-        Overlay::Help => match key.code {
-            KeyCode::Enter | KeyCode::Char('q') => return,
-            KeyCode::Char('?') | KeyCode::F(1) => {
-                state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
-                return;
+        Overlay::Help => {
+            let max_scroll = state.overlay_max_scroll.get();
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.overlay_scroll = state.overlay_scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::PageUp => {
+                    state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    state.overlay_scroll = state.overlay_scroll.saturating_add(10).min(max_scroll);
+                }
+                KeyCode::Char('g') => state.overlay_scroll = 0,
+                KeyCode::Char('G') => state.overlay_scroll = max_scroll,
+                KeyCode::Enter | KeyCode::Char('q') => {
+                    state.overlay_scroll = 0;
+                    return;
+                }
+                KeyCode::Char('?') | KeyCode::F(1) => {
+                    state.overlay_scroll = 0;
+                    state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+                    return;
+                }
+                _ => {}
             }
-            _ => {}
-        },
+        }
         Overlay::Mcp => {
-            if matches!(key.code, KeyCode::Enter | KeyCode::Char('q')) {
-                return;
+            let max_scroll = state.overlay_max_scroll.get();
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.overlay_scroll = state.overlay_scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::PageUp => {
+                    state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    state.overlay_scroll = state.overlay_scroll.saturating_add(10).min(max_scroll);
+                }
+                KeyCode::Char('g') => state.overlay_scroll = 0,
+                KeyCode::Char('G') => state.overlay_scroll = max_scroll,
+                KeyCode::Enter | KeyCode::Char('q') => {
+                    state.overlay_scroll = 0;
+                    return;
+                }
+                _ => {}
             }
         }
         Overlay::TrustWorkspace => {
+            let max_scroll = state.overlay_max_scroll.get();
             if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
                 match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        state.overlay_scroll = state.overlay_scroll.saturating_add(1).min(max_scroll);
+                    }
+                    KeyCode::PageUp => {
+                        state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(10);
+                    }
+                    KeyCode::PageDown => {
+                        state.overlay_scroll = state.overlay_scroll.saturating_add(10).min(max_scroll);
+                    }
                     KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        state.overlay_scroll = 0;
                         let action = state.approve_workspace_trust(true);
                         let _ = dispatch_action(state, action, tx);
                         return;
                     }
                     KeyCode::Char('o') | KeyCode::Char('O') => {
+                        state.overlay_scroll = 0;
                         let action = state.approve_workspace_trust(false);
                         let _ = dispatch_action(state, action, tx);
                         return;
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                        state.overlay_scroll = 0;
                         state.decline_workspace_trust();
                         return;
                     }
@@ -1312,6 +1452,134 @@ fn handle_overlay_key(
     state.overlay = Some(overlay);
 }
 
+/// Routes mouse-wheel scrolling to the active modal overlay instead of the background transcript.
+pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
+    let max_scroll = state.overlay_max_scroll.get();
+    let Some(overlay) = state.overlay.as_mut() else {
+        return;
+    };
+    let step = 3usize;
+    match overlay {
+        Overlay::Help | Overlay::Mcp | Overlay::TrustWorkspace => {
+            if up {
+                state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(step);
+            } else {
+                state.overlay_scroll = state.overlay_scroll.saturating_add(step).min(max_scroll);
+            }
+        }
+        Overlay::Shortcuts { scroll }
+        | Overlay::Diff { scroll, .. }
+        | Overlay::Status { scroll, .. } => {
+            if up {
+                *scroll = (*scroll).min(max_scroll).saturating_sub(step);
+            } else {
+                *scroll = scroll.saturating_add(step).min(max_scroll);
+            }
+        }
+        Overlay::Agents { selected, detail } => {
+            if let Some(view) = detail.as_mut() {
+                if up {
+                    view.scroll = view.scroll.min(max_scroll).saturating_sub(step);
+                } else {
+                    view.scroll = view.scroll.saturating_add(step).min(max_scroll);
+                }
+            } else {
+                let total = state.subagent_order.len();
+                if up {
+                    *selected = selected.saturating_sub(1);
+                } else if total > 0 {
+                    *selected = (*selected + 1).min(total - 1);
+                }
+            }
+        }
+        Overlay::Rewind { turns, selected } => {
+            if up {
+                *selected = selected.saturating_sub(1);
+            } else if !turns.is_empty() {
+                *selected = (*selected + 1).min(turns.len() - 1);
+            }
+        }
+        Overlay::Skills { items, selected } => {
+            if up {
+                *selected = selected.saturating_sub(1);
+            } else if !items.is_empty() {
+                *selected = (*selected + 1).min(items.len() - 1);
+            }
+        }
+        Overlay::Sessions { items, filter, selected } => {
+            let len = filtered_sessions(items, filter).len();
+            if up {
+                *selected = selected.saturating_sub(1);
+            } else if len > 0 {
+                *selected = (*selected + 1).min(len - 1);
+            }
+        }
+        Overlay::Models { items, filter, selected, .. } => {
+            let len = filtered_models(items, filter).len();
+            if up {
+                *selected = selected.saturating_sub(1);
+            } else if len > 0 {
+                *selected = (*selected + 1).min(len - 1);
+            }
+        }
+        Overlay::Providers { items, filter, selected } => {
+            let len = filtered_providers(items, filter).len();
+            if up {
+                *selected = selected.saturating_sub(1);
+            } else if len > 0 {
+                *selected = (*selected + 1).min(len - 1);
+            }
+        }
+        Overlay::Search { hits, selected, .. } => {
+            if up {
+                *selected = selected.saturating_sub(1);
+            } else if !hits.is_empty() {
+                *selected = (*selected + 1).min(hits.len() - 1);
+            }
+        }
+    }
+}
+
+/// Routes bracketed-paste text into filterable/searchable overlays instead of silently dropping it.
+pub(crate) fn handle_overlay_paste(
+    state: &mut AppState,
+    pasted: &str,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) -> bool {
+    let clean = crate::ui::format::sanitize_terminal_text(pasted);
+    let single = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.is_empty() {
+        return false;
+    }
+    let Some(mut overlay) = state.overlay.take() else {
+        return false;
+    };
+    let handled = match &mut overlay {
+        Overlay::Sessions { filter, selected, .. }
+        | Overlay::Models { filter, selected, .. }
+        | Overlay::Providers { filter, selected, .. } => {
+            filter.push_str(&single);
+            *selected = 0;
+            true
+        }
+        Overlay::Search {
+            query,
+            selected,
+            searching,
+            ..
+        } => {
+            query.push_str(&single);
+            *selected = 0;
+            *searching = true;
+            spawn_session_search(state, query.clone(), tx);
+            true
+        }
+        _ => false,
+    };
+    state.overlay = Some(overlay);
+    handled
+}
+
 pub(crate) fn dispatch_action(
     state: &mut AppState,
     action: CommandAction,
@@ -1322,6 +1590,7 @@ pub(crate) fn dispatch_action(
         CommandAction::Quit => state.should_quit = true,
         CommandAction::CopyLastResponse => return LoopEffect::CopyLastResponse,
         CommandAction::EditMemory => return LoopEffect::EditMemory,
+        CommandAction::EditConfig => return LoopEffect::EditConfig,
         CommandAction::RefreshGit => spawn_git_probe(&state.workspace_root, tx),
         CommandAction::SendPrompt(prompt) => submit_user_message(state, prompt, tx),
         CommandAction::ContinueTurn => resume_interrupted_turn(state, tx),
@@ -1496,13 +1765,16 @@ pub(crate) fn dispatch_action(
                 });
             });
         }
-        CommandAction::GitCommit { message } => {
+        CommandAction::GitCommit { message, stage_all } => {
             let root = state.workspace_root.clone();
             let endpoint = state.connection.is_ready().then(|| state.connection.endpoint());
             let tx = tx.clone();
             tokio::spawn(async move {
-                let msg = match message {
-                    Some(m) => m,
+                let effective_stage_all = match stage_all {
+                    Some(flag) => flag,
+                    None => !git::has_staged_changes(&root).await,
+                };
+                match message {
                     None => {
                         let Some(ep) = endpoint else {
                             let _ = tx.send(TuiEvent::GitActionFinished {
@@ -1511,32 +1783,42 @@ pub(crate) fn dispatch_action(
                             });
                             return;
                         };
-                        match git::generate_commit_message(&ep, &root).await {
-                            Ok(drafted) => drafted,
+                        match git::generate_commit_message_for_scope(
+                            &ep,
+                            &root,
+                            !effective_stage_all,
+                        )
+                        .await
+                        {
+                            Ok(drafted) => {
+                                let _ = tx.send(TuiEvent::CommitDraftReady {
+                                    message: drafted,
+                                    stage_all: effective_stage_all,
+                                });
+                            }
                             Err(e) => {
                                 let _ = tx.send(TuiEvent::GitActionFinished {
                                     message: format!("{e:#}"),
                                     is_error: true,
                                 });
-                                return;
                             }
                         }
                     }
-                };
-                match git::commit(&root, &msg, true).await {
-                    Ok(res) => {
-                        let _ = tx.send(TuiEvent::GitUpdated(git::status_summary(&root).await));
-                        let _ = tx.send(TuiEvent::GitActionFinished {
-                            message: format!("Committed {}: {}", res.hash, res.summary),
-                            is_error: false,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(TuiEvent::GitActionFinished {
-                            message: format!("{e:#}"),
-                            is_error: true,
-                        });
-                    }
+                    Some(msg) => match git::commit(&root, &msg, effective_stage_all).await {
+                        Ok(res) => {
+                            let _ = tx.send(TuiEvent::GitUpdated(git::status_summary(&root).await));
+                            let _ = tx.send(TuiEvent::GitActionFinished {
+                                message: format!("Committed {}: {}", res.hash, res.summary),
+                                is_error: false,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(TuiEvent::GitActionFinished {
+                                message: format!("{e:#}"),
+                                is_error: true,
+                            });
+                        }
+                    },
                 }
             });
         }

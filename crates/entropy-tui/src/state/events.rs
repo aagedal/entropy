@@ -85,6 +85,13 @@ impl AppState {
                     self.last_turn_metrics = Some(metrics);
                     self.last_llm_activity = Some(Instant::now());
                     self.idle_warm_count = 0;
+                    // Persist cumulative cost & token totals on `Chat` so they survive `/sessions` resume.
+                    self.chat.session_prompt_tokens = self.session_metrics.prompt_tokens;
+                    self.chat.session_completion_tokens = self.session_metrics.completion_tokens;
+                    if let Some(usd) = self.total_session_cost_usd() {
+                        self.chat.session_cost_usd = usd;
+                    }
+                    let _ = self.store.save(&mut self.chat);
                 }
                 HarnessEvent::Notice { chat, text } if chat == self.chat.id => {
                     self.push_notice(text, false);
@@ -254,6 +261,25 @@ impl AppState {
             }
             TuiEvent::GitUpdated(git) => {
                 self.git = git;
+            }
+            TuiEvent::CommitDraftReady { message, stage_all } => {
+                let scope_flag = if stage_all { "--all" } else { "--staged" };
+                let scope_label = if stage_all {
+                    "all changes (`git add -A`)"
+                } else {
+                    "staged changes only"
+                };
+                self.composer.clear();
+                self.composer
+                    .insert_str(&format!("/commit {scope_flag} {message}"));
+                self.on_composer_edited();
+                self.slash_dismissed = true;
+                self.push_notice(
+                    format!(
+                        "Drafted commit for {scope_label} — review or edit in composer, then press Enter to commit."
+                    ),
+                    false,
+                );
             }
             TuiEvent::GitActionFinished { message, is_error } => {
                 self.push_notice(message, is_error);
@@ -707,6 +733,93 @@ impl AppState {
                 self.push_notice(notice, false);
             }
         }
+    }
+
+    /// Approves the pending call, grants a session-scoped prefix override, AND persists the bash
+    /// command prefix to `[permissions].allow_commands` in `~/.config/entropy/config.toml` (`[P]`).
+    pub fn answer_approval_allow_prefix_persist(&mut self) {
+        let Some(target) = self.pending_approval.as_ref().and_then(PendingApproval::suggested_prefix) else {
+            return;
+        };
+        if self.pending_approval.as_ref().is_some_and(|p| p.name != "bash") {
+            self.answer_approval_allow_prefix();
+            return;
+        }
+        let Some(pending) = self.pending_approval.take() else {
+            return;
+        };
+        if !self
+            .config
+            .permissions
+            .allow_commands
+            .iter()
+            .any(|p| p == &target)
+        {
+            self.config.permissions.allow_commands.push(target.clone());
+        }
+        let persist_note = match entropy::EntropyConfig::global_path() {
+            Some(path) => {
+                let mut to_save = if path.exists() {
+                    entropy::EntropyConfig::load_file(&path).unwrap_or_default()
+                } else {
+                    entropy::EntropyConfig::default()
+                };
+                if !to_save
+                    .permissions
+                    .allow_commands
+                    .iter()
+                    .any(|p| p == &target)
+                {
+                    to_save.permissions.allow_commands.push(target.clone());
+                }
+                match to_save.save_file(&path) {
+                    Ok(()) => format!("saved to {}", path.display()),
+                    Err(e) => format!("active for session, but couldn't save config: {e:#}"),
+                }
+            }
+            None => "active for session (couldn't resolve config path)".into(),
+        };
+        if self.sessions.answer_checked_with_overrides(
+            &pending.chat,
+            &pending.call,
+            true,
+            Some(target.clone()),
+            None,
+            false,
+        ) {
+            self.push_notice(
+                format!("Always allowing `{target} …` ({persist_note})."),
+                false,
+            );
+        }
+    }
+
+    /// Opens the full untruncated command/diff viewer (`Overlay::Diff`) for the active pending approval (`[v]`).
+    pub fn open_approval_full_view(&mut self) {
+        let Some(pending) = self.pending_approval.as_ref() else {
+            return;
+        };
+        let (title, lines) =
+            super::compute_approval_full_preview(&self.workspace_root, &pending.name, &pending.arguments);
+        self.overlay = Some(super::Overlay::Diff {
+            title,
+            lines,
+            scroll: 0,
+            split_pane: false,
+            return_to: None,
+        });
+    }
+
+    /// Denies the pending tool call and prompts the user to type steering/feedback in the composer (`[f]`).
+    pub fn answer_approval_deny_with_feedback(&mut self) {
+        if self.pending_approval.is_none() {
+            return;
+        }
+        self.answer_approval(false, false);
+        self.push_notice(
+            "Denied tool call — type guidance in the composer and press Enter to steer the model.",
+            false,
+        );
     }
 
     /// Rolls incremental sub-agent token usage and cloud USD cost into the main session totals.

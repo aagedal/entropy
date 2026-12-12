@@ -14,8 +14,8 @@ use crate::context::{self, ContextBudget, TokenCalibrator};
 use crate::hooks::{HookEvent, PreToolHookOutcome, StopHookOutcome};
 use crate::subagent::SubagentMode;
 use crate::tools::{
-    OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large_for_workspace,
-    offload_if_large_for_workspace_async, replay_policy,
+    OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large_for_workspace_async,
+    replay_policy,
 };
 use super::compact::{CompactionCacheContext, run_compaction_summary_with_plan};
 use super::sse::is_truncated_tool_call;
@@ -305,7 +305,12 @@ pub async fn run_turn(
                     if let Some(hooks) = &cfg.hooks
                         && hooks.has_event(HookEvent::PreTool)
                         && let PreToolHookOutcome::Block { reason } = hooks
-                            .run_pre_tool(&item.call.name, call_path.as_deref(), stopped.clone())
+                            .run_pre_tool_with_args(
+                                &item.call.name,
+                                call_path.as_deref(),
+                                Some(&item.call.arguments),
+                                stopped.clone(),
+                            )
                             .await
                     {
                         interrupted_other += 1;
@@ -1569,33 +1574,21 @@ pub async fn run_turn(
                     let results = join_all(futs).await;
                     let mut batch_msgs = Vec::with_capacity(slice.len());
                     for (offset, (call, mut result)) in slice.iter().zip(results).enumerate() {
-                        if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
-                            crate::attachments::append_tool_result_note(
-                                &mut result,
-                                &format!("\n\n{nudge}"),
-                            );
-                            sink.emit(HarnessEvent::Notice {
-                                chat: chat.id.clone(),
-                                text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
-                            });
-                        }
-                        if run_end == total_calls
-                            && offset + 1 == slice.len()
-                            && !*stopped.borrow()
-                            && pending_steers.is_empty()
-                            && let Some((note, notice)) = main_step_budget_note(
-                                step,
-                                effective_max_steps,
-                                &mut soft_step_nudged,
-                                &mut final_step_nudged,
-                            )
-                        {
-                            crate::attachments::append_tool_result_note(&mut result, &note);
-                            sink.emit(HarnessEvent::Notice {
-                                chat: chat.id.clone(),
-                                text: notice,
-                            });
-                        }
+                        attach_tool_result_nudges(
+                            &mut doom_guard,
+                            sink.as_ref(),
+                            &chat.id,
+                            call,
+                            &mut result,
+                            run_end == total_calls
+                                && offset + 1 == slice.len()
+                                && !*stopped.borrow()
+                                && pending_steers.is_empty(),
+                            step,
+                            effective_max_steps,
+                            &mut soft_step_nudged,
+                            &mut final_step_nudged,
+                        );
                         batch_msgs.push(crate::attachments::build_tool_message(&call.id, &result));
                     }
                     append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, batch_msgs)?;
@@ -1694,33 +1687,21 @@ pub async fn run_turn(
                     let results = join_all(futs).await;
                     let mut batch_msgs = Vec::with_capacity(slice.len());
                     for (offset, (call, mut result)) in slice.iter().zip(results).enumerate() {
-                        if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
-                            crate::attachments::append_tool_result_note(
-                                &mut result,
-                                &format!("\n\n{nudge}"),
-                            );
-                            sink.emit(HarnessEvent::Notice {
-                                chat: chat.id.clone(),
-                                text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
-                            });
-                        }
-                        if run_end == total_calls
-                            && offset + 1 == slice.len()
-                            && !*stopped.borrow()
-                            && pending_steers.is_empty()
-                            && let Some((note, notice)) = main_step_budget_note(
-                                step,
-                                effective_max_steps,
-                                &mut soft_step_nudged,
-                                &mut final_step_nudged,
-                            )
-                        {
-                            crate::attachments::append_tool_result_note(&mut result, &note);
-                            sink.emit(HarnessEvent::Notice {
-                                chat: chat.id.clone(),
-                                text: notice,
-                            });
-                        }
+                        attach_tool_result_nudges(
+                            &mut doom_guard,
+                            sink.as_ref(),
+                            &chat.id,
+                            call,
+                            &mut result,
+                            run_end == total_calls
+                                && offset + 1 == slice.len()
+                                && !*stopped.borrow()
+                                && pending_steers.is_empty(),
+                            step,
+                            effective_max_steps,
+                            &mut soft_step_nudged,
+                            &mut final_step_nudged,
+                        );
                         batch_msgs.push(crate::attachments::build_tool_message(&call.id, &result));
                     }
                     append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, batch_msgs)?;
@@ -1771,7 +1752,12 @@ pub async fn run_turn(
             } else if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PreTool)
                 && let PreToolHookOutcome::Block { reason } = hooks
-                    .run_pre_tool(&call.name, call_path.as_deref(), stopped.clone())
+                    .run_pre_tool_with_args(
+                        &call.name,
+                        call_path.as_deref(),
+                        Some(&call.arguments),
+                        stopped.clone(),
+                    )
                     .await
             {
                 sink.emit(HarnessEvent::Notice {
@@ -1827,12 +1813,13 @@ pub async fn run_turn(
                     Ok(()) => {
                         executed = true;
                         let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
-                        offload_if_large_for_workspace(
-                            &raw,
-                            &call.id,
+                        offload_if_large_for_workspace_async(
+                            raw,
+                            call.id.clone(),
                             inline_cap,
-                            Some(cfg.workspace.main()),
+                            Some(cfg.workspace.main().to_path_buf()),
                         )
+                        .await
                     }
                     Err(msg) => msg,
                 }
@@ -1853,12 +1840,13 @@ pub async fn run_turn(
                         let raw = provider
                             .run(&call.name, &call.arguments, stopped.clone(), Some(make_output_cb()))
                             .await;
-                        offload_if_large_for_workspace(
-                            &raw,
-                            &call.id,
+                        offload_if_large_for_workspace_async(
+                            raw,
+                            call.id.clone(),
                             inline_cap,
-                            Some(cfg.workspace.main()),
+                            Some(cfg.workspace.main().to_path_buf()),
                         )
+                        .await
                     }
                     Err(msg) => msg,
                 }
@@ -1955,39 +1943,29 @@ pub async fn run_turn(
                 && let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTool)
                 && let Some(diag) = hooks
-                    .run_post_tool(&call.name, call_path.as_deref(), stopped.clone())
+                    .run_post_tool_with_args(
+                        &call.name,
+                        call_path.as_deref(),
+                        Some(&call.arguments),
+                        stopped.clone(),
+                    )
                     .await
             {
                 crate::attachments::append_tool_result_note(&mut result, &diag);
             }
 
-            if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, &result) {
-                crate::attachments::append_tool_result_note(
-                    &mut result,
-                    &format!("\n\n{nudge}"),
-                );
-                sink.emit(HarnessEvent::Notice {
-                    chat: chat.id.clone(),
-                    text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
-                });
-            }
-
-            if idx + 1 == total_calls
-                && !*stopped.borrow()
-                && pending_steers.is_empty()
-                && let Some((note, notice)) = main_step_budget_note(
-                    step,
-                    effective_max_steps,
-                    &mut soft_step_nudged,
-                    &mut final_step_nudged,
-                )
-            {
-                crate::attachments::append_tool_result_note(&mut result, &note);
-                sink.emit(HarnessEvent::Notice {
-                    chat: chat.id.clone(),
-                    text: notice,
-                });
-            }
+            attach_tool_result_nudges(
+                &mut doom_guard,
+                sink.as_ref(),
+                &chat.id,
+                call,
+                &mut result,
+                idx + 1 == total_calls && !*stopped.borrow() && pending_steers.is_empty(),
+                step,
+                effective_max_steps,
+                &mut soft_step_nudged,
+                &mut final_step_nudged,
+            );
 
             append_and_save(
                 sessions,
@@ -2114,13 +2092,51 @@ pub(super) fn main_step_budget_note(
     None
 }
 
-fn ensure_unique_call_ids_in_chat(chat: &Chat, calls: &mut [ToolCall]) {
+/// Applies doom-loop detection and (on the final tool call of a step) step-budget wrap-up nudges
+/// to a completed tool result, emitting corresponding UI notices.
+#[allow(clippy::too_many_arguments)]
+fn attach_tool_result_nudges(
+    doom_guard: &mut DoomLoopGuard,
+    sink: &dyn EventSink,
+    chat_id: &str,
+    call: &ToolCall,
+    result: &mut String,
+    is_final_call_of_step: bool,
+    step: usize,
+    effective_max_steps: usize,
+    soft_step_nudged: &mut bool,
+    final_step_nudged: &mut bool,
+) {
+    if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, result) {
+        crate::attachments::append_tool_result_note(result, &format!("\n\n{nudge}"));
+        sink.emit(HarnessEvent::Notice {
+            chat: chat_id.to_string(),
+            text: format!("Doom-loop guard nudged model after repeated `{}` calls.", call.name),
+        });
+    }
+    if is_final_call_of_step
+        && let Some((note, notice)) = main_step_budget_note(
+            step,
+            effective_max_steps,
+            soft_step_nudged,
+            final_step_nudged,
+        )
+    {
+        crate::attachments::append_tool_result_note(result, &note);
+        sink.emit(HarnessEvent::Notice {
+            chat: chat_id.to_string(),
+            text: notice,
+        });
+    }
+}
+
+pub(crate) fn ensure_unique_call_ids_in_messages(messages: &[Value], calls: &mut [ToolCall]) {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TURN_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
     let mut existing: HashSet<String> = HashSet::new();
-    for msg in &chat.messages {
+    for msg in messages {
         if let Some(id) = msg["tool_call_id"].as_str().filter(|s| !s.is_empty()) {
             existing.insert(id.to_string());
         }
@@ -2144,6 +2160,10 @@ fn ensure_unique_call_ids_in_chat(chat: &Chat, calls: &mut [ToolCall]) {
             }
         }
     }
+}
+
+fn ensure_unique_call_ids_in_chat(chat: &Chat, calls: &mut [ToolCall]) {
+    ensure_unique_call_ids_in_messages(&chat.messages, calls);
 }
 
 fn build_cut_thought_recovery_prompt(reasoning: &str) -> String {

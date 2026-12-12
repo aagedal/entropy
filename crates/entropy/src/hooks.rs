@@ -142,11 +142,24 @@ impl HookRunner {
         path: Option<&str>,
         cancel: watch::Receiver<bool>,
     ) -> PreToolHookOutcome {
+        self.run_pre_tool_with_args(tool_name, path, None, cancel)
+            .await
+    }
+
+    /// Like [`Self::run_pre_tool`], also exposing raw tool JSON arguments via `ENTROPY_TOOL_ARGS`
+    /// and `{{args}}` so hooks can inspect shell commands or edit parameters.
+    pub async fn run_pre_tool_with_args(
+        &self,
+        tool_name: &str,
+        path: Option<&str>,
+        raw_args: Option<&str>,
+        cancel: watch::Receiver<bool>,
+    ) -> PreToolHookOutcome {
         for hook in &self.hooks {
             if !hook.matches(HookEvent::PreTool, Some(tool_name)) {
                 continue;
             }
-            let cmd = render_hook_command(hook, Some(tool_name), path);
+            let cmd = render_hook_command(hook, Some(tool_name), path, raw_args);
             match self.runner.run(&cmd, hook.timeout(), cancel.clone()).await {
                 Ok(out) if out.exit_summary == "exit code 0" => {}
                 Ok(out) => {
@@ -199,7 +212,7 @@ impl HookRunner {
                         continue;
                     }
                     if let Some(diag) = self
-                        .exec_diagnostic_hook(hook, Some(tool_name), Some(p.as_str()), cancel.clone())
+                        .exec_diagnostic_hook(hook, Some(tool_name), Some(p.as_str()), None, cancel.clone())
                         .await
                     {
                         notes.push(diag);
@@ -208,7 +221,7 @@ impl HookRunner {
             } else {
                 let first = paths.first().map(String::as_str);
                 if let Some(diag) = self
-                    .exec_diagnostic_hook(hook, Some(tool_name), first, cancel.clone())
+                    .exec_diagnostic_hook(hook, Some(tool_name), first, None, cancel.clone())
                     .await
                 {
                     notes.push(diag);
@@ -229,6 +242,19 @@ impl HookRunner {
         path: Option<&str>,
         cancel: watch::Receiver<bool>,
     ) -> Option<String> {
+        self.run_post_tool_with_args(tool_name, path, None, cancel)
+            .await
+    }
+
+    /// Like [`Self::run_post_tool`], also exposing raw tool JSON arguments via `ENTROPY_TOOL_ARGS`
+    /// and `{{args}}`.
+    pub async fn run_post_tool_with_args(
+        &self,
+        tool_name: &str,
+        path: Option<&str>,
+        raw_args: Option<&str>,
+        cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
         let mut notes = Vec::new();
         for hook in &self.hooks {
             if *cancel.borrow() {
@@ -238,7 +264,7 @@ impl HookRunner {
                 continue;
             }
             if let Some(diag) = self
-                .exec_diagnostic_hook(hook, Some(tool_name), path, cancel.clone())
+                .exec_diagnostic_hook(hook, Some(tool_name), path, raw_args, cancel.clone())
                 .await
             {
                 notes.push(diag);
@@ -263,7 +289,7 @@ impl HookRunner {
             if !hook.matches(HookEvent::Stop, None) {
                 continue;
             }
-            let cmd = render_hook_command(hook, None, None);
+            let cmd = render_hook_command(hook, None, None, None);
             match self.runner.run(&cmd, hook.timeout(), cancel.clone()).await {
                 Ok(out) if out.exit_summary == "exit code 0" => {}
                 Ok(out) => {
@@ -303,7 +329,7 @@ impl HookRunner {
                 continue;
             }
             if let Some(diag) = self
-                .exec_diagnostic_hook(hook, None, None, cancel.clone())
+                .exec_diagnostic_hook(hook, None, None, None, cancel.clone())
                 .await
             {
                 notes.push(diag);
@@ -317,9 +343,10 @@ impl HookRunner {
         hook: &HookConfig,
         tool_name: Option<&str>,
         path: Option<&str>,
+        raw_args: Option<&str>,
         cancel: watch::Receiver<bool>,
     ) -> Option<String> {
-        let cmd = render_hook_command(hook, tool_name, path);
+        let cmd = render_hook_command(hook, tool_name, path, raw_args);
         match self.runner.run(&cmd, hook.timeout(), cancel).await {
             Ok(out) if out.exit_summary == "exit code 0" => None,
             Ok(out) => {
@@ -429,17 +456,37 @@ pub fn resolve_post_edit_check_with_trust(
     Some(raw.to_string())
 }
 
-fn render_hook_command(hook: &HookConfig, tool_name: Option<&str>, path: Option<&str>) -> String {
+fn render_hook_command(
+    hook: &HookConfig,
+    tool_name: Option<&str>,
+    path: Option<&str>,
+    raw_args: Option<&str>,
+) -> String {
+    const MAX_HOOK_ARGS_BYTES: usize = 8 * 1024;
     let tool = tool_name.unwrap_or("");
     let path_str = path.unwrap_or("");
-    let body = interpolate_hook_template(&hook.command, tool, path_str);
+    let args_owned: String = raw_args
+        .map(|s| {
+            if s.len() <= MAX_HOOK_ARGS_BYTES {
+                s.to_string()
+            } else {
+                let mut end = MAX_HOOK_ARGS_BYTES;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s[..end].to_string()
+            }
+        })
+        .unwrap_or_default();
+    let body = interpolate_hook_template(&hook.command, tool, path_str, &args_owned);
     #[cfg(unix)]
     {
         format!(
-            "export ENTROPY_HOOK_EVENT={} ENTROPY_TOOL_NAME={} ENTROPY_TOOL_PATH={}; {}",
+            "export ENTROPY_HOOK_EVENT={} ENTROPY_TOOL_NAME={} ENTROPY_TOOL_PATH={} ENTROPY_TOOL_ARGS={}; {}",
             crate::tools::shell_single_quote(hook.event.label()),
             crate::tools::shell_single_quote(tool),
             crate::tools::shell_single_quote(path_str),
+            crate::tools::shell_single_quote(&args_owned),
             body
         )
     }
@@ -455,20 +502,22 @@ fn render_hook_command(hook: &HookConfig, tool_name: Option<&str>, path: Option<
                 .collect()
         };
         format!(
-            "set \"ENTROPY_HOOK_EVENT={}\" & set \"ENTROPY_TOOL_NAME={}\" & set \"ENTROPY_TOOL_PATH={}\" & ({})",
+            "set \"ENTROPY_HOOK_EVENT={}\" & set \"ENTROPY_TOOL_NAME={}\" & set \"ENTROPY_TOOL_PATH={}\" & set \"ENTROPY_TOOL_ARGS={}\" & ({})",
             sanitize_cmd_env(hook.event.label()),
             sanitize_cmd_env(tool),
             sanitize_cmd_env(path_str),
+            sanitize_cmd_env(&args_owned),
             body
         )
     }
 }
 
-/// Single-pass shell-quote-aware `{{tool}}` / `{{path}}` substitution.
-fn interpolate_hook_template(template: &str, tool: &str, path: &str) -> String {
+/// Single-pass shell-quote-aware `{{tool}}` / `{{path}}` / `{{args}}` substitution.
+fn interpolate_hook_template(template: &str, tool: &str, path: &str, args: &str) -> String {
     crate::tools::interpolate_shell_template(template, |key| match key {
         "tool" => Some(tool.to_string()),
         "path" => Some(path.to_string()),
+        "args" => Some(args.to_string()),
         _ => None,
     })
 }
@@ -617,24 +666,24 @@ mod tests {
         #[cfg(not(windows))]
         {
             assert_eq!(
-                interpolate_hook_template("eslint \"{{path}}\"", "edit", evil),
+                interpolate_hook_template("eslint \"{{path}}\"", "edit", evil, ""),
                 "eslint 'a'\\''$(id)`id`\"b'"
             );
             assert_eq!(
-                interpolate_hook_template("echo \"Edited {{path}}\"", "edit", evil),
+                interpolate_hook_template("echo \"Edited {{path}}\"", "edit", evil, ""),
                 "echo \"Edited \"'a'\\''$(id)`id`\"b'\"\""
             );
             assert_eq!(
-                interpolate_hook_template("notify-send 'Changed {{path}}'", "edit", evil),
+                interpolate_hook_template("notify-send 'Changed {{path}}'", "edit", evil, ""),
                 "notify-send 'Changed a'\\''$(id)`id`\"b'"
             );
             assert_eq!(
-                interpolate_hook_template("tool \"--file={{path}}\"", "edit", evil),
+                interpolate_hook_template("tool \"--file={{path}}\"", "edit", evil, ""),
                 "tool \"--file=\"'a'\\''$(id)`id`\"b'\"\""
             );
             // Second-order substitution must not re-scan substituted values for `{{tool}}`.
             assert_eq!(
-                interpolate_hook_template("echo {{path}}", "edit", "{{tool}}"),
+                interpolate_hook_template("echo {{path}}", "edit", "{{tool}}", ""),
                 "echo '{{tool}}'"
             );
         }
@@ -648,7 +697,7 @@ mod tests {
                 ("printf '%s' 'Changed {{path}}'", format!("Changed {evil}")),
                 ("printf '%s' \"--file={{path}}\"", format!("--file={evil}")),
             ] {
-                let cmd = interpolate_hook_template(tmpl, "edit", evil);
+                let cmd = interpolate_hook_template(tmpl, "edit", evil, "");
                 let out = std::process::Command::new("/bin/sh")
                     .args(["-c", &cmd])
                     .output()

@@ -26,6 +26,8 @@ fn fake_manager(count: usize) -> McpManager {
             remote_name: format!("tool_{i}"),
             description: format!("Performs action #{i} on docs"),
             input_schema: json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+            read_only_hint: None,
+            destructive_hint: None,
         })
         .collect();
     McpManager {
@@ -631,6 +633,8 @@ fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
             remote_name: "big".into(),
             description: huge_desc.clone(),
             input_schema: huge_schema,
+            read_only_hint: None,
+            destructive_hint: None,
         }],
         resources: (0..40)
             .map(|i| McpResourceInfo {

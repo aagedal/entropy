@@ -92,7 +92,14 @@ pub fn build_responses_request_with_options(
                 });
             }
         }
-        ReasoningEffort::Off => {}
+        ReasoningEffort::Off => {
+            // GPT-5 models accept `reasoning.effort = "none"` to disable thinking; o1/o3/o4 reject it.
+            let lower = model.to_ascii_lowercase();
+            let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+            if base.starts_with("gpt-5") {
+                body["reasoning"] = json!({ "effort": "none" });
+            }
+        }
     }
     let resp_tools: Vec<Value> = tools
         .iter()

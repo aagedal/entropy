@@ -726,12 +726,41 @@ const MAX_PERSISTENT_ENV_VALUE_BYTES: usize = 4_096;
 const MAX_PERSISTENT_STATE_FILE_BYTES: u64 = 256 << 10;
 
 #[cfg(unix)]
-struct StateFileGuard(PathBuf);
+type StateAbsorbContext = (PathBuf, bool, Option<PathBuf>, Arc<Mutex<PersistentShellState>>);
+
+#[cfg(unix)]
+struct StateFileGuard {
+    path: PathBuf,
+    absorb: Option<StateAbsorbContext>,
+}
+
+#[cfg(unix)]
+impl StateFileGuard {
+    fn new(
+        path: PathBuf,
+        root_cwd: PathBuf,
+        sandboxed: bool,
+        writable_temp: Option<PathBuf>,
+        state: Arc<Mutex<PersistentShellState>>,
+    ) -> Self {
+        Self {
+            path,
+            absorb: Some((root_cwd, sandboxed, writable_temp, state)),
+        }
+    }
+
+    fn absorb_now(&mut self) {
+        if let Some((root_cwd, sandboxed, writable_temp, state)) = self.absorb.take() {
+            absorb_state_file_into(&self.path, &root_cwd, sandboxed, writable_temp.as_deref(), &state);
+        }
+    }
+}
 
 #[cfg(unix)]
 impl Drop for StateFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        self.absorb_now();
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -855,7 +884,13 @@ impl PersistentShellRunner {
             .mode(0o600)
             .open(&path)
             .ok()?;
-        Some(StateFileGuard(path))
+        Some(StateFileGuard::new(
+            path,
+            self.root_cwd.clone(),
+            self.inner.is_sandboxed(),
+            self.inner.writable_temp_dir(),
+            Arc::clone(&self.state),
+        ))
     }
 
     #[cfg(unix)]
@@ -900,8 +935,16 @@ impl PersistentShellRunner {
         script
     }
 
-    #[cfg(unix)]
-    fn absorb_state_file(&self, state_file: &Path) {
+}
+
+#[cfg(unix)]
+fn absorb_state_file_into(
+    state_file: &Path,
+    root_cwd: &Path,
+    sandboxed: bool,
+    writable_temp: Option<&Path>,
+    state: &Arc<Mutex<PersistentShellState>>,
+) {
         use std::io::Read as _;
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
@@ -943,12 +986,9 @@ impl PersistentShellRunner {
             if candidate.is_dir()
                 && let Ok(canon) = std::fs::canonicalize(&candidate)
             {
-                let allowed = !self.inner.is_sandboxed()
-                    || canon.starts_with(&self.root_cwd)
-                    || self
-                        .inner
-                        .writable_temp_dir()
-                        .is_some_and(|t| canon.starts_with(&t));
+                let allowed = !sandboxed
+                    || canon.starts_with(root_cwd)
+                    || writable_temp.is_some_and(|t| canon.starts_with(t));
                 if allowed {
                     new_cwd = Some(canon);
                 }
@@ -995,7 +1035,7 @@ impl PersistentShellRunner {
             }
         }
 
-        if let Ok(mut g) = self.state.lock() {
+        if let Ok(mut g) = state.lock() {
             if let Some(dir) = new_cwd {
                 g.cwd = dir;
             }
@@ -1003,7 +1043,6 @@ impl PersistentShellRunner {
                 g.env = observed_env;
             }
         }
-    }
 }
 
 #[cfg(unix)]
@@ -1023,6 +1062,14 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
     }
     if val.contains('\0') || val.contains('\n') || val.contains('\r') {
         return false;
+    }
+    // Explicitly allow common harmless developer runtime/logging env vars while keeping loader,
+    // compiler-override, credential, and PATH hijacking variables blocked below.
+    if matches!(
+        key,
+        "RUST_LOG" | "RUST_BACKTRACE" | "NODE_ENV" | "VIRTUAL_ENV" | "PYTHONUNBUFFERED"
+    ) {
+        return true;
     }
     if key.starts_with("LD_")
         || key.starts_with("DYLD_")
@@ -1188,13 +1235,14 @@ impl CommandRunner for PersistentShellRunner {
                         .await
                 });
             };
-            let wrapped = self.wrap_command(command, &guard.0);
+            let wrapped = self.wrap_command(command, &guard.path);
             Box::pin(async move {
+                let mut guard = guard;
                 let res = self
                     .inner
                     .run_streaming(&wrapped, timeout, cancel, on_output)
                     .await;
-                self.absorb_state_file(&guard.0);
+                guard.absorb_now();
                 drop(guard);
                 res
             })
@@ -1245,8 +1293,7 @@ impl CommandRunner for PersistentShellRunner {
                     }
                 });
             };
-            let wrapped = self.wrap_command(command, &guard.0);
-            let state_path = guard.0.clone();
+            let wrapped = self.wrap_command(command, &guard.path);
             let cmd_res = self.inner.build_command(&wrapped);
             let cmd_label = command.to_string();
             Box::pin(async move {
@@ -1265,19 +1312,20 @@ impl CommandRunner for PersistentShellRunner {
                             &mut cleanup_guard,
                         )
                         .await;
-                        if cleanup_guard.is_some() {
-                            self.absorb_state_file(&state_path);
-                            drop(cleanup_guard);
-                        }
+                        // Dropping `cleanup_guard` absorbs the state file when finished in the
+                        // foreground; if moved to a background job, its `Drop` absorbs state once
+                        // the background process exits.
+                        drop(cleanup_guard);
                         res
                     }
                     Err(_) => {
+                        let mut guard = guard;
                         let res = self
                             .inner
                             .run_streaming(&wrapped, timeout, cancel, on_output)
                             .await
                             .map(ForegroundOutcome::Completed);
-                        self.absorb_state_file(&state_path);
+                        guard.absorb_now();
                         drop(guard);
                         res
                     }
@@ -1606,7 +1654,11 @@ impl BackgroundProcessManager {
             } else {
                 0
             };
-            String::from_utf8_lossy(&new_bytes[start..]).trim_end().to_string()
+            super::compact_command_output(
+                &String::from_utf8_lossy(&new_bytes[start..]),
+            )
+            .trim_end()
+            .to_string()
         } else {
             let skip = g.output.len().saturating_sub(4_000);
             let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
@@ -1615,7 +1667,9 @@ impl BackgroundProcessManager {
             } else {
                 0
             };
-            String::from_utf8_lossy(&tail[start..]).trim_end().to_string()
+            super::compact_command_output(&String::from_utf8_lossy(&tail[start..]))
+                .trim_end()
+                .to_string()
         };
 
         if text.is_empty() {
@@ -1627,32 +1681,95 @@ impl BackgroundProcessManager {
         }
     }
 
-    /// Terminates background process `id` (and its process group) and returns its trailing output.
+    /// Waits up to `timeout` for background process `id` to finish (or until cancelled) and returns
+    /// its status + compacted output, avoiding repeated polling loops.
+    pub async fn wait(
+        &self,
+        id: &str,
+        timeout: Duration,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<String, String> {
+        let state = {
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(id)
+                .map(|e| e.state.clone())
+                .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .exit_summary
+                .is_some()
+            {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let step = (deadline - now).min(Duration::from_millis(120));
+            tokio::select! {
+                _ = tokio::time::sleep(step) => {}
+                _ = wait_cancelled(&mut cancel) => break,
+            }
+        }
+        self.output(id)
+    }
+
+    /// Terminates background process `id` (sending `SIGTERM` briefly before `SIGKILL` on Unix) and
+    /// returns its trailing compacted output.
     pub async fn stop(&self, id: &str) -> Result<String, String> {
         let (state, kill_tx, pid) = {
             let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard
                 .get(id)
                 .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?;
-            let mut st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            let pid = if st.exit_summary.is_none() {
-                st.pid.take()
-            } else {
-                None
-            };
-            // On Unix, signal the process group WHILE holding `st` so the reaper task cannot
-            // call `try_wait()` and release the PID before `kill(-pgid, SIGKILL)` runs.
+            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            let pid = if st.exit_summary.is_none() { st.pid } else { None };
             #[cfg(unix)]
-            kill_process_group(pid);
+            terminate_process_group(pid);
             drop(st);
             (entry.state.clone(), entry.kill_tx.clone(), pid)
         };
 
-        #[cfg(not(unix))]
-        kill_process_group(pid);
+        // Give the process group a short grace window to handle SIGTERM cleanly before SIGKILL.
+        #[cfg(unix)]
+        if pid.is_some() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+            while tokio::time::Instant::now() < deadline {
+                if state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .exit_summary
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            let remaining_pid = if st.exit_summary.is_none() {
+                st.pid.take()
+            } else {
+                None
+            };
+            #[cfg(unix)]
+            kill_process_group(remaining_pid);
+            #[cfg(not(unix))]
+            {
+                let _ = remaining_pid;
+                kill_process_group(pid);
+            }
+        }
         let _ = pid;
         let _ = kill_tx.send(true);
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
 
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         if g.exit_summary.is_none() {
@@ -1666,7 +1783,9 @@ impl BackgroundProcessManager {
         } else {
             0
         };
-        let text = String::from_utf8_lossy(&tail[start..]).trim_end().to_string();
+        let text = super::compact_command_output(&String::from_utf8_lossy(&tail[start..]))
+            .trim_end()
+            .to_string();
         if text.is_empty() {
             Ok(format!("Stopped `{id}` ({summary})."))
         } else {
@@ -1723,6 +1842,18 @@ impl BackgroundProcessManager {
 impl Drop for BackgroundProcessManager {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+#[cfg(unix)]
+fn terminate_process_group(pid: Option<u32>) {
+    if let Some(pid) = pid
+        && let Ok(raw) = i32::try_from(pid)
+        && raw > 0
+    {
+        unsafe {
+            libc::kill(-raw, libc::SIGTERM);
+        }
     }
 }
 
@@ -1791,6 +1922,64 @@ pub async fn run_process(
     run_process_streaming(std_command, timeout, cancel, None).await
 }
 
+/// Bounded head+tail byte accumulator shared by foreground and auto-backgrounding process runners.
+#[derive(Default)]
+struct HeadTailBuffer {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: usize,
+}
+
+impl HeadTailBuffer {
+    fn push(&mut self, bytes: &[u8], on_output: &Option<OutputCallback>) {
+        self.total += bytes.len();
+        if let Some(cb) = on_output {
+            cb(&String::from_utf8_lossy(bytes));
+        }
+        let head_rem = OUTPUT_HEAD.saturating_sub(self.head.len());
+        if head_rem > 0 {
+            let take = head_rem.min(bytes.len());
+            self.head.extend_from_slice(&bytes[..take]);
+            if take < bytes.len() {
+                push_ring_bytes(&mut self.tail, &bytes[take..], OUTPUT_TAIL);
+            }
+        } else {
+            push_ring_bytes(&mut self.tail, bytes, OUTPUT_TAIL);
+        }
+    }
+
+    fn seed_bytes(&self) -> Vec<u8> {
+        if self.tail.is_empty() {
+            self.head.clone()
+        } else if self.total == self.head.len() + self.tail.len() {
+            let mut combined = Vec::with_capacity(self.total);
+            combined.extend_from_slice(&self.head);
+            combined.extend(self.tail.iter().copied());
+            combined
+        } else {
+            self.tail.iter().copied().collect()
+        }
+    }
+
+    fn format_output(self) -> String {
+        format_head_tail_output(self.head, self.tail, self.total)
+    }
+
+    fn format_timeout_err(self, timeout: Duration) -> String {
+        let partial = self.format_output();
+        let trimmed = partial.trim();
+        if trimmed.is_empty() {
+            format!("the command was stopped after {} s", timeout.as_secs())
+        } else {
+            format!(
+                "the command was stopped after {} s\n\nPartial output before timeout:\n{}",
+                timeout.as_secs(),
+                clip(trimmed, 3_000)
+            )
+        }
+    }
+}
+
 /// Like [`run_process`], additionally streaming decoded stdout/stderr chunks to `on_output` live.
 pub async fn run_process_streaming(
     mut std_command: std::process::Command,
@@ -1823,9 +2012,7 @@ pub async fn run_process_streaming(
             kill_process_group(self.0);
         }
     }
-    let mut head = Vec::new();
-    let mut tail = VecDeque::new();
-    let mut total = 0usize;
+    let mut capture = HeadTailBuffer::default();
     let mut out_buf = vec![0u8; 8192];
     let mut err_buf = vec![0u8; 8192];
     let (mut out_done, mut err_done) = (false, false);
@@ -1836,65 +2023,19 @@ pub async fn run_process_streaming(
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
-    let format_timeout_err = |head: Vec<u8>, tail: VecDeque<u8>, total: usize| -> String {
-        let partial = format_head_tail_output(head, tail, total);
-        let trimmed = partial.trim();
-        if trimmed.is_empty() {
-            format!("the command was stopped after {} s", timeout.as_secs())
-        } else {
-            format!(
-                "the command was stopped after {} s\n\nPartial output before timeout:\n{}",
-                timeout.as_secs(),
-                clip(trimmed, 3_000)
-            )
-        }
-    };
-
     while !(out_done && err_done) {
         tokio::select! {
             res = stdout.read(&mut out_buf), if !out_done => match res {
                 Ok(0) | Err(_) => out_done = true,
-                Ok(n) => {
-                    let bytes = &out_buf[..n];
-                    total += bytes.len();
-                    if let Some(cb) = &on_output {
-                        cb(&String::from_utf8_lossy(bytes));
-                    }
-                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                    if head_rem > 0 {
-                        let take = head_rem.min(bytes.len());
-                        head.extend_from_slice(&bytes[..take]);
-                        if take < bytes.len() {
-                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                        }
-                    } else {
-                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                    }
-                }
+                Ok(n) => capture.push(&out_buf[..n], &on_output),
             },
             res = stderr.read(&mut err_buf), if !err_done => match res {
                 Ok(0) | Err(_) => err_done = true,
-                Ok(n) => {
-                    let bytes = &err_buf[..n];
-                    total += bytes.len();
-                    if let Some(cb) = &on_output {
-                        cb(&String::from_utf8_lossy(bytes));
-                    }
-                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                    if head_rem > 0 {
-                        let take = head_rem.min(bytes.len());
-                        head.extend_from_slice(&bytes[..take]);
-                        if take < bytes.len() {
-                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                        }
-                    } else {
-                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                    }
-                }
+                Ok(n) => capture.push(&err_buf[..n], &on_output),
             },
             _ = &mut deadline => {
                 kill_process_group(group_guard.0.take());
-                return Err(format_timeout_err(head, tail, total));
+                return Err(capture.format_timeout_err(timeout));
             }
             _ = wait_cancelled(&mut cancel) => {
                 kill_process_group(group_guard.0.take());
@@ -1910,7 +2051,7 @@ pub async fn run_process_streaming(
         }
         _ = &mut deadline => {
             kill_process_group(group_guard.0.take());
-            return Err(format_timeout_err(head, tail, total));
+            return Err(capture.format_timeout_err(timeout));
         }
         _ = wait_cancelled(&mut cancel) => {
             kill_process_group(group_guard.0.take());
@@ -1918,7 +2059,7 @@ pub async fn run_process_streaming(
         }
     };
 
-    let output = format_head_tail_output(head, tail, total);
+    let output = capture.format_output();
     let exit_summary = match status {
         Ok(status) => status
             .code()
@@ -1970,9 +2111,7 @@ async fn run_process_or_background(
         }
     }
 
-    let mut head = Vec::new();
-    let mut tail = VecDeque::new();
-    let mut total = 0usize;
+    let mut capture = HeadTailBuffer::default();
     let mut out_buf = vec![0u8; 8192];
     let mut err_buf = vec![0u8; 8192];
     let (mut out_done, mut err_done) = (false, false);
@@ -1987,33 +2126,6 @@ async fn run_process_or_background(
     let mut idle_armed = !idle_timeout.is_zero() && idle_timeout < timeout;
     let mut reaped_status: Option<std::process::ExitStatus> = None;
 
-    let format_timeout_err = |head: Vec<u8>, tail: VecDeque<u8>, total: usize| -> String {
-        let partial = format_head_tail_output(head, tail, total);
-        let trimmed = partial.trim();
-        if trimmed.is_empty() {
-            format!("the command was stopped after {} s", timeout.as_secs())
-        } else {
-            format!(
-                "the command was stopped after {} s\n\nPartial output before timeout:\n{}",
-                timeout.as_secs(),
-                clip(trimmed, 3_000)
-            )
-        }
-    };
-
-    let build_bg_seed_bytes = |head: &[u8], tail: &VecDeque<u8>, total: usize| -> Vec<u8> {
-        if tail.is_empty() {
-            head.to_vec()
-        } else if total == head.len() + tail.len() {
-            let mut combined = Vec::with_capacity(total);
-            combined.extend_from_slice(head);
-            combined.extend(tail.iter().copied());
-            combined
-        } else {
-            tail.iter().copied().collect()
-        }
-    };
-
     while !(out_done && err_done) {
         tokio::select! {
             res = stdout.read(&mut out_buf), if !out_done => match res {
@@ -2022,21 +2134,7 @@ async fn run_process_or_background(
                     if idle_armed {
                         idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }
-                    let bytes = &out_buf[..n];
-                    total += bytes.len();
-                    if let Some(cb) = &on_output {
-                        cb(&String::from_utf8_lossy(bytes));
-                    }
-                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                    if head_rem > 0 {
-                        let take = head_rem.min(bytes.len());
-                        head.extend_from_slice(&bytes[..take]);
-                        if take < bytes.len() {
-                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                        }
-                    } else {
-                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                    }
+                    capture.push(&out_buf[..n], &on_output);
                 }
             },
             res = stderr.read(&mut err_buf), if !err_done => match res {
@@ -2045,21 +2143,7 @@ async fn run_process_or_background(
                     if idle_armed {
                         idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }
-                    let bytes = &err_buf[..n];
-                    total += bytes.len();
-                    if let Some(cb) = &on_output {
-                        cb(&String::from_utf8_lossy(bytes));
-                    }
-                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                    if head_rem > 0 {
-                        let take = head_rem.min(bytes.len());
-                        head.extend_from_slice(&bytes[..take]);
-                        if take < bytes.len() {
-                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                        }
-                    } else {
-                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                    }
+                    capture.push(&err_buf[..n], &on_output);
                 }
             },
             _ = &mut idle_deadline, if idle_armed => {
@@ -2074,43 +2158,11 @@ async fn run_process_or_background(
                         tokio::select! {
                             res = stdout.read(&mut out_buf), if !out_done => match res {
                                 Ok(0) | Err(_) => out_done = true,
-                                Ok(n) => {
-                                    let bytes = &out_buf[..n];
-                                    total += bytes.len();
-                                    if let Some(cb) = &on_output {
-                                        cb(&String::from_utf8_lossy(bytes));
-                                    }
-                                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                                    if head_rem > 0 {
-                                        let take = head_rem.min(bytes.len());
-                                        head.extend_from_slice(&bytes[..take]);
-                                        if take < bytes.len() {
-                                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                                        }
-                                    } else {
-                                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                                    }
-                                }
+                                Ok(n) => capture.push(&out_buf[..n], &on_output),
                             },
                             res = stderr.read(&mut err_buf), if !err_done => match res {
                                 Ok(0) | Err(_) => err_done = true,
-                                Ok(n) => {
-                                    let bytes = &err_buf[..n];
-                                    total += bytes.len();
-                                    if let Some(cb) = &on_output {
-                                        cb(&String::from_utf8_lossy(bytes));
-                                    }
-                                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                                    if head_rem > 0 {
-                                        let take = head_rem.min(bytes.len());
-                                        head.extend_from_slice(&bytes[..take]);
-                                        if take < bytes.len() {
-                                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                                        }
-                                    } else {
-                                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                                    }
-                                }
+                                Ok(n) => capture.push(&err_buf[..n], &on_output),
                             },
                             _ = &mut drain_deadline => break,
                         }
@@ -2124,8 +2176,9 @@ async fn run_process_or_background(
                     break;
                 }
                 if bg_manager.prepare_slot().is_ok() {
-                    let seed = build_bg_seed_bytes(&head, &tail, total);
-                    let partial_output = format_head_tail_output(head, tail, total);
+                    let seed = capture.seed_bytes();
+                    let total = capture.total;
+                    let partial_output = capture.format_output();
                     // Disarm `group_guard` before transferring ownership of `child`.
                     group_guard.0 = None;
                     let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
@@ -2153,7 +2206,7 @@ async fn run_process_or_background(
             },
             _ = &mut deadline => {
                 kill_process_group(group_guard.0.take());
-                return Err(format_timeout_err(head, tail, total));
+                return Err(capture.format_timeout_err(timeout));
             }
             _ = wait_cancelled(&mut cancel) => {
                 kill_process_group(group_guard.0.take());
@@ -2175,8 +2228,9 @@ async fn run_process_or_background(
                     group_guard.0 = None;
                     Ok(status)
                 } else if bg_manager.prepare_slot().is_ok() {
-                    let seed = build_bg_seed_bytes(&head, &tail, total);
-                    let partial_output = format_head_tail_output(head, tail, total);
+                    let seed = capture.seed_bytes();
+                    let total = capture.total;
+                    let partial_output = capture.format_output();
                     group_guard.0 = None;
                     let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
                         command_label,
@@ -2205,7 +2259,7 @@ async fn run_process_or_background(
                         }
                         _ = &mut deadline => {
                             kill_process_group(group_guard.0.take());
-                            return Err(format_timeout_err(head, tail, total));
+                            return Err(capture.format_timeout_err(timeout));
                         }
                         _ = wait_cancelled(&mut cancel) => {
                             kill_process_group(group_guard.0.take());
@@ -2216,7 +2270,7 @@ async fn run_process_or_background(
             }
             _ = &mut deadline => {
                 kill_process_group(group_guard.0.take());
-                return Err(format_timeout_err(head, tail, total));
+                return Err(capture.format_timeout_err(timeout));
             }
             _ = wait_cancelled(&mut cancel) => {
                 kill_process_group(group_guard.0.take());
@@ -2225,7 +2279,7 @@ async fn run_process_or_background(
         }
     };
 
-    let output = format_head_tail_output(head, tail, total);
+    let output = capture.format_output();
     let exit_summary = match status {
         Ok(status) => status
             .code()

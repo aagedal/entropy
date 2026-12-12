@@ -17,6 +17,8 @@ pub const PROJECT_MEMORY_FILE: &str = ".entropy/MEMORY.md";
 /// Hard character cap for `.entropy/MEMORY.md` injected into the system prompt (~750 tokens)
 /// so persistent project memory stays crisp on 16k–64k local context windows.
 pub const MAX_MEMORY_CHARS: usize = 3_000;
+/// Hard character cap for global user memory (`~/.config/entropy/MEMORY.md`, 0 tokens when absent).
+pub const MAX_GLOBAL_MEMORY_CHARS: usize = 1_500;
 /// Files a project can leave instructions for agents in; first found wins.
 const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 /// Optional full-prompt override locations (first found replaces default base prompt).
@@ -79,15 +81,12 @@ fn find_enclosing_git_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Lazily discovers any `AGENTS.md` / `CLAUDE.md` files in subdirectories strictly between
-/// `workspace_root` (excluded, since root instructions are already in the system prompt) and
-/// `target_path` (inclusive), recording visited directories in `loaded_dirs` so each directory is
-/// inspected at most once per session.
-pub fn load_subdirectory_instructions(
+/// Computes the canonicalized top-down directory chain strictly between `workspace_root`
+/// (excluded) and `target_path` (inclusive).
+pub(crate) fn collect_subdirectory_instruction_chain(
     workspace_root: &Path,
     target_path: &Path,
-    loaded_dirs: &mut std::collections::HashSet<PathBuf>,
-) -> Option<String> {
+) -> Option<(PathBuf, PathBuf, Vec<PathBuf>)> {
     let canon_root = std::fs::canonicalize(workspace_root).ok()?;
     let canon_target = std::fs::canonicalize(target_path).ok()?;
     if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
@@ -113,13 +112,21 @@ pub fn load_subdirectory_instructions(
         }
     }
     chain.reverse();
+    Some((canon_root, canon_target, chain))
+}
 
+/// Reads instruction files (`AGENTS.md` / `CLAUDE.md` / ...) in `dirs` without holding any lock.
+pub(crate) fn read_subdirectory_instructions_in_dirs(
+    canon_root: &Path,
+    canon_target: &Path,
+    dirs: &[PathBuf],
+) -> Option<String> {
+    if dirs.is_empty() {
+        return None;
+    }
     let mut sections = Vec::new();
     let mut seen_files = std::collections::HashSet::new();
-    for dir in chain {
-        if !loaded_dirs.insert(dir.clone()) {
-            continue;
-        }
+    for dir in dirs {
         for name in INSTRUCTION_FILES {
             let candidate = dir.join(name);
             let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
@@ -127,7 +134,7 @@ pub fn load_subdirectory_instructions(
             };
             // Keep each subdirectory's instruction file contained within that directory so a
             // symlink cannot escape upward/sideways (or duplicate the workspace root `AGENTS.md`).
-            if !canon_cand.starts_with(&dir) {
+            if !canon_cand.starts_with(dir) {
                 continue;
             }
             if !std::fs::metadata(&canon_cand).is_ok_and(|m| m.is_file()) {
@@ -141,11 +148,11 @@ pub fn load_subdirectory_instructions(
             if !seen_files.insert(canon_cand.clone()) {
                 break;
             }
-            if let Some(raw) = read_contained_file(&dir, &canon_cand) {
+            if let Some(raw) = read_contained_file(dir, &canon_cand) {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
                     let rel = canon_cand
-                        .strip_prefix(&canon_root)
+                        .strip_prefix(canon_root)
                         .unwrap_or(&canon_cand)
                         .to_string_lossy()
                         .replace('\\', "/");
@@ -163,6 +170,24 @@ pub fn load_subdirectory_instructions(
     } else {
         Some(format!("\n\n{}", sections.join("\n\n")))
     }
+}
+
+/// Lazily discovers any `AGENTS.md` / `CLAUDE.md` files in subdirectories strictly between
+/// `workspace_root` (excluded, since root instructions are already in the system prompt) and
+/// `target_path` (inclusive), recording visited directories in `loaded_dirs` so each directory is
+/// inspected at most once per session.
+pub fn load_subdirectory_instructions(
+    workspace_root: &Path,
+    target_path: &Path,
+    loaded_dirs: &mut std::collections::HashSet<PathBuf>,
+) -> Option<String> {
+    let (canon_root, canon_target, chain) =
+        collect_subdirectory_instruction_chain(workspace_root, target_path)?;
+    let unseen: Vec<PathBuf> = chain
+        .into_iter()
+        .filter(|dir| loaded_dirs.insert(dir.clone()))
+        .collect();
+    read_subdirectory_instructions_in_dirs(&canon_root, &canon_target, &unseen)
 }
 
 /// Verifies `.entropy` and `.entropy/MEMORY.md` are not symlinks escaping `workspace_root` before
@@ -196,6 +221,24 @@ fn validate_memory_write_path(workspace_root: &Path) -> anyhow::Result<PathBuf> 
 /// Returns the canonical path to a project's `.entropy/MEMORY.md` file.
 pub fn project_memory_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(PROJECT_MEMORY_FILE)
+}
+
+/// Returns the path to global user memory (`~/.config/entropy/MEMORY.md`).
+pub fn global_memory_path() -> Option<PathBuf> {
+    directories::BaseDirs::new()
+        .map(|b| b.home_dir().join(".config").join("entropy").join("MEMORY.md"))
+}
+
+/// Loads and caps global user memory (`~/.config/entropy/MEMORY.md`) when present (`None` adds 0 tokens).
+pub fn load_global_memory() -> Option<String> {
+    let path = global_memory_path()?;
+    let parent = path.parent()?;
+    let raw = read_contained_file(parent, &path)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(clip(trimmed, MAX_GLOBAL_MEMORY_CHARS))
 }
 
 /// Loads and caps `.entropy/MEMORY.md` when present and non-empty (`None` adds 0 tokens).
@@ -703,6 +746,11 @@ fn append_project_instructions(main: &Path, prompt: &mut String) {
 }
 
 fn append_project_memory_section(main: &Path, prompt: &mut String) {
+    if let Some(global_mem) = load_global_memory() {
+        prompt.push_str(&format!(
+            "\nUser memory (~/.config/entropy/MEMORY.md):\n\n{global_mem}\n"
+        ));
+    }
     if let Some(memory) = load_project_memory(main) {
         prompt.push_str(&format!(
             "\nProject memory ({PROJECT_MEMORY_FILE}):\n\n{memory}\n"

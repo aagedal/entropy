@@ -62,6 +62,12 @@ pub struct McpToolInfo {
     pub remote_name: String,
     pub description: String,
     pub input_schema: Value,
+    /// Optional MCP `annotations.readOnlyHint` (when `true` and not destructive, treated as read-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_hint: Option<bool>,
+    /// Optional MCP `annotations.destructiveHint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructive_hint: Option<bool>,
 }
 
 /// Metadata for a single discovered MCP resource (`resources/list`).
@@ -1447,12 +1453,21 @@ impl McpTransportClient {
                     obj.entry("type").or_insert_with(|| json!("object"));
                     obj.entry("properties").or_insert_with(|| json!({}));
                 }
+                let annotations = item.get("annotations");
+                let read_only_hint = annotations
+                    .and_then(|a| a.get("readOnlyHint"))
+                    .and_then(Value::as_bool);
+                let destructive_hint = annotations
+                    .and_then(|a| a.get("destructiveHint"))
+                    .and_then(Value::as_bool);
                 out.push(McpToolInfo {
                     qualified_name: qualify_tool_name(server_name, remote_name),
                     server: server_name.to_string(),
                     remote_name: remote_name.to_string(),
                     description,
                     input_schema,
+                    read_only_hint,
+                    destructive_hint,
                 });
             }
             cursor = res
@@ -1724,6 +1739,8 @@ impl McpToolCache {
                     remote_name: t.remote_name.clone(),
                     description: t.description.clone(),
                     input_schema: t.input_schema.clone(),
+                    read_only_hint: t.read_only_hint,
+                    destructive_hint: t.destructive_hint,
                 })
                 .collect(),
         )
@@ -2377,6 +2394,12 @@ impl ToolProvider for McpManager {
             return false;
         }
         if matches!(name, "mcp_resource" | "mcp_prompt") {
+            return policy == ApprovalPolicy::Everything;
+        }
+        if let Some(info) = self.tools.iter().find(|t| t.qualified_name == name)
+            && info.read_only_hint == Some(true)
+            && info.destructive_hint != Some(true)
+        {
             return policy == ApprovalPolicy::Everything;
         }
         policy != ApprovalPolicy::Never

@@ -92,6 +92,11 @@ pub fn is_indentation_sensitive_path(display_path: &str) -> bool {
                 | "sass"
                 | "coffee"
                 | "haml"
+                | "slim"
+                | "styl"
+                | "gd"
+                | "fs"
+                | "fsx"
                 | "mk"
         )
     )
@@ -275,8 +280,7 @@ fn replace_one(
     // newlines to CRLF so the edit doesn't silently turn a CRLF file into mixed-EOL.
     let pure_crlf_single_to_multiline = !old.contains('\n')
         && !old.contains('\r')
-        && crlf_lines > 0
-        && lf_only_lines == 0
+        && file_uses_crlf
         && new.contains('\n')
         && !new.contains("\r\n");
     let exact_new: std::borrow::Cow<'_, str> = if pure_crlf_single_to_multiline {
@@ -677,24 +681,34 @@ fn apply_indented_spans(
     out
 }
 
+/// Order-sensitive LCS token similarity (`2 * lcs / (|a| + |b|)`) so transposed expressions
+/// such as `return a - b;` vs `return b - a;` cannot score 1.0 and trigger a silent mis-edit.
 fn token_similarity(a: &str, b: &str) -> f32 {
     if a == b {
         return 1.0;
     }
     let a_toks: Vec<&str> = a.split_whitespace().collect();
-    let mut b_toks: Vec<&str> = b.split_whitespace().collect();
+    let b_toks: Vec<&str> = b.split_whitespace().collect();
     if a_toks.is_empty() || b_toks.is_empty() {
         return 0.0;
     }
-    let total = a_toks.len() + b_toks.len();
-    let mut common = 0usize;
-    for tok in &a_toks {
-        if let Some(pos) = b_toks.iter().position(|t| t == tok) {
-            b_toks.swap_remove(pos);
-            common += 1;
+    let m = a_toks.len();
+    let n = b_toks.len();
+    let mut prev = vec![0usize; n + 1];
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        for j in 1..=n {
+            curr[j] = if a_toks[i - 1] == b_toks[j - 1] {
+                prev[j - 1] + 1
+            } else {
+                prev[j].max(curr[j - 1])
+            };
         }
+        std::mem::swap(&mut prev, &mut curr);
+        curr.fill(0);
     }
-    (2.0 * common as f32) / total as f32
+    let lcs = prev[n];
+    (2.0 * lcs as f32) / (m + n) as f32
 }
 
 fn token_similarity_slices(a_toks: &[&str], b_toks: &[&str], used: &mut Vec<bool>) -> f32 {

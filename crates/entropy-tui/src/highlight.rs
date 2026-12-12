@@ -1,25 +1,25 @@
 //! Zero-dependency lightweight syntax highlighter for fenced code blocks in the TUI.
 
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
-const CODE_BG: Color = Color::Rgb(17, 20, 26);
-const CODE_PLAIN: Color = Color::Rgb(218, 224, 234);
-const CODE_KW: Color = Color::Rgb(198, 134, 245);      // Soft violet for keywords
-const CODE_TYPE: Color = Color::Rgb(110, 206, 214);    // Cyan for types/builtins
-const CODE_STR: Color = Color::Rgb(146, 214, 152);     // Soft green for strings
-const CODE_NUM: Color = Color::Rgb(242, 184, 114);     // Amber for numbers/booleans
-const CODE_COMMENT: Color = Color::Rgb(110, 120, 136); // Dim slate for comments
-const CODE_MACRO: Color = Color::Rgb(122, 178, 255);   // Sky blue for macros/keys/attrs
-const CODE_DEL: Color = Color::Rgb(240, 113, 103);     // Red for diff -
+use crate::ui::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lang {
     Rust,
     Python,
     JsTs,
+    Go,
+    CCpp,
+    Java,
+    Swift,
+    Ruby,
     Json,
     Toml,
+    Yaml,
+    HtmlCss,
+    Dockerfile,
     Shell,
     Sql,
     Diff,
@@ -40,10 +40,37 @@ pub fn detect_lang(label: &str) -> Lang {
         || trimmed.eq_ignore_ascii_case("typescript")
     {
         Lang::JsTs
+    } else if trimmed.eq_ignore_ascii_case("go") || trimmed.eq_ignore_ascii_case("golang") {
+        Lang::Go
+    } else if trimmed.eq_ignore_ascii_case("c")
+        || trimmed.eq_ignore_ascii_case("h")
+        || trimmed.eq_ignore_ascii_case("cpp")
+        || trimmed.eq_ignore_ascii_case("cxx")
+        || trimmed.eq_ignore_ascii_case("cc")
+        || trimmed.eq_ignore_ascii_case("hpp")
+        || trimmed.eq_ignore_ascii_case("c++")
+    {
+        Lang::CCpp
+    } else if trimmed.eq_ignore_ascii_case("java") || trimmed.eq_ignore_ascii_case("kotlin") || trimmed.eq_ignore_ascii_case("kt") {
+        Lang::Java
+    } else if trimmed.eq_ignore_ascii_case("swift") {
+        Lang::Swift
+    } else if trimmed.eq_ignore_ascii_case("rb") || trimmed.eq_ignore_ascii_case("ruby") {
+        Lang::Ruby
     } else if trimmed.eq_ignore_ascii_case("json") || trimmed.eq_ignore_ascii_case("jsonc") {
         Lang::Json
     } else if trimmed.eq_ignore_ascii_case("toml") {
         Lang::Toml
+    } else if trimmed.eq_ignore_ascii_case("yaml") || trimmed.eq_ignore_ascii_case("yml") {
+        Lang::Yaml
+    } else if trimmed.eq_ignore_ascii_case("html")
+        || trimmed.eq_ignore_ascii_case("xml")
+        || trimmed.eq_ignore_ascii_case("css")
+        || trimmed.eq_ignore_ascii_case("scss")
+    {
+        Lang::HtmlCss
+    } else if trimmed.eq_ignore_ascii_case("dockerfile") || trimmed.eq_ignore_ascii_case("docker") {
+        Lang::Dockerfile
     } else if trimmed.eq_ignore_ascii_case("sh")
         || trimmed.eq_ignore_ascii_case("bash")
         || trimmed.eq_ignore_ascii_case("zsh")
@@ -81,17 +108,18 @@ pub fn highlight_line(lang_label: &str, line: &str) -> Vec<Span<'static>> {
 
 /// Highlights a single sanitized line of code for an already-detected [`Lang`].
 pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
-    let plain = Style::default().fg(CODE_PLAIN).bg(CODE_BG);
+    let t = theme();
+    let plain = Style::default().fg(t.syn_plain).bg(t.code_bg);
 
     if lang == Lang::Diff {
         let style = if line.starts_with('+') && !line.starts_with("+++") {
-            Style::default().fg(CODE_STR).bg(CODE_BG)
+            Style::default().fg(t.syn_str).bg(t.code_bg)
         } else if line.starts_with('-') && !line.starts_with("---") {
-            Style::default().fg(CODE_DEL).bg(CODE_BG)
+            Style::default().fg(t.syn_del).bg(t.code_bg)
         } else if line.starts_with("@@") {
-            Style::default().fg(CODE_TYPE).bg(CODE_BG)
+            Style::default().fg(t.syn_type).bg(t.code_bg)
         } else {
-            Style::default().fg(CODE_COMMENT).bg(CODE_BG)
+            Style::default().fg(t.syn_comment).bg(t.code_bg)
         };
         return vec![Span::styled(line.to_string(), style)];
     }
@@ -102,8 +130,8 @@ pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
             return vec![Span::styled(
                 line.to_string(),
                 Style::default()
-                    .fg(CODE_MACRO)
-                    .bg(CODE_BG)
+                    .fg(t.syn_macro)
+                    .bg(t.code_bg)
                     .add_modifier(Modifier::BOLD),
             )];
         }
@@ -115,27 +143,31 @@ pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
 
     while i < bytes.len() {
         // Line comments (`//`, `#`, `--`).
-        if (matches!(lang, Lang::Rust | Lang::JsTs | Lang::Json | Lang::Generic)
-            && line[i..].starts_with("//"))
-            || (matches!(lang, Lang::Python | Lang::Toml | Lang::Shell | Lang::Generic)
-                && bytes[i] == b'#'
-                && !(lang == Lang::Rust && line[i..].starts_with("#[")))
+        if (matches!(
+            lang,
+            Lang::Rust | Lang::JsTs | Lang::Go | Lang::CCpp | Lang::Java | Lang::Swift | Lang::Json | Lang::Generic
+        ) && line[i..].starts_with("//"))
+            || (matches!(
+                lang,
+                Lang::Python | Lang::Toml | Lang::Yaml | Lang::Shell | Lang::Ruby | Lang::Dockerfile | Lang::Generic
+            ) && bytes[i] == b'#')
             || (lang == Lang::Sql && line[i..].starts_with("--"))
         {
             push_span(
                 &mut spans,
                 &line[i..],
                 Style::default()
-                    .fg(CODE_COMMENT)
-                    .bg(CODE_BG)
+                    .fg(t.syn_comment)
+                    .bg(t.code_bg)
                     .add_modifier(Modifier::ITALIC),
             );
             break;
         }
 
-        // Rust attributes (`#[...]`) or Python decorators (`@foo`).
+        // Rust attributes (`#[...]`), C/C++ preprocessor (`#include`), or Python/Java/Swift decorators (`@foo`).
         if (lang == Lang::Rust && line[i..].starts_with("#["))
-            || (lang == Lang::Python && bytes[i] == b'@')
+            || (lang == Lang::CCpp && bytes[i] == b'#')
+            || (matches!(lang, Lang::Python | Lang::Java | Lang::Swift) && bytes[i] == b'@')
         {
             let start = i;
             i += 1;
@@ -148,7 +180,7 @@ pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
             push_span(
                 &mut spans,
                 &line[start..i],
-                Style::default().fg(CODE_MACRO).bg(CODE_BG),
+                Style::default().fg(t.syn_macro).bg(t.code_bg),
             );
             continue;
         }
@@ -170,7 +202,7 @@ pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
                     push_span(
                         &mut spans,
                         &line[start..i],
-                        Style::default().fg(CODE_MACRO).bg(CODE_BG),
+                        Style::default().fg(t.syn_macro).bg(t.code_bg),
                     );
                     continue;
                 }
@@ -193,9 +225,9 @@ pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
             }
             let token = &line[start..i];
             let style = if lang == Lang::Json && line[i..].trim_start().starts_with(':') {
-                Style::default().fg(CODE_MACRO).bg(CODE_BG)
+                Style::default().fg(t.syn_macro).bg(t.code_bg)
             } else {
-                Style::default().fg(CODE_STR).bg(CODE_BG)
+                Style::default().fg(t.syn_str).bg(t.code_bg)
             };
             push_span(&mut spans, token, style);
             continue;
@@ -213,7 +245,7 @@ pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
             push_span(
                 &mut spans,
                 &line[start..i],
-                Style::default().fg(CODE_NUM).bg(CODE_BG),
+                Style::default().fg(t.syn_num).bg(t.code_bg),
             );
             continue;
         }
@@ -231,7 +263,7 @@ pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
                 push_span(
                     &mut spans,
                     &line[start..i],
-                    Style::default().fg(CODE_MACRO).bg(CODE_BG),
+                    Style::default().fg(t.syn_macro).bg(t.code_bg),
                 );
                 continue;
             }
@@ -268,11 +300,14 @@ pub fn highlight_line_with_lang(lang: Lang, line: &str) -> Vec<Span<'static>> {
 }
 
 fn classify_word(lang: Lang, word: &str, trailing: &str) -> Style {
-    if matches!(word, "true" | "false" | "null" | "None" | "Some" | "Ok" | "Err") {
-        return Style::default().fg(CODE_NUM).bg(CODE_BG);
+    let t = theme();
+    if matches!(word, "true" | "false" | "null" | "nil" | "None" | "Some" | "Ok" | "Err") {
+        return Style::default().fg(t.syn_num).bg(t.code_bg);
     }
-    if lang == Lang::Toml && trailing.trim_start().starts_with('=') {
-        return Style::default().fg(CODE_MACRO).bg(CODE_BG);
+    if (lang == Lang::Toml && trailing.trim_start().starts_with('='))
+        || (lang == Lang::Yaml && trailing.starts_with(':'))
+    {
+        return Style::default().fg(t.syn_macro).bg(t.code_bg);
     }
     let is_kw = match lang {
         Lang::Rust => matches!(
@@ -297,6 +332,47 @@ fn classify_word(lang: Lang, word: &str, trailing: &str) -> Style {
                 | "throw" | "type" | "interface" | "enum" | "readonly" | "public" | "private"
                 | "this"
         ),
+        Lang::Go => matches!(
+            word,
+            "package" | "import" | "func" | "var" | "const" | "type" | "struct" | "interface"
+                | "map" | "chan" | "go" | "defer" | "select" | "case" | "default" | "if" | "else"
+                | "for" | "range" | "switch" | "return" | "break" | "continue" | "fallthrough"
+        ),
+        Lang::CCpp => matches!(
+            word,
+            "int" | "long" | "short" | "char" | "void" | "float" | "double" | "unsigned"
+                | "signed" | "const" | "static" | "extern" | "struct" | "union" | "enum" | "class"
+                | "namespace" | "template" | "typename" | "public" | "private" | "protected"
+                | "virtual" | "override" | "auto" | "if" | "else" | "for" | "while" | "do"
+                | "switch" | "case" | "break" | "continue" | "return" | "sizeof" | "typedef"
+                | "using" | "new" | "delete" | "nullptr"
+        ),
+        Lang::Java => matches!(
+            word,
+            "package" | "import" | "public" | "private" | "protected" | "class" | "interface"
+                | "enum" | "record" | "extends" | "implements" | "static" | "final" | "void"
+                | "new" | "return" | "if" | "else" | "for" | "while" | "switch" | "case" | "try"
+                | "catch" | "finally" | "throw" | "throws" | "this" | "super" | "fun" | "val"
+                | "var" | "when" | "object" | "data" | "sealed"
+        ),
+        Lang::Swift => matches!(
+            word,
+            "import" | "func" | "let" | "var" | "struct" | "class" | "enum" | "protocol"
+                | "extension" | "actor" | "async" | "await" | "throws" | "try" | "catch" | "guard"
+                | "if" | "else" | "for" | "in" | "while" | "switch" | "case" | "return" | "self"
+                | "Self" | "public" | "private" | "internal" | "static" | "init" | "where"
+        ),
+        Lang::Ruby => matches!(
+            word,
+            "def" | "end" | "class" | "module" | "if" | "elsif" | "else" | "unless" | "while"
+                | "until" | "for" | "in" | "do" | "begin" | "rescue" | "ensure" | "return"
+                | "yield" | "require" | "include" | "self"
+        ),
+        Lang::Dockerfile => matches!(
+            word,
+            "FROM" | "RUN" | "CMD" | "ENTRYPOINT" | "COPY" | "ADD" | "WORKDIR" | "ENV" | "ARG"
+                | "EXPOSE" | "USER" | "VOLUME" | "LABEL" | "HEALTHCHECK" | "AS"
+        ),
         Lang::Shell => matches!(
             word,
             "if" | "then" | "else" | "elif" | "fi" | "for" | "in" | "do" | "done" | "while"
@@ -315,21 +391,25 @@ fn classify_word(lang: Lang, word: &str, trailing: &str) -> Style {
             "fn" | "def" | "function" | "let" | "const" | "var" | "if" | "else" | "for" | "while"
                 | "return" | "import" | "export" | "class" | "struct" | "async" | "await"
         ),
-        Lang::Json | Lang::Toml | Lang::Diff => false,
+        Lang::Json | Lang::Toml | Lang::Yaml | Lang::HtmlCss | Lang::Diff => false,
     };
     if is_kw {
-        return Style::default().fg(CODE_KW).bg(CODE_BG);
+        return Style::default().fg(t.syn_kw).bg(t.code_bg);
     }
-    if word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+    let is_pascal_type = !matches!(lang, Lang::Shell | Lang::Generic | Lang::Yaml | Lang::Dockerfile)
+        && word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && word.chars().any(|c| c.is_ascii_lowercase());
+    if is_pascal_type
         || matches!(
             word,
             "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize"
                 | "f32" | "f64" | "bool" | "str" | "char" | "string" | "number" | "boolean"
+                | "error" | "byte" | "rune"
         )
     {
-        return Style::default().fg(CODE_TYPE).bg(CODE_BG);
+        return Style::default().fg(t.syn_type).bg(t.code_bg);
     }
-    Style::default().fg(CODE_PLAIN).bg(CODE_BG)
+    Style::default().fg(t.syn_plain).bg(t.code_bg)
 }
 
 #[cfg(test)]
@@ -338,9 +418,10 @@ mod tests {
 
     #[test]
     fn highlights_rust_keywords_strings_and_comments() {
+        let t = theme();
         let spans = highlight_line("rust", "let msg = \"hi\"; // note");
-        assert!(spans.iter().any(|s| s.content == "let" && s.style.fg == Some(CODE_KW)));
-        assert!(spans.iter().any(|s| s.content == "\"hi\"" && s.style.fg == Some(CODE_STR)));
-        assert!(spans.iter().any(|s| s.content == "// note" && s.style.fg == Some(CODE_COMMENT)));
+        assert!(spans.iter().any(|s| s.content == "let" && s.style.fg == Some(t.syn_kw)));
+        assert!(spans.iter().any(|s| s.content == "\"hi\"" && s.style.fg == Some(t.syn_str)));
+        assert!(spans.iter().any(|s| s.content == "// note" && s.style.fg == Some(t.syn_comment)));
     }
 }
