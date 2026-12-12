@@ -745,6 +745,9 @@ pub(crate) fn build_turn_config_with_host(
         workspace = workspace.with_lsp(lsp_mgr.clone());
     }
 
+    let mut effective_rules = config.permissions.clone();
+    effective_rules.allow_trusted_verify = host.workspace_trusted || sandbox.is_enabled();
+
     let subagent_endpoint = config
         .resolve_subagent_endpoint(&endpoint)
         .unwrap_or_else(|| endpoint.clone());
@@ -770,7 +773,7 @@ pub(crate) fn build_turn_config_with_host(
                 sandbox,
                 sandbox_writable_paths: extra_sandbox_paths,
                 allow_worktree: capabilities.edits,
-                rules: config.permissions.clone(),
+                rules: effective_rules.clone(),
             },
         }) as Arc<dyn SubagentHandler>
     });
@@ -843,7 +846,7 @@ pub(crate) fn build_turn_config_with_host(
         system_prompt: entropy::prompt::build(&prompt_cfg),
         workspace,
         approvals,
-        approval_rules: config.permissions.clone(),
+        approval_rules: effective_rules,
         non_interactive,
         subagents,
         extra_tools,
@@ -1067,10 +1070,11 @@ async fn tui_event_loop(
     }
     {
         let root = state.workspace_root.clone();
+        let trusted = state.is_workspace_trusted();
         let tx = tx.clone();
         tokio::task::spawn_blocking(move || {
             let global_dirs = skills::default_global_dirs();
-            let discovered = skills::discover_in(Some(&root), &global_dirs);
+            let discovered = skills::discover_in_with_trust(Some(&root), &global_dirs, trusted);
             let _ = tx.send(TuiEvent::SkillsLoaded(discovered));
         });
     }

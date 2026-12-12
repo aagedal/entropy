@@ -138,11 +138,19 @@ fn slash_commands_update_state_cleanly() {
     assert!(!proj_raw.contains("sk-secret-do-not-write"));
     assert!(matches!(
         state.handle_slash_command("/commit Fix bug"),
-        CommandAction::GitCommit { message: Some(ref m) } if m == "Fix bug"
+        CommandAction::GitCommit { message: Some(ref m), stage_all: None } if m == "Fix bug"
+    ));
+    assert!(matches!(
+        state.handle_slash_command("/commit --staged Fix staged"),
+        CommandAction::GitCommit { message: Some(ref m), stage_all: Some(false) } if m == "Fix staged"
+    ));
+    assert!(matches!(
+        state.handle_slash_command("/commit --all Fix all"),
+        CommandAction::GitCommit { message: Some(ref m), stage_all: Some(true) } if m == "Fix all"
     ));
     assert!(matches!(
         state.handle_slash_command("/commit"),
-        CommandAction::GitCommit { message: None }
+        CommandAction::GitCommit { message: None, stage_all: None }
     ));
     assert!(matches!(state.handle_slash_command("/push"), CommandAction::GitPush));
     assert!(matches!(

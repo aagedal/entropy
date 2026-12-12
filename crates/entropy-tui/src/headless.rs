@@ -309,8 +309,11 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     } else {
         None
     };
-    let discovered_skills =
-        entropy::skills::discover_in(Some(&workspace_root), &entropy::skills::default_global_dirs());
+    let discovered_skills = entropy::skills::discover_in_with_trust(
+        Some(&workspace_root),
+        &entropy::skills::default_global_dirs(),
+        workspace_trusted,
+    );
     let mut cfg = match build_turn_config_with_host(
         &project_name,
         &project_id,

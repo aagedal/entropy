@@ -1496,13 +1496,16 @@ pub(crate) fn dispatch_action(
                 });
             });
         }
-        CommandAction::GitCommit { message } => {
+        CommandAction::GitCommit { message, stage_all } => {
             let root = state.workspace_root.clone();
             let endpoint = state.connection.is_ready().then(|| state.connection.endpoint());
             let tx = tx.clone();
             tokio::spawn(async move {
-                let msg = match message {
-                    Some(m) => m,
+                let effective_stage_all = match stage_all {
+                    Some(flag) => flag,
+                    None => !git::has_staged_changes(&root).await,
+                };
+                match message {
                     None => {
                         let Some(ep) = endpoint else {
                             let _ = tx.send(TuiEvent::GitActionFinished {
@@ -1511,32 +1514,42 @@ pub(crate) fn dispatch_action(
                             });
                             return;
                         };
-                        match git::generate_commit_message(&ep, &root).await {
-                            Ok(drafted) => drafted,
+                        match git::generate_commit_message_for_scope(
+                            &ep,
+                            &root,
+                            !effective_stage_all,
+                        )
+                        .await
+                        {
+                            Ok(drafted) => {
+                                let _ = tx.send(TuiEvent::CommitDraftReady {
+                                    message: drafted,
+                                    stage_all: effective_stage_all,
+                                });
+                            }
                             Err(e) => {
                                 let _ = tx.send(TuiEvent::GitActionFinished {
                                     message: format!("{e:#}"),
                                     is_error: true,
                                 });
-                                return;
                             }
                         }
                     }
-                };
-                match git::commit(&root, &msg, true).await {
-                    Ok(res) => {
-                        let _ = tx.send(TuiEvent::GitUpdated(git::status_summary(&root).await));
-                        let _ = tx.send(TuiEvent::GitActionFinished {
-                            message: format!("Committed {}: {}", res.hash, res.summary),
-                            is_error: false,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx.send(TuiEvent::GitActionFinished {
-                            message: format!("{e:#}"),
-                            is_error: true,
-                        });
-                    }
+                    Some(msg) => match git::commit(&root, &msg, effective_stage_all).await {
+                        Ok(res) => {
+                            let _ = tx.send(TuiEvent::GitUpdated(git::status_summary(&root).await));
+                            let _ = tx.send(TuiEvent::GitActionFinished {
+                                message: format!("Committed {}: {}", res.hash, res.summary),
+                                is_error: false,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(TuiEvent::GitActionFinished {
+                                message: format!("{e:#}"),
+                                is_error: true,
+                            });
+                        }
+                    },
                 }
             });
         }

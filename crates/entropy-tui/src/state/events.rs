@@ -255,6 +255,25 @@ impl AppState {
             TuiEvent::GitUpdated(git) => {
                 self.git = git;
             }
+            TuiEvent::CommitDraftReady { message, stage_all } => {
+                let scope_flag = if stage_all { "--all" } else { "--staged" };
+                let scope_label = if stage_all {
+                    "all changes (`git add -A`)"
+                } else {
+                    "staged changes only"
+                };
+                self.composer.clear();
+                self.composer
+                    .insert_str(&format!("/commit {scope_flag} {message}"));
+                self.on_composer_edited();
+                self.slash_dismissed = true;
+                self.push_notice(
+                    format!(
+                        "Drafted commit for {scope_label} — review or edit in composer, then press Enter to commit."
+                    ),
+                    false,
+                );
+            }
             TuiEvent::GitActionFinished { message, is_error } => {
                 self.push_notice(message, is_error);
             }

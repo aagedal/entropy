@@ -158,6 +158,10 @@ pub enum TuiEvent {
     },
     SkillsLoaded(Vec<Skill>),
     GitUpdated(Option<GitSummary>),
+    CommitDraftReady {
+        message: String,
+        stage_all: bool,
+    },
     GitActionFinished {
         message: String,
         is_error: bool,
@@ -631,6 +635,7 @@ pub enum CommandAction {
     },
     GitCommit {
         message: Option<String>,
+        stage_all: Option<bool>,
     },
     GitPush,
     GitPr {
@@ -1152,6 +1157,7 @@ impl AppState {
             config_path: pending.config_path,
             config_sha256: pending.config_sha256,
         };
+        self.refresh_skills();
         if matches!(self.overlay, Some(Overlay::TrustWorkspace)) {
             self.overlay = None;
         }
@@ -1356,7 +1362,11 @@ impl AppState {
 
     pub fn refresh_skills(&mut self) {
         let global_dirs = skills::default_global_dirs();
-        self.skills = skills::discover_in(Some(&self.workspace_root), &global_dirs);
+        self.skills = skills::discover_in_with_trust(
+            Some(&self.workspace_root),
+            &global_dirs,
+            self.is_workspace_trusted(),
+        );
     }
 
     /// Resets slash and `@file` autosuggest selection/dismissal after the user edits the composer text.

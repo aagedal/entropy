@@ -791,9 +791,10 @@ where
                         )
                         .with_compaction_buffer(cfg.config.compaction.buffer.as_deref());
                         let active = context::active_messages(&chat);
-                        let discovered_skills = entropy::skills::discover_in(
+                        let discovered_skills = entropy::skills::discover_in_with_trust(
                             Some(&cfg.workspace_root),
                             &entropy::skills::default_global_dirs(),
+                            cfg.workspace_trusted,
                         );
                         let mut prompt_cfg = entropy::PromptConfig::local(
                             &project_name,
@@ -1349,9 +1350,10 @@ where
                     }
 
                     RpcCommand::Skills => {
-                        let discovered = entropy::skills::discover_in(
+                        let discovered = entropy::skills::discover_in_with_trust(
                             Some(&cfg.workspace_root),
                             &entropy::skills::default_global_dirs(),
+                            cfg.workspace_trusted,
                         );
                         let list: Vec<Value> = discovered
                             .into_iter()
@@ -1677,9 +1679,10 @@ fn spawn_rpc_turn(
 ) -> anyhow::Result<()> {
     let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, project_id)?;
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, checkpoint_label));
-    let discovered_skills = entropy::skills::discover_in(
+    let discovered_skills = entropy::skills::discover_in_with_trust(
         Some(&cfg.workspace_root),
         &entropy::skills::default_global_dirs(),
+        cfg.workspace_trusted,
     );
     let host_overrides = crate::TurnHostOverrides {
         host_fs: None,

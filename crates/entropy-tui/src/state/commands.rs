@@ -1103,13 +1103,31 @@ impl AppState {
                     self.push_notice("Wait for the current turn to finish before committing.", true);
                     return CommandAction::None;
                 }
-                let message = (!rest.is_empty()).then(|| rest.to_string());
-                if message.is_some() {
-                    self.push_notice("Staging and committing changes…", false);
+                let (stage_all, msg_raw) = if let Some(after) = rest
+                    .strip_prefix("--all")
+                    .or_else(|| rest.strip_prefix("-a"))
+                    .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                {
+                    (Some(true), after.trim())
+                } else if let Some(after) = rest
+                    .strip_prefix("--staged")
+                    .or_else(|| rest.strip_prefix("-s"))
+                    .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+                {
+                    (Some(false), after.trim())
                 } else {
-                    self.push_notice("Drafting commit message and committing changes…", false);
+                    (None, rest.trim())
+                };
+                let message = (!msg_raw.is_empty()).then(|| msg_raw.to_string());
+                if message.is_some() {
+                    self.push_notice("Committing changes…", false);
+                } else {
+                    self.push_notice(
+                        "Drafting commit message (will preview in composer before committing)…",
+                        false,
+                    );
                 }
-                CommandAction::GitCommit { message }
+                CommandAction::GitCommit { message, stage_all }
             }
             "push" | "git-push" => {
                 self.push_notice("Pushing current branch…", false);
@@ -1589,37 +1607,87 @@ impl AppState {
                     "revoke" | "reset" | "untrust" => {
                         self.revoke_workspace_trust();
                     }
-                    "" | "status" | "show" => {
+                    "" | "allow" | "yes" => {
                         if self.pending_trust.is_some() {
                             self.overlay = Some(Overlay::TrustWorkspace);
                         } else {
-                            let summary = match &self.workspace_trust {
-                                WorkspaceTrustStatus::NoProjectConfig => {
-                                    "Workspace trust: no `.entropy/config.toml` in this workspace."
-                                        .to_string()
-                                }
-                                WorkspaceTrustStatus::SafeOnly => {
-                                    "Workspace trust: `.entropy/config.toml` has only safe display/UX preferences (no sensitive fields)."
-                                        .to_string()
+                            match &self.workspace_trust {
+                                WorkspaceTrustStatus::NoProjectConfig
+                                | WorkspaceTrustStatus::SafeOnly => {
+                                    let proj_path = EntropyConfig::project_path(&self.workspace_root);
+                                    let persisted = WorkspaceTrustStore::default_path()
+                                        .map(|p| {
+                                            WorkspaceTrustStore::trust_and_save(
+                                                &p,
+                                                &self.workspace_root,
+                                                entropy::WORKSPACE_GENERAL_TRUST_DIGEST,
+                                            )
+                                        });
+                                    self.workspace_trust = WorkspaceTrustStatus::Trusted {
+                                        config_path: proj_path,
+                                        config_sha256: entropy::WORKSPACE_GENERAL_TRUST_DIGEST
+                                            .to_string(),
+                                    };
+                                    self.refresh_skills();
+                                    let note = match persisted {
+                                        Some(Ok(())) => "saved to trusted-workspaces.json",
+                                        Some(Err(_)) | None => "session only",
+                                    };
+                                    self.push_notice(
+                                        format!(
+                                            "Trusted workspace ({note}): enabled auto post-edit checks, `.entropy/SYSTEM.md`, project skill overrides, and build/test verify prefixes. Run `/trust revoke` to undo."
+                                        ),
+                                        false,
+                                    );
                                 }
                                 WorkspaceTrustStatus::Trusted { config_sha256, .. } => {
                                     let short = &config_sha256[..config_sha256.len().min(12)];
-                                    format!(
-                                        "Workspace trust: trusted (sha256:{short}…). Run `/trust revoke` to remove from allowlist."
-                                    )
+                                    self.push_notice(
+                                        format!(
+                                            "Workspace trust: already trusted ({short}…). Run `/trust revoke` to remove from allowlist."
+                                        ),
+                                        false,
+                                    );
                                 }
                                 WorkspaceTrustStatus::Untrusted { sensitive_items, .. } => {
-                                    format!(
-                                        "Workspace trust: untrusted ({} sensitive setting(s) withheld).",
-                                        sensitive_items.len()
-                                    )
+                                    self.push_notice(
+                                        format!(
+                                            "Workspace trust: untrusted ({} sensitive setting(s) withheld).",
+                                            sensitive_items.len()
+                                        ),
+                                        false,
+                                    );
                                 }
-                            };
-                            self.push_notice(summary, false);
+                            }
                         }
                     }
+                    "status" | "show" => {
+                        let summary = match &self.workspace_trust {
+                            WorkspaceTrustStatus::NoProjectConfig => {
+                                "Workspace trust: not trusted (no `.entropy/config.toml`). Run `/trust` to enable auto post-edit checks & build/test prefixes."
+                                    .to_string()
+                            }
+                            WorkspaceTrustStatus::SafeOnly => {
+                                "Workspace trust: safe-only `.entropy/config.toml` (not explicitly trusted). Run `/trust` to trust this workspace."
+                                    .to_string()
+                            }
+                            WorkspaceTrustStatus::Trusted { config_sha256, .. } => {
+                                let short = &config_sha256[..config_sha256.len().min(12)];
+                                format!(
+                                    "Workspace trust: trusted ({short}…). Run `/trust revoke` to remove from allowlist."
+                                )
+                            }
+                            WorkspaceTrustStatus::Untrusted { sensitive_items, .. } => {
+                                format!(
+                                    "Workspace trust: untrusted ({} sensitive setting(s) withheld). Run `/trust` to review.",
+                                    sensitive_items.len()
+                                )
+                            }
+                        };
+                        self.push_notice(summary, false);
+                    }
                     _ => {
-                        self.push_notice("Usage: `/trust [status | revoke]`.", true);
+                        self.push_notice("Usage: `/trust [allow | status | revoke]`.", true);
                     }
                 }
                 CommandAction::None

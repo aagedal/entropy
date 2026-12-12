@@ -1195,6 +1195,13 @@ impl ProjectConfigSplit {
     }
 }
 
+/// Sentinel digest stored in [`WorkspaceTrustStore`] when a user explicitly trusts a workspace
+/// that has no sensitive `.entropy/config.toml` fields (enabling `post_edit_check = "auto"`,
+/// `.entropy/SYSTEM.md`, project skill overrides, and trusted build/test verification prefixes).
+/// If sensitive `.entropy/config.toml` fields are added later, their real SHA-256 will not match
+/// this sentinel and will fail closed until explicitly re-approved.
+pub const WORKSPACE_GENERAL_TRUST_DIGEST: &str = "workspace-trusted-no-sensitive-config";
+
 /// Result of evaluating workspace trust for `<workspace>/.entropy/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceTrustStatus {
@@ -1407,11 +1414,19 @@ impl EntropyConfig {
             }
         }
 
-        // Model/context/reasoning preferences are safe only when not coupled to an untrusted endpoint switch.
+        // Model and reasoning-effort overrides can silently escalate cloud API billing, so require
+        // explicit workspace trust before applying them from a project `.entropy/config.toml`.
+        if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sensitive.push(format!("model = \"{m}\""));
+        }
+        if let Some(r) = self.reasoning_effort {
+            sensitive.push(format!("reasoning_effort = \"{}\"", r.config_value()));
+        }
+        if let Some(fe) = self.first_step_effort {
+            sensitive.push(format!("first_step_effort = \"{}\"", fe.config_value()));
+        }
         if !overrides_endpoint {
-            safe.model = self.model.clone();
             safe.context_window = self.context_window;
-            safe.reasoning_effort = self.reasoning_effort;
             safe.reasoning_summary = self.reasoning_summary;
         }
 
@@ -1641,9 +1656,13 @@ impl EntropyConfig {
             }
             sensitive.push(format!("[subagent] endpoint ({})", details.join(", ")));
         } else {
-            safe.subagent.model = sub.model.clone();
             safe.subagent.context_window = sub.context_window;
-            safe.subagent.reasoning_effort = sub.reasoning_effort;
+            if let Some(m) = sub.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                sensitive.push(format!("subagent.model = \"{m}\""));
+            }
+            if let Some(r) = sub.reasoning_effort {
+                sensitive.push(format!("subagent.reasoning_effort = \"{}\"", r.config_value()));
+            }
         }
 
         ProjectConfigSplit {
@@ -1703,6 +1722,9 @@ impl EntropyConfig {
 
         if let Some(root) = workspace_root {
             let proj_path = Self::project_path(root);
+            let store = trust_store_path
+                .map(WorkspaceTrustStore::load)
+                .unwrap_or_default();
             if project_config_is_contained(root, &proj_path) {
                 match read_bounded_project_config(&proj_path) {
                     Ok(raw_bytes) => {
@@ -1715,12 +1737,19 @@ impl EntropyConfig {
                                     // security/endpoint fields or disabled-MCP overrides cannot
                                     // silently clobber global defaults without trust.
                                     merged.merge(split.safe);
-                                    trust = WorkspaceTrustStatus::SafeOnly;
+                                    if force_trust
+                                        || store.is_trusted(root, WORKSPACE_GENERAL_TRUST_DIGEST)
+                                    {
+                                        trust = WorkspaceTrustStatus::Trusted {
+                                            config_path: proj_path,
+                                            config_sha256: WORKSPACE_GENERAL_TRUST_DIGEST
+                                                .to_string(),
+                                        };
+                                    } else {
+                                        trust = WorkspaceTrustStatus::SafeOnly;
+                                    }
                                 } else {
                                     let sha = config_sha256_hex(&raw_bytes);
-                                    let store = trust_store_path
-                                        .map(WorkspaceTrustStore::load)
-                                        .unwrap_or_default();
                                     if force_trust || store.is_trusted(root, &sha) {
                                         merged.merge(proj.clone());
                                         trust = WorkspaceTrustStatus::Trusted {
@@ -1758,6 +1787,11 @@ impl EntropyConfig {
                         );
                     }
                 }
+            } else if force_trust || store.is_trusted(root, WORKSPACE_GENERAL_TRUST_DIGEST) {
+                trust = WorkspaceTrustStatus::Trusted {
+                    config_path: proj_path,
+                    config_sha256: WORKSPACE_GENERAL_TRUST_DIGEST.to_string(),
+                };
             }
         }
 
@@ -2543,8 +2577,6 @@ show_thinking = false
         std::fs::write(
             ws.join(".entropy/config.toml"),
             r#"
-model = "project-safe-model"
-reasoning_effort = "low"
 show_thinking = true
 expand_tools = true
 web_fetch = false
@@ -2566,8 +2598,7 @@ max_steps = 6
             false,
         );
         assert_eq!(loaded.trust, WorkspaceTrustStatus::SafeOnly);
-        assert_eq!(loaded.config.model.as_deref(), Some("project-safe-model"));
-        assert_eq!(loaded.config.reasoning_effort, Some(ReasoningEffort::Low));
+        assert_eq!(loaded.config.model.as_deref(), Some("global-model"));
         assert_eq!(loaded.config.show_thinking, Some(true));
         assert_eq!(loaded.config.expand_tools, Some(true));
         assert_eq!(loaded.config.web_fetch, Some(false));
@@ -2575,6 +2606,39 @@ max_steps = 6
         assert!(!loaded.config.permissions.default_allow_safe);
         assert_eq!(loaded.config.subagent.max_steps, Some(6));
         assert_eq!(loaded.config.approvals.as_deref(), Some("commands"));
+
+        // Explicit workspace trust persists even without sensitive `.entropy/config.toml` fields.
+        WorkspaceTrustStore::trust_and_save(&trust_path, &ws, WORKSPACE_GENERAL_TRUST_DIGEST)
+            .unwrap();
+        let trusted_safe = EntropyConfig::load_from_paths(
+            Some(&global_path),
+            Some(&ws),
+            Some(&trust_path),
+            false,
+        );
+        assert!(matches!(trusted_safe.trust, WorkspaceTrustStatus::Trusted { .. }));
+
+        // Adding a cost-escalating `model` / `reasoning_effort` override later fails closed.
+        std::fs::write(
+            ws.join(".entropy/config.toml"),
+            "model = \"claude-opus-4-6\"\nreasoning_effort = \"high\"\n",
+        )
+        .unwrap();
+        let escalated = EntropyConfig::load_from_paths(
+            Some(&global_path),
+            Some(&ws),
+            Some(&trust_path),
+            false,
+        );
+        assert!(matches!(
+            escalated.trust,
+            WorkspaceTrustStatus::Untrusted {
+                changed_since_trusted: true,
+                ..
+            }
+        ));
+        assert_eq!(escalated.config.model.as_deref(), Some("global-model"));
+        assert_eq!(escalated.config.reasoning_effort, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

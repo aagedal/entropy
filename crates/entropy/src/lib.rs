@@ -52,8 +52,8 @@ pub use checkpoint::{CheckpointRecorder, RestoreReport, TurnCheckpoint};
 pub use config::{
     CompactionConfig, CustomToolConfig, EntropyConfig, LoadedConfig, McpOAuthConfig,
     McpServerConfig, ProfileConfig, ProjectConfigSplit, ResolvedEndpointConfig, SubagentConfig,
-    TrustedWorkspaceEntry, WebSearchConfig, WebSearchProviderKind, WorkspaceTrustStatus,
-    WorkspaceTrustStore, config_sha256_hex,
+    TrustedWorkspaceEntry, WORKSPACE_GENERAL_TRUST_DIGEST, WebSearchConfig, WebSearchProviderKind,
+    WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
 };
 pub use context::{
     COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget, PruneReport, PruneState,
