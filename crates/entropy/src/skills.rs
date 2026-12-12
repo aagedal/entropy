@@ -220,8 +220,42 @@ pub fn is_reserved_skill_slug(slug: &str) -> bool {
             | "compact"
             | "fork"
             | "model"
+            | "provider"
             | "sessions"
             | "import"
+            | "review"
+            | "learn"
+            | "memory"
+            | "undo"
+            | "redo"
+            | "rewind"
+            | "diff"
+            | "commit"
+            | "push"
+            | "pr"
+            | "git"
+            | "agents"
+            | "tasks"
+            | "status"
+            | "context"
+            | "continue"
+            | "plan"
+            | "build"
+            | "trust"
+            | "mcp"
+            | "check"
+            | "config"
+            | "theme"
+            | "think"
+            | "sandbox"
+            | "approvals"
+            | "search"
+            | "attach"
+            | "detach"
+            | "clear"
+            | "new"
+            | "exit"
+            | "quit"
     )
 }
 
@@ -696,27 +730,27 @@ mod tests {
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::create_dir_all(&global).unwrap();
 
-        save_skill_in(&global, SkillScope::Global, "review", "Global review", "global body").unwrap();
+        save_skill_in(&global, SkillScope::Global, "code-audit", "Global audit", "global body").unwrap();
         let proj_skill = save_skill_in(
             &proj.join(".entropy/skills"),
             SkillScope::Project,
-            "review",
-            "Project review",
+            "code-audit",
+            "Project audit",
             "project body",
         )
         .unwrap();
 
         // Safe default (`discover_in`): global skills win so untrusted repos cannot shadow them.
         let safe_found = discover_in(Some(&proj), std::slice::from_ref(&global));
-        let safe_review = safe_found.iter().find(|s| s.name == "review").unwrap();
-        assert_eq!(safe_review.scope, SkillScope::Global);
-        assert_eq!(safe_review.description, "Global review");
+        let safe_audit = safe_found.iter().find(|s| s.name == "code-audit").unwrap();
+        assert_eq!(safe_audit.scope, SkillScope::Global);
+        assert_eq!(safe_audit.description, "Global audit");
 
         // Trusted mode (`project_precedence: true`): project skills override global skills.
         let trusted_found = discover_in_with_trust(Some(&proj), std::slice::from_ref(&global), true);
-        let trusted_review = trusted_found.iter().find(|s| s.name == "review").unwrap();
-        assert_eq!(trusted_review.scope, SkillScope::Project);
-        assert_eq!(trusted_review.description, "Project review");
+        let trusted_audit = trusted_found.iter().find(|s| s.name == "code-audit").unwrap();
+        assert_eq!(trusted_audit.scope, SkillScope::Project);
+        assert_eq!(trusted_audit.description, "Project audit");
 
         delete_skill(&proj_skill).unwrap();
         let _ = std::fs::remove_dir_all(&base);

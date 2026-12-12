@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::approval::ApprovalDecision;
 use crate::chat::{Chat, ChatStore, interrupted_tool_receipt};
-use crate::context::{self, ContextBudget, TokenCalibrator};
+use crate::context::{self, ContextBudget};
 use crate::hooks::{HookEvent, PreToolHookOutcome, StopHookOutcome};
 use crate::subagent::SubagentMode;
 use crate::tools::{
@@ -182,9 +182,13 @@ pub async fn run_turn(
     let mut bg_compact_backoff_until_step: usize = 0;
     let inline_cap = inline_output_cap(cfg.endpoint.context_window);
     let mut last_reported_prompt_tokens: Option<u64> = None;
-    let mut calibrator = TokenCalibrator::default();
+    let mut calibrator = context::load_cached_calibrator(
+        &cfg.endpoint.completions_url,
+        &cfg.endpoint.model,
+    );
     let mut doom_guard = DoomLoopGuard::default();
     let mut truncation_recovered = false;
+    let mut repetition_recovered = false;
     const MAX_INTENT_NUDGES: usize = 1;
     let mut intent_nudges: usize = 0;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
@@ -426,12 +430,19 @@ pub async fn run_turn(
         }
 
         // Drain any Pi-style mid-turn steering messages queued before this step.
-        if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0
-            && wire == crate::WireProtocol::OpenAiCompletions
-        {
-            // A new user boundary strips prior turns' interleaved `reasoning_content` on
-            // OpenAI-compatible endpoints, so invalidate any stale pre-boundary prompt count.
-            last_reported_prompt_tokens = None;
+        if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
+            if wire == crate::WireProtocol::OpenAiCompletions {
+                // A new user boundary strips prior turns' interleaved `reasoning_content` on
+                // OpenAI-compatible endpoints, so invalidate any stale pre-boundary prompt count.
+                last_reported_prompt_tokens = None;
+            }
+            truncation_recovered = false;
+            repetition_recovered = false;
+            intent_nudges = 0;
+            malformed_tool_nudges = 0;
+            stop_hook_retries = 0;
+            is_first_request_of_prompt = true;
+            doom_guard.reset_nudges();
         }
 
         // Build active request history and apply Stage 1 KV-cache-friendly pruning epochs FIRST
@@ -449,9 +460,9 @@ pub async fn run_turn(
         if prune_report.epoch_triggered {
             // A fresh pruning epoch shrank the outgoing prompt; discard the stale pre-prune server total
             // and invalidate cached read-dedup ranges so pruned files can always be re-read in full.
+            // Subdirectory `AGENTS.md` instructions remain in context until Stage 2 compaction.
             last_reported_prompt_tokens = None;
             cfg.workspace.clear_read_cache();
-            cfg.workspace.clear_loaded_instructions();
             if !sessions.is_deleted(&chat.id)
                 && let Err(err) = cfg.store.save(chat)
             {
@@ -508,6 +519,23 @@ pub async fn run_turn(
         // Only splice a finished background compaction once context actually crosses the hard
         // `compact_threshold()` so cloud prompt caches are not invalidated prematurely.
         if effective_used >= budget.compact_threshold() {
+            // Discard stale background compaction plans whose retained tail has since grown back
+            // past `compact_threshold()`, avoiding back-to-back double compaction in one step.
+            if let Some(split) = bg_compact
+                .as_ref()
+                .and_then(PendingBackgroundCompaction::plan_split_index)
+                && split <= chat.messages.len()
+            {
+                let tail_est_raw = context::estimate_request_tokens(
+                    &system,
+                    &chat.messages[split..],
+                    &tools,
+                )
+                .saturating_add(800);
+                if calibrator.adjust(tail_est_raw) >= budget.compact_threshold() {
+                    bg_compact = None;
+                }
+            }
             if bg_compact
                 .as_ref()
                 .and_then(PendingBackgroundCompaction::plan_split_index)
@@ -963,6 +991,11 @@ pub async fn run_turn(
 
         if let Some(usage) = reply.usage {
             calibrator.record(raw_sent_est, usage.prompt_tokens);
+            context::save_cached_calibrator(
+                &cfg.endpoint.completions_url,
+                &cfg.endpoint.model,
+                calibrator,
+            );
             // Exclude stripped reasoning tokens from the carried-forward context estimate so a
             // long thinking block dropped by `for_model_with_wire` never triggers premature compaction.
             let has_valid_reasoning_blocks = match wire {
@@ -1100,16 +1133,56 @@ pub async fn run_turn(
                     last_reported_prompt_tokens = None;
                 }
                 truncation_recovered = false;
+                repetition_recovered = false;
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
                 stop_hook_retries = 0;
                 is_first_request_of_prompt = true;
+                doom_guard.reset_nudges();
                 if next_step >= effective_max_steps
                     && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
                     effective_max_steps = effective_max_steps.saturating_add(1);
                     follow_up_extensions += 1;
                     final_step_nudged = false;
+                }
+                continue;
+            }
+            // Single-shot recovery when a repetition loop aborted inside Reasoning or ToolArgs
+            // before any assistant text was emitted, so local thinking models recover cleanly
+            // instead of terminating the turn on a blank assistant message.
+            if let Some(abort) = &reply.repetition_abort
+                && reply.content.trim().is_empty()
+                && matches!(
+                    abort.channel,
+                    crate::wire::RepetitionChannel::Reasoning
+                        | crate::wire::RepetitionChannel::ToolArgs
+                )
+                && !repetition_recovered
+                && step + 1 < effective_max_steps
+                && !*stopped.borrow()
+            {
+                repetition_recovered = true;
+                next_step_effort_override = Some(match wire {
+                    crate::WireProtocol::GoogleGenAi | crate::WireProtocol::OpenAiResponses => {
+                        crate::models::ReasoningEffort::Low
+                    }
+                    _ => crate::models::ReasoningEffort::Off,
+                });
+                let nudge = if abort.channel == crate::wire::RepetitionChannel::ToolArgs {
+                    "Your previous tool call repeated degenerately and was aborted. Emit a smaller, targeted tool call or summarize your current progress."
+                } else {
+                    "Your previous reasoning repeated degenerately and was aborted. Skip lengthy reasoning and directly emit the next tool call or concise answer."
+                };
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({ "role": "user", "content": nudge }),
+                )?;
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    last_reported_prompt_tokens = None;
                 }
                 continue;
             }
@@ -1329,10 +1402,12 @@ pub async fn run_turn(
                     last_reported_prompt_tokens = None;
                 }
                 truncation_recovered = false;
+                repetition_recovered = false;
                 intent_nudges = 0;
                 malformed_tool_nudges = 0;
                 stop_hook_retries = 0;
                 is_first_request_of_prompt = true;
+                doom_guard.reset_nudges();
                 if next_step >= effective_max_steps {
                     effective_max_steps = effective_max_steps.saturating_add(1);
                     follow_up_extensions += 1;
@@ -1993,8 +2068,17 @@ pub async fn run_turn(
 
         // Persist any mid-batch steering messages immediately after the tool results.
         let had_steers = !pending_steers.is_empty();
-        if had_steers && wire == crate::WireProtocol::OpenAiCompletions {
-            last_reported_prompt_tokens = None;
+        if had_steers {
+            if wire == crate::WireProtocol::OpenAiCompletions {
+                last_reported_prompt_tokens = None;
+            }
+            truncation_recovered = false;
+            repetition_recovered = false;
+            intent_nudges = 0;
+            malformed_tool_nudges = 0;
+            stop_hook_retries = 0;
+            is_first_request_of_prompt = true;
+            doom_guard.reset_nudges();
         }
         for steer_msg in pending_steers {
             append_and_save(sessions, sink.as_ref(), &cfg.store, chat, steer_msg)?;

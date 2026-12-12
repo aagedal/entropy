@@ -482,10 +482,112 @@ fn repair_unclosed_delimiters(s: &str) -> Option<String> {
 }
 
 /// Extracts Hermes/Qwen/Llama-style `<tool_call>{"name": "...", "arguments": {...}}</tool_call>`
-/// blocks from assistant text when a local server fails to parse tool calls natively.
+/// Parses Qwen3/Hermes XML function syntax (`<function=name><parameter=k>v</parameter></function>`)
+/// into `(name, repaired_json_args)` if `name` is in `allowed_names`.
+fn parse_xml_function_call(
+    raw: &str,
+    allowed_names: &std::collections::HashSet<&str>,
+    allowed_tools: &[Value],
+) -> Option<(String, String)> {
+    const FN_OPEN: &str = "<function=";
+    const FN_CLOSE: &str = "</function>";
+    const PARAM_OPEN: &str = "<parameter=";
+    const PARAM_CLOSE: &str = "</parameter>";
+
+    let start = raw.find(FN_OPEN)?;
+    let after_eq = start + FN_OPEN.len();
+    let name_end = after_eq + raw[after_eq..].find('>')?;
+    let name = raw[after_eq..name_end].trim().trim_matches('"').trim_matches('\'');
+    if !allowed_names.contains(name) {
+        return None;
+    }
+    let body_start = name_end + 1;
+    let body_end = raw[body_start..]
+        .find(FN_CLOSE)
+        .map(|rel| body_start + rel)
+        .unwrap_or(raw.len());
+    let body = &raw[body_start..body_end];
+
+    let mut map = serde_json::Map::new();
+    let mut cursor = 0usize;
+    while let Some(p_rel) = body[cursor..].find(PARAM_OPEN) {
+        let p_start = cursor + p_rel + PARAM_OPEN.len();
+        let Some(k_rel) = body[p_start..].find('>') else {
+            break;
+        };
+        let key = body[p_start..p_start + k_rel]
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'');
+        let v_start = p_start + k_rel + 1;
+        let Some(v_end_rel) = body[v_start..].find(PARAM_CLOSE) else {
+            break;
+        };
+        let mut val_str = &body[v_start..v_start + v_end_rel];
+        // Strip single surrounding newline commonly emitted by Qwen3 XML templates while
+        // preserving internal indentation/newlines of code parameters.
+        if let Some(s) = val_str.strip_prefix('\n') {
+            val_str = s;
+        }
+        if let Some(s) = val_str.strip_suffix('\n') {
+            val_str = s;
+        }
+        if !key.is_empty() {
+            map.insert(key.to_string(), Value::String(val_str.to_string()));
+        }
+        cursor = v_start + v_end_rel + PARAM_CLOSE.len();
+    }
+
+    let schema = find_tool_parameters_schema(allowed_tools, name);
+    let raw_obj = Value::Object(map).to_string();
+    let repaired = repair_tool_arguments_with_schema(&raw_obj, schema);
+    Some((name.to_string(), repaired))
+}
+
+fn parse_json_tool_call_value(
+    v: &Value,
+    allowed_names: &std::collections::HashSet<&str>,
+    allowed_tools: &[Value],
+) -> Option<(String, String)> {
+    let name = v.get("name")?.as_str()?.trim();
+    if !allowed_names.contains(name) {
+        return None;
+    }
+    let schema = find_tool_parameters_schema(allowed_tools, name);
+    let args = match v.get("arguments").or_else(|| v.get("parameters")) {
+        Some(Value::Object(_)) => {
+            let raw_obj = v
+                .get("arguments")
+                .or_else(|| v.get("parameters"))
+                .unwrap()
+                .to_string();
+            repair_tool_arguments_with_schema(&raw_obj, schema)
+        }
+        Some(Value::String(s)) => {
+            let repaired = repair_tool_arguments_with_schema(s, schema);
+            if serde_json::from_str::<Value>(&repaired).is_ok_and(|v| v.is_object()) {
+                repaired
+            } else {
+                let quoted = Value::String(s.clone()).to_string();
+                let coerced = repair_tool_arguments_with_schema(&quoted, schema);
+                if serde_json::from_str::<Value>(&coerced).is_ok_and(|v| v.is_object()) {
+                    coerced
+                } else {
+                    repaired
+                }
+            }
+        }
+        _ => "{}".to_string(),
+    };
+    Some((name.to_string(), args))
+}
+
+/// Extracts fallback text-embedded tool calls (`<tool_call>{...}</tool_call>`, Qwen3 XML
+/// `<function=name><parameter=k>v</parameter></function>`, and Mistral `[TOOL_CALLS][...]`)
+/// from assistant text when a local server fails to parse tool calls natively.
 ///
-/// Only accepts calls whose `name` matches one of the offered `allowed_tools` so prose discussing
-/// `<tool_call>` syntax never misfires.
+/// Only accepts calls whose `name` matches one of the offered `allowed_tools` and ignores
+/// matches inside fenced or inline Markdown code spans so prose discussing syntax never misfires.
 pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (String, Vec<ToolCall>) {
     let allowed_names: std::collections::HashSet<&str> = allowed_tools
         .iter()
@@ -516,6 +618,7 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
     let mut cleaned = String::with_capacity(content.len());
     let mut cursor = 0usize;
 
+    // 1. `<tool_call>...</tool_call>` (JSON payload OR nested Qwen3 `<function=...>...</function>`).
     while let Some(rel_start) = content[cursor..].find(OPEN) {
         let start = cursor + rel_start;
         if in_code(start) {
@@ -530,45 +633,15 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
         };
         let body_end = body_start + rel_end;
         let raw_inner = content[body_start..body_end].trim();
-        let repaired_inner = repair_tool_arguments(raw_inner);
 
-        let parsed_call = serde_json::from_str::<Value>(&repaired_inner)
-            .ok()
-            .and_then(|v| {
-                let name = v.get("name")?.as_str()?.trim();
-                if !allowed_names.contains(name) {
-                    return None;
-                }
-                let schema = find_tool_parameters_schema(allowed_tools, name);
-                let args = match v.get("arguments").or_else(|| v.get("parameters")) {
-                    Some(Value::Object(_)) => {
-                        let raw_obj = v
-                            .get("arguments")
-                            .or_else(|| v.get("parameters"))
-                            .unwrap()
-                            .to_string();
-                        repair_tool_arguments_with_schema(&raw_obj, schema)
-                    }
-                    Some(Value::String(s)) => {
-                        // Try structural repair first; if `s` is a bare string argument (not JSON),
-                        // serialize as JSON string so schema-aware bare-string coercion can apply.
-                        let repaired = repair_tool_arguments_with_schema(s, schema);
-                        if serde_json::from_str::<Value>(&repaired).is_ok_and(|v| v.is_object()) {
-                            repaired
-                        } else {
-                            let quoted = Value::String(s.clone()).to_string();
-                            let coerced = repair_tool_arguments_with_schema(&quoted, schema);
-                            if serde_json::from_str::<Value>(&coerced).is_ok_and(|v| v.is_object()) {
-                                coerced
-                            } else {
-                                repaired
-                            }
-                        }
-                    }
-                    _ => "{}".to_string(),
-                };
-                Some((name.to_string(), args))
-            });
+        let parsed_call = if raw_inner.contains("<function=") {
+            parse_xml_function_call(raw_inner, &allowed_names, allowed_tools)
+        } else {
+            let repaired_inner = repair_tool_arguments(raw_inner);
+            serde_json::from_str::<Value>(&repaired_inner)
+                .ok()
+                .and_then(|v| parse_json_tool_call_value(&v, &allowed_names, allowed_tools))
+        };
 
         if let Some((name, arguments)) = parsed_call {
             cleaned.push_str(&content[cursor..start]);
@@ -580,22 +653,123 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
             });
             cursor = body_end + CLOSE.len();
         } else if content[body_start..body_end].contains(OPEN) {
-            // An unclosed prose `<tool_call>` preceded a real `<tool_call>...</tool_call>` block:
-            // preserve the prose mention and resume scanning from the nested opening tag.
             cleaned.push_str(&content[cursor..body_start]);
             cursor = body_start;
         } else {
-            // Leave unrecognized tag untouched.
             cleaned.push_str(&content[cursor..body_end + CLOSE.len()]);
             cursor = body_end + CLOSE.len();
         }
     }
 
-    if calls.is_empty() {
-        return (content.to_string(), Vec::new());
+    if !calls.is_empty() {
+        cleaned.push_str(&content[cursor..]);
+        return (cleaned.trim().to_string(), calls);
     }
-    cleaned.push_str(&content[cursor..]);
-    (cleaned.trim().to_string(), calls)
+
+    // 2. Standalone Qwen3 XML `<function=name><parameter=k>v</parameter></function>` blocks.
+    if content.contains("<function=") {
+        const FN_OPEN: &str = "<function=";
+        const FN_CLOSE: &str = "</function>";
+        cleaned.clear();
+        cursor = 0;
+        while let Some(rel_start) = content[cursor..].find(FN_OPEN) {
+            let start = cursor + rel_start;
+            if in_code(start) {
+                let after = start + FN_OPEN.len();
+                cleaned.push_str(&content[cursor..after]);
+                cursor = after;
+                continue;
+            }
+            let Some(rel_end) = content[start..].find(FN_CLOSE) else {
+                break;
+            };
+            let end = start + rel_end + FN_CLOSE.len();
+            if let Some((name, arguments)) =
+                parse_xml_function_call(&content[start..end], &allowed_names, allowed_tools)
+            {
+                cleaned.push_str(&content[cursor..start]);
+                calls.push(ToolCall {
+                    id: super::next_synthetic_call_id("call_text"),
+                    name,
+                    arguments,
+                });
+                cursor = end;
+            } else {
+                cleaned.push_str(&content[cursor..end]);
+                cursor = end;
+            }
+        }
+        if !calls.is_empty() {
+            cleaned.push_str(&content[cursor..]);
+            return (cleaned.trim().to_string(), calls);
+        }
+    }
+
+    // 3. Mistral / Devstral `[TOOL_CALLS][{"name": "...", "arguments": {...}}]` blocks.
+    if content.contains("[TOOL_CALLS]") {
+        const MARKER: &str = "[TOOL_CALLS]";
+        cleaned.clear();
+        cursor = 0;
+        while let Some(rel_start) = content[cursor..].find(MARKER) {
+            let start = cursor + rel_start;
+            if in_code(start) {
+                let after = start + MARKER.len();
+                cleaned.push_str(&content[cursor..after]);
+                cursor = after;
+                continue;
+            }
+            let json_start = start + MARKER.len();
+            let rest = &content[json_start..];
+            let trimmed_offset = rest.len() - rest.trim_start().len();
+            let abs_json_start = json_start + trimmed_offset;
+            let mut deserializer =
+                serde_json::Deserializer::from_str(&content[abs_json_start..]).into_iter::<Value>();
+            let parsed_ok = match deserializer.next() {
+                Some(Ok(Value::Array(items))) => {
+                    let mut extracted_here = Vec::new();
+                    for item in &items {
+                        if let Some(c) =
+                            parse_json_tool_call_value(item, &allowed_names, allowed_tools)
+                        {
+                            extracted_here.push(c);
+                        }
+                    }
+                    if extracted_here.is_empty() {
+                        None
+                    } else {
+                        Some((extracted_here, abs_json_start + deserializer.byte_offset()))
+                    }
+                }
+                Some(Ok(val @ Value::Object(_))) => {
+                    parse_json_tool_call_value(&val, &allowed_names, allowed_tools).map(|c| {
+                        (vec![c], abs_json_start + deserializer.byte_offset())
+                    })
+                }
+                _ => None,
+            };
+            if let Some((batch, end)) = parsed_ok {
+                cleaned.push_str(&content[cursor..start]);
+                for (name, arguments) in batch {
+                    calls.push(ToolCall {
+                        id: super::next_synthetic_call_id("call_text"),
+                        name,
+                        arguments,
+                    });
+                }
+                cursor = end;
+            } else {
+                let after = start + MARKER.len();
+                cleaned.push_str(&content[cursor..after]);
+                cursor = after;
+            }
+        }
+        if !calls.is_empty() {
+            cleaned.push_str(&content[cursor..]);
+            return (cleaned.trim().to_string(), calls);
+        }
+    }
+
+    (content.to_string(), Vec::new())
 }
 
 /// Finds byte ranges `[start, end)` of CommonMark inline backtick code spans (single and

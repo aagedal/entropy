@@ -2693,6 +2693,40 @@ fn cached_prefix_text_request_preserves_tools_disables_tool_calling_and_sets_cac
         Some(&hint),
     );
     assert_eq!(gem_body["toolConfig"]["functionCallingConfig"]["mode"], json!("NONE"));
+
+    // Anthropic cached compaction with High thinking caps budget_tokens to 1,024 instead of 16,384.
+    let mut anth_high = ModelEndpoint::new("https://api.anthropic.com/v1/messages", "k", "claude-sonnet-4-5", 200_000);
+    anth_high.reasoning_effort = ReasoningEffort::High;
+    let anth_body = build_cached_prefix_text_request(
+        &anth_high,
+        WireProtocol::AnthropicMessages,
+        "sys",
+        &msgs,
+        &tools,
+        1_024,
+        Some(&hint),
+    );
+    assert_eq!(anth_body["thinking"]["budget_tokens"], json!(1_024));
+    assert_eq!(anth_body["max_tokens"], json!(2_048));
+
+    // Qwen3 XML and Mistral [TOOL_CALLS] text tool-call extraction (ignoring code fences).
+    let (clean_xml, xml_calls) = extract_text_tool_calls(
+        "Inspecting now.\n<tool_call>\n<function=read>\n<parameter=path>Cargo.toml</parameter>\n</function>\n</tool_call>",
+        &tools,
+    );
+    assert_eq!(clean_xml, "Inspecting now.");
+    assert_eq!(xml_calls.len(), 1);
+    assert_eq!(xml_calls[0].name, "read");
+    assert!(xml_calls[0].arguments.contains("Cargo.toml"));
+
+    let (clean_m, m_calls) = extract_text_tool_calls(
+        "[TOOL_CALLS][{\"name\":\"read\",\"arguments\":{\"path\":\"README.md\"}}]",
+        &tools,
+    );
+    assert_eq!(clean_m, "");
+    assert_eq!(m_calls.len(), 1);
+    assert_eq!(m_calls[0].name, "read");
+    assert!(m_calls[0].arguments.contains("README.md"));
 }
 
 #[test]

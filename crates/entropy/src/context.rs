@@ -286,6 +286,37 @@ impl TokenCalibrator {
     }
 }
 
+fn calibrator_cache() -> &'static std::sync::Mutex<HashMap<(String, String), TokenCalibrator>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(String, String), TokenCalibrator>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Loads the process-wide cached [`TokenCalibrator`] for `(url, model)`, or a default `1.0`
+/// calibrator on first use so subsequent turns, compactions, and sub-agents start calibrated.
+pub fn load_cached_calibrator(url: &str, model: &str) -> TokenCalibrator {
+    let key = (url.trim().to_string(), model.trim().to_string());
+    calibrator_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).copied())
+        .unwrap_or_default()
+}
+
+/// Persists an updated [`TokenCalibrator`] for `(url, model)` into the process-wide cache.
+pub fn save_cached_calibrator(url: &str, model: &str, calibrator: TokenCalibrator) {
+    if calibrator.samples == 0 {
+        return;
+    }
+    let key = (url.trim().to_string(), model.trim().to_string());
+    if let Ok(mut map) = calibrator_cache().lock() {
+        if map.len() >= 64 && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, calibrator);
+    }
+}
+
 /// Persistent pruning epoch state keeping pruned prefixes byte-for-byte stable
 /// across consecutive steps and user turns so `llama-server` / MLX retain their KV cache prefix.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1911,26 +1942,50 @@ fn estimate_wire_message_tokens(msg: &Value) -> u64 {
 }
 
 /// Estimates a wire message's tokens while accounting for already-applied Stage 1 pruning stubs
-/// in `prune_state`, so compaction tail sizing reflects actual outgoing prompt size.
-fn estimate_pruned_wire_message_tokens(msg: &Value, prune_state: &PruneState) -> u64 {
+/// in `prune_state` and active-turn replayed `reasoning_content`, so compaction tail sizing
+/// reflects actual outgoing prompt size without double-subtracting or undercounting reasoning.
+fn estimate_pruned_wire_message_tokens(
+    msg: &Value,
+    prune_state: &PruneState,
+    in_active_turn: bool,
+) -> u64 {
     if msg["role"].as_str() == Some("tool")
         && let Some(cid) = msg["tool_call_id"].as_str()
         && prune_state.pruned_call_ids.contains(cid)
     {
-        return 32;
+        // Pruned stubs include optional key-def / error-tail excerpts (~340-480 chars ≈ 90-120 tok).
+        return 110;
     }
-    let base = estimate_wire_message_tokens(msg);
-    if let Some(rkey) = assistant_reasoning_key(msg)
-        && prune_state.pruned_reasoning_call_ids.contains(rkey)
+    let mut tokens = estimate_wire_message_tokens(msg);
+    let is_pruned_reasoning = assistant_reasoning_key(msg)
+        .is_some_and(|rkey| prune_state.pruned_reasoning_call_ids.contains(rkey));
+    let has_tool_calls = msg
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    // `estimate_wire_message_tokens` strips `reasoning`, which matches completed turns. Within the
+    // active turn, assistant tool-call turns replay `reasoning` as `reasoning_content` unless
+    // pruned in `prune_state`.
+    if in_active_turn && msg["role"].as_str() == Some("assistant") && has_tool_calls {
+        let already_counted_rc = msg.get("reasoning_content").and_then(Value::as_str);
+        if is_pruned_reasoning {
+            if let Some(rc) = already_counted_rc {
+                let r_tok = (rc.len() as u64).div_ceil(4);
+                tokens = tokens.saturating_sub(r_tok).max(1);
+            }
+        } else if already_counted_rc.is_none()
+            && let Some(r) = msg.get("reasoning").and_then(Value::as_str)
+            && !r.is_empty()
+        {
+            tokens = tokens.saturating_add((r.len() as u64).div_ceil(4) + 5);
+        }
+    } else if is_pruned_reasoning
+        && let Some(rc) = msg.get("reasoning_content").and_then(Value::as_str)
     {
-        let r_tok = msg
-            .get("reasoning_content")
-            .or_else(|| msg.get("reasoning"))
-            .and_then(Value::as_str)
-            .map_or(0, |s| (s.len() as u64).div_ceil(4));
-        return base.saturating_sub(r_tok).max(1);
+        let r_tok = (rc.len() as u64).div_ceil(4);
+        tokens = tokens.saturating_sub(r_tok).max(1);
     }
-    base
+    tokens
 }
 
 /// Chooses a token-budgeted compaction cut point in `chat.messages` keeping roughly
@@ -1957,13 +2012,22 @@ pub fn plan_compaction(
         return None;
     }
 
+    let last_user_idx = (start..total)
+        .rev()
+        .find(|&i| chat.messages[i]["role"].as_str() == Some("user"));
+    let is_active_turn_idx = |idx: usize| last_user_idx.is_none_or(|u| idx > u);
+
     let min_keep = min_keep_messages.max(1).min(active_len.saturating_sub(2));
     let mut kept_tokens = 0u64;
     let mut kept_msgs = 0usize;
     let mut split = total;
 
     for idx in (start..total).rev() {
-        let msg_tokens = estimate_pruned_wire_message_tokens(&chat.messages[idx], &chat.prune_state);
+        let msg_tokens = estimate_pruned_wire_message_tokens(
+            &chat.messages[idx],
+            &chat.prune_state,
+            is_active_turn_idx(idx),
+        );
         let would_exceed = kept_msgs >= min_keep && kept_tokens.saturating_add(msg_tokens) > keep_recent_tokens;
         if would_exceed {
             break;
@@ -1984,9 +2048,14 @@ pub fn plan_compaction(
         split -= 1;
     }
     if split < orig_split {
-        let back_tokens: u64 = chat.messages[split..total]
-            .iter()
-            .map(|m| estimate_pruned_wire_message_tokens(m, &chat.prune_state))
+        let back_tokens: u64 = (split..total)
+            .map(|i| {
+                estimate_pruned_wire_message_tokens(
+                    &chat.messages[i],
+                    &chat.prune_state,
+                    is_active_turn_idx(i),
+                )
+            })
             .sum();
         if back_tokens > keep_recent_tokens {
             let mut fwd = orig_split;

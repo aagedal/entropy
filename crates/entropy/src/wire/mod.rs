@@ -140,9 +140,16 @@ impl CacheHint {
 
     /// Cache affinity hint for an isolated sub-agent (`id_slot: 1`, `entropy:sub:<subagent_id>`).
     pub fn subagent(subagent_id: &str) -> Self {
+        Self::subagent_with_slot(subagent_id, Some(SUBAGENT_CACHE_SLOT))
+    }
+
+    /// Cache affinity hint for an isolated sub-agent with an explicit optional `llama-server`
+    /// `id_slot` (use `None` when multiple local sub-agents run concurrently so they don't
+    /// fight over the same KV slot).
+    pub fn subagent_with_slot(subagent_id: &str, local_slot: Option<i32>) -> Self {
         Self {
             prompt_cache_key: normalize_cache_key("entropy:sub:", subagent_id),
-            local_slot: Some(SUBAGENT_CACHE_SLOT),
+            local_slot,
         }
     }
 }
@@ -656,7 +663,12 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     let wire = endpoint.wire_protocol();
     let remaining_window = if endpoint.context_window > 0 {
         let sys_val = json!({ "role": "system", "content": system_prompt });
-        let est_prompt = crate::context::estimate_request_tokens(&sys_val, messages, tools);
+        let raw_est = crate::context::estimate_request_tokens(&sys_val, messages, tools);
+        let calibrator = crate::context::load_cached_calibrator(
+            &endpoint.completions_url,
+            &endpoint.model,
+        );
+        let est_prompt = calibrator.adjust(raw_est);
         Some(endpoint.context_window.saturating_sub(est_prompt))
     } else {
         None
@@ -865,7 +877,9 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                         .then(|| "transient stream error".to_string());
                     break 'attempt Err((err, retry_reason));
                 }
-                if let Some(abort) = repetition_guard.check(&reply.content, &reply.reasoning) {
+                if let Some(abort) =
+                    repetition_guard.check_with_calls(&reply.content, &reply.reasoning, &calls)
+                {
                     apply_repetition_abort(&mut reply, &mut calls, abort);
                     if let Some(cb) = on_delta.as_deref_mut() {
                         cb(&reply.content, &reply.reasoning);
@@ -967,9 +981,15 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     }
     reply.calls = calls;
 
-    // Fallback for local models that occasionally emit `<tool_call>{...}</tool_call>` in text
-    // when server-side tool-call parsing slips.
-    if reply.calls.is_empty() && !tools.is_empty() && reply.content.contains("<tool_call>") {
+    // Fallback for local models that occasionally emit `<tool_call>{...}</tool_call>`,
+    // Qwen3 XML `<function=...>`, or Mistral `[TOOL_CALLS]` in text when server-side
+    // tool-call parsing slips.
+    if reply.calls.is_empty()
+        && !tools.is_empty()
+        && (reply.content.contains("<tool_call>")
+            || reply.content.contains("<function=")
+            || reply.content.contains("[TOOL_CALLS]"))
+    {
         let (cleaned, extracted) = extract_text_tool_calls(&reply.content, tools);
         if !extracted.is_empty() {
             reply.content = cleaned;
@@ -1070,15 +1090,20 @@ pub fn build_cached_prefix_text_request(
                 }
             }
             apply_cache_hints(&mut body, endpoint, wire, cache_hint);
-            if is_local_url(&endpoint.completions_url) {
+            // Match the active turn's local thinking template so `id_slot: 0` keeps a valid KV
+            // prefix cache (toggling `enable_thinking` mutates token 0 on Qwen/DeepSeek templates).
+            if is_local_url(&endpoint.completions_url)
+                && endpoint.reasoning_effort == ReasoningEffort::Off
+            {
                 body["reasoning_effort"] = json!("none");
                 body["chat_template_kwargs"] = json!({ "enable_thinking": false });
             }
             body
         }
         WireProtocol::AnthropicMessages => {
-            // Preserve the active turn's `thinking` setting so Anthropic's ephemeral prompt cache
-            // stays warm across cached-prefix compaction requests.
+            // Preserve the active turn's `thinking` toggle so Anthropic's ephemeral prompt cache
+            // stays warm, while capping `budget_tokens` to the minimum (1,024) so compaction never
+            // inflates `max_tokens` to 21k+ right when context is near full.
             let mut body = build_anthropic_request_with_effort(
                 &endpoint.model,
                 system_prompt,
@@ -1088,6 +1113,13 @@ pub fn build_cached_prefix_text_request(
                 max_tokens,
                 endpoint.reasoning_effort,
             );
+            if body.get("thinking").is_some() {
+                body["thinking"] = json!({
+                    "type": "enabled",
+                    "budget_tokens": 1_024,
+                });
+                body["max_tokens"] = json!(max_tokens.saturating_add(1_024).max(1_536));
+            }
             if !tools.is_empty() {
                 body["tool_choice"] = json!({ "type": "none" });
             }
@@ -1588,14 +1620,23 @@ async fn send_request_with_retry<'a, 'b>(
                     if wire == WireProtocol::OpenAiCompletions
                         && is_local_url(&endpoint.completions_url)
                     {
-                        if outgoing.get("id_slot").is_some() {
+                        let likely_slot_or_field_err = lower_msg.contains("slot")
+                            || lower_msg.contains("cache_prompt")
+                            || lower_msg.contains("unknown")
+                            || lower_msg.contains("unexpected")
+                            || lower_msg.contains("extra")
+                            || lower_msg.contains("unrecognized")
+                            || lower_msg.contains("unsupported")
+                            || lower_msg.contains("not allowed")
+                            || lower_msg.contains("invalid");
+                        if likely_slot_or_field_err && outgoing.get("id_slot").is_some() {
                             if let Some(map) = outgoing.to_mut().as_object_mut() {
                                 map.remove("id_slot");
                             }
                             pending_downgrade = Some(LocalCacheSupport::PromptOnly);
                             continue;
                         }
-                        if outgoing.get("cache_prompt").is_some() {
+                        if likely_slot_or_field_err && outgoing.get("cache_prompt").is_some() {
                             if let Some(map) = outgoing.to_mut().as_object_mut() {
                                 map.remove("cache_prompt");
                             }
@@ -2641,9 +2682,10 @@ pub async fn warm_prompt_cache(
         return Ok(None);
     };
     let prefix = &messages[..=last_user_idx];
-    // Preserve the active `reasoning_effort` so Anthropic extended-thinking sessions warm the
-    // exact same prompt-cache key (`thinking` config is part of Anthropic's cache key).
-    let body = build_anthropic_request_with_effort(
+    // Preserve the active `reasoning_effort` toggle so Anthropic extended-thinking sessions warm
+    // the exact same prompt-cache key, while clamping `budget_tokens` to Anthropic's minimum
+    // (1,024) and `max_tokens` to 1,025 so a keepalive ping never burns 6k-21.8k output tokens.
+    let mut body = build_anthropic_request_with_effort(
         &endpoint.model,
         system_prompt,
         prefix,
@@ -2652,6 +2694,13 @@ pub async fn warm_prompt_cache(
         1,
         endpoint.reasoning_effort,
     );
+    if body.get("thinking").is_some() {
+        body["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": 1_024,
+        });
+        body["max_tokens"] = json!(1_025);
+    }
     let opts = StreamOptions {
         max_retries: 0,
         base_backoff: Duration::from_millis(500),

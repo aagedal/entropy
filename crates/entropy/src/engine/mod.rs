@@ -687,11 +687,27 @@ impl DoomLoopGuard {
         self.total_nudges
     }
 
+    /// Resets turn-scoped nudge counters (e.g. after user mid-turn steering).
+    pub fn reset_nudges(&mut self) {
+        self.total_nudges = 0;
+        self.streak = 0;
+        self.bash_error_streak = 0;
+        self.consec_error_streak = 0;
+        self.edit_fail_streaks.clear();
+    }
+
     /// Records a completed tool call and returns a short nudge string if a doom loop triggered.
     pub fn record(&mut self, tool: &str, raw_args: &str, result: &str) -> Option<String> {
         let nudge = self.record_inner(tool, raw_args, result);
         if nudge.is_some() {
             self.total_nudges = self.total_nudges.saturating_add(1);
+        } else if self.total_nudges > 0
+            && ((matches!(tool, "edit" | "write") && !result.starts_with("Error:"))
+                || (tool == "bash" && extract_normalized_error_signature(tool, result).is_none()))
+        {
+            // Genuine forward progress (a clean edit/write or passing command) decays prior
+            // stall count so long multi-phase refactors don't falsely trip the circuit breaker.
+            self.total_nudges = self.total_nudges.saturating_sub(1);
         }
         nudge
     }
@@ -939,31 +955,43 @@ fn normalize_error_line(raw: &str) -> Option<String> {
     if lower.is_empty() {
         return None;
     }
-    // Collapse numeric runs (`src/lib.rs:42:10` -> `src/lib.rs:#:#`, `after 120 s` -> `after # s`)
-    // and whitespace so minor line shifts or timing differences still produce the same signature.
+    // Collapse standalone numeric runs and line/col coordinates (`src/lib.rs:42:10` -> `src/lib.rs:#:#`,
+    // `after 120 s` -> `after # s`) while preserving identifier/error-code digits (`e0308`, `ts2322`,
+    // `test_1`) so distinct compiler errors or sequential test fixes aren't conflated.
+    let chars: Vec<char> = lower.chars().collect();
     let mut out = String::with_capacity(lower.len().min(120));
-    let mut in_digits = false;
+    let mut i = 0usize;
     let mut last_space = false;
-    for ch in lower.chars() {
+    while i < chars.len() && out.len() < 120 {
+        let ch = chars[i];
         if ch.is_ascii_digit() {
-            if !in_digits {
-                out.push('#');
-                in_digits = true;
-                last_space = false;
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
             }
+            let prev = start.checked_sub(1).and_then(|p| chars.get(p)).copied();
+            let attached_to_ident = prev.is_some_and(|p| p.is_ascii_alphabetic() || p == '_');
+            if attached_to_ident {
+                for &d in &chars[start..i] {
+                    if out.len() >= 120 {
+                        break;
+                    }
+                    out.push(d);
+                }
+            } else {
+                out.push('#');
+            }
+            last_space = false;
         } else if ch.is_whitespace() {
-            in_digits = false;
             if !last_space && !out.is_empty() {
                 out.push(' ');
                 last_space = true;
             }
+            i += 1;
         } else {
-            in_digits = false;
             last_space = false;
             out.push(ch);
-        }
-        if out.len() >= 120 {
-            break;
+            i += 1;
         }
     }
     let cleaned = out.trim().to_string();

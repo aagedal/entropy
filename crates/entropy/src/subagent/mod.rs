@@ -125,6 +125,7 @@ enum BudgetStopReason {
     StepLimit,
     TokenBudget,
     TimeBudget,
+    DoomLoop,
 }
 
 /// Execution mode for an isolated sub-agent.
@@ -653,12 +654,12 @@ pub async fn run_subagent_loop_with_capabilities(
         let (mut workspace, mut system_text) = match req.mode {
             SubagentMode::ReadOnly => {
                 let ws = Workspace::new(folders, None, false)?;
+                // Keep `req.role` out of the system prompt prefix so sibling sub-agents share an
+                // identical system + tools + AGENTS.md + MEMORY.md KV/prompt cache prefix.
                 let prompt = format!(
-                    "You are a focused read-only sub-agent ({}) helping a parent coding agent on project \"{}\". \
+                    "You are a focused read-only sub-agent helping a parent coding agent on project \"{project_name}\". \
                      Start with `read(outline: true)` (works on directories and files) or `grep` before full-file reads; batch targeted `read` (`offset`/`limit`) calls in parallel. \
-                     Avoid re-reading files already inspected; once you have the required facts, stop calling tools and return a terse, structured bullet/table answer without redundant prose.",
-                    req.role,
-                    project_name
+                     Avoid re-reading files already inspected; once you have the required facts, stop calling tools and return a terse, structured bullet/table answer without redundant prose."
                 );
                 (ws, prompt)
             }
@@ -673,10 +674,8 @@ pub async fn run_subagent_loop_with_capabilities(
                 let ws = Workspace::new(folders, Some(verify_runner), false)?
                     .with_idle_background_timeout(None);
                 let prompt = format!(
-                    "You are a focused verification sub-agent ({}) helping a parent coding agent on project \"{}\". \
-                     You may inspect files (`read`, `glob`, `grep`) and run verification commands (`bash`, e.g. tests, builds, linters) without editing files. Return a concise, structured summary of pass/fail results, exact failing locations, and root causes.",
-                    req.role,
-                    project_name
+                    "You are a focused verification sub-agent helping a parent coding agent on project \"{project_name}\". \
+                     You may inspect files (`read`, `glob`, `grep`) and run verification commands (`bash`, e.g. tests, builds, linters) without editing files. Return a concise, structured summary of pass/fail results, exact failing locations, and root causes."
                 );
                 (ws, prompt)
             }
@@ -742,10 +741,8 @@ pub async fn run_subagent_loop_with_capabilities(
                 }];
                 let ws = Workspace::new(&wt_folders, wt_runner, true)?;
                 let prompt = format!(
-                    "You are an isolated implementation sub-agent ({}) working in a dedicated git worktree of \"{}\". \
-                     Inspect relevant files, apply focused edits (`edit`/`write`), verify with `bash` when available, and return a concise summary of what changed and what was verified. Your worktree diff will be captured automatically for the parent agent.",
-                    req.role,
-                    project_name
+                    "You are an isolated implementation sub-agent working in a dedicated git worktree of \"{project_name}\". \
+                     Inspect relevant files, apply focused edits (`edit`/`write`), verify with `bash` when available, and return a concise summary of what changed and what was verified. Your worktree diff will be captured automatically for the parent agent."
                 );
                 worktree = Some(wt);
                 (ws, prompt)
@@ -791,12 +788,20 @@ pub async fn run_subagent_loop_with_capabilities(
             .as_ref()
             .map(|c| c.prune_state.clone())
             .unwrap_or_default();
-        let mut calibrator = crate::context::TokenCalibrator::default();
+        let mut calibrator = crate::context::load_cached_calibrator(
+            &endpoint.completions_url,
+            &endpoint.model,
+        );
         let mut last_reported_prompt_tokens: Option<u64> = None;
         let mut doom_guard = DoomLoopGuard::default();
         let system = json!({ "role": "system", "content": system_text });
+        let initial_user_prompt = if req.role.trim().is_empty() {
+            req.prompt.clone()
+        } else {
+            format!("[Role: {}]\n{}", req.role.trim(), req.prompt)
+        };
         let mut messages = if prior_messages.is_empty() {
-            vec![json!({ "role": "user", "content": req.prompt })]
+            vec![json!({ "role": "user", "content": initial_user_prompt })]
         } else {
             prior_messages
         };
@@ -814,6 +819,8 @@ pub async fn run_subagent_loop_with_capabilities(
         let mut soft_nudged = false;
         let mut truncation_retried = false;
         let mut malformed_tool_retried = false;
+        let mut intent_nudged = false;
+        let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
 
         for step in 0..max_steps {
             if *parent_cancel.borrow() || *subagent_cancel.borrow() {
@@ -830,18 +837,25 @@ pub async fn run_subagent_loop_with_capabilities(
                 last_reported_prompt_tokens,
             );
             if prune_report.epoch_triggered {
+                last_reported_prompt_tokens = None;
                 workspace.clear_read_cache();
-                workspace.clear_loaded_instructions();
                 if let Some(chat) = child_chat.as_mut() {
                     chat.prune_state = prune_state.clone();
                 }
             }
 
+            let step_endpoint_override = next_step_effort_override.take().map(|eff| {
+                let mut ep = endpoint.clone();
+                ep.reasoning_effort = eff;
+                ep
+            });
+            let active_endpoint = step_endpoint_override.as_ref().unwrap_or(endpoint);
+
             let reply = {
                 let mut overflow_retried = false;
                 loop {
                     let step_res = tokio::select! {
-                        r = stream_subagent_reply(&req.id, &client, endpoint, &system_text, &active, &tools, observer) => r,
+                        r = stream_subagent_reply(&req.id, &client, active_endpoint, &system_text, &active, &tools, observer) => r,
                         _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                         _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                         _ = wait_deadline(deadline) => {
@@ -857,6 +871,7 @@ pub async fn run_subagent_loop_with_capabilities(
                             overflow_retried = true;
                             if context::emergency_prune_tool_outputs(&mut active, &mut prune_state) > 0
                             {
+                                last_reported_prompt_tokens = None;
                                 workspace.clear_read_cache();
                                 step_est_prompt =
                                     context::estimate_request_tokens(&system, &active, &tools);
@@ -880,6 +895,11 @@ pub async fn run_subagent_loop_with_capabilities(
             );
             if let Some(u) = reply.usage {
                 calibrator.record(step_est_prompt, u.prompt_tokens);
+                crate::context::save_cached_calibrator(
+                    &endpoint.completions_url,
+                    &endpoint.model,
+                    calibrator,
+                );
                 let has_valid_reasoning_blocks = match wire {
                     crate::WireProtocol::AnthropicMessages => {
                         reply.reasoning_blocks.iter().any(|b| match b["type"].as_str() {
@@ -919,6 +939,8 @@ pub async fn run_subagent_loop_with_capabilities(
             } else {
                 last_reported_prompt_tokens = None;
             }
+            // Weight cached prompt tokens at 10% against the sub-agent token budget so 90%-cache-hit
+            // local runs aren't cut off prematurely after a handful of fast KV-cached steps.
             let step_tokens = reply.usage.map_or_else(
                 || {
                     let out_est = ((reply.content.len() + reply.reasoning.len()) as u64)
@@ -927,10 +949,14 @@ pub async fn run_subagent_loop_with_capabilities(
                     calibrator.adjust(step_est_prompt).saturating_add(out_est)
                 },
                 |u| {
-                    if u.total_tokens > 0 {
-                        u.total_tokens
+                    let cached = u.cached_tokens.min(u.prompt_tokens);
+                    let uncached = u.prompt_tokens.saturating_sub(cached);
+                    let weighted_prompt = uncached.saturating_add(cached / 10);
+                    let weighted = weighted_prompt.saturating_add(u.completion_tokens);
+                    if weighted > 0 {
+                        weighted
                     } else {
-                        u.prompt_tokens.saturating_add(u.completion_tokens)
+                        u.total_tokens
                     }
                 },
             );
@@ -975,6 +1001,15 @@ pub async fn run_subagent_loop_with_capabilities(
                         && !*subagent_cancel.borrow()
                     {
                         truncation_retried = true;
+                        if reply.is_cut_mid_thought() {
+                            next_step_effort_override = Some(match wire {
+                                crate::WireProtocol::GoogleGenAi
+                                | crate::WireProtocol::OpenAiResponses => {
+                                    crate::models::ReasoningEffort::Low
+                                }
+                                _ => crate::models::ReasoningEffort::Off,
+                            });
+                        }
                         let retry_prompt = json!({
                             "role": "user",
                             "content": "Your previous response hit the token limit before producing a final answer. Provide your concise final summary directly."
@@ -1010,6 +1045,31 @@ pub async fn run_subagent_loop_with_capabilities(
                     let retry_prompt = json!({
                         "role": "user",
                         "content": crate::engine::MALFORMED_TOOL_CALL_NUDGE
+                    });
+                    messages.push(retry_prompt.clone());
+                    save_child_message(
+                        persistence,
+                        &mut child_chat,
+                        retry_prompt,
+                        "running",
+                        has_usage.then_some(cumulative_usage),
+                        started_at,
+                    );
+                    continue;
+                }
+                if !intent_nudged
+                    && !sub_tool_names.is_empty()
+                    && !reply.is_truncated()
+                    && !reply.is_cut_mid_thought()
+                    && step + 1 < max_steps
+                    && !*parent_cancel.borrow()
+                    && !*subagent_cancel.borrow()
+                    && crate::engine::is_short_intent_without_action(trimmed)
+                {
+                    intent_nudged = true;
+                    let retry_prompt = json!({
+                        "role": "user",
+                        "content": "Proceed immediately with the tool call(s) you just described rather than only announcing them."
                     });
                     messages.push(retry_prompt.clone());
                     save_child_message(
@@ -1312,7 +1372,7 @@ pub async fn run_subagent_loop_with_capabilities(
             };
 
             let total_calls = reply.calls.len();
-            let used_tokens = est_cumulative_tokens.max(cumulative_usage.total_tokens);
+            let used_tokens = est_cumulative_tokens;
             let elapsed = started_at.elapsed();
             let hit_token_budget = sub_budget
                 .max_tokens
@@ -1378,6 +1438,10 @@ pub async fn run_subagent_loop_with_capabilities(
                 );
             }
 
+            if doom_guard.total_nudges() >= 3 {
+                stop_reason = BudgetStopReason::DoomLoop;
+                break;
+            }
             if hit_token_budget {
                 stop_reason = BudgetStopReason::TokenBudget;
                 break;
@@ -1403,6 +1467,7 @@ pub async fn run_subagent_loop_with_capabilities(
             BudgetStopReason::StepLimit => "research step limit",
             BudgetStopReason::TokenBudget => "research token budget",
             BudgetStopReason::TimeBudget => "research time budget",
+            BudgetStopReason::DoomLoop => "repeated tool-call loop limit",
         };
         let synthesis_prompt = json!({
             "role": "user",
@@ -1423,7 +1488,15 @@ pub async fn run_subagent_loop_with_capabilities(
             started_at,
         );
 
-        context::apply_pruning_epoch(&system, &mut active, &tools, &budget, &mut prune_state);
+        let _ = context::apply_pruning_epoch_with_observed(
+            &system,
+            &mut active,
+            &tools,
+            &budget,
+            &mut prune_state,
+            Some(&calibrator),
+            last_reported_prompt_tokens,
+        );
         const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(60);
         let synth_deadline = tokio::time::Instant::now() + SYNTHESIS_TIMEOUT;
         let mut synth_tools: &[Value] = &tools;
@@ -1806,16 +1879,56 @@ pub struct DefaultSubagentHandler {
 }
 
 impl SubagentHandler for DefaultSubagentHandler {
+    fn tool_definition(&self) -> Value {
+        let mut modes = vec!["read_only"];
+        if self.capabilities.runner.is_some() {
+            modes.push("verify");
+        }
+        if self.capabilities.allow_worktree {
+            modes.push("worktree");
+        }
+        let mut props = serde_json::Map::new();
+        props.insert("role".into(), json!({ "type": "string" }));
+        props.insert("description".into(), json!({ "type": "string" }));
+        props.insert("prompt".into(), json!({ "type": "string" }));
+        if modes.len() > 1 {
+            props.insert("mode".into(), json!({ "type": "string", "enum": modes }));
+        }
+        props.insert("resume".into(), json!({ "type": "string", "description": "Prior id" }));
+        props.insert("max_steps".into(), json!({ "type": "integer" }));
+        if self.capabilities.allow_worktree {
+            props.insert(
+                "apply_patch".into(),
+                json!({ "type": "string", "description": "Patch path" }),
+            );
+        }
+        let desc = if self.capabilities.allow_worktree {
+            "Delegate a task to an isolated sub-agent, resume one, or apply a worktree patch."
+        } else if self.capabilities.runner.is_some() {
+            "Delegate a read-only or verification task to an isolated sub-agent, or resume one."
+        } else {
+            "Delegate a read-only exploration task to an isolated sub-agent, or resume one."
+        };
+        json!({
+            "type": "function",
+            "function": {
+                "name": "subagent",
+                "description": desc,
+                "parameters": {
+                    "type": "object",
+                    "properties": Value::Object(props),
+                    "required": []
+                }
+            }
+        })
+    }
+
     fn prefers_sequential(&self) -> bool {
-        is_local_url(&self.endpoint.completions_url)
+        crate::profile::RuntimeProfile::detect(&self.endpoint).subagent_max_concurrency <= 1
     }
 
     fn max_concurrency(&self) -> usize {
-        if self.prefers_sequential() {
-            1
-        } else {
-            crate::profile::RuntimeProfile::detect(&self.endpoint).subagent_max_concurrency
-        }
+        crate::profile::RuntimeProfile::detect(&self.endpoint).subagent_max_concurrency.max(1)
     }
 
     fn run(
@@ -2518,7 +2631,16 @@ async fn stream_subagent_reply_with_options(
             });
         }
     };
-    let cache_hint = crate::wire::CacheHint::subagent(sub_id);
+    // When `CapableLocal` runs multiple local sub-agents concurrently, omit `id_slot` so
+    // `llama-server` assigns free slots instead of thrashing all workers on `SUBAGENT_CACHE_SLOT`.
+    let local_slot = if is_local_url(&endpoint.completions_url)
+        && crate::profile::RuntimeProfile::detect(endpoint).subagent_max_concurrency > 1
+    {
+        None
+    } else {
+        Some(crate::wire::SUBAGENT_CACHE_SLOT)
+    };
+    let cache_hint = crate::wire::CacheHint::subagent_with_slot(sub_id, local_slot);
     crate::wire::stream_chat_with_cache_and_tool_choice(
         client,
         endpoint,

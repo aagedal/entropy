@@ -791,6 +791,9 @@ pub struct EntropyConfig {
     pub show_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expand_tools: Option<bool>,
+    /// Persisted TUI theme preset (`dark` | `light` | `ansi` | `mono`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     /// Optional shell command run after `edit`/`write` to append diagnostics on non-zero exit
     /// (e.g. `"cargo check --message-format=short"` or `"tsc --noEmit"`). Supports `{{path}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -907,6 +910,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("sandbox_writable_paths", &self.sandbox_writable_paths)
             .field("show_thinking", &self.show_thinking)
             .field("expand_tools", &self.expand_tools)
+            .field("theme", &self.theme)
             .field("post_edit_check", &self.post_edit_check)
             .field("post_edit_check_timeout_secs", &self.post_edit_check_timeout_secs)
             .field("web_fetch", &self.web_fetch)
@@ -1265,7 +1269,7 @@ impl EntropyConfig {
         // Always-safe UI & compaction preferences.
         safe.show_thinking = self.show_thinking;
         safe.expand_tools = self.expand_tools;
-        safe.first_step_effort = self.first_step_effort;
+        safe.theme = self.theme.clone();
         safe.compaction = self.compaction.clone();
         if let Some(secs) = self.stream_idle_timeout_secs {
             if (30..=600).contains(&secs) {
@@ -1970,6 +1974,9 @@ impl EntropyConfig {
         }
         if other.expand_tools.is_some() {
             self.expand_tools = other.expand_tools;
+        }
+        if other.theme.is_some() {
+            self.theme = other.theme;
         }
         if other_post_edit_check.is_some() {
             self.post_edit_check = other_post_edit_check;
