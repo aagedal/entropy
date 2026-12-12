@@ -1877,7 +1877,12 @@ fn spawn_clipboard_image_attach(tx: &mpsc::UnboundedSender<TuiEvent>) {
             let _ = std::fs::remove_file(&tmp);
             Err("No image found in clipboard (requires `wl-paste`, `xclip`, `pngpaste`, or macOS clipboard image).".into())
         } else {
-            let loaded = ImageAttachment::from_path(&tmp).map_err(|e| format!("Clipboard image error: {e:#}"));
+            let loaded = ImageAttachment::from_path(&tmp)
+                .map(|mut img| {
+                    img.name = "clipboard.png".into();
+                    img
+                })
+                .map_err(|e| format!("Clipboard image error: {e:#}"));
             let _ = std::fs::remove_file(&tmp);
             loaded
         };
@@ -1885,38 +1890,8 @@ fn spawn_clipboard_image_attach(tx: &mpsc::UnboundedSender<TuiEvent>) {
     });
 }
 
-#[allow(dead_code)]
-fn attach_clipboard_image(state: &mut AppState) {
-    let tmp = std::env::temp_dir().join(format!(
-        "entropy-clip-{}-{}.png",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis())
-    ));
-    let captured = capture_clipboard_png(&tmp);
-    if !captured {
-        let _ = std::fs::remove_file(&tmp);
-        state.push_notice(
-            "No image found in clipboard (requires `wl-paste`, `xclip`, `pngpaste`, or macOS clipboard image).",
-            false,
-        );
-        return;
-    }
-    match ImageAttachment::from_path(&tmp) {
-        Ok(mut img) => {
-            img.name = "clipboard.png".into();
-            state.pending_images.push(img);
-            state.push_notice("Attached image from clipboard (`clipboard.png`).", false);
-        }
-        Err(e) => {
-            state.push_notice(format!("Couldn't attach clipboard image: {e:#}"), true);
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
-}
-
 fn capture_clipboard_png(dest: &std::path::Path) -> bool {
+    #[cfg(unix)]
     use std::process::{Command, Stdio};
     #[cfg(target_os = "macos")]
     {
