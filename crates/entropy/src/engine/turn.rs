@@ -305,7 +305,12 @@ pub async fn run_turn(
                     if let Some(hooks) = &cfg.hooks
                         && hooks.has_event(HookEvent::PreTool)
                         && let PreToolHookOutcome::Block { reason } = hooks
-                            .run_pre_tool(&item.call.name, call_path.as_deref(), stopped.clone())
+                            .run_pre_tool_with_args(
+                                &item.call.name,
+                                call_path.as_deref(),
+                                Some(&item.call.arguments),
+                                stopped.clone(),
+                            )
                             .await
                     {
                         interrupted_other += 1;
@@ -1771,7 +1776,12 @@ pub async fn run_turn(
             } else if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PreTool)
                 && let PreToolHookOutcome::Block { reason } = hooks
-                    .run_pre_tool(&call.name, call_path.as_deref(), stopped.clone())
+                    .run_pre_tool_with_args(
+                        &call.name,
+                        call_path.as_deref(),
+                        Some(&call.arguments),
+                        stopped.clone(),
+                    )
                     .await
             {
                 sink.emit(HarnessEvent::Notice {
@@ -1957,7 +1967,12 @@ pub async fn run_turn(
                 && let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTool)
                 && let Some(diag) = hooks
-                    .run_post_tool(&call.name, call_path.as_deref(), stopped.clone())
+                    .run_post_tool_with_args(
+                        &call.name,
+                        call_path.as_deref(),
+                        Some(&call.arguments),
+                        stopped.clone(),
+                    )
                     .await
             {
                 crate::attachments::append_tool_result_note(&mut result, &diag);

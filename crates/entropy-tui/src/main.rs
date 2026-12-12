@@ -1181,6 +1181,16 @@ async fn tui_event_loop(
                                 }
                                 term_events = EventStream::new();
                             }
+                            LoopEffect::EditConfig => {
+                                drop(term_events);
+                                if let Err(err) = open_config_editor(terminal, &mut state) {
+                                    state.push_notice(format!("Config editor error: {err:#}"), true);
+                                }
+                                term_events = EventStream::new();
+                            }
+                            LoopEffect::PasteClipboardImage => {
+                                attach_clipboard_image(&mut state);
+                            }
                             LoopEffect::RawScrollback => {
                                 if state.inline_mode {
                                     state.raw_mode = !state.raw_mode;
@@ -1220,8 +1230,10 @@ async fn tui_event_loop(
                     Event::Paste(pasted)
                         if state.overlay.is_none() && state.pending_approval.is_none() =>
                     {
-                        state.composer.insert_str(&pasted);
-                        state.on_composer_edited();
+                        if !try_attach_dropped_image(&mut state, &pasted) {
+                            state.composer.insert_str(&pasted);
+                            state.on_composer_edited();
+                        }
                         dirty = true;
                     }
                     Event::Resize(_, _) => {
@@ -1695,6 +1707,164 @@ fn open_memory_editor(
     Ok(())
 }
 
+/// Suspends the TUI to edit `~/.config/entropy/config.toml` directly in `$VISUAL` / `$EDITOR` (`/config edit`).
+fn open_config_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &mut AppState,
+) -> anyhow::Result<()> {
+    let Some(path) = EntropyConfig::global_path() else {
+        anyhow::bail!("Couldn't determine home directory for config.toml.");
+    };
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(
+            &path,
+            "# Entropy global configuration\n# approvals = \"commands\"\n# sandbox = \"off\"\n# reasoning_effort = \"auto\"\n",
+        )?;
+    }
+    let (editor, status) = run_external_editor_on_path(terminal, state.inline_mode, &path)?;
+    match status {
+        Ok(st) if st.success() => match EntropyConfig::load_file(&path) {
+            Ok(_) => state.push_notice(
+                format!(
+                    "Updated {} (valid TOML; restart Entropy or `/provider` to reload new profiles).",
+                    path.display()
+                ),
+                false,
+            ),
+            Err(e) => state.push_notice(
+                format!("Saved {}, but TOML parse failed: {e:#}", path.display()),
+                true,
+            ),
+        },
+        Ok(st) => state.push_notice(format!("Editor `{editor}` exited with {st}."), true),
+        Err(e) => state.push_notice(format!("Couldn't launch `{editor}`: {e}"), true),
+    }
+    Ok(())
+}
+
+/// Detects a single dragged-and-dropped local image path in a bracketed paste and auto-attaches it.
+fn try_attach_dropped_image(state: &mut AppState, pasted: &str) -> bool {
+    let trimmed = pasted.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+    let unquoted = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(trimmed)
+        .replace("\\ ", " ");
+    let candidate = std::path::Path::new(&unquoted);
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif")) {
+        return false;
+    }
+    if !candidate.is_file() {
+        return false;
+    }
+    match ImageAttachment::from_path(candidate) {
+        Ok(img) => {
+            let label = img.name.clone();
+            state.pending_images.push(img);
+            state.push_notice(format!("Attached dropped image `{label}`."), false);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Reads a PNG image from the OS clipboard (`wl-paste`, `xclip`, `pngpaste`, or macOS `osascript`)
+/// and attaches it to the pending prompt (`Ctrl+V`).
+fn attach_clipboard_image(state: &mut AppState) {
+    let tmp = std::env::temp_dir().join(format!(
+        "entropy-clip-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    ));
+    let captured = capture_clipboard_png(&tmp);
+    if !captured {
+        let _ = std::fs::remove_file(&tmp);
+        state.push_notice(
+            "No image found in clipboard (requires `wl-paste`, `xclip`, `pngpaste`, or macOS clipboard image).",
+            false,
+        );
+        return;
+    }
+    match ImageAttachment::from_path(&tmp) {
+        Ok(mut img) => {
+            img.name = "clipboard.png".into();
+            state.pending_images.push(img);
+            state.push_notice("Attached image from clipboard (`clipboard.png`).", false);
+        }
+        Err(e) => {
+            state.push_notice(format!("Couldn't attach clipboard image: {e:#}"), true);
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
+fn capture_clipboard_png(dest: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "macos")]
+    {
+        if Command::new("pngpaste")
+            .arg(dest)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+            && dest.is_file()
+        {
+            return true;
+        }
+        let script = format!(
+            "try\nset img to the clipboard as «class PNGf»\nset f to open for access POSIX file \"{}\" with write permission\nwrite img to f\nclose access f\nreturn \"ok\"\non error\nreturn \"err\"\nend try",
+            dest.display()
+        );
+        if let Ok(out) = Command::new("osascript").args(["-e", &script]).output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).trim() == "ok"
+            && dest.is_file()
+        {
+            return true;
+        }
+        false
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for (bin, args) in [
+            ("wl-paste", &["--no-newline", "--type", "image/png"][..]),
+            ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"][..]),
+        ] {
+            if let Ok(out) = Command::new(bin)
+                .args(args)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                && out.status.success()
+                && !out.stdout.is_empty()
+                && std::fs::write(dest, &out.stdout).is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dest;
+        false
+    }
+}
+
 /// Copies the last non-empty assistant response to the clipboard (OSC 52 + OS clipboard tool).
 fn copy_last_response(state: &mut AppState) {
     let Some(text) = state.last_assistant_response() else {
@@ -1773,6 +1943,7 @@ fn copy_text_to_clipboard(state: &mut AppState, label: &str, text: &str) {
 pub(crate) fn spawn_quick_shell(
     workspace_root: &std::path::Path,
     sandbox: SandboxMode,
+    sandbox_writable_paths: Vec<String>,
     command: String,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
@@ -1781,7 +1952,12 @@ pub(crate) fn spawn_quick_shell(
     tokio::spawn(async move {
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let result = if sandbox.is_enabled() {
+            let extra: Vec<PathBuf> = sandbox_writable_paths
+                .iter()
+                .filter_map(|raw| entropy::expand_sandbox_path(raw, &root))
+                .collect();
             SandboxedShellRunner::new(&root, sandbox)
+                .with_extra_writable_paths(extra)
                 .run(&command, Duration::from_secs(60), cancel_rx)
                 .await
         } else {

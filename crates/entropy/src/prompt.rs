@@ -17,6 +17,8 @@ pub const PROJECT_MEMORY_FILE: &str = ".entropy/MEMORY.md";
 /// Hard character cap for `.entropy/MEMORY.md` injected into the system prompt (~750 tokens)
 /// so persistent project memory stays crisp on 16k–64k local context windows.
 pub const MAX_MEMORY_CHARS: usize = 3_000;
+/// Hard character cap for global user memory (`~/.config/entropy/MEMORY.md`, 0 tokens when absent).
+pub const MAX_GLOBAL_MEMORY_CHARS: usize = 1_500;
 /// Files a project can leave instructions for agents in; first found wins.
 const INSTRUCTION_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 /// Optional full-prompt override locations (first found replaces default base prompt).
@@ -196,6 +198,24 @@ fn validate_memory_write_path(workspace_root: &Path) -> anyhow::Result<PathBuf> 
 /// Returns the canonical path to a project's `.entropy/MEMORY.md` file.
 pub fn project_memory_path(workspace_root: &Path) -> PathBuf {
     workspace_root.join(PROJECT_MEMORY_FILE)
+}
+
+/// Returns the path to global user memory (`~/.config/entropy/MEMORY.md`).
+pub fn global_memory_path() -> Option<PathBuf> {
+    directories::BaseDirs::new()
+        .map(|b| b.home_dir().join(".config").join("entropy").join("MEMORY.md"))
+}
+
+/// Loads and caps global user memory (`~/.config/entropy/MEMORY.md`) when present (`None` adds 0 tokens).
+pub fn load_global_memory() -> Option<String> {
+    let path = global_memory_path()?;
+    let parent = path.parent()?;
+    let raw = read_contained_file(parent, &path)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(clip(trimmed, MAX_GLOBAL_MEMORY_CHARS))
 }
 
 /// Loads and caps `.entropy/MEMORY.md` when present and non-empty (`None` adds 0 tokens).
@@ -703,6 +723,11 @@ fn append_project_instructions(main: &Path, prompt: &mut String) {
 }
 
 fn append_project_memory_section(main: &Path, prompt: &mut String) {
+    if let Some(global_mem) = load_global_memory() {
+        prompt.push_str(&format!(
+            "\nUser memory (~/.config/entropy/MEMORY.md):\n\n{global_mem}\n"
+        ));
+    }
     if let Some(memory) = load_project_memory(main) {
         prompt.push_str(&format!(
             "\nProject memory ({PROJECT_MEMORY_FILE}):\n\n{memory}\n"

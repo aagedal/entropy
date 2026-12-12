@@ -85,6 +85,13 @@ impl AppState {
                     self.last_turn_metrics = Some(metrics);
                     self.last_llm_activity = Some(Instant::now());
                     self.idle_warm_count = 0;
+                    // Persist cumulative cost & token totals on `Chat` so they survive `/sessions` resume.
+                    self.chat.session_prompt_tokens = self.session_metrics.prompt_tokens;
+                    self.chat.session_completion_tokens = self.session_metrics.completion_tokens;
+                    if let Some(usd) = self.total_session_cost_usd() {
+                        self.chat.session_cost_usd = usd;
+                    }
+                    let _ = self.store.save(&mut self.chat);
                 }
                 HarnessEvent::Notice { chat, text } if chat == self.chat.id => {
                     self.push_notice(text, false);

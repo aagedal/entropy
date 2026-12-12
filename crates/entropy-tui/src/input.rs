@@ -21,6 +21,8 @@ pub(crate) enum LoopEffect {
     None,
     OpenEditor,
     EditMemory,
+    EditConfig,
+    PasteClipboardImage,
     RawScrollback,
     CopyLastResponse,
     CopyText { label: String, text: String },
@@ -266,6 +268,9 @@ pub(crate) fn handle_key_event(
                 state.on_composer_edited();
                 return LoopEffect::None;
             }
+            KeyCode::Char('v') => {
+                return LoopEffect::PasteClipboardImage;
+            }
             _ => {}
         }
     }
@@ -424,7 +429,13 @@ pub(crate) fn handle_key_event(
                 } else if !state.capabilities.bash {
                     state.push_notice("Shell execution is disabled (`--no-bash`).", true);
                 } else {
-                    spawn_quick_shell(&state.workspace_root, state.sandbox, cmd, tx);
+                    spawn_quick_shell(
+                        &state.workspace_root,
+                        state.sandbox,
+                        state.config.sandbox_writable_paths.clone(),
+                        cmd,
+                        tx,
+                    );
                 }
                 return LoopEffect::None;
             }
@@ -1322,6 +1333,7 @@ pub(crate) fn dispatch_action(
         CommandAction::Quit => state.should_quit = true,
         CommandAction::CopyLastResponse => return LoopEffect::CopyLastResponse,
         CommandAction::EditMemory => return LoopEffect::EditMemory,
+        CommandAction::EditConfig => return LoopEffect::EditConfig,
         CommandAction::RefreshGit => spawn_git_probe(&state.workspace_root, tx),
         CommandAction::SendPrompt(prompt) => submit_user_message(state, prompt, tx),
         CommandAction::ContinueTurn => resume_interrupted_turn(state, tx),

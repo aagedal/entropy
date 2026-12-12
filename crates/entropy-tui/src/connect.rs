@@ -673,6 +673,48 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         }
     }
 
+    // If no local server is running, check for exported mainstream cloud API keys so cloud users
+    // connect out of the box instead of landing offline.
+    for (preset_id, env_var) in [
+        ("anthropic", "ANTHROPIC_API_KEY"),
+        ("openai", "OPENAI_API_KEY"),
+        ("gemini", "GEMINI_API_KEY"),
+        ("openrouter", "OPENROUTER_API_KEY"),
+    ] {
+        if let Ok(key) = std::env::var(env_var)
+            && !key.trim().is_empty()
+            && let Some(preset) = entropy::find_provider_preset(preset_id)
+        {
+            let mut conn = finalize_connection(
+                preset.base_url.to_string(),
+                key.trim().to_string(),
+                spec.model
+                    .clone()
+                    .or_else(|| preset.default_model.map(str::to_string)),
+                spec.context_window,
+                preset.label.to_string(),
+                spec.profile,
+                Some(preset.id.to_string()),
+                preset.wire,
+                spec.reasoning_effort.unwrap_or_default(),
+                spec.first_step_effort,
+                spec.reasoning_summary.unwrap_or_default(),
+                spec.cache_warming.unwrap_or_default(),
+                spec.stream_idle_timeout_secs,
+                spec.request_overrides,
+                Some(env_var.to_string()),
+                Duration::from_secs(5),
+            )
+            .await;
+            conn.startup_warning = Some(format!(
+                "No local server found; auto-connected to {} via `{env_var}` (press {} to switch).",
+                preset.label,
+                crate::ui::ALT_P_LABEL,
+            ));
+            return conn;
+        }
+    }
+
     // Fallback: open cleanly even if no local server is running yet.
     Connection {
         base_url: "http://127.0.0.1:8787/v1".to_string(),

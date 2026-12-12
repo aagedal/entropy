@@ -485,6 +485,15 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     if let Some(span) = think_span {
         right.push(span);
     }
+    if let Some(usd) = state.total_session_cost_usd()
+        && usd > 0.0
+    {
+        right.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
+        right.push(Span::styled(
+            entropy::models::format_usd(usd),
+            Style::default().fg(MUTED),
+        ));
+    }
     right.extend([
         Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)),
         Span::styled(usage_text, Style::default().fg(usage_color)),

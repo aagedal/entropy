@@ -1511,11 +1511,13 @@ impl AppState {
                         ),
                         false,
                     );
+                } else if matches!(rest.to_ascii_lowercase().as_str(), "edit" | "open") {
+                    return CommandAction::EditConfig;
                 } else if matches!(rest.to_ascii_lowercase().as_str(), "project" | "save-project") {
                     self.save_project_config();
                 } else if !rest.is_empty() && !rest.eq_ignore_ascii_case("save") {
                     self.push_notice(
-                        "Usage: `/config [show | save | project]`.",
+                        "Usage: `/config [show | save | edit | project]`.",
                         true,
                     );
                 } else if let Some(path) = path {
@@ -1583,12 +1585,19 @@ impl AppState {
                     to_save.reasoning_effort =
                         (self.connection.reasoning_effort != ReasoningEffort::Auto)
                             .then_some(self.connection.reasoning_effort);
+                    to_save.first_step_effort = self.connection.first_step_effort;
                     to_save.reasoning_summary =
                         (self.connection.reasoning_summary != ReasoningSummary::Auto)
                             .then_some(self.connection.reasoning_summary);
+                    to_save.context_window = (self.connection.context_window
+                        != crate::connect::DEFAULT_CONTEXT_WINDOW)
+                        .then_some(self.connection.context_window);
                     to_save.show_thinking = Some(self.show_thinking);
                     to_save.expand_tools = Some(self.expand_tools);
                     to_save.post_edit_check = self.post_edit_check.clone();
+                    to_save.web_fetch = self.config.web_fetch;
+                    to_save.web_search = self.config.web_search.clone();
+                    to_save.persistent_shell = Some(self.persistent_shell);
                     match to_save.save_file(&path) {
                         Ok(()) => self.push_notice(
                             format!("Saved defaults to {}.", path.display()),

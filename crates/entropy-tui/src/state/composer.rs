@@ -198,8 +198,12 @@ impl Composer {
 
     pub fn take_and_record(&mut self) -> String {
         let submitted = self.text.trim().to_string();
-        if !submitted.is_empty() && self.history.last().map(String::as_str) != Some(submitted.as_str()) {
-            self.history.push(submitted.clone());
+        if !submitted.is_empty() {
+            // Never record plaintext API keys passed to `/connect <target> <key>` in Up-arrow history.
+            let history_entry = redact_sensitive_command_for_history(&submitted);
+            if self.history.last().map(String::as_str) != Some(history_entry.as_str()) {
+                self.history.push(history_entry);
+            }
         }
         self.clear();
         submitted
@@ -813,4 +817,22 @@ impl AppState {
         self.slash_dismissed = false;
         Some(chosen)
     }
+}
+
+/// Strips inline API keys from `/connect <target> <key>` before storing in prompt history.
+fn redact_sensitive_command_for_history(submitted: &str) -> String {
+    let mut parts = submitted.split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return submitted.to_string();
+    };
+    if cmd.eq_ignore_ascii_case("/connect") {
+        let target = parts.next();
+        let has_key = parts.next().is_some();
+        if let Some(t) = target
+            && has_key
+        {
+            return format!("{cmd} {t}");
+        }
+    }
+    submitted.to_string()
 }

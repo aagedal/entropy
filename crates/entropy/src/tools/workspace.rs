@@ -2498,6 +2498,11 @@ impl Workspace {
                 .start(runner.as_ref(), &effective_command)
                 .await;
         }
+        let bash_git_snap = if let Some(ckpt) = &self.checkpoint {
+            capture_git_bash_snapshot(self.main(), ckpt).await
+        } else {
+            None
+        };
         let explicit_timeout = args.get("timeout").and_then(Value::as_u64);
         let timeout = explicit_timeout
             .unwrap_or(DEFAULT_TIMEOUT)
@@ -2519,6 +2524,9 @@ impl Workspace {
                 .await?
             {
                 ForegroundOutcome::Completed(mut output) => {
+                    if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
+                        record_git_bash_changes(self.main(), &snap, ckpt).await;
+                    }
                     output.output = super::compact_command_output(&output.output);
                     return Ok(output.format());
                 }
@@ -2539,7 +2547,7 @@ impl Workspace {
                     let mut msg = format!(
                         "Command emitted no output for {wait_label} and was moved to background as `{bg_id}` ({pid_note}still running).\n\
                          If it may be hung or in an infinite loop, stop it with `bash(bg=\"stop:{bg_id}\")` and inspect the code; \
-                         if it is a legitimately slow build/test, check progress with `bash(bg=\"output:{bg_id}\")`."
+                         if it is a legitimately slow build/test, check progress with `bash(bg=\"output:{bg_id}\")` or wait with `bash(bg=\"wait:{bg_id}\")`."
                     );
                     if !trimmed.is_empty() {
                         msg.push_str("\n\nPartial output captured so far:\n");
@@ -2552,8 +2560,110 @@ impl Workspace {
         let mut output = runner
             .run_streaming(&effective_command, timeout_dur, cancel, on_output)
             .await?;
+        if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
+            record_git_bash_changes(self.main(), &snap, ckpt).await;
+        }
         output.output = super::compact_command_output(&output.output);
         Ok(output.format())
+    }
+}
+
+/// Pre-bash Git working-tree snapshot used to capture file edits, deletions, and creations made
+/// by shell commands into [`CheckpointRecorder`] so `/undo` and `/rewind` revert `bash` changes too.
+struct GitBashSnapshot {
+    pre_dirty: HashSet<String>,
+    pre_untracked: HashSet<String>,
+}
+
+async fn git_porcelain_paths(root: &Path) -> Option<(HashSet<String>, HashSet<String>)> {
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::process::Command::new("git")
+            .args(["status", "--porcelain=v1", "-z", "-uall"])
+            .current_dir(root)
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut dirty = HashSet::new();
+    let mut untracked = HashSet::new();
+    let mut entries = out.stdout.split(|&b| b == 0).peekable();
+    while let Some(rec) = entries.next() {
+        if rec.len() < 4 {
+            continue;
+        }
+        let x = rec[0];
+        let y = rec[1];
+        let path = String::from_utf8_lossy(&rec[3..]).to_string();
+        if path.is_empty() {
+            continue;
+        }
+        if x == b'?' && y == b'?' {
+            untracked.insert(path);
+        } else {
+            dirty.insert(path);
+            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+                // Skip original rename path record in `-z` format.
+                let _ = entries.next();
+            }
+        }
+    }
+    Some((dirty, untracked))
+}
+
+async fn capture_git_bash_snapshot(
+    root: &Path,
+    ckpt: &CheckpointRecorder,
+) -> Option<GitBashSnapshot> {
+    let (pre_dirty, pre_untracked) = git_porcelain_paths(root).await?;
+    // Snapshot any already-dirty files before `bash` runs (capped to avoid stalling huge repos).
+    for rel in pre_dirty.iter().take(64) {
+        ckpt.record_before_write(&root.join(rel));
+    }
+    Some(GitBashSnapshot {
+        pre_dirty,
+        pre_untracked,
+    })
+}
+
+async fn record_git_bash_changes(
+    root: &Path,
+    snap: &GitBashSnapshot,
+    ckpt: &CheckpointRecorder,
+) {
+    let Some((post_dirty, post_untracked)) = git_porcelain_paths(root).await else {
+        return;
+    };
+    // Any newly untracked file created by `bash` gets recorded as `None` (delete on `/undo`).
+    for rel in post_untracked.difference(&snap.pre_untracked).take(64) {
+        ckpt.record_initial_bytes(&root.join(rel), None);
+    }
+    // Any tracked file that was clean at `HEAD` before `bash` and is now modified/deleted gets
+    // its exact `HEAD` bytes recorded so `/undo` restores it cleanly.
+    for rel in post_dirty.difference(&snap.pre_dirty).take(64) {
+        let spec = format!("HEAD:{rel}");
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::process::Command::new("git")
+                .args(["show", &spec])
+                .current_dir(root)
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await;
+        if let Ok(Ok(out)) = res
+            && out.status.success()
+        {
+            ckpt.record_initial_bytes(&root.join(rel), Some(out.stdout));
+        }
     }
 }
 

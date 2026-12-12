@@ -664,6 +664,7 @@ pub enum CommandAction {
     },
     CopyLastResponse,
     EditMemory,
+    EditConfig,
     RefreshGit,
     Quit,
 }
@@ -1318,6 +1319,15 @@ impl AppState {
         }
         self.redo_checkpoints.clear();
         self.load_persisted_subagents();
+        if self.chat.session_cost_usd > 0.0 {
+            self.session_metrics.estimated_cost_usd = Some(self.chat.session_cost_usd);
+        }
+        if self.chat.session_prompt_tokens > 0 {
+            self.session_metrics.prompt_tokens = self.chat.session_prompt_tokens;
+        }
+        if self.chat.session_completion_tokens > 0 {
+            self.session_metrics.completion_tokens = self.chat.session_completion_tokens;
+        }
 
         let dangling = self.chat.dangling_tool_calls();
         if !dangling.is_empty() {
