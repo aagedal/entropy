@@ -1,6 +1,7 @@
 //! Adaptive TUI color palette supporting dark truecolor, light truecolor, ANSI-16, and `NO_COLOR`.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 use ratatui::style::Color;
 
@@ -194,17 +195,16 @@ impl Theme {
     }
 }
 
-/// Detects the active theme once from `NO_COLOR`, `ENTROPY_THEME`, `COLORFGBG`, `COLORTERM`, and `TERM`.
-pub fn detect_theme() -> Theme {
+fn detect_theme_with_name() -> (&'static str, Theme) {
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-        return Theme::no_color_palette();
+        return ("mono", Theme::no_color_palette());
     }
     if let Ok(explicit) = std::env::var("ENTROPY_THEME") {
         match explicit.trim().to_ascii_lowercase().as_str() {
-            "none" | "no-color" | "nocolor" | "mono" => return Theme::no_color_palette(),
-            "ansi" | "16" | "basic" => return Theme::ansi16(),
-            "light" => return Theme::light_truecolor(),
-            "dark" => return Theme::dark_truecolor(),
+            "none" | "no-color" | "nocolor" | "mono" => return ("mono", Theme::no_color_palette()),
+            "ansi" | "16" | "basic" => return ("ansi", Theme::ansi16()),
+            "light" => return ("light", Theme::light_truecolor()),
+            "dark" => return ("dark", Theme::dark_truecolor()),
             _ => {}
         }
     }
@@ -218,13 +218,19 @@ pub fn detect_theme() -> Theme {
             .ok()
             .is_some_and(|t| t.contains("direct") || t.contains("256color") || t.contains("xterm") || t.contains("ghostty") || t.contains("kitty") || t.contains("alacritty"));
     if !truecolor && !cfg!(test) {
-        return Theme::ansi16();
+        return ("ansi", Theme::ansi16());
     }
     if is_light_terminal_env() {
-        Theme::light_truecolor()
+        ("light", Theme::light_truecolor())
     } else {
-        Theme::dark_truecolor()
+        ("dark", Theme::dark_truecolor())
     }
+}
+
+/// Detects the active theme once from `NO_COLOR`, `ENTROPY_THEME`, `COLORFGBG`, `COLORTERM`, and `TERM`.
+#[allow(dead_code)]
+pub fn detect_theme() -> Theme {
+    detect_theme_with_name().1
 }
 
 fn is_light_terminal_env() -> bool {
@@ -238,8 +244,50 @@ fn is_light_terminal_env() -> bool {
     false
 }
 
-/// Returns the process-wide detected [`Theme`].
-pub fn theme() -> &'static Theme {
-    static THEME: OnceLock<Theme> = OnceLock::new();
-    THEME.get_or_init(detect_theme)
+static THEME_STORE: OnceLock<RwLock<(&'static str, Theme)>> = OnceLock::new();
+static THEME_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn theme_store() -> &'static RwLock<(&'static str, Theme)> {
+    THEME_STORE.get_or_init(|| RwLock::new(detect_theme_with_name()))
+}
+
+/// Returns the active [`Theme`] (cheap copy, supports live runtime switching via `/theme`).
+pub fn theme() -> Theme {
+    theme_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .1
+}
+
+/// Returns the active theme preset name (`"dark"`, `"light"`, `"ansi"`, or `"mono"`).
+pub fn active_theme_name() -> &'static str {
+    theme_store()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+}
+
+/// Monotonic counter incremented whenever `/theme` changes the palette (invalidates cached transcript lines).
+pub fn theme_generation() -> u64 {
+    THEME_GEN.load(Ordering::Relaxed)
+}
+
+/// Switches the active TUI theme at runtime (`dark`, `light`, `ansi`, `mono`, or `auto`).
+pub fn set_theme_by_name(name: &str) -> Result<&'static str, String> {
+    let next = match name.trim().to_ascii_lowercase().as_str() {
+        "dark" => ("dark", Theme::dark_truecolor()),
+        "light" => ("light", Theme::light_truecolor()),
+        "ansi" | "16" | "basic" => ("ansi", Theme::ansi16()),
+        "mono" | "none" | "no-color" | "nocolor" => ("mono", Theme::no_color_palette()),
+        "auto" | "default" => detect_theme_with_name(),
+        other => {
+            return Err(format!(
+                "Unknown theme `{other}`. Use `dark`, `light`, `ansi`, `mono`, or `auto`."
+            ));
+        }
+    };
+    let mut guard = theme_store().write().unwrap_or_else(|e| e.into_inner());
+    *guard = next;
+    THEME_GEN.fetch_add(1, Ordering::Relaxed);
+    Ok(next.0)
 }

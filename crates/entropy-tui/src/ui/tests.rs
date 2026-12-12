@@ -157,8 +157,8 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        foot_screen.contains("3.8s · $0.015"),
-        "100-col footer missing compact latency/cost chip:\n{foot_screen}"
+        foot_screen.contains("$0.015") && foot_screen.contains("3.8s · ? shortcuts"),
+        "100-col screen missing header cost or compact footer latency chip:\n{foot_screen}"
     );
     let mut wide_terminal = Terminal::new(TestBackend::new(140, 32)).unwrap();
     wide_terminal.draw(|f| draw(f, &state)).unwrap();
@@ -168,8 +168,8 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        wide_screen.contains("3.8s (llm 3.1s · tools 700ms) · $0.015"),
-        "140-col footer missing full latency/cost chip:\n{wide_screen}"
+        wide_screen.contains("$0.015") && wide_screen.contains("3.8s (llm 3.1s · tools 700ms)"),
+        "140-col screen missing header cost or full footer latency chip:\n{wide_screen}"
     );
     state.busy = true;
 
@@ -1175,4 +1175,80 @@ fn transcript_renders_entropy_display_in_raw_mode_and_multimodal_image_tools() {
     assert!(raw_screen.contains("[Image: shot.png"), "raw mode missing image text:\n{raw_screen}");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn inline_scrollback_skips_completed_calls_diff_wrap_keeps_tail_and_code_highlights_before_wrap() {
+    use std::collections::{HashMap, HashSet};
+    use unicode_width::UnicodeWidthStr as _;
+
+    // 1. `--inline` scrollback skips already-completed tool calls so they aren't printed twice.
+    let assistant_msg = serde_json::json!({
+        "role": "assistant",
+        "content": "Checking file",
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "read", "arguments": r#"{"path":"Cargo.toml"}"#}
+        }]
+    });
+    let completed = HashSet::from(["call_1".to_string()]);
+    let lines = super::render_message_for_scrollback_with_completed(
+        &assistant_msg,
+        &HashMap::new(),
+        &completed,
+        &[],
+        false,
+        false,
+        false,
+        90,
+    );
+    let rendered: String = lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Checking file"), "{rendered}");
+    assert!(
+        !rendered.contains("⚙ read"),
+        "completed tool call should not duplicate above its tool card:\n{rendered}"
+    );
+
+    // 2. Wrapped diff continuation lines never drop trailing chars or exceed `max_width`.
+    let long_diff = "+let alpha = very_long_identifier_one + very_long_identifier_two + END_TOKEN;";
+    let wrapped = super::transcript::wrap_with_continuation_prefix(long_diff, 36, "↳ ");
+    assert!(wrapped.len() >= 2, "expected wrapping: {wrapped:?}");
+    for row in &wrapped {
+        assert!(row.width() <= 36, "wrapped row overflowed 36 cols: `{row}` (w={})", row.width());
+    }
+    assert!(
+        wrapped.last().unwrap().ends_with("END_TOKEN;"),
+        "trailing token must not be dropped: {wrapped:?}"
+    );
+
+    // 3. Code block highlights before wrapping so a long string keeps string color on wrapped rows.
+    let md = "```rust\nlet s = \"this_is_a_very_long_string_literal_that_must_wrap_cleanly\";\n```";
+    let rows = super::transcript::render_markdown_rows(md, 34);
+    let t = super::theme();
+    let wrapped_str_rows: Vec<_> = rows
+        .iter()
+        .filter(|r| r.first().is_some_and(|s| s.content.as_ref() == "↳ "))
+        .collect();
+    assert!(!wrapped_str_rows.is_empty(), "expected soft-wrapped code row: {rows:?}");
+    assert!(
+        wrapped_str_rows
+            .iter()
+            .flat_map(|r| r.iter())
+            .any(|s| s.style.fg == Some(t.syn_str) && s.content.contains("must_wrap")),
+        "wrapped continuation of string literal should retain string highlight: {:?}",
+        wrapped_str_rows
+    );
+
+    // 4. Runtime `/theme` switcher bumps theme generation and restores cleanly.
+    let before_gen = super::theme_generation();
+    let prev_name = super::active_theme_name();
+    assert_eq!(super::set_theme_by_name("light").unwrap(), "light");
+    assert!(super::theme_generation() > before_gen);
+    assert_eq!(super::active_theme_name(), "light");
+    let _ = super::set_theme_by_name(prev_name);
 }

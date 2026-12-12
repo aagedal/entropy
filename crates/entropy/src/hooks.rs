@@ -135,6 +135,11 @@ impl HookRunner {
             .any(|h| h.enabled && h.event == event && !h.command.trim().is_empty())
     }
 
+    /// Returns `true` when at least one enabled hook for `event` matches `tool_name`.
+    pub fn has_event_for_tool(&self, event: HookEvent, tool_name: &str) -> bool {
+        self.hooks.iter().any(|h| h.matches(event, Some(tool_name)))
+    }
+
     /// Runs all matching `pre-tool` hooks. The first failing hook blocks the tool call.
     pub async fn run_pre_tool(
         &self,

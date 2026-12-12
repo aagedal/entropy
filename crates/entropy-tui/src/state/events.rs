@@ -564,6 +564,8 @@ impl AppState {
                     return;
                 }
                 self.busy = false;
+                self.busy_label = None;
+                self.turn_started_at = None;
                 match result {
                     Ok(Some(_)) => {
                         if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
@@ -616,6 +618,17 @@ impl AppState {
                     }
                 }
             }
+            TuiEvent::ClipboardImageLoaded { result } => match result {
+                Ok(img) => {
+                    let label = img.name.clone();
+                    let kb = img.size_bytes.div_ceil(1024);
+                    self.pending_images.push(img);
+                    self.set_toast(format!("Attached clipboard image `{label}` ({kb}KB)."));
+                }
+                Err(msg) => {
+                    self.set_toast(msg);
+                }
+            },
             TuiEvent::TurnFinished {
                 chat_id,
                 turn_id,
@@ -624,11 +637,13 @@ impl AppState {
             } => {
                 if chat_id == self.chat.id && (turn_id == 0 || turn_id == self.active_turn_id) {
                     self.busy = false;
+                    self.busy_label = None;
                     self.turn_started_at = None;
                     self.streaming_content.clear();
                     self.streaming_reasoning.clear();
                     self.live_tool_outputs.clear();
                     self.pending_approval = None;
+                    self.approval_feedback = None;
                     if let Some(ckpt) = checkpoint {
                         self.checkpoints.push(ckpt);
                         if self.checkpoints.len() > MAX_PERSISTED_CHECKPOINTS {
@@ -643,8 +658,10 @@ impl AppState {
                         );
                     }
                     if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
-                        self.chat = reloaded;
-                        self.invalidate_transcript_cache();
+                        let prev = std::mem::replace(&mut self.chat, reloaded);
+                        self.transcript_cache
+                            .borrow_mut()
+                            .sync_after_reload(&prev.messages, &self.chat.messages);
                     }
                     self.load_persisted_subagents();
                     if let Some(err) = error {
@@ -810,16 +827,35 @@ impl AppState {
         });
     }
 
-    /// Denies the pending tool call and prompts the user to type steering/feedback in the composer (`[f]`).
-    pub fn answer_approval_deny_with_feedback(&mut self) {
-        if self.pending_approval.is_none() {
+    /// Enters inline denial-feedback mode (`[f]`) without denying the tool call yet so the
+    /// model does not race ahead before the user finishes typing their reason.
+    pub fn start_approval_feedback(&mut self) {
+        if self.pending_approval.is_some() {
+            self.approval_feedback = Some(String::new());
+        }
+    }
+
+    /// Submits inline denial feedback: denies the pending tool call and immediately queues the
+    /// user's guidance as a mid-turn steer so the model sees why it was declined.
+    pub fn submit_approval_feedback(&mut self) {
+        let Some(reason) = self.approval_feedback.take() else {
+            return;
+        };
+        let trimmed = reason.trim().to_string();
+        if trimmed.is_empty() {
             return;
         }
+        // Queue the steering message BEFORE sending the denial so `steer_rx` already holds the
+        // user's guidance the instant the engine resumes from the declined tool call.
+        let msg = entropy::build_user_message(&trimmed, &[], None);
+        let _ = self.sessions.steer(&self.chat.id, msg);
         self.answer_approval(false, false);
-        self.push_notice(
-            "Denied tool call — type guidance in the composer and press Enter to steer the model.",
-            false,
-        );
+        self.set_toast("Denied tool call with guidance.");
+    }
+
+    /// Cancels inline denial-feedback entry and returns to the pending approval bar.
+    pub fn cancel_approval_feedback(&mut self) {
+        self.approval_feedback = None;
     }
 
     /// Rolls incremental sub-agent token usage and cloud USD cost into the main session totals.

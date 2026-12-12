@@ -145,29 +145,13 @@ impl ApprovalRules {
             {
                 return ApprovalDecision::Allow;
             }
-            if !trimmed.is_empty() && !has_shell_metacharacters(trimmed) {
-                // Session-approved prefixes take effect even under `Everything` since the user
-                // explicitly clicked "Allow <prefix> this session".
-                if session_prefixes
-                    .iter()
-                    .any(|p| matches_command_prefix(trimmed, p))
-                {
+            if !trimmed.is_empty() {
+                if !has_shell_metacharacters(trimmed) {
+                    if self.is_simple_command_allowed(trimmed, policy, session_prefixes) {
+                        return ApprovalDecision::Allow;
+                    }
+                } else if self.is_safe_pipeline_allowed(trimmed, policy, session_prefixes) {
                     return ApprovalDecision::Allow;
-                }
-                // Config/default safe prefixes apply under `Commands` (not `Everything`).
-                if policy != ApprovalPolicy::Everything {
-                    if self
-                        .allow_commands
-                        .iter()
-                        .any(|p| matches_command_prefix(trimmed, p))
-                    {
-                        return ApprovalDecision::Allow;
-                    }
-                    if self.default_allow_safe
-                        && is_builtin_safe_command(trimmed, self.allow_trusted_verify)
-                    {
-                        return ApprovalDecision::Allow;
-                    }
                 }
             }
             return ApprovalDecision::Ask;
@@ -237,6 +221,257 @@ impl ApprovalRules {
 
         None
     }
+
+    fn is_simple_command_allowed(
+        &self,
+        trimmed: &str,
+        policy: ApprovalPolicy,
+        session_prefixes: &[String],
+    ) -> bool {
+        // Session-approved prefixes take effect even under `Everything` since the user
+        // explicitly clicked "Allow <prefix> this session".
+        if session_prefixes
+            .iter()
+            .any(|p| matches_command_prefix(trimmed, p))
+        {
+            return true;
+        }
+        // Config/default safe prefixes apply under `Commands` (not `Everything`).
+        if policy != ApprovalPolicy::Everything {
+            if self
+                .allow_commands
+                .iter()
+                .any(|p| matches_command_prefix(trimmed, p))
+            {
+                return true;
+            }
+            if self.default_allow_safe
+                && is_builtin_safe_command(trimmed, self.allow_trusted_verify)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Auto-allows simple Unix pipelines (e.g. `git log --oneline | head -20` or
+    /// `cargo test 2>&1 | tail -n 30`) where every segment is individually allowed, no other
+    /// shell metacharacters/substitutions/file-redirections appear, and only bare `2>&1`
+    /// stderr-to-stdout merging is stripped from segments.
+    fn is_safe_pipeline_allowed(
+        &self,
+        trimmed: &str,
+        policy: ApprovalPolicy,
+        session_prefixes: &[String],
+    ) -> bool {
+        if cfg!(windows) || policy == ApprovalPolicy::Everything {
+            return false;
+        }
+        let Some(segments) = split_safe_unix_pipeline(trimmed) else {
+            return false;
+        };
+        if segments.len() > 6 {
+            return false;
+        }
+        segments.iter().enumerate().all(|(idx, seg)| {
+            self.is_simple_command_allowed(seg, policy, session_prefixes)
+                || (idx > 0 && self.default_allow_safe && is_safe_stdin_pipeline_filter(seg))
+        })
+    }
+}
+
+/// Returns `true` when `seg` is a purely stdin-only downstream pipeline filter (`head -n 20`,
+/// `tail -n 30`, `wc -l`, `sort -u`, `uniq -c`) with **no** file-path arguments and no
+/// output/exec flags (`-o`, `--output`, `--files0-from`, `--compress-program`).
+fn is_safe_stdin_pipeline_filter(seg: &str) -> bool {
+    let tokens = shell_split_unquote(seg);
+    let Some(bin) = tokens.first().map(String::as_str) else {
+        return false;
+    };
+    let args = &tokens[1..];
+    match bin {
+        "head" | "tail" => {
+            let mut expect_num = false;
+            for arg in args {
+                if expect_num {
+                    if !is_signed_digits(arg) {
+                        return false;
+                    }
+                    expect_num = false;
+                    continue;
+                }
+                if matches!(arg.as_str(), "-n" | "-c" | "--lines" | "--bytes") {
+                    expect_num = true;
+                } else if let Some(val) = arg
+                    .strip_prefix("-n")
+                    .or_else(|| arg.strip_prefix("-c"))
+                    .or_else(|| arg.strip_prefix("--lines="))
+                    .or_else(|| arg.strip_prefix("--bytes="))
+                {
+                    if !is_signed_digits(val) {
+                        return false;
+                    }
+                } else if let Some(rest) = arg.strip_prefix('-') {
+                    // Legacy `-20` count or benign `-q`/`-v`/`-z` flags.
+                    if !(is_signed_digits(rest)
+                        || (!rest.is_empty() && rest.chars().all(|c| matches!(c, 'q' | 'v' | 'z'))))
+                    {
+                        return false;
+                    }
+                } else {
+                    // Any positional argument would be a file path -> reject.
+                    return false;
+                }
+            }
+            !expect_num
+        }
+        "wc" => args.iter().all(|a| {
+            a.starts_with('-')
+                && !a.starts_with("--files0-from")
+                && (a.starts_with("--")
+                    || a[1..].chars().all(|c| matches!(c, 'l' | 'w' | 'c' | 'm' | 'L')))
+        }),
+        "sort" => args.iter().all(|a| {
+            a.starts_with('-')
+                && !matches!(a.as_str(), "-o" | "-T" | "-S")
+                && !a.starts_with("-o")
+                && !a.starts_with("--output")
+                && !a.starts_with("--files0-from")
+                && !a.starts_with("--compress-program")
+                && !a.starts_with("--temporary-directory")
+        }),
+        "uniq" => args.iter().all(|a| {
+            a.starts_with('-')
+                && (a.starts_with("--")
+                    || a[1..].chars().all(|c| matches!(c, 'c' | 'd' | 'D' | 'i' | 'u' | 'z')))
+        }),
+        _ => false,
+    }
+}
+
+fn is_signed_digits(s: &str) -> bool {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Splits a Unix command on unquoted single `|` pipes (rejecting `||`, `;`, `&`, subshells,
+/// expansions, quotes errors, and file redirects other than a standalone `2>&1` token).
+/// Returns `Some(segments)` with at least 1 segment only when the command actually uses `|` or
+/// `2>&1` and every cleaned segment is free of shell metacharacters.
+fn split_safe_unix_pipeline(command: &str) -> Option<Vec<String>> {
+    let bytes = command.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut raw_segments: Vec<&str> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            if matches!(bytes.get(i + 1), Some(&b'\n') | Some(&b'\r')) {
+                return None;
+            }
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && matches!(b, b'`' | b'$') {
+            return None;
+        }
+        if !in_single && !in_double && b == b'|' {
+            // Reject `||` (OR chaining) and `|&` (bash stderr pipe alias only handled cleanly via 2>&1).
+            if matches!(bytes.get(i + 1), Some(&b'|') | Some(&b'&')) {
+                return None;
+            }
+            raw_segments.push(&command[seg_start..i]);
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    if in_single || in_double || escaped {
+        return None;
+    }
+    raw_segments.push(&command[seg_start..]);
+
+    let mut cleaned_segments = Vec::with_capacity(raw_segments.len());
+    for raw in raw_segments {
+        let seg = strip_safe_stderr_merge(raw.trim())?;
+        if seg.is_empty() || has_shell_metacharacters_for_platform(&seg, false) {
+            return None;
+        }
+        cleaned_segments.push(seg);
+    }
+    Some(cleaned_segments)
+}
+
+/// Removes standalone unquoted `2>&1` tokens from a single pipeline segment.
+fn strip_safe_stderr_merge(seg: &str) -> Option<String> {
+    if !seg.contains("2>&1") {
+        return Some(seg.to_string());
+    }
+    let bytes = seg.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut out = String::with_capacity(seg.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            out.push(seg[i..].chars().next()?);
+            escaped = false;
+            i += seg[i..].chars().next()?.len_utf8();
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            out.push('\\');
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_single
+            && !in_double
+            && seg[i..].starts_with("2>&1")
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && (i + 4 == bytes.len() || bytes[i + 4].is_ascii_whitespace())
+        {
+            i += 4;
+            continue;
+        }
+        let ch = seg[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out.trim().to_string())
 }
 
 fn parse_tool_args_object(raw_args: &str) -> Option<Value> {
@@ -3350,5 +3585,71 @@ mod tests {
                 "expected None prefix for `{cmd}`"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allows_safe_readonly_pipelines_while_blocking_unsafe_segments_and_redirects() {
+        let rules = ApprovalRules::default();
+        let trusted = ApprovalRules {
+            allow_trusted_verify: true,
+            ..Default::default()
+        };
+
+        for safe in [
+            "git log --oneline | head -n 20",
+            "rg TODO src | wc -l",
+            "git status 2>&1 | head -n 10",
+            "git diff --stat 2>&1",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(safe), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected safe pipeline `{safe}` to be allowed"
+            );
+        }
+        assert_eq!(
+            trusted.evaluate(
+                "bash",
+                &bash_args("cargo test --workspace 2>&1 | tail -n 30"),
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Allow
+        );
+
+        // Unsafe second segment, file redirects, `||`, subshells, or Everything policy must NOT auto-allow.
+        for unsafe_cmd in [
+            "git status | bash",
+            "git status | tee /tmp/out",
+            "git status | head /etc/passwd",
+            "git status | sort -o /tmp/out",
+            "git status > /tmp/out | head -n 5",
+            "git status || ls",
+            "git status | head -n 5; touch pwn",
+            "git status | $(echo head)",
+            "git status 2>&1 | xargs echo",
+        ] {
+            assert_ne!(
+                rules.evaluate("bash", &bash_args(unsafe_cmd), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected `{unsafe_cmd}` NOT to auto-allow"
+            );
+        }
+        assert_eq!(
+            rules.evaluate(
+                "bash",
+                &bash_args("git log --oneline | head -n 20"),
+                ApprovalPolicy::Everything,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Ask
+        );
     }
 }

@@ -465,23 +465,28 @@ pub fn infer_context_window(model_id: &str) -> Option<u64> {
         return Some(1_048_576);
     }
     if m.contains("claude-") {
+        if m.contains("1m") || m.contains("1000k") {
+            return Some(1_000_000);
+        }
         return Some(200_000);
     }
     if m.contains("gpt-5") || m.contains("gpt-6") {
-        return Some(272_000);
+        return Some(400_000);
     }
     if m.contains("gpt-4.1") {
         return Some(1_047_576);
     }
     let bare = m.rsplit('/').next().unwrap_or(&m);
-    if bare.contains("gpt-4o")
-        || bare == "o1"
+    if bare == "o1"
         || bare.starts_with("o1-")
         || bare == "o3"
         || bare.starts_with("o3-")
         || bare == "o4"
         || bare.starts_with("o4-")
     {
+        return Some(200_000);
+    }
+    if bare.contains("gpt-4o") {
         return Some(128_000);
     }
     if m.contains("deepseek") {
@@ -877,6 +882,26 @@ pub fn estimate_model_pricing(model: &str, is_local: bool) -> Option<ModelPricin
         ModelPricing { input_per_mtok: 0.55, output_per_mtok: 2.19, cache_read_per_mtok: 0.14, cache_write_per_mtok: 0.55 }
     } else if m.contains("deepseek") {
         ModelPricing { input_per_mtok: 0.27, output_per_mtok: 1.10, cache_read_per_mtok: 0.07, cache_write_per_mtok: 0.27 }
+    } else if m.contains("grok-4") {
+        if m.contains("fast") || m.contains("mini") {
+            ModelPricing { input_per_mtok: 0.20, output_per_mtok: 0.50, cache_read_per_mtok: 0.05, cache_write_per_mtok: 0.20 }
+        } else {
+            ModelPricing { input_per_mtok: 3.0, output_per_mtok: 15.0, cache_read_per_mtok: 0.75, cache_write_per_mtok: 3.0 }
+        }
+    } else if m.contains("grok-3") {
+        if m.contains("mini") {
+            ModelPricing { input_per_mtok: 0.30, output_per_mtok: 0.50, cache_read_per_mtok: 0.075, cache_write_per_mtok: 0.30 }
+        } else {
+            ModelPricing { input_per_mtok: 3.0, output_per_mtok: 15.0, cache_read_per_mtok: 0.75, cache_write_per_mtok: 3.0 }
+        }
+    } else if m.contains("grok-code") {
+        ModelPricing { input_per_mtok: 0.20, output_per_mtok: 1.50, cache_read_per_mtok: 0.02, cache_write_per_mtok: 0.20 }
+    } else if m.contains("codestral") {
+        ModelPricing { input_per_mtok: 0.30, output_per_mtok: 0.90, cache_read_per_mtok: 0.30, cache_write_per_mtok: 0.30 }
+    } else if m.contains("devstral") {
+        ModelPricing { input_per_mtok: 0.10, output_per_mtok: 0.30, cache_read_per_mtok: 0.10, cache_write_per_mtok: 0.10 }
+    } else if m.contains("mistral-large") {
+        ModelPricing { input_per_mtok: 2.0, output_per_mtok: 6.0, cache_read_per_mtok: 2.0, cache_write_per_mtok: 2.0 }
     } else {
         return None;
     };
@@ -1112,5 +1137,14 @@ mod tests {
         assert_eq!(format_usd(0.00421), "$0.0042");
         assert_eq!(format_usd(0.0234), "$0.023");
         assert_eq!(format_usd(1.5), "$1.50");
+
+        // Updated context windows & newly covered provider pricing (Grok, Mistral).
+        assert_eq!(infer_context_window("o3"), Some(200_000));
+        assert_eq!(infer_context_window("o4-mini"), Some(200_000));
+        assert_eq!(infer_context_window("gpt-5"), Some(400_000));
+        assert_eq!(infer_context_window("claude-sonnet-4-1m"), Some(1_000_000));
+        assert!(estimate_model_pricing("grok-4", false).is_some());
+        assert!(estimate_model_pricing("codestral-latest", false).is_some());
+        assert!(estimate_model_pricing("devstral-small", false).is_some());
     }
 }

@@ -162,17 +162,32 @@ impl ServerCapabilities {
 // Stdio MCP client (with transparent auto-restart on EOF / broken pipe)
 // ---------------------------------------------------------------------------
 
+const MAX_STDERR_TAIL_BYTES: usize = 4_096;
+
 struct StdioProcess {
     _child: Child,
     #[cfg(unix)]
     pid: Option<u32>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr_tail: Arc<std::sync::Mutex<String>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
 }
 
-#[cfg(unix)]
+impl StdioProcess {
+    fn stderr_snippet(&self) -> Option<String> {
+        let guard = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+        let trimmed = guard.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+}
+
 impl Drop for StdioProcess {
     fn drop(&mut self) {
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        #[cfg(unix)]
         if let Some(pid) = self.pid
             && pid > 0
         {
@@ -182,6 +197,36 @@ impl Drop for StdioProcess {
             }
         }
     }
+}
+
+fn spawn_stderr_drain(
+    stderr: tokio::process::ChildStderr,
+) -> (Arc<std::sync::Mutex<String>>, tokio::task::JoinHandle<()>) {
+    use tokio::io::AsyncReadExt as _;
+    let buf = Arc::new(std::sync::Mutex::new(String::new()));
+    let buf_clone = buf.clone();
+    let handle = tokio::spawn(async move {
+        let mut reader = stderr;
+        let mut chunk = [0u8; 1024];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&chunk[..n]);
+                    let mut guard = buf_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.push_str(&text);
+                    if guard.len() > MAX_STDERR_TAIL_BYTES {
+                        let mut cut = guard.len() - MAX_STDERR_TAIL_BYTES;
+                        while cut < guard.len() && !guard.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        guard.drain(..cut);
+                    }
+                }
+            }
+        }
+    });
+    (buf, handle)
 }
 
 struct StdioMcpClient {
@@ -221,7 +266,7 @@ impl StdioMcpClient {
             .current_dir(&self.cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
@@ -235,12 +280,21 @@ impl StdioMcpClient {
         let pid = child.id();
         let stdin = child.stdin.take().context("MCP stdin not piped")?;
         let stdout = child.stdout.take().context("MCP stdout not piped")?;
+        let (stderr_tail, stderr_task) = match child.stderr.take() {
+            Some(stderr) => {
+                let (buf, task) = spawn_stderr_drain(stderr);
+                (buf, Some(task))
+            }
+            None => (Arc::new(std::sync::Mutex::new(String::new())), None),
+        };
         let mut proc = StdioProcess {
             _child: child,
             #[cfg(unix)]
             pid,
             stdin,
             stdout: BufReader::new(stdout),
+            stderr_tail,
+            stderr_task,
         };
 
         let init_id = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -259,8 +313,18 @@ impl StdioMcpClient {
             initialize_params(init_proto),
         )
         .await
-        .map_err(StdioError::into_anyhow)
-        .with_context(|| format!("initializing MCP server `{}`", self.name))?;
+        .map_err(|e| {
+            let err = e.into_anyhow();
+            if let Some(stderr) = proc.stderr_snippet() {
+                err.context(format!(
+                    "initializing MCP server `{}` (stderr: {})",
+                    self.name,
+                    clip(&stderr, 600)
+                ))
+            } else {
+                err.context(format!("initializing MCP server `{}`", self.name))
+            }
+        })?;
         *self.capabilities.lock().await = ServerCapabilities::from_init_result(&init_res);
         send_stdio_notify(&mut proc, "notifications/initialized", json!({})).await?;
         Ok(proc)
@@ -322,8 +386,13 @@ impl StdioMcpClient {
                 }
                 Err(err) => {
                     // Transport / Timeout / Framing error: drop potentially desynced child.
+                    let stderr = proc.stderr_snippet();
                     drop(proc);
-                    return Err(err.into_anyhow());
+                    let err = err.into_anyhow();
+                    if let Some(stderr) = stderr {
+                        return Err(err.context(format!("MCP stderr: {}", clip(&stderr, 600))));
+                    }
+                    return Err(err);
                 }
             }
         }
@@ -2405,12 +2474,41 @@ impl ToolProvider for McpManager {
         policy != ApprovalPolicy::Never
     }
 
+    fn needs_approval_for_args(&self, name: &str, arguments: &str, policy: ApprovalPolicy) -> bool {
+        if name == "mcp_call"
+            && let Some(target) = extract_mcp_call_target_name(arguments)
+            && let Some(info) = self.resolve_tool(&target)
+            && info.read_only_hint == Some(true)
+            && info.destructive_hint != Some(true)
+        {
+            return policy == ApprovalPolicy::Everything;
+        }
+        self.needs_approval(name, policy)
+    }
+
     fn replay_policy(&self, name: &str) -> crate::tools::ReplayPolicy {
         if matches!(name, "mcp_discover" | "mcp_resource" | "mcp_prompt") {
-            crate::tools::ReplayPolicy::Safe
-        } else {
-            crate::tools::ReplayPolicy::Unsafe
+            return crate::tools::ReplayPolicy::Safe;
         }
+        if let Some(info) = self.tools.iter().find(|t| t.qualified_name == name)
+            && info.read_only_hint == Some(true)
+            && info.destructive_hint != Some(true)
+        {
+            return crate::tools::ReplayPolicy::Safe;
+        }
+        crate::tools::ReplayPolicy::Unsafe
+    }
+
+    fn replay_policy_for_args(&self, name: &str, arguments: &str) -> crate::tools::ReplayPolicy {
+        if name == "mcp_call"
+            && let Some(target) = extract_mcp_call_target_name(arguments)
+            && let Some(info) = self.resolve_tool(&target)
+            && info.read_only_hint == Some(true)
+            && info.destructive_hint != Some(true)
+        {
+            return crate::tools::ReplayPolicy::Safe;
+        }
+        self.replay_policy(name)
     }
 
     fn run(
@@ -2464,7 +2562,13 @@ impl ToolProvider for McpManager {
                         biased;
                         _ = wait_cancelled(&mut cancel) => "Not run: the user stopped the agent.".into(),
                         res = self.read_resource(server, uri) => match res {
-                            Ok(out) => clip(&out, MCP_MAX_TOOL_OUTPUT_CHARS),
+                            Ok(out) => {
+                        if crate::attachments::is_encoded_tool_image(&out) {
+                            out
+                        } else {
+                            clip(&out, MCP_MAX_TOOL_OUTPUT_CHARS)
+                        }
+                    }
                             Err(e) => format!("Error: {e:#}"),
                         },
                     };
@@ -2567,7 +2671,13 @@ impl ToolProvider for McpManager {
                     let client = self.ensure_client(&info.server).await?;
                     client.call_tool(&info.remote_name, call_args).await
                 } => match res {
-                    Ok(out) => clip(&out, MCP_MAX_TOOL_OUTPUT_CHARS),
+                    Ok(out) => {
+                        if crate::attachments::is_encoded_tool_image(&out) {
+                            out
+                        } else {
+                            clip(&out, MCP_MAX_TOOL_OUTPUT_CHARS)
+                        }
+                    }
                     Err(e) => format!("Error: {e:#}"),
                 },
             }
@@ -2622,18 +2732,73 @@ fn format_mcp_resource_contents(result: &Value) -> String {
     result.to_string()
 }
 
+fn extract_mcp_call_target_name(arguments: &str) -> Option<String> {
+    let trimmed = arguments.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
+        let repaired = crate::wire::repair_tool_arguments(trimmed);
+        serde_json::from_str::<Value>(&repaired).ok()
+    })?;
+    parsed
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn format_mcp_result(result: &Value) -> String {
     if let Some(content) = result["content"].as_array() {
-        let mut parts = Vec::new();
+        let is_error = result["isError"].as_bool().unwrap_or(false);
+        let mut text_parts = Vec::new();
+        let mut first_image: Option<(String, String, usize)> = None;
+        let mut extra_images = 0usize;
+
         for item in content {
             if let Some(text) = item["text"].as_str() {
-                parts.push(text.to_string());
+                text_parts.push(text.to_string());
+            } else if item["type"].as_str() == Some("image")
+                && let Some(data) = item["data"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            {
+                let mime = item["mimeType"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("image/"))
+                    .unwrap_or("image/png");
+                // Estimate decoded byte size from base64 length.
+                let approx_bytes = (data.len() * 3) / 4;
+                if !is_error && first_image.is_none() {
+                    first_image = Some((mime.to_string(), data.to_string(), approx_bytes));
+                } else {
+                    extra_images += 1;
+                    text_parts.push(format!("[image ({mime}, ~{approx_bytes} bytes)]"));
+                }
             } else {
-                parts.push(item.to_string());
+                text_parts.push(item.to_string());
             }
         }
-        let joined = parts.join("\n");
-        if result["isError"].as_bool().unwrap_or(false) {
+
+        if let Some((mime, data, approx_bytes)) = first_image {
+            let mut encoded = crate::attachments::encode_tool_image_result(
+                "mcp-image",
+                &mime,
+                approx_bytes,
+                &data,
+            );
+            if !text_parts.is_empty() {
+                let note = format!("\n{}", text_parts.join("\n"));
+                crate::attachments::append_tool_result_note(&mut encoded, &note);
+            } else if extra_images > 0 {
+                let note = format!("\n(+{extra_images} additional image(s) omitted)");
+                crate::attachments::append_tool_result_note(&mut encoded, &note);
+            }
+            return encoded;
+        }
+
+        let joined = text_parts.join("\n");
+        if is_error {
             return format!("Error: {joined}");
         }
         return joined;

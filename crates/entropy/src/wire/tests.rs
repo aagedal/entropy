@@ -3112,3 +3112,71 @@ fn wire_diagnostic_dump_redacts_url_credentials_scrubs_images_and_rotates_files(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn responses_encrypted_reasoning_roundtrips_and_tool_arg_repetition_guard_triggers() {
+    // 1. OpenAI Responses requests `reasoning.encrypted_content` and replays saved blocks.
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut state = ResponsesStreamState::default();
+    let sse = br#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"checked"}],"encrypted_content":"enc_blob_xyz"}}"#;
+    consume_responses_sse(sse, &mut reply, &mut calls, &mut state).unwrap();
+    assert_eq!(reply.reasoning_blocks.len(), 1);
+    assert_eq!(reply.reasoning_blocks[0]["encrypted_content"], "enc_blob_xyz");
+
+    let history = [
+        json!({"role": "user", "content": "hi"}),
+        json!({
+            "role": "assistant",
+            "content": "checking",
+            "reasoning_blocks": reply.reasoning_blocks,
+            "reasoning_signature_wire": "openai-responses"
+        }),
+        json!({"role": "user", "content": "next"}),
+    ];
+    let prepared: Vec<Value> = history
+        .iter()
+        .map(|m| crate::context::for_model_with_wire(m, WireProtocol::OpenAiResponses))
+        .collect();
+    let req = build_responses_request_with_effort(
+        "gpt-5",
+        "sys",
+        &prepared,
+        &[],
+        true,
+        None,
+        ReasoningEffort::Medium,
+    );
+    assert_eq!(req["include"], json!(["reasoning.encrypted_content"]));
+    let input = req["input"].as_array().unwrap();
+    assert!(
+        input.iter().any(|item| {
+            item["type"] == "reasoning" && item["encrypted_content"] == "enc_blob_xyz"
+        }),
+        "expected encrypted reasoning item in Responses input: {input:?}"
+    );
+
+    // 2. StreamRepetitionGuard detects degenerate loops inside streaming tool-call arguments.
+    let mut guard = StreamRepetitionGuard::new();
+    let looping_args = format!(
+        r#"{{"path":"a.rs","content":"{}"}}"#,
+        "let repeated_variable_value_here = compute_something_important();\\n".repeat(20)
+    );
+    let mut loop_calls = vec![ToolCall {
+        id: "c1".into(),
+        name: "write".into(),
+        arguments: looping_args,
+    }];
+    let abort = guard
+        .check_with_calls("writing file", "", &loop_calls)
+        .expect("should abort looping tool call arguments");
+    assert_eq!(abort.channel, RepetitionChannel::ToolArgs);
+    let mut r = StreamReply {
+        content: "writing file".into(),
+        ..Default::default()
+    };
+    apply_repetition_abort(&mut r, &mut loop_calls, abort);
+    assert!(loop_calls.is_empty());
+    assert_eq!(r.content, "writing file");
+    assert_eq!(r.stop_reason, Some(StopReason::RepetitionLoop));
+}

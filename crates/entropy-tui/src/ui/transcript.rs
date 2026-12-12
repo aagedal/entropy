@@ -36,12 +36,14 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
     let visible = inner.height as usize;
 
     // Sync metadata & populate cache for finalized messages without cloning the entire chat per frame.
+    let theme_gen = super::theme_generation();
     let layout_key = TranscriptLayoutKey {
         width,
         show_thinking: state.show_thinking,
         expand_tools: state.expand_tools,
         raw_mode: state.raw_mode,
         compaction_before: state.chat.compaction.as_ref().map(|c| c.before_index),
+        theme_gen,
     };
     let mut cache = state.transcript_cache.borrow_mut();
     cache.sync_metadata(&state.chat.messages);
@@ -138,7 +140,17 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
         let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
         if !state.streaming_content.is_empty() {
             let body_w = width.saturating_sub(3).max(16);
-            let body = render_markdown_rows(&state.streaming_content, body_w);
+            if cache.streaming.width != body_w
+                || cache.streaming.theme_gen != theme_gen
+                || cache.streaming.content != state.streaming_content
+            {
+                cache.streaming.rows = render_markdown_rows(&state.streaming_content, body_w);
+                cache.streaming.content.clear();
+                cache.streaming.content.push_str(&state.streaming_content);
+                cache.streaming.width = body_w;
+                cache.streaming.theme_gen = theme_gen;
+            }
+            let body = cache.streaming.rows.clone();
             render_assistant_block(
                 &mut live_lines,
                 vec![Span::styled(
@@ -157,7 +169,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
                     Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
                 )],
                 vec![vec![Span::styled(
-                    "thinking…",
+                    state.busy_label.as_deref().unwrap_or("thinking…").to_string(),
                     Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
                 )]],
                 width,
@@ -975,10 +987,37 @@ fn tool_display_text(msg: &Value) -> std::borrow::Cow<'_, str> {
 
 /// Renders one finalized chat message (plus any inline notices attached before it) as clean lines
 /// suitable for `terminal.insert_before` in `--inline` mode.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn render_message_for_scrollback(
     msg: &Value,
     call_meta: &HashMap<String, (String, String)>,
+    notices_before: &[&NoticeEntry],
+    show_thinking: bool,
+    expand_tools: bool,
+    raw_mode: bool,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let empty_completed = HashSet::new();
+    render_message_for_scrollback_with_completed(
+        msg,
+        call_meta,
+        &empty_completed,
+        notices_before,
+        show_thinking,
+        expand_tools,
+        raw_mode,
+        width,
+    )
+}
+
+/// Like [`render_message_for_scrollback`], skipping `tool_calls` whose results are already in
+/// `completed_calls` so `--inline` scrollback does not duplicate tool calls above their tool card.
+#[allow(clippy::too_many_arguments)]
+pub fn render_message_for_scrollback_with_completed(
+    msg: &Value,
+    call_meta: &HashMap<String, (String, String)>,
+    completed_calls: &HashSet<String>,
     notices_before: &[&NoticeEntry],
     show_thinking: bool,
     expand_tools: bool,
@@ -1060,6 +1099,10 @@ pub fn render_message_for_scrollback(
             }
             if let Some(calls) = msg["tool_calls"].as_array() {
                 for call in calls {
+                    let id = call["id"].as_str().unwrap_or("");
+                    if !id.is_empty() && completed_calls.contains(id) {
+                        continue;
+                    }
                     let name = call["function"]["name"].as_str().unwrap_or("tool");
                     let clean_name = sanitize_terminal_text(name);
                     let args = call["function"]["arguments"].as_str().unwrap_or("");
@@ -1282,8 +1325,7 @@ fn render_tool_card(
                 Style::default().fg(c_muted())
             };
             let clean = sanitize_terminal_text(line);
-            for (w_idx, part) in wrap_plain(&clean, inner_max).into_iter().enumerate() {
-                let text = if w_idx == 0 { part } else { format!("↳ {part}") };
+            for text in wrap_with_continuation_prefix(&clean, inner_max, "↳ ") {
                 let pad = inner_w_pad(&text, inner_max, style.bg.is_some());
                 let mut row = vec![Span::styled(text, style)];
                 if !pad.is_empty() {
@@ -1389,17 +1431,17 @@ pub(super) fn render_markdown_rows(text: &str, width: usize) -> Vec<Vec<Span<'st
         if in_code_block {
             let code_w = width.saturating_sub(2).max(10);
             let clean = sanitize_terminal_text(raw_line);
-            let wrapped_chunks = wrap_code_line(&clean, code_w);
+            let highlighted = crate::highlight::highlight_line_with_lang(code_lang, &clean);
+            let wrapped_rows = wrap_highlighted_code_spans(&highlighted, code_w);
             let bg_style = Style::default().bg(c_code_bg());
-            for (chunk_idx, chunk) in wrapped_chunks.into_iter().enumerate() {
+            for (chunk_idx, row_spans) in wrapped_rows.into_iter().enumerate() {
                 let gutter = if chunk_idx == 0 { "│ " } else { "↳ " };
                 let mut spans = vec![Span::styled(
                     gutter,
                     Style::default().fg(c_muted()).bg(c_code_bg()),
                 )];
-                let highlighted = crate::highlight::highlight_line_with_lang(code_lang, &chunk);
-                let used: usize = highlighted.iter().map(|s| s.content.width()).sum();
-                spans.extend(highlighted);
+                let used: usize = row_spans.iter().map(|s| s.content.width()).sum();
+                spans.extend(row_spans);
                 if used < code_w {
                     spans.push(Span::styled(" ".repeat(code_w - used), bg_style));
                 }
@@ -1508,27 +1550,101 @@ pub(super) fn render_markdown_rows(text: &str, width: usize) -> Vec<Vec<Span<'st
     rows
 }
 
-fn wrap_code_line(line: &str, max_width: usize) -> Vec<String> {
-    let max_width = max_width.max(8);
-    if line.is_empty() || line.width() <= max_width {
+/// Wraps `line` to fit within `max_width` columns while reserving `prefix.width()` columns on
+/// continuation lines so prepending `prefix` never overflows or drops trailing characters.
+pub(super) fn wrap_with_continuation_prefix(
+    line: &str,
+    max_width: usize,
+    prefix: &str,
+) -> Vec<String> {
+    let max_w = max_width.max(8);
+    if line.is_empty() || line.width() <= max_w {
         return vec![line.to_string()];
     }
+    let prefix_w = prefix.width();
+    let cont_w = max_w.saturating_sub(prefix_w).max(4);
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut cur_w = 0usize;
-    for ch in line.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if cur_w + cw > max_width && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-            cur_w = 0;
+    let mut rest = line;
+    let mut first = true;
+    while !rest.is_empty() {
+        let budget = if first { max_w } else { cont_w };
+        let mut take_bytes = 0usize;
+        let mut used_w = 0usize;
+        let mut last_ws_bytes: Option<usize> = None;
+        for (bi, ch) in rest.char_indices() {
+            let cw = ch.width().unwrap_or(0);
+            if used_w + cw > budget && take_bytes > 0 {
+                break;
+            }
+            take_bytes = bi + ch.len_utf8();
+            used_w += cw;
+            if ch.is_whitespace() {
+                last_ws_bytes = Some(take_bytes);
+            }
         }
-        cur.push(ch);
-        cur_w += cw;
+        if take_bytes == 0 {
+            if let Some(ch) = rest.chars().next() {
+                take_bytes = ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let split_at = if take_bytes < rest.len() {
+            last_ws_bytes
+                .filter(|&ws| ws > 0 && ws < take_bytes)
+                .unwrap_or(take_bytes)
+        } else {
+            take_bytes
+        };
+        let chunk = rest[..split_at].trim_end();
+        if first {
+            out.push(chunk.to_string());
+            first = false;
+        } else {
+            out.push(format!("{prefix}{chunk}"));
+        }
+        rest = rest[split_at..].trim_start();
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    if out.is_empty() {
+        out.push(String::new());
     }
     out
+}
+
+/// Splits syntax-highlighted code spans into `max_width`-column visual rows while preserving
+/// span styles seamlessly across soft-wrapped continuation lines.
+fn wrap_highlighted_code_spans(
+    spans: &[Span<'static>],
+    max_width: usize,
+) -> Vec<Vec<Span<'static>>> {
+    let max_width = max_width.max(8);
+    let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut cur_row: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+
+    for span in spans {
+        let style = span.style;
+        let mut seg = String::new();
+        for ch in span.content.chars() {
+            let cw = ch.width().unwrap_or(0);
+            if cur_w + cw > max_width && (cur_w > 0 || !seg.is_empty()) {
+                if !seg.is_empty() {
+                    cur_row.push(Span::styled(std::mem::take(&mut seg), style));
+                }
+                rows.push(std::mem::take(&mut cur_row));
+                cur_w = 0;
+            }
+            seg.push(ch);
+            cur_w += cw;
+        }
+        if !seg.is_empty() {
+            cur_row.push(Span::styled(seg, style));
+        }
+    }
+    if !cur_row.is_empty() || rows.is_empty() {
+        rows.push(cur_row);
+    }
+    rows
 }
 
 fn is_horizontal_rule(trimmed: &str) -> bool {

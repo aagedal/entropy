@@ -48,6 +48,7 @@ const SLIDING_HIGH_DOMINANCE_RATIO: f64 = 0.35;
 pub enum RepetitionChannel {
     Content,
     Reasoning,
+    ToolArgs,
 }
 
 impl RepetitionChannel {
@@ -55,6 +56,7 @@ impl RepetitionChannel {
         match self {
             Self::Content => "assistant output",
             Self::Reasoning => "reasoning",
+            Self::ToolArgs => "tool call arguments",
         }
     }
 }
@@ -282,11 +284,12 @@ impl RepetitionDetector {
     }
 }
 
-/// Dual-channel guard tracking both assistant content and reasoning during SSE streaming.
+/// Multi-channel guard tracking assistant content, reasoning, and streaming tool-call arguments.
 #[derive(Debug)]
 pub struct StreamRepetitionGuard {
     content: RepetitionDetector,
     reasoning: RepetitionDetector,
+    tool_args: Vec<RepetitionDetector>,
 }
 
 impl Default for StreamRepetitionGuard {
@@ -300,6 +303,7 @@ impl StreamRepetitionGuard {
         Self {
             content: RepetitionDetector::new(RepetitionChannel::Content),
             reasoning: RepetitionDetector::new(RepetitionChannel::Reasoning),
+            tool_args: Vec::new(),
         }
     }
 
@@ -309,6 +313,31 @@ impl StreamRepetitionGuard {
             return Some(hit);
         }
         self.content.check(content)
+    }
+
+    /// Checks accumulated `content`, `reasoning`, and streaming `calls` argument buffers.
+    pub fn check_with_calls(
+        &mut self,
+        content: &str,
+        reasoning: &str,
+        calls: &[ToolCall],
+    ) -> Option<RepetitionAbort> {
+        if let Some(hit) = self.check(content, reasoning) {
+            return Some(hit);
+        }
+        if self.tool_args.len() < calls.len() {
+            self.tool_args.resize_with(calls.len(), || {
+                RepetitionDetector::new(RepetitionChannel::ToolArgs)
+            });
+        }
+        for (idx, call) in calls.iter().enumerate() {
+            if call.arguments.len() >= MIN_TAIL_CHARS
+                && let Some(hit) = self.tool_args[idx].check(&call.arguments)
+            {
+                return Some(hit);
+            }
+        }
+        None
     }
 }
 
@@ -320,21 +349,26 @@ pub fn apply_repetition_abort(
     calls: &mut Vec<ToolCall>,
     abort: RepetitionAbort,
 ) {
-    let target = match abort.channel {
-        RepetitionChannel::Content => &mut reply.content,
-        RepetitionChannel::Reasoning => &mut reply.reasoning,
-    };
-    let cut = floor_char_boundary(target, abort.truncate_at_byte.min(target.len()));
-    target.truncate(cut);
-    let trimmed_len = target.trim_end().len();
-    target.truncate(trimmed_len);
-
-    // Never leave partial or corrupted tool calls (or mismatched/untruncated thinking blocks
-    // and signatures when the reasoning channel was truncated) behind from an aborted stream.
-    if abort.channel == RepetitionChannel::Reasoning {
-        reply.reasoning_blocks.clear();
-        reply.reasoning_signature = None;
+    match abort.channel {
+        RepetitionChannel::Content => {
+            let cut = floor_char_boundary(&reply.content, abort.truncate_at_byte.min(reply.content.len()));
+            reply.content.truncate(cut);
+            let trimmed_len = reply.content.trim_end().len();
+            reply.content.truncate(trimmed_len);
+        }
+        RepetitionChannel::Reasoning => {
+            let cut = floor_char_boundary(&reply.reasoning, abort.truncate_at_byte.min(reply.reasoning.len()));
+            reply.reasoning.truncate(cut);
+            let trimmed_len = reply.reasoning.trim_end().len();
+            reply.reasoning.truncate(trimmed_len);
+            reply.reasoning_blocks.clear();
+            reply.reasoning_signature = None;
+        }
+        RepetitionChannel::ToolArgs => {
+            // Tool call arguments are dropped entirely below so no partial/looping JSON enters history.
+        }
     }
+
     calls.clear();
     reply.calls.clear();
     reply.stop_reason = Some(StopReason::RepetitionLoop);

@@ -1186,6 +1186,7 @@ async fn tui_event_loop(
         let needs_animation = state.busy
             || state.connection.connecting
             || state.queued_prompt.is_some()
+            || state.toast.is_some()
             || state.active_subagents.values().any(|s| s.is_running());
 
         tokio::select! {
@@ -1226,7 +1227,7 @@ async fn tui_event_loop(
                                 term_events = EventStream::new();
                             }
                             LoopEffect::PasteClipboardImage => {
-                                attach_clipboard_image(&mut state);
+                                spawn_clipboard_image_attach(&tx);
                             }
                             LoopEffect::RawScrollback => {
                                 if state.inline_mode {
@@ -1335,6 +1336,9 @@ async fn tui_event_loop(
                 }
             }
             _ = ticker.tick(), if needs_animation => {
+                if state.toast.is_some() && state.active_toast().is_none() {
+                    state.toast = None;
+                }
                 state.tick = state.tick.wrapping_add(1);
                 dirty = true;
             }
@@ -1484,9 +1488,10 @@ fn flush_inline_messages(
             .iter()
             .filter(|n| n.after_message == idx)
             .collect();
-        let lines = ui::render_message_for_scrollback(
+        let lines = ui::render_message_for_scrollback_with_completed(
             &state.chat.messages[idx],
             &cache.call_meta,
+            &cache.completed_calls,
             &leading_notices,
             state.show_thinking,
             state.expand_tools,
@@ -1857,38 +1862,36 @@ fn try_attach_dropped_image(state: &mut AppState, pasted: &str) -> bool {
 }
 
 /// Reads a PNG image from the OS clipboard (`wl-paste`, `xclip`, `pngpaste`, or macOS `osascript`)
-/// and attaches it to the pending prompt (`Ctrl+V`).
-fn attach_clipboard_image(state: &mut AppState) {
-    let tmp = std::env::temp_dir().join(format!(
-        "entropy-clip-{}-{}.png",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis())
-    ));
-    let captured = capture_clipboard_png(&tmp);
-    if !captured {
-        let _ = std::fs::remove_file(&tmp);
-        state.push_notice(
-            "No image found in clipboard (requires `wl-paste`, `xclip`, `pngpaste`, or macOS clipboard image).",
-            false,
-        );
-        return;
-    }
-    match ImageAttachment::from_path(&tmp) {
-        Ok(mut img) => {
-            img.name = "clipboard.png".into();
-            state.pending_images.push(img);
-            state.push_notice("Attached image from clipboard (`clipboard.png`).", false);
-        }
-        Err(e) => {
-            state.push_notice(format!("Couldn't attach clipboard image: {e:#}"), true);
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
+/// asynchronously off the TUI thread and delivers it via [`TuiEvent::ClipboardImageLoaded`] (`Ctrl+V`).
+fn spawn_clipboard_image_attach(tx: &mpsc::UnboundedSender<TuiEvent>) {
+    let tx = tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let tmp = std::env::temp_dir().join(format!(
+            "entropy-clip-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis())
+        ));
+        let result = if !capture_clipboard_png(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            Err("No image found in clipboard (requires `wl-paste`, `xclip`, `pngpaste`, or macOS clipboard image).".into())
+        } else {
+            let loaded = ImageAttachment::from_path(&tmp)
+                .map(|mut img| {
+                    img.name = "clipboard.png".into();
+                    img
+                })
+                .map_err(|e| format!("Clipboard image error: {e:#}"));
+            let _ = std::fs::remove_file(&tmp);
+            loaded
+        };
+        let _ = tx.send(TuiEvent::ClipboardImageLoaded { result });
+    });
 }
 
 fn capture_clipboard_png(dest: &std::path::Path) -> bool {
+    #[cfg(unix)]
     use std::process::{Command, Stdio};
     #[cfg(target_os = "macos")]
     {
@@ -2010,10 +2013,10 @@ fn copy_text_to_clipboard(state: &mut AppState, label: &str, text: &str) {
             });
     }
 
-    state.push_notice(
-        format!("Copied {label} ({} chars) to clipboard.", text.chars().count()),
-        false,
-    );
+    state.set_toast(format!(
+        "Copied {label} ({} chars) to clipboard.",
+        text.chars().count()
+    ));
 }
 
 

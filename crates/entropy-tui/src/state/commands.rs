@@ -392,6 +392,25 @@ impl AppState {
                 self.overlay = Some(Overlay::Status { tab: 0, scroll: 0 });
                 CommandAction::None
             }
+            "theme" => {
+                if rest.is_empty() {
+                    let cur = crate::ui::active_theme_name();
+                    self.push_notice(
+                        format!("Active theme: {cur}. Switch with `/theme dark|light|ansi|mono|auto`."),
+                        false,
+                    );
+                } else {
+                    match crate::ui::set_theme_by_name(rest) {
+                        Ok(applied) => {
+                            self.push_notice(format!("Switched theme to `{applied}`."), false);
+                        }
+                        Err(err) => {
+                            self.push_notice(err, true);
+                        }
+                    }
+                }
+                CommandAction::None
+            }
             "import" => {
                 // Support `/import skills ...` alongside MCP server import (`/import [claude|...]`).
                 let (first_tok, rest_after_first) = match rest.split_once(char::is_whitespace) {

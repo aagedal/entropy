@@ -2736,3 +2736,60 @@ async fn idle_monitor_does_not_hang_when_child_exits_with_open_grandchild_pipe()
 
     std::fs::remove_dir_all(root).ok();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_checkpoint_works_in_monorepo_subdir_and_restores_preexisting_untracked() {
+    let (root, _) = workspace("bash-ckpt-subdir");
+    let repo = root.join("repo");
+    let pkg = repo.join("packages/app");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("tracked.txt"), "v1\n").unwrap();
+
+    let git_ok = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("git")
+            .status
+            .success()
+    };
+    assert!(git_ok(&["init"]));
+    assert!(git_ok(&["config", "user.email", "test@example.com"]));
+    assert!(git_ok(&["config", "user.name", "Test"]));
+    assert!(git_ok(&["add", "."]));
+    assert!(git_ok(&["commit", "-m", "init"]));
+
+    // Pre-existing untracked file before `bash` runs.
+    std::fs::write(pkg.join("draft.txt"), "keep-me\n").unwrap();
+
+    let ckpt = Arc::new(crate::checkpoint::CheckpointRecorder::new(0, "bash-sub"));
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&pkg));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: pkg.clone(), writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_checkpoint(ckpt.clone());
+
+    let res = run(
+        &ws,
+        "bash",
+        json!({"command": "echo v2 > tracked.txt && echo clobbered > draft.txt && echo new > created.txt"}),
+    )
+    .await;
+    assert!(res.contains("exit code 0"), "{res}");
+    assert_eq!(std::fs::read_to_string(pkg.join("tracked.txt")).unwrap(), "v2\n");
+    assert_eq!(std::fs::read_to_string(pkg.join("draft.txt")).unwrap(), "clobbered\n");
+    assert!(pkg.join("created.txt").exists());
+
+    let turn_ckpt = ckpt.finish().expect("checkpoint must record subdir bash mutations");
+    turn_ckpt.restore().unwrap();
+    assert_eq!(std::fs::read_to_string(pkg.join("tracked.txt")).unwrap(), "v1\n");
+    assert_eq!(std::fs::read_to_string(pkg.join("draft.txt")).unwrap(), "keep-me\n");
+    assert!(!pkg.join("created.txt").exists());
+
+    std::fs::remove_dir_all(root).ok();
+}

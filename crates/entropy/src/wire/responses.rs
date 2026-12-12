@@ -101,6 +101,21 @@ pub fn build_responses_request_with_options(
             }
         }
     }
+    let lower_model = model.to_ascii_lowercase();
+    let base_model = lower_model.rsplit('/').next().unwrap_or(lower_model.as_str());
+    let is_responses_reasoning_model = base_model.starts_with("gpt-5")
+        || base_model.starts_with("gpt-6")
+        || base_model == "o1"
+        || base_model.starts_with("o1-")
+        || base_model == "o3"
+        || base_model.starts_with("o3-")
+        || base_model == "o4"
+        || base_model.starts_with("o4-");
+    let reasoning_active = reasoning_effort != ReasoningEffort::Off
+        && (body.get("reasoning").is_some() || is_responses_reasoning_model);
+    if reasoning_active {
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    }
     let resp_tools: Vec<Value> = tools
         .iter()
         .filter_map(|t| {
@@ -281,6 +296,33 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
                 }
             }
             "assistant" => {
+                let sig_wire_matches = msg["reasoning_signature_wire"]
+                    .as_str()
+                    .is_none_or(|w| w == "openai-responses");
+                if sig_wire_matches
+                    && let Some(saved_blocks) = msg["reasoning_blocks"].as_array()
+                {
+                    for block in saved_blocks {
+                        if block["type"].as_str() == Some("reasoning")
+                            && let Some(enc) = block["encrypted_content"].as_str()
+                            && !enc.is_empty()
+                        {
+                            let mut item = serde_json::Map::new();
+                            item.insert("type".into(), json!("reasoning"));
+                            if let Some(id) = block["id"].as_str().filter(|s| !s.is_empty()) {
+                                item.insert("id".into(), json!(id));
+                            }
+                            let summary = block
+                                .get("summary")
+                                .filter(|v| v.is_array())
+                                .cloned()
+                                .unwrap_or_else(|| json!([]));
+                            item.insert("summary".into(), summary);
+                            item.insert("encrypted_content".into(), json!(enc));
+                            input.push(Value::Object(item));
+                        }
+                    }
+                }
                 if let Some(text) = msg["content"].as_str()
                     && !text.is_empty()
                 {
@@ -501,6 +543,24 @@ pub fn consume_responses_sse(
                         calls.push(ToolCall { id, name, arguments });
                         state.output_to_call.insert(out_idx, call_idx);
                     }
+                } else if item["type"].as_str() == Some("reasoning")
+                    && let Some(enc) = item["encrypted_content"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                {
+                    let mut block = serde_json::Map::new();
+                    block.insert("type".into(), json!("reasoning"));
+                    if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) {
+                        block.insert("id".into(), json!(id));
+                    }
+                    let summary = item
+                        .get("summary")
+                        .filter(|v| v.is_array())
+                        .cloned()
+                        .unwrap_or_else(|| json!([]));
+                    block.insert("summary".into(), summary);
+                    block.insert("encrypted_content".into(), json!(enc));
+                    reply.reasoning_blocks.push(Value::Object(block));
                 } else if item["type"].as_str() == Some("message")
                     && reply.refusal.is_empty()
                     && let Some(parts) = item["content"].as_array()

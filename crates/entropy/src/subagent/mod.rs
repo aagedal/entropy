@@ -649,6 +649,7 @@ pub async fn run_subagent_loop_with_capabilities(
         .filter(|p| p.is_file());
     let mut worktree: Option<EphemeralWorktree> = None;
     let outcome: anyhow::Result<SubagentOutcome> = async {
+        let mut resume_patch_warning: Option<String> = None;
         let (mut workspace, mut system_text) = match req.mode {
             SubagentMode::ReadOnly => {
                 let ws = Workspace::new(folders, None, false)?;
@@ -713,6 +714,10 @@ pub async fn run_subagent_loop_with_capabilities(
                         error = %err,
                         "failed to re-apply prior worktree patch on subagent resume"
                     );
+                    resume_patch_warning = Some(format!(
+                        "[Worktree resume warning: failed to re-apply prior patch `{}` ({err}). Your worktree is currently at clean HEAD without those earlier edits — inspect disk state before continuing.]",
+                        patch_file.display()
+                    ));
                 }
                 // Delegate worktree runner construction to `caps.runner.for_worktree(...)` so
                 // external VM sandboxes and host-controlled terminal runners (e.g. ACP) fail
@@ -795,6 +800,16 @@ pub async fn run_subagent_loop_with_capabilities(
         } else {
             prior_messages
         };
+        if let Some(warn) = resume_patch_warning {
+            if let Some(last) = messages.last_mut()
+                && last["role"].as_str() == Some("user")
+                && let Some(prev) = last["content"].as_str().map(str::to_string)
+            {
+                last["content"] = json!(format!("{warn}\n\n{prev}"));
+            } else {
+                messages.push(json!({ "role": "user", "content": warn }));
+            }
+        }
         let mut stop_reason = BudgetStopReason::StepLimit;
         let mut soft_nudged = false;
         let mut truncation_retried = false;
@@ -865,17 +880,27 @@ pub async fn run_subagent_loop_with_capabilities(
             );
             if let Some(u) = reply.usage {
                 calibrator.record(step_est_prompt, u.prompt_tokens);
-                let has_valid_reasoning_blocks = wire == crate::WireProtocol::AnthropicMessages
-                    && reply.reasoning_blocks.iter().any(|b| match b["type"].as_str() {
-                        Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
-                        Some("redacted_thinking") => {
-                            b["data"].as_str().is_some_and(|s| !s.is_empty())
-                        }
-                        _ => false,
-                    });
+                let has_valid_reasoning_blocks = match wire {
+                    crate::WireProtocol::AnthropicMessages => {
+                        reply.reasoning_blocks.iter().any(|b| match b["type"].as_str() {
+                            Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
+                            Some("redacted_thinking") => {
+                                b["data"].as_str().is_some_and(|s| !s.is_empty())
+                            }
+                            _ => false,
+                        })
+                    }
+                    crate::WireProtocol::OpenAiResponses => reply.reasoning_blocks.iter().any(|b| {
+                        b["type"].as_str() == Some("reasoning")
+                            && b["encrypted_content"].as_str().is_some_and(|s| !s.is_empty())
+                    }),
+                    _ => false,
+                };
                 let keeps_reasoning = (matches!(
                     wire,
-                    crate::WireProtocol::AnthropicMessages | crate::WireProtocol::GoogleGenAi
+                    crate::WireProtocol::AnthropicMessages
+                        | crate::WireProtocol::GoogleGenAi
+                        | crate::WireProtocol::OpenAiResponses
                 ) && (reply.reasoning_signature.as_deref().is_some_and(|s| !s.is_empty())
                     || has_valid_reasoning_blocks))
                     || (wire == crate::WireProtocol::OpenAiCompletions && !reply.calls.is_empty());

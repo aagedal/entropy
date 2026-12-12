@@ -43,7 +43,8 @@ fn extract_subagent_apply_patch_path(raw_args: &str) -> Option<String> {
 /// making it safe to execute concurrently alongside other read-only calls in the same batch.
 fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
     if cfg.hooks.as_ref().is_some_and(|h| {
-        h.has_event(HookEvent::PreTool) || h.has_event(HookEvent::PostTool)
+        h.has_event_for_tool(HookEvent::PreTool, &call.name)
+            || h.has_event_for_tool(HookEvent::PostTool, &call.name)
     }) {
         return false;
     }
@@ -63,8 +64,8 @@ fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
             && !cfg.approvals.asks(&call.name);
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
-        return !provider.needs_approval(&call.name, cfg.approvals)
-            && provider.replay_policy(&call.name) == ReplayPolicy::Safe;
+        return !provider.needs_approval_for_args(&call.name, &call.arguments, cfg.approvals)
+            && provider.replay_policy_for_args(&call.name, &call.arguments) == ReplayPolicy::Safe;
     }
     false
 }
@@ -73,7 +74,8 @@ fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
 /// `worktree`) and the sub-agent handler allows concurrent execution.
 fn is_parallel_isolated_subagent_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
     if cfg.hooks.as_ref().is_some_and(|h| {
-        h.has_event(HookEvent::PreTool) || h.has_event(HookEvent::PostTool)
+        h.has_event_for_tool(HookEvent::PreTool, &call.name)
+            || h.has_event_for_tool(HookEvent::PostTool, &call.name)
     }) {
         return false;
     }
@@ -963,15 +965,27 @@ pub async fn run_turn(
             calibrator.record(raw_sent_est, usage.prompt_tokens);
             // Exclude stripped reasoning tokens from the carried-forward context estimate so a
             // long thinking block dropped by `for_model_with_wire` never triggers premature compaction.
-            let has_valid_reasoning_blocks = wire == crate::WireProtocol::AnthropicMessages
-                && reply.reasoning_blocks.iter().any(|b| match b["type"].as_str() {
-                    Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
-                    Some("redacted_thinking") => b["data"].as_str().is_some_and(|s| !s.is_empty()),
-                    _ => false,
-                });
+            let has_valid_reasoning_blocks = match wire {
+                crate::WireProtocol::AnthropicMessages => {
+                    reply.reasoning_blocks.iter().any(|b| match b["type"].as_str() {
+                        Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
+                        Some("redacted_thinking") => b["data"].as_str().is_some_and(|s| !s.is_empty()),
+                        _ => false,
+                    })
+                }
+                crate::WireProtocol::OpenAiResponses => {
+                    reply.reasoning_blocks.iter().any(|b| {
+                        b["type"].as_str() == Some("reasoning")
+                            && b["encrypted_content"].as_str().is_some_and(|s| !s.is_empty())
+                    })
+                }
+                _ => false,
+            };
             let keeps_reasoning = (matches!(
                 wire,
-                crate::WireProtocol::AnthropicMessages | crate::WireProtocol::GoogleGenAi
+                crate::WireProtocol::AnthropicMessages
+                    | crate::WireProtocol::GoogleGenAi
+                    | crate::WireProtocol::OpenAiResponses
             ) && (reply.reasoning_signature.as_deref().is_some_and(|s| !s.is_empty())
                 || has_valid_reasoning_blocks))
                 || (wire == crate::WireProtocol::OpenAiCompletions && !reply.calls.is_empty());
@@ -1830,7 +1844,7 @@ pub async fn run_turn(
                     &cfg,
                     &chat.id,
                     call,
-                    Some(provider.needs_approval(&call.name, cfg.approvals)),
+                    Some(provider.needs_approval_for_args(&call.name, &call.arguments, cfg.approvals)),
                     &mut stopped,
                 )
                 .await
@@ -1978,7 +1992,8 @@ pub async fn run_turn(
         }
 
         // Persist any mid-batch steering messages immediately after the tool results.
-        if !pending_steers.is_empty() && wire == crate::WireProtocol::OpenAiCompletions {
+        let had_steers = !pending_steers.is_empty();
+        if had_steers && wire == crate::WireProtocol::OpenAiCompletions {
             last_reported_prompt_tokens = None;
         }
         for steer_msg in pending_steers {
@@ -1994,6 +2009,33 @@ pub async fn run_turn(
             tool_ms = batch_ms,
             "completed tool batch"
         );
+        // Circuit-breaker: if the model ignored repeated doom-loop nudges with no user steering,
+        // pause cleanly so the user can redirect instead of burning all remaining steps.
+        if !had_steers
+            && !*stopped.borrow()
+            && doom_guard.total_nudges() >= DoomLoopGuard::CIRCUIT_BREAKER_NUDGES
+        {
+            let notice = format!(
+                "Paused turn after {} repeated doom-loop detections — reply with guidance to continue.",
+                doom_guard.total_nudges()
+            );
+            sink.emit(HarnessEvent::Notice {
+                chat: chat.id.clone(),
+                text: notice.clone(),
+            });
+            append_and_save(
+                sessions,
+                sink.as_ref(),
+                &cfg.store,
+                chat,
+                json!({
+                    "role": "assistant",
+                    "content": format!("Stopped automatically after repeated tool-call loops ({} nudges). Please provide guidance or clarify the next step.", doom_guard.total_nudges())
+                }),
+            )?;
+            metrics_guard.emit_now(true);
+            return Ok(());
+        }
     }
 
     // If the user stopped the agent during the final allowed step's tool batch, exit cleanly
@@ -2199,14 +2241,10 @@ fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolic
     if call.name == "lsp" && crate::lsp::is_lsp_mutating_args(&call.arguments) {
         return ReplayPolicy::Unsafe;
     }
-    replay_policy_for_call(&call.name, cfg)
-}
-
-fn replay_policy_for_call(name: &str, cfg: &TurnConfig) -> ReplayPolicy {
-    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(name)) {
-        return provider.replay_policy(name);
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+        return provider.replay_policy_for_args(&call.name, &call.arguments);
     }
-    replay_policy(name)
+    replay_policy(&call.name)
 }
 
 fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {
@@ -2221,7 +2259,7 @@ fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {
         return cfg.approvals == ApprovalPolicy::Everything;
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
-        return provider.needs_approval(&call.name, cfg.approvals);
+        return provider.needs_approval_for_args(&call.name, &call.arguments, cfg.approvals);
     }
     cfg.approvals.asks(&call.name)
 }
