@@ -451,14 +451,20 @@ fn for_model_with_wire_options(
         let wire_matches = match sig_wire.as_deref() {
             Some("anthropic-messages") => wire == WireProtocol::AnthropicMessages,
             Some("google-genai") => wire == WireProtocol::GoogleGenAi,
+            Some("openai-responses") => wire == WireProtocol::OpenAiResponses,
             Some(_) => false,
             None => matches!(
                 wire,
-                WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi
+                WireProtocol::AnthropicMessages
+                    | WireProtocol::GoogleGenAi
+                    | WireProtocol::OpenAiResponses
             ),
         };
-        let valid_reasoning_blocks: Vec<Value> = if wire == WireProtocol::AnthropicMessages
-            && wire_matches
+        let valid_reasoning_blocks: Vec<Value> = if wire_matches
+            && matches!(
+                wire,
+                WireProtocol::AnthropicMessages | WireProtocol::OpenAiResponses
+            )
         {
             object
                 .get("reasoning_blocks")
@@ -466,11 +472,14 @@ fn for_model_with_wire_options(
                 .map(|blocks| {
                     blocks
                         .iter()
-                        .filter(|b| match b["type"].as_str().unwrap_or("") {
-                            "thinking" => b["signature"]
+                        .filter(|b| match (wire, b["type"].as_str().unwrap_or("")) {
+                            (WireProtocol::AnthropicMessages, "thinking") => b["signature"]
                                 .as_str()
                                 .is_some_and(|s| !s.is_empty()),
-                            "redacted_thinking" => b["data"]
+                            (WireProtocol::AnthropicMessages, "redacted_thinking") => b["data"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty()),
+                            (WireProtocol::OpenAiResponses, "reasoning") => b["encrypted_content"]
                                 .as_str()
                                 .is_some_and(|s| !s.is_empty()),
                             _ => false,

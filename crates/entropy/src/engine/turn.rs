@@ -963,15 +963,27 @@ pub async fn run_turn(
             calibrator.record(raw_sent_est, usage.prompt_tokens);
             // Exclude stripped reasoning tokens from the carried-forward context estimate so a
             // long thinking block dropped by `for_model_with_wire` never triggers premature compaction.
-            let has_valid_reasoning_blocks = wire == crate::WireProtocol::AnthropicMessages
-                && reply.reasoning_blocks.iter().any(|b| match b["type"].as_str() {
-                    Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
-                    Some("redacted_thinking") => b["data"].as_str().is_some_and(|s| !s.is_empty()),
-                    _ => false,
-                });
+            let has_valid_reasoning_blocks = match wire {
+                crate::WireProtocol::AnthropicMessages => {
+                    reply.reasoning_blocks.iter().any(|b| match b["type"].as_str() {
+                        Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
+                        Some("redacted_thinking") => b["data"].as_str().is_some_and(|s| !s.is_empty()),
+                        _ => false,
+                    })
+                }
+                crate::WireProtocol::OpenAiResponses => {
+                    reply.reasoning_blocks.iter().any(|b| {
+                        b["type"].as_str() == Some("reasoning")
+                            && b["encrypted_content"].as_str().is_some_and(|s| !s.is_empty())
+                    })
+                }
+                _ => false,
+            };
             let keeps_reasoning = (matches!(
                 wire,
-                crate::WireProtocol::AnthropicMessages | crate::WireProtocol::GoogleGenAi
+                crate::WireProtocol::AnthropicMessages
+                    | crate::WireProtocol::GoogleGenAi
+                    | crate::WireProtocol::OpenAiResponses
             ) && (reply.reasoning_signature.as_deref().is_some_and(|s| !s.is_empty())
                 || has_valid_reasoning_blocks))
                 || (wire == crate::WireProtocol::OpenAiCompletions && !reply.calls.is_empty());

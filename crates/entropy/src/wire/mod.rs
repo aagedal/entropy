@@ -59,7 +59,7 @@ use crate::engine::{ModelEndpoint, StreamReply, TokenUsage, ToolCall, find_sse_e
 use crate::models::{ReasoningEffort, ReasoningSummary, WireProtocol, is_local_url};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 8_192;
+const ANTHROPIC_DEFAULT_MAX_TOKENS: u32 = 16_384;
 /// Minimum tokens reserved for the final answer / tool call when passing explicit thinking budgets.
 pub const MIN_ANSWER_HEADROOM_TOKENS: u32 = 1_024;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -806,7 +806,9 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                     }
                     consumed = end;
                     scan_from = end;
-                    if let Some(abort) = repetition_guard.check(&reply.content, &reply.reasoning) {
+                    if let Some(abort) =
+                        repetition_guard.check_with_calls(&reply.content, &reply.reasoning, &calls)
+                    {
                         apply_repetition_abort(&mut reply, &mut calls, abort);
                         if let Some(cb) = on_delta.as_deref_mut() {
                             cb(&reply.content, &reply.reasoning);
