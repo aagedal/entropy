@@ -214,9 +214,20 @@ fn detect_theme_with_name() -> (&'static str, Theme) {
             let l = v.to_ascii_lowercase();
             l.contains("truecolor") || l.contains("24bit")
         })
-        || std::env::var("TERM")
-            .ok()
-            .is_some_and(|t| t.contains("direct") || t.contains("256color") || t.contains("xterm") || t.contains("ghostty") || t.contains("kitty") || t.contains("alacritty"));
+        || std::env::var("TERM").ok().is_some_and(|t| {
+            let l = t.to_ascii_lowercase();
+            l.contains("direct")
+                || l.contains("ghostty")
+                || l.contains("kitty")
+                || l.contains("alacritty")
+                || l.contains("wezterm")
+        })
+        || std::env::var("TERM_PROGRAM").ok().is_some_and(|tp| {
+            matches!(
+                tp.as_str(),
+                "iTerm.app" | "WezTerm" | "ghostty" | "vscode" | "Hyper" | "rio" | "WarpTerminal"
+            )
+        });
     if !truecolor && !cfg!(test) {
         return ("ansi", Theme::ansi16());
     }

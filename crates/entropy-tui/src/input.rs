@@ -104,11 +104,22 @@ pub(crate) fn handle_key_event(
         return LoopEffect::None;
     }
 
-    // Ctrl+C: stop running turn if busy; otherwise require double-tap within ~1.5s to quit.
+    // Ctrl+C: stop running turn if busy; clear non-empty composer draft if idle; otherwise
+    // require double-tap within ~1.6s to quit.
     if is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('c') {
         if state.busy {
             state.sessions.stop(&state.chat.id);
             state.push_notice("Stopping current turn…", false);
+            return LoopEffect::None;
+        }
+        if state.overlay.is_none()
+            && state.pending_approval.is_none()
+            && !state.composer.text.is_empty()
+        {
+            state.composer.clear();
+            state.on_composer_edited();
+            state.last_ctrl_c_at = None;
+            state.set_toast("Cleared prompt draft. Press Ctrl+C twice to quit.");
             return LoopEffect::None;
         }
         if let Some(prev) = state.last_ctrl_c_at
@@ -302,6 +313,17 @@ pub(crate) fn handle_key_event(
             }
             KeyCode::Char('s') => {
                 state.open_sessions_overlay();
+                return LoopEffect::None;
+            }
+            KeyCode::Char('r') => {
+                if state.composer.history.is_empty() {
+                    state.set_toast("No prompt history yet.");
+                } else {
+                    state.overlay = Some(Overlay::HistorySearch {
+                        query: String::new(),
+                        selected: 0,
+                    });
+                }
                 return LoopEffect::None;
             }
             KeyCode::Char('u') => {
@@ -664,6 +686,12 @@ fn handle_overlay_key(
                 *selected = 0;
                 *searching = false;
                 state.search_seq = state.search_seq.wrapping_add(1);
+                state.overlay = Some(overlay);
+                return;
+            }
+            Overlay::HistorySearch { query, selected } if !query.is_empty() => {
+                query.clear();
+                *selected = 0;
                 state.overlay = Some(overlay);
                 return;
             }
@@ -1230,6 +1258,16 @@ fn handle_overlay_key(
                         state.confirm_delete_session = None;
                         *selected = selected.saturating_sub(1);
                     }
+                    KeyCode::Char('u') => {
+                        state.confirm_delete_session = None;
+                        filter.clear();
+                        *selected = 0;
+                    }
+                    KeyCode::Char('w') => {
+                        state.confirm_delete_session = None;
+                        pop_filter_word(filter);
+                        *selected = 0;
+                    }
                     _ => {
                         state.confirm_delete_session = None;
                     }
@@ -1330,6 +1368,60 @@ fn handle_overlay_key(
                 }
             }
         }
+        Overlay::HistorySearch { query, selected } => {
+            let matches: Vec<String> = state
+                .composer
+                .filtered_history(query)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let len = matches.len();
+            if is_ctrl_shortcut(key.modifiers) {
+                match key.code {
+                    KeyCode::Char('r') | KeyCode::Char('n') if len > 0 => {
+                        *selected = (*selected + 1) % len;
+                    }
+                    KeyCode::Char('p') if len > 0 => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('u') => {
+                        query.clear();
+                        *selected = 0;
+                    }
+                    KeyCode::Char('w') => {
+                        pop_filter_word(query);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down if len > 0 => {
+                        *selected = (*selected + 1).min(len - 1);
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(chosen) = matches.get((*selected).min(len.saturating_sub(1))) {
+                            state.composer.clear();
+                            state.composer.insert_str(chosen);
+                            state.on_composer_edited();
+                        }
+                        return;
+                    }
+                    KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                        query.push(ch);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
         Overlay::Models { items, filter, selected, loading, error } => {
             match match_alt_shortcut(key) {
                 Some(AltShortcut::Provider) => {
@@ -1355,6 +1447,14 @@ fn handle_overlay_key(
                     }
                     KeyCode::Char('n') if filtered_len > 0 => {
                         *selected = (*selected + 1).min(filtered_len - 1);
+                    }
+                    KeyCode::Char('u') => {
+                        filter.clear();
+                        *selected = 0;
+                    }
+                    KeyCode::Char('w') => {
+                        pop_filter_word(filter);
+                        *selected = 0;
                     }
                     _ => {}
                 }
@@ -1410,6 +1510,14 @@ fn handle_overlay_key(
                     }
                     KeyCode::Char('n') if filtered_len > 0 => {
                         *selected = (*selected + 1).min(filtered_len - 1);
+                    }
+                    KeyCode::Char('u') => {
+                        filter.clear();
+                        *selected = 0;
+                    }
+                    KeyCode::Char('w') => {
+                        pop_filter_word(filter);
+                        *selected = 0;
                     }
                     KeyCode::Char('s') => {
                         let chosen = filtered_providers(items, filter)
@@ -1593,6 +1701,23 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 *selected = (*selected + 1).min(hits.len() - 1);
             }
         }
+        Overlay::HistorySearch { query, selected } => {
+            let len = state.composer.filtered_history(query).len();
+            if up {
+                *selected = selected.saturating_sub(1);
+            } else if len > 0 {
+                *selected = (*selected + 1).min(len - 1);
+            }
+        }
+    }
+}
+
+fn pop_filter_word(filter: &mut String) {
+    while filter.chars().last().is_some_and(char::is_whitespace) {
+        filter.pop();
+    }
+    while filter.chars().last().is_some_and(|c| !c.is_whitespace()) {
+        filter.pop();
     }
 }
 
@@ -1628,6 +1753,11 @@ pub(crate) fn handle_overlay_paste(
             *selected = 0;
             *searching = true;
             spawn_session_search(state, query.clone(), tx);
+            true
+        }
+        Overlay::HistorySearch { query, selected } => {
+            query.push_str(&single);
+            *selected = 0;
             true
         }
         _ => false,

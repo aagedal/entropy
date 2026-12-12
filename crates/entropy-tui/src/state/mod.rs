@@ -729,6 +729,10 @@ pub enum Overlay {
         selected: usize,
         searching: bool,
     },
+    HistorySearch {
+        query: String,
+        selected: usize,
+    },
     Models {
         items: Vec<ModelInfo>,
         filter: String,

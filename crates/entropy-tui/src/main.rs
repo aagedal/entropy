@@ -354,6 +354,13 @@ async fn main() -> anyhow::Result<()> {
         cli.trust_workspace,
     );
     let mut config = loaded.config;
+    // Apply persisted TUI theme choice unless overridden by `ENTROPY_THEME` or `NO_COLOR`.
+    if std::env::var_os("ENTROPY_THEME").is_none()
+        && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+        && let Some(saved_theme) = config.theme.as_deref()
+    {
+        let _ = crate::ui::set_theme_by_name(saved_theme);
+    }
     let cli_overrides = CliConfigOverrides {
         profile: cli.profile.clone(),
         provider: cli.provider.clone(),
@@ -1278,9 +1285,16 @@ async fn tui_event_loop(
                             if handle_overlay_paste(&mut state, &pasted, &tx) {
                                 dirty = true;
                             }
+                        } else if let Some(draft) = state.approval_feedback.as_mut() {
+                            let clean = crate::ui::format::sanitize_terminal_text(&pasted);
+                            let single = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if !single.is_empty() {
+                                draft.push_str(&single);
+                                dirty = true;
+                            }
                         } else if state.pending_approval.is_none() {
                             if !try_attach_dropped_image(&mut state, &pasted) {
-                                state.composer.insert_str(&pasted);
+                                state.composer.insert_paste(&pasted);
                                 state.on_composer_edited();
                             }
                             dirty = true;
@@ -1330,6 +1344,12 @@ async fn tui_event_loop(
                 }
                 if refresh_git {
                     spawn_git_probe(&state.workspace_root, &tx);
+                    let root = state.workspace_root.clone();
+                    let tx_idx = tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let indexed = files::index_workspace_files(&root);
+                        let _ = tx_idx.send(TuiEvent::FilesIndexed(indexed));
+                    });
                 }
                 if check_queued {
                     flush_queued_prompt(&mut state, &tx);
@@ -1701,7 +1721,8 @@ fn open_external_editor(
                 )
             })
         })?;
-        if let Err(e) = f.write_all(state.composer.text.as_bytes()) {
+        let expanded = state.composer.expanded_text();
+        if let Err(e) = f.write_all(expanded.as_bytes()) {
             drop(f);
             let _ = std::fs::remove_file(&p);
             return Err(e.into());
