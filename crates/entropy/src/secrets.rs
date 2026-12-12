@@ -473,7 +473,8 @@ mod tests {
         strip_provider_env(&mut cmd, &["CUSTOM_LLM_KEY".to_string()]);
         let removed: Vec<_> = cmd
             .get_envs()
-            .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
             .collect();
         assert!(removed.iter().any(|k| k == "ANTHROPIC_API_KEY"));
         assert!(removed.iter().any(|k| k == "OPENAI_API_KEY"));

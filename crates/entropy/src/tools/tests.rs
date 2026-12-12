@@ -2807,7 +2807,8 @@ fn local_shell_runner_strips_provider_keys_and_workspace_defs_are_byte_stable() 
     let cmd = runner.build_command("echo ok").unwrap();
     let removed: Vec<String> = cmd
         .get_envs()
-        .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
+        .filter(|(_, v)| v.is_none())
+        .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();
     assert!(removed.iter().any(|k| k == "ANTHROPIC_API_KEY"));
     assert!(removed.iter().any(|k| k == "OPENAI_API_KEY"));
@@ -2826,9 +2827,6 @@ async fn background_process_wait_and_stop_reap_cleanly() {
     let runner = LocalShellRunner::new(root.join("app"));
     let mgr = BackgroundProcessManager::new();
 
-    #[cfg(unix)]
-    let quick_cmd = "echo hello-bg";
-    #[cfg(windows)]
     let quick_cmd = "echo hello-bg";
 
     let started = mgr.start(&runner, quick_cmd).await.unwrap();
