@@ -116,6 +116,29 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let area = frame.area();
     let subagent_pill_height = if state.subagent_order.is_empty() { 0 } else { 1 };
     let tasks_strip_height = if state.chat.tasks.is_empty() { 0 } else { 1 };
+    let search_bar_height = if state.transcript_search.is_some() { 1 } else { 0 };
+    let has_queued_strip = state.queued_prompt.is_some() || !state.queued_turn_items.is_empty();
+    let queued_height = if has_queued_strip { 1 } else { 0 };
+    let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
+    let composer_inner_w = area.width.saturating_sub(2).max(1) as usize;
+    state.composer_width.set(composer_inner_w);
+    let composer_layout = state.composer.wrapped_layout(composer_inner_w);
+    let max_composer_lines = if area.height < 16 { 3 } else { 6 };
+    let composer_lines = composer_layout.0.len().clamp(1, max_composer_lines);
+    let composer_height = (composer_lines as u16) + 2;
+
+    // Reserve at least header(1) + min transcript(3) + composer + footer(1) + strips so
+    // the approval bar never collapses the composer/footer on short or `--inline` viewports.
+    let fixed_chrome = 1u16
+        + 3
+        + subagent_pill_height
+        + tasks_strip_height
+        + search_bar_height
+        + queued_height
+        + attach_height
+        + composer_height
+        + 1;
+    let max_approval_h = area.height.saturating_sub(fixed_chrome);
     let approval_height = match &state.pending_approval {
         Some(p) => {
             let inner_w = area.width.saturating_sub(2).max(20) as usize;
@@ -129,22 +152,16 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
                 54usize.div_ceil(inner_w).max(1)
             };
             let base = (4 + action_rows) as u16;
-            if !p.diff_preview.is_empty() {
+            let wanted = if !p.diff_preview.is_empty() {
                 let max_diff = area.height.saturating_sub(12).min(10) as usize;
                 base + p.diff_preview.len().min(max_diff) as u16
             } else {
                 base
-            }
+            };
+            wanted.min(max_approval_h.max(base.min(area.height.saturating_sub(6))))
         }
         None => 0,
     };
-    let queued_height = if state.queued_prompt.is_some() { 1 } else { 0 };
-    let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
-    let composer_inner_w = area.width.saturating_sub(2).max(1) as usize;
-    state.composer_width.set(composer_inner_w);
-    let composer_layout = state.composer.wrapped_layout(composer_inner_w);
-    let composer_lines = composer_layout.0.len().clamp(1, 6);
-    let composer_height = (composer_lines as u16) + 2;
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -154,7 +171,8 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
             Constraint::Length(subagent_pill_height), // Compact sub-agent status pill (0 when none)
             Constraint::Length(tasks_strip_height),   // Compact task checklist bar (0 when none)
             Constraint::Length(approval_height),      // Inline approval bar (0 when none)
-            Constraint::Length(queued_height),        // Queued prompt strip while connecting (0 when none)
+            Constraint::Length(search_bar_height),    // In-transcript search bar (`Ctrl+F`)
+            Constraint::Length(queued_height),        // Queued prompt / steer / follow-up strip
             Constraint::Length(attach_height),        // Pending image chips (0 when none)
             Constraint::Length(composer_height),      // Multi-line composer
             Constraint::Length(1),                    // Bottom keybind footer
@@ -162,7 +180,24 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         .split(area);
 
     draw_header(frame, chunks[0], state);
-    draw_transcript(frame, chunks[1], state);
+    // When side-by-side split-pane `/diff` is active on a wide terminal, narrow the transcript
+    // viewport to the left half so chat actually reflows cleanly beside the diff pane.
+    let split_diff_active = matches!(
+        state.overlay,
+        Some(crate::state::Overlay::Diff { split_pane: true, .. })
+    ) && area.width >= 110
+        && area.height >= 8;
+    let transcript_area = if split_diff_active {
+        let split_w = (area.width / 2).max(52).min(area.width);
+        let left_w = area.width.saturating_sub(split_w).max(20);
+        Rect {
+            width: left_w,
+            ..chunks[1]
+        }
+    } else {
+        chunks[1]
+    };
+    draw_transcript(frame, transcript_area, state);
     if !state.subagent_order.is_empty() {
         draw_subagent_pill(frame, chunks[2], state);
     }
@@ -172,28 +207,79 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if let Some(pending) = &state.pending_approval {
         draw_approval_bar(frame, chunks[4], pending, state.approval_feedback.as_deref());
     }
-    if state.queued_prompt.is_some() {
-        draw_queued_prompt_strip(frame, chunks[5], state);
+    if state.transcript_search.is_some() {
+        draw_transcript_search_bar(frame, chunks[5], state);
+    }
+    if has_queued_strip {
+        draw_queued_prompt_strip(frame, chunks[6], state);
     }
     if !state.pending_images.is_empty() {
-        draw_attachments_strip(frame, chunks[6], state);
+        draw_attachments_strip(frame, chunks[7], state);
     }
-    draw_composer(frame, chunks[7], state, composer_layout, composer_inner_w);
-    draw_footer(frame, chunks[8], state);
+    draw_composer(frame, chunks[8], state, composer_layout, composer_inner_w);
+    draw_footer(frame, chunks[9], state);
 
     let suggestions = state.slash_suggestions();
     if !suggestions.is_empty() {
-        draw_slash_popup(frame, area, chunks[7], &suggestions, state.slash_selected);
+        draw_slash_popup(frame, area, chunks[8], &suggestions, state.slash_selected);
     } else {
         let at_items = state.at_suggestions();
         if !at_items.is_empty() {
-            draw_at_popup(frame, area, chunks[7], &at_items, state.at_selected);
+            draw_at_popup(frame, area, chunks[8], &at_items, state.at_selected);
         }
     }
 
     if let Some(overlay) = &state.overlay {
         draw_overlay(frame, area, state, overlay);
     }
+}
+
+fn draw_transcript_search_bar(frame: &mut Frame, area: Rect, state: &AppState) {
+    let Some(search) = &state.transcript_search else {
+        return;
+    };
+    let matches = state.transcript_search_matches.borrow();
+    let count_label = if search.query.trim().is_empty() {
+        "type to search".to_string()
+    } else if matches.is_empty() {
+        "0 matches".to_string()
+    } else {
+        let cur = (search.current % matches.len()) + 1;
+        format!("{cur}/{}", matches.len())
+    };
+    let query_budget = (area.width as usize).saturating_sub(48).max(12);
+    let spans = vec![
+        Span::raw(" "),
+        Span::styled(
+            " Find ",
+            Style::default()
+                .fg(c_badge_fg())
+                .bg(c_accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            truncate_display(&sanitize_terminal_text(&search.query), query_budget),
+            Style::default().fg(c_text_fg()).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("▏", Style::default().fg(c_accent())),
+        Span::styled(
+            format!("  [{count_label}]"),
+            Style::default().fg(if !search.query.trim().is_empty() && matches.is_empty() {
+                c_err()
+            } else {
+                c_muted()
+            }),
+        ),
+        Span::styled(
+            "  · Enter next · Shift+Enter prev · Esc close",
+            Style::default().fg(c_muted()),
+        ),
+    ];
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(c_surface_bg())),
+        area,
+    );
 }
 
 fn draw_tasks_strip(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -256,28 +342,54 @@ fn draw_tasks_strip(frame: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn draw_queued_prompt_strip(frame: &mut Frame, area: Rect, state: &AppState) {
-    let Some(queued) = &state.queued_prompt else {
-        return;
-    };
     let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
-    let max_preview = area.width.saturating_sub(48) as usize;
-    let preview = truncate_inline(&queued.text, max_preview.max(12));
-    let spans = vec![
-        Span::raw(" "),
-        Span::styled(
-            format!(" {spin} Queued "),
-            Style::default()
-                .fg(c_badge_fg())
-                .bg(c_accent())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!(" \"{preview}\""), Style::default().fg(c_text_fg())),
-        Span::styled(
-            " · waiting for backend (Esc cancels)",
-            Style::default().fg(c_muted()),
-        ),
-    ];
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    if let Some(queued) = &state.queued_prompt {
+        let max_preview = area.width.saturating_sub(48) as usize;
+        let preview = truncate_inline(&queued.text, max_preview.max(12));
+        let spans = vec![
+            Span::raw(" "),
+            Span::styled(
+                format!(" {spin} Queued "),
+                Style::default()
+                    .fg(c_badge_fg())
+                    .bg(c_accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" \"{preview}\""), Style::default().fg(c_text_fg())),
+            Span::styled(
+                " · waiting for backend (Esc cancels)",
+                Style::default().fg(c_muted()),
+            ),
+        ];
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+    if let Some((is_steer, preview)) = state.queued_turn_items.first() {
+        let total = state.queued_turn_items.len();
+        let kind_label = if *is_steer { "Steer" } else { "Follow-up" };
+        let extra = if total > 1 {
+            format!(" (+{} more)", total - 1)
+        } else {
+            String::new()
+        };
+        let max_preview = area.width.saturating_sub(36 + extra.len() as u16) as usize;
+        let spans = vec![
+            Span::raw(" "),
+            Span::styled(
+                format!(" {spin} {kind_label} "),
+                Style::default()
+                    .fg(c_badge_fg())
+                    .bg(if *is_steer { c_warn() } else { c_accent_alt() })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" \"{}\"", truncate_inline(preview, max_preview.max(12))),
+                Style::default().fg(c_text_fg()),
+            ),
+            Span::styled(extra, Style::default().fg(c_muted())),
+        ];
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
 }
 
 fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -396,12 +508,16 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
 
     if state.busy {
         let timer = if let Some(started) = state.turn_started_at {
-            let secs = started.elapsed().as_secs_f32();
-            let est_out_toks = ((state.streaming_content.len() + state.streaming_reasoning.len()) as f32) / 4.0;
-            if secs >= 0.8 && est_out_toks >= 8.0 {
-                format!("  {spin} {secs:.1}s · {:.0} tok/s", est_out_toks / secs)
+            let total_secs = started.elapsed().as_secs_f32();
+            let step_secs = state
+                .step_started_at
+                .map_or(0.0, |s| s.elapsed().as_secs_f32());
+            let est_out_toks =
+                ((state.streaming_content.len() + state.streaming_reasoning.len()) as f32) / 4.0;
+            if step_secs >= 0.4 && est_out_toks >= 8.0 {
+                format!("  {spin} {total_secs:.1}s · {:.0} tok/s", est_out_toks / step_secs)
             } else {
-                format!("  {spin} {secs:.1}s")
+                format!("  {spin} {total_secs:.1}s")
             }
         } else {
             format!("  {spin}")
@@ -578,7 +694,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
         // of pushing telemetry off the right edge.
         let usage_span = right.iter().rev().nth(1).cloned();
         let usage_w = usage_span.as_ref().map_or(0, |s| s.content.width());
-        let brand = left.into_iter().take(2).collect::<Vec<_>>();
+        let brand = left.into_iter().take(3).collect::<Vec<_>>();
         let brand_w: usize = brand.iter().map(|s| s.content.width()).sum();
         combined.extend(brand);
         let mid_budget = total_w.saturating_sub(brand_w + usage_w + 5);
@@ -683,7 +799,15 @@ fn draw_approval_bar(
     ])];
 
     // Show colored unified-diff preview lines before approving `edit` / `write` calls.
-    let diff_budget = area.height.saturating_sub(5) as usize;
+    let inner_w_for_actions = area.width.saturating_sub(2).max(20) as usize;
+    let action_rows = if feedback_draft.is_some() {
+        2usize
+    } else if pending.suggested_prefix().is_some() {
+        96usize.div_ceil(inner_w_for_actions).max(1)
+    } else {
+        54usize.div_ceil(inner_w_for_actions).max(1)
+    };
+    let diff_budget = (area.height.saturating_sub(2) as usize).saturating_sub(1 + action_rows);
     if diff_budget > 0 && !pending.diff_preview.is_empty() {
         let max_cols = inner_w.saturating_sub(2).max(12);
         for raw_line in pending.diff_preview.iter().take(diff_budget) {
@@ -1130,7 +1254,14 @@ fn draw_at_popup(
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
-    let clamped = state.scroll_from_bottom.min(state.max_scroll.get());
+    let max_scroll = state.max_scroll.get();
+    let clamped = if state.auto_follow || max_scroll == 0 {
+        0
+    } else if let Some(top) = state.scroll_top_anchor.get() {
+        max_scroll.saturating_sub(top.min(max_scroll))
+    } else {
+        state.scroll_from_bottom.min(max_scroll)
+    };
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
 
     let push_hint = |spans: &mut Vec<Span<'static>>, key: &str, label: &str| {
@@ -1144,21 +1275,33 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         spans.push(Span::styled(format!(" {label}"), Style::default().fg(c_muted())));
     };
 
-    if let Some(toast) = state.active_toast() {
+    if let Some((toast, kind)) = state.active_toast() {
         let max_toast = (area.width as usize).saturating_sub(4).max(16);
+        let (icon, icon_color, text_color) = match kind {
+            crate::state::ToastKind::Ok => ("✓ ", c_ok(), c_accent()),
+            crate::state::ToastKind::Info => ("ℹ ", c_accent_alt(), c_text_fg()),
+            crate::state::ToastKind::Warn => ("⚠ ", c_warn(), c_warn()),
+            crate::state::ToastKind::Error => ("✖ ", c_err(), c_err()),
+        };
         let spans = vec![
             Span::raw(" "),
-            Span::styled("✓ ", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+            Span::styled(icon, Style::default().fg(icon_color).add_modifier(Modifier::BOLD)),
             Span::styled(
                 truncate_display(&sanitize_terminal_text(toast), max_toast),
-                Style::default().fg(c_accent()),
+                Style::default().fg(text_color),
             ),
         ];
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
         return;
     }
 
-    if state.busy {
+    if state.pending_approval.is_some() {
+        push_hint(&mut left, "y", "allow");
+        push_hint(&mut left, "p", "allow prefix");
+        push_hint(&mut left, "v", "full diff");
+        push_hint(&mut left, "f", "feedback");
+        push_hint(&mut left, "n", "deny");
+    } else if state.busy {
         push_hint(&mut left, "Enter", "steer");
         push_hint(&mut left, ALT_ENTER_LABEL, "follow-up");
         push_hint(&mut left, "Esc", "stop");
@@ -1174,6 +1317,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         push_hint(&mut left, ALT_P_LABEL, "provider");
         push_hint(&mut left, ALT_M_LABEL, "model");
         push_hint(&mut left, "Ctrl+S", "sessions");
+        if area.width >= 155 {
+            push_hint(&mut left, "Ctrl+F", "find");
+        }
     }
 
     if !state.auto_follow && clamped > 0 {

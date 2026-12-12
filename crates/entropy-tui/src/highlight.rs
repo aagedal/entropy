@@ -172,6 +172,20 @@ pub fn highlight_line_stateful(
     let mut i = 0usize;
 
     while i < bytes.len() {
+        // Active multi-line `/* ... */` block comment continuation MUST run before line comments
+        // so `// ... */` inside a block comment terminates the block cleanly.
+        if *in_block_comment && supports_c_block_comment {
+            if let Some(rel_end) = line[i..].find("*/") {
+                let end = i + rel_end + 2;
+                push_span(&mut spans, &line[i..end], comment_style);
+                i = end;
+                *in_block_comment = false;
+                continue;
+            }
+            push_span(&mut spans, &line[i..], comment_style);
+            break;
+        }
+
         // Line comments (`//`, `#`, `--`).
         if (matches!(
             lang,
@@ -191,19 +205,6 @@ pub fn highlight_line_stateful(
                     .bg(t.code_bg)
                     .add_modifier(Modifier::ITALIC),
             );
-            break;
-        }
-
-        // Active multi-line `/* ... */` block comment continuation.
-        if *in_block_comment && supports_c_block_comment {
-            if let Some(rel_end) = line[i..].find("*/") {
-                let end = i + rel_end + 2;
-                push_span(&mut spans, &line[i..end], comment_style);
-                i = end;
-                *in_block_comment = false;
-                continue;
-            }
-            push_span(&mut spans, &line[i..], comment_style);
             break;
         }
 

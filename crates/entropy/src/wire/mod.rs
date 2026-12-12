@@ -1067,6 +1067,7 @@ pub fn build_cached_prefix_text_request(
         || lower_model.starts_with("o4");
     match wire {
         WireProtocol::OpenAiCompletions => {
+            let local_endpoint = is_local_url(&endpoint.completions_url);
             let mut body = build_stream_request_for_window_with_summary(
                 wire,
                 &endpoint.model,
@@ -1082,6 +1083,10 @@ pub fn build_cached_prefix_text_request(
                 obj.remove("stream_options");
                 if is_openai_reasoning {
                     obj.insert("max_completion_tokens".into(), json!(max_tokens.saturating_add(1_024)));
+                } else if local_endpoint && endpoint.reasoning_effort != ReasoningEffort::Off {
+                    // Grant thinking headroom on local endpoints when thinking stays enabled so
+                    // models like Qwen3/Qwen4/DeepSeek don't exhaust `max_tokens` inside `<think>`.
+                    obj.insert("max_tokens".into(), json!(max_tokens.saturating_add(1_024)));
                 } else {
                     obj.insert("max_tokens".into(), json!(max_tokens));
                 }
@@ -1092,11 +1097,18 @@ pub fn build_cached_prefix_text_request(
             apply_cache_hints(&mut body, endpoint, wire, cache_hint);
             // Match the active turn's local thinking template so `id_slot: 0` keeps a valid KV
             // prefix cache (toggling `enable_thinking` mutates token 0 on Qwen/DeepSeek templates).
-            if is_local_url(&endpoint.completions_url)
-                && endpoint.reasoning_effort == ReasoningEffort::Off
-            {
-                body["reasoning_effort"] = json!("none");
-                body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+            if local_endpoint {
+                match endpoint.reasoning_effort {
+                    ReasoningEffort::Auto => {}
+                    ReasoningEffort::Off => {
+                        body["reasoning_effort"] = json!("none");
+                        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+                    }
+                    ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
+                        body["reasoning_effort"] = json!(endpoint.reasoning_effort.config_value());
+                        body["chat_template_kwargs"] = json!({ "enable_thinking": true });
+                    }
+                }
             }
             body
         }
@@ -2018,14 +2030,44 @@ pub fn build_text_request(
     }
 }
 
+/// Strips inline `<think>...</think>` / `<thought>...</thought>` reasoning blocks emitted by
+/// local thinking models inside non-streaming `content` fields so raw thoughts never leak into
+/// compaction summaries, `/learn` memory, commit messages, or skill drafts.
+fn strip_inline_think_blocks(raw: &str) -> String {
+    let mut s = raw.to_string();
+    for (open, close) in [
+        ("<think>", "</think>"),
+        ("<thought>", "</thought>"),
+        ("<|thought|>", "<|/thought|>"),
+    ] {
+        loop {
+            let lower = s.to_ascii_lowercase();
+            let Some(start) = lower.find(open) else {
+                break;
+            };
+            let after_open = start + open.len();
+            if let Some(rel_end) = lower[after_open..].find(close) {
+                let end = after_open + rel_end + close.len();
+                s.replace_range(start..end, "");
+            } else {
+                // Unclosed thinking block (truncated mid-thought): drop the unclosed thought tail.
+                s.truncate(start);
+                break;
+            }
+        }
+    }
+    s.trim().to_string()
+}
+
 /// Extracts plain text from a non-streaming response payload for any [`WireProtocol`].
 pub fn extract_text_response(wire: WireProtocol, payload: &Value) -> String {
     match wire {
-        WireProtocol::OpenAiCompletions => payload["choices"][0]["message"]["content"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_string(),
+        WireProtocol::OpenAiCompletions => {
+            let raw = payload["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("");
+            strip_inline_think_blocks(raw)
+        }
         WireProtocol::AnthropicMessages => payload["content"]
             .as_array()
             .map(|blocks| {

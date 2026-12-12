@@ -210,6 +210,16 @@ impl FileReadTracker {
         ))
     }
 
+    /// Clears cached read-range deduplication entries for `canonical_path` while preserving the
+    /// file's freshness stamp (called when an `edit` fails so an immediate follow-up `read` is not
+    /// intercepted by read deduplication).
+    pub(crate) fn invalidate_read_ranges(&self, canonical_path: &Path) {
+        let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(canonical_path) {
+            entry.ranges.clear();
+        }
+    }
+
     /// Records a delivered `read` slice `(start_line..=end_line)` for `canonical_path` at its
     /// current content stamp so duplicate unchanged reads can be deduplicated.
     #[allow(clippy::too_many_arguments)]
@@ -549,6 +559,12 @@ impl Workspace {
         self
     }
 
+    /// Configures the session read-deduplication window on this workspace's [`FileReadTracker`].
+    pub fn with_read_dedup_window(self, window: u64) -> Self {
+        self.read_tracker.set_dedup_window(window);
+        self
+    }
+
     /// Attaches a session-scoped [`BackgroundProcessManager`] so background `bash` jobs survive
     /// across turns and clean up cleanly on session exit.
     pub fn with_background_processes(mut self, mgr: Arc<BackgroundProcessManager>) -> Self {
@@ -749,30 +765,30 @@ impl Workspace {
             if self.edits {
                 tools.push(tool(
                     "lsp",
-                    "Semantic LSP lookup/refactor: definition, references, hover, symbols, workspace_symbol, diagnostics, rename, or code_action.",
+                    "Semantic LSP lookup/refactor (`line` optional when `symbol` given).",
                     json!({
                         "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbol", "diagnostics", "rename", "code_action"] },
-                        "path": { "type": "string", "description": "File path (optional for workspace_symbol)" },
-                        "line": { "type": "integer", "description": "1-based line (start line for code_action)" },
-                        "end_line": { "type": "integer", "description": "Optional 1-based end line for code_action range" },
-                        "col": { "type": "integer", "description": "1-based column (optional if `symbol` given)" },
-                        "symbol": { "type": "string", "description": "Symbol name or workspace_symbol query" },
-                        "new_name": { "type": "string", "description": "New identifier for `rename`" },
-                        "kind": { "type": "string", "description": "Optional `code_action` kind filter (e.g. `quickfix`, `refactor`)" },
-                        "apply": { "type": "string", "description": "For `code_action`: 1-based index, `preferred`, or title to apply (omit to list)" }
+                        "path": { "type": "string" },
+                        "line": { "type": "integer", "description": "1-based" },
+                        "end_line": { "type": "integer" },
+                        "col": { "type": "integer", "description": "1-based" },
+                        "symbol": { "type": "string", "description": "Name or query" },
+                        "new_name": { "type": "string", "description": "For rename" },
+                        "kind": { "type": "string", "description": "Action kind" },
+                        "apply": { "type": "string", "description": "Index, preferred, or title" }
                     }),
                     &["op"],
                 ));
             } else {
                 tools.push(tool(
                     "lsp",
-                    "Semantic LSP lookup: definition, references, hover, symbols, workspace_symbol, or diagnostics.",
+                    "Semantic LSP lookup (`line` optional when `symbol` given).",
                     json!({
                         "op": { "type": "string", "enum": ["definition", "references", "hover", "symbols", "workspace_symbol", "diagnostics"] },
-                        "path": { "type": "string", "description": "File path (optional for workspace_symbol)" },
-                        "line": { "type": "integer", "description": "1-based line (for definition/references/hover)" },
-                        "col": { "type": "integer", "description": "1-based column (optional if `symbol` given)" },
-                        "symbol": { "type": "string", "description": "Symbol name or workspace_symbol query" }
+                        "path": { "type": "string" },
+                        "line": { "type": "integer", "description": "1-based" },
+                        "col": { "type": "integer", "description": "1-based" },
+                        "symbol": { "type": "string", "description": "Name or query" }
                     }),
                     &["op"],
                 ));
@@ -2301,7 +2317,13 @@ impl Workspace {
         }
 
         let raw_path = str_arg(args, "path")?.to_string();
-        let edit_op = if let Some(raw_edits) = args.get("edits").filter(|v| !v.is_null()) {
+        let has_single_old = args
+            .get("old_string")
+            .and_then(Value::as_str)
+            .is_some();
+        let edit_op = if let Some(raw_edits) = args.get("edits").filter(|v| {
+            !v.is_null() && !(has_single_old && v.as_array().is_some_and(Vec::is_empty))
+        }) {
             let specs: Vec<EditSpec> = serde_json::from_value(raw_edits.clone())
                 .map_err(|e| format!("invalid `edits` array: {e}"))?;
             EditOp::Multi(specs)
@@ -2361,7 +2383,13 @@ impl Workspace {
                     "{shown} changed on disk since you last read it (modified externally or by a shell command). Call the `read` tool (not `bash`) on {shown} first to refresh it before editing."
                 ));
             }
-            let outcome = apply_op(&shown, &text, &edit_op)?;
+            let outcome = match apply_op(&shown, &text, &edit_op) {
+                Ok(out) => out,
+                Err(err) => {
+                    self.read_tracker.invalidate_read_ranges(&path);
+                    return Err(err);
+                }
+            };
 
             if let Some(ckpt) = &self.checkpoint {
                 let ckpt = Arc::clone(ckpt);
@@ -2402,7 +2430,13 @@ impl Workspace {
                         "{shown} changed on disk since you last read it (modified externally or by a shell command). Call the `read` tool (not `bash`) on {shown} first to refresh it before editing."
                     ));
                 }
-                let outcome = apply_op(&shown, &text, &edit_op)?;
+                let outcome = match apply_op(&shown, &text, &edit_op) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        tracker.invalidate_read_ranges(&path);
+                        return Err(err);
+                    }
+                };
                 if let Some(c) = &ckpt {
                     c.record_before_write(&path);
                 }
@@ -2545,8 +2579,8 @@ impl Workspace {
                 .start(runner.as_ref(), &effective_command)
                 .await;
         }
-        let bash_git_snap = if let Some(ckpt) = &self.checkpoint {
-            capture_git_bash_snapshot(self.main(), ckpt).await
+        let bash_git_snap = if self.checkpoint.is_some() {
+            capture_git_bash_snapshot(self.main()).await
         } else {
             None
         };
@@ -2625,6 +2659,10 @@ struct GitBashSnapshot {
     canon_workspace: PathBuf,
     pre_dirty: HashSet<String>,
     pre_untracked: HashSet<String>,
+    /// Pre-bash file bytes for already-dirty and pre-existing untracked files.
+    /// Kept in memory until `bash` finishes and only committed to [`CheckpointRecorder`]
+    /// if the file's on-disk contents actually changed or disappeared.
+    pre_file_bytes: HashMap<String, Vec<u8>>,
 }
 
 fn find_enclosing_git_root(start: &Path) -> Option<PathBuf> {
@@ -2694,26 +2732,58 @@ async fn git_porcelain_paths(
     Some((dirty, untracked))
 }
 
-async fn capture_git_bash_snapshot(
-    root: &Path,
-    ckpt: &CheckpointRecorder,
-) -> Option<GitBashSnapshot> {
-    let canon_workspace = std::fs::canonicalize(root).ok()?;
-    let git_root = find_enclosing_git_root(&canon_workspace)?;
+fn read_regular_checkpoint_bytes(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
+        return None;
+    }
+    let file = open_regular_file_nonblocking(path, true).ok()?;
+    let max = crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES as usize;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max));
+    let mut limited = std::io::Read::take(file, crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES + 1);
+    std::io::Read::read_to_end(&mut limited, &mut buf).ok()?;
+    if buf.len() as u64 > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
+async fn capture_git_bash_snapshot(root: &Path) -> Option<GitBashSnapshot> {
+    let root_owned = root.to_path_buf();
+    let (canon_workspace, git_root) = tokio::task::spawn_blocking(move || {
+        let canon = std::fs::canonicalize(&root_owned).ok()?;
+        let git_root = find_enclosing_git_root(&canon)?;
+        Some((canon, git_root))
+    })
+    .await
+    .ok()??;
     let (pre_dirty, pre_untracked) = git_porcelain_paths(&git_root, &canon_workspace).await?;
-    // Snapshot already-dirty and pre-existing untracked files before `bash` runs (capped to avoid
-    // stalling huge repos) so modifying or deleting them via `bash` can still be reverted by `/undo`.
-    for rel in pre_dirty.iter().take(MAX_BASH_CHECKPOINT_FILES) {
-        ckpt.record_before_write(&git_root.join(rel));
-    }
-    for rel in pre_untracked.iter().take(MAX_BASH_CHECKPOINT_FILES) {
-        ckpt.record_before_write(&git_root.join(rel));
-    }
+    // Capture already-dirty and pre-existing untracked files into memory (without mutating
+    // `CheckpointRecorder` yet) so read-only `bash` commands never snapshot untouched user files.
+    let mut candidates: Vec<String> = Vec::with_capacity(
+        pre_dirty.len().min(MAX_BASH_CHECKPOINT_FILES)
+            + pre_untracked.len().min(MAX_BASH_CHECKPOINT_FILES),
+    );
+    candidates.extend(pre_dirty.iter().take(MAX_BASH_CHECKPOINT_FILES).cloned());
+    candidates.extend(pre_untracked.iter().take(MAX_BASH_CHECKPOINT_FILES).cloned());
+    let git_root_for_read = git_root.clone();
+    let pre_file_bytes = tokio::task::spawn_blocking(move || {
+        let mut map = HashMap::with_capacity(candidates.len());
+        for rel in candidates {
+            if let Some(bytes) = read_regular_checkpoint_bytes(&git_root_for_read.join(&rel)) {
+                map.insert(rel, bytes);
+            }
+        }
+        map
+    })
+    .await
+    .ok()?;
     Some(GitBashSnapshot {
         git_root,
         canon_workspace,
         pre_dirty,
         pre_untracked,
+        pre_file_bytes,
     })
 }
 
@@ -2754,6 +2824,38 @@ async fn record_git_bash_changes(
             && out.status.success()
         {
             ckpt.record_initial_bytes(&snap.git_root.join(rel), Some(out.stdout));
+        }
+    }
+    // Commit pre-existing dirty/untracked snapshots ONLY when `bash` actually modified or deleted them.
+    if !snap.pre_file_bytes.is_empty() {
+        let git_root = snap.git_root.clone();
+        let pre_entries: Vec<(String, Vec<u8>)> = snap
+            .pre_file_bytes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let changed = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            for (rel, before) in pre_entries {
+                let path = git_root.join(&rel);
+                let modified = match std::fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                    Ok(meta) if !meta.is_file() => true,
+                    Ok(meta) if meta.len() != before.len() as u64 => true,
+                    Ok(_) => read_regular_checkpoint_bytes(&path)
+                        .is_none_or(|after| after != before),
+                };
+                if modified {
+                    out.push((path, before));
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default();
+        for (path, before) in changed {
+            ckpt.record_initial_bytes(&path, Some(before));
         }
     }
 }

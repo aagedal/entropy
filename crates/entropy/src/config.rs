@@ -1246,6 +1246,8 @@ pub struct LoadedConfig {
     pub project: Option<EntropyConfig>,
     /// Trust decision for the workspace's `.entropy/config.toml`.
     pub trust: WorkspaceTrustStatus,
+    /// Non-fatal parse/read warnings encountered while loading global or project config files.
+    pub warnings: Vec<String>,
 }
 
 impl EntropyConfig {
@@ -1705,6 +1707,7 @@ impl EntropyConfig {
         trust_store_path: Option<&Path>,
         force_trust: bool,
     ) -> LoadedConfig {
+        let mut warnings: Vec<String> = Vec::new();
         let global = match global_path {
             Some(p) if p.exists() => match Self::load_file(p) {
                 Ok(cfg) => cfg,
@@ -1714,6 +1717,10 @@ impl EntropyConfig {
                         error = %err,
                         "failed to parse global config.toml; using defaults"
                     );
+                    warnings.push(format!(
+                        "Failed to parse {} ({err}); using defaults.",
+                        p.display()
+                    ));
                     Self::default()
                 }
             },
@@ -1780,6 +1787,10 @@ impl EntropyConfig {
                                     error = %err,
                                     "failed to parse project .entropy/config.toml; ignoring"
                                 );
+                                warnings.push(format!(
+                                    "Failed to parse {} ({err}); ignoring project config.",
+                                    proj_path.display()
+                                ));
                             }
                         }
                     }
@@ -1789,6 +1800,10 @@ impl EntropyConfig {
                             error = %err,
                             "failed to read project .entropy/config.toml; ignoring"
                         );
+                        warnings.push(format!(
+                            "Failed to read {} ({err}); ignoring project config.",
+                            proj_path.display()
+                        ));
                     }
                 }
             } else if force_trust || store.is_trusted(root, WORKSPACE_GENERAL_TRUST_DIGEST) {
@@ -1804,6 +1819,7 @@ impl EntropyConfig {
             global,
             project,
             trust,
+            warnings,
         }
     }
 

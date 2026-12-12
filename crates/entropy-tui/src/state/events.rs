@@ -25,21 +25,46 @@ impl AppState {
                 HarnessEvent::Message { chat, message } if chat == self.chat.id => {
                     self.streaming_content.clear();
                     self.streaming_reasoning.clear();
-                    if message["role"].as_str() == Some("tool")
+                    self.step_started_at = None;
+                    let role = message["role"].as_str().unwrap_or("");
+                    if role == "assistant"
+                        && let Some(calls) = message["tool_calls"].as_array()
+                    {
+                        let now = Instant::now();
+                        for c in calls {
+                            if let Some(id) = c["id"].as_str() {
+                                self.tool_started_at.entry(id.to_string()).or_insert(now);
+                            }
+                        }
+                    } else if role == "tool"
                         && let Some(id) = message["tool_call_id"].as_str()
                     {
                         self.live_tool_outputs.remove(id);
+                        if let Some(started) = self.tool_started_at.remove(id) {
+                            self.tool_durations_ms
+                                .insert(id.to_string(), started.elapsed().as_millis() as u64);
+                        }
+                    } else if role == "user" && !self.queued_turn_items.is_empty() {
+                        // A queued steer/follow-up has been injected into the transcript.
+                        self.queued_turn_items.remove(0);
                     }
                     self.chat.messages.push(message);
                     if self.auto_follow {
                         self.scroll_from_bottom = 0;
+                        self.scroll_top_anchor.set(None);
                     }
                 }
                 HarnessEvent::Delta { chat, content, reasoning } if chat == self.chat.id => {
+                    if self.step_started_at.is_none()
+                        && (!content.is_empty() || !reasoning.is_empty())
+                    {
+                        self.step_started_at = Some(Instant::now());
+                    }
                     self.streaming_content = content;
                     self.streaming_reasoning = reasoning;
                     if self.auto_follow {
                         self.scroll_from_bottom = 0;
+                        self.scroll_top_anchor.set(None);
                     }
                 }
                 HarnessEvent::ToolOutput { chat, call, chunk } if chat == self.chat.id => {
@@ -566,6 +591,7 @@ impl AppState {
                 self.busy = false;
                 self.busy_label = None;
                 self.turn_started_at = None;
+                self.step_started_at = None;
                 match result {
                     Ok(Some(_)) => {
                         if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
@@ -620,13 +646,20 @@ impl AppState {
             }
             TuiEvent::ClipboardImageLoaded { result } => match result {
                 Ok(img) => {
-                    let label = img.name.clone();
-                    let kb = img.size_bytes.div_ceil(1024);
-                    self.pending_images.push(img);
-                    self.set_toast(format!("Attached clipboard image `{label}` ({kb}KB)."));
+                    if self.pending_images.len() >= entropy::MAX_IMAGES_PER_MESSAGE {
+                        self.set_warn_toast(format!(
+                            "Maximum {} image attachments per message reached.",
+                            entropy::MAX_IMAGES_PER_MESSAGE
+                        ));
+                    } else {
+                        let label = img.name.clone();
+                        let kb = img.size_bytes.div_ceil(1024);
+                        self.pending_images.push(img);
+                        self.set_toast(format!("Attached clipboard image `{label}` ({kb}KB)."));
+                    }
                 }
                 Err(msg) => {
-                    self.set_toast(msg);
+                    self.set_error_toast(msg);
                 }
             },
             TuiEvent::TurnFinished {
@@ -639,9 +672,12 @@ impl AppState {
                     self.busy = false;
                     self.busy_label = None;
                     self.turn_started_at = None;
+                    self.step_started_at = None;
                     self.streaming_content.clear();
                     self.streaming_reasoning.clear();
                     self.live_tool_outputs.clear();
+                    self.tool_started_at.clear();
+                    self.queued_turn_items.clear();
                     self.pending_approval = None;
                     self.approval_feedback = None;
                     if let Some(ckpt) = checkpoint {
@@ -926,7 +962,8 @@ impl AppState {
             } else {
                 format!("{} (+{} image(s))", truncate_inline(text, 56), images.len())
             };
-            self.push_notice(format!("Queued mid-turn steer: {preview}"), false);
+            self.queued_turn_items.push((true, preview.clone()));
+            self.set_info_toast(format!("Steer queued: {preview}"));
             true
         } else {
             false
@@ -936,10 +973,9 @@ impl AppState {
     pub fn queue_follow_up(&mut self, text: &str) -> bool {
         let msg = json!({ "role": "user", "content": text });
         if self.sessions.follow_up(&self.chat.id, msg) {
-            self.push_notice(
-                format!("Queued follow-up (runs after current turn): {}", truncate_inline(text, 64)),
-                false,
-            );
+            let preview = truncate_inline(text, 64);
+            self.queued_turn_items.push((false, preview.clone()));
+            self.set_info_toast(format!("Follow-up queued: {preview}"));
             true
         } else {
             false

@@ -1209,11 +1209,13 @@ def build_harness_command(
         env["ANTHROPIC_BASE_URL"] = proxy_url
         env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
         if "anthropic.com" not in upstream.lower():
+            env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
             env["ANTHROPIC_AUTH_TOKEN"] = "bench-proxy"
             env["ANTHROPIC_API_KEY"] = "bench-proxy"
             env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = model
             env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
             env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = model
+            env["CLAUDE_CODE_SUBAGENT_MODEL"] = model
         cmd = [
             "claude",
             "-p",
@@ -1276,6 +1278,16 @@ def build_harness_command(
         env["OPENAI_BASE_URL"] = f"{proxy_url}/v1"
         if not env.get("OPENAI_API_KEY"):
             env["OPENAI_API_KEY"] = "bench-proxy"
+        oc_root = (temp_dir or Path(tempfile.mkdtemp(prefix="entropy-bench-opencode-"))) / "opencode"
+        (oc_root / "config").mkdir(parents=True, exist_ok=True)
+        (oc_root / "data").mkdir(parents=True, exist_ok=True)
+        (oc_root / "cache").mkdir(parents=True, exist_ok=True)
+        env["OPENCODE_CONFIG_DIR"] = str(oc_root / "config")
+        env["XDG_CONFIG_HOME"] = str(oc_root / "config")
+        env["XDG_DATA_HOME"] = str(oc_root / "data")
+        env["XDG_CACHE_HOME"] = str(oc_root / "cache")
+        env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+        env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
         model_entry: dict[str, Any] = {"name": model}
         if context_window:
             model_entry["limit"] = {"context": context_window, "output": 8192}
@@ -1403,6 +1415,8 @@ def build_harness_command(
             ),
             encoding="utf-8",
         )
+        env.pop("OMP_PROFILE", None)
+        env.pop("PI_PROFILE", None)
         env["PI_CODING_AGENT_DIR"] = str(agent_dir)
         omp_tools = (
             "read,edit,write,bash,grep,glob,lsp"

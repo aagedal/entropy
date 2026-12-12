@@ -37,6 +37,22 @@ pub(crate) const MAX_PERSISTED_CHECKPOINTS: usize = 50;
 /// Maximum byte length of tool output retained per sub-agent step in TUI memory.
 pub(crate) const MAX_SUBAGENT_STEP_OUTPUT_BYTES: usize = 64 * 1024;
 
+/// Visual severity for short-lived footer toasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Ok,
+    Info,
+    Warn,
+    Error,
+}
+
+/// Active in-transcript search bar state (`Ctrl+F`).
+#[derive(Debug, Clone, Default)]
+pub struct TranscriptSearch {
+    pub query: String,
+    pub current: usize,
+}
+
 /// Layout parameters that determine how finalized transcript messages render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TranscriptLayoutKey {
@@ -885,10 +901,17 @@ pub struct AppState {
     pub active_turn_id: u64,
     pub max_steps: usize,
     pub turn_started_at: Option<Instant>,
+    /// Start instant of the current assistant streaming step (reset on every new step so multi-step live `tok/s` stays accurate).
+    pub step_started_at: Option<Instant>,
     pub queued_prompt: Option<QueuedPrompt>,
+    /// Visible mid-turn queued steers (`true`) and follow-ups (`false`) shown in a persistent strip while busy.
+    pub queued_turn_items: Vec<(bool, String)>,
     pub streaming_content: String,
     pub streaming_reasoning: String,
     pub live_tool_outputs: HashMap<String, String>,
+    /// Per-tool start timestamp and completed elapsed duration (ms) for duration badges on tool cards.
+    pub tool_started_at: HashMap<String, Instant>,
+    pub tool_durations_ms: HashMap<String, u64>,
     pub usage_used: u64,
     pub usage_size: u64,
     pub usage_cached: u64,
@@ -920,7 +943,11 @@ pub struct AppState {
     /// Optional explicit busy phase label (e.g. `"compacting…"`) shown instead of generic `"thinking…"`.
     pub busy_label: Option<String>,
     /// Short-lived status toast shown in the footer instead of cluttering the permanent transcript.
-    pub toast: Option<(String, Instant)>,
+    pub toast: Option<(String, ToastKind, Instant)>,
+    /// Active in-transcript search (`Ctrl+F`), highlighted in the viewport.
+    pub transcript_search: Option<TranscriptSearch>,
+    /// Cached rendered line count + match lines computed during draw for `Ctrl+F` jumping.
+    pub transcript_search_matches: RefCell<Vec<usize>>,
     pub pending_images: Vec<ImageAttachment>,
     pub active_subagents: HashMap<String, ActiveSubagent>,
     pub subagent_order: Vec<String>,
@@ -950,6 +977,8 @@ pub struct AppState {
     /// When true, the next matching `TuiEvent::Connected` will pin the resolved connection to `.entropy/config.toml`.
     pub pin_after_connect: bool,
     pub scroll_from_bottom: usize,
+    /// Anchored `scroll_top` line index when `!auto_follow` so streaming never shifts the viewport.
+    pub scroll_top_anchor: Cell<Option<usize>>,
     pub max_scroll: Cell<usize>,
     pub overlay_max_scroll: Cell<usize>,
     pub overlay_scroll: usize,
@@ -1036,10 +1065,14 @@ impl AppState {
             active_turn_id: 0,
             max_steps: entropy::MAX_STEPS,
             turn_started_at: None,
+            step_started_at: None,
             queued_prompt: None,
+            queued_turn_items: Vec::new(),
             streaming_content: String::new(),
             streaming_reasoning: String::new(),
             live_tool_outputs: HashMap::new(),
+            tool_started_at: HashMap::new(),
+            tool_durations_ms: HashMap::new(),
             usage_used: 0,
             usage_size,
             usage_cached: 0,
@@ -1061,6 +1094,8 @@ impl AppState {
             confirm_delete_session: None,
             busy_label: None,
             toast: None,
+            transcript_search: None,
+            transcript_search_matches: RefCell::new(Vec::new()),
             pending_images: Vec::new(),
             active_subagents: HashMap::new(),
             subagent_order: Vec::new(),
@@ -1088,6 +1123,7 @@ impl AppState {
             compact_seq: 0,
             pin_after_connect: false,
             scroll_from_bottom: 0,
+            scroll_top_anchor: Cell::new(None),
             max_scroll: Cell::new(0),
             overlay_max_scroll: Cell::new(0),
             overlay_scroll: 0,
@@ -1105,15 +1141,37 @@ impl AppState {
         state
     }
 
-    /// Shows an ephemeral status toast in the footer for 3.5 seconds without polluting the transcript.
+    /// Shows an ephemeral success toast in the footer for 3.5 seconds without polluting the transcript.
     pub fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        self.toast = Some((msg.into(), ToastKind::Ok, Instant::now()));
     }
 
-    /// Returns the active toast text if it has not expired yet.
-    pub fn active_toast(&self) -> Option<&str> {
-        let (msg, at) = self.toast.as_ref()?;
-        (at.elapsed() < std::time::Duration::from_millis(3_500)).then_some(msg.as_str())
+    /// Shows an ephemeral informational toast in the footer.
+    pub fn set_info_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), ToastKind::Info, Instant::now()));
+    }
+
+    /// Shows an ephemeral warning toast in the footer.
+    pub fn set_warn_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), ToastKind::Warn, Instant::now()));
+    }
+
+    /// Shows an ephemeral error toast in the footer.
+    pub fn set_error_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), ToastKind::Error, Instant::now()));
+    }
+
+    /// Returns the active toast text and severity if it has not expired yet.
+    pub fn active_toast(&self) -> Option<(&str, ToastKind)> {
+        let (msg, kind, at) = self.toast.as_ref()?;
+        (at.elapsed() < std::time::Duration::from_millis(3_500)).then_some((msg.as_str(), *kind))
+    }
+
+    /// Returns remaining duration until the current toast expires (if any), for one-shot sleep timers.
+    pub fn toast_remaining(&self) -> Option<std::time::Duration> {
+        let (_, _, at) = self.toast.as_ref()?;
+        let ttl = std::time::Duration::from_millis(3_500);
+        Some(ttl.saturating_sub(at.elapsed()))
     }
 
     pub fn with_cli_launch_flags(
@@ -1645,26 +1703,115 @@ impl AppState {
         let max = self.max_scroll.get();
         if max == 0 {
             self.scroll_from_bottom = 0;
+            self.scroll_top_anchor.set(None);
             self.auto_follow = true;
             return;
         }
-        let next = self.scroll_from_bottom.saturating_add(lines).min(max);
-        self.scroll_from_bottom = next;
-        self.auto_follow = next == 0;
+        let current_top = if self.auto_follow {
+            max
+        } else {
+            self.scroll_top_anchor
+                .get()
+                .unwrap_or_else(|| max.saturating_sub(self.scroll_from_bottom.min(max)))
+                .min(max)
+        };
+        let next_top = current_top.saturating_sub(lines);
+        self.scroll_from_bottom = max.saturating_sub(next_top);
+        if self.scroll_from_bottom == 0 {
+            self.scroll_top_anchor.set(None);
+            self.auto_follow = true;
+        } else {
+            self.scroll_top_anchor.set(Some(next_top));
+            self.auto_follow = false;
+        }
     }
 
     pub fn scroll_down(&mut self, lines: usize) {
         let max = self.max_scroll.get();
-        let clamped = self.scroll_from_bottom.min(max);
-        self.scroll_from_bottom = clamped.saturating_sub(lines);
-        if self.scroll_from_bottom == 0 {
+        if max == 0 || self.auto_follow {
+            self.scroll_from_bottom = 0;
+            self.scroll_top_anchor.set(None);
             self.auto_follow = true;
+            return;
+        }
+        let current_top = self
+            .scroll_top_anchor
+            .get()
+            .unwrap_or_else(|| max.saturating_sub(self.scroll_from_bottom.min(max)))
+            .min(max);
+        let next_top = current_top.saturating_add(lines).min(max);
+        self.scroll_from_bottom = max.saturating_sub(next_top);
+        if self.scroll_from_bottom == 0 {
+            self.scroll_top_anchor.set(None);
+            self.auto_follow = true;
+        } else {
+            self.scroll_top_anchor.set(Some(next_top));
+            self.auto_follow = false;
+        }
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        let max = self.max_scroll.get();
+        if max == 0 {
+            self.scroll_to_bottom();
+        } else {
+            self.scroll_top_anchor.set(Some(0));
+            self.scroll_from_bottom = max;
+            self.auto_follow = false;
+        }
+    }
+
+    pub fn scroll_to_line(&mut self, line: usize) {
+        let max = self.max_scroll.get();
+        if max == 0 {
+            self.scroll_to_bottom();
+            return;
+        }
+        let target = line.saturating_sub(3).min(max);
+        self.scroll_from_bottom = max.saturating_sub(target);
+        if self.scroll_from_bottom == 0 {
+            self.scroll_top_anchor.set(None);
+            self.auto_follow = true;
+        } else {
+            self.scroll_top_anchor.set(Some(target));
+            self.auto_follow = false;
         }
     }
 
     pub fn scroll_to_bottom(&mut self) {
         self.scroll_from_bottom = 0;
+        self.scroll_top_anchor.set(None);
         self.auto_follow = true;
+    }
+
+    pub fn open_transcript_search(&mut self) {
+        if self.transcript_search.is_none() {
+            self.transcript_search = Some(TranscriptSearch::default());
+        }
+    }
+
+    pub fn close_transcript_search(&mut self) {
+        self.transcript_search = None;
+        self.transcript_search_matches.borrow_mut().clear();
+    }
+
+    pub fn jump_transcript_search(&mut self, delta: isize) {
+        let matches = self.transcript_search_matches.borrow().clone();
+        let Some(search) = self.transcript_search.as_mut() else {
+            return;
+        };
+        if matches.is_empty() {
+            return;
+        }
+        let len = matches.len();
+        search.current = if delta >= 0 {
+            (search.current + delta as usize) % len
+        } else {
+            let back = (-delta) as usize % len;
+            (search.current + len - back) % len
+        };
+        let target_line = matches[search.current];
+        self.scroll_to_line(target_line);
     }
 
     pub fn start_new_chat(&mut self) {
@@ -1676,9 +1823,14 @@ impl AppState {
         self.streaming_content.clear();
         self.streaming_reasoning.clear();
         self.live_tool_outputs.clear();
+        self.tool_started_at.clear();
+        self.tool_durations_ms.clear();
         self.turn_started_at = None;
+        self.step_started_at = None;
         self.pending_approval = None;
         self.queued_prompt = None;
+        self.queued_turn_items.clear();
+        self.close_transcript_search();
         self.active_subagents.clear();
         self.subagent_order.clear();
         self.checkpoints.clear();
@@ -1694,7 +1846,7 @@ impl AppState {
         self.compact_seq = self.compact_seq.wrapping_add(1);
         self.busy = false;
         self.scroll_to_bottom();
-        self.push_notice("Started a fresh session.", false);
+        self.set_info_toast("Started a fresh session.");
     }
 
     /// Loads persisted child sub-agent transcripts for the active chat without overwriting

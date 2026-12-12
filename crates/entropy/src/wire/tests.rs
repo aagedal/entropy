@@ -2650,8 +2650,54 @@ fn cached_prefix_text_request_preserves_tools_disables_tool_calling_and_sets_cac
     assert_eq!(local_body["tool_choice"], json!("none"));
     assert_eq!(local_body["cache_prompt"], json!(true));
     assert_eq!(local_body["id_slot"], json!(MAIN_CACHE_SLOT));
-    assert_eq!(local_body["max_tokens"], json!(1_365));
+    // Thinking-capable local endpoints grant +1024 headroom so thinking doesn't starve the summary.
+    assert_eq!(local_body["max_tokens"], json!(1_365 + 1_024));
     assert!(local_body["tools"].is_array());
+
+    // Local with ReasoningEffort::Off keeps exact max_tokens and sets enable_thinking: false.
+    let local_off = local_ep.clone().with_reasoning_effort(ReasoningEffort::Off);
+    let local_off_body = build_cached_prefix_text_request(
+        &local_off,
+        WireProtocol::OpenAiCompletions,
+        "sys",
+        &msgs,
+        &tools,
+        1_365,
+        Some(&hint),
+    );
+    assert_eq!(local_off_body["max_tokens"], json!(1_365));
+    assert_eq!(
+        local_off_body["chat_template_kwargs"],
+        json!({"enable_thinking": false})
+    );
+
+    // Local with explicit ReasoningEffort::Medium mirrors enable_thinking: true for KV-cache parity.
+    let local_med = local_ep.clone().with_reasoning_effort(ReasoningEffort::Medium);
+    let local_med_body = build_cached_prefix_text_request(
+        &local_med,
+        WireProtocol::OpenAiCompletions,
+        "sys",
+        &msgs,
+        &tools,
+        1_365,
+        Some(&hint),
+    );
+    assert_eq!(
+        local_med_body["chat_template_kwargs"],
+        json!({"enable_thinking": true})
+    );
+    assert_eq!(local_med_body["reasoning_effort"], json!("medium"));
+
+    // Non-streaming extract_text_response strips inline <think> blocks.
+    let think_payload = json!({
+        "choices": [{
+            "message": { "content": "<think>internal reasoning</think>\nFinal summary." }
+        }]
+    });
+    assert_eq!(
+        extract_text_response(WireProtocol::OpenAiCompletions, &think_payload),
+        "Final summary."
+    );
 
     // Anthropic Messages: tool_choice={"type":"none"} and tools retained for prefix cache match.
     let anth_ep = ModelEndpoint::new("https://api.anthropic.com/v1/messages", "k", "claude-sonnet-4-5", 200_000);

@@ -139,7 +139,7 @@ impl Theme {
             user_border: Color::Cyan,
             surface_bg: Color::Reset,
             tool_border: Color::DarkGray,
-            sel_bg: Color::DarkGray,
+            sel_bg: Color::Blue,
             key_bg: Color::Reset,
             code_bg: Color::Reset,
             diff_add_bg: Color::Reset,
