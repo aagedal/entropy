@@ -726,9 +726,12 @@ const MAX_PERSISTENT_ENV_VALUE_BYTES: usize = 4_096;
 const MAX_PERSISTENT_STATE_FILE_BYTES: u64 = 256 << 10;
 
 #[cfg(unix)]
+type StateAbsorbContext = (PathBuf, bool, Option<PathBuf>, Arc<Mutex<PersistentShellState>>);
+
+#[cfg(unix)]
 struct StateFileGuard {
     path: PathBuf,
-    absorb: Option<(PathBuf, bool, Option<PathBuf>, Arc<Mutex<PersistentShellState>>)>,
+    absorb: Option<StateAbsorbContext>,
 }
 
 #[cfg(unix)]
@@ -1651,12 +1654,11 @@ impl BackgroundProcessManager {
             } else {
                 0
             };
-            let text = super::compact_command_output(
+            super::compact_command_output(
                 &String::from_utf8_lossy(&new_bytes[start..]),
             )
             .trim_end()
-            .to_string();
-            text
+            .to_string()
         } else {
             let skip = g.output.len().saturating_sub(4_000);
             let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
@@ -1920,6 +1922,64 @@ pub async fn run_process(
     run_process_streaming(std_command, timeout, cancel, None).await
 }
 
+/// Bounded head+tail byte accumulator shared by foreground and auto-backgrounding process runners.
+#[derive(Default)]
+struct HeadTailBuffer {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: usize,
+}
+
+impl HeadTailBuffer {
+    fn push(&mut self, bytes: &[u8], on_output: &Option<OutputCallback>) {
+        self.total += bytes.len();
+        if let Some(cb) = on_output {
+            cb(&String::from_utf8_lossy(bytes));
+        }
+        let head_rem = OUTPUT_HEAD.saturating_sub(self.head.len());
+        if head_rem > 0 {
+            let take = head_rem.min(bytes.len());
+            self.head.extend_from_slice(&bytes[..take]);
+            if take < bytes.len() {
+                push_ring_bytes(&mut self.tail, &bytes[take..], OUTPUT_TAIL);
+            }
+        } else {
+            push_ring_bytes(&mut self.tail, bytes, OUTPUT_TAIL);
+        }
+    }
+
+    fn seed_bytes(&self) -> Vec<u8> {
+        if self.tail.is_empty() {
+            self.head.clone()
+        } else if self.total == self.head.len() + self.tail.len() {
+            let mut combined = Vec::with_capacity(self.total);
+            combined.extend_from_slice(&self.head);
+            combined.extend(self.tail.iter().copied());
+            combined
+        } else {
+            self.tail.iter().copied().collect()
+        }
+    }
+
+    fn format_output(self) -> String {
+        format_head_tail_output(self.head, self.tail, self.total)
+    }
+
+    fn format_timeout_err(self, timeout: Duration) -> String {
+        let partial = self.format_output();
+        let trimmed = partial.trim();
+        if trimmed.is_empty() {
+            format!("the command was stopped after {} s", timeout.as_secs())
+        } else {
+            format!(
+                "the command was stopped after {} s\n\nPartial output before timeout:\n{}",
+                timeout.as_secs(),
+                clip(trimmed, 3_000)
+            )
+        }
+    }
+}
+
 /// Like [`run_process`], additionally streaming decoded stdout/stderr chunks to `on_output` live.
 pub async fn run_process_streaming(
     mut std_command: std::process::Command,
@@ -1952,9 +2012,7 @@ pub async fn run_process_streaming(
             kill_process_group(self.0);
         }
     }
-    let mut head = Vec::new();
-    let mut tail = VecDeque::new();
-    let mut total = 0usize;
+    let mut capture = HeadTailBuffer::default();
     let mut out_buf = vec![0u8; 8192];
     let mut err_buf = vec![0u8; 8192];
     let (mut out_done, mut err_done) = (false, false);
@@ -1965,65 +2023,19 @@ pub async fn run_process_streaming(
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
-    let format_timeout_err = |head: Vec<u8>, tail: VecDeque<u8>, total: usize| -> String {
-        let partial = format_head_tail_output(head, tail, total);
-        let trimmed = partial.trim();
-        if trimmed.is_empty() {
-            format!("the command was stopped after {} s", timeout.as_secs())
-        } else {
-            format!(
-                "the command was stopped after {} s\n\nPartial output before timeout:\n{}",
-                timeout.as_secs(),
-                clip(trimmed, 3_000)
-            )
-        }
-    };
-
     while !(out_done && err_done) {
         tokio::select! {
             res = stdout.read(&mut out_buf), if !out_done => match res {
                 Ok(0) | Err(_) => out_done = true,
-                Ok(n) => {
-                    let bytes = &out_buf[..n];
-                    total += bytes.len();
-                    if let Some(cb) = &on_output {
-                        cb(&String::from_utf8_lossy(bytes));
-                    }
-                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                    if head_rem > 0 {
-                        let take = head_rem.min(bytes.len());
-                        head.extend_from_slice(&bytes[..take]);
-                        if take < bytes.len() {
-                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                        }
-                    } else {
-                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                    }
-                }
+                Ok(n) => capture.push(&out_buf[..n], &on_output),
             },
             res = stderr.read(&mut err_buf), if !err_done => match res {
                 Ok(0) | Err(_) => err_done = true,
-                Ok(n) => {
-                    let bytes = &err_buf[..n];
-                    total += bytes.len();
-                    if let Some(cb) = &on_output {
-                        cb(&String::from_utf8_lossy(bytes));
-                    }
-                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                    if head_rem > 0 {
-                        let take = head_rem.min(bytes.len());
-                        head.extend_from_slice(&bytes[..take]);
-                        if take < bytes.len() {
-                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                        }
-                    } else {
-                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                    }
-                }
+                Ok(n) => capture.push(&err_buf[..n], &on_output),
             },
             _ = &mut deadline => {
                 kill_process_group(group_guard.0.take());
-                return Err(format_timeout_err(head, tail, total));
+                return Err(capture.format_timeout_err(timeout));
             }
             _ = wait_cancelled(&mut cancel) => {
                 kill_process_group(group_guard.0.take());
@@ -2039,7 +2051,7 @@ pub async fn run_process_streaming(
         }
         _ = &mut deadline => {
             kill_process_group(group_guard.0.take());
-            return Err(format_timeout_err(head, tail, total));
+            return Err(capture.format_timeout_err(timeout));
         }
         _ = wait_cancelled(&mut cancel) => {
             kill_process_group(group_guard.0.take());
@@ -2047,7 +2059,7 @@ pub async fn run_process_streaming(
         }
     };
 
-    let output = format_head_tail_output(head, tail, total);
+    let output = capture.format_output();
     let exit_summary = match status {
         Ok(status) => status
             .code()
@@ -2099,9 +2111,7 @@ async fn run_process_or_background(
         }
     }
 
-    let mut head = Vec::new();
-    let mut tail = VecDeque::new();
-    let mut total = 0usize;
+    let mut capture = HeadTailBuffer::default();
     let mut out_buf = vec![0u8; 8192];
     let mut err_buf = vec![0u8; 8192];
     let (mut out_done, mut err_done) = (false, false);
@@ -2116,33 +2126,6 @@ async fn run_process_or_background(
     let mut idle_armed = !idle_timeout.is_zero() && idle_timeout < timeout;
     let mut reaped_status: Option<std::process::ExitStatus> = None;
 
-    let format_timeout_err = |head: Vec<u8>, tail: VecDeque<u8>, total: usize| -> String {
-        let partial = format_head_tail_output(head, tail, total);
-        let trimmed = partial.trim();
-        if trimmed.is_empty() {
-            format!("the command was stopped after {} s", timeout.as_secs())
-        } else {
-            format!(
-                "the command was stopped after {} s\n\nPartial output before timeout:\n{}",
-                timeout.as_secs(),
-                clip(trimmed, 3_000)
-            )
-        }
-    };
-
-    let build_bg_seed_bytes = |head: &[u8], tail: &VecDeque<u8>, total: usize| -> Vec<u8> {
-        if tail.is_empty() {
-            head.to_vec()
-        } else if total == head.len() + tail.len() {
-            let mut combined = Vec::with_capacity(total);
-            combined.extend_from_slice(head);
-            combined.extend(tail.iter().copied());
-            combined
-        } else {
-            tail.iter().copied().collect()
-        }
-    };
-
     while !(out_done && err_done) {
         tokio::select! {
             res = stdout.read(&mut out_buf), if !out_done => match res {
@@ -2151,21 +2134,7 @@ async fn run_process_or_background(
                     if idle_armed {
                         idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }
-                    let bytes = &out_buf[..n];
-                    total += bytes.len();
-                    if let Some(cb) = &on_output {
-                        cb(&String::from_utf8_lossy(bytes));
-                    }
-                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                    if head_rem > 0 {
-                        let take = head_rem.min(bytes.len());
-                        head.extend_from_slice(&bytes[..take]);
-                        if take < bytes.len() {
-                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                        }
-                    } else {
-                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                    }
+                    capture.push(&out_buf[..n], &on_output);
                 }
             },
             res = stderr.read(&mut err_buf), if !err_done => match res {
@@ -2174,21 +2143,7 @@ async fn run_process_or_background(
                     if idle_armed {
                         idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     }
-                    let bytes = &err_buf[..n];
-                    total += bytes.len();
-                    if let Some(cb) = &on_output {
-                        cb(&String::from_utf8_lossy(bytes));
-                    }
-                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                    if head_rem > 0 {
-                        let take = head_rem.min(bytes.len());
-                        head.extend_from_slice(&bytes[..take]);
-                        if take < bytes.len() {
-                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                        }
-                    } else {
-                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                    }
+                    capture.push(&err_buf[..n], &on_output);
                 }
             },
             _ = &mut idle_deadline, if idle_armed => {
@@ -2203,43 +2158,11 @@ async fn run_process_or_background(
                         tokio::select! {
                             res = stdout.read(&mut out_buf), if !out_done => match res {
                                 Ok(0) | Err(_) => out_done = true,
-                                Ok(n) => {
-                                    let bytes = &out_buf[..n];
-                                    total += bytes.len();
-                                    if let Some(cb) = &on_output {
-                                        cb(&String::from_utf8_lossy(bytes));
-                                    }
-                                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                                    if head_rem > 0 {
-                                        let take = head_rem.min(bytes.len());
-                                        head.extend_from_slice(&bytes[..take]);
-                                        if take < bytes.len() {
-                                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                                        }
-                                    } else {
-                                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                                    }
-                                }
+                                Ok(n) => capture.push(&out_buf[..n], &on_output),
                             },
                             res = stderr.read(&mut err_buf), if !err_done => match res {
                                 Ok(0) | Err(_) => err_done = true,
-                                Ok(n) => {
-                                    let bytes = &err_buf[..n];
-                                    total += bytes.len();
-                                    if let Some(cb) = &on_output {
-                                        cb(&String::from_utf8_lossy(bytes));
-                                    }
-                                    let head_rem = OUTPUT_HEAD.saturating_sub(head.len());
-                                    if head_rem > 0 {
-                                        let take = head_rem.min(bytes.len());
-                                        head.extend_from_slice(&bytes[..take]);
-                                        if take < bytes.len() {
-                                            push_ring_bytes(&mut tail, &bytes[take..], OUTPUT_TAIL);
-                                        }
-                                    } else {
-                                        push_ring_bytes(&mut tail, bytes, OUTPUT_TAIL);
-                                    }
-                                }
+                                Ok(n) => capture.push(&err_buf[..n], &on_output),
                             },
                             _ = &mut drain_deadline => break,
                         }
@@ -2253,8 +2176,9 @@ async fn run_process_or_background(
                     break;
                 }
                 if bg_manager.prepare_slot().is_ok() {
-                    let seed = build_bg_seed_bytes(&head, &tail, total);
-                    let partial_output = format_head_tail_output(head, tail, total);
+                    let seed = capture.seed_bytes();
+                    let total = capture.total;
+                    let partial_output = capture.format_output();
                     // Disarm `group_guard` before transferring ownership of `child`.
                     group_guard.0 = None;
                     let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
@@ -2282,7 +2206,7 @@ async fn run_process_or_background(
             },
             _ = &mut deadline => {
                 kill_process_group(group_guard.0.take());
-                return Err(format_timeout_err(head, tail, total));
+                return Err(capture.format_timeout_err(timeout));
             }
             _ = wait_cancelled(&mut cancel) => {
                 kill_process_group(group_guard.0.take());
@@ -2304,8 +2228,9 @@ async fn run_process_or_background(
                     group_guard.0 = None;
                     Ok(status)
                 } else if bg_manager.prepare_slot().is_ok() {
-                    let seed = build_bg_seed_bytes(&head, &tail, total);
-                    let partial_output = format_head_tail_output(head, tail, total);
+                    let seed = capture.seed_bytes();
+                    let total = capture.total;
+                    let partial_output = capture.format_output();
                     group_guard.0 = None;
                     let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
                         command_label,
@@ -2334,7 +2259,7 @@ async fn run_process_or_background(
                         }
                         _ = &mut deadline => {
                             kill_process_group(group_guard.0.take());
-                            return Err(format_timeout_err(head, tail, total));
+                            return Err(capture.format_timeout_err(timeout));
                         }
                         _ = wait_cancelled(&mut cancel) => {
                             kill_process_group(group_guard.0.take());
@@ -2345,7 +2270,7 @@ async fn run_process_or_background(
             }
             _ = &mut deadline => {
                 kill_process_group(group_guard.0.take());
-                return Err(format_timeout_err(head, tail, total));
+                return Err(capture.format_timeout_err(timeout));
             }
             _ = wait_cancelled(&mut cancel) => {
                 kill_process_group(group_guard.0.take());
@@ -2354,7 +2279,7 @@ async fn run_process_or_background(
         }
     };
 
-    let output = format_head_tail_output(head, tail, total);
+    let output = capture.format_output();
     let exit_summary = match status {
         Ok(status) => status
             .code()

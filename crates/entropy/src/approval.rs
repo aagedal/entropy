@@ -2580,8 +2580,10 @@ mod tests {
             rules.evaluate("bash", &bash_args("cargo test --workspace"), ApprovalPolicy::Commands, None, &[], &[], false),
             ApprovalDecision::Ask
         );
-        let mut trusted_rules = ApprovalRules::default();
-        trusted_rules.allow_trusted_verify = true;
+        let trusted_rules = ApprovalRules {
+            allow_trusted_verify: true,
+            ..Default::default()
+        };
         assert_eq!(
             trusted_rules.evaluate("bash", &bash_args("cargo test --workspace"), ApprovalPolicy::Commands, None, &[], &[], false),
             ApprovalDecision::Allow
@@ -2960,8 +2962,10 @@ mod tests {
             rules.evaluate("bash", &bash_args("git remote -v"), ApprovalPolicy::Commands, None, &[], &[], false),
             ApprovalDecision::Allow
         );
-        let mut trusted_rules = ApprovalRules::default();
-        trusted_rules.allow_trusted_verify = true;
+        let trusted_rules = ApprovalRules {
+            allow_trusted_verify: true,
+            ..Default::default()
+        };
         for cmd in ["pytest -q tests/", "tsc --noEmit --strict"] {
             assert_eq!(
                 rules.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Commands, None, &[], &[], false),

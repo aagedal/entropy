@@ -439,7 +439,7 @@ pub(crate) async fn offload_if_large_for_workspace_with_head_pct_async(
         )
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_else(|e| format!("Error: failed to offload large tool output ({e})"))
 }
 
 /// Registers a harness-created temp file (such as an offloaded tool output or saved worktree patch)
@@ -506,11 +506,11 @@ pub fn clip(text: &str, max: usize) -> String {
     if count <= max {
         return text.to_string();
     }
-    let head: String = text.chars().take(max * 2 / 3).collect();
-    let tail: String = text.chars().skip(count - max / 3).collect();
-    format!(
-        "{head}\n… [{} characters cut] …\n{tail}",
-        count - head.chars().count() - tail.chars().count()
-    )
+    let head_len = max.saturating_mul(2) / 3;
+    let tail_len = max / 3;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
+    let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
+    format!("{head}\n… [{omitted} characters cut] …\n{tail}")
 }
 

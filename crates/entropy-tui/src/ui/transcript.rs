@@ -215,7 +215,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: usize) {
-    let card_max = width.saturating_sub(6).min(76).max(24);
+    let card_max = width.saturating_sub(6).clamp(24, 76);
     let card_inner = card_max.saturating_sub(4).max(16);
     let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
     let backend_line = if state.connection.connecting {

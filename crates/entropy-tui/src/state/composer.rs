@@ -387,9 +387,9 @@ impl Composer {
 
     /// Computes `(start_byte, end_byte, soft_wrapped_next)` for each visual row at `width` columns,
     /// along with `(cursor_row, cursor_col)` matching [`Self::wrapped_layout`].
-    fn wrapped_row_ranges(&self, width: usize) -> (Vec<(usize, usize, bool)>, (usize, usize)) {
+    fn wrapped_row_ranges(&self, width: usize) -> (Vec<WrappedRowRange>, (usize, usize)) {
         let max_w = width.max(1);
-        let mut rows: Vec<(usize, usize, bool)> = Vec::new();
+        let mut rows: Vec<WrappedRowRange> = Vec::new();
         let mut row_start = 0usize;
         let mut cur_w = 0usize;
         let mut has_chars = false;
@@ -400,7 +400,11 @@ impl Composer {
                 cursor_pos = Some((rows.len(), cur_w));
             }
             if ch == '\n' {
-                rows.push((row_start, byte_idx, false));
+                rows.push(WrappedRowRange {
+                    start: row_start,
+                    end: byte_idx,
+                    soft_wrapped: false,
+                });
                 row_start = byte_idx + 1;
                 cur_w = 0;
                 has_chars = false;
@@ -408,7 +412,11 @@ impl Composer {
             }
             let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
             if cur_w + cw > max_w && has_chars {
-                rows.push((row_start, byte_idx, true));
+                rows.push(WrappedRowRange {
+                    start: row_start,
+                    end: byte_idx,
+                    soft_wrapped: true,
+                });
                 row_start = byte_idx;
                 cur_w = 0;
                 if byte_idx == self.cursor {
@@ -421,7 +429,11 @@ impl Composer {
         if cursor_pos.is_none() {
             cursor_pos = Some((rows.len(), cur_w));
         }
-        rows.push((row_start, self.text.len(), false));
+        rows.push(WrappedRowRange {
+            start: row_start,
+            end: self.text.len(),
+            soft_wrapped: false,
+        });
         (rows, cursor_pos.unwrap_or((0, 0)))
     }
 
@@ -435,10 +447,10 @@ impl Composer {
         if cur_row == 0 {
             return false;
         }
-        let (prev_start, prev_end, soft_wrapped) = rows[cur_row - 1];
-        let mut pos = prev_start + byte_offset_for_col(&self.text[prev_start..prev_end], target_col);
-        if soft_wrapped && pos == prev_end && prev_start < prev_end {
-            pos = prev_char_boundary(&self.text, prev_end);
+        let prev = rows[cur_row - 1];
+        let mut pos = prev.start + byte_offset_for_col(&self.text[prev.start..prev.end], target_col);
+        if prev.soft_wrapped && pos == prev.end && prev.start < prev.end {
+            pos = prev_char_boundary(&self.text, prev.end);
         }
         self.cursor = pos;
         true
@@ -454,14 +466,21 @@ impl Composer {
         if cur_row + 1 >= rows.len() {
             return false;
         }
-        let (next_start, next_end, soft_wrapped) = rows[cur_row + 1];
-        let mut pos = next_start + byte_offset_for_col(&self.text[next_start..next_end], target_col);
-        if soft_wrapped && pos == next_end && next_start < next_end {
-            pos = prev_char_boundary(&self.text, next_end);
+        let next = rows[cur_row + 1];
+        let mut pos = next.start + byte_offset_for_col(&self.text[next.start..next.end], target_col);
+        if next.soft_wrapped && pos == next.end && next.start < next.end {
+            pos = prev_char_boundary(&self.text, next.end);
         }
         self.cursor = pos;
         true
     }
+}
+
+#[derive(Clone, Copy)]
+struct WrappedRowRange {
+    start: usize,
+    end: usize,
+    soft_wrapped: bool,
 }
 
 fn byte_offset_for_col(line: &str, target_col: usize) -> usize {

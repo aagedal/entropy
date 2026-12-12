@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -488,6 +488,9 @@ pub struct Workspace {
     /// Minimum interior similarity required for `edit`'s `BlockAnchor` fuzzy fallback.
     block_anchor_threshold: f32,
     edits: bool,
+    /// Lazily cached tool schemas so every tool call can reuse parameter schemas without
+    /// rebuilding the full OpenAI tool definitions JSON array.
+    cached_defs: OnceLock<Vec<Value>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -530,6 +533,7 @@ impl Workspace {
             idle_background_timeout: Some(Duration::from_secs(DEFAULT_IDLE_BACKGROUND_SECS)),
             block_anchor_threshold: edit::DEFAULT_BLOCK_ANCHOR_THRESHOLD,
             edits,
+            cached_defs: OnceLock::new(),
         })
     }
 
@@ -641,6 +645,7 @@ impl Workspace {
     pub fn with_lsp(mut self, lsp: Arc<crate::lsp::LspManager>) -> Self {
         if lsp.is_active() {
             self.lsp = Some(lsp);
+            self.cached_defs = OnceLock::new();
         }
         self
     }
@@ -670,8 +675,16 @@ impl Workspace {
         self.edits || self.runner.is_some()
     }
 
-    /// The tools to offer the model, in OpenAI function-calling format.
+    /// The tools to offer the model, in OpenAI function-calling format (lazily cached per workspace).
     pub fn definitions(&self) -> Vec<Value> {
+        self.cached_definitions().to_vec()
+    }
+
+    fn cached_definitions(&self) -> &[Value] {
+        self.cached_defs.get_or_init(|| self.build_definitions())
+    }
+
+    fn build_definitions(&self) -> Vec<Value> {
         let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
             json!({
                 "type": "function",
@@ -873,8 +886,8 @@ impl Workspace {
         on_output: Option<OutputCallback>,
     ) -> String {
         let raw_args = if arguments.trim().is_empty() { "{}" } else { arguments };
-        let defs = self.definitions();
-        let schema = crate::wire::find_tool_parameters_schema(&defs, name);
+        let defs = self.cached_definitions();
+        let schema = crate::wire::find_tool_parameters_schema(defs, name);
         let repaired = crate::wire::repair_tool_arguments_with_schema(raw_args, schema);
         let parsed = serde_json::from_str::<Value>(&repaired);
         let args: Value = match parsed {
@@ -1037,20 +1050,24 @@ impl Workspace {
             if leaf_dir == main_root {
                 return None;
             }
-            {
-                let guard = tracker
+            let (canon_root, canon_target, chain) =
+                crate::prompt::collect_subdirectory_instruction_chain(&main_root, &resolved)?;
+            let unseen: Vec<PathBuf> = {
+                let mut guard = tracker
                     .loaded_instruction_dirs
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if guard.contains(leaf_dir) {
-                    return None;
-                }
-            }
-            let mut guard = tracker
-                .loaded_instruction_dirs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            crate::prompt::load_subdirectory_instructions(&main_root, &resolved, &mut guard)
+                chain
+                    .into_iter()
+                    .filter(|dir| guard.insert(dir.clone()))
+                    .collect()
+            };
+            // Mutex is dropped before any disk reads occur.
+            crate::prompt::read_subdirectory_instructions_in_dirs(
+                &canon_root,
+                &canon_target,
+                &unseen,
+            )
         })
         .await
         .ok()
