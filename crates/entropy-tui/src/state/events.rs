@@ -735,6 +735,93 @@ impl AppState {
         }
     }
 
+    /// Approves the pending call, grants a session-scoped prefix override, AND persists the bash
+    /// command prefix to `[permissions].allow_commands` in `~/.config/entropy/config.toml` (`[P]`).
+    pub fn answer_approval_allow_prefix_persist(&mut self) {
+        let Some(target) = self.pending_approval.as_ref().and_then(PendingApproval::suggested_prefix) else {
+            return;
+        };
+        if self.pending_approval.as_ref().is_some_and(|p| p.name != "bash") {
+            self.answer_approval_allow_prefix();
+            return;
+        }
+        let Some(pending) = self.pending_approval.take() else {
+            return;
+        };
+        if !self
+            .config
+            .permissions
+            .allow_commands
+            .iter()
+            .any(|p| p == &target)
+        {
+            self.config.permissions.allow_commands.push(target.clone());
+        }
+        let persist_note = match entropy::EntropyConfig::global_path() {
+            Some(path) => {
+                let mut to_save = if path.exists() {
+                    entropy::EntropyConfig::load_file(&path).unwrap_or_default()
+                } else {
+                    entropy::EntropyConfig::default()
+                };
+                if !to_save
+                    .permissions
+                    .allow_commands
+                    .iter()
+                    .any(|p| p == &target)
+                {
+                    to_save.permissions.allow_commands.push(target.clone());
+                }
+                match to_save.save_file(&path) {
+                    Ok(()) => format!("saved to {}", path.display()),
+                    Err(e) => format!("active for session, but couldn't save config: {e:#}"),
+                }
+            }
+            None => "active for session (couldn't resolve config path)".into(),
+        };
+        if self.sessions.answer_checked_with_overrides(
+            &pending.chat,
+            &pending.call,
+            true,
+            Some(target.clone()),
+            None,
+            false,
+        ) {
+            self.push_notice(
+                format!("Always allowing `{target} …` ({persist_note})."),
+                false,
+            );
+        }
+    }
+
+    /// Opens the full untruncated command/diff viewer (`Overlay::Diff`) for the active pending approval (`[v]`).
+    pub fn open_approval_full_view(&mut self) {
+        let Some(pending) = self.pending_approval.as_ref() else {
+            return;
+        };
+        let (title, lines) =
+            super::compute_approval_full_preview(&self.workspace_root, &pending.name, &pending.arguments);
+        self.overlay = Some(super::Overlay::Diff {
+            title,
+            lines,
+            scroll: 0,
+            split_pane: false,
+            return_to: None,
+        });
+    }
+
+    /// Denies the pending tool call and prompts the user to type steering/feedback in the composer (`[f]`).
+    pub fn answer_approval_deny_with_feedback(&mut self) {
+        if self.pending_approval.is_none() {
+            return;
+        }
+        self.answer_approval(false, false);
+        self.push_notice(
+            "Denied tool call — type guidance in the composer and press Enter to steer the model.",
+            false,
+        );
+    }
+
     /// Rolls incremental sub-agent token usage and cloud USD cost into the main session totals.
     pub fn record_subagent_usage(&mut self, id: &str, usage: entropy::TokenUsage) {
         let Some(sub) = self.active_subagents.get_mut(id) else {

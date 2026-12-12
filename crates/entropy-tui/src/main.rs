@@ -23,11 +23,13 @@ use base64::Engine as _;
 use clap::{Parser, ValueEnum};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement,
 };
 use entropy::{
     ApprovalPolicy, Chat, ChatStore, CheckpointRecorder, CommandRunner, CustomToolRegistry,
@@ -46,7 +48,10 @@ use tokio::sync::mpsc;
 
 use crate::connect::{Connection, ConnectionSpec, resolve_connection_spec};
 use crate::headless::run_headless;
-use crate::input::{AltShortcut, LoopEffect, handle_key_event, match_alt_shortcut};
+use crate::input::{
+    AltShortcut, LoopEffect, handle_key_event, handle_overlay_mouse_scroll, handle_overlay_paste,
+    match_alt_shortcut,
+};
 use crate::state::{
     AppState, CliConfigOverrides, PendingWorkspaceTrust, QueuedPrompt, TuiEvent, TuiEventSink,
     TuiSubagentObserver, WorkspaceCapabilities,
@@ -857,6 +862,8 @@ pub(crate) fn build_turn_config_with_host(
 }
 
 
+static KBD_ENHANCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tui(
     workspace_root: PathBuf,
@@ -878,6 +885,8 @@ async fn run_tui(
     inline_mode: bool,
     worktree_info: Option<entropy::SessionWorktreeInfo>,
 ) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
     struct TerminalGuard {
         inline_mode: bool,
         entered_alt: bool,
@@ -886,8 +895,11 @@ async fn run_tui(
     }
     impl TerminalGuard {
         fn restore_raw(inline_mode: bool, entered_alt: bool, enabled_paste: bool) {
-            let _ = disable_raw_mode();
             let mut out = io::stdout();
+            if KBD_ENHANCED.swap(false, Ordering::SeqCst) {
+                let _ = execute!(out, PopKeyboardEnhancementFlags);
+            }
+            let _ = disable_raw_mode();
             if inline_mode {
                 if enabled_paste {
                     let _ = execute!(out, DisableBracketedPaste);
@@ -932,11 +944,21 @@ async fn run_tui(
     };
 
     let mut stdout = io::stdout();
+    let kbd_enhanced = supports_keyboard_enhancement().unwrap_or(false);
     let mut terminal = if inline_mode {
         let (_, rows) = crossterm::terminal::size().unwrap_or((100, 28));
         let inline_h = rows.saturating_sub(4).clamp(10, 18);
         execute!(stdout, EnableBracketedPaste)?;
         term_guard.enabled_paste = true;
+        if kbd_enhanced
+            && execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        {
+            KBD_ENHANCED.store(true, Ordering::SeqCst);
+        }
         let backend = CrosstermBackend::new(stdout);
         Terminal::with_options(
             backend,
@@ -953,6 +975,15 @@ async fn run_tui(
         )?;
         term_guard.entered_alt = true;
         term_guard.enabled_paste = true;
+        if kbd_enhanced
+            && execute!(
+                stdout,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        {
+            KBD_ENHANCED.store(true, Ordering::SeqCst);
+        }
         let backend = CrosstermBackend::new(stdout);
         Terminal::new(backend)?
     };
@@ -989,6 +1020,9 @@ async fn run_tui(
 
     // Best-effort restore every terminal mode without short-circuiting so a failure in
     // `disable_raw_mode()` never skips leaving the alternate screen or showing the cursor.
+    if KBD_ENHANCED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
     let raw_res = disable_raw_mode();
     let exec_res = if inline_mode {
         execute!(terminal.backend_mut(), DisableBracketedPaste)
@@ -1142,7 +1176,10 @@ async fn tui_event_loop(
             if state.inline_mode {
                 flush_inline_messages(terminal, &mut state)?;
             }
-            terminal.draw(|f| ui::draw(f, &state))?;
+            let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
+            let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|_| ());
+            let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+            draw_res?;
             dirty = false;
         }
 
@@ -1218,23 +1255,35 @@ async fn tui_event_loop(
                     }
                     Event::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollUp => {
-                            state.scroll_up(3);
+                            if state.overlay.is_some() {
+                                handle_overlay_mouse_scroll(&mut state, true);
+                            } else {
+                                state.scroll_up(3);
+                            }
                             dirty = true;
                         }
                         MouseEventKind::ScrollDown => {
-                            state.scroll_down(3);
+                            if state.overlay.is_some() {
+                                handle_overlay_mouse_scroll(&mut state, false);
+                            } else {
+                                state.scroll_down(3);
+                            }
                             dirty = true;
                         }
                         _ => {}
                     },
-                    Event::Paste(pasted)
-                        if state.overlay.is_none() && state.pending_approval.is_none() =>
-                    {
-                        if !try_attach_dropped_image(&mut state, &pasted) {
-                            state.composer.insert_str(&pasted);
-                            state.on_composer_edited();
+                    Event::Paste(pasted) => {
+                        if state.overlay.is_some() {
+                            if handle_overlay_paste(&mut state, &pasted, &tx) {
+                                dirty = true;
+                            }
+                        } else if state.pending_approval.is_none() {
+                            if !try_attach_dropped_image(&mut state, &pasted) {
+                                state.composer.insert_str(&pasted);
+                                state.on_composer_edited();
+                            }
+                            dirty = true;
                         }
-                        dirty = true;
                     }
                     Event::Resize(_, _) => {
                         dirty = true;
@@ -1463,6 +1512,11 @@ fn enter_raw_scrollback_view(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     state: &AppState,
 ) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+    let had_kbd = KBD_ENHANCED.swap(false, Ordering::SeqCst);
+    if had_kbd {
+        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
@@ -1510,6 +1564,15 @@ fn enter_raw_scrollback_view(
         EnableMouseCapture,
         EnableBracketedPaste
     )?;
+    if had_kbd
+        && execute!(
+            terminal.backend_mut(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KBD_ENHANCED.store(true, Ordering::SeqCst);
+    }
     terminal.clear()?;
     Ok(())
 }
@@ -1532,6 +1595,11 @@ fn run_external_editor_on_path(
             }
         });
 
+    use std::sync::atomic::Ordering;
+    let had_kbd = KBD_ENHANCED.swap(false, Ordering::SeqCst);
+    if had_kbd {
+        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
+    }
     disable_raw_mode()?;
     if inline_mode {
         execute!(terminal.backend_mut(), DisableBracketedPaste)?;
@@ -1564,6 +1632,15 @@ fn run_external_editor_on_path(
             EnableMouseCapture,
             EnableBracketedPaste
         )?;
+    }
+    if had_kbd
+        && execute!(
+            terminal.backend_mut(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .is_ok()
+    {
+        KBD_ENHANCED.store(true, Ordering::SeqCst);
     }
     terminal.clear()?;
 

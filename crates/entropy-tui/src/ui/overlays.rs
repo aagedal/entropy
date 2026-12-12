@@ -211,6 +211,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             let bar_spans = if query.is_empty() {
                 vec![
                     Span::styled(" ⌕ ", Style::default().fg(c_accent())),
+                    Span::styled("▏", Style::default().fg(c_accent())),
                     Span::styled(
                         "Type keywords to search saved sessions…",
                         Style::default().fg(c_muted()),
@@ -232,6 +233,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                         query.clone(),
                         Style::default().fg(c_user_fg()).add_modifier(Modifier::BOLD),
                     ),
+                    Span::styled("▏", Style::default().fg(c_accent())),
                     Span::styled(status_text, Style::default().fg(c_muted())),
                 ]
             };
@@ -590,12 +592,12 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             }
             let block = Block::default()
                 .title(Span::styled(" MCP & Custom Tools ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
-                .title_bottom(Span::styled(" Esc or Enter to close ", Style::default().fg(c_muted())))
+                .title_bottom(Span::styled(" ↑↓ scroll · Esc or Enter to close ", Style::default().fg(c_muted())))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
                 .style(Style::default().bg(c_surface_bg()));
-            frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
+            render_scrollable_modal_lines(frame, popup, state, block, lines);
         }
         Overlay::TrustWorkspace => {
             let mut lines: Vec<Line<'static>> = Vec::new();
@@ -663,14 +665,14 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
                 ))
                 .title_bottom(Span::styled(
-                    " y/Enter trust & save · o session only · n/Esc keep untrusted ",
+                    " y/Enter trust & save · o session only · n/Esc keep untrusted · ↑↓ scroll ",
                     Style::default().fg(c_muted()),
                 ))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_warn()))
                 .style(Style::default().bg(c_surface_bg()));
-            frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
+            render_scrollable_modal_lines(frame, popup, state, block, lines);
         }
         Overlay::Shortcuts { scroll } => {
             draw_shortcuts_overlay(frame, popup, state, *scroll);
@@ -684,7 +686,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 Line::from("  /plan · /build       Toggle read-only Plan mode vs Build mode"),
                 Line::from("  /sandbox [mode]      OS shell sandbox: workspace | workspace-net | off"),
                 Line::from("  /approvals <mode>    Approval policy: commands | everything | never"),
-                Line::from("  /config [save|project|show]  Save global defaults or pin .entropy/config.toml"),
+                Line::from("  /config [save|edit|project|show]  Save defaults, edit TOML, or pin workspace"),
                 Line::default(),
                 Line::from(Span::styled("Sessions, History & Context", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
                 Line::from("  /sessions            Browse & filter hierarchical session tree"),
@@ -698,10 +700,10 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 Line::from(Span::styled("Git, Tools & Utilities", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
                 Line::from("  /diff [args] · /git  Colored working-tree diff · status & open PR"),
                 Line::from("  /review [ref] [note] Isolated read-only code review (uncommitted/staged/ref)"),
-                Line::from("  /commit [msg]        Stage all & commit (AI-drafts message if omitted)"),
+                Line::from("  /commit [--all|--staged] [msg]  Commit staged/all changes (previews AI draft)"),
                 Line::from("  /push · /pr [--draft] Push branch · open/view GitHub PR"),
                 Line::from("  /check [cmd|off]     Run post-edit checker (e.g. cargo check)"),
-                Line::from("  /copy · /attach      Copy last response · attach image (/detach)"),
+                Line::from("  /copy · /attach      Copy last response · attach image (/detach, Ctrl+V)"),
                 Line::from("  /think [level]       Set reasoning budget: auto | off | low | medium | high"),
                 Line::from("  /tools · /thinking   Toggle expanded tool output · reasoning blocks"),
                 Line::from("  /mcp [auth <srv>] · /skills  Inspect/OAuth-login MCP servers · browse SKILL.md"),
@@ -710,12 +712,12 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             ];
             let block = Block::default()
                 .title(Span::styled(" Slash Commands ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
-                .title_bottom(Span::styled(" ? keyboard shortcuts · Esc close ", Style::default().fg(c_muted())))
+                .title_bottom(Span::styled(" ↑↓ scroll · ? keyboard shortcuts · Esc close ", Style::default().fg(c_muted())))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
                 .style(Style::default().bg(c_surface_bg()));
-            frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), popup);
+            render_scrollable_modal_lines(frame, popup, state, block, lines);
         }
     }
 }
@@ -756,7 +758,8 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
                 ("Enter", "Send prompt · mid-turn steer while busy · queue while connecting"),
                 (ALT_ENTER_LABEL, "Queue follow-up message (runs after current turn completes)"),
                 ("Esc / Ctrl+C", "Stop running turn (or cancel queued prompt & restore draft)"),
-                ("y / n / a", "Allow · deny · auto-allow session on tool approval prompt"),
+                ("y / p / P / v", "Allow · session prefix · save prefix · view full command/diff"),
+                ("a / n / f", "Auto-allow session · deny · deny with follow-up feedback"),
                 ("Ctrl+A", subagents_desc.as_str()),
             ],
         ),
@@ -768,15 +771,17 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
                 ("Ctrl+E", "Toggle compact vs. full tool output (when composer empty)"),
                 ("Ctrl+O", "Copy last assistant response to clipboard (OSC 52 + OS)"),
                 (ALT_R_LABEL, "Toggle borderless raw native scrollback for text selection"),
-                ("PgUp / PgDn", "Scroll transcript (also Ctrl+U / Ctrl+D / mouse wheel / End)"),
+                ("PgUp / PgDn", "Scroll transcript (also Ctrl+U / Ctrl+D / mouse wheel / Home / End)"),
             ],
         ),
         (
             "Composer & Quick Prefixes",
             &[
-                ("Shift+Enter", "Insert newline (Up/Down moves across lines, then history)"),
-                (ALT_ARROWS_LABEL, "Jump backward / forward by word"),
-                ("Ctrl+W / Ctrl+K", "Delete previous word · kill to end of line"),
+                ("Shift+Enter / ^J", "Insert newline (Up/Down moves across wrapped rows, then history)"),
+                (ALT_ARROWS_LABEL, "Jump backward / forward by word (also Ctrl+← / Ctrl+→)"),
+                ("Ctrl+W / ^K / ^U", "Delete previous word · kill to end · kill to start of line"),
+                ("Ctrl+Z / Ctrl+Y", "Undo / redo composer edits (recovers accidental Esc clear)"),
+                ("Ctrl+V", "Paste image directly from OS clipboard (also drag-and-drop path)"),
                 ("Ctrl+G", "Edit current draft in external $VISUAL / $EDITOR"),
                 ("/ · @ · !", "Slash command autocomplete · @file fuzzy attach · !local shell"),
             ],
@@ -844,6 +849,7 @@ fn draw_filter_bar(frame: &mut Frame, area: Rect, filter: &str, total: usize, sh
     let spans = if filter.is_empty() {
         vec![
             Span::styled(" ⌕ ", Style::default().fg(c_accent())),
+            Span::styled("▏", Style::default().fg(c_accent())),
             Span::styled(
                 format!("Type to filter ({total})…"),
                 Style::default().fg(c_muted()),
@@ -856,6 +862,7 @@ fn draw_filter_bar(frame: &mut Frame, area: Rect, filter: &str, total: usize, sh
                 filter.to_string(),
                 Style::default().fg(c_user_fg()).add_modifier(Modifier::BOLD),
             ),
+            Span::styled("▏", Style::default().fg(c_accent())),
             Span::styled(
                 format!("  ({shown}/{total})"),
                 Style::default().fg(c_muted()),
@@ -863,6 +870,47 @@ fn draw_filter_bar(frame: &mut Frame, area: Rect, filter: &str, total: usize, sh
         ]
     };
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn render_scrollable_modal_lines(
+    frame: &mut Frame,
+    popup: Rect,
+    state: &AppState,
+    block: Block<'static>,
+    lines: Vec<Line<'static>>,
+) {
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        state.overlay_max_scroll.set(0);
+        return;
+    }
+    let wrap_w = inner.width.max(1) as usize;
+    let total_rows: usize = lines
+        .iter()
+        .map(|line| {
+            let w = line.width();
+            if w == 0 { 1 } else { w.div_ceil(wrap_w) }
+        })
+        .sum();
+    let max_scroll = total_rows.saturating_sub(inner.height as usize);
+    state.overlay_max_scroll.set(max_scroll);
+    let scroll_top = state.overlay_scroll.min(max_scroll);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_top.min(u16::MAX as usize) as u16, 0)),
+        inner,
+    );
+    if max_scroll > 0 && inner.width > 2 {
+        let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .thumb_symbol("┃")
+            .thumb_style(Style::default().fg(c_border_subtle()));
+        frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+    }
 }
 
 fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, selected: usize) {
@@ -1679,21 +1727,19 @@ fn draw_status_overlay(
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let vert = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(area);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vert[1])[1]
+    let max_w = area.width.saturating_sub(2).max(1);
+    let max_h = area.height.saturating_sub(2).max(1);
+    let target_w = ((u32::from(area.width) * u32::from(percent_x)) / 100) as u16;
+    let target_h = ((u32::from(area.height) * u32::from(percent_y)) / 100) as u16;
+    let width = target_w.max(64.min(max_w)).min(area.width);
+    let height = target_h.max(16.min(max_h)).min(area.height);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
 }
 

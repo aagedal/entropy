@@ -165,7 +165,7 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
         );
         assert_eq!(
             match_alt_shortcut(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::NONE)),
-            Some(AltShortcut::Model)
+            None
         );
         assert_eq!(
             match_alt_shortcut(KeyEvent::new(KeyCode::Char('®'), KeyModifiers::NONE)),
@@ -561,4 +561,100 @@ fn enter_on_explicit_slash_args_does_not_overwrite_and_agents_patch_apply_is_gua
 
     let _ = std::fs::remove_file(&patch_path);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn composer_undo_redo_visual_wrap_and_kill_to_start() {
+    let mut c = crate::state::Composer::default();
+    c.insert_str("hello world");
+    c.clear();
+    assert!(c.text.is_empty());
+    assert!(c.undo());
+    assert_eq!(c.text, "hello world");
+    assert!(c.redo());
+    assert!(c.text.is_empty());
+    assert!(c.undo());
+    assert_eq!(c.text, "hello world");
+
+    // Visual wrap navigation across soft-wrapped rows at width 5: "hello" | " worl" | "d"
+    c.cursor = c.text.len(); // row 2, col 1
+    assert!(c.move_visual_up(5));
+    assert!(c.cursor < 10 && c.cursor >= 5, "cursor should move to row 1: {}", c.cursor);
+    assert!(c.move_visual_up(5));
+    assert!(c.cursor < 5, "cursor should move to row 0: {}", c.cursor);
+    assert!(!c.move_visual_up(5));
+    assert!(c.move_visual_down(5));
+    assert!(c.cursor >= 5);
+
+    // kill_to_start removes up to line start and is undoable
+    c.cursor = c.text.len();
+    c.kill_to_start();
+    assert!(c.text.is_empty());
+    assert!(c.undo());
+    assert_eq!(c.text, "hello world");
+}
+
+#[test]
+fn approval_bar_ignores_enter_supports_full_view_and_scroll() {
+    use crate::state::{Overlay, PendingApproval};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy_approval_keys_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = entropy::ChatStore::at(&dir);
+    let chat = entropy::Chat::new("p");
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        connect::Connection::pending(&connect::ConnectionSpec::default()),
+        entropy::EntropyConfig::default(),
+        entropy::ApprovalPolicy::Commands,
+        state::WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    state.max_scroll.set(100);
+    state.pending_approval = Some(PendingApproval {
+        chat: "c1".into(),
+        call: "call1".into(),
+        name: "bash".into(),
+        arguments: r#"{"command":"echo line1\necho line2"}"#.into(),
+        diff_preview: Vec::new(),
+    });
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // Enter must NOT accidentally approve the pending tool call.
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(state.pending_approval.is_some());
+
+    // PageUp scrolls transcript while approval prompt remains active.
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), &tx);
+    assert!(state.scroll_from_bottom > 0);
+    assert!(state.pending_approval.is_some());
+
+    // `[v]` opens full command preview in Overlay::Diff, and Esc returns to pending approval.
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Diff { .. })));
+    assert!(state.pending_approval.is_some());
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+    assert!(state.pending_approval.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn truncate_inline_uses_unicode_display_width() {
+    use unicode_width::UnicodeWidthStr;
+    // Each CJK char is width 2; max_cols = 5 should fit at most 2 CJK chars (4 cols) + '…' (1 col) = 5 cols.
+    let truncated = crate::state::truncate_inline("日本語テスト", 5);
+    assert!(truncated.width() <= 5, "width was {}: {truncated}", truncated.width());
+    assert!(truncated.ends_with('…'));
 }

@@ -4,7 +4,9 @@ use entropy::files;
 
 use super::{AppState, SlashSuggestion};
 
-/// Multi-line text composer with cursor & prompt history.
+const MAX_UNDO_SNAPSHOTS: usize = 64;
+
+/// Multi-line text composer with cursor, undo/redo stack & prompt history.
 #[derive(Debug, Default)]
 pub struct Composer {
     pub text: String,
@@ -13,10 +15,65 @@ pub struct Composer {
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
     pub draft_before_history: String,
+    undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
 }
 
 impl Composer {
+    pub fn push_undo_snapshot(&mut self) {
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|(prev, _)| prev == &self.text)
+        {
+            return;
+        }
+        if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.text.clone(), self.cursor));
+        self.redo_stack.clear();
+    }
+
+    /// Reverts the last composer edit (`Ctrl+Z`). Returns `true` if state changed.
+    pub fn undo(&mut self) -> bool {
+        let Some((prev_text, prev_cursor)) = self.undo_stack.pop() else {
+            return false;
+        };
+        if self.redo_stack.len() >= MAX_UNDO_SNAPSHOTS {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push((self.text.clone(), self.cursor));
+        self.text = prev_text;
+        self.cursor = prev_cursor.min(self.text.len());
+        self.history_idx = None;
+        true
+    }
+
+    /// Re-applies the last undone composer edit (`Ctrl+Y`). Returns `true` if state changed.
+    pub fn redo(&mut self) -> bool {
+        let Some((next_text, next_cursor)) = self.redo_stack.pop() else {
+            return false;
+        };
+        if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.text.clone(), self.cursor));
+        self.text = next_text;
+        self.cursor = next_cursor.min(self.text.len());
+        self.history_idx = None;
+        true
+    }
+
     pub fn insert_char(&mut self, ch: char) {
+        let should_checkpoint = ch == '\n'
+            || self.text.is_empty()
+            || self.undo_stack.last().is_none_or(|(prev, _)| {
+                self.text.len().abs_diff(prev.len()) >= 16
+            });
+        if should_checkpoint {
+            self.push_undo_snapshot();
+        }
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
         self.history_idx = None;
@@ -32,6 +89,9 @@ impl Composer {
             .map(crate::ui::format::sanitize_terminal_text)
             .collect::<Vec<_>>()
             .join("\n");
+        if !normalized.is_empty() {
+            self.push_undo_snapshot();
+        }
         self.text.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
         self.history_idx = None;
@@ -40,6 +100,13 @@ impl Composer {
     pub fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
+        }
+        if self
+            .undo_stack
+            .last()
+            .is_none_or(|(prev, _)| self.text.len().abs_diff(prev.len()) >= 12)
+        {
+            self.push_undo_snapshot();
         }
         let prev = prev_char_boundary(&self.text, self.cursor);
         self.text.drain(prev..self.cursor);
@@ -50,6 +117,13 @@ impl Composer {
     pub fn delete(&mut self) {
         if self.cursor >= self.text.len() {
             return;
+        }
+        if self
+            .undo_stack
+            .last()
+            .is_none_or(|(prev, _)| self.text.len().abs_diff(prev.len()) >= 12)
+        {
+            self.push_undo_snapshot();
         }
         let next = next_char_boundary(&self.text, self.cursor);
         self.text.drain(self.cursor..next);
@@ -156,6 +230,7 @@ impl Composer {
         if self.cursor >= self.text.len() {
             return;
         }
+        self.push_undo_snapshot();
         let after = &self.text[self.cursor..];
         let end = match after.find('\n') {
             Some(0) => self.cursor + 1,
@@ -166,10 +241,28 @@ impl Composer {
         self.history_idx = None;
     }
 
+    /// Kills from the start of the current line (or preceding newline if at column 0) to the cursor (`Ctrl+U`).
+    pub fn kill_to_start(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        self.push_undo_snapshot();
+        let before = &self.text[..self.cursor];
+        let start = match before.rfind('\n') {
+            Some(idx) if idx + 1 == self.cursor => idx,
+            Some(idx) => idx + 1,
+            None => 0,
+        };
+        self.text.drain(start..self.cursor);
+        self.cursor = start;
+        self.history_idx = None;
+    }
+
     pub fn delete_word_back(&mut self) {
         if self.cursor == 0 {
             return;
         }
+        self.push_undo_snapshot();
         let mut idx = self.cursor;
         while idx > 0 {
             let p = prev_char_boundary(&self.text, idx);
@@ -191,6 +284,9 @@ impl Composer {
     }
 
     pub fn clear(&mut self) {
+        if !self.text.is_empty() {
+            self.push_undo_snapshot();
+        }
         self.text.clear();
         self.cursor = 0;
         self.history_idx = None;
@@ -287,6 +383,84 @@ impl Composer {
         }
         rows.push(cur_row);
         (rows, cursor_pos.unwrap_or((0, 0)))
+    }
+
+    /// Computes `(start_byte, end_byte, soft_wrapped_next)` for each visual row at `width` columns,
+    /// along with `(cursor_row, cursor_col)` matching [`Self::wrapped_layout`].
+    fn wrapped_row_ranges(&self, width: usize) -> (Vec<(usize, usize, bool)>, (usize, usize)) {
+        let max_w = width.max(1);
+        let mut rows: Vec<(usize, usize, bool)> = Vec::new();
+        let mut row_start = 0usize;
+        let mut cur_w = 0usize;
+        let mut has_chars = false;
+        let mut cursor_pos: Option<(usize, usize)> = None;
+
+        for (byte_idx, ch) in self.text.char_indices() {
+            if byte_idx == self.cursor {
+                cursor_pos = Some((rows.len(), cur_w));
+            }
+            if ch == '\n' {
+                rows.push((row_start, byte_idx, false));
+                row_start = byte_idx + 1;
+                cur_w = 0;
+                has_chars = false;
+                continue;
+            }
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cur_w + cw > max_w && has_chars {
+                rows.push((row_start, byte_idx, true));
+                row_start = byte_idx;
+                cur_w = 0;
+                if byte_idx == self.cursor {
+                    cursor_pos = Some((rows.len(), 0));
+                }
+            }
+            cur_w += cw;
+            has_chars = true;
+        }
+        if cursor_pos.is_none() {
+            cursor_pos = Some((rows.len(), cur_w));
+        }
+        rows.push((row_start, self.text.len(), false));
+        (rows, cursor_pos.unwrap_or((0, 0)))
+    }
+
+    /// Moves cursor up one visually wrapped row at `width` columns, preserving visual column.
+    /// Returns `false` if already on the top visual row (so caller can jump into prompt history).
+    pub fn move_visual_up(&mut self, width: usize) -> bool {
+        if width == 0 {
+            return self.move_up();
+        }
+        let (rows, (cur_row, target_col)) = self.wrapped_row_ranges(width);
+        if cur_row == 0 {
+            return false;
+        }
+        let (prev_start, prev_end, soft_wrapped) = rows[cur_row - 1];
+        let mut pos = prev_start + byte_offset_for_col(&self.text[prev_start..prev_end], target_col);
+        if soft_wrapped && pos == prev_end && prev_start < prev_end {
+            pos = prev_char_boundary(&self.text, prev_end);
+        }
+        self.cursor = pos;
+        true
+    }
+
+    /// Moves cursor down one visually wrapped row at `width` columns, preserving visual column.
+    /// Returns `false` if already on the bottom visual row (so caller can navigate prompt history).
+    pub fn move_visual_down(&mut self, width: usize) -> bool {
+        if width == 0 {
+            return self.move_down();
+        }
+        let (rows, (cur_row, target_col)) = self.wrapped_row_ranges(width);
+        if cur_row + 1 >= rows.len() {
+            return false;
+        }
+        let (next_start, next_end, soft_wrapped) = rows[cur_row + 1];
+        let mut pos = next_start + byte_offset_for_col(&self.text[next_start..next_end], target_col);
+        if soft_wrapped && pos == next_end && next_start < next_end {
+            pos = prev_char_boundary(&self.text, next_end);
+        }
+        self.cursor = pos;
+        true
     }
 }
 

@@ -396,6 +396,146 @@ pub fn compute_approval_diff_preview(
     lines
 }
 
+/// Computes the full untruncated command, arguments, or unified diff for `[v]` on the approval bar.
+pub fn compute_approval_full_preview(
+    workspace_root: &std::path::Path,
+    name: &str,
+    arguments: &str,
+) -> (String, Vec<String>) {
+    const MAX_FULL_DIFF_LINES: usize = 800;
+    const MAX_PREVIEW_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    if name == "bash" {
+        let cmd = entropy::extract_bash_command(arguments);
+        let mut lines = Vec::new();
+        if let Ok(val) = serde_json::from_str::<Value>(arguments) {
+            if let Some(wd) = val["workdir"].as_str().filter(|s| !s.trim().is_empty()) {
+                lines.push(format!("# workdir: {wd}"));
+            }
+            if let Some(bg) = val["bg"].as_str().filter(|s| !s.trim().is_empty()) {
+                lines.push(format!("# bg: {bg}"));
+            }
+            if let Some(timeout) = val["timeout_ms"].as_u64() {
+                lines.push(format!("# timeout_ms: {timeout}"));
+            }
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+        }
+        if cmd.is_empty() {
+            lines.push(arguments.to_string());
+        } else {
+            lines.extend(cmd.lines().map(str::to_string));
+        }
+        return ("Approval preview: bash".into(), lines);
+    }
+    if (name == "edit" || name == "write")
+        && let Ok(val) = serde_json::from_str::<Value>(arguments)
+        && let Some(rel_path) = val["path"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let candidate = std::path::Path::new(rel_path);
+        let full = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            workspace_root.join(candidate)
+        };
+        if let Ok(ws_canon) = std::fs::canonicalize(workspace_root) {
+            let existing = if let Ok(target_canon) = std::fs::canonicalize(&full) {
+                if target_canon.starts_with(&ws_canon)
+                    && std::fs::metadata(&target_canon)
+                        .is_ok_and(|m| m.is_file() && m.len() <= MAX_PREVIEW_FILE_BYTES)
+                {
+                    Some(std::fs::read_to_string(&target_canon).unwrap_or_default())
+                } else {
+                    None
+                }
+            } else {
+                let mut ancestor = full.clone();
+                let mut ok = true;
+                while !ancestor.exists() {
+                    if ancestor
+                        .components()
+                        .next_back()
+                        .is_some_and(|c| matches!(c, std::path::Component::ParentDir))
+                        || !ancestor.pop()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && std::fs::canonicalize(&ancestor).is_ok_and(|c| c.starts_with(&ws_canon)) {
+                    Some(String::new())
+                } else {
+                    None
+                }
+            };
+            if let Some(existing) = existing {
+                let diff = if name == "write" {
+                    val["content"].as_str().map(|new_content| {
+                        let append = val.get("append").and_then(Value::as_bool).unwrap_or(false);
+                        let target_content = if append {
+                            format!("{existing}{new_content}")
+                        } else {
+                            new_content.to_string()
+                        };
+                        entropy::unified_diff(rel_path, &existing, &target_content, 3, MAX_FULL_DIFF_LINES)
+                    })
+                } else if let Some(edits_arr) = val.get("edits").and_then(Value::as_array) {
+                    let specs: Vec<entropy::EditSpec> = edits_arr
+                        .iter()
+                        .filter_map(|item| {
+                            Some(entropy::EditSpec {
+                                old_string: item["old_string"].as_str()?.to_string(),
+                                new_string: item["new_string"].as_str()?.to_string(),
+                                replace_all: item["replace_all"].as_bool().unwrap_or(false),
+                            })
+                        })
+                        .collect();
+                    if specs.is_empty() {
+                        None
+                    } else {
+                        Some(match entropy::apply_multi_edit(rel_path, &existing, &specs) {
+                            Ok(outcome) => outcome.diff,
+                            Err(_) => entropy::unified_diff(
+                                rel_path,
+                                &specs[0].old_string,
+                                &specs[0].new_string,
+                                3,
+                                MAX_FULL_DIFF_LINES,
+                            ),
+                        })
+                    }
+                } else if let (Some(old), Some(new)) =
+                    (val["old_string"].as_str(), val["new_string"].as_str())
+                {
+                    let replace_all = val["replace_all"].as_bool().unwrap_or(false);
+                    Some(match entropy::apply_edit(rel_path, &existing, old, new, replace_all) {
+                        Ok(outcome) => outcome.diff,
+                        Err(_) => entropy::unified_diff(rel_path, old, new, 3, MAX_FULL_DIFF_LINES),
+                    })
+                } else {
+                    None
+                };
+                if let Some(diff) = diff
+                    && !diff.trim().is_empty()
+                {
+                    return (
+                        format!("Approval diff: {name} {rel_path}"),
+                        diff.lines().map(str::to_string).collect(),
+                    );
+                }
+            }
+        }
+    }
+    let formatted = serde_json::from_str::<Value>(arguments)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| arguments.to_string());
+    (
+        format!("Approval arguments: {name}"),
+        formatted.lines().map(str::to_string).collect(),
+    )
+}
+
 /// One tool step executed inside a read-only sub-agent.
 #[derive(Debug, Clone)]
 pub struct SubagentStep {
@@ -758,6 +898,8 @@ pub struct AppState {
     pub scroll_from_bottom: usize,
     pub max_scroll: Cell<usize>,
     pub overlay_max_scroll: Cell<usize>,
+    pub overlay_scroll: usize,
+    pub composer_width: Cell<usize>,
     pub auto_follow: bool,
     pub tick: u64,
     pub should_quit: bool,
@@ -890,6 +1032,8 @@ impl AppState {
             scroll_from_bottom: 0,
             max_scroll: Cell::new(0),
             overlay_max_scroll: Cell::new(0),
+            overlay_scroll: 0,
+            composer_width: Cell::new(0),
             auto_follow: true,
             tick: 0,
             should_quit: false,
@@ -2181,14 +2325,29 @@ pub fn approval_label(policy: ApprovalPolicy) -> &'static str {
     }
 }
 
-pub fn truncate_inline(s: &str, max_chars: usize) -> String {
+pub fn truncate_inline(s: &str, max_cols: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
     let clean = crate::ui::format::sanitize_terminal_text(s);
     let single = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single.chars().count() <= max_chars {
-        single
-    } else {
-        let cut: String = single.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{cut}…")
+    if single.width() <= max_cols {
+        return single;
     }
+    if max_cols <= 1 {
+        return "…".into();
+    }
+    let budget = max_cols - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in single.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
 }
 

@@ -125,6 +125,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let queued_height = if state.queued_prompt.is_some() { 1 } else { 0 };
     let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
     let composer_inner_w = area.width.saturating_sub(2).max(1) as usize;
+    state.composer_width.set(composer_inner_w);
     let composer_layout = state.composer.wrapped_layout(composer_inner_w);
     let composer_lines = composer_layout.0.len().clamp(1, 6);
     let composer_height = (composer_lines as u16) + 2;
@@ -574,21 +575,32 @@ fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
     let summary = summarize_tool_args(&pending.name, &pending.arguments);
     let mut action_spans = vec![
         Span::styled("[y]", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
-        Span::raw(" Allow   "),
+        Span::raw(" Allow  "),
     ];
     if let Some(prefix) = pending.suggested_prefix() {
-        let label = format!(" Allow `{}` (session)   ", truncate_inline(&prefix, 20));
+        let short = truncate_inline(&prefix, 16);
         action_spans.push(Span::styled(
             "[p]",
             Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ));
-        action_spans.push(Span::raw(label));
+        action_spans.push(Span::raw(format!(" Session `{short}`  ")));
+        if pending.name == "bash" {
+            action_spans.push(Span::styled(
+                "[P]",
+                Style::default().fg(c_accent_alt()).add_modifier(Modifier::BOLD),
+            ));
+            action_spans.push(Span::raw(" Save  "));
+        }
     }
     action_spans.extend([
+        Span::styled("[v]", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
+        Span::raw(" Full  "),
         Span::styled("[a]", Style::default().fg(c_warn()).add_modifier(Modifier::BOLD)),
-        Span::raw(" Auto-all   "),
+        Span::raw(" Auto-all  "),
         Span::styled("[n]", Style::default().fg(c_err()).add_modifier(Modifier::BOLD)),
-        Span::raw(" Deny"),
+        Span::raw(" Deny  "),
+        Span::styled("[f]", Style::default().fg(c_muted()).add_modifier(Modifier::BOLD)),
+        Span::raw(" Feedback"),
     ]);
 
     let inner_w = area.width.saturating_sub(4) as usize;
