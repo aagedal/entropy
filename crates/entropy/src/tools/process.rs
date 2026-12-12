@@ -611,6 +611,7 @@ pub struct LocalShellRunner {
     cwd: PathBuf,
     shell_program: String,
     shell_label: String,
+    extra_stripped_env: Vec<String>,
 }
 
 impl LocalShellRunner {
@@ -654,7 +655,20 @@ impl LocalShellRunner {
             cwd: cwd.into(),
             shell_program,
             shell_label,
+            extra_stripped_env: Vec::new(),
         }
+    }
+
+    /// Configures additional environment variable names to strip from child shell processes
+    /// alongside [`crate::secrets::PROVIDER_SECRET_ENV_VARS`].
+    pub fn with_stripped_env(mut self, vars: impl IntoIterator<Item = String>) -> Self {
+        for var in vars {
+            let trimmed = var.trim();
+            if !trimmed.is_empty() && !self.extra_stripped_env.iter().any(|v| v == trimmed) {
+                self.extra_stripped_env.push(trimmed.to_string());
+            }
+        }
+        self
     }
 
     pub fn shell_label(&self) -> &str {
@@ -672,7 +686,10 @@ impl CommandRunner for LocalShellRunner {
     }
 
     fn for_worktree(&self, worktree_root: &Path) -> Option<Arc<dyn CommandRunner>> {
-        Some(Arc::new(LocalShellRunner::new(worktree_root)))
+        Some(Arc::new(
+            LocalShellRunner::new(worktree_root)
+                .with_stripped_env(self.extra_stripped_env.clone()),
+        ))
     }
 
     fn run(
@@ -711,6 +728,8 @@ impl CommandRunner for LocalShellRunner {
         cmd.current_dir(&self.cwd);
         // Strip terminal Program Resume Protocol token (OSC 7577) so child tools cannot forge it.
         cmd.env_remove("OSC7577_TOKEN");
+        // Strip harness/provider API keys so child commands do not accidentally inherit or leak them.
+        crate::secrets::strip_provider_env(&mut cmd, &self.extra_stripped_env);
         apply_noninteractive_env(&mut cmd);
         Ok(cmd)
     }
@@ -1409,6 +1428,7 @@ struct BgProcessState {
 struct BgEntry {
     state: Arc<Mutex<BgProcessState>>,
     kill_tx: watch::Sender<bool>,
+    exited_rx: watch::Receiver<bool>,
 }
 
 /// Manages background shell processes started via `bash(background: true)` across turns,
@@ -1487,6 +1507,7 @@ impl BackgroundProcessManager {
             exit_summary: None,
         }));
         let (kill_tx, mut kill_rx) = watch::channel(false);
+        let (exited_tx, exited_rx) = watch::channel(false);
 
         {
             self.entries.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -1494,6 +1515,7 @@ impl BackgroundProcessManager {
                 BgEntry {
                     state: state.clone(),
                     kill_tx,
+                    exited_rx,
                 },
             );
             self.order
@@ -1589,6 +1611,7 @@ impl BackgroundProcessManager {
                     g.exit_summary = Some(summary);
                 }
             }
+            let _ = exited_tx.send(true);
         });
 
         (id, pid, state)
@@ -1608,12 +1631,13 @@ impl BackgroundProcessManager {
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
 
-        let mut child = tokio::process::Command::from(std_cmd)
+        let mut tokio_cmd = tokio::process::Command::from(std_cmd);
+        tokio_cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let mut child = spawn_tokio_command(&mut tokio_cmd)
             .map_err(|e| format!("couldn't start background command: {e}"))?;
 
         let stdout = child.stdout.take().expect("piped");
@@ -1726,40 +1750,27 @@ impl BackgroundProcessManager {
         timeout: Duration,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<String, String> {
-        let state = {
+        let mut exited_rx = {
             let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .get(id)
-                .map(|e| e.state.clone())
+                .map(|e| e.exited_rx.clone())
                 .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?
         };
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .exit_summary
-                .is_some()
-            {
-                break;
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let step = (deadline - now).min(Duration::from_millis(120));
+        if !*exited_rx.borrow() {
             tokio::select! {
-                _ = tokio::time::sleep(step) => {}
-                _ = wait_cancelled(&mut cancel) => break,
+                _ = exited_rx.wait_for(|&done| done) => {}
+                _ = tokio::time::sleep(timeout) => {}
+                _ = wait_cancelled(&mut cancel) => {}
             }
         }
         self.output(id)
     }
 
     /// Terminates background process `id` (sending `SIGTERM` briefly before `SIGKILL` on Unix) and
-    /// returns its trailing compacted output.
+    /// awaits process reap before returning its trailing compacted output.
     pub async fn stop(&self, id: &str) -> Result<String, String> {
-        let (state, kill_tx, pid) = {
+        let (state, kill_tx, mut exited_rx, pid) = {
             let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard
                 .get(id)
@@ -1769,24 +1780,22 @@ impl BackgroundProcessManager {
             #[cfg(unix)]
             terminate_process_group(pid);
             drop(st);
-            (entry.state.clone(), entry.kill_tx.clone(), pid)
+            (
+                entry.state.clone(),
+                entry.kill_tx.clone(),
+                entry.exited_rx.clone(),
+                pid,
+            )
         };
 
         // Give the process group a short grace window to handle SIGTERM cleanly before SIGKILL.
         #[cfg(unix)]
-        if pid.is_some() {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
-            while tokio::time::Instant::now() < deadline {
-                if state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .exit_summary
-                    .is_some()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
+        if pid.is_some() && !*exited_rx.borrow() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                exited_rx.wait_for(|&done| done),
+            )
+            .await;
         }
 
         {
@@ -1806,7 +1815,15 @@ impl BackgroundProcessManager {
         }
         let _ = pid;
         let _ = kill_tx.send(true);
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Wait for the drain task to observe the OS reap (bounded so an unkillable kernel D-state
+        // process never hangs teardown indefinitely).
+        if !*exited_rx.borrow() {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                exited_rx.wait_for(|&done| done),
+            )
+            .await;
+        }
 
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         if g.exit_summary.is_none() {
@@ -2017,6 +2034,27 @@ impl HeadTailBuffer {
     }
 }
 
+/// Serializes child process spawns across the process on Unix so concurrent `Command::spawn`
+/// calls (parallel tools, MCP/LSP servers, `git`, hooks) cannot race on `pipe()` + `O_CLOEXEC`
+/// (especially on macOS) and leak pipe write-ends into unrelated grandchildren.
+pub(crate) fn spawn_tokio_command(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    #[cfg(unix)]
+    {
+        static SPAWN_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = SPAWN_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cmd.spawn()
+    }
+    #[cfg(not(unix))]
+    {
+        cmd.spawn()
+    }
+}
+
 /// Like [`run_process`], additionally streaming decoded stdout/stderr chunks to `on_output` live.
 pub async fn run_process_streaming(
     mut std_command: std::process::Command,
@@ -2031,12 +2069,13 @@ pub async fn run_process_streaming(
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut std_command, 0);
 
-    let mut child = tokio::process::Command::from(std_command)
+    let mut tokio_cmd = tokio::process::Command::from(std_command);
+    tokio_cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    let mut child = spawn_tokio_command(&mut tokio_cmd)
         .map_err(|e| format!("couldn't start the shell: {e}"))?;
 
     let mut stdout = child.stdout.take().expect("piped");
@@ -2129,12 +2168,13 @@ async fn run_process_or_background(
     std::os::unix::process::CommandExt::process_group(&mut std_command, 0);
 
     let started_at = Instant::now();
-    let mut child = tokio::process::Command::from(std_command)
+    let mut tokio_cmd = tokio::process::Command::from(std_command);
+    tokio_cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    let mut child = spawn_tokio_command(&mut tokio_cmd)
         .map_err(|e| format!("couldn't start the shell: {e}"))?;
 
     let mut stdout = child.stdout.take().expect("piped");

@@ -502,6 +502,8 @@ pub struct Workspace {
     idle_background_timeout: Option<Duration>,
     /// Minimum interior similarity required for `edit`'s `BlockAnchor` fuzzy fallback.
     block_anchor_threshold: f32,
+    /// Additional custom secret environment variable names to mask in tool outputs.
+    secret_env_vars: Vec<String>,
     edits: bool,
     /// Lazily cached tool schemas so every tool call can reuse parameter schemas without
     /// rebuilding the full OpenAI tool definitions JSON array.
@@ -547,6 +549,7 @@ impl Workspace {
             background_processes: Arc::new(BackgroundProcessManager::new()),
             idle_background_timeout: Some(Duration::from_secs(DEFAULT_IDLE_BACKGROUND_SECS)),
             block_anchor_threshold: edit::DEFAULT_BLOCK_ANCHOR_THRESHOLD,
+            secret_env_vars: Vec::new(),
             edits,
             cached_defs: OnceLock::new(),
         })
@@ -557,6 +560,23 @@ impl Workspace {
     pub fn with_block_anchor_threshold(mut self, threshold: f32) -> Self {
         self.block_anchor_threshold = threshold.clamp(0.5, 0.99);
         self
+    }
+
+    /// Registers additional secret environment variable names (beyond
+    /// [`crate::secrets::PROVIDER_SECRET_ENV_VARS`]) whose host values should be masked in
+    /// tool outputs.
+    pub fn with_secret_env_vars(mut self, vars: impl IntoIterator<Item = String>) -> Self {
+        for var in vars {
+            let trimmed = var.trim();
+            if !trimmed.is_empty() && !self.secret_env_vars.iter().any(|v| v == trimmed) {
+                self.secret_env_vars.push(trimmed.to_string());
+            }
+        }
+        self
+    }
+
+    pub fn secret_env_vars(&self) -> &[String] {
+        &self.secret_env_vars
     }
 
     /// Configures the session read-deduplication window on this workspace's [`FileReadTracker`].

@@ -123,6 +123,7 @@ pub struct SandboxedShellRunner {
     cwd: PathBuf,
     mode: SandboxMode,
     extra_writable_paths: Vec<PathBuf>,
+    extra_stripped_env: Vec<String>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     session_temp_dir: PathBuf,
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
@@ -207,6 +208,7 @@ impl SandboxedShellRunner {
             cwd,
             mode,
             extra_writable_paths: Vec::new(),
+            extra_stripped_env: Vec::new(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             session_temp_dir,
             shell_program,
@@ -270,6 +272,17 @@ impl SandboxedShellRunner {
             let canon = std::fs::canonicalize(&raw).unwrap_or(raw);
             if !is_sensitive_path(&canon, home.as_deref()) && !self.extra_writable_paths.contains(&canon) {
                 self.extra_writable_paths.push(canon);
+            }
+        }
+        self
+    }
+
+    /// Configures additional custom environment variable names to strip from sandboxed children.
+    pub fn with_stripped_env(mut self, vars: impl IntoIterator<Item = String>) -> Self {
+        for var in vars {
+            let trimmed = var.trim();
+            if !trimmed.is_empty() && !self.extra_stripped_env.iter().any(|v| v == trimmed) {
+                self.extra_stripped_env.push(trimmed.to_string());
             }
         }
         self
@@ -359,7 +372,8 @@ impl CommandRunner for SandboxedShellRunner {
     fn for_worktree(&self, worktree_root: &Path) -> Option<std::sync::Arc<dyn CommandRunner>> {
         Some(std::sync::Arc::new(
             SandboxedShellRunner::new(worktree_root, self.mode)
-                .with_extra_writable_paths(self.extra_writable_paths.clone()),
+                .with_extra_writable_paths(self.extra_writable_paths.clone())
+                .with_stripped_env(self.extra_stripped_env.clone()),
         ))
     }
 
@@ -415,7 +429,7 @@ impl CommandRunner for SandboxedShellRunner {
             c.args(["-p", &profile, &self.shell_program, "-c", command]);
             c.current_dir(&self.cwd);
             c.env("TMPDIR", &tmpdir);
-            scrub_sandbox_ipc_env(&mut c);
+            scrub_sandbox_ipc_env(&mut c, &self.extra_stripped_env);
             crate::tools::apply_noninteractive_env(&mut c);
             Ok(c)
         }
@@ -439,7 +453,7 @@ impl CommandRunner for SandboxedShellRunner {
                     let mut c = std::process::Command::new(bwrap_bin);
                     c.args(args);
                     c.env("TMPDIR", &tmpdir);
-                    scrub_sandbox_ipc_env(&mut c);
+                    scrub_sandbox_ipc_env(&mut c, &self.extra_stripped_env);
                     crate::tools::apply_noninteractive_env(&mut c);
                     Ok(c)
                 }
@@ -462,7 +476,7 @@ impl CommandRunner for SandboxedShellRunner {
                     c.args(["-c", command]);
                     c.current_dir(&self.cwd);
                     c.env("TMPDIR", &tmpdir);
-                    scrub_sandbox_ipc_env(&mut c);
+                    scrub_sandbox_ipc_env(&mut c, &self.extra_stripped_env);
                     crate::tools::apply_noninteractive_env(&mut c);
                     use std::os::unix::process::CommandExt as _;
                     // SAFETY: `apply_in_child` only executes async-signal-safe raw syscalls
@@ -620,7 +634,7 @@ fn is_sensitive_sandbox_env_var(key: &str) -> bool {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn scrub_sandbox_ipc_env(cmd: &mut std::process::Command) {
+fn scrub_sandbox_ipc_env(cmd: &mut std::process::Command, extra_stripped_env: &[String]) {
     for var in [
         "SSH_AUTH_SOCK",
         "DOCKER_HOST",
@@ -631,6 +645,7 @@ fn scrub_sandbox_ipc_env(cmd: &mut std::process::Command) {
     ] {
         cmd.env_remove(var);
     }
+    crate::secrets::strip_provider_env(cmd, extra_stripped_env);
     for (k, _) in std::env::vars_os() {
         if let Some(name) = k.to_str()
             && is_sensitive_sandbox_env_var(name)
@@ -2109,7 +2124,7 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let mut cmd = std::process::Command::new("/bin/sh");
-            scrub_sandbox_ipc_env(&mut cmd);
+            scrub_sandbox_ipc_env(&mut cmd, &[]);
             let removed: Vec<&std::ffi::OsStr> = cmd
                 .get_envs()
                 .filter_map(|(k, v)| v.is_none().then_some(k))

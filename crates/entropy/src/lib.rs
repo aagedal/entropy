@@ -30,6 +30,7 @@ pub mod models;
 pub mod profile;
 pub mod prompt;
 pub mod sandbox;
+pub mod secrets;
 pub mod skills;
 pub mod subagent;
 pub mod tools;
@@ -115,6 +116,10 @@ pub use prompt::{
 pub use sandbox::{
     LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
     build_linux_landlock_policy, expand_sandbox_path,
+};
+pub use secrets::{
+    MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker,
+    collect_config_secret_env_vars, strip_provider_env,
 };
 pub use skills::{Skill, SkillScope, format_skill_index};
 pub use subagent::{

@@ -274,12 +274,20 @@ impl ApprovalRules {
         if chains.len() > 6 {
             return false;
         }
-        chains.iter().all(|chain_part| {
+        chains.iter().enumerate().all(|(chain_idx, chain_part)| {
             let Some(segments) = split_safe_unix_pipeline(chain_part) else {
                 return false;
             };
             if segments.len() > 6 {
                 return false;
+            }
+            if chain_idx == 0
+                && chains.len() >= 2
+                && segments.len() == 1
+                && self.default_allow_safe
+                && is_safe_relative_cd_segment(chain_part)
+            {
+                return true;
             }
             segments.iter().enumerate().all(|(idx, seg)| {
                 self.is_simple_command_allowed(seg, policy, session_prefixes)
@@ -287,6 +295,31 @@ impl ApprovalRules {
             })
         })
     }
+}
+
+/// Returns `true` when `seg` is a plain leading `cd <relative-subpath>` command staying strictly
+/// inside the current workspace directory (no absolute path, `..`, `~`, `-`, flags, or globs).
+fn is_safe_relative_cd_segment(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() || has_shell_metacharacters_for_platform(trimmed, false) {
+        return false;
+    }
+    let tokens = shell_split_unquote(trimmed);
+    if tokens.len() != 2 || tokens[0] != "cd" {
+        return false;
+    }
+    let target = tokens[1].as_str();
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.starts_with('~')
+        || target.starts_with('-')
+        || target
+            .bytes()
+            .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'\\' | b'\0' | b'\n' | b'\r'))
+    {
+        return false;
+    }
+    target.split('/').all(|comp| comp != "..")
 }
 
 /// Returns `true` when `seg` is a purely stdin-only downstream pipeline filter (`head -n 20`,
@@ -3919,5 +3952,50 @@ mod tests {
             ),
             ApprovalDecision::Ask
         );
+
+        // Leading relative `cd <subpath> && <safe>` auto-allows without prompting, while escapes
+        // (`..`, absolute, `~`, `-`, globs, bare `cd`, non-leading `cd`) stay gated.
+        for safe_cd in [
+            "cd crates/entropy && git status",
+            "cd ./benchmarks && git diff --stat 2>&1 | head -n 10",
+            "cd . && git log --oneline -n 5",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(safe_cd), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected `{safe_cd}` to auto-allow"
+            );
+        }
+        assert_eq!(
+            trusted.evaluate(
+                "bash",
+                &bash_args("cd crates/entropy && cargo test --lib 2>&1 | tail -n 20"),
+                ApprovalPolicy::Commands,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Allow
+        );
+        for unsafe_cd in [
+            "cd .. && git status",
+            "cd crates/../.. && git status",
+            "cd /etc && ls",
+            "cd ~ && ls",
+            "cd - && git status",
+            "cd && ls",
+            "cd -P crates && git status",
+            "cd crates* && git status",
+            "cd crates/entropy",
+            "git status && cd crates/entropy",
+            "cd crates/entropy && rm -rf target",
+        ] {
+            assert_ne!(
+                rules.evaluate("bash", &bash_args(unsafe_cd), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected `{unsafe_cd}` NOT to auto-allow"
+            );
+        }
     }
 }

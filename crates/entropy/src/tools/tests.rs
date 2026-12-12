@@ -2793,3 +2793,61 @@ async fn bash_checkpoint_works_in_monorepo_subdir_and_restores_preexisting_untra
 
     std::fs::remove_dir_all(root).ok();
 }
+
+#[test]
+fn local_shell_runner_strips_provider_keys_and_workspace_defs_are_byte_stable() {
+    let (root, ws1) = workspace("strip-env-stable");
+    let (_, ws2) = workspace("strip-env-stable");
+    let d1 = serde_json::to_string(&ws1.definitions()).unwrap();
+    let d2 = serde_json::to_string(&ws2.definitions()).unwrap();
+    assert_eq!(d1, d2, "workspace tool definitions must serialize byte-identically");
+
+    let runner = LocalShellRunner::new(root.join("app"))
+        .with_stripped_env(["CUSTOM_PROFILE_KEY".to_string()]);
+    let cmd = runner.build_command("echo ok").unwrap();
+    let removed: Vec<String> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
+        .collect();
+    assert!(removed.iter().any(|k| k == "ANTHROPIC_API_KEY"));
+    assert!(removed.iter().any(|k| k == "OPENAI_API_KEY"));
+    assert!(removed.iter().any(|k| k == "OPENROUTER_API_KEY"));
+    assert!(removed.iter().any(|k| k == "CUSTOM_PROFILE_KEY"));
+    // Non-provider dev vars must not be stripped by unsandboxed LocalShellRunner.
+    assert!(!removed.iter().any(|k| k == "GH_TOKEN"));
+    assert!(!removed.iter().any(|k| k == "AWS_ACCESS_KEY_ID"));
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn background_process_wait_and_stop_reap_cleanly() {
+    let (root, _ws) = workspace("bg-reap");
+    let runner = LocalShellRunner::new(root.join("app"));
+    let mgr = BackgroundProcessManager::new();
+
+    #[cfg(unix)]
+    let quick_cmd = "echo hello-bg";
+    #[cfg(windows)]
+    let quick_cmd = "echo hello-bg";
+
+    let started = mgr.start(&runner, quick_cmd).await.unwrap();
+    assert!(started.contains("bg_1"), "{started}");
+    let waited = mgr
+        .wait("bg_1", Duration::from_secs(5), watch::channel(false).1)
+        .await
+        .unwrap();
+    assert!(waited.contains("exited (exit code 0)"), "{waited}");
+
+    #[cfg(unix)]
+    {
+        let long_started = mgr.start(&runner, "sleep 30").await.unwrap();
+        assert!(long_started.contains("bg_2"), "{long_started}");
+        let stopped = mgr.stop("bg_2").await.unwrap();
+        assert!(stopped.contains("Stopped `bg_2`"), "{stopped}");
+        let list = mgr.list();
+        assert!(list.contains("bg_2 [exited:"), "{list}");
+    }
+
+    std::fs::remove_dir_all(root).ok();
+}

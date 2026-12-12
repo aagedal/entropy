@@ -3772,4 +3772,69 @@ pub const ETA_VALUE: usize = 7007;
         assert_eq!(strip_read_gutter("34: pub fn foo() {}"), "pub fn foo() {}");
         assert_eq!(strip_read_gutter("  34 | pub fn foo() {}"), "pub fn foo() {}");
     }
+
+    #[test]
+    fn kv_cache_prefix_is_byte_stable_across_metadata_and_appended_turns() {
+        let mut chat = Chat::new("proj");
+        chat.messages.push(json!({"role": "user", "content": "Inspect lib.rs"}));
+        chat.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"src/lib.rs"}"#}}]
+        }));
+        chat.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "pub fn alpha() {}",
+            "entropy_display": "UI-only diff"
+        }));
+        chat.messages.push(json!({"role": "assistant", "content": "Read alpha."}));
+        chat.set_compaction_with_files(
+            2,
+            "Earlier summary.".into(),
+            vec!["src/lib.rs".into()],
+            vec![],
+        );
+
+        let budget = ContextBudget::for_window(65_536);
+        let snap1: Vec<String> = active_messages(&chat)
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap())
+            .collect();
+
+        // Mutating non-wire metadata and live tasks must leave the post-compaction prefix
+        // byte-for-byte identical.
+        chat.updated += 9_999;
+        chat.title = "Renamed session".into();
+        chat.session_cost_usd += 1.25;
+        chat.session_prompt_tokens += 50_000;
+        chat.tasks.push(crate::chat::TaskItem {
+            id: "t1".into(),
+            title: "Verify cache stability".into(),
+            status: crate::chat::TaskStatus::InProgress,
+        });
+        let snap2: Vec<String> = active_messages(&chat)
+            .iter()
+            .map(|m| serde_json::to_string(m).unwrap())
+            .collect();
+        assert_eq!(snap1, snap2, "non-wire metadata/task mutations must not alter projected wire bytes");
+
+        // Appending a new turn below the pruning threshold must preserve every earlier prefix
+        // message byte-for-byte (append-only prefix invariant).
+        chat.messages.push(json!({"role": "user", "content": "Next step"}));
+        let mut msgs = active_messages(&chat);
+        let sys = json!({"role": "system", "content": "base"});
+        let _ = apply_pruning_epoch(&sys, &mut msgs, &[], &budget, &mut chat.prune_state);
+        let snap3: Vec<String> = msgs
+            .iter()
+            .take(snap1.len())
+            .map(|m| serde_json::to_string(m).unwrap())
+            .collect();
+        assert_eq!(snap1, snap3, "appending a turn must keep prior wire prefix byte-identical");
+
+        // Built-in tool schemas must serialize byte-identically across invocations.
+        let t1 = serde_json::to_string(&crate::engine::tasks_tool_definition()).unwrap();
+        let t2 = serde_json::to_string(&crate::engine::tasks_tool_definition()).unwrap();
+        assert_eq!(t1, t2);
+    }
 }

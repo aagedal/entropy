@@ -757,6 +757,15 @@ pub async fn run_subagent_loop_with_capabilities(
             workspace = workspace.with_lsp(lsp_mgr);
         }
         let main_ws_root = folders.first().map(|f| f.path.as_path());
+        let direct_keys: Vec<(&str, &str)> = if endpoint.api_key.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![("ENDPOINT_API_KEY", endpoint.api_key.as_str())]
+        };
+        let secret_masker = crate::secrets::SecretMasker::from_provider_env(
+            workspace.secret_env_vars(),
+            &direct_keys,
+        );
         if let Some(root) = main_ws_root {
             for name in ["AGENTS.md", "CLAUDE.md"] {
                 let p = root.join(name);
@@ -1428,17 +1437,25 @@ pub async fn run_subagent_loop_with_capabilities(
                     );
                     crate::attachments::append_tool_result_note(&mut tool_out, &note);
                 }
+                let mut tool_msg = crate::attachments::build_tool_message(&sub_call.id, &tool_out);
+                secret_masker.mask_tool_message(&mut tool_msg);
                 if let Some(obs) = observer {
-                    let display_out = crate::attachments::redact_tool_image_for_display(&tool_out);
+                    let display_out = if let Some(s) = tool_msg["content"].as_str() {
+                        std::borrow::Cow::Borrowed(s)
+                    } else {
+                        let masked = secret_masker.mask(&tool_out);
+                        std::borrow::Cow::Owned(
+                            crate::attachments::redact_tool_image_for_display(&masked).to_owned(),
+                        )
+                    };
                     obs.on_event(SubagentEvent::StepFinished {
                         id: req.id.clone(),
                         step_id: sub_call.id.clone(),
                         failed,
                         preview: display_out.chars().take(600).collect(),
-                        full_output: display_out.to_string(),
+                        full_output: display_out.into_owned(),
                     });
                 }
-                let tool_msg = crate::attachments::build_tool_message(&sub_call.id, &tool_out);
                 messages.push(tool_msg.clone());
                 save_child_message(
                     persistence,
@@ -1731,19 +1748,28 @@ fn record_cancelled_tool_batch(
             );
             (receipt, true)
         };
+        let mut tool_msg = crate::attachments::build_tool_message(&sub_call.id, &tool_out);
+        let fallback_masker = crate::secrets::SecretMasker::from_provider_env(&[], &[]);
+        fallback_masker.mask_tool_message(&mut tool_msg);
         if steps_started
             && let Some(obs) = observer
         {
-            let display_out = crate::attachments::redact_tool_image_for_display(&tool_out);
+            let display_out = if let Some(s) = tool_msg["content"].as_str() {
+                std::borrow::Cow::Borrowed(s)
+            } else {
+                let masked = fallback_masker.mask(&tool_out);
+                std::borrow::Cow::Owned(
+                    crate::attachments::redact_tool_image_for_display(&masked).to_owned(),
+                )
+            };
             obs.on_event(SubagentEvent::StepFinished {
                 id: req_id.to_string(),
                 step_id: sub_call.id.clone(),
                 failed,
                 preview: display_out.chars().take(600).collect(),
-                full_output: display_out.to_string(),
+                full_output: display_out.into_owned(),
             });
         }
-        let tool_msg = crate::attachments::build_tool_message(&sub_call.id, &tool_out);
         if let Some(chat) = child_chat.as_mut() {
             chat.messages.push(tool_msg);
         }
