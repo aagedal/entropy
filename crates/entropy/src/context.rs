@@ -1829,25 +1829,51 @@ pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>,
         };
         for call in calls {
             let name = call["function"]["name"].as_str().unwrap_or("");
-            if !matches!(name, "read" | "edit" | "write") {
-                continue;
-            }
             let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
-            let Ok(parsed) = serde_json::from_str::<Value>(raw_args) else {
+            let parsed = serde_json::from_str::<Value>(raw_args).ok().or_else(|| {
+                let repaired = crate::wire::repair_tool_arguments(raw_args);
+                serde_json::from_str::<Value>(&repaired).ok()
+            });
+            let Some(parsed) = parsed else {
                 continue;
             };
-            let Some(path) = parsed
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if name == "read" {
-                read_set.insert(path.to_string());
-            } else {
-                modified_set.insert(path.to_string());
+            match name {
+                "read" | "edit" | "write" => {
+                    let Some(path) = parsed
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if name == "read" {
+                        read_set.insert(path.to_string());
+                    } else {
+                        modified_set.insert(path.to_string());
+                    }
+                }
+                "lsp" if crate::lsp::is_lsp_mutating_args(raw_args) => {
+                    if let Some(path) = parsed
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        modified_set.insert(path.to_string());
+                    }
+                }
+                "subagent" => {
+                    if let Some(patch) = parsed
+                        .get("apply_patch")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        modified_set.insert(format!("patch:{patch}"));
+                    }
+                }
+                _ => {}
             }
         }
     }

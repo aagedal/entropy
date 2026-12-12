@@ -649,6 +649,7 @@ pub async fn run_subagent_loop_with_capabilities(
         .filter(|p| p.is_file());
     let mut worktree: Option<EphemeralWorktree> = None;
     let outcome: anyhow::Result<SubagentOutcome> = async {
+        let mut resume_patch_warning: Option<String> = None;
         let (mut workspace, mut system_text) = match req.mode {
             SubagentMode::ReadOnly => {
                 let ws = Workspace::new(folders, None, false)?;
@@ -713,6 +714,10 @@ pub async fn run_subagent_loop_with_capabilities(
                         error = %err,
                         "failed to re-apply prior worktree patch on subagent resume"
                     );
+                    resume_patch_warning = Some(format!(
+                        "[Worktree resume warning: failed to re-apply prior patch `{}` ({err}). Your worktree is currently at clean HEAD without those earlier edits — inspect disk state before continuing.]",
+                        patch_file.display()
+                    ));
                 }
                 // Delegate worktree runner construction to `caps.runner.for_worktree(...)` so
                 // external VM sandboxes and host-controlled terminal runners (e.g. ACP) fail
@@ -795,6 +800,16 @@ pub async fn run_subagent_loop_with_capabilities(
         } else {
             prior_messages
         };
+        if let Some(warn) = resume_patch_warning {
+            if let Some(last) = messages.last_mut()
+                && last["role"].as_str() == Some("user")
+                && let Some(prev) = last["content"].as_str().map(str::to_string)
+            {
+                last["content"] = json!(format!("{warn}\n\n{prev}"));
+            } else {
+                messages.push(json!({ "role": "user", "content": warn }));
+            }
+        }
         let mut stop_reason = BudgetStopReason::StepLimit;
         let mut soft_nudged = false;
         let mut truncation_retried = false;

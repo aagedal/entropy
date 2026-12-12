@@ -178,7 +178,7 @@ pub fn tasks_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": "tasks",
-            "description": "Track a multi-step checklist (survives compaction). Pass `items` to replace, `update` to patch by id, `clear: true` to clear, or omit to view.",
+            "description": "Track a multi-step checklist (survives compaction). Pass `items` to replace, `update` to patch by id, `remove` to delete ids, `clear: true` to clear, or omit to view.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -204,6 +204,10 @@ pub fn tasks_tool_definition() -> Value {
                                 "status": { "type": "string", "enum": ["pending", "in_progress", "done", "blocked"] }
                             }
                         }
+                    },
+                    "remove": {
+                        "type": "array",
+                        "items": { "type": "string" }
                     },
                     "clear": { "type": "boolean" }
                 }
@@ -237,7 +241,29 @@ pub(crate) fn run_tasks_tool(
         return "Cleared task list.".into();
     }
 
+    if let Some(removes) = parsed.get("remove").and_then(Value::as_array) {
+        let remove_ids: std::collections::HashSet<String> = removes
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        chat.tasks.retain(|t| !remove_ids.contains(&t.id));
+        if parsed.get("update").is_none() && parsed.get("items").is_none() {
+            sink.emit(HarnessEvent::Tasks {
+                chat: chat.id.clone(),
+                tasks: chat.tasks.clone(),
+            });
+            return crate::chat::format_task_list(&chat.tasks);
+        }
+    }
+
     if let Some(updates) = parsed.get("update").and_then(Value::as_array) {
+        let mut unknown_ids = Vec::new();
         for upd in updates {
             let id_opt = upd
                 .get("id")
@@ -280,6 +306,8 @@ pub(crate) fn run_tasks_tool(
                         title,
                         status: status_opt.unwrap_or(crate::chat::TaskStatus::Pending),
                     });
+                } else {
+                    unknown_ids.push(id);
                 }
             } else if let Some(title) = title_opt
                 && chat.tasks.len() < MAX_TASKS
@@ -296,7 +324,14 @@ pub(crate) fn run_tasks_tool(
             chat: chat.id.clone(),
             tasks: chat.tasks.clone(),
         });
-        return crate::chat::format_task_list(&chat.tasks);
+        let mut out = crate::chat::format_task_list(&chat.tasks);
+        if !unknown_ids.is_empty() {
+            out.push_str(&format!(
+                "\n(Note: ignored unknown task id(s) without `title`: {})",
+                unknown_ids.join(", ")
+            ));
+        }
+        return out;
     }
 
     let Some(items_val) = parsed.get("items") else {
@@ -638,14 +673,30 @@ pub struct DoomLoopGuard {
     bash_error_streak: usize,
     last_consec_error: Option<(String, String)>,
     consec_error_streak: usize,
+    total_nudges: usize,
 }
 
 impl DoomLoopGuard {
     pub const THRESHOLD: usize = 3;
+    /// Maximum nudges in a single turn before pausing cleanly so the user can steer.
+    pub const CIRCUIT_BREAKER_NUDGES: usize = 5;
     const CYCLE_WINDOW: usize = 12;
+
+    /// Total number of doom-loop nudges emitted so far in this turn.
+    pub fn total_nudges(&self) -> usize {
+        self.total_nudges
+    }
 
     /// Records a completed tool call and returns a short nudge string if a doom loop triggered.
     pub fn record(&mut self, tool: &str, raw_args: &str, result: &str) -> Option<String> {
+        let nudge = self.record_inner(tool, raw_args, result);
+        if nudge.is_some() {
+            self.total_nudges = self.total_nudges.saturating_add(1);
+        }
+        nudge
+    }
+
+    fn record_inner(&mut self, tool: &str, raw_args: &str, result: &str) -> Option<String> {
         let canonical_args = canonicalize_args(raw_args);
         let sig = (tool.to_string(), canonical_args);
         if self.last_signature.as_ref() == Some(&sig) {
@@ -794,7 +845,10 @@ fn canonicalize_args(raw: &str) -> String {
 }
 
 fn extract_normalized_path(raw_args: &str) -> Option<String> {
-    let parsed = serde_json::from_str::<Value>(raw_args).ok()?;
+    let parsed = serde_json::from_str::<Value>(raw_args).ok().or_else(|| {
+        let repaired = crate::wire::repair_tool_arguments(raw_args);
+        serde_json::from_str::<Value>(&repaired).ok()
+    })?;
     let raw = parsed.get("path").and_then(Value::as_str)?.trim();
     if raw.is_empty() {
         return None;

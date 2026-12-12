@@ -43,7 +43,8 @@ fn extract_subagent_apply_patch_path(raw_args: &str) -> Option<String> {
 /// making it safe to execute concurrently alongside other read-only calls in the same batch.
 fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
     if cfg.hooks.as_ref().is_some_and(|h| {
-        h.has_event(HookEvent::PreTool) || h.has_event(HookEvent::PostTool)
+        h.has_event_for_tool(HookEvent::PreTool, &call.name)
+            || h.has_event_for_tool(HookEvent::PostTool, &call.name)
     }) {
         return false;
     }
@@ -73,7 +74,8 @@ fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
 /// `worktree`) and the sub-agent handler allows concurrent execution.
 fn is_parallel_isolated_subagent_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
     if cfg.hooks.as_ref().is_some_and(|h| {
-        h.has_event(HookEvent::PreTool) || h.has_event(HookEvent::PostTool)
+        h.has_event_for_tool(HookEvent::PreTool, &call.name)
+            || h.has_event_for_tool(HookEvent::PostTool, &call.name)
     }) {
         return false;
     }
@@ -1990,7 +1992,8 @@ pub async fn run_turn(
         }
 
         // Persist any mid-batch steering messages immediately after the tool results.
-        if !pending_steers.is_empty() && wire == crate::WireProtocol::OpenAiCompletions {
+        let had_steers = !pending_steers.is_empty();
+        if had_steers && wire == crate::WireProtocol::OpenAiCompletions {
             last_reported_prompt_tokens = None;
         }
         for steer_msg in pending_steers {
@@ -2006,6 +2009,33 @@ pub async fn run_turn(
             tool_ms = batch_ms,
             "completed tool batch"
         );
+        // Circuit-breaker: if the model ignored repeated doom-loop nudges with no user steering,
+        // pause cleanly so the user can redirect instead of burning all remaining steps.
+        if !had_steers
+            && !*stopped.borrow()
+            && doom_guard.total_nudges() >= DoomLoopGuard::CIRCUIT_BREAKER_NUDGES
+        {
+            let notice = format!(
+                "Paused turn after {} repeated doom-loop detections — reply with guidance to continue.",
+                doom_guard.total_nudges()
+            );
+            sink.emit(HarnessEvent::Notice {
+                chat: chat.id.clone(),
+                text: notice.clone(),
+            });
+            append_and_save(
+                sessions,
+                sink.as_ref(),
+                &cfg.store,
+                chat,
+                json!({
+                    "role": "assistant",
+                    "content": format!("Stopped automatically after repeated tool-call loops ({} nudges). Please provide guidance or clarify the next step.", doom_guard.total_nudges())
+                }),
+            )?;
+            metrics_guard.emit_now(true);
+            return Ok(());
+        }
     }
 
     // If the user stopped the agent during the final allowed step's tool batch, exit cleanly
