@@ -467,8 +467,14 @@ fn repair_unclosed_delimiters(s: &str) -> Option<String> {
     if in_string || stack.is_empty() || stack.len() > MAX_UNCLOSED_DELIMITERS {
         return None;
     }
+    let trimmed_no_ws = trimmed.trim_end();
+    // Do NOT synthesize closers after a dangling comma inside an open array (e.g. a truncated
+    // multi-hunk `edit(edits=[{...},`), which would silently apply an incomplete edit list.
+    if trimmed_no_ws.ends_with(',') && stack.contains(&']') {
+        return None;
+    }
     // Strip a dangling trailing comma before appending closing delimiters (e.g. `{"path":"a.rs",`).
-    let mut out = trimmed.trim_end().trim_end_matches(',').to_string();
+    let mut out = trimmed_no_ws.trim_end_matches(',').to_string();
     while let Some(closer) = stack.pop() {
         out.push(closer);
     }

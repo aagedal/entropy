@@ -14,6 +14,7 @@ pub use sse::{
     StopReason, StreamReply, TokenUsage, consume_sse_event, find_sse_event_end,
     normalize_inline_thinking, read_delta,
 };
+pub(crate) use turn::ensure_unique_call_ids_in_messages;
 pub use turn::run_turn;
 
 use std::future::Future;

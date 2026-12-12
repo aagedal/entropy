@@ -726,12 +726,38 @@ const MAX_PERSISTENT_ENV_VALUE_BYTES: usize = 4_096;
 const MAX_PERSISTENT_STATE_FILE_BYTES: u64 = 256 << 10;
 
 #[cfg(unix)]
-struct StateFileGuard(PathBuf);
+struct StateFileGuard {
+    path: PathBuf,
+    absorb: Option<(PathBuf, bool, Option<PathBuf>, Arc<Mutex<PersistentShellState>>)>,
+}
+
+#[cfg(unix)]
+impl StateFileGuard {
+    fn new(
+        path: PathBuf,
+        root_cwd: PathBuf,
+        sandboxed: bool,
+        writable_temp: Option<PathBuf>,
+        state: Arc<Mutex<PersistentShellState>>,
+    ) -> Self {
+        Self {
+            path,
+            absorb: Some((root_cwd, sandboxed, writable_temp, state)),
+        }
+    }
+
+    fn absorb_now(&mut self) {
+        if let Some((root_cwd, sandboxed, writable_temp, state)) = self.absorb.take() {
+            absorb_state_file_into(&self.path, &root_cwd, sandboxed, writable_temp.as_deref(), &state);
+        }
+    }
+}
 
 #[cfg(unix)]
 impl Drop for StateFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        self.absorb_now();
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -855,7 +881,13 @@ impl PersistentShellRunner {
             .mode(0o600)
             .open(&path)
             .ok()?;
-        Some(StateFileGuard(path))
+        Some(StateFileGuard::new(
+            path,
+            self.root_cwd.clone(),
+            self.inner.is_sandboxed(),
+            self.inner.writable_temp_dir(),
+            Arc::clone(&self.state),
+        ))
     }
 
     #[cfg(unix)]
@@ -900,8 +932,16 @@ impl PersistentShellRunner {
         script
     }
 
-    #[cfg(unix)]
-    fn absorb_state_file(&self, state_file: &Path) {
+}
+
+#[cfg(unix)]
+fn absorb_state_file_into(
+    state_file: &Path,
+    root_cwd: &Path,
+    sandboxed: bool,
+    writable_temp: Option<&Path>,
+    state: &Arc<Mutex<PersistentShellState>>,
+) {
         use std::io::Read as _;
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
@@ -943,12 +983,9 @@ impl PersistentShellRunner {
             if candidate.is_dir()
                 && let Ok(canon) = std::fs::canonicalize(&candidate)
             {
-                let allowed = !self.inner.is_sandboxed()
-                    || canon.starts_with(&self.root_cwd)
-                    || self
-                        .inner
-                        .writable_temp_dir()
-                        .is_some_and(|t| canon.starts_with(&t));
+                let allowed = !sandboxed
+                    || canon.starts_with(root_cwd)
+                    || writable_temp.is_some_and(|t| canon.starts_with(t));
                 if allowed {
                     new_cwd = Some(canon);
                 }
@@ -995,7 +1032,7 @@ impl PersistentShellRunner {
             }
         }
 
-        if let Ok(mut g) = self.state.lock() {
+        if let Ok(mut g) = state.lock() {
             if let Some(dir) = new_cwd {
                 g.cwd = dir;
             }
@@ -1003,7 +1040,6 @@ impl PersistentShellRunner {
                 g.env = observed_env;
             }
         }
-    }
 }
 
 #[cfg(unix)]
@@ -1023,6 +1059,14 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
     }
     if val.contains('\0') || val.contains('\n') || val.contains('\r') {
         return false;
+    }
+    // Explicitly allow common harmless developer runtime/logging env vars while keeping loader,
+    // compiler-override, credential, and PATH hijacking variables blocked below.
+    if matches!(
+        key,
+        "RUST_LOG" | "RUST_BACKTRACE" | "NODE_ENV" | "VIRTUAL_ENV" | "PYTHONUNBUFFERED"
+    ) {
+        return true;
     }
     if key.starts_with("LD_")
         || key.starts_with("DYLD_")
@@ -1188,13 +1232,14 @@ impl CommandRunner for PersistentShellRunner {
                         .await
                 });
             };
-            let wrapped = self.wrap_command(command, &guard.0);
+            let wrapped = self.wrap_command(command, &guard.path);
             Box::pin(async move {
+                let mut guard = guard;
                 let res = self
                     .inner
                     .run_streaming(&wrapped, timeout, cancel, on_output)
                     .await;
-                self.absorb_state_file(&guard.0);
+                guard.absorb_now();
                 drop(guard);
                 res
             })
@@ -1245,8 +1290,7 @@ impl CommandRunner for PersistentShellRunner {
                     }
                 });
             };
-            let wrapped = self.wrap_command(command, &guard.0);
-            let state_path = guard.0.clone();
+            let wrapped = self.wrap_command(command, &guard.path);
             let cmd_res = self.inner.build_command(&wrapped);
             let cmd_label = command.to_string();
             Box::pin(async move {
@@ -1265,19 +1309,20 @@ impl CommandRunner for PersistentShellRunner {
                             &mut cleanup_guard,
                         )
                         .await;
-                        if cleanup_guard.is_some() {
-                            self.absorb_state_file(&state_path);
-                            drop(cleanup_guard);
-                        }
+                        // Dropping `cleanup_guard` absorbs the state file when finished in the
+                        // foreground; if moved to a background job, its `Drop` absorbs state once
+                        // the background process exits.
+                        drop(cleanup_guard);
                         res
                     }
                     Err(_) => {
+                        let mut guard = guard;
                         let res = self
                             .inner
                             .run_streaming(&wrapped, timeout, cancel, on_output)
                             .await
                             .map(ForegroundOutcome::Completed);
-                        self.absorb_state_file(&state_path);
+                        guard.absorb_now();
                         drop(guard);
                         res
                     }

@@ -16,7 +16,7 @@ use tokio::sync::watch;
 
 use crate::approval::{ApprovalRules, extract_bash_command};
 use crate::chat::{Chat, ChatStore};
-use crate::context::{self, ContextBudget, PruneState};
+use crate::context::{self, ContextBudget};
 use crate::engine::{
     DoomLoopGuard, ModelEndpoint, SessionManager, StreamReply, SubagentHandler, TokenUsage,
     ToolCall,
@@ -639,9 +639,17 @@ pub async fn run_subagent_loop_with_capabilities(
         }
     }));
 
+    let prior_patch_path: Option<std::path::PathBuf> = child_chat
+        .as_ref()
+        .and_then(|c| c.subagent.as_ref())
+        .and_then(|m| m.patch_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file());
     let mut worktree: Option<EphemeralWorktree> = None;
     let outcome: anyhow::Result<SubagentOutcome> = async {
-        let (mut workspace, system_text) = match req.mode {
+        let (mut workspace, mut system_text) = match req.mode {
             SubagentMode::ReadOnly => {
                 let ws = Workspace::new(folders, None, false)?;
                 let prompt = format!(
@@ -690,6 +698,22 @@ pub async fn run_subagent_loop_with_capabilities(
                         return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
                     }
                 };
+                // When resuming a previous `worktree` sub-agent, re-apply its saved patch into the
+                // fresh worktree so prior edits remain present on disk.
+                if let Some(patch_file) = prior_patch_path.as_deref()
+                    && let Err(err) = crate::git::apply_patch_file_with_options(
+                        &wt.workspace_path,
+                        patch_file,
+                        true,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        patch = %patch_file.display(),
+                        error = %err,
+                        "failed to re-apply prior worktree patch on subagent resume"
+                    );
+                }
                 // Delegate worktree runner construction to `caps.runner.for_worktree(...)` so
                 // external VM sandboxes and host-controlled terminal runners (e.g. ACP) fail
                 // closed (`None`) instead of silently downgrading or bypassing to a local shell.
@@ -728,11 +752,40 @@ pub async fn run_subagent_loop_with_capabilities(
             workspace = workspace.with_lsp(lsp_mgr);
         }
         let main_ws_root = folders.first().map(|f| f.path.as_path());
+        if let Some(root) = main_ws_root {
+            for name in ["AGENTS.md", "CLAUDE.md"] {
+                let p = root.join(name);
+                if let Ok(canon_root) = std::fs::canonicalize(root)
+                    && let Ok(canon_p) = std::fs::canonicalize(&p)
+                    && canon_p.starts_with(&canon_root)
+                    && std::fs::metadata(&canon_p).is_ok_and(|m| m.is_file())
+                    && let Ok(raw) = std::fs::read_to_string(&canon_p)
+                {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        system_text.push_str(&format!(
+                            "\n\nProject instructions ({name}):\n{}",
+                            crate::tools::clip(trimmed, 2_000)
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(mem) = crate::prompt::load_project_memory(root) {
+                system_text.push_str(&format!(
+                    "\n\nProject memory (.entropy/MEMORY.md):\n{}",
+                    crate::tools::clip(&mem, 1_500)
+                ));
+            }
+        }
         let tools = workspace.definitions();
         let client = crate::wire::http_client();
         let wire = endpoint.wire_protocol();
         let budget = ContextBudget::for_subagent(endpoint.context_window);
-        let mut prune_state = PruneState::default();
+        let mut prune_state = child_chat
+            .as_ref()
+            .map(|c| c.prune_state.clone())
+            .unwrap_or_default();
         let mut calibrator = crate::context::TokenCalibrator::default();
         let mut last_reported_prompt_tokens: Option<u64> = None;
         let mut doom_guard = DoomLoopGuard::default();
@@ -763,6 +816,10 @@ pub async fn run_subagent_loop_with_capabilities(
             );
             if prune_report.epoch_triggered {
                 workspace.clear_read_cache();
+                workspace.clear_loaded_instructions();
+                if let Some(chat) = child_chat.as_mut() {
+                    chat.prune_state = prune_state.clone();
+                }
             }
 
             let reply = {
@@ -854,6 +911,8 @@ pub async fn run_subagent_loop_with_capabilities(
             );
             est_cumulative_tokens = est_cumulative_tokens.saturating_add(step_tokens);
 
+            let mut reply = reply;
+            crate::engine::ensure_unique_call_ids_in_messages(&messages, &mut reply.calls);
             let msg = build_assistant_message(&reply, wire, true);
             messages.push(msg.clone());
             save_child_message(
@@ -1253,7 +1312,8 @@ pub async fn run_subagent_loop_with_capabilities(
 
             for (call_idx, (sub_call, mut tool_out)) in reply.calls.iter().zip(outputs).enumerate()
             {
-                let failed = tool_out.starts_with("Error:");
+                let failed = tool_out.starts_with("Error:")
+                    || (sub_call.name == "bash" && has_nonzero_exit_code(&tool_out));
                 if let Some(nudge) = doom_guard.record(&sub_call.name, &sub_call.arguments, &tool_out)
                 {
                     crate::attachments::append_tool_result_note(&mut tool_out, &format!("\n\n{nudge}"));
@@ -1489,14 +1549,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     "\n\n[subagent_id: {cid} — pass resume=\"{cid}\" to continue with this sub-agent's context]"
                 ));
             }
-            let return_cap = crate::tools::inline_output_cap(endpoint.context_window);
-            crate::tools::offload_if_large_for_workspace_async(
-                text,
-                req.id.clone(),
-                return_cap,
-                folders.first().map(|f| f.path.clone()),
-            )
-            .await
+            text
         }
         Ok(SubagentOutcome::Cancelled(msg)) => {
             finalize_child_meta(
@@ -2455,6 +2508,20 @@ async fn stream_subagent_reply_with_options(
         None,
     )
     .await
+}
+
+/// Returns `true` when `bash` tool output ends with a non-zero exit marker such as
+/// `(exit code 1)` or `(timed out ...)`.
+fn has_nonzero_exit_code(output: &str) -> bool {
+    let trimmed = output.trim_end();
+    if let Some(pos) = trimmed.rfind("(exit code ") {
+        let rest = &trimmed[pos + "(exit code ".len()..];
+        if let Some(end) = rest.find(')') {
+            let code_str = rest[..end].trim();
+            return code_str != "0" && !code_str.is_empty();
+        }
+    }
+    trimmed.ends_with("timed out)")
 }
 
 #[cfg(test)]

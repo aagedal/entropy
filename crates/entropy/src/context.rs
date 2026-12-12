@@ -1873,6 +1873,29 @@ fn estimate_wire_message_tokens(msg: &Value) -> u64 {
         + 2
 }
 
+/// Estimates a wire message's tokens while accounting for already-applied Stage 1 pruning stubs
+/// in `prune_state`, so compaction tail sizing reflects actual outgoing prompt size.
+fn estimate_pruned_wire_message_tokens(msg: &Value, prune_state: &PruneState) -> u64 {
+    if msg["role"].as_str() == Some("tool")
+        && let Some(cid) = msg["tool_call_id"].as_str()
+        && prune_state.pruned_call_ids.contains(cid)
+    {
+        return 32;
+    }
+    let base = estimate_wire_message_tokens(msg);
+    if let Some(rkey) = assistant_reasoning_key(msg)
+        && prune_state.pruned_reasoning_call_ids.contains(rkey)
+    {
+        let r_tok = msg
+            .get("reasoning_content")
+            .or_else(|| msg.get("reasoning"))
+            .and_then(Value::as_str)
+            .map_or(0, |s| (s.len() as u64).div_ceil(4));
+        return base.saturating_sub(r_tok).max(1);
+    }
+    base
+}
+
 /// Chooses a token-budgeted compaction cut point in `chat.messages` keeping roughly
 /// `keep_recent_tokens` (and at least `min_keep_messages` when possible) in the retained tail.
 ///
@@ -1903,7 +1926,7 @@ pub fn plan_compaction(
     let mut split = total;
 
     for idx in (start..total).rev() {
-        let msg_tokens = estimate_wire_message_tokens(&chat.messages[idx]);
+        let msg_tokens = estimate_pruned_wire_message_tokens(&chat.messages[idx], &chat.prune_state);
         let would_exceed = kept_msgs >= min_keep && kept_tokens.saturating_add(msg_tokens) > keep_recent_tokens;
         if would_exceed {
             break;
@@ -1926,7 +1949,7 @@ pub fn plan_compaction(
     if split < orig_split {
         let back_tokens: u64 = chat.messages[split..total]
             .iter()
-            .map(estimate_wire_message_tokens)
+            .map(|m| estimate_pruned_wire_message_tokens(m, &chat.prune_state))
             .sum();
         if back_tokens > keep_recent_tokens {
             let mut fwd = orig_split;

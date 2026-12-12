@@ -14,8 +14,8 @@ use crate::context::{self, ContextBudget, TokenCalibrator};
 use crate::hooks::{HookEvent, PreToolHookOutcome, StopHookOutcome};
 use crate::subagent::SubagentMode;
 use crate::tools::{
-    OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large_for_workspace,
-    offload_if_large_for_workspace_async, replay_policy,
+    OutputCallback, ReplayPolicy, inline_output_cap, offload_if_large_for_workspace_async,
+    replay_policy,
 };
 use super::compact::{CompactionCacheContext, run_compaction_summary_with_plan};
 use super::sse::is_truncated_tool_call;
@@ -1827,12 +1827,13 @@ pub async fn run_turn(
                     Ok(()) => {
                         executed = true;
                         let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
-                        offload_if_large_for_workspace(
-                            &raw,
-                            &call.id,
+                        offload_if_large_for_workspace_async(
+                            raw,
+                            call.id.clone(),
                             inline_cap,
-                            Some(cfg.workspace.main()),
+                            Some(cfg.workspace.main().to_path_buf()),
                         )
+                        .await
                     }
                     Err(msg) => msg,
                 }
@@ -1853,12 +1854,13 @@ pub async fn run_turn(
                         let raw = provider
                             .run(&call.name, &call.arguments, stopped.clone(), Some(make_output_cb()))
                             .await;
-                        offload_if_large_for_workspace(
-                            &raw,
-                            &call.id,
+                        offload_if_large_for_workspace_async(
+                            raw,
+                            call.id.clone(),
                             inline_cap,
-                            Some(cfg.workspace.main()),
+                            Some(cfg.workspace.main().to_path_buf()),
                         )
+                        .await
                     }
                     Err(msg) => msg,
                 }
@@ -2114,13 +2116,13 @@ pub(super) fn main_step_budget_note(
     None
 }
 
-fn ensure_unique_call_ids_in_chat(chat: &Chat, calls: &mut [ToolCall]) {
+pub(crate) fn ensure_unique_call_ids_in_messages(messages: &[Value], calls: &mut [ToolCall]) {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TURN_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
     let mut existing: HashSet<String> = HashSet::new();
-    for msg in &chat.messages {
+    for msg in messages {
         if let Some(id) = msg["tool_call_id"].as_str().filter(|s| !s.is_empty()) {
             existing.insert(id.to_string());
         }
@@ -2144,6 +2146,10 @@ fn ensure_unique_call_ids_in_chat(chat: &Chat, calls: &mut [ToolCall]) {
             }
         }
     }
+}
+
+fn ensure_unique_call_ids_in_chat(chat: &Chat, calls: &mut [ToolCall]) {
+    ensure_unique_call_ids_in_messages(&chat.messages, calls);
 }
 
 fn build_cut_thought_recovery_prompt(reasoning: &str) -> String {

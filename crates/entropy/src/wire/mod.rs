@@ -703,13 +703,17 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
 
     let mut stream_attempt = 0usize;
     let (mut reply, mut calls) = loop {
+        let send_opts = StreamOptions {
+            max_retries: options.max_retries.saturating_sub(stream_attempt),
+            ..options
+        };
         let response = send_request_with_retry(
             client,
             endpoint,
             wire,
             &body,
             true,
-            options,
+            send_opts,
             on_retry.as_deref_mut(),
         )
         .await?;
@@ -1512,12 +1516,14 @@ async fn send_request_with_retry<'a, 'b>(
                     .unwrap_or(text);
                 // Gracefully strip image payloads if a text-only model/server rejects multimodal
                 // parts (HTTP 400/422) or an oversized image request hits HTTP 413.
+                // Only permanently mark the endpoint text-only when the error indicates the model
+                // lacks vision support—not on a single corrupt/invalid image payload.
                 if !images_stripped
                     && is_image_unsupported_error(status, &message)
                     && strip_images_from_body(wire, outgoing.to_mut())
                 {
                     images_stripped = true;
-                    if status.as_u16() != 413 {
+                    if status.as_u16() != 413 && is_model_lacks_vision_error(&message) {
                         pending_mark_text_only = true;
                     }
                     continue;
@@ -2253,6 +2259,30 @@ pub(crate) fn is_image_unsupported_error(status: reqwest::StatusCode, msg: &str)
     }
 }
 
+/// Returns `true` when a 400/422 image error indicates the endpoint/model fundamentally lacks
+/// vision support (safe to cache as text-only), rather than a single invalid/corrupt image.
+fn is_model_lacks_vision_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "not supported",
+        "unsupported",
+        "does not support",
+        "doesn't support",
+        "do not support",
+        "not enabled",
+        "text only",
+        "text-only",
+        "no mmproj",
+        "unknown variant",
+        "expected a string",
+        "expected string",
+        "must be a string",
+        "not a multimodal",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+
 /// Replaces multimodal image parts in an outgoing request payload with a plain-text omission note
 /// across all four wire protocols. Returns `true` when at least one image part was stripped.
 pub(crate) fn strip_images_from_body(wire: WireProtocol, body: &mut Value) -> bool {
@@ -2606,6 +2636,8 @@ pub async fn warm_prompt_cache(
         return Ok(None);
     };
     let prefix = &messages[..=last_user_idx];
+    // Preserve the active `reasoning_effort` so Anthropic extended-thinking sessions warm the
+    // exact same prompt-cache key (`thinking` config is part of Anthropic's cache key).
     let body = build_anthropic_request_with_effort(
         &endpoint.model,
         system_prompt,
@@ -2613,7 +2645,7 @@ pub async fn warm_prompt_cache(
         tools,
         false,
         1,
-        ReasoningEffort::Off,
+        endpoint.reasoning_effort,
     );
     let opts = StreamOptions {
         max_retries: 0,

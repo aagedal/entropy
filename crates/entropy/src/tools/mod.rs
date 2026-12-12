@@ -359,16 +359,21 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(canonical.clone(), workspace_root.map(Path::to_path_buf), true);
+        let saved_label = if text.contains("bytes cut] …") {
+            "captured output (middle truncated during command capture)"
+        } else {
+            "full output"
+        };
         if let Some((start_line, end_line)) = omit_span {
             let suggested_limit = (end_line - start_line + 1).min(200);
             format!(
-                "{head}\n… [{omitted} chars omitted (lines {start_line}–{end_line}); full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset={start_line}, limit={suggested_limit})` or `grep`] …\n{tail}",
+                "{head}\n… [{omitted} chars omitted (lines {start_line}–{end_line}); {saved_label} ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset={start_line}, limit={suggested_limit})` or `grep`] …\n{tail}",
                 text.len(),
                 canonical.display()
             )
         } else {
             format!(
-                "{head}\n… [{omitted} chars omitted; full output ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",
+                "{head}\n… [{omitted} chars omitted; {saved_label} ({} bytes, {total_lines} lines) saved to {} — use `read(path, offset, limit)` or `grep`] …\n{tail}",
                 text.len(),
                 canonical.display()
             )

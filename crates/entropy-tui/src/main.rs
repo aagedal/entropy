@@ -1327,9 +1327,19 @@ async fn tui_event_loop(
                         let ep = turn_cfg.endpoint;
                         let model = ep.model.clone();
                         let completions_url = ep.completions_url.clone();
-                        let active = entropy::context::active_messages_for_wire(
+                        let mut active = entropy::context::active_messages_for_wire(
                             &state.chat,
                             entropy::WireProtocol::AnthropicMessages,
+                        );
+                        let warm_budget = entropy::ContextBudget::for_window_and_wire(
+                            ep.context_window,
+                            entropy::WireProtocol::AnthropicMessages,
+                        )
+                        .with_compaction_buffer(state.config.compaction.buffer.as_deref());
+                        let _ = entropy::context::reapply_existing_pruning_stubs(
+                            &mut active,
+                            &warm_budget,
+                            &state.chat.prune_state,
                         );
                         let sys = turn_cfg.system_prompt;
                         let tx_warm = tx.clone();
