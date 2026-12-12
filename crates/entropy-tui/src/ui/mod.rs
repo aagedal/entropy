@@ -4,10 +4,12 @@
 
 pub(crate) mod format;
 mod overlays;
+pub(crate) mod theme;
 mod transcript;
 #[cfg(test)]
 mod tests;
 
+pub use theme::theme;
 pub use transcript::{format_plain_transcript, render_message_for_scrollback};
 
 use ratatui::Frame;
@@ -57,37 +59,55 @@ const ALT_ARROWS_COMPACT: &str = "Opt+←/→";
 #[cfg(not(target_os = "macos"))]
 const ALT_ARROWS_COMPACT: &str = "Alt+←/→";
 
-// Cohesive, low-fatigue truecolor palette (cool charcoal-slate surfaces + restrained accents).
-const ACCENT: Color = Color::Rgb(86, 196, 190);       // Calm teal brand / focus
-const ACCENT_ALT: Color = Color::Rgb(126, 174, 242);  // Soft sky blue (models, paths)
-const BRANCH: Color = Color::Rgb(179, 146, 240);      // Soft lavender (git branches, profiles, forks)
-const MUTED: Color = Color::Rgb(136, 146, 162);       // Neutral readable slate
-const BORDER_SUBTLE: Color = Color::Rgb(62, 70, 84);  // Quiet chrome border
-const BORDER_FOCUS: Color = Color::Rgb(86, 142, 158); // Soft active composer border
-const OK: Color = Color::Rgb(102, 198, 144);          // Calm emerald green
-const WARN: Color = Color::Rgb(226, 178, 84);         // Warm amber
-const ERR: Color = Color::Rgb(235, 118, 112);         // Soft coral red
-const CODE_FG: Color = Color::Rgb(240, 208, 140);     // Warm sand for inline code
-
-// Chat bubble & chrome surfaces.
-const USER_BG: Color = Color::Rgb(22, 46, 56);        // Calm deep slate-teal user bubble
-const USER_BORDER: Color = Color::Rgb(58, 122, 140);  // Matching muted teal border
-const USER_FG: Color = Color::Rgb(234, 244, 248);     // Crisp near-white text
-
-const BOT_BG: Color = Color::Rgb(26, 30, 38);         // Elevated slate card for Entropy
-const BOT_BORDER: Color = Color::Rgb(60, 69, 84);     // Subtle slate border
-const BOT_FG: Color = Color::Rgb(228, 233, 242);      // Clean readable body text
-
-const TOOL_BG: Color = Color::Rgb(21, 24, 31);        // Slightly recessed card for tools
-const TOOL_BORDER: Color = Color::Rgb(54, 62, 76);    // Muted tool border
-
-const SEL_BG: Color = Color::Rgb(30, 52, 66);         // Calm list selection tint
-const KEY_BG: Color = Color::Rgb(34, 40, 52);         // Subtle keycap chip surface
-const CODE_BG: Color = Color::Rgb(17, 20, 26);        // Dark recessed code block surface
-const DIFF_ADD_BG: Color = Color::Rgb(20, 46, 32);    // Subtle emerald diff add row
-const DIFF_DEL_BG: Color = Color::Rgb(56, 23, 27);    // Subtle crimson diff del row
-const ERR_BG: Color = Color::Rgb(46, 21, 24);         // Subtle crimson error card
-const NOTICE_BG: Color = Color::Rgb(24, 31, 42);      // Subtle blue-slate info pill
+// Theme-backed color helpers (adapt automatically to dark/light truecolor, ANSI-16, and `NO_COLOR`).
+#[inline]
+pub(super) fn c_accent() -> Color { theme().accent }
+#[inline]
+pub(super) fn c_accent_alt() -> Color { theme().accent_alt }
+#[inline]
+pub(super) fn c_branch() -> Color { theme().branch }
+#[inline]
+pub(super) fn c_muted() -> Color { theme().muted }
+#[inline]
+pub(super) fn c_border_subtle() -> Color { theme().border_subtle }
+#[inline]
+pub(super) fn c_border_focus() -> Color { theme().border_focus }
+#[inline]
+pub(super) fn c_ok() -> Color { theme().ok }
+#[inline]
+pub(super) fn c_warn() -> Color { theme().warn }
+#[inline]
+pub(super) fn c_err() -> Color { theme().err }
+#[inline]
+pub(super) fn c_code_fg() -> Color { theme().code_fg }
+#[inline]
+pub(super) fn c_text_fg() -> Color { theme().text_fg }
+#[inline]
+pub(super) fn c_surface_fg() -> Color { theme().surface_fg }
+#[inline]
+pub(super) fn c_user_bg() -> Color { theme().user_bg }
+#[inline]
+pub(super) fn c_user_border() -> Color { theme().user_border }
+#[inline]
+pub(super) fn c_user_fg() -> Color { theme().user_fg }
+#[inline]
+pub(super) fn c_surface_bg() -> Color { theme().surface_bg }
+#[inline]
+pub(super) fn c_tool_border() -> Color { theme().tool_border }
+#[inline]
+pub(super) fn c_sel_bg() -> Color { theme().sel_bg }
+#[inline]
+pub(super) fn c_key_bg() -> Color { theme().key_bg }
+#[inline]
+pub(super) fn c_code_bg() -> Color { theme().code_bg }
+#[inline]
+pub(super) fn c_diff_add_bg() -> Color { theme().diff_add_bg }
+#[inline]
+pub(super) fn c_diff_del_bg() -> Color { theme().diff_del_bg }
+#[inline]
+pub(super) fn c_err_bg() -> Color { theme().err_bg }
+#[inline]
+pub(super) fn c_badge_fg() -> Color { theme().badge_fg }
 
 
 pub fn draw(frame: &mut Frame, state: &AppState) {
@@ -183,14 +203,14 @@ fn draw_tasks_strip(frame: &mut Frame, area: Rect, state: &AppState) {
                 .iter()
                 .find(|t| t.status == entropy::TaskStatus::Pending)
         });
-    let badge_bg = if all_done { OK } else { ACCENT_ALT };
+    let badge_bg = if all_done { c_ok() } else { c_accent_alt() };
     let badge_label = format!(" Tasks {done}/{total} ");
     let mut spans = vec![
         Span::raw(" "),
         Span::styled(
             badge_label,
             Style::default()
-                .fg(Color::Black)
+                .fg(c_badge_fg())
                 .bg(badge_bg)
                 .add_modifier(Modifier::BOLD),
         ),
@@ -203,18 +223,18 @@ fn draw_tasks_strip(frame: &mut Frame, area: Rect, state: &AppState) {
             _ => " · ",
         };
         let fg = if item.status == entropy::TaskStatus::Blocked {
-            WARN
+            c_warn()
         } else {
-            BOT_FG
+            c_text_fg()
         };
         spans.push(Span::styled(
             format!("{prefix}{}", truncate_inline(&item.title, max_title.max(12))),
             Style::default().fg(fg),
         ));
     } else if all_done {
-        spans.push(Span::styled(" ✓ All tasks complete", Style::default().fg(OK)));
+        spans.push(Span::styled(" ✓ All tasks complete", Style::default().fg(c_ok())));
     }
-    spans.push(Span::styled(" · /tasks", Style::default().fg(MUTED)));
+    spans.push(Span::styled(" · /tasks", Style::default().fg(c_muted())));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -230,14 +250,14 @@ fn draw_queued_prompt_strip(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(
             format!(" {spin} Queued "),
             Style::default()
-                .fg(Color::Black)
-                .bg(ACCENT)
+                .fg(c_badge_fg())
+                .bg(c_accent())
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!(" \"{preview}\""), Style::default().fg(BOT_FG)),
+        Span::styled(format!(" \"{preview}\""), Style::default().fg(c_text_fg())),
         Span::styled(
             " · waiting for backend (Esc cancels)",
-            Style::default().fg(MUTED),
+            Style::default().fg(c_muted()),
         ),
     ];
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -271,11 +291,11 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
 
     let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
     let (badge_icon, badge_color) = if running > 0 {
-        (spin, ACCENT)
+        (spin, c_accent())
     } else if failed > 0 {
-        ("◇", WARN)
+        ("◇", c_warn())
     } else {
-        ("◇", OK)
+        ("◇", c_ok())
     };
 
     let mut summary_parts = Vec::new();
@@ -299,13 +319,13 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(
             format!(" {badge_icon} {total} agent{} ", if total == 1 { "" } else { "s" }),
             Style::default()
-                .fg(Color::Black)
+                .fg(c_badge_fg())
                 .bg(badge_color)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!(" {}{tok_str}", summary_parts.join(" · ")),
-            Style::default().fg(BOT_FG),
+            Style::default().fg(c_text_fg()),
         ),
     ];
     if ready_patches > 0 {
@@ -314,18 +334,18 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
                 " · {ready_patches} patch{} ready",
                 if ready_patches == 1 { "" } else { "es" }
             ),
-            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+            Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
         ));
     }
     if !latest_label.is_empty() {
         spans.push(Span::styled(
             format!(" · {}", truncate_inline(&latest_label, 36)),
-            Style::default().fg(MUTED),
+            Style::default().fg(c_muted()),
         ));
     }
     spans.push(Span::styled(
         "  (Ctrl+A /agents)",
-        Style::default().fg(ACCENT),
+        Style::default().fg(c_accent()),
     ));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -334,8 +354,8 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
     let mut left: Vec<Span<'static>> = vec![
         Span::raw(" "),
-        Span::styled("◆ ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-        Span::styled("ENTROPY", Style::default().fg(BOT_FG).add_modifier(Modifier::BOLD)),
+        Span::styled("◆ ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
+        Span::styled("ENTROPY", Style::default().fg(c_text_fg()).add_modifier(Modifier::BOLD)),
     ];
 
     if state.plan_mode {
@@ -343,8 +363,8 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
         left.push(Span::styled(
             " PLAN ",
             Style::default()
-                .fg(Color::Black)
-                .bg(WARN)
+                .fg(c_badge_fg())
+                .bg(c_warn())
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -353,7 +373,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
         left.push(Span::raw(" "));
         left.push(Span::styled(
             format!(" {} ", state.sandbox.short_label().to_ascii_uppercase()),
-            Style::default().fg(OK).bg(DIFF_ADD_BG).add_modifier(Modifier::BOLD),
+            Style::default().fg(c_ok()).bg(c_diff_add_bg()).add_modifier(Modifier::BOLD),
         ));
     }
 
@@ -363,18 +383,18 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
         } else {
             format!("  {spin}")
         };
-        left.push(Span::styled(timer, Style::default().fg(ACCENT)));
+        left.push(Span::styled(timer, Style::default().fg(c_accent())));
     }
 
     left.push(Span::styled("  ", Style::default()));
     left.push(Span::styled(
         sanitize_terminal_text(&state.project_name),
-        Style::default().fg(BOT_FG),
+        Style::default().fg(c_text_fg()),
     ));
 
     if let Some(git) = &state.git {
-        let color = if git.dirty > 0 { WARN } else { BRANCH };
-        left.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
+        let color = if git.dirty > 0 { c_warn() } else { c_branch() };
+        left.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
         left.push(Span::styled(
             format!("⎇ {}", sanitize_terminal_text(&git.badge())),
             Style::default().fg(color),
@@ -384,28 +404,28 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     // Only show non-default badges on left to keep normal sessions calm.
     let eff_approvals = state.effective_approvals();
     if eff_approvals == entropy::ApprovalPolicy::Never {
-        left.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
-        left.push(Span::styled("auto", Style::default().fg(WARN)));
+        left.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
+        left.push(Span::styled("auto", Style::default().fg(c_warn())));
     } else if eff_approvals == entropy::ApprovalPolicy::Everything {
-        left.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
-        left.push(Span::styled(approval_label(eff_approvals), Style::default().fg(MUTED)));
+        left.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
+        left.push(Span::styled(approval_label(eff_approvals), Style::default().fg(c_muted())));
     }
     if let Some(mgr) = &state.mcp_manager
         && mgr.tool_count() > 0
     {
         left.push(Span::styled(
             format!(" · mcp:{}", mgr.tool_count()),
-            Style::default().fg(MUTED),
+            Style::default().fg(c_muted()),
         ));
     }
     if state.chat.parent_id.is_some() {
-        left.push(Span::styled(" · branch", Style::default().fg(BRANCH)));
+        left.push(Span::styled(" · branch", Style::default().fg(c_branch())));
     }
     if state.inline_mode {
-        left.push(Span::styled(" · inline", Style::default().fg(MUTED)));
+        left.push(Span::styled(" · inline", Style::default().fg(c_muted())));
     }
     if state.raw_mode {
-        left.push(Span::styled(" · raw", Style::default().fg(WARN)));
+        left.push(Span::styled(" · raw", Style::default().fg(c_warn())));
     }
 
     // Right-aligned telemetry: model · source · context meter.
@@ -421,22 +441,22 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     let status_span = if state.connection.connecting {
         Span::styled(
             format!(" ({spin} {clean_source})"),
-            Style::default().fg(ACCENT),
+            Style::default().fg(c_accent()),
         )
     } else if state.connection.reachable {
         Span::styled(
             format!(" ({clean_source})"),
-            Style::default().fg(MUTED),
+            Style::default().fg(c_muted()),
         )
     } else if state.connection.missing_required_key() {
         Span::styled(
             format!(" ({clean_source}: key needed)"),
-            Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+            Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
         )
     } else {
         Span::styled(
             " (offline)",
-            Style::default().fg(ERR).add_modifier(Modifier::BOLD),
+            Style::default().fg(c_err()).add_modifier(Modifier::BOLD),
         )
     };
 
@@ -446,13 +466,13 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
         0
     };
     let usage_color = if pct >= 80 {
-        ERR
+        c_err()
     } else if pct >= 60 {
-        WARN
+        c_warn()
     } else if state.usage_used > 0 {
-        OK
+        c_ok()
     } else {
-        MUTED
+        c_muted()
     };
     let bar = context_meter_bar(pct, 5);
     let usage_text = if state.usage_used > 0 {
@@ -472,14 +492,14 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     let think_span = if state.connection.reasoning_effort != entropy::ReasoningEffort::Auto {
         Some(Span::styled(
             format!(" · think:{}", state.connection.reasoning_effort.short_label()),
-            Style::default().fg(MUTED),
+            Style::default().fg(c_muted()),
         ))
     } else {
         None
     };
 
     let mut right: Vec<Span<'static>> = vec![
-        Span::styled(model_display, Style::default().fg(ACCENT_ALT)),
+        Span::styled(model_display, Style::default().fg(c_accent_alt())),
         status_span,
     ];
     if let Some(span) = think_span {
@@ -488,14 +508,14 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     if let Some(usd) = state.total_session_cost_usd()
         && usd > 0.0
     {
-        right.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
+        right.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
         right.push(Span::styled(
             entropy::models::format_usd(usd),
-            Style::default().fg(MUTED),
+            Style::default().fg(c_muted()),
         ));
     }
     right.extend([
-        Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)),
+        Span::styled(" · ", Style::default().fg(c_border_subtle())),
         Span::styled(usage_text, Style::default().fg(usage_color)),
         Span::raw(" "),
     ]);
@@ -504,12 +524,35 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     let left_w: usize = left.iter().map(|s| s.content.width()).sum();
     let right_w: usize = right.iter().map(|s| s.content.width()).sum();
 
-    let mut combined = left;
+    let mut combined: Vec<Span<'static>> = Vec::new();
     if left_w + right_w + 2 <= total_w {
+        combined.extend(left);
         combined.push(Span::raw(" ".repeat(total_w - left_w - right_w)));
         combined.extend(right);
+    } else if right_w + 10 <= total_w {
+        // Truncate `left` cleanly so model name, cost, and context meter stay visible on narrow screens.
+        let left_budget = total_w.saturating_sub(right_w + 2);
+        let mut used = 0usize;
+        for span in left {
+            let sw = span.content.width();
+            if used + sw <= left_budget {
+                combined.push(span);
+                used += sw;
+            } else {
+                let rem = left_budget.saturating_sub(used);
+                if rem >= 2 {
+                    combined.push(Span::styled(truncate_display(&span.content, rem), span.style));
+                    used += rem;
+                }
+                break;
+            }
+        }
+        let pad = total_w.saturating_sub(used + right_w).max(1);
+        combined.push(Span::raw(" ".repeat(pad)));
+        combined.extend(right);
     } else {
-        combined.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
+        combined.extend(left);
+        combined.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
         combined.extend(right);
     }
 
@@ -530,21 +573,21 @@ fn context_meter_bar(pct: u64, slots: usize) -> String {
 fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
     let summary = summarize_tool_args(&pending.name, &pending.arguments);
     let mut action_spans = vec![
-        Span::styled("[y]", Style::default().fg(OK).add_modifier(Modifier::BOLD)),
+        Span::styled("[y]", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
         Span::raw(" Allow   "),
     ];
     if let Some(prefix) = pending.suggested_prefix() {
         let label = format!(" Allow `{}` (session)   ", truncate_inline(&prefix, 20));
         action_spans.push(Span::styled(
             "[p]",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ));
         action_spans.push(Span::raw(label));
     }
     action_spans.extend([
-        Span::styled("[a]", Style::default().fg(WARN).add_modifier(Modifier::BOLD)),
+        Span::styled("[a]", Style::default().fg(c_warn()).add_modifier(Modifier::BOLD)),
         Span::raw(" Auto-all   "),
-        Span::styled("[n]", Style::default().fg(ERR).add_modifier(Modifier::BOLD)),
+        Span::styled("[n]", Style::default().fg(c_err()).add_modifier(Modifier::BOLD)),
         Span::raw(" Deny"),
     ]);
 
@@ -558,8 +601,8 @@ fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
         Span::styled(
             format!(" {clean_name} "),
             Style::default()
-                .fg(Color::Black)
-                .bg(WARN)
+                .fg(c_badge_fg())
+                .bg(c_warn())
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(" "),
@@ -573,13 +616,13 @@ fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
         for raw_line in pending.diff_preview.iter().take(diff_budget) {
             let clipped = truncate_display(raw_line, max_cols);
             let style = if raw_line.starts_with('+') {
-                Style::default().fg(OK).bg(DIFF_ADD_BG)
+                Style::default().fg(c_ok()).bg(c_diff_add_bg())
             } else if raw_line.starts_with('-') {
-                Style::default().fg(ERR).bg(DIFF_DEL_BG)
+                Style::default().fg(c_err()).bg(c_diff_del_bg())
             } else if raw_line.starts_with("@@") {
-                Style::default().fg(ACCENT)
+                Style::default().fg(c_accent())
             } else {
-                Style::default().fg(MUTED)
+                Style::default().fg(c_muted())
             };
             lines.push(Line::from(Span::styled(format!("  {clipped}"), style)));
         }
@@ -590,7 +633,7 @@ fn draw_approval_bar(frame: &mut Frame, area: Rect, pending: &PendingApproval) {
         .title(" Tool Approval Required ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(WARN));
+        .border_style(Style::default().fg(c_warn()));
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
 }
 
@@ -602,9 +645,9 @@ fn draw_composer(
     precomputed_width: usize,
 ) {
     let (title, border_color) = if state.pending_approval.is_some() {
-        (" Approval ", WARN)
+        (" Approval ", c_warn())
     } else if state.composer.text.starts_with('!') && !state.busy {
-        (" Shell ! ", WARN)
+        (" Shell ! ", c_warn())
     } else if state.busy {
         (
             if cfg!(target_os = "macos") {
@@ -612,23 +655,23 @@ fn draw_composer(
             } else {
                 " Steer · Alt+Enter follow-up "
             },
-            ACCENT,
+            c_accent(),
         )
     } else if state.connection.connecting {
-        (" Connecting… (Enter queues) ", BORDER_FOCUS)
+        (" Connecting… (Enter queues) ", c_border_focus())
     } else if state.plan_mode {
-        (" Plan (read-only) ", WARN)
+        (" Plan (read-only) ", c_warn())
     } else if !state.composer.text.is_empty() {
-        (" Prompt ", BORDER_FOCUS)
+        (" Prompt ", c_border_focus())
     } else {
-        (" Prompt ", BORDER_SUBTLE)
+        (" Prompt ", c_border_subtle())
     };
 
     let block = Block::default()
         .title(Span::styled(
             title,
-            Style::default().fg(if border_color == BORDER_SUBTLE {
-                MUTED
+            Style::default().fg(if border_color == c_border_subtle() {
+                c_muted()
             } else {
                 border_color
             }),
@@ -644,7 +687,7 @@ fn draw_composer(
         } else {
             "Ask Entropy to inspect, edit, or run tests…"
         };
-        let display = Paragraph::new(Span::styled(placeholder, Style::default().fg(MUTED)));
+        let display = Paragraph::new(Span::styled(placeholder, Style::default().fg(c_muted())));
         frame.render_widget(display.block(block), area);
         if state.overlay.is_none()
             && state.pending_approval.is_none()
@@ -736,7 +779,7 @@ fn draw_slash_popup(
         .enumerate()
         .map(|(offset, item)| {
             let is_sel = window_start + offset == sel;
-            let row_bg = if is_sel { USER_BG } else { BOT_BG };
+            let row_bg = if is_sel { c_user_bg() } else { c_surface_bg() };
             let prefix = if is_sel { "▸ " } else { "  " };
 
             let clean_label = format::sanitize_terminal_text(&item.label);
@@ -744,13 +787,13 @@ fn draw_slash_popup(
                 Span::styled(
                     prefix,
                     Style::default()
-                        .fg(if is_sel { ACCENT } else { MUTED })
+                        .fg(if is_sel { c_accent() } else { c_muted() })
                         .bg(row_bg),
                 ),
                 Span::styled(
                     clean_label.clone(),
                     Style::default()
-                        .fg(if is_sel { USER_FG } else { ACCENT })
+                        .fg(if is_sel { c_user_fg() } else { c_accent() })
                         .bg(row_bg)
                         .add_modifier(Modifier::BOLD),
                 ),
@@ -760,7 +803,7 @@ fn draw_slash_popup(
             if !item.arg_hint.is_empty() {
                 let hint = format!(" {}", item.arg_hint);
                 used += hint.width();
-                spans.push(Span::styled(hint, Style::default().fg(MUTED).bg(row_bg)));
+                spans.push(Span::styled(hint, Style::default().fg(c_muted()).bg(row_bg)));
             }
 
             let col_target = 24usize.min(inner_w / 2);
@@ -777,7 +820,7 @@ fn draw_slash_popup(
                 spans.push(Span::styled(
                     desc,
                     Style::default()
-                        .fg(if is_sel { USER_FG } else { MUTED })
+                        .fg(if is_sel { c_user_fg() } else { c_muted() })
                         .bg(row_bg),
                 ));
             }
@@ -787,7 +830,7 @@ fn draw_slash_popup(
                 used += badge_w;
                 spans.push(Span::styled(
                     badge,
-                    Style::default().fg(ACCENT_ALT).bg(row_bg),
+                    Style::default().fg(c_accent_alt()).bg(row_bg),
                 ));
             }
             if used < inner_w {
@@ -810,14 +853,14 @@ fn draw_slash_popup(
         .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
-        .style(Style::default().bg(BOT_BG));
+        .border_style(Style::default().fg(c_accent()))
+        .style(Style::default().bg(c_surface_bg()));
 
     frame.render_widget(List::new(items).block(block), popup_area);
 }
 
 fn draw_attachments_strip(frame: &mut Frame, area: Rect, state: &AppState) {
-    let mut spans = vec![Span::styled(" Attached: ", Style::default().fg(MUTED))];
+    let mut spans = vec![Span::styled(" Attached: ", Style::default().fg(c_muted()))];
     for img in &state.pending_images {
         spans.push(Span::styled(
             format!(
@@ -825,11 +868,11 @@ fn draw_attachments_strip(frame: &mut Frame, area: Rect, state: &AppState) {
                 sanitize_terminal_text(&img.name),
                 img.size_bytes.div_ceil(1024)
             ),
-            Style::default().fg(USER_FG).bg(USER_BG),
+            Style::default().fg(c_user_fg()).bg(c_user_bg()),
         ));
         spans.push(Span::raw(" "));
     }
-    spans.push(Span::styled("(/detach to clear)", Style::default().fg(MUTED)));
+    spans.push(Span::styled("(/detach to clear)", Style::default().fg(c_muted())));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -881,7 +924,7 @@ fn draw_at_popup(
         .enumerate()
         .map(|(offset, path)| {
             let is_sel = window_start + offset == sel;
-            let row_bg = if is_sel { USER_BG } else { BOT_BG };
+            let row_bg = if is_sel { c_user_bg() } else { c_surface_bg() };
             let prefix = if is_sel { "▸ @" } else { "  @" };
             let shown = truncate_display(path, inner_w.saturating_sub(prefix.width() + 1));
             let used = prefix.width() + shown.width();
@@ -889,13 +932,13 @@ fn draw_at_popup(
                 Span::styled(
                     prefix,
                     Style::default()
-                        .fg(if is_sel { ACCENT } else { MUTED })
+                        .fg(if is_sel { c_accent() } else { c_muted() })
                         .bg(row_bg),
                 ),
                 Span::styled(
                     shown,
                     Style::default()
-                        .fg(if is_sel { USER_FG } else { BOT_FG })
+                        .fg(if is_sel { c_user_fg() } else { c_surface_fg() })
                         .bg(row_bg),
                 ),
             ];
@@ -910,8 +953,8 @@ fn draw_at_popup(
         .title(" Files (@mention · Tab/Enter insert · ↑↓ pick · Esc hide) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT_ALT))
-        .style(Style::default().bg(BOT_BG));
+        .border_style(Style::default().fg(c_accent_alt()))
+        .style(Style::default().bg(c_surface_bg()));
     frame.render_widget(List::new(list_items).block(block), popup_area);
 }
 
@@ -921,13 +964,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
 
     let push_hint = |spans: &mut Vec<Span<'static>>, key: &str, label: &str| {
         if spans.len() > 1 {
-            spans.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
+            spans.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
         }
         spans.push(Span::styled(
             key.to_string(),
-            Style::default().fg(BOT_FG).add_modifier(Modifier::BOLD),
+            Style::default().fg(c_text_fg()).add_modifier(Modifier::BOLD),
         ));
-        spans.push(Span::styled(format!(" {label}"), Style::default().fg(MUTED)));
+        spans.push(Span::styled(format!(" {label}"), Style::default().fg(c_muted())));
     };
 
     if state.busy {
@@ -951,7 +994,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     if !state.auto_follow && clamped > 0 {
         left.push(Span::styled(
             format!(" · +{clamped} (End)"),
-            Style::default().fg(WARN),
+            Style::default().fg(c_warn()),
         ));
     }
 
@@ -991,21 +1034,21 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     let build_right = |chip: Option<&str>, include_commands: bool| -> Vec<Span<'static>> {
         let mut r = Vec::new();
         if let Some(c) = chip {
-            r.push(Span::styled(c.to_string(), Style::default().fg(MUTED)));
-            r.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
+            r.push(Span::styled(c.to_string(), Style::default().fg(c_muted())));
+            r.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
         }
         r.push(Span::styled(
             "?",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ));
-        r.push(Span::styled(" shortcuts", Style::default().fg(MUTED)));
+        r.push(Span::styled(" shortcuts", Style::default().fg(c_muted())));
         if include_commands && !state.busy {
-            r.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
+            r.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
             r.push(Span::styled(
                 "/",
-                Style::default().fg(BOT_FG).add_modifier(Modifier::BOLD),
+                Style::default().fg(c_text_fg()).add_modifier(Modifier::BOLD),
             ));
-            r.push(Span::styled(" commands", Style::default().fg(MUTED)));
+            r.push(Span::styled(" commands", Style::default().fg(c_muted())));
         }
         r.push(Span::raw(" "));
         r
@@ -1036,12 +1079,12 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
         combined.push(Span::raw(" ".repeat(total_w - left_w - right_w)));
         combined.extend(right);
     } else if left_w + 12 <= total_w {
-        combined.push(Span::styled(" · ", Style::default().fg(BORDER_SUBTLE)));
+        combined.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
         combined.push(Span::styled(
             "?",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ));
-        combined.push(Span::styled(" keys", Style::default().fg(MUTED)));
+        combined.push(Span::styled(" keys", Style::default().fg(c_muted())));
     }
 
     frame.render_widget(Paragraph::new(Line::from(combined)), area);
