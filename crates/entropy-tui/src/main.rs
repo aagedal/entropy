@@ -23,7 +23,7 @@ use base64::Engine as _;
 use clap::{Parser, ValueEnum};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -49,8 +49,8 @@ use tokio::sync::mpsc;
 use crate::connect::{Connection, ConnectionSpec, resolve_connection_spec};
 use crate::headless::run_headless;
 use crate::input::{
-    AltShortcut, LoopEffect, handle_key_event, handle_overlay_mouse_scroll, handle_overlay_paste,
-    match_alt_shortcut_with,
+    AltShortcut, LoopEffect, MouseEffect, handle_key_event, handle_mouse_event,
+    handle_overlay_paste, match_alt_shortcut_with,
 };
 use crate::state::{
     AppState, CliConfigOverrides, PendingWorkspaceTrust, QueuedPrompt, TuiEvent, TuiEventSink,
@@ -1362,26 +1362,27 @@ async fn tui_event_loop(
                             }
                         }
                     }
-                    Event::Mouse(mouse) => match mouse.kind {
-                        MouseEventKind::ScrollUp => {
-                            if state.overlay.is_some() {
-                                handle_overlay_mouse_scroll(&mut state, true);
-                            } else {
-                                state.scroll_up(3);
+                    Event::Mouse(mouse) => match handle_mouse_event(&mut state, mouse) {
+                        MouseEffect::None => {}
+                        MouseEffect::Redraw => {
+                            dirty = true;
+                            urgent_draw = true;
+                        }
+                        MouseEffect::CopyText { label, text } => {
+                            copy_text_to_clipboard(&mut state, &label, &text);
+                            dirty = true;
+                            urgent_draw = true;
+                        }
+                        MouseEffect::CopyScreenSelection => {
+                            if let Some(sel) = state.screen_selection
+                                && let Some(text) =
+                                    ui::extract_screen_selection(terminal.current_buffer_mut(), sel)
+                            {
+                                copy_text_to_clipboard(&mut state, "selection", &text);
                             }
                             dirty = true;
                             urgent_draw = true;
                         }
-                        MouseEventKind::ScrollDown => {
-                            if state.overlay.is_some() {
-                                handle_overlay_mouse_scroll(&mut state, false);
-                            } else {
-                                state.scroll_down(3);
-                            }
-                            dirty = true;
-                            urgent_draw = true;
-                        }
-                        _ => {}
                     },
                     Event::Paste(pasted) => {
                         if handle_paste_event(&mut state, &pasted, &tx) {
@@ -1390,6 +1391,7 @@ async fn tui_event_loop(
                         }
                     }
                     Event::Resize(_, _) => {
+                        state.clear_selection();
                         dirty = true;
                         urgent_draw = true;
                     }

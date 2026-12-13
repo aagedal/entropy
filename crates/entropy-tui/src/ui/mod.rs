@@ -14,7 +14,10 @@ pub use theme::{
 };
 #[cfg(test)]
 pub use transcript::render_message_for_scrollback;
-pub use transcript::{format_plain_transcript, render_message_for_scrollback_with_completed};
+pub use transcript::{
+    extract_transcript_selection, format_plain_transcript,
+    render_message_for_scrollback_with_completed, select_transcript_line, select_transcript_word,
+};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -48,6 +51,11 @@ pub const ALT_M_LABEL: &str = "Alt+M";
 pub const ALT_R_LABEL: &str = "Opt+R";
 #[cfg(not(target_os = "macos"))]
 pub const ALT_R_LABEL: &str = "Alt+R";
+
+#[cfg(target_os = "macos")]
+pub const ALT_C_LABEL: &str = "Opt+C";
+#[cfg(not(target_os = "macos"))]
+pub const ALT_C_LABEL: &str = "Alt+C";
 
 #[cfg(target_os = "macos")]
 pub const ALT_ENTER_LABEL: &str = "Opt+Enter";
@@ -241,7 +249,81 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 
     if let Some(overlay) = &state.overlay {
         draw_overlay(frame, area, state, overlay);
+        if let Some(sel) = state.screen_selection
+            && !sel.is_empty()
+        {
+            apply_screen_selection_highlight(frame.buffer_mut(), sel);
+        }
     }
+}
+
+/// Applies `Modifier::REVERSED` to screen cells inside an active overlay drag selection.
+pub(crate) fn apply_screen_selection_highlight(
+    buf: &mut ratatui::buffer::Buffer,
+    sel: crate::state::ScreenSelection,
+) {
+    let area = buf.area;
+    if area.width == 0 || area.height == 0 || sel.is_empty() {
+        return;
+    }
+    let ((start_row, start_col), (end_row, end_col)) = sel.ordered_row_col();
+    let r_min = start_row.max(area.y);
+    let r_max = end_row.min(area.y + area.height - 1);
+    for row in r_min..=r_max {
+        let c_min = if row == start_row { start_col } else { area.x }.max(area.x);
+        let c_max = if row == end_row {
+            end_col
+        } else {
+            area.x + area.width
+        }
+        .min(area.x + area.width);
+        for col in c_min..c_max {
+            if let Some(cell) = buf.cell_mut((col, row)) {
+                cell.set_style(cell.style().add_modifier(Modifier::REVERSED));
+            }
+        }
+    }
+}
+
+/// Extracts plain text from a rendered ratatui `Buffer` for an active overlay `ScreenSelection`.
+pub(crate) fn extract_screen_selection(
+    buf: &ratatui::buffer::Buffer,
+    sel: crate::state::ScreenSelection,
+) -> Option<String> {
+    let area = buf.area;
+    if area.width == 0 || area.height == 0 || sel.is_empty() {
+        return None;
+    }
+    let ((start_row, start_col), (end_row, end_col)) = sel.ordered_row_col();
+    let r_min = start_row.max(area.y);
+    let r_max = end_row.min(area.y + area.height - 1);
+    let mut lines = Vec::new();
+    for row in r_min..=r_max {
+        let c_min = if row == start_row { start_col } else { area.x }.max(area.x);
+        let c_max = if row == end_row {
+            end_col
+        } else {
+            area.x + area.width
+        }
+        .min(area.x + area.width);
+        let mut line = String::new();
+        let mut col = c_min;
+        while col < c_max {
+            if let Some(cell) = buf.cell((col, row)) {
+                let sym = cell.symbol();
+                if !sym.is_empty() {
+                    line.push_str(sym);
+                    let w = sym.width().max(1) as u16;
+                    col = col.saturating_add(w);
+                    continue;
+                }
+            }
+            col += 1;
+        }
+        lines.push(line.trim_end_matches(' ').to_string());
+    }
+    let joined = lines.join("\n");
+    (!joined.trim().is_empty()).then_some(joined)
 }
 
 fn draw_transcript_search_bar(frame: &mut Frame, area: Rect, state: &AppState) {

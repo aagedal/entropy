@@ -11,15 +11,15 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::{
-    AgentDetailView, AppState, Overlay, build_session_tree, filtered_models, filtered_providers,
-    truncate_inline,
+    AgentDetailView, AppState, CopyFilterTab, CopyItem, CopyItemKind, Overlay, build_session_tree,
+    filtered_copy_items, filtered_models, filtered_providers, truncate_inline,
 };
 use super::{
-    ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_ENTER_LABEL, ALT_M_LABEL, ALT_P_LABEL, ALT_R_LABEL,
-    SPINNER, c_accent, c_accent_alt, c_border_focus, c_border_subtle, c_branch,
-    c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted, c_ok, c_sel_bg, c_surface_bg,
-    c_surface_fg, c_think_border, c_think_fg, c_tool_accent, c_tool_bg, c_tool_border,
-    c_user_bg, c_user_fg, c_warn, context_meter_bar,
+    ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_C_LABEL, ALT_ENTER_LABEL, ALT_M_LABEL, ALT_P_LABEL,
+    ALT_R_LABEL, SPINNER, c_accent, c_accent_alt, c_badge_fg, c_border_focus, c_border_subtle,
+    c_branch, c_code_bg, c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted, c_ok, c_sel_bg,
+    c_surface_bg, c_surface_fg, c_think_border, c_think_fg, c_tool_accent, c_tool_bg,
+    c_tool_border, c_user_bg, c_user_fg, c_warn, context_meter_bar,
 };
 use super::format::{
     fmt_relative_age, fmt_tokens, sanitize_terminal_multiline, sanitize_terminal_text,
@@ -67,8 +67,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         Overlay::Providers { .. }
         | Overlay::Shortcuts { .. }
         | Overlay::Search { .. }
-        | Overlay::HistorySearch { .. } => {
-            centered_rect(82, 76, area)
+        | Overlay::HistorySearch { .. }
+        | Overlay::Copy { .. } => {
+            centered_rect(84, 78, area)
         }
         _ => centered_rect(74, 68, area),
     }
@@ -812,6 +813,14 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 frame.render_widget(Paragraph::new(preview_lines).style(surface_style()), p_area);
             }
         }
+        Overlay::Copy {
+            items,
+            tab,
+            filter,
+            selected,
+        } => {
+            draw_copy_overlay(frame, popup, items, *tab, filter, *selected);
+        }
         Overlay::Mcp => {
             let mut lines: Vec<Line<'static>> = Vec::new();
             lines.push(Line::from(Span::styled(
@@ -1017,7 +1026,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/push · /pr [--draft]", "Push branch · open/view GitHub PR"),
                 help_row("/check [cmd|off]", "Run post-edit checker (e.g. cargo check or lsp)"),
                 help_row("/web-search [on|off]", "Enable, disable, or inspect opt-in web search"),
-                help_row("/copy · /attach", "Copy last response · attach image (/detach, Ctrl+V)"),
+                help_row("/copy [bash|out|last|#]", "Pick & copy bash commands, outputs, code, or last reply"),
+                help_row("/attach · /detach", "Attach image to next message (or Ctrl+V) · clear"),
                 help_row("/think [level]", "Set reasoning budget: auto | off | low | medium | high"),
                 help_row("/tools · /thinking", "Toggle expanded tool output · reasoning blocks"),
                 help_row("/mcp [auth] · /skills", "Inspect/OAuth-login MCP servers · browse SKILL.md"),
@@ -1033,6 +1043,233 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .style(surface_style());
             render_scrollable_modal_lines(frame, popup, state, block, lines);
         }
+    }
+}
+
+fn draw_copy_overlay(
+    frame: &mut Frame,
+    popup: Rect,
+    items: &[CopyItem],
+    tab: CopyFilterTab,
+    filter: &str,
+    selected: usize,
+) {
+    let matches = filtered_copy_items(items, tab, filter);
+    let title_pos = if matches.is_empty() {
+        format!(" Copy · {} ", tab.label())
+    } else {
+        format!(
+            " Copy · {} ({}/{}) ",
+            tab.label(),
+            selected.min(matches.len() - 1) + 1,
+            matches.len()
+        )
+    };
+    let block = Block::default()
+        .title(Span::styled(
+            title_pos,
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " Enter copy · Tab switch view · ↑↓ pick · type to filter · Esc close ",
+            Style::default().fg(c_muted()),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(c_border_focus()))
+        .style(surface_style());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if inner.height < 4 || inner.width < 12 {
+        return;
+    }
+
+    let show_preview = inner.height >= 10 && !matches.is_empty();
+    let preview_h = if show_preview {
+        ((inner.height as usize) / 3).clamp(4, 9) as u16
+    } else {
+        0
+    };
+    let divider_h = if show_preview { 1 } else { 0 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),         // Category tabs
+            Constraint::Length(1),         // Filter bar
+            Constraint::Min(2),            // Matching item list
+            Constraint::Length(divider_h), // Preview header
+            Constraint::Length(preview_h), // Live preview
+        ])
+        .split(inner);
+
+    // 1. Category tab bar with live counts.
+    let mut tab_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    for (idx, t) in CopyFilterTab::ALL_TABS.iter().enumerate() {
+        if idx > 0 {
+            tab_spans.push(Span::raw("  "));
+        }
+        let count = items.iter().filter(|item| t.matches(item.kind)).count();
+        let label = format!(" {} ({count}) ", t.label());
+        if *t == tab {
+            let st = if c_accent() == Color::Reset {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(c_badge_fg())
+                    .bg(c_accent())
+                    .add_modifier(Modifier::BOLD)
+            };
+            tab_spans.push(Span::styled(label, st));
+        } else {
+            tab_spans.push(Span::styled(label, Style::default().fg(c_muted())));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
+
+    // 2. Filter bar.
+    let tab_total = items.iter().filter(|item| tab.matches(item.kind)).count();
+    draw_filter_bar(frame, chunks[1], filter, tab_total, matches.len());
+
+    // 3. List of matching items.
+    if matches.is_empty() {
+        let msg = if tab_total == 0 {
+            format!(
+                "No {} items in this session yet. Press Tab to switch view.",
+                tab.label().to_ascii_lowercase()
+            )
+        } else {
+            "No items match the current filter.".to_string()
+        };
+        frame.render_widget(
+            Paragraph::new(format!("  {msg}")).style(Style::default().fg(c_muted())),
+            chunks[2],
+        );
+        return;
+    }
+
+    let sel_idx = selected.min(matches.len() - 1);
+    let inner_w = chunks[2].width.saturating_sub(2) as usize;
+    let list_items: Vec<ListItem> = matches
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let num_tag = format!("#{:<2} ", i + 1);
+            let badge_color = match item.kind {
+                CopyItemKind::BashSnippet => c_ok(),
+                CopyItemKind::BashCommand => c_accent(),
+                CopyItemKind::BashOutput => c_warn(),
+                CopyItemKind::CodeBlock => c_accent_alt(),
+                CopyItemKind::Response => c_branch(),
+            };
+            let badge_text = format!("[{}]", sanitize_terminal_text(&item.badge));
+            let meta = if item.line_count > 1 {
+                format!("  {}L", item.line_count)
+            } else {
+                format!("  {}c", item.content.chars().count())
+            };
+            let overhead = num_tag.width() + badge_text.width() + 2 + meta.width();
+            let sum_budget = inner_w.saturating_sub(overhead).max(10);
+            let shown = truncate_display(&sanitize_terminal_text(&item.summary), sum_budget);
+            let pad = inner_w
+                .saturating_sub(num_tag.width() + badge_text.width() + 1 + shown.width() + meta.width());
+            ListItem::new(Line::from(vec![
+                Span::styled(num_tag, Style::default().fg(c_muted())),
+                Span::styled(
+                    badge_text,
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(shown, Style::default().fg(c_surface_fg())),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(meta, Style::default().fg(c_muted())),
+            ]))
+        })
+        .collect();
+    let list = List::new(list_items)
+        .highlight_style(list_highlight_style())
+        .highlight_symbol("▸ ");
+    let mut list_state = ListState::default();
+    list_state.select(Some(sel_idx));
+    frame.render_stateful_widget(list, chunks[2], &mut list_state);
+
+    // 4 & 5. Live preview pane for the selected item.
+    if show_preview {
+        let item = matches[sel_idx];
+        let char_count = item.content.chars().count();
+        let header_detail = match &item.context {
+            Some(ctx) => format!(
+                " Preview: $ {} ({}L · {}c) ",
+                truncate_inline(ctx, (chunks[3].width as usize).saturating_sub(32).max(12)),
+                item.line_count,
+                char_count
+            ),
+            None => format!(
+                " Preview ({} · {}L · {}c) ",
+                sanitize_terminal_text(&item.badge),
+                item.line_count,
+                char_count
+            ),
+        };
+        let rule_len = (chunks[3].width as usize).saturating_sub(header_detail.width() + 3);
+        let divider = Line::from(vec![
+            Span::styled(" ──", Style::default().fg(c_border_subtle())),
+            Span::styled(header_detail, Style::default().fg(c_muted())),
+            Span::styled("─".repeat(rule_len), Style::default().fg(c_border_subtle())),
+        ]);
+        frame.render_widget(Paragraph::new(divider), chunks[3]);
+
+        let max_lines = chunks[4].height as usize;
+        let max_cols = chunks[4].width.saturating_sub(2) as usize;
+        let lang = match item.kind {
+            CopyItemKind::BashSnippet | CopyItemKind::BashCommand => crate::highlight::Lang::Shell,
+            CopyItemKind::CodeBlock => crate::highlight::detect_lang(&item.badge),
+            CopyItemKind::BashOutput | CopyItemKind::Response => crate::highlight::Lang::Generic,
+        };
+        let is_code = matches!(
+            item.kind,
+            CopyItemKind::BashSnippet | CopyItemKind::BashCommand | CopyItemKind::CodeBlock
+        );
+        let bg = if is_code && c_code_bg() != Color::Reset {
+            c_code_bg()
+        } else {
+            c_surface_bg()
+        };
+        let mut in_block_comment = false;
+        let raw_lines: Vec<&str> = item.content.lines().collect();
+        let overflow = raw_lines.len() > max_lines;
+        let take_n = if overflow {
+            max_lines.saturating_sub(1)
+        } else {
+            max_lines
+        };
+        let mut preview_lines: Vec<Line<'static>> = Vec::with_capacity(max_lines);
+        for raw in raw_lines.iter().take(take_n) {
+            let clean = truncate_display(&sanitize_terminal_text(raw), max_cols.max(8));
+            let mut spans = vec![Span::styled(" ", Style::default().bg(bg))];
+            if is_code {
+                for mut sp in crate::highlight::highlight_line_stateful(lang, &clean, &mut in_block_comment) {
+                    sp.style = sp.style.bg(bg);
+                    spans.push(sp);
+                }
+            } else {
+                spans.push(Span::styled(clean, Style::default().fg(c_surface_fg()).bg(bg)));
+            }
+            preview_lines.push(Line::from(spans));
+        }
+        if overflow {
+            let rem = raw_lines.len() - take_n;
+            preview_lines.push(Line::from(Span::styled(
+                format!(" … +{rem} more line{}", if rem == 1 { "" } else { "s" }),
+                Style::default().fg(c_muted()).bg(bg),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(preview_lines).style(Style::default().bg(bg)),
+            chunks[4],
+        );
     }
 }
 
@@ -1057,6 +1294,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
     let provider_keys = format!("{ALT_P_LABEL} / F2");
     let model_keys = format!("{ALT_M_LABEL} / F3");
     let raw_keys = format!("{ALT_R_LABEL} / F4");
+    let copy_keys = format!("{ALT_C_LABEL} / F5");
     let sections: &[(&str, &[(&str, &str)])] = &[
         (
             "Frequent & Modes",
@@ -1090,6 +1328,8 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
                 ("Ctrl+T", "Collapse / expand model reasoning blocks"),
                 ("Ctrl+E", "Toggle compact vs. full tool output (when composer empty; else line end)"),
                 ("Ctrl+O", "Copy last assistant response to clipboard (OSC 52 + OS)"),
+                (copy_keys.as_str(), "Open /copy picker for latest bash commands, outputs & code blocks"),
+                ("Mouse drag", "Select & copy transcript text directly (2× word · 3× full line)"),
                 (raw_keys.as_str(), "Toggle borderless raw native scrollback for text selection"),
                 ("PgUp / PgDn", "Scroll transcript (also Shift+↑/↓, Ctrl+U/D, mouse wheel, Home/End)"),
             ],

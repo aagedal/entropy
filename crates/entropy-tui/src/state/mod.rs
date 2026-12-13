@@ -2,12 +2,18 @@
 
 mod commands;
 mod composer;
+mod copy;
 mod events;
 mod tree;
 #[cfg(test)]
 mod tests;
 
 pub use composer::Composer;
+pub use copy::{
+    CopyFilterTab, CopyItem, CopyItemKind, default_copy_tab, filtered_copy_items,
+};
+#[cfg(test)]
+pub use copy::extract_fenced_code_blocks;
 pub use tree::{
     build_session_tree, filtered_models, filtered_providers, filtered_sessions,
 };
@@ -26,6 +32,7 @@ use entropy::{
     TurnMetrics, WireProtocol, WorkspaceTrustStatus, WorkspaceTrustStore, find_provider_preset,
     skills,
 };
+use ratatui::layout::Rect;
 use ratatui::text::Line;
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -54,6 +61,67 @@ pub struct TranscriptSearch {
     /// When `true`, the next draw pass snaps the transcript viewport directly onto `matches[current]`
     /// so typing a search query immediately scrolls to the first hit without a 1-frame lag.
     pub pending_jump: Cell<bool>,
+}
+
+/// A position inside the rendered chat transcript (`line` is 0-based absolute rendered line,
+/// `col` is 0-based display column within the transcript inner area).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SelectionPoint {
+    pub line: usize,
+    pub col: usize,
+}
+
+/// Mouse text-selection granularity (single-click drag, double-click word, triple-click line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionMode {
+    Char,
+    Word,
+    Line,
+}
+
+/// Active mouse text selection inside the chat transcript viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptSelection {
+    pub anchor: SelectionPoint,
+    pub head: SelectionPoint,
+    pub dragging: bool,
+    pub mode: SelectionMode,
+}
+
+impl TranscriptSelection {
+    /// Returns `(start, end)` ordered so `start <= end`.
+    pub fn ordered(self) -> (SelectionPoint, SelectionPoint) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.head
+    }
+}
+
+/// Active mouse text selection in screen cell coordinates (used while a modal overlay is open).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenSelection {
+    pub anchor: (u16, u16),
+    pub head: (u16, u16),
+    pub dragging: bool,
+}
+
+impl ScreenSelection {
+    /// Returns `((start_row, start_col), (end_row, end_col))` ordered in reading order.
+    pub fn ordered_row_col(self) -> ((u16, u16), (u16, u16)) {
+        let a = (self.anchor.1, self.anchor.0);
+        let b = (self.head.1, self.head.0);
+        if a <= b { (a, b) } else { (b, a) }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.head
+    }
 }
 
 /// Layout parameters that determine how finalized transcript messages render.
@@ -845,6 +913,12 @@ pub enum Overlay {
         selected: usize,
         original_theme: String,
     },
+    Copy {
+        items: Vec<CopyItem>,
+        tab: CopyFilterTab,
+        filter: String,
+        selected: usize,
+    },
     Mcp,
     TrustWorkspace,
     Shortcuts {
@@ -926,6 +1000,10 @@ pub enum CommandAction {
         query: String,
     },
     CopyLastResponse,
+    CopyText {
+        label: String,
+        text: String,
+    },
     EditMemory,
     EditConfig,
     RefreshGit,
@@ -1051,6 +1129,22 @@ pub struct AppState {
     pub overlay_max_scroll: Cell<usize>,
     pub overlay_scroll: usize,
     pub composer_width: Cell<usize>,
+    /// Last rendered inner transcript viewport rect (excluding top border), used for mouse hit-testing.
+    pub transcript_viewport: Cell<Rect>,
+    /// Usable display columns inside `transcript_viewport` (excluding right scrollbar column if active).
+    pub transcript_text_width: Cell<u16>,
+    /// Layout width passed to `TranscriptLayoutKey` on the last transcript draw.
+    pub transcript_render_width: Cell<usize>,
+    /// First visible absolute line index rendered on the last transcript draw.
+    pub transcript_scroll_top: Cell<usize>,
+    /// Total rendered transcript lines on the last transcript draw.
+    pub transcript_total_lines: Cell<usize>,
+    /// Active mouse text selection inside the transcript (when no modal overlay is active).
+    pub transcript_selection: Option<TranscriptSelection>,
+    /// Active screen-coordinate mouse selection (when a modal overlay is open).
+    pub screen_selection: Option<ScreenSelection>,
+    /// Tracks consecutive left clicks `(time, col, row, count)` for double/triple-click selection.
+    pub last_mouse_click: Option<(Instant, u16, u16, u8)>,
     pub auto_follow: bool,
     pub tick: u64,
     pub should_quit: bool,
@@ -1201,6 +1295,14 @@ impl AppState {
             overlay_max_scroll: Cell::new(0),
             overlay_scroll: 0,
             composer_width: Cell::new(0),
+            transcript_viewport: Cell::new(Rect::default()),
+            transcript_text_width: Cell::new(0),
+            transcript_render_width: Cell::new(0),
+            transcript_scroll_top: Cell::new(0),
+            transcript_total_lines: Cell::new(0),
+            transcript_selection: None,
+            screen_selection: None,
+            last_mouse_click: None,
             auto_follow: true,
             tick: 0,
             should_quit: false,
@@ -1846,6 +1948,43 @@ impl AppState {
         self.auto_follow = true;
     }
 
+    /// Computes the current top-visible transcript line index, matching `draw_transcript`.
+    pub fn current_transcript_scroll_top(&self) -> usize {
+        let max = self.max_scroll.get();
+        if self.auto_follow || max == 0 {
+            max
+        } else {
+            self.scroll_top_anchor
+                .get()
+                .unwrap_or_else(|| max.saturating_sub(self.scroll_from_bottom.min(max)))
+                .min(max)
+        }
+    }
+
+    /// Clears any active mouse text selection (transcript or overlay).
+    pub fn clear_selection(&mut self) {
+        self.transcript_selection = None;
+        self.screen_selection = None;
+    }
+
+    /// Registers a left-button click at `(col, row)` and returns the click streak (`1`, `2`, or `3`).
+    pub fn register_mouse_click(&mut self, col: u16, row: u16) -> u8 {
+        const MULTI_CLICK_MS: u128 = 450;
+        let now = Instant::now();
+        let count = match self.last_mouse_click {
+            Some((prev_at, prev_col, prev_row, prev_count))
+                if prev_col == col
+                    && prev_row == row
+                    && now.duration_since(prev_at).as_millis() <= MULTI_CLICK_MS =>
+            {
+                if prev_count >= 3 { 1 } else { prev_count + 1 }
+            }
+            _ => 1,
+        };
+        self.last_mouse_click = Some((now, col, row, count));
+        count
+    }
+
     pub fn open_transcript_search(&mut self) {
         if self.transcript_search.is_none() {
             self.transcript_search = Some(TranscriptSearch::default());
@@ -1929,6 +2068,7 @@ impl AppState {
         self.queued_prompt = None;
         self.queued_turn_items.clear();
         self.close_transcript_search();
+        self.clear_selection();
         self.active_subagents.clear();
         self.subagent_order.clear();
         if clear_checkpoints {

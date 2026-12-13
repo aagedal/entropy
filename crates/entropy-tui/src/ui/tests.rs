@@ -2199,3 +2199,176 @@ fn transcript_search_cache_tracks_rolling_live_tool_output_and_close_reopen() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn selection_test_state(tag: &str) -> (AppState, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!("entropy-tui-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new(tag);
+    let conn = Connection::pending(&crate::connect::ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(65_536),
+        ..Default::default()
+    });
+    let state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat,
+    );
+    (state, root)
+}
+
+#[test]
+fn transcript_mouse_selection_unwraps_soft_wrapped_bash_strips_gutters_and_highlights() {
+    let (mut state, root) = selection_test_state("sel-unwrap");
+    // Long bash command that will soft-wrap onto a `  ↳ ` continuation line on a 50-col terminal,
+    // followed by a second bash command line inside the same code block.
+    let long_cmd = "curl -fsSL https://example.com/install-script.sh | sh -s -- --yes";
+    let second_cmd = "cargo test -p entropy-tui";
+    state.chat.messages.push(json!({
+        "role": "assistant",
+        "content": format!("Run these commands:\n```bash\n{long_cmd}\n{second_cmd}\n```")
+    }));
+
+    let mut term = Terminal::new(TestBackend::new(50, 22)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+
+    let vp = state.transcript_viewport.get();
+    assert!(vp.width > 0 && vp.height > 0);
+    let buf = term.backend().buffer();
+
+    // Locate the first line of the wrapped bash command (`curl -fsSL ...`) and the `cargo test` line.
+    let mut curl_row = None;
+    let mut cont_row = None;
+    let mut cargo_row = None;
+    for r in vp.y..(vp.y + vp.height) {
+        let mut row_txt = String::new();
+        for c in vp.x..(vp.x + vp.width) {
+            row_txt.push_str(buf.cell((c, r)).unwrap().symbol());
+        }
+        if row_txt.contains("curl -fsSL") {
+            curl_row = Some(r);
+        }
+        if row_txt.contains("↳ ") {
+            cont_row = Some(r);
+        }
+        if row_txt.contains("cargo test") {
+            cargo_row = Some(r);
+        }
+    }
+    let curl_row = curl_row.expect("expected curl line in rendered transcript");
+    let cont_row = cont_row.expect("expected soft-wrapped `↳ ` continuation line");
+    let cargo_row = cargo_row.expect("expected second command line");
+    let scroll_top = state.transcript_scroll_top.get();
+    let curl_line = scroll_top + (curl_row - vp.y) as usize;
+    let cont_line = scroll_top + (cont_row - vp.y) as usize;
+    let cargo_line = scroll_top + (cargo_row - vp.y) as usize;
+    assert_eq!(cont_line, curl_line + 1);
+
+    // 1. Multi-line selection across wrapped line + second line: unwraps `↳ ` and strips `│ `!
+    let sel = crate::state::TranscriptSelection {
+        anchor: crate::state::SelectionPoint { line: curl_line, col: 4 },
+        head: crate::state::SelectionPoint { line: cargo_line, col: 40 },
+        dragging: false,
+        mode: crate::state::SelectionMode::Char,
+    };
+    let extracted = extract_transcript_selection(&state, sel).expect("selection text");
+    assert_eq!(extracted, format!("{long_cmd}\n{second_cmd}"));
+
+    // 2. Triple-click on the wrapped continuation row selects the ENTIRE unwrapped command!
+    let (ls, le) = select_transcript_line(&state, cont_line).expect("line bounds");
+    assert_eq!(ls.line, curl_line);
+    assert_eq!(le.line, cont_line);
+    let line_sel = crate::state::TranscriptSelection {
+        anchor: ls,
+        head: le,
+        dragging: false,
+        mode: crate::state::SelectionMode::Line,
+    };
+    assert_eq!(
+        extract_transcript_selection(&state, line_sel).as_deref(),
+        Some(long_cmd)
+    );
+
+    // 3. Double-click on `entropy-tui` selects the full hyphenated CLI token.
+    let (ws, we) = select_transcript_word(
+        &state,
+        crate::state::SelectionPoint { line: cargo_line, col: 20 },
+    )
+    .expect("word bounds");
+    let word_sel = crate::state::TranscriptSelection {
+        anchor: ws,
+        head: we,
+        dragging: false,
+        mode: crate::state::SelectionMode::Word,
+    };
+    assert_eq!(
+        extract_transcript_selection(&state, word_sel).as_deref(),
+        Some("entropy-tui")
+    );
+
+    // 4. Visual highlight renders `Modifier::REVERSED` on the selected cells without spilling into fill padding.
+    state.transcript_selection = Some(word_sel);
+    term.draw(|f| draw(f, &state)).unwrap();
+    let buf2 = term.backend().buffer();
+    let mut reversed_text = String::new();
+    for c in vp.x..(vp.x + vp.width) {
+        let cell = buf2.cell((c, cargo_row)).unwrap();
+        if cell.modifier.contains(ratatui::style::Modifier::REVERSED) {
+            reversed_text.push_str(cell.symbol());
+        }
+    }
+    assert_eq!(reversed_text, "entropy-tui");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn copy_overlay_and_screen_selection_render_and_extract_cleanly() {
+    let (mut state, root) = selection_test_state("copy-ovl");
+    state.chat.messages.push(json!({
+        "role": "assistant",
+        "content": "Deploy with:\n```bash\ndocker compose up -d --build\n```"
+    }));
+    assert!(state.open_copy_overlay(None));
+
+    let mut term = Terminal::new(TestBackend::new(96, 26)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let txt = render_buf_text(term.backend().buffer());
+    assert!(txt.contains("Copy · Bash"), "{txt}");
+    assert!(txt.contains("docker compose up -d --build"), "{txt}");
+    assert!(txt.contains("Preview"), "{txt}");
+
+    // Overlay screen-buffer selection highlights & extracts text cleanly.
+    let buf = term.backend().buffer();
+    let mut found_pos = None;
+    for r in 0..buf.area.height {
+        let mut row_s = String::new();
+        for c in 0..buf.area.width {
+            row_s.push_str(buf.cell((c, r)).unwrap().symbol());
+        }
+        if let Some(byte_idx) = row_s.find("docker compose") {
+            let col = unicode_width::UnicodeWidthStr::width(&row_s[..byte_idx]);
+            found_pos = Some((col as u16, r));
+            break;
+        }
+    }
+    let (x, y) = found_pos.expect("expected docker compose in Copy overlay");
+    let screen_sel = crate::state::ScreenSelection {
+        anchor: (x, y),
+        head: (x + 14, y),
+        dragging: false,
+    };
+    state.screen_selection = Some(screen_sel);
+    term.draw(|f| draw(f, &state)).unwrap();
+    let extracted = crate::ui::extract_screen_selection(term.backend().buffer(), screen_sel)
+        .expect("screen selection text");
+    assert_eq!(extracted, "docker compose");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
