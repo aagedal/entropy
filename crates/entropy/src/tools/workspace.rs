@@ -3579,6 +3579,7 @@ fn write_file_contained(
     }
     drop(f);
     #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
     if let Some(perms) = existing_perms.as_ref()
         && perms.readonly()
     {
