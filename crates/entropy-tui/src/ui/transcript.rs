@@ -3,6 +3,7 @@
 //! blocks), thinking blocks, viewport-sliced rendering, and scrollback formatting.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -14,16 +15,19 @@ use ratatui::widgets::{
 use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::state::{AppState, NoticeEntry, TranscriptLayoutKey};
+use crate::state::{
+    AppState, NoticeEntry, StreamingRenderCache, StreamingThinkingCache, TranscriptLayoutKey,
+};
 use super::{
-    ALT_M_LABEL, ALT_P_LABEL, SPINNER, c_accent, c_accent_alt, c_badge_fg, c_border_subtle,
-    c_branch, c_code_bg, c_code_fg, c_diff_add_bg, c_diff_del_bg, c_err, c_err_bg, c_key_bg,
-    c_muted, c_ok, c_sel_bg, c_surface_bg, c_surface_fg, c_text_fg, c_tool_border, c_user_bg,
+    ALT_M_LABEL, ALT_P_LABEL, BRAND_PULSE, SPINNER, blend_color, c_accent, c_accent_alt,
+    c_badge_fg, c_border_subtle, c_branch, c_code_bg, c_code_fg, c_diff_add_bg, c_diff_del_bg,
+    c_err, c_err_bg, c_key_bg, c_muted, c_ok, c_sel_bg, c_surface_bg, c_surface_fg, c_text_fg,
+    c_think_bg, c_think_border, c_think_fg, c_tool_accent, c_tool_bg, c_tool_border, c_user_bg,
     c_user_border, c_user_fg, c_warn,
 };
 use super::format::{
     extract_image_names, extract_text, sanitize_terminal_multiline, sanitize_terminal_text,
-    summarize_tool_args, truncate_display, wrap_plain,
+    sanitize_terminal_text_cow, summarize_tool_args, truncate_display, wrap_plain,
 };
 
 pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -56,10 +60,16 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
         0
     };
 
-    // Build lightweight segments: either a reference into `cache.rendered_messages[idx]` or a small
-    // transient Vec (welcome card, notices, live unfinalized tool cards, streaming reply).
+    // Build lightweight segments referencing cached finalized messages or streaming caches directly
+    // so 80ms spinner ticks and scrolling clone ONLY the lines inside the visible viewport.
     enum Segment {
         Cached(usize),
+        StreamingThinkPrefix,
+        StreamingThinkTail,
+        /// Slice of `cache.streaming.prefix_lines[..end]`.
+        StreamingContentPrefix(usize),
+        /// Slice of `cache.streaming.tail_lines[..end]` (omitting the last row when it carries the live cursor).
+        StreamingContentTail(usize),
         Owned(Vec<Line<'static>>),
     }
 
@@ -126,54 +136,110 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
         push_owned(&mut segments, &mut total_lines, rem_notices);
     }
 
-    // Live streaming reasoning & assistant output.
+    // Live streaming reasoning & assistant output (incrementally cached for O(1) spinner ticks).
     if state.busy {
-        let mut live_lines = Vec::new();
+        let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
         if !state.streaming_reasoning.is_empty() {
-            render_thinking(
-                &mut live_lines,
+            update_streaming_thinking_cache(
+                &mut cache.streaming_thinking,
                 &state.streaming_reasoning,
                 state.show_thinking,
                 width,
-                true,
+                theme_gen,
             );
-        }
-        let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
-        if !state.streaming_content.is_empty() {
-            let body_w = width.saturating_sub(3).max(16);
-            if cache.streaming.width != body_w
-                || cache.streaming.theme_gen != theme_gen
-                || cache.streaming.content != state.streaming_content
-            {
-                cache.streaming.rows = render_markdown_rows(&state.streaming_content, body_w);
-                cache.streaming.content.clear();
-                cache.streaming.content.push_str(&state.streaming_content);
-                cache.streaming.width = body_w;
-                cache.streaming.theme_gen = theme_gen;
+            if !state.show_thinking {
+                let mut collapsed = Vec::with_capacity(2);
+                push_collapsed_thinking_line(
+                    &mut collapsed,
+                    cache.streaming_thinking.char_count,
+                    cache.streaming_thinking.preview_snippet.as_deref(),
+                    width,
+                    Some(spin),
+                );
+                collapsed.push(Line::default());
+                push_owned(&mut segments, &mut total_lines, collapsed);
+            } else {
+                let hdr = vec![build_thinking_header_line(
+                    cache.streaming_thinking.char_count,
+                    Some(spin),
+                    width,
+                )];
+                push_owned(&mut segments, &mut total_lines, hdr);
+                if !cache.streaming_thinking.prefix_lines.is_empty() {
+                    total_lines += cache.streaming_thinking.prefix_lines.len();
+                    segments.push(Segment::StreamingThinkPrefix);
+                }
+                if !cache.streaming_thinking.tail_lines.is_empty() {
+                    total_lines += cache.streaming_thinking.tail_lines.len();
+                    segments.push(Segment::StreamingThinkTail);
+                }
+                push_owned(
+                    &mut segments,
+                    &mut total_lines,
+                    vec![build_thinking_footer_line(width), Line::default()],
+                );
             }
-            let mut body = cache.streaming.rows.clone();
+        }
+        if !state.streaming_content.is_empty() {
+            update_streaming_content_cache(
+                &mut cache.streaming,
+                &state.streaming_content,
+                width,
+                theme_gen,
+            );
             let cursor_glyph = if (state.tick / 4).is_multiple_of(2) {
                 "▍"
             } else {
                 "▎"
             };
             let cursor_span = Span::styled(cursor_glyph, Style::default().fg(c_accent()));
-            if let Some(last_row) = body.last_mut() {
-                last_row.push(cursor_span);
-            } else {
-                body.push(vec![cursor_span]);
-            }
-            render_assistant_block(
-                &mut live_lines,
-                vec![Span::styled(
-                    format!("{spin} Entropy"),
-                    Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
-                )],
-                body,
-                width,
+
+            // Header row (` ⠋ Entropy`).
+            push_owned(
+                &mut segments,
+                &mut total_lines,
+                vec![Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(
+                        format!("{spin} Entropy"),
+                        Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
+                    ),
+                ])],
             );
-            live_lines.push(Line::default());
+
+            // Borrow cached prefix/tail slices directly; clone ONLY the very last line to append
+            // the pulsing cursor glyph.
+            let prefix_len = cache.streaming.prefix_lines.len();
+            let tail_len = cache.streaming.tail_lines.len();
+            if tail_len > 0 {
+                if prefix_len > 0 {
+                    total_lines += prefix_len;
+                    segments.push(Segment::StreamingContentPrefix(prefix_len));
+                }
+                if tail_len > 1 {
+                    total_lines += tail_len - 1;
+                    segments.push(Segment::StreamingContentTail(tail_len - 1));
+                }
+                let mut last_line = cache.streaming.tail_lines[tail_len - 1].clone();
+                last_line.spans.push(cursor_span);
+                push_owned(&mut segments, &mut total_lines, vec![last_line, Line::default()]);
+            } else if prefix_len > 0 {
+                if prefix_len > 1 {
+                    total_lines += prefix_len - 1;
+                    segments.push(Segment::StreamingContentPrefix(prefix_len - 1));
+                }
+                let mut last_line = cache.streaming.prefix_lines[prefix_len - 1].clone();
+                last_line.spans.push(cursor_span);
+                push_owned(&mut segments, &mut total_lines, vec![last_line, Line::default()]);
+            } else {
+                push_owned(
+                    &mut segments,
+                    &mut total_lines,
+                    vec![Line::from(vec![Span::raw("  "), cursor_span]), Line::default()],
+                );
+            }
         } else if state.streaming_reasoning.is_empty() && state.pending_approval.is_none() {
+            let mut live_lines = Vec::new();
             let phase_text = state
                 .busy_label
                 .as_deref()
@@ -191,46 +257,86 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
                 width,
             );
             live_lines.push(Line::default());
+            push_owned(&mut segments, &mut total_lines, live_lines);
         }
-        push_owned(&mut segments, &mut total_lines, live_lines);
     }
 
     let max_scroll = total_lines.saturating_sub(visible);
     state.max_scroll.set(max_scroll);
 
-    // If in-transcript search (`Ctrl+F`) is active, scan rendered lines BEFORE finalizing
-    // `scroll_top` so typing a query immediately jumps to match #1 on the same frame.
+    // Helper to borrow a segment's line slice without cloning.
+    fn seg_slice<'a>(
+        seg: &'a Segment,
+        cache: &'a crate::state::TranscriptCache,
+    ) -> &'a [Line<'static>] {
+        match seg {
+            Segment::Cached(idx) => cache.rendered_messages[*idx].as_deref().unwrap_or(&[]),
+            Segment::StreamingThinkPrefix => cache.streaming_thinking.prefix_lines.as_slice(),
+            Segment::StreamingThinkTail => cache.streaming_thinking.tail_lines.as_slice(),
+            Segment::StreamingContentPrefix(end) => &cache.streaming.prefix_lines[..*end],
+            Segment::StreamingContentTail(end) => &cache.streaming.tail_lines[..*end],
+            Segment::Owned(v) => v.as_slice(),
+        }
+    }
+
+    // If in-transcript search (`Ctrl+F`) is active, reuse cached match line indices whenever the
+    // query & transcript dimensions haven't changed (O(1) on scroll/next/prev/tick).
     let search_needle = state
         .transcript_search
         .as_ref()
         .map(|s| s.query.trim().to_ascii_lowercase())
         .filter(|q| !q.is_empty());
     let active_match_line: Option<usize> = if let Some(ref needle) = search_needle {
-        let mut match_lines = Vec::new();
-        let mut line_idx = 0usize;
-        for seg in &segments {
-            let slice: &[Line<'static>] = match seg {
-                Segment::Cached(idx) => cache.rendered_messages[*idx].as_deref().unwrap_or(&[]),
-                Segment::Owned(v) => v.as_slice(),
-            };
-            for line in slice {
-                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-                if text.to_ascii_lowercase().contains(needle.as_str()) {
-                    match_lines.push(line_idx);
+        let live_tool_bytes: usize = state.live_tool_outputs.values().map(String::len).sum();
+        let search_cache_hit = cache.search.layout_key == Some(layout_key)
+            && cache.search.query_lower == *needle
+            && cache.search.total_lines == total_lines
+            && cache.search.message_count == state.chat.messages.len()
+            && cache.search.notice_count == state.notices.len()
+            && cache.search.streaming_content_len == state.streaming_content.len()
+            && cache.search.streaming_reasoning_len == state.streaming_reasoning.len()
+            && cache.search.live_tool_bytes == live_tool_bytes;
+
+        if !search_cache_hit {
+            let mut match_lines = Vec::new();
+            let mut line_idx = 0usize;
+            // Reuse a single scratch buffer across all transcript lines instead of allocating per line.
+            let mut scratch = String::with_capacity(256);
+            for seg in &segments {
+                let slice = seg_slice(seg, &cache);
+                for line in slice {
+                    scratch.clear();
+                    for s in &line.spans {
+                        scratch.push_str(s.content.as_ref());
+                    }
+                    scratch.make_ascii_lowercase();
+                    if scratch.contains(needle.as_str()) {
+                        match_lines.push(line_idx);
+                    }
+                    line_idx += 1;
                 }
-                line_idx += 1;
             }
+            cache.search.query_lower.clear();
+            cache.search.query_lower.push_str(needle);
+            cache.search.total_lines = total_lines;
+            cache.search.layout_key = Some(layout_key);
+            cache.search.message_count = state.chat.messages.len();
+            cache.search.notice_count = state.notices.len();
+            cache.search.streaming_content_len = state.streaming_content.len();
+            cache.search.streaming_reasoning_len = state.streaming_reasoning.len();
+            cache.search.live_tool_bytes = live_tool_bytes;
+            cache.search.match_lines = match_lines;
+            *state.transcript_search_matches.borrow_mut() = cache.search.match_lines.clone();
         }
-        let chosen = if match_lines.is_empty() {
+        let chosen = if cache.search.match_lines.is_empty() {
             None
         } else {
             let cur = state
                 .transcript_search
                 .as_ref()
-                .map_or(0, |s| s.current % match_lines.len());
-            Some(match_lines[cur])
+                .map_or(0, |s| s.current % cache.search.match_lines.len());
+            Some(cache.search.match_lines[cur])
         };
-        *state.transcript_search_matches.borrow_mut() = match_lines;
         if let Some(search) = state.transcript_search.as_ref()
             && search.pending_jump.replace(false)
             && let Some(target_line) = chosen
@@ -240,6 +346,9 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
         }
         chosen
     } else {
+        if !cache.search.match_lines.is_empty() || !cache.search.query_lower.is_empty() {
+            cache.search.clear();
+        }
         state.transcript_search_matches.borrow_mut().clear();
         if let Some(search) = state.transcript_search.as_ref() {
             search.pending_jump.set(false);
@@ -268,10 +377,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
     let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(scroll_top));
     let mut cursor = 0usize;
     for seg in &segments {
-        let slice: &[Line<'static>] = match seg {
-            Segment::Cached(idx) => cache.rendered_messages[*idx].as_deref().unwrap_or(&[]),
-            Segment::Owned(v) => v.as_slice(),
-        };
+        let slice = seg_slice(seg, &cache);
         let seg_end = cursor + slice.len();
         if seg_end > scroll_top && cursor < end {
             let local_start = scroll_top.saturating_sub(cursor);
@@ -449,14 +555,18 @@ pub(super) fn highlight_search_matches_in_line(
 }
 
 fn shorten_home_path(path: &std::path::Path) -> String {
+    static HOME_PREFIX: OnceLock<Option<String>> = OnceLock::new();
+    let home_opt = HOME_PREFIX.get_or_init(|| {
+        directories::BaseDirs::new().map(|d| d.home_dir().display().to_string())
+    });
     let raw = path.display().to_string();
-    if let Some(dirs) = directories::BaseDirs::new() {
-        let home = dirs.home_dir().display().to_string();
-        if !home.is_empty() && raw.starts_with(&home) {
-            let rest = &raw[home.len()..];
-            if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
-                return format!("~{rest}");
-            }
+    if let Some(home) = home_opt.as_deref()
+        && !home.is_empty()
+        && raw.starts_with(home)
+    {
+        let rest = &raw[home.len()..];
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+            return format!("~{rest}");
         }
     }
     raw
@@ -476,60 +586,201 @@ fn welcome_tagline(seed: &str) -> &'static str {
     TAGLINES[hash % TAGLINES.len()]
 }
 
+/// Smooth triangle wave in `0.0..=1.0` with period `period` ticks.
+#[inline]
+fn smooth_wave(tick: usize, period: usize) -> f32 {
+    if period <= 1 {
+        return 0.0;
+    }
+    let pos = (tick % period) as f32 / (period as f32);
+    let tri = if pos < 0.5 { pos * 2.0 } else { (1.0 - pos) * 2.0 };
+    // Smoothstep easing (`3t² - 2t³`) for organic breathing motion.
+    tri * tri * (3.0 - 2.0 * tri)
+}
+
+/// Returns a subtle twinkling orbital spark character around the launch prism.
+#[inline]
+fn orbital_spark(tick: usize, offset: usize) -> (&'static str, f32) {
+    const SPARKS: &[(&str, f32)] = &[
+        (" ", 0.0),
+        (" ", 0.0),
+        ("·", 0.25),
+        ("✧", 0.65),
+        ("✦", 1.0),
+        ("✧", 0.65),
+        ("·", 0.25),
+        (" ", 0.0),
+        (" ", 0.0),
+        ("∘", 0.35),
+        (" ", 0.0),
+        (" ", 0.0),
+    ];
+    let idx = ((tick / 3) + offset) % SPARKS.len();
+    SPARKS[idx]
+}
+
 fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: usize) {
     let card_max = width.saturating_sub(6).clamp(24, 78);
     let card_inner = card_max.saturating_sub(4).max(16);
-    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let tick = state.tick as usize;
+    let spin = SPINNER[tick % SPINNER.len()];
+    let has_color = c_accent() != Color::Reset;
+
+    // Gentle continuous breathing phase on the launch screen (slightly livelier while connecting).
+    let period = if state.connection.connecting { 24 } else { 40 };
+    let breath = smooth_wave(tick, period);
+    let breath_alt = smooth_wave(tick + period / 3, period);
 
     let mut body: Vec<Vec<Span<'static>>> = Vec::new();
-    // Show a compact geometric Entropy prism crest + tagline + live theme swatch on comfortable
-    // terminals; collapse gracefully on narrow splits or tiny `--inline` viewports.
+    // Show a compact animated geometric Entropy prism crest + shimmering wordmark + live theme
+    // swatch + traveling signal rule on comfortable terminals; collapse gracefully on narrow splits.
     if card_inner >= 50 {
         let ver = concat!("v", env!("CARGO_PKG_VERSION"));
         let tagline = welcome_tagline(&state.chat.id);
         let theme_name = super::active_theme_name();
-        // While connecting (when the animation ticker is already active), shimmer the prism core
-        // subtly; once idle, render completely still with zero background ticks.
-        let (crest_mid, crest_mid_col) = if state.connection.connecting {
-            const CREST_FRAMES: &[&str] = &["  ◢◈◆◈◣ ", "  ◢◇❖◇◣ ", "  ◢◆◈◆◣ ", "  ◢◈◇◈◣ "];
-            let phase = (state.tick as usize / 3) % CREST_FRAMES.len();
-            let col = if phase.is_multiple_of(2) {
-                c_accent_alt()
-            } else {
-                c_accent()
-            };
-            (CREST_FRAMES[phase], col)
-        } else {
-            ("  ◢◈◆◈◣ ", c_accent_alt())
+
+        const CREST_FRAMES: &[&str] = &["◢◈◆◈◣", "◢◇❖◇◣", "◢◆◈◆◣", "◢◈◇◈◣"];
+        let crest_step = if state.connection.connecting { 3 } else { 6 };
+        let crest_phase = (tick / crest_step) % CREST_FRAMES.len();
+        let crest_mid_core = CREST_FRAMES[crest_phase];
+
+        let top_col = blend_color(c_accent(), c_accent_alt(), breath);
+        let mid_col = blend_color(c_accent_alt(), c_accent(), breath_alt);
+        let bot_col = blend_color(c_branch(), c_accent(), breath * 0.6);
+
+        let (sp_tl, sp_tl_b) = orbital_spark(tick, 0);
+        let (sp_tr, sp_tr_b) = orbital_spark(tick, 5);
+        let (sp_ml, sp_ml_b) = orbital_spark(tick, 9);
+        let (sp_mr, sp_mr_b) = orbital_spark(tick, 3);
+        let (sp_bl, sp_bl_b) = orbital_spark(tick, 7);
+        let (sp_br, sp_br_b) = orbital_spark(tick, 11);
+
+        let spark_span = |glyph: &'static str, brightness: f32, col: Color| {
+            let fg = blend_color(c_border_subtle(), col, brightness);
+            Span::styled(glyph, Style::default().fg(fg))
         };
+
+        // Periodic light-shimmer sweep across the `ENTROPY` wordmark (every ~3.5s, resting crisp between sweeps).
+        const WORDMARK: &[&str] = &["E", "N", "T", "R", "O", "P", "Y"];
+        let sweep_cycle = tick % 44;
         let mut crest_top = vec![
-            Span::styled("   ◢▲◣  ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
-            Span::styled("ENTROPY", Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+            spark_span(sp_tl, sp_tl_b, c_accent()),
+            Span::raw(" "),
+            Span::styled(
+                "◢▲◣",
+                Style::default().fg(top_col).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            spark_span(sp_tr, sp_tr_b, c_accent_alt()),
+            Span::raw(" "),
+        ];
+        if has_color && (2..16).contains(&sweep_cycle) {
+            let center = (sweep_cycle as f32 - 2.0) * 0.65 - 1.0;
+            for (i, ch) in WORDMARK.iter().enumerate() {
+                let dist = (i as f32 - center).abs();
+                let glow = (1.0 - dist / 2.2).clamp(0.0, 1.0);
+                let col = if glow > 0.05 {
+                    blend_color(c_surface_fg(), c_accent(), glow)
+                } else {
+                    c_surface_fg()
+                };
+                crest_top.push(Span::styled(
+                    *ch,
+                    Style::default().fg(col).add_modifier(Modifier::BOLD),
+                ));
+            }
+        } else {
+            crest_top.push(Span::styled(
+                "ENTROPY",
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        crest_top.extend([
             Span::styled(format!(" {ver}"), Style::default().fg(c_muted())),
             Span::styled("  ·  ", Style::default().fg(c_border_subtle())),
             Span::styled(theme_name.to_string(), Style::default().fg(c_branch())),
-        ];
-        if card_inner >= 56 && c_accent() != Color::Reset {
-            crest_top.extend([
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c_accent())),
-                Span::styled("●", Style::default().fg(c_accent_alt())),
-                Span::styled("●", Style::default().fg(c_branch())),
-                Span::styled("●", Style::default().fg(c_ok())),
-            ]);
+        ]);
+        if card_inner >= 56 && has_color {
+            let swatch_colors = [c_accent(), c_accent_alt(), c_branch(), c_ok()];
+            let active_dot = if tick == 0 { None } else { Some((tick / 7) % 4) };
+            crest_top.push(Span::raw(" "));
+            for (idx, col) in swatch_colors.into_iter().enumerate() {
+                let glyph = if active_dot == Some(idx) { "◉" } else { "●" };
+                crest_top.push(Span::styled(glyph, Style::default().fg(col)));
+            }
         }
         body.push(crest_top);
+
+        // Row 2: shimmering prism core (`◢◈◆◈◣`) + italic tagline.
         body.push(vec![
-            Span::styled(crest_mid, Style::default().fg(crest_mid_col).add_modifier(Modifier::BOLD)),
-            Span::styled(tagline.to_string(), Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC)),
-        ]);
-        body.push(vec![
-            Span::styled("   ◥▼◤  ", Style::default().fg(c_branch())),
+            spark_span(sp_ml, sp_ml_b, c_branch()),
+            Span::raw(" "),
             Span::styled(
-                "─".repeat(card_inner.saturating_sub(9).min(46)),
-                Style::default().fg(c_border_subtle()),
+                crest_mid_core,
+                Style::default().fg(mid_col).add_modifier(Modifier::BOLD),
+            ),
+            spark_span(sp_mr, sp_mr_b, c_accent()),
+            Span::raw(" "),
+            Span::styled(
+                tagline.to_string(),
+                Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
             ),
         ]);
+
+        // Row 3: lower prism facet + traveling "entropy → order" signal pulse along the divider rule.
+        let rule_len = card_inner.saturating_sub(9).min(46);
+        let mut rule_row = vec![
+            Span::raw(" "),
+            spark_span(sp_bl, sp_bl_b, c_accent_alt()),
+            Span::raw(" "),
+            Span::styled("◥▼◤", Style::default().fg(bot_col)),
+            Span::raw(" "),
+            spark_span(sp_br, sp_br_b, c_branch()),
+            Span::raw(" "),
+        ];
+        if rule_len >= 12 {
+            // Smooth bounce pulse traveling across the divider rule.
+            let span_len = rule_len.saturating_sub(1).max(1);
+            let travel = tick % (span_len * 2);
+            let pos = if travel <= span_len {
+                travel
+            } else {
+                span_len * 2 - travel
+            };
+            let left_plain = pos.saturating_sub(2);
+            if left_plain > 0 {
+                rule_row.push(Span::styled(
+                    "─".repeat(left_plain),
+                    Style::default().fg(c_border_subtle()),
+                ));
+            }
+            let win_start = left_plain;
+            let win_end = (pos + 3).min(rule_len);
+            for col_i in win_start..win_end {
+                let dist = col_i.abs_diff(pos);
+                let (ch, col) = match dist {
+                    0 => ("◈", blend_color(c_accent(), c_accent_alt(), breath)),
+                    1 => ("━", blend_color(c_border_subtle(), c_accent(), 0.72)),
+                    _ => ("─", blend_color(c_border_subtle(), c_accent(), 0.35)),
+                };
+                rule_row.push(Span::styled(ch, Style::default().fg(col)));
+            }
+            if win_end < rule_len {
+                rule_row.push(Span::styled(
+                    "─".repeat(rule_len - win_end),
+                    Style::default().fg(c_border_subtle()),
+                ));
+            }
+        } else {
+            rule_row.push(Span::styled(
+                "─".repeat(rule_len),
+                Style::default().fg(c_border_subtle()),
+            ));
+        }
+        body.push(rule_row);
         body.push(vec![]);
     }
 
@@ -656,16 +907,25 @@ fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: us
         ]);
     }
 
+    let gem = BRAND_PULSE[(tick / 8) % BRAND_PULSE.len()];
+    let gem_col = blend_color(c_accent(), c_accent_alt(), breath);
+    let border_col = blend_color(c_border_subtle(), c_accent(), breath * 0.28);
     render_centered_card(
         out,
-        vec![Span::styled(
-            "◆ Entropy",
-            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-        )],
+        vec![
+            Span::styled(
+                format!("{gem} "),
+                Style::default().fg(gem_col).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Entropy",
+                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+            ),
+        ],
         body,
         card_max,
         width,
-        c_border_subtle(),
+        border_col,
         c_surface_bg(),
     );
     out.push(Line::default());
@@ -716,7 +976,7 @@ fn render_centered_card(
         line_spans.push(Span::styled("│ ", side_style));
         let mut used_w = 0usize;
         for span in row {
-            let clean = sanitize_terminal_text(&span.content);
+            let clean = sanitize_terminal_text_cow(&span.content);
             let sw = clean.width();
             if used_w >= inner_w {
                 break;
@@ -727,7 +987,7 @@ fn render_centered_card(
                 span.style
             };
             if used_w + sw <= inner_w {
-                line_spans.push(Span::styled(clean, style));
+                line_spans.push(Span::styled(clean.into_owned(), style));
                 used_w += sw;
             } else {
                 let cut = truncate_display(&clean, inner_w.saturating_sub(used_w));
@@ -789,7 +1049,7 @@ fn render_user_block(
         let mut line_spans = vec![Span::raw(" "), Span::styled("▌ ", bar_style)];
         let mut used_w = 0usize;
         for span in row {
-            let clean = sanitize_terminal_text(&span.content);
+            let clean = sanitize_terminal_text_cow(&span.content);
             let sw = clean.width();
             if used_w >= inner_w {
                 break;
@@ -800,7 +1060,7 @@ fn render_user_block(
                 span.style
             };
             if used_w + sw <= inner_w {
-                line_spans.push(Span::styled(clean, style));
+                line_spans.push(Span::styled(clean.into_owned(), style));
                 used_w += sw;
             } else {
                 let cut = truncate_display(&clean, inner_w.saturating_sub(used_w));
@@ -818,6 +1078,29 @@ fn render_user_block(
     }
 }
 
+/// Formats a single Markdown body row for open-canvas assistant output (`"  "` indent, width-bounded).
+fn format_assistant_body_row(row: Vec<Span<'static>>, max_body_w: usize) -> Line<'static> {
+    let mut line_spans = Vec::with_capacity(row.len() + 1);
+    line_spans.push(Span::raw("  "));
+    let mut used_w = 0usize;
+    for span in row {
+        let clean = sanitize_terminal_text_cow(&span.content);
+        let sw = clean.width();
+        if used_w >= max_body_w {
+            break;
+        }
+        if used_w + sw <= max_body_w {
+            line_spans.push(Span::styled(clean.into_owned(), span.style));
+            used_w += sw;
+        } else {
+            let cut = truncate_display(&clean, max_body_w.saturating_sub(used_w));
+            line_spans.push(Span::styled(cut, span.style));
+            break;
+        }
+    }
+    Line::from(line_spans)
+}
+
 /// Renders a full-width assistant response with a clean role header and open canvas body
 /// (zero right-hand border so code blocks and diffs get maximum width and copy cleanly).
 fn render_assistant_block(
@@ -832,28 +1115,120 @@ fn render_assistant_block(
 
     let max_body_w = viewport_width.saturating_sub(3).max(12);
     for row in body_rows {
-        let mut line_spans = vec![Span::raw("  ")];
-        let mut used_w = 0usize;
-        for span in row {
-            let clean = sanitize_terminal_text(&span.content);
-            let sw = clean.width();
-            if used_w >= max_body_w {
-                break;
-            }
-            if used_w + sw <= max_body_w {
-                line_spans.push(Span::styled(clean, span.style));
-                used_w += sw;
-            } else {
-                let cut = truncate_display(&clean, max_body_w.saturating_sub(used_w));
-                line_spans.push(Span::styled(cut, span.style));
-                break;
-            }
-        }
-        out.push(Line::from(line_spans));
+        out.push(format_assistant_body_row(row, max_body_w));
     }
 }
 
-/// Renders a compact full-width left-bar block (used for tool cards, notices, and thinking).
+/// Renders a framed left-rail block with distinct top corner, vertical rail, optional subtle
+/// surface tint, and crisp bottom rail cap (used to visually separate reasoning blocks vs tool cards).
+#[allow(clippy::too_many_arguments)]
+fn render_framed_rail_block(
+    out: &mut Vec<Line<'static>>,
+    top_corner: &'static str,
+    body_bar: &'static str,
+    bottom_corner: &'static str,
+    bottom_rule_ch: char,
+    header_spans: Vec<Span<'static>>,
+    body_rows: Vec<Vec<Span<'static>>>,
+    viewport_width: usize,
+    rail_color: Color,
+    row_bg: Option<Color>,
+) {
+    let max_w = viewport_width.saturating_sub(5).max(12);
+    let corner_style = match row_bg {
+        Some(bg) => Style::default().fg(rail_color).bg(bg),
+        None => Style::default().fg(rail_color),
+    };
+    let bar_style = corner_style;
+
+    // Header row (`  ╭─ ...` or `  ╭┄ ...` or `  ┏━ ...`).
+    let mut hdr = vec![Span::raw("  "), Span::styled(top_corner, corner_style)];
+    let mut hdr_w = 0usize;
+    let hdr_budget = max_w.saturating_sub(1);
+    for span in header_spans {
+        let clean = sanitize_terminal_text_cow(&span.content);
+        let sw = clean.width();
+        if hdr_w >= hdr_budget {
+            break;
+        }
+        let style = match (span.style.bg, row_bg) {
+            (None, Some(bg)) => span.style.bg(bg),
+            _ => span.style,
+        };
+        if hdr_w + sw <= hdr_budget {
+            hdr.push(Span::styled(clean.into_owned(), style));
+            hdr_w += sw;
+        } else {
+            let cut = truncate_display(&clean, hdr_budget.saturating_sub(hdr_w));
+            hdr_w += cut.width();
+            hdr.push(Span::styled(cut, style));
+            break;
+        }
+    }
+    if let Some(bg) = row_bg
+        && hdr_w < hdr_budget
+    {
+        hdr.push(Span::styled(
+            " ".repeat(hdr_budget - hdr_w),
+            Style::default().bg(bg),
+        ));
+    }
+    out.push(Line::from(hdr));
+
+    // Body rows (`  │ ...` or `  ┊ ...` or `  ┃ ...`).
+    for row in body_rows {
+        let mut line_spans = vec![Span::raw("  "), Span::styled(body_bar, bar_style)];
+        let mut used_w = 0usize;
+        for span in row {
+            let clean = sanitize_terminal_text_cow(&span.content);
+            let sw = clean.width();
+            if used_w >= max_w {
+                break;
+            }
+            let style = match (span.style.bg, row_bg) {
+                (None, Some(bg)) => span.style.bg(bg),
+                _ => span.style,
+            };
+            if used_w + sw <= max_w {
+                line_spans.push(Span::styled(clean.into_owned(), style));
+                used_w += sw;
+            } else {
+                let cut = truncate_display(&clean, max_w.saturating_sub(used_w));
+                used_w += cut.width();
+                line_spans.push(Span::styled(cut, style));
+                break;
+            }
+        }
+        if let Some(bg) = row_bg
+            && used_w < max_w
+        {
+            line_spans.push(Span::styled(" ".repeat(max_w - used_w), Style::default().bg(bg)));
+        }
+        out.push(Line::from(line_spans));
+    }
+
+    // Subtle bottom cap (`  ╰────────────` / `  ╰┄┄┄┄┄┄┄┄┄┄┄┄` / `  ┗━━━━━━━━━━━━`).
+    let cap_len = max_w.min(28);
+    let mut cap_str = String::with_capacity(bottom_corner.len() + cap_len * 3);
+    cap_str.push_str(bottom_corner);
+    for _ in 0..cap_len {
+        cap_str.push(bottom_rule_ch);
+    }
+    let mut cap = vec![Span::raw("  "), Span::styled(cap_str, corner_style)];
+    if let Some(bg) = row_bg {
+        let used_cap = bottom_corner.width() + cap_len;
+        let full_w = max_w + body_bar.width();
+        if used_cap < full_w {
+            cap.push(Span::styled(
+                " ".repeat(full_w - used_cap),
+                Style::default().bg(bg),
+            ));
+        }
+    }
+    out.push(Line::from(cap));
+}
+
+/// Renders a compact full-width left-bar block (used for notices).
 fn render_left_bar_block(
     out: &mut Vec<Line<'static>>,
     header_spans: Vec<Span<'static>>,
@@ -872,7 +1247,7 @@ fn render_left_bar_block(
     let mut hdr = vec![Span::raw("  "), Span::styled(bar_char, bar_style)];
     let mut hdr_w = 0usize;
     for span in header_spans {
-        let clean = sanitize_terminal_text(&span.content);
+        let clean = sanitize_terminal_text_cow(&span.content);
         let sw = clean.width();
         if hdr_w >= max_w {
             break;
@@ -882,7 +1257,7 @@ fn render_left_bar_block(
             _ => span.style,
         };
         if hdr_w + sw <= max_w {
-            hdr.push(Span::styled(clean, style));
+            hdr.push(Span::styled(clean.into_owned(), style));
             hdr_w += sw;
         } else {
             let cut = truncate_display(&clean, max_w.saturating_sub(hdr_w));
@@ -902,7 +1277,7 @@ fn render_left_bar_block(
         let mut line_spans = vec![Span::raw("  "), Span::styled(bar_char, bar_style)];
         let mut used_w = 0usize;
         for span in row {
-            let clean = sanitize_terminal_text(&span.content);
+            let clean = sanitize_terminal_text_cow(&span.content);
             let sw = clean.width();
             if used_w >= max_w {
                 break;
@@ -912,7 +1287,7 @@ fn render_left_bar_block(
                 _ => span.style,
             };
             if used_w + sw <= max_w {
-                line_spans.push(Span::styled(clean, style));
+                line_spans.push(Span::styled(clean.into_owned(), style));
                 used_w += sw;
             } else {
                 let cut = truncate_display(&clean, max_w.saturating_sub(used_w));
@@ -1051,21 +1426,44 @@ fn render_message_lines(
                         "⚙ ".to_string()
                     };
                     let icon_color = if state.busy { c_accent() } else { c_warn() };
-                    out.push(Line::from(vec![
+                    let row_bg = (c_tool_bg() != Color::Reset).then(c_tool_bg);
+                    let apply_bg = |st: Style| match row_bg {
+                        Some(bg) => st.bg(bg),
+                        None => st,
+                    };
+                    let max_w = width.saturating_sub(5).max(12);
+                    let sum_budget = max_w.saturating_sub(clean_name.width() + 7);
+                    let sum_text = if summary.is_empty() || sum_budget < 4 {
+                        String::new()
+                    } else {
+                        format!(" {}", truncate_display(&summary, sum_budget))
+                    };
+                    let name_pill = format!(" {clean_name} ");
+                    let used = 2 + name_pill.width() + sum_text.width();
+                    let mut spans = vec![
                         Span::raw("  "),
-                        Span::styled(icon, Style::default().fg(icon_color)),
+                        Span::styled("┃ ", apply_bg(Style::default().fg(icon_color))),
+                        Span::styled(icon, apply_bg(Style::default().fg(icon_color).add_modifier(Modifier::BOLD))),
                         Span::styled(
-                            clean_name.clone(),
-                            Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
+                            name_pill,
+                            Style::default()
+                                .fg(icon_color)
+                                .bg(if c_key_bg() != Color::Reset { c_key_bg() } else { row_bg.unwrap_or(Color::Reset) })
+                                .add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled(
-                            format!(
-                                " {}",
-                                truncate_display(&summary, width.saturating_sub(clean_name.width() + 8))
-                            ),
-                            Style::default().fg(c_muted()),
-                        ),
-                    ]));
+                    ];
+                    if !sum_text.is_empty() {
+                        spans.push(Span::styled(
+                            sum_text,
+                            apply_bg(Style::default().fg(c_surface_fg())),
+                        ));
+                    }
+                    if let Some(bg) = row_bg
+                        && used < max_w
+                    {
+                        spans.push(Span::styled(" ".repeat(max_w - used), Style::default().bg(bg)));
+                    }
+                    out.push(Line::from(spans));
                 }
             }
         }
@@ -1224,6 +1622,270 @@ fn render_notice_entry(out: &mut Vec<Line<'static>>, n: &NoticeEntry, width: usi
     out.push(Line::default());
 }
 
+/// Renders the collapsed 1-line reasoning summary using a quiet dotted violet rail (`┊`).
+fn push_collapsed_thinking_line(
+    out: &mut Vec<Line<'static>>,
+    char_count: usize,
+    live_preview: Option<&str>,
+    width: usize,
+    live_spinner: Option<&str>,
+) {
+    let border_col = c_think_border();
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled("┊ ", Style::default().fg(border_col)),
+    ];
+    if let Some(spin) = live_spinner {
+        spans.push(Span::styled(
+            format!("{spin} "),
+            Style::default().fg(border_col).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            "Thinking",
+            Style::default()
+                .fg(border_col)
+                .add_modifier(Modifier::BOLD | Modifier::ITALIC),
+        ));
+        if let Some(snip) = live_preview
+            && !snip.is_empty()
+        {
+            let budget = width.saturating_sub(36).max(12);
+            spans.push(Span::styled("  ", Style::default()));
+            spans.push(Span::styled(
+                truncate_display(snip, budget),
+                Style::default()
+                    .fg(c_think_fg())
+                    .add_modifier(Modifier::ITALIC),
+            ));
+            spans.push(Span::styled(
+                format!("  ({char_count}c · Ctrl+T)"),
+                Style::default().fg(c_muted()),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!("…  ({char_count} chars · Ctrl+T to expand)"),
+                Style::default().fg(c_muted()),
+            ));
+        }
+    } else {
+        spans.push(Span::styled("✦ ", Style::default().fg(border_col)));
+        spans.push(Span::styled(
+            "Thought",
+            Style::default()
+                .fg(border_col)
+                .add_modifier(Modifier::BOLD | Modifier::ITALIC),
+        ));
+        spans.push(Span::styled(
+            format!("  ({char_count} chars · Ctrl+T to expand)"),
+            Style::default().fg(c_muted()),
+        ));
+    }
+    out.push(Line::from(spans));
+}
+
+fn build_thinking_header_line(
+    char_count: usize,
+    live_spinner: Option<&str>,
+    viewport_width: usize,
+) -> Line<'static> {
+    let border_col = c_think_border();
+    let row_bg = (c_think_bg() != Color::Reset).then(c_think_bg);
+    let apply_bg = |st: Style| match row_bg {
+        Some(bg) => st.bg(bg),
+        None => st,
+    };
+    let max_w = viewport_width.saturating_sub(5).max(12);
+    let hdr_budget = max_w.saturating_sub(1);
+
+    let (glyph, label, meta) = if let Some(spin) = live_spinner {
+        (
+            format!("{spin} "),
+            "Thinking…",
+            format!("  ({char_count}c · Ctrl+T)"),
+        )
+    } else {
+        (
+            "✦ ".to_string(),
+            "Thought",
+            format!("  ({char_count} chars · Ctrl+T)"),
+        )
+    };
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled("╭┄ ", apply_bg(Style::default().fg(border_col))),
+        Span::styled(
+            glyph.clone(),
+            apply_bg(Style::default().fg(border_col).add_modifier(Modifier::BOLD)),
+        ),
+        Span::styled(
+            label,
+            apply_bg(
+                Style::default()
+                    .fg(border_col)
+                    .add_modifier(Modifier::BOLD | Modifier::ITALIC),
+            ),
+        ),
+    ];
+    let mut used = glyph.width() + label.width();
+    let meta_budget = hdr_budget.saturating_sub(used);
+    if meta_budget >= 4 {
+        let shown_meta = truncate_display(&meta, meta_budget);
+        used += shown_meta.width();
+        spans.push(Span::styled(shown_meta, apply_bg(Style::default().fg(c_muted()))));
+    }
+    if let Some(bg) = row_bg
+        && used < hdr_budget
+    {
+        spans.push(Span::styled(
+            " ".repeat(hdr_budget - used),
+            Style::default().bg(bg),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn format_thinking_body_line(line: String, viewport_width: usize) -> Line<'static> {
+    let max_w = viewport_width.saturating_sub(5).max(12);
+    let border_col = c_think_border();
+    let row_bg = (c_think_bg() != Color::Reset).then(c_think_bg);
+    let bar_style = match row_bg {
+        Some(bg) => Style::default().fg(border_col).bg(bg),
+        None => Style::default().fg(border_col),
+    };
+    let text_style = {
+        let base = Style::default()
+            .fg(c_think_fg())
+            .add_modifier(Modifier::ITALIC);
+        match row_bg {
+            Some(bg) => base.bg(bg),
+            None => base,
+        }
+    };
+    let clean = sanitize_terminal_text_cow(&line);
+    let sw = clean.width();
+    let (shown, used_w) = if sw <= max_w {
+        (clean.into_owned(), sw)
+    } else {
+        let cut = truncate_display(&clean, max_w);
+        let cw = cut.width();
+        (cut, cw)
+    };
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled("┊ ", bar_style),
+        Span::styled(shown, text_style),
+    ];
+    if let Some(bg) = row_bg
+        && used_w < max_w
+    {
+        spans.push(Span::styled(
+            " ".repeat(max_w - used_w),
+            Style::default().bg(bg),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn build_thinking_footer_line(viewport_width: usize) -> Line<'static> {
+    let max_w = viewport_width.saturating_sub(5).max(12);
+    let border_col = c_think_border();
+    let row_bg = (c_think_bg() != Color::Reset).then(c_think_bg);
+    let corner_style = match row_bg {
+        Some(bg) => Style::default().fg(border_col).bg(bg),
+        None => Style::default().fg(border_col),
+    };
+    let cap_len = max_w.min(28);
+    let mut cap_str = String::with_capacity(3 + cap_len * 3);
+    cap_str.push('╰');
+    for _ in 0..cap_len {
+        cap_str.push('┄');
+    }
+    let mut spans = vec![Span::raw("  "), Span::styled(cap_str, corner_style)];
+    if let Some(bg) = row_bg {
+        let full_w = max_w + 2;
+        let used = 1 + cap_len;
+        if used < full_w {
+            spans.push(Span::styled(
+                " ".repeat(full_w - used),
+                Style::default().bg(bg),
+            ));
+        }
+    }
+    Line::from(spans)
+}
+
+/// Incrementally updates `StreamingThinkingCache` so 80ms spinner ticks do O(1) work and long
+/// streaming `<think>` traces only wrap newly appended lines.
+fn update_streaming_thinking_cache(
+    cache: &mut StreamingThinkingCache,
+    reasoning: &str,
+    show_thinking: bool,
+    viewport_width: usize,
+    theme_gen: u64,
+) {
+    if cache.width == viewport_width
+        && cache.show_thinking == show_thinking
+        && cache.theme_gen == theme_gen
+        && cache.reasoning == reasoning
+    {
+        return;
+    }
+
+    let appended = cache.width == viewport_width
+        && cache.show_thinking == show_thinking
+        && cache.theme_gen == theme_gen
+        && !cache.reasoning.is_empty()
+        && reasoning.len() >= cache.reasoning.len()
+        && reasoning.starts_with(cache.reasoning.as_str());
+
+    if appended {
+        let delta = &reasoning[cache.reasoning.len()..];
+        cache.char_count += delta.chars().count();
+        cache.reasoning.push_str(delta);
+    } else {
+        cache.clear();
+        cache.reasoning.push_str(reasoning);
+        cache.width = viewport_width;
+        cache.show_thinking = show_thinking;
+        cache.theme_gen = theme_gen;
+        cache.char_count = reasoning.chars().count();
+    }
+
+    if !show_thinking {
+        // Only inspect the tail from the last non-empty line for collapsed live preview.
+        cache.preview_snippet = cache
+            .reasoning
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(sanitize_terminal_text);
+        return;
+    }
+
+    let inner_max = viewport_width.saturating_sub(5).max(16);
+    let tail_slice = &cache.reasoning[cache.prefix_bytes..];
+    if let Some(rel_nl) = tail_slice.rfind('\n') {
+        let commit_end = cache.prefix_bytes + rel_nl + 1;
+        let committed = &cache.reasoning[cache.prefix_bytes..commit_end - 1];
+        for line in wrap_plain(committed, inner_max) {
+            cache
+                .prefix_lines
+                .push(format_thinking_body_line(line, viewport_width));
+        }
+        cache.prefix_bytes = commit_end;
+    }
+    cache.tail_lines.clear();
+    let rem = &cache.reasoning[cache.prefix_bytes..];
+    if !rem.is_empty() {
+        for line in wrap_plain(rem, inner_max) {
+            cache
+                .tail_lines
+                .push(format_thinking_body_line(line, viewport_width));
+        }
+    }
+}
+
 fn render_thinking(
     out: &mut Vec<Line<'static>>,
     reasoning: &str,
@@ -1231,8 +1893,8 @@ fn render_thinking(
     width: usize,
     live: bool,
 ) {
+    let chars = reasoning.chars().count();
     if !expanded {
-        let chars = reasoning.chars().count();
         let preview = if live {
             reasoning
                 .lines()
@@ -1243,43 +1905,28 @@ fn render_thinking(
         } else {
             None
         };
-        let label = match preview {
-            Some(snip) => {
-                let budget = width.saturating_sub(34).max(16);
-                format!(
-                    "  ▸ thinking… {} ({chars}c · Ctrl+T)",
-                    truncate_display(&snip, budget)
-                )
-            }
-            None if live => format!("  ▸ thinking… ({chars} chars · Ctrl+T to expand)"),
-            None => format!("  ▸ thought ({chars} chars · Ctrl+T to expand)"),
-        };
-        out.push(Line::from(Span::styled(label, Style::default().fg(c_muted()))));
+        push_collapsed_thinking_line(
+            out,
+            chars,
+            preview.as_deref(),
+            width,
+            live.then_some("⠋"),
+        );
+        out.push(Line::default());
         return;
     }
 
     let inner_max = width.saturating_sub(5).max(16);
-    let body: Vec<Vec<Span<'static>>> = wrap_plain(reasoning, inner_max)
-        .into_iter()
-        .map(|line| {
-            vec![Span::styled(
-                line,
-                Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
-            )]
-        })
-        .collect();
-    render_left_bar_block(
-        out,
-        vec![Span::styled(
-            if live { "thinking…" } else { "thought" },
-            Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
-        )],
-        body,
+    out.push(build_thinking_header_line(
+        chars,
+        live.then_some("⠋"),
         width,
-        "▎ ",
-        c_border_subtle(),
-        None,
-    );
+    ));
+    for line in wrap_plain(reasoning, inner_max) {
+        out.push(format_thinking_body_line(line, width));
+    }
+    out.push(build_thinking_footer_line(width));
+    out.push(Line::default());
 }
 
 fn push_raw_message_lines(
@@ -1627,17 +2274,37 @@ fn render_live_tool_card(
         Some(ms) if ms >= 300 => format!(" (running · {})", crate::state::fmt_duration_ms(ms)),
         _ => " (running)".to_string(),
     };
+    let tool_bg = (c_tool_bg() != Color::Reset).then(c_tool_bg);
+    let pill_bg = if c_key_bg() != Color::Reset {
+        c_key_bg()
+    } else {
+        tool_bg.unwrap_or(Color::Reset)
+    };
     let label_spans = vec![
         Span::styled(
-            format!("{spinner} {clean_name} "),
+            format!("{spinner} "),
             Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            truncate_display(
-                &summary,
-                inner_max.saturating_sub(clean_name.width() + running_tag.width() + 4),
-            ),
-            Style::default().fg(c_muted()),
+            format!(" {clean_name} "),
+            Style::default()
+                .fg(c_accent())
+                .bg(pill_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if summary.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " {}",
+                    truncate_display(
+                        &summary,
+                        inner_max.saturating_sub(clean_name.width() + running_tag.width() + 7),
+                    )
+                )
+            },
+            Style::default().fg(c_surface_fg()),
         ),
         Span::styled(running_tag, Style::default().fg(c_accent())),
     ];
@@ -1646,6 +2313,11 @@ fn render_live_tool_card(
     let max_lines = if expand_tools { 120 } else { 10 };
     let total_lines = raw_trimmed.lines().count();
     let start = total_lines.saturating_sub(max_lines);
+    let body_fg = if tool_bg.is_some() {
+        c_surface_fg()
+    } else {
+        c_text_fg()
+    };
     let mut body: Vec<Vec<Span<'static>>> = Vec::new();
     if start > 0 {
         body.push(vec![Span::styled(
@@ -1655,13 +2327,24 @@ fn render_live_tool_card(
     }
     for line in raw_trimmed.lines().skip(start) {
         for wrapped in wrap_plain(line, inner_max) {
-            body.push(vec![Span::styled(wrapped, Style::default().fg(c_text_fg()))]);
+            body.push(vec![Span::styled(wrapped, Style::default().fg(body_fg))]);
         }
     }
     if body.is_empty() {
         body.push(vec![Span::styled("running…", Style::default().fg(c_muted()))]);
     }
-    render_left_bar_block(out, label_spans, body, width, "┃ ", c_accent(), None);
+    render_framed_rail_block(
+        out,
+        "┏━ ",
+        "┃ ",
+        "┗",
+        '━',
+        label_spans,
+        body,
+        width,
+        c_accent(),
+        tool_bg,
+    );
 }
 
 fn is_bash_nonzero_exit(trimmed: &str) -> bool {
@@ -1766,8 +2449,16 @@ fn render_tool_card(
         None
     };
 
-    // Compact 1-line summary by default for completed read-only exploration calls (`read`/`glob`/`grep`)
-    // when not expanded and not an error, preventing raw reads from burying assistant prose.
+    let tool_bg = (c_tool_bg() != Color::Reset).then(c_tool_bg);
+    let card_bg = if is_error {
+        (c_err_bg() != Color::Reset).then(c_err_bg)
+    } else {
+        tool_bg
+    };
+
+    // Compact 1-line execution rail by default for completed read-only exploration calls
+    // (`read`/`glob`/`grep`) when not expanded and not an error, stacking cleanly into a cohesive
+    // tool track clearly separated from violet dotted reasoning blocks and open prose.
     if !expand_tools
         && !is_error
         && !trimmed.is_empty()
@@ -1778,55 +2469,100 @@ fn render_tool_card(
             .as_deref()
             .map(|d| format!(" · {d}"))
             .unwrap_or_default();
-        let budget = inner_max.saturating_sub(clean_name.width() + note.width() + dur_suffix.width() + 9);
+        let apply_bg = |st: Style| match tool_bg {
+            Some(bg) => st.bg(bg),
+            None => st,
+        };
+        let summary_fg = if tool_bg.is_some() {
+            c_surface_fg()
+        } else {
+            c_text_fg()
+        };
+        let note_str = format!(
+            " · {}{dur_suffix}",
+            truncate_display(&note, inner_max.saturating_sub(14))
+        );
+        let budget = inner_max.saturating_sub(clean_name.width() + note_str.width() + 7);
+        let mut used = 2 + clean_name.width();
         let mut line = vec![
             Span::raw("  "),
-            Span::styled("✓ ", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+            Span::styled("┃ ", apply_bg(Style::default().fg(c_tool_border()))),
+            Span::styled(
+                "✓ ",
+                apply_bg(Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+            ),
             Span::styled(
                 clean_name,
-                Style::default().fg(c_text_fg()).add_modifier(Modifier::BOLD),
+                apply_bg(
+                    Style::default()
+                        .fg(c_tool_accent())
+                        .add_modifier(Modifier::BOLD),
+                ),
             ),
         ];
         if !summary.is_empty() && budget >= 4 {
+            let shown_sum = format!(" {}", truncate_display(&summary, budget));
+            used += shown_sum.width();
+            line.push(Span::styled(shown_sum, apply_bg(Style::default().fg(summary_fg))));
+        }
+        used += note_str.width();
+        line.push(Span::styled(note_str, apply_bg(Style::default().fg(c_muted()))));
+        if let Some(bg) = tool_bg
+            && used < inner_max
+        {
             line.push(Span::styled(
-                format!(" {}", truncate_display(&summary, budget)),
-                Style::default().fg(c_muted()),
+                " ".repeat(inner_max - used),
+                Style::default().bg(bg),
             ));
         }
-        line.push(Span::styled(
-            format!(" · {}{dur_suffix}", truncate_display(&note, inner_max.saturating_sub(10))),
-            Style::default().fg(c_muted()),
-        ));
         out.push(Line::from(line));
         return true;
     }
 
     let status_icon = if is_error { "✗ " } else { "✓ " };
     let status_color = if is_error { c_err() } else { c_ok() };
+    let pill_bg = if is_error {
+        if c_err_bg() != Color::Reset {
+            c_err_bg()
+        } else {
+            Color::Reset
+        }
+    } else if c_key_bg() != Color::Reset {
+        c_key_bg()
+    } else {
+        card_bg.unwrap_or(Color::Reset)
+    };
+    let name_fg = if is_error { c_err() } else { c_tool_accent() };
     let mut label_spans = vec![
         Span::styled(
             status_icon,
             Style::default().fg(status_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            clean_name.clone(),
+            format!(" {clean_name} "),
             Style::default()
-                .fg(if is_error { c_err() } else { c_warn() })
+                .fg(name_fg)
+                .bg(pill_bg)
                 .add_modifier(Modifier::BOLD),
         ),
     ];
     if !summary.is_empty() {
         let stats_w = diff_stats.map_or(0, |(a, d)| format!(" +{a} -{d}").len());
         let dur_w = dur_label.as_deref().map_or(0, |d| d.len() + 3);
+        let summary_fg = if card_bg.is_some() {
+            c_surface_fg()
+        } else {
+            c_text_fg()
+        };
         label_spans.push(Span::styled(
             format!(
                 " {}",
                 truncate_display(
                     &summary,
-                    inner_max.saturating_sub(clean_name.width() + stats_w + dur_w + 6),
+                    inner_max.saturating_sub(clean_name.width() + stats_w + dur_w + 9),
                 )
             ),
-            Style::default().fg(c_muted()),
+            Style::default().fg(summary_fg),
         ));
     }
     if let Some((adds, dels)) = diff_stats {
@@ -1854,15 +2590,19 @@ fn render_tool_card(
         ));
     }
 
+    let rail_col = if is_error { c_err() } else { c_tool_border() };
     if trimmed.is_empty() {
-        render_left_bar_block(
+        render_framed_rail_block(
             out,
+            "╭─ ",
+            "│ ",
+            "╰",
+            '─',
             label_spans,
             vec![vec![Span::styled("(no output)", Style::default().fg(c_muted()))]],
             width,
-            "┃ ",
-            c_tool_border(),
-            None,
+            rail_col,
+            card_bg,
         );
         return false;
     }
@@ -1883,7 +2623,7 @@ fn render_tool_card(
             } else {
                 Style::default().fg(c_muted())
             };
-            let clean = sanitize_terminal_text(line);
+            let clean = sanitize_terminal_text_cow(line);
             for text in wrap_with_continuation_prefix(&clean, inner_max, "↳ ") {
                 let pad = inner_w_pad(&text, inner_max, style.bg.is_some());
                 let mut row = vec![Span::styled(text, style)];
@@ -1899,7 +2639,18 @@ fn render_tool_card(
                 Style::default().fg(c_muted()),
             )]);
         }
-        render_left_bar_block(out, label_spans, body, width, "┃ ", c_tool_border(), None);
+        render_framed_rail_block(
+            out,
+            "╭─ ",
+            "│ ",
+            "╰",
+            '─',
+            label_spans,
+            body,
+            width,
+            rail_col,
+            card_bg,
+        );
         return false;
     }
 
@@ -1917,7 +2668,7 @@ fn render_tool_card(
         Style::default().fg(c_muted())
     };
     for line in trimmed.lines().take(max_lines) {
-        let clean = sanitize_terminal_text(line);
+        let clean = sanitize_terminal_text_cow(line);
         for part in wrap_plain(&clean, inner_max) {
             body.push(vec![Span::styled(part, style)]);
         }
@@ -1929,14 +2680,17 @@ fn render_tool_card(
         )]);
     }
 
-    render_left_bar_block(
+    render_framed_rail_block(
         out,
+        "╭─ ",
+        "│ ",
+        "╰",
+        '─',
         label_spans,
         body,
         width,
-        "┃ ",
-        if is_error { c_err() } else { c_tool_border() },
-        is_error.then(c_err_bg),
+        rail_col,
+        card_bg,
     );
     false
 }
@@ -1953,6 +2707,318 @@ fn inner_w_pad(text: &str, target_w: usize, should_pad: bool) -> String {
     }
 }
 
+/// Splits `s` identically to `str::lines()` while returning `(line, next_byte_offset, terminated_by_nl)`.
+fn split_lines_with_offsets(s: &str) -> Vec<(&str, usize, bool)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    while start < bytes.len() {
+        if let Some(rel_nl) = s[start..].find('\n') {
+            let nl_pos = start + rel_nl;
+            let line = s[start..nl_pos]
+                .strip_suffix('\r')
+                .unwrap_or(&s[start..nl_pos]);
+            out.push((line, nl_pos + 1, true));
+            start = nl_pos + 1;
+        } else {
+            let line = s[start..].strip_suffix('\r').unwrap_or(&s[start..]);
+            out.push((line, bytes.len(), false));
+            break;
+        }
+    }
+    out
+}
+
+/// Stateful Markdown block stepper shared by full `render_markdown_rows` and incremental streaming.
+/// Parses one block starting at `raw_lines[*i]`, appends its styled rows to `rows`, advances `*i`,
+/// and returns `true` when the parsed block was a GFM table (whose width depends on future rows
+/// until a non-table line follows).
+#[allow(clippy::too_many_arguments)]
+fn parse_markdown_block_step(
+    raw_lines: &[&str],
+    i: &mut usize,
+    width: usize,
+    active_fence: &mut Option<(char, usize)>,
+    code_lang: &mut crate::highlight::Lang,
+    in_block_comment: &mut bool,
+    rows: &mut Vec<Vec<Span<'static>>>,
+) -> bool {
+    let raw_line = raw_lines[*i];
+    let trimmed = raw_line.trim_start();
+
+    // Fenced code blocks (supports 3+ backticks ```` ``` ```` / ```` ```` ```` and `~~~`).
+    let fence_marker = if trimmed.starts_with("```") {
+        let count = trimmed.bytes().take_while(|&b| b == b'`').count();
+        Some(('`', count, &trimmed[count..]))
+    } else if trimmed.starts_with("~~~") {
+        let count = trimmed.bytes().take_while(|&b| b == b'~').count();
+        Some(('~', count, &trimmed[count..]))
+    } else {
+        None
+    };
+    if let Some((fch, fcount, fence_rest)) = fence_marker {
+        if let Some((open_ch, open_count)) = *active_fence {
+            if fch == open_ch && fcount >= open_count && fence_rest.trim().is_empty() {
+                *active_fence = None;
+                *code_lang = crate::highlight::Lang::Generic;
+                *in_block_comment = false;
+                rows.push(vec![Span::styled("└─", Style::default().fg(c_muted()))]);
+                *i += 1;
+                return false;
+            }
+        } else {
+            *active_fence = Some((fch, fcount));
+            let label = sanitize_terminal_text(fence_rest.trim());
+            *code_lang = crate::highlight::detect_lang(&label);
+            *in_block_comment = false;
+            let hdr = if label.is_empty() {
+                "┌─ code".to_string()
+            } else {
+                format!("┌─ {label}")
+            };
+            rows.push(vec![Span::styled(hdr, Style::default().fg(c_muted()))]);
+            *i += 1;
+            return false;
+        }
+    }
+
+    if active_fence.is_some() {
+        let code_w = width.saturating_sub(2).max(10);
+        let clean = sanitize_terminal_text_cow(raw_line);
+        let highlighted =
+            crate::highlight::highlight_line_stateful(*code_lang, &clean, in_block_comment);
+        let wrapped_rows = wrap_highlighted_code_spans(&highlighted, code_w);
+        let bg_style = Style::default().bg(c_code_bg());
+        for (chunk_idx, row_spans) in wrapped_rows.into_iter().enumerate() {
+            let gutter = if chunk_idx == 0 { "│ " } else { "↳ " };
+            let mut spans = vec![Span::styled(
+                gutter,
+                Style::default().fg(c_muted()).bg(c_code_bg()),
+            )];
+            let used: usize = row_spans.iter().map(|s| s.content.width()).sum();
+            spans.extend(row_spans);
+            if used < code_w {
+                spans.push(Span::styled(" ".repeat(code_w - used), bg_style));
+            }
+            rows.push(spans);
+        }
+        *i += 1;
+        return false;
+    }
+
+    if raw_line.trim().is_empty() {
+        rows.push(vec![]);
+        *i += 1;
+        return false;
+    }
+
+    // Horizontal rules (`---`, `***`, `___`).
+    if is_horizontal_rule(trimmed) {
+        rows.push(vec![Span::styled(
+            "─".repeat(width.min(64)),
+            Style::default().fg(c_border_subtle()),
+        )]);
+        *i += 1;
+        return false;
+    }
+
+    // GFM tables: header row with `|` followed by a `|---|` separator row.
+    if *i + 1 < raw_lines.len()
+        && looks_like_table_row(raw_line)
+        && is_table_separator(raw_lines[*i + 1])
+    {
+        let mut table_rows: Vec<Vec<String>> = vec![split_table_cells(raw_line)];
+        *i += 2;
+        while *i < raw_lines.len() && looks_like_table_row(raw_lines[*i]) {
+            table_rows.push(split_table_cells(raw_lines[*i]));
+            *i += 1;
+        }
+        render_gfm_table(rows, &table_rows, width);
+        return true;
+    }
+
+    // Headings (`#` through `######`).
+    if let Some((level, heading)) = parse_heading(trimmed) {
+        let style = match level {
+            1 => Style::default()
+                .fg(c_accent())
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            2 => Style::default()
+                .fg(c_accent())
+                .add_modifier(Modifier::BOLD),
+            _ => Style::default()
+                .fg(c_accent_alt())
+                .add_modifier(Modifier::BOLD),
+        };
+        let styled = parse_inline_spans_with_base(heading, style);
+        rows.extend(wrap_styled_spans(&styled, width));
+        *i += 1;
+        return false;
+    }
+
+    // Blockquotes (`> text`).
+    if let Some(quoted) = trimmed
+        .strip_prefix("> ")
+        .or_else(|| (trimmed == ">").then_some(""))
+    {
+        let quote_style = Style::default()
+            .fg(c_muted())
+            .add_modifier(Modifier::ITALIC);
+        let styled = parse_inline_spans_with_base(quoted, quote_style);
+        let wrapped = wrap_styled_spans(&styled, width.saturating_sub(2).max(10));
+        for wrow in wrapped {
+            let mut row = vec![Span::styled("▎ ", Style::default().fg(c_border_subtle()))];
+            row.extend(wrow);
+            rows.push(row);
+        }
+        *i += 1;
+        return false;
+    }
+
+    // Unordered & ordered lists (including GFM task-list checkboxes `[ ]` / `[x]`).
+    if let Some((indent, marker, content)) = parse_list_item(raw_line) {
+        let (display_marker, marker_color, body_text, body_style) =
+            if let Some(rest) = content.strip_prefix("[ ] ") {
+                (
+                    "☐ ".to_string(),
+                    c_muted(),
+                    rest,
+                    Style::default().fg(c_text_fg()),
+                )
+            } else if let Some(rest) = content
+                .strip_prefix("[x] ")
+                .or_else(|| content.strip_prefix("[X] "))
+            {
+                (
+                    "☑ ".to_string(),
+                    c_ok(),
+                    rest,
+                    Style::default()
+                        .fg(c_muted())
+                        .add_modifier(Modifier::CROSSED_OUT),
+                )
+            } else {
+                (marker, c_accent(), content, Style::default().fg(c_text_fg()))
+            };
+        let prefix_w = indent.width() + display_marker.width();
+        let avail = width.saturating_sub(prefix_w).max(10);
+        let styled = parse_inline_spans_with_base(body_text, body_style);
+        let wrapped = wrap_styled_spans(&styled, avail);
+        let cont_pad = " ".repeat(prefix_w);
+        for (idx, wrow) in wrapped.into_iter().enumerate() {
+            let mut row = if idx == 0 {
+                vec![
+                    Span::raw(indent.to_string()),
+                    Span::styled(display_marker.clone(), Style::default().fg(marker_color)),
+                ]
+            } else {
+                vec![Span::raw(cont_pad.clone())]
+            };
+            row.extend(wrow);
+            rows.push(row);
+        }
+        *i += 1;
+        return false;
+    }
+
+    // Normal paragraph line: parse inline formatting BEFORE wrapping so bold/italic/code
+    // spans preserve styling cleanly across wrapped lines.
+    let styled = parse_inline_spans_with_base(raw_line, Style::default().fg(c_text_fg()));
+    rows.extend(wrap_styled_spans(&styled, width));
+    *i += 1;
+    false
+}
+
+/// Incrementally updates `StreamingRenderCache` with newly streamed assistant content.
+/// Completed lines before the last newline (outside open GFM tables) are formatted once into
+/// `prefix_lines` along with fence/comment state so streaming a long code response is O(N) total
+/// rather than O(N²), and unchanged 80ms spinner ticks return in O(1).
+pub(super) fn update_streaming_content_cache(
+    cache: &mut StreamingRenderCache,
+    content: &str,
+    viewport_width: usize,
+    theme_gen: u64,
+) {
+    if cache.width == viewport_width
+        && cache.theme_gen == theme_gen
+        && cache.content == content
+    {
+        return;
+    }
+
+    let is_append = cache.width == viewport_width
+        && cache.theme_gen == theme_gen
+        && !cache.content.is_empty()
+        && content.len() >= cache.content.len()
+        && content.starts_with(cache.content.as_str());
+
+    if is_append {
+        let delta = &content[cache.content.len()..];
+        cache.content.push_str(delta);
+    } else {
+        cache.clear();
+        cache.content.push_str(content);
+        cache.width = viewport_width;
+        cache.theme_gen = theme_gen;
+    }
+
+    let body_w = viewport_width.saturating_sub(3).max(16);
+    let max_body_w = viewport_width.saturating_sub(3).max(12);
+    let tail_start = cache.prefix_bytes;
+    let tail_str = &cache.content[tail_start..];
+    let entries = split_lines_with_offsets(tail_str);
+    let raw_lines: Vec<&str> = entries.iter().map(|(l, _, _)| *l).collect();
+
+    let mut active_fence = cache.prefix_fence;
+    let mut code_lang = cache.prefix_lang;
+    let mut in_block_comment = cache.prefix_in_block_comment;
+    let mut i = 0usize;
+    let mut can_commit = true;
+    let mut step_rows: Vec<Vec<Span<'static>>> = Vec::new();
+    cache.tail_lines.clear();
+
+    while i < raw_lines.len() {
+        let start_i = i;
+        let fence_before = active_fence;
+        step_rows.clear();
+        let is_table = parse_markdown_block_step(
+            &raw_lines,
+            &mut i,
+            body_w,
+            &mut active_fence,
+            &mut code_lang,
+            &mut in_block_comment,
+            &mut step_rows,
+        );
+        let last_consumed = i - 1;
+        let all_terminated = entries[last_consumed].2;
+        let maybe_table_header = fence_before.is_none()
+            && !is_table
+            && looks_like_table_row(raw_lines[start_i])
+            && i == raw_lines.len();
+        let table_still_open = is_table && i == raw_lines.len();
+
+        if can_commit && all_terminated && !maybe_table_header && !table_still_open {
+            for row in step_rows.drain(..) {
+                cache
+                    .prefix_lines
+                    .push(format_assistant_body_row(row, max_body_w));
+            }
+            cache.prefix_bytes = tail_start + entries[last_consumed].1;
+            cache.prefix_fence = active_fence;
+            cache.prefix_lang = code_lang;
+            cache.prefix_in_block_comment = in_block_comment;
+        } else {
+            can_commit = false;
+            for row in step_rows.drain(..) {
+                cache
+                    .tail_lines
+                    .push(format_assistant_body_row(row, max_body_w));
+            }
+        }
+    }
+}
+
 /// Renders rich Markdown (code blocks with soft-wrap & uniform backgrounds, GFM tables, nested
 /// bullet/numbered lists with hanging indents, blockquotes, horizontal rules, H1–H6 headings, and
 /// parse-before-wrap inline bold/italic/strikethrough/code/links) into display-width-bounded rows.
@@ -1966,180 +3032,15 @@ pub(super) fn render_markdown_rows(text: &str, width: usize) -> Vec<Vec<Span<'st
     let mut i = 0usize;
 
     while i < raw_lines.len() {
-        let raw_line = raw_lines[i];
-        let trimmed = raw_line.trim_start();
-
-        // Fenced code blocks (supports 3+ backticks ```` ``` ```` / ```` ```` ```` and `~~~`).
-        let fence_marker = if trimmed.starts_with("```") {
-            let count = trimmed.bytes().take_while(|&b| b == b'`').count();
-            Some(('`', count, &trimmed[count..]))
-        } else if trimmed.starts_with("~~~") {
-            let count = trimmed.bytes().take_while(|&b| b == b'~').count();
-            Some(('~', count, &trimmed[count..]))
-        } else {
-            None
-        };
-        if let Some((fch, fcount, fence_rest)) = fence_marker {
-            if let Some((open_ch, open_count)) = active_fence {
-                if fch == open_ch && fcount >= open_count && fence_rest.trim().is_empty() {
-                    active_fence = None;
-                    code_lang = crate::highlight::Lang::Generic;
-                    in_block_comment = false;
-                    rows.push(vec![Span::styled("└─", Style::default().fg(c_muted()))]);
-                    i += 1;
-                    continue;
-                }
-            } else {
-                active_fence = Some((fch, fcount));
-                let label = sanitize_terminal_text(fence_rest.trim());
-                code_lang = crate::highlight::detect_lang(&label);
-                in_block_comment = false;
-                let hdr = if label.is_empty() {
-                    "┌─ code".to_string()
-                } else {
-                    format!("┌─ {label}")
-                };
-                rows.push(vec![Span::styled(hdr, Style::default().fg(c_muted()))]);
-                i += 1;
-                continue;
-            }
-        }
-
-        if active_fence.is_some() {
-            let code_w = width.saturating_sub(2).max(10);
-            let clean = sanitize_terminal_text(raw_line);
-            let highlighted =
-                crate::highlight::highlight_line_stateful(code_lang, &clean, &mut in_block_comment);
-            let wrapped_rows = wrap_highlighted_code_spans(&highlighted, code_w);
-            let bg_style = Style::default().bg(c_code_bg());
-            for (chunk_idx, row_spans) in wrapped_rows.into_iter().enumerate() {
-                let gutter = if chunk_idx == 0 { "│ " } else { "↳ " };
-                let mut spans = vec![Span::styled(
-                    gutter,
-                    Style::default().fg(c_muted()).bg(c_code_bg()),
-                )];
-                let used: usize = row_spans.iter().map(|s| s.content.width()).sum();
-                spans.extend(row_spans);
-                if used < code_w {
-                    spans.push(Span::styled(" ".repeat(code_w - used), bg_style));
-                }
-                rows.push(spans);
-            }
-            i += 1;
-            continue;
-        }
-
-        if raw_line.trim().is_empty() {
-            rows.push(vec![]);
-            i += 1;
-            continue;
-        }
-
-        // Horizontal rules (`---`, `***`, `___`).
-        if is_horizontal_rule(trimmed) {
-            rows.push(vec![Span::styled(
-                "─".repeat(width.min(64)),
-                Style::default().fg(c_border_subtle()),
-            )]);
-            i += 1;
-            continue;
-        }
-
-        // GFM tables: header row with `|` followed by a `|---|` separator row.
-        if i + 1 < raw_lines.len()
-            && looks_like_table_row(raw_line)
-            && is_table_separator(raw_lines[i + 1])
-        {
-            let mut table_rows: Vec<Vec<String>> = vec![split_table_cells(raw_line)];
-            i += 2;
-            while i < raw_lines.len() && looks_like_table_row(raw_lines[i]) {
-                table_rows.push(split_table_cells(raw_lines[i]));
-                i += 1;
-            }
-            render_gfm_table(&mut rows, &table_rows, width);
-            continue;
-        }
-
-        // Headings (`#` through `######`).
-        if let Some((level, heading)) = parse_heading(trimmed) {
-            let style = match level {
-                1 => Style::default()
-                    .fg(c_accent())
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                2 => Style::default()
-                    .fg(c_accent())
-                    .add_modifier(Modifier::BOLD),
-                _ => Style::default()
-                    .fg(c_accent_alt())
-                    .add_modifier(Modifier::BOLD),
-            };
-            let styled = parse_inline_spans_with_base(heading, style);
-            rows.extend(wrap_styled_spans(&styled, width));
-            i += 1;
-            continue;
-        }
-
-        // Blockquotes (`> text`).
-        if let Some(quoted) = trimmed
-            .strip_prefix("> ")
-            .or_else(|| (trimmed == ">").then_some(""))
-        {
-            let quote_style = Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC);
-            let styled = parse_inline_spans_with_base(quoted, quote_style);
-            let wrapped = wrap_styled_spans(&styled, width.saturating_sub(2).max(10));
-            for wrow in wrapped {
-                let mut row = vec![Span::styled("▎ ", Style::default().fg(c_border_subtle()))];
-                row.extend(wrow);
-                rows.push(row);
-            }
-            i += 1;
-            continue;
-        }
-
-        // Unordered & ordered lists (including GFM task-list checkboxes `[ ]` / `[x]`).
-        if let Some((indent, marker, content)) = parse_list_item(raw_line) {
-            let (display_marker, marker_color, body_text, body_style) =
-                if let Some(rest) = content.strip_prefix("[ ] ") {
-                    ("☐ ".to_string(), c_muted(), rest, Style::default().fg(c_text_fg()))
-                } else if let Some(rest) = content
-                    .strip_prefix("[x] ")
-                    .or_else(|| content.strip_prefix("[X] "))
-                {
-                    (
-                        "☑ ".to_string(),
-                        c_ok(),
-                        rest,
-                        Style::default().fg(c_muted()).add_modifier(Modifier::CROSSED_OUT),
-                    )
-                } else {
-                    (marker, c_accent(), content, Style::default().fg(c_text_fg()))
-                };
-            let prefix_w = indent.width() + display_marker.width();
-            let avail = width.saturating_sub(prefix_w).max(10);
-            let styled = parse_inline_spans_with_base(body_text, body_style);
-            let wrapped = wrap_styled_spans(&styled, avail);
-            let cont_pad = " ".repeat(prefix_w);
-            for (idx, wrow) in wrapped.into_iter().enumerate() {
-                let mut row = if idx == 0 {
-                    vec![
-                        Span::raw(indent.to_string()),
-                        Span::styled(display_marker.clone(), Style::default().fg(marker_color)),
-                    ]
-                } else {
-                    vec![Span::raw(cont_pad.clone())]
-                };
-                row.extend(wrow);
-                rows.push(row);
-            }
-            i += 1;
-            continue;
-        }
-
-        // Normal paragraph line: parse inline formatting BEFORE wrapping so bold/italic/code
-        // spans preserve styling cleanly across wrapped lines.
-        let styled = parse_inline_spans_with_base(raw_line, Style::default().fg(c_text_fg()));
-        rows.extend(wrap_styled_spans(&styled, width));
-        i += 1;
+        parse_markdown_block_step(
+            &raw_lines,
+            &mut i,
+            width,
+            &mut active_fence,
+            &mut code_lang,
+            &mut in_block_comment,
+            &mut rows,
+        );
     }
     rows
 }
@@ -2452,6 +3353,16 @@ fn render_gfm_table(rows: &mut Vec<Vec<Span<'static>>>, table: &[Vec<String>], w
 /// Parses inline Markdown spans (`**bold**`, `*italic*`, `_italic_`, `~~strike~~`, `` `code` ``,
 /// and `[label](url)`) using `base_style` BEFORE wrapping.
 fn parse_inline_spans_with_base(line: &str, base_style: Style) -> Vec<Span<'static>> {
+    // Fast path: plain prose lines without any inline Markdown markers skip `Vec<char>` allocation.
+    if !line
+        .bytes()
+        .any(|b| matches!(b, b'`' | b'*' | b'_' | b'~' | b'[' | b'\\'))
+    {
+        if line.is_empty() {
+            return Vec::new();
+        }
+        return vec![Span::styled(line.to_string(), base_style)];
+    }
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut buf = String::new();
     let chars: Vec<char> = line.chars().collect();
@@ -2735,7 +3646,7 @@ fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<
     // Tokenize into styled chunks split on whitespace runs so word wrapping preserves styles.
     let mut pieces: Vec<(String, Style, bool)> = Vec::new();
     for span in spans {
-        let clean = sanitize_terminal_text(&span.content);
+        let clean = sanitize_terminal_text_cow(&span.content);
         let mut cur = String::new();
         let mut cur_ws: Option<bool> = None;
         for ch in clean.chars() {

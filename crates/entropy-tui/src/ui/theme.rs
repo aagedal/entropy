@@ -101,6 +101,16 @@ pub struct Theme {
     pub user_border: Color,
     pub surface_bg: Color,
     pub tool_border: Color,
+    /// Subtle surface tint for tool execution cards (separating tool runs from open prose & thinking).
+    pub tool_bg: Color,
+    /// Dedicated accent for tool badges / names.
+    pub tool_accent: Color,
+    /// Quiet rail / header accent for model reasoning (`<think>`) blocks.
+    pub think_border: Color,
+    /// Soft contemplative foreground for model reasoning prose.
+    pub think_fg: Color,
+    /// Whisper-quiet surface tint for expanded model reasoning blocks.
+    pub think_bg: Color,
     pub sel_bg: Color,
     pub key_bg: Color,
     pub code_bg: Color,
@@ -138,7 +148,12 @@ impl Theme {
             user_bg: Color::Rgb(22, 42, 52),
             user_border: Color::Rgb(64, 152, 168),
             surface_bg: Color::Rgb(24, 28, 36),
-            tool_border: Color::Rgb(58, 68, 84),
+            tool_border: Color::Rgb(76, 94, 118),
+            tool_bg: Color::Rgb(19, 23, 31),
+            tool_accent: Color::Rgb(232, 186, 98),
+            think_border: Color::Rgb(142, 118, 198),
+            think_fg: Color::Rgb(166, 158, 196),
+            think_bg: Color::Rgb(23, 21, 34),
             sel_bg: Color::Rgb(30, 52, 66),
             key_bg: Color::Rgb(34, 40, 52),
             code_bg: Color::Rgb(17, 20, 26),
@@ -175,7 +190,12 @@ impl Theme {
             user_bg: Color::Rgb(30, 38, 62),
             user_border: Color::Rgb(122, 162, 247),
             surface_bg: Color::Rgb(26, 27, 38),
-            tool_border: Color::Rgb(65, 72, 104),
+            tool_border: Color::Rgb(78, 92, 134),
+            tool_bg: Color::Rgb(21, 23, 34),
+            tool_accent: Color::Rgb(224, 175, 104),
+            think_border: Color::Rgb(157, 124, 216),
+            think_fg: Color::Rgb(168, 156, 206),
+            think_bg: Color::Rgb(27, 24, 42),
             sel_bg: Color::Rgb(40, 52, 87),
             key_bg: Color::Rgb(36, 40, 59),
             code_bg: Color::Rgb(22, 22, 30),
@@ -212,7 +232,12 @@ impl Theme {
             user_bg: Color::Rgb(38, 42, 60),
             user_border: Color::Rgb(148, 226, 213),
             surface_bg: Color::Rgb(30, 30, 46),
-            tool_border: Color::Rgb(88, 91, 112),
+            tool_border: Color::Rgb(96, 106, 134),
+            tool_bg: Color::Rgb(24, 25, 39),
+            tool_accent: Color::Rgb(249, 226, 175),
+            think_border: Color::Rgb(186, 148, 236),
+            think_fg: Color::Rgb(182, 172, 214),
+            think_bg: Color::Rgb(32, 28, 48),
             sel_bg: Color::Rgb(49, 50, 68),
             key_bg: Color::Rgb(43, 44, 62),
             code_bg: Color::Rgb(24, 24, 37),
@@ -249,7 +274,12 @@ impl Theme {
             user_bg: Color::Rgb(54, 48, 44),
             user_border: Color::Rgb(215, 153, 33),
             surface_bg: Color::Rgb(40, 40, 40),
-            tool_border: Color::Rgb(102, 92, 84),
+            tool_border: Color::Rgb(124, 111, 100),
+            tool_bg: Color::Rgb(34, 34, 34),
+            tool_accent: Color::Rgb(250, 189, 47),
+            think_border: Color::Rgb(192, 124, 146),
+            think_fg: Color::Rgb(192, 172, 166),
+            think_bg: Color::Rgb(42, 36, 40),
             sel_bg: Color::Rgb(60, 56, 54),
             key_bg: Color::Rgb(50, 48, 47),
             code_bg: Color::Rgb(29, 32, 33),
@@ -286,7 +316,12 @@ impl Theme {
             user_bg: Color::Rgb(46, 30, 74),
             user_border: Color::Rgb(255, 126, 219),
             surface_bg: Color::Rgb(36, 27, 56),
-            tool_border: Color::Rgb(88, 68, 128),
+            tool_border: Color::Rgb(102, 84, 152),
+            tool_bg: Color::Rgb(28, 22, 46),
+            tool_accent: Color::Rgb(254, 222, 93),
+            think_border: Color::Rgb(191, 132, 255),
+            think_fg: Color::Rgb(184, 162, 222),
+            think_bg: Color::Rgb(38, 24, 58),
             sel_bg: Color::Rgb(62, 42, 98),
             key_bg: Color::Rgb(48, 36, 76),
             code_bg: Color::Rgb(26, 20, 42),
@@ -323,7 +358,12 @@ impl Theme {
             user_bg: Color::Rgb(59, 66, 82),
             user_border: Color::Rgb(136, 192, 208),
             surface_bg: Color::Rgb(46, 52, 64),
-            tool_border: Color::Rgb(76, 86, 106),
+            tool_border: Color::Rgb(92, 108, 134),
+            tool_bg: Color::Rgb(41, 46, 58),
+            tool_accent: Color::Rgb(235, 203, 139),
+            think_border: Color::Rgb(180, 142, 173),
+            think_fg: Color::Rgb(178, 168, 188),
+            think_bg: Color::Rgb(48, 48, 62),
             sel_bg: Color::Rgb(67, 76, 94),
             key_bg: Color::Rgb(59, 66, 82),
             code_bg: Color::Rgb(39, 44, 54),
@@ -360,7 +400,12 @@ impl Theme {
             user_bg: Color::Rgb(38, 35, 58),
             user_border: Color::Rgb(235, 188, 186),
             surface_bg: Color::Rgb(31, 29, 46),
-            tool_border: Color::Rgb(82, 79, 103),
+            tool_border: Color::Rgb(98, 95, 124),
+            tool_bg: Color::Rgb(26, 24, 39),
+            tool_accent: Color::Rgb(246, 193, 119),
+            think_border: Color::Rgb(196, 167, 231),
+            think_fg: Color::Rgb(180, 168, 206),
+            think_bg: Color::Rgb(34, 30, 52),
             sel_bg: Color::Rgb(54, 49, 78),
             key_bg: Color::Rgb(42, 39, 63),
             code_bg: Color::Rgb(25, 23, 36),
@@ -397,7 +442,12 @@ impl Theme {
             user_bg: Color::Rgb(232, 244, 248),
             user_border: Color::Rgb(15, 118, 110),
             surface_bg: Color::Rgb(244, 246, 250),
-            tool_border: Color::Rgb(186, 198, 214),
+            tool_border: Color::Rgb(148, 163, 184),
+            tool_bg: Color::Rgb(241, 245, 249),
+            tool_accent: Color::Rgb(161, 98, 7),
+            think_border: Color::Rgb(124, 58, 237),
+            think_fg: Color::Rgb(91, 78, 122),
+            think_bg: Color::Rgb(245, 243, 255),
             sel_bg: Color::Rgb(219, 234, 254),
             key_bg: Color::Rgb(226, 232, 240),
             code_bg: Color::Rgb(236, 240, 246),
@@ -435,6 +485,11 @@ impl Theme {
             user_border: Color::Cyan,
             surface_bg: Color::Reset,
             tool_border: Color::DarkGray,
+            tool_bg: Color::Reset,
+            tool_accent: Color::Yellow,
+            think_border: Color::Magenta,
+            think_fg: Color::DarkGray,
+            think_bg: Color::Reset,
             sel_bg: Color::Blue,
             key_bg: Color::Reset,
             code_bg: Color::Reset,
@@ -472,6 +527,11 @@ impl Theme {
             user_border: Color::Reset,
             surface_bg: Color::Reset,
             tool_border: Color::Reset,
+            tool_bg: Color::Reset,
+            tool_accent: Color::Reset,
+            think_border: Color::Reset,
+            think_fg: Color::Reset,
+            think_bg: Color::Reset,
             sel_bg: Color::Reset,
             key_bg: Color::Reset,
             code_bg: Color::Reset,
@@ -550,29 +610,71 @@ fn is_light_terminal_env() -> bool {
 static THEME_STORE: OnceLock<RwLock<(&'static str, Theme)>> = OnceLock::new();
 static THEME_GEN: AtomicU64 = AtomicU64::new(1);
 
+thread_local! {
+    static LOCAL_THEME_CACHE: std::cell::Cell<(u64, &'static str, Theme)> =
+        const { std::cell::Cell::new((0, "dark", Theme::dark_truecolor())) };
+}
+
 fn theme_store() -> &'static RwLock<(&'static str, Theme)> {
     THEME_STORE.get_or_init(|| RwLock::new(detect_theme_with_name()))
 }
 
-/// Returns the active [`Theme`] (cheap copy, supports live runtime switching via `/theme`).
+#[inline]
+fn cached_theme_entry() -> (&'static str, Theme) {
+    let cur_gen = THEME_GEN.load(Ordering::Acquire);
+    LOCAL_THEME_CACHE.with(|cell| {
+        let (cached_gen, cached_name, cached_theme) = cell.get();
+        if cached_gen == cur_gen {
+            return (cached_name, cached_theme);
+        }
+        let guard = theme_store().read().unwrap_or_else(|e| e.into_inner());
+        let entry = *guard;
+        drop(guard);
+        cell.set((cur_gen, entry.0, entry.1));
+        entry
+    })
+}
+
+/// Linearly blends two RGB colors (`t` in `0.0..=1.0`). Non-RGB colors snap cleanly at the midpoint
+/// so ANSI-16 and `NO_COLOR` palettes stay crisp and flicker-free.
+#[inline]
+pub fn blend_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    match (a, b) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            let lerp = |x: u8, y: u8| -> u8 {
+                (f32::from(x) + (f32::from(y) - f32::from(x)) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            Color::Rgb(lerp(r1, r2), lerp(g1, g2), lerp(b1, b2))
+        }
+        _ => {
+            if t < 0.5 {
+                a
+            } else {
+                b
+            }
+        }
+    }
+}
+
+/// Returns the active [`Theme`] (thread-local cached, zero lock contention per frame; supports live runtime switching via `/theme`).
+#[inline]
 pub fn theme() -> Theme {
-    theme_store()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .1
+    cached_theme_entry().1
 }
 
 /// Returns the active theme preset name (`"dark"`, `"light"`, `"ansi"`, or `"mono"`).
+#[inline]
 pub fn active_theme_name() -> &'static str {
-    theme_store()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .0
+    cached_theme_entry().0
 }
 
 /// Monotonic counter incremented whenever `/theme` changes the palette (invalidates cached transcript lines).
+#[inline]
 pub fn theme_generation() -> u64 {
-    THEME_GEN.load(Ordering::Relaxed)
+    THEME_GEN.load(Ordering::Acquire)
 }
 
 fn resolve_named_theme(name: &str) -> Option<(&'static str, Theme)> {
@@ -609,6 +711,6 @@ pub fn set_theme_by_name(name: &str) -> Result<&'static str, String> {
     };
     let mut guard = theme_store().write().unwrap_or_else(|e| e.into_inner());
     *guard = next;
-    THEME_GEN.fetch_add(1, Ordering::Relaxed);
+    THEME_GEN.fetch_add(1, Ordering::Release);
     Ok(next.0)
 }

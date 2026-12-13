@@ -1,5 +1,7 @@
 //! Text sanitization, wrapping, truncation, and tool/token formatting helpers for the TUI.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -134,14 +136,53 @@ pub(super) fn fmt_relative_age(now_secs: u64, ts_secs: u64) -> String {
     }
 }
 
+/// Fast check: returns `true` when `s` contains no ESC, tab, control chars, or (when
+/// `!preserve_newlines`) newlines, so sanitization can borrow `s` with zero heap allocation.
+#[inline]
+fn is_clean_terminal_text(s: &str, preserve_newlines: bool) -> bool {
+    if s.is_ascii() {
+        return s.bytes().all(|b| {
+            (b >= 0x20 && b != 0x7f) || (preserve_newlines && b == b'\n')
+        });
+    }
+    s.chars()
+        .all(|c| (!c.is_control() && c != '\x1b') || (preserve_newlines && c == '\n'))
+}
+
+/// Zero-allocation fast-path variant of [`sanitize_terminal_text`] that borrows `s` when clean.
+#[inline]
+pub(crate) fn sanitize_terminal_text_cow(s: &str) -> Cow<'_, str> {
+    if is_clean_terminal_text(s, false) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(sanitize_terminal_text_inner(s, false))
+    }
+}
+
+/// Zero-allocation fast-path variant of [`sanitize_terminal_multiline`] that borrows `s` when clean.
+#[inline]
+pub(crate) fn sanitize_terminal_multiline_cow(s: &str) -> Cow<'_, str> {
+    if is_clean_terminal_text(s, true) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(sanitize_terminal_text_inner(s, true))
+    }
+}
+
 /// Strips ANSI escape sequences, expands tabs to spaces, and removes control chars on one line
 /// so `ratatui`'s cell buffer never desynchronizes from the terminal emulator during scrolling.
 pub(crate) fn sanitize_terminal_text(s: &str) -> String {
+    if is_clean_terminal_text(s, false) {
+        return s.to_owned();
+    }
     sanitize_terminal_text_inner(s, false)
 }
 
 /// Like [`sanitize_terminal_text`], but preserves `\n` line breaks for raw scrollback output.
 pub(crate) fn sanitize_terminal_multiline(s: &str) -> String {
+    if is_clean_terminal_text(s, true) {
+        return s.to_owned();
+    }
     sanitize_terminal_text_inner(s, true)
 }
 
@@ -271,12 +312,17 @@ pub(super) fn truncate_display(s: &str, max_width: usize) -> String {
 
 /// Display-width-aware word wrapper so rounded bubbles never overflow or misalign.
 pub(super) fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
-    let clean = sanitize_terminal_multiline(text);
+    let clean = sanitize_terminal_multiline_cow(text);
     let max_w = max_width.max(8);
     let mut lines = Vec::new();
     for para in clean.split('\n') {
         if para.is_empty() {
             lines.push(String::new());
+            continue;
+        }
+        // Fast path: short lines that already fit within `max_w` avoid per-word scanning.
+        if para.len() <= max_w && para.is_ascii() {
+            lines.push(para.trim_end().to_string());
             continue;
         }
         let mut current = String::new();

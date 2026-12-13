@@ -58,14 +58,21 @@ pub fn index_workspace_files(root: &Path) -> Vec<String> {
 
 /// Scores and returns up to `limit` paths from `files` matching `query` (prefix > filename > substring > subsequence).
 pub fn match_files(files: &[String], query: &str, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return files.iter().take(limit).cloned().collect();
     }
 
     let mut scored: Vec<(u8, usize, &str)> = Vec::new();
+    // Reuse a single scratch buffer across all paths to avoid thousands of per-keystroke allocations.
+    let mut lower = String::with_capacity(128);
     for path in files {
-        let lower = path.to_ascii_lowercase();
+        lower.clear();
+        lower.push_str(path);
+        lower.make_ascii_lowercase();
         let file_name = lower.rsplit('/').next().unwrap_or(&lower);
         let rank = if file_name.starts_with(&q) {
             0
@@ -83,10 +90,13 @@ pub fn match_files(files: &[String], query: &str, limit: usize) -> Vec<String> {
         scored.push((rank, path.len(), path.as_str()));
     }
 
-    scored.sort_by_key(|&(rank, len, path)| (rank, len, path));
+    if scored.len() > limit {
+        scored.select_nth_unstable_by_key(limit, |&(rank, len, path)| (rank, len, path));
+        scored.truncate(limit);
+    }
+    scored.sort_unstable_by_key(|&(rank, len, path)| (rank, len, path));
     scored
         .into_iter()
-        .take(limit)
         .map(|(_, _, p)| p.to_string())
         .collect()
 }

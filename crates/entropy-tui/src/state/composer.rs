@@ -949,12 +949,38 @@ impl AppState {
         Some((token_start, query))
     }
 
-    /// Returns matching workspace file paths for the active `@file` mention at the cursor.
+    /// Returns matching workspace file paths for the active `@file` mention at the cursor (cached).
     pub fn at_suggestions(&self) -> Vec<String> {
         let Some((_, query)) = self.active_at_mention() else {
             return Vec::new();
         };
-        files::match_files(&self.workspace_files, query, 10)
+        let files_len = self.workspace_files.len();
+        let fp = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            files_len.hash(&mut h);
+            if let Some(first) = self.workspace_files.first() {
+                first.hash(&mut h);
+            }
+            if let Some(last) = self.workspace_files.last() {
+                last.hash(&mut h);
+            }
+            h.finish()
+        };
+        let mut cache = self.at_suggest_cache.borrow_mut();
+        if cache.files_len == files_len
+            && cache.files_fingerprint == fp
+            && cache.query == query
+        {
+            return cache.items.clone();
+        }
+        let items = files::match_files(&self.workspace_files, query, 10);
+        cache.query.clear();
+        cache.query.push_str(query);
+        cache.files_len = files_len;
+        cache.files_fingerprint = fp;
+        cache.items = items.clone();
+        items
     }
 
     pub fn move_at_selection(&mut self, delta: isize) -> bool {

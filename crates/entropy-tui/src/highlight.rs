@@ -5,7 +5,7 @@ use ratatui::text::Span;
 
 use crate::ui::theme;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Lang {
     Rust,
     Python,
@@ -23,6 +23,7 @@ pub enum Lang {
     Shell,
     Sql,
     Diff,
+    #[default]
     Generic,
 }
 
@@ -343,7 +344,7 @@ pub fn highlight_line_stateful(
                 continue;
             }
             let word = &line[start..i];
-            let style = classify_word(lang, word, &line[i..]);
+            let style = classify_word(t, lang, word, &line[i..]);
             push_span(&mut spans, word, style);
             continue;
         }
@@ -374,8 +375,7 @@ pub fn highlight_line_stateful(
     spans
 }
 
-fn classify_word(lang: Lang, word: &str, trailing: &str) -> Style {
-    let t = theme();
+fn classify_word(t: crate::ui::theme::Theme, lang: Lang, word: &str, trailing: &str) -> Style {
     if matches!(word, "true" | "false" | "null" | "nil" | "None" | "Some" | "Ok" | "Err") {
         return Style::default().fg(t.syn_num).bg(t.code_bg);
     }

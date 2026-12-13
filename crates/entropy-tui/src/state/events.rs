@@ -25,6 +25,11 @@ impl AppState {
                 HarnessEvent::Message { chat, message } if chat == self.chat.id => {
                     self.streaming_content.clear();
                     self.streaming_reasoning.clear();
+                    {
+                        let mut cache = self.transcript_cache.borrow_mut();
+                        cache.streaming.clear();
+                        cache.streaming_thinking.clear();
+                    }
                     self.step_started_at = None;
                     let role = message["role"].as_str().unwrap_or("");
                     if role == "assistant"
@@ -130,6 +135,11 @@ impl AppState {
                     if !busy {
                         self.streaming_content.clear();
                         self.streaming_reasoning.clear();
+                        {
+                            let mut cache = self.transcript_cache.borrow_mut();
+                            cache.streaming.clear();
+                            cache.streaming_thinking.clear();
+                        }
                         self.pending_approval = None;
                         self.approval_feedback = None;
                     }
