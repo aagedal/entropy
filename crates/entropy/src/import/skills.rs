@@ -1263,14 +1263,50 @@ pub async fn discover_skill_imports_from_git(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
-    let child = crate::tools::spawn_tokio_command(&mut cmd)
+    let mut child = crate::tools::spawn_tokio_command(&mut cmd)
         .with_context(|| format!("failed to run `git clone` for {url}"))?;
-    let child_pid = child.id();
 
-    let output = match tokio::time::timeout(GIT_CLONE_TIMEOUT, child.wait_with_output()).await {
-        Ok(res) => res.with_context(|| format!("failed to run `git clone` for {url}"))?,
+    struct ProcessGroupKillGuard(Option<u32>);
+    impl Drop for ProcessGroupKillGuard {
+        fn drop(&mut self) {
+            crate::tools::kill_process_group(self.0.take());
+        }
+    }
+    // Declare `pg_guard` AFTER `child` so timeout/cancellation signals `-pgid` before `child`
+    // is dropped and queued for reaping.
+    let mut pg_guard = ProcessGroupKillGuard(child.id());
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+
+    let run = async {
+        use tokio::io::AsyncReadExt as _;
+        let read_out = async {
+            let mut buf = Vec::new();
+            stdout.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let (out_res, err_res, status_res) = tokio::join!(read_out, read_err, child.wait());
+        let status = status_res?;
+        Ok::<std::process::Output, std::io::Error>(std::process::Output {
+            status,
+            stdout: out_res.unwrap_or_default(),
+            stderr: err_res.unwrap_or_default(),
+        })
+    };
+
+    let output = match tokio::time::timeout(GIT_CLONE_TIMEOUT, run).await {
+        Ok(res) => {
+            pg_guard.0 = None;
+            res.with_context(|| format!("failed to run `git clone` for {url}"))?
+        }
         Err(_) => {
-            crate::tools::kill_process_group(child_pid);
+            crate::tools::kill_process_group(pg_guard.0.take());
+            let _ = child.wait().await;
             bail!(
                 "`git clone` timed out after {}s for {url}",
                 GIT_CLONE_TIMEOUT.as_secs()

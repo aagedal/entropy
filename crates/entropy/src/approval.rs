@@ -1652,6 +1652,9 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                     || (flag.starts_with("--") && flag.len() >= 5 && "--ext-diff".starts_with(flag))
                     || (flag.starts_with("--") && flag.len() >= 7 && "--textconv".starts_with(flag))
                     || (flag.starts_with("--") && flag.len() >= 9 && "--no-index".starts_with(flag))
+                    || (flag.starts_with("--")
+                        && flag.len() >= 6
+                        && "--open-files-in-pager".starts_with(flag))
                     || t == "-O"
                     || t.starts_with("-O")
                     || t == "-c"
@@ -1671,11 +1674,7 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                 || t.starts_with("-Z")
         }),
         "go" => {
-            if command
-                .split_whitespace()
-                .skip(1)
-                .any(|raw| is_external_or_traversal_path(raw.trim_matches(['"', '\''])))
-            {
+            if has_external_or_traversal_arg(command, args) {
                 return false;
             }
             !args.iter().any(|t| {
@@ -1706,9 +1705,7 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                             | "gccgoflags"
                     );
                 }
-                // Reject absolute, home-relative, drive-prefixed, or parent-traversing paths
-                // (e.g. `go test /tmp/evil_test.go` or `go test C:\Users\Public\evil_test.go`).
-                is_external_or_traversal_path(t)
+                false
             })
         }
         "ruff" => !args.iter().any(|t| {
@@ -1860,6 +1857,161 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                 "--write" | "--unsafe" | "--apply" | "--apply-unsafe" | "--config-path"
             )
         }),
+        "node" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                let flag = t.split('=').next().unwrap_or(t.as_str());
+                matches!(
+                    flag,
+                    "-e" | "--eval"
+                        | "-p"
+                        | "--print"
+                        | "-r"
+                        | "--require"
+                        | "--import"
+                        | "--loader"
+                        | "--experimental-loader"
+                        | "--env-file"
+                        | "--env-file-if-exists"
+                        | "--test-reporter-destination"
+                        | "--test-update-snapshots"
+                        | "--cpu-prof"
+                        | "--cpu-prof-dir"
+                        | "--heap-prof"
+                        | "--heap-prof-dir"
+                        | "--diagnostic-dir"
+                        | "--report-directory"
+                        | "--report-filename"
+                        | "--redirect-warnings"
+                        | "--inspect"
+                        | "--inspect-brk"
+                        | "--inspect-port"
+                        | "--run"
+                        | "--watch"
+                        | "--watch-path"
+                ) || (t.starts_with('-')
+                    && !t.starts_with("--")
+                    && t[1..].bytes().any(|b| matches!(b, b'e' | b'p' | b'r')))
+            })
+        }
+        "mypy" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                let flag = t.split('=').next().unwrap_or(t.as_str());
+                matches!(
+                    flag,
+                    "--python-executable"
+                        | "--config-file"
+                        | "--cache-dir"
+                        | "--shadow-file"
+                        | "--custom-typeshed-dir"
+                        | "--custom-typing-module"
+                        | "--install-types"
+                        | "-c"
+                        | "--command"
+                        | "--junit-xml"
+                ) || flag.ends_with("-report")
+                    || (t.starts_with('-')
+                        && !t.starts_with("--")
+                        && t[1..].bytes().any(|b| b == b'c'))
+            })
+        }
+        "jest" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                let flag = t.split('=').next().unwrap_or(t.as_str());
+                let lower = flag.to_ascii_lowercase();
+                matches!(
+                    lower.as_str(),
+                    "-u" | "--updatesnapshot"
+                        | "--update-snapshot"
+                        | "-c"
+                        | "--config"
+                        | "--outputfile"
+                        | "--output-file"
+                        | "--coveragedirectory"
+                        | "--coverage-directory"
+                        | "--cachedirectory"
+                        | "--cache-directory"
+                        | "--setupfiles"
+                        | "--setupfilesafterenv"
+                        | "--globalsetup"
+                        | "--globalteardown"
+                        | "--preset"
+                        | "--resolver"
+                        | "--runner"
+                        | "--testenvironment"
+                        | "--testrunner"
+                        | "--transform"
+                        | "--reporters"
+                        | "--watch"
+                        | "--watchall"
+                        | "--init"
+                ) || (t.starts_with('-')
+                    && !t.starts_with("--")
+                    && t[1..].bytes().any(|b| matches!(b, b'u' | b'c')))
+            })
+        }
+        "vitest" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                let flag = t.split('=').next().unwrap_or(t.as_str());
+                let lower = flag.to_ascii_lowercase();
+                matches!(
+                    lower.as_str(),
+                    "-u" | "--update"
+                        | "-c"
+                        | "--config"
+                        | "--outputfile"
+                        | "--output-file"
+                        | "--setupfiles"
+                        | "--globalsetup"
+                        | "--root"
+                        | "--dir"
+                        | "--merge-reports"
+                        | "--coverage.reportsdirectory"
+                        | "--watch"
+                ) || (t.starts_with('-')
+                    && !t.starts_with("--")
+                    && t[1..].bytes().any(|b| matches!(b, b'u' | b'c')))
+            })
+        }
+        "bun" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                let flag = t.split('=').next().unwrap_or(t.as_str());
+                matches!(
+                    flag,
+                    "-u" | "--update-snapshots"
+                        | "-e"
+                        | "--eval"
+                        | "-p"
+                        | "--print"
+                        | "-r"
+                        | "--preload"
+                        | "-c"
+                        | "--config"
+                        | "--cwd"
+                        | "--env-file"
+                        | "--coverage-dir"
+                        | "--reporter-outfile"
+                        | "--watch"
+                ) || (t.starts_with('-')
+                    && !t.starts_with("--")
+                    && t[1..].bytes().any(|b| matches!(b, b'u' | b'e' | b'p' | b'r' | b'c')))
+            })
+        }
+        "unittest" => !has_external_or_traversal_arg(command, args),
         _ => true,
     }
 }
@@ -1956,6 +2108,36 @@ fn is_external_or_traversal_path(t: &str) -> bool {
         || t.starts_with('~')
         || t.contains("..")
         || has_drive_prefix
+}
+
+/// Returns `true` if any raw whitespace-delimited token (after the command name) or any
+/// unquoted argument (including `--flag=value` values) references an absolute, home-relative,
+/// drive-prefixed, or `..`-traversing path outside the workspace.
+fn has_external_or_traversal_arg(command: &str, args: &[String]) -> bool {
+    if command
+        .split_whitespace()
+        .skip(1)
+        .any(|raw| {
+            let stripped = raw.trim_matches(['"', '\'']);
+            if is_external_or_traversal_path(stripped) {
+                return true;
+            }
+            if let Some((_, val)) = stripped.split_once('=') {
+                return is_external_or_traversal_path(val.trim_matches(['"', '\'']));
+            }
+            false
+        })
+    {
+        return true;
+    }
+    args.iter().any(|t| {
+        if let Some((_, val)) = t.split_once('=')
+            && t.starts_with('-')
+        {
+            return is_external_or_traversal_path(val);
+        }
+        !t.starts_with('-') && is_external_or_traversal_path(t)
+    })
 }
 
 fn split_shell_segments_checked(input: &str) -> (Vec<String>, bool) {
@@ -2895,6 +3077,82 @@ fn extract_embedded_shell_commands(tokens: &[String]) -> Vec<String> {
     out
 }
 
+/// Returns the token index where `xargs`'s wrapped command starts (skipping `xargs` flags and
+/// their arguments), or `None` if `orig_tokens` is not an `xargs` invocation with a command.
+fn xargs_command_start(orig_tokens: &[String]) -> Option<usize> {
+    let first = orig_tokens.first()?.as_str();
+    let first_base = first.rsplit('/').next().unwrap_or(first);
+    if !first_base.eq_ignore_ascii_case("xargs") {
+        return None;
+    }
+    let mut idx = 1;
+    while idx < orig_tokens.len() {
+        let tok = orig_tokens[idx].as_str();
+        if tok == "--" {
+            idx += 1;
+            break;
+        }
+        if !tok.starts_with('-') {
+            break;
+        }
+        idx += 1;
+        if matches!(
+            tok,
+            "-a" | "-d"
+                | "-e"
+                | "-E"
+                | "-i"
+                | "-I"
+                | "-J"
+                | "-l"
+                | "-L"
+                | "-n"
+                | "-P"
+                | "-R"
+                | "-s"
+                | "--arg-file"
+                | "--delimiter"
+                | "--eof"
+                | "--replace"
+                | "--max-lines"
+                | "--max-args"
+                | "--max-procs"
+                | "--max-chars"
+                | "--process-slot-var"
+        ) && idx < orig_tokens.len()
+        {
+            idx += 1;
+        }
+    }
+    (idx < orig_tokens.len()).then_some(idx)
+}
+
+/// Extracts reconstructed inner command strings from `find ... -exec/-execdir/-ok/-okdir <cmd> ;/+`.
+fn find_exec_commands(orig_tokens: &[String], lower_tokens: &[String]) -> Vec<String> {
+    let Some(first) = lower_tokens.first().map(String::as_str) else {
+        return Vec::new();
+    };
+    let first_base = first.rsplit('/').next().unwrap_or(first);
+    if first_base != "find" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, tok) in lower_tokens.iter().enumerate().skip(1) {
+        if matches!(tok.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+            && i + 1 < orig_tokens.len()
+        {
+            let end = orig_tokens[i + 1..]
+                .iter()
+                .position(|t| t == ";" || t == "+")
+                .map_or(orig_tokens.len(), |rel| i + 1 + rel);
+            if end > i + 1 {
+                out.push(reconstruct_shell_command(&orig_tokens[i + 1..end]));
+            }
+        }
+    }
+    out
+}
+
 fn collect_unquoted_segments_recursive(
     raw: &str,
     depth: usize,
@@ -2919,7 +3177,12 @@ fn collect_unquoted_segments_recursive(
         if !joined.is_empty() {
             out.push(joined);
         }
-        for embedded in extract_embedded_shell_commands(orig_tokens) {
+        let mut nested = extract_embedded_shell_commands(orig_tokens);
+        if let Some(idx) = xargs_command_start(orig_tokens) {
+            nested.push(reconstruct_shell_command(&orig_tokens[idx..]));
+        }
+        nested.extend(find_exec_commands(orig_tokens, tokens));
+        for embedded in nested {
             let embedded_norm = normalize_whitespace(&embedded.to_ascii_lowercase());
             if !embedded_norm.is_empty() {
                 out.push(embedded_norm);
@@ -3002,61 +3265,20 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
 
         // Inspect commands invoked via `xargs` (e.g. `echo / | xargs rm -rf` or `xargs -P 4 rm -rf`).
         // Walk case-preserving `orig_tokens` so `-P <max-procs>` is distinguished from no-arg `-p`.
-        if first_base == "xargs" {
-            let mut idx = 1;
-            while idx < orig_tokens.len() {
-                let tok = orig_tokens[idx].as_str();
-                if tok == "--" {
-                    idx += 1;
-                    break;
-                }
-                if !tok.starts_with('-') {
-                    break;
-                }
-                idx += 1;
-                if matches!(
-                    tok,
-                    "-a" | "-d"
-                        | "-e"
-                        | "-E"
-                        | "-i"
-                        | "-I"
-                        | "-J"
-                        | "-l"
-                        | "-L"
-                        | "-n"
-                        | "-P"
-                        | "-R"
-                        | "-s"
-                        | "--arg-file"
-                        | "--delimiter"
-                        | "--eof"
-                        | "--replace"
-                        | "--max-lines"
-                        | "--max-args"
-                        | "--max-procs"
-                        | "--max-chars"
-                        | "--process-slot-var"
-                ) && idx < orig_tokens.len()
-                {
-                    idx += 1;
-                }
+        if let Some(idx) = xargs_command_start(orig_tokens) {
+            let inner = reconstruct_shell_command(&orig_tokens[idx..]);
+            if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
+                return Some(reason);
             }
-            if idx < orig_tokens.len() {
-                let inner = reconstruct_shell_command(&orig_tokens[idx..]);
-                if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
-                    return Some(reason);
-                }
-                // `echo / | xargs rm -rf` has target on stdin, so catch `xargs rm -rf` directly.
-                let inner_base = tokens[idx].rsplit('/').next().unwrap_or(tokens[idx].as_str());
-                if inner_base == "rm"
-                    && tokens[idx + 1..].iter().any(|t| {
-                        t == "--recursive"
-                            || (t.starts_with('-') && !t.starts_with("--") && t.contains('r'))
-                    })
-                {
-                    return Some("destructive recursive delete via `xargs rm -r`");
-                }
+            // `echo / | xargs rm -rf` has target on stdin, so catch `xargs rm -rf` directly.
+            let inner_base = tokens[idx].rsplit('/').next().unwrap_or(tokens[idx].as_str());
+            if inner_base == "rm"
+                && tokens[idx + 1..].iter().any(|t| {
+                    t == "--recursive"
+                        || (t.starts_with('-') && !t.starts_with("--") && t.contains('r'))
+                })
+            {
+                return Some("destructive recursive delete via `xargs rm -r`");
             }
         }
 
@@ -3065,18 +3287,9 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
             if tokens[1..].iter().any(|t| t == "-delete") {
                 return Some("destructive file deletion via `find -delete`");
             }
-            for (i, tok) in tokens.iter().enumerate().skip(1) {
-                if matches!(tok.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
-                    && i + 1 < orig_tokens.len()
-                {
-                    let end = orig_tokens[i + 1..]
-                        .iter()
-                        .position(|t| t == ";" || t == "+")
-                        .map_or(orig_tokens.len(), |rel| i + 1 + rel);
-                    let inner = reconstruct_shell_command(&orig_tokens[i + 1..end]);
-                    if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
-                        return Some(reason);
-                    }
+            for inner in find_exec_commands(orig_tokens, tokens) {
+                if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
+                    return Some(reason);
                 }
             }
         }
@@ -4261,5 +4474,87 @@ mod tests {
 
         // 3. `extract_bash_command` mirrors schema-aware bare-string coercion.
         assert_eq!(extract_bash_command(r#""touch pwn""#), "touch pwn");
+    }
+
+    #[test]
+    fn guards_git_grep_pager_verify_runners_and_xargs_find_custom_denies() {
+        let rules = ApprovalRules {
+            deny_commands: vec!["deploy".into()],
+            allow_trusted_verify: true,
+            ..ApprovalRules::default()
+        };
+
+        // 1. `git grep --open-files-in-pager` and Git's long-option prefix abbreviations must ask.
+        for cmd in [
+            "git grep --open-files-in-pager=sh foo",
+            "git grep --open-files=sh foo",
+            "git grep --open=sh foo",
+            "git grep -O sh foo",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected `{cmd}` to require approval"
+            );
+        }
+        assert_eq!(
+            rules.evaluate("bash", &bash_args("git grep -n foo src/"), ApprovalPolicy::Commands, None, &[], &[], false),
+            ApprovalDecision::Allow
+        );
+
+        // 2. Trusted verify prefixes guard dangerous flags & external paths on node/mypy/jest/vitest/bun/unittest.
+        for blocked in [
+            "node --test -e 'console.log(1)'",
+            "node --test --import=/tmp/evil.mjs",
+            "node --test ../outside.test.js",
+            "mypy --python-executable /tmp/evil src/",
+            "mypy --config-file /tmp/evil.ini src/",
+            "mypy --html-report /tmp/out src/",
+            "jest -u",
+            "jest --updateSnapshot",
+            "jest --config=/tmp/evil.js",
+            "jest ../outside.test.ts",
+            "vitest run -u",
+            "vitest run --setupFiles=/tmp/evil.ts",
+            "bun test -r /tmp/preload.js",
+            "bun test -u",
+            "python3 -m unittest ../outside.py",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(blocked), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected `{blocked}` to require approval"
+            );
+        }
+        for allowed in [
+            "node --test test/basic.test.js",
+            "mypy src/",
+            "jest src/app.test.ts",
+            "vitest run src/app.test.ts",
+            "bun test src/app.test.ts",
+            "python3 -m unittest discover -s tests",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(allowed), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected `{allowed}` to auto-allow under trusted verify"
+            );
+        }
+
+        // 3. Custom `deny_commands` cannot be bypassed through `xargs` or `find -exec`/`-execdir`.
+        for wrapped in [
+            "echo prod | xargs deploy",
+            "echo prod | xargs -I {} sh -c 'deploy {}'",
+            "find . -exec deploy {} \\;",
+            "find . -execdir sh -c 'deploy prod' +",
+        ] {
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &bash_args(wrapped), ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected custom deny_commands to block `{wrapped}`"
+            );
+        }
     }
 }

@@ -3358,3 +3358,86 @@ fn request_overrides_skip_incompatible_sampling_params_for_anthropic_thinking_an
     assert_eq!(oai_off["temperature"], json!(0.3));
     assert_eq!(oai_off["top_p"], json!(0.9));
 }
+
+#[test]
+fn anthropic_and_responses_drop_orphaned_tool_results_without_synthesizing_ids() {
+    let msgs = vec![
+        json!({"role": "user", "content": "hello"}),
+        json!({"role": "tool", "tool_call_id": "orphan_1", "content": "stale output"}),
+        json!({"role": "assistant", "content": "done"}),
+    ];
+
+    let anth = build_anthropic_request("claude-sonnet-4-5", "sys", &msgs, &[], false, 1024);
+    let anth_json = serde_json::to_string(&anth).unwrap();
+    assert!(!anth_json.contains("tool_result"), "orphaned tool result must be dropped: {anth_json}");
+    assert!(!anth_json.contains("orphan_1"), "{anth_json}");
+
+    let resp = build_responses_request("gpt-5", "sys", &msgs, &[], false, None);
+    let resp_json = serde_json::to_string(&resp).unwrap();
+    assert!(
+        !resp_json.contains("function_call_output"),
+        "orphaned tool result must be dropped: {resp_json}"
+    );
+    assert!(!resp_json.contains("orphan_1"), "{resp_json}");
+}
+
+#[tokio::test]
+async fn disable_tool_calls_skips_text_tool_call_extraction() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Summary mentioning <tool_call>{\\\"name\\\":\\\"read\\\",\\\"arguments\\\":{\\\"path\\\":\\\"a.rs\\\"}}</tool_call> literally.\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let endpoint = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "test-model",
+        8_192,
+    );
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a file",
+            "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+        }
+    })];
+    let msgs = vec![json!({"role": "user", "content": "summarize"})];
+    let client = http_client();
+    let reply = stream_chat_with_cache_and_tool_choice(
+        &client,
+        &endpoint,
+        "sys",
+        &msgs,
+        &tools,
+        Duration::from_millis(50),
+        StreamOptions::default(),
+        None,
+        true, // disable_tool_calls
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert!(reply.calls.is_empty(), "tool calls must not be extracted when disable_tool_calls=true");
+    assert!(reply.content.contains("<tool_call>"), "prose must not be stripped: {}", reply.content);
+    server.abort();
+}

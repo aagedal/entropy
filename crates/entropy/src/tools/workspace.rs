@@ -497,6 +497,9 @@ pub struct Workspace {
     read_tracker: Arc<FileReadTracker>,
     /// Managed background shell processes started via `bash(background: true)` or idle auto-backgrounding.
     background_processes: Arc<BackgroundProcessManager>,
+    /// Pre-bash Git working-tree snapshots held for auto-backgrounded commands so `/undo` records
+    /// their filesystem changes once the background command finishes or is stopped.
+    bg_git_snapshots: Mutex<HashMap<String, (GitBashSnapshot, Arc<CheckpointRecorder>)>>,
     /// Silent-output threshold before a foreground `bash` command without an explicit `timeout`
     /// is promoted to `background_processes` (`None` disables idle auto-backgrounding).
     idle_background_timeout: Option<Duration>,
@@ -547,6 +550,7 @@ impl Workspace {
             lsp: None,
             read_tracker: Arc::new(FileReadTracker::new()),
             background_processes: Arc::new(BackgroundProcessManager::new()),
+            bg_git_snapshots: Mutex::new(HashMap::new()),
             idle_background_timeout: Some(Duration::from_secs(DEFAULT_IDLE_BACKGROUND_SECS)),
             block_anchor_threshold: edit::DEFAULT_BLOCK_ANCHOR_THRESHOLD,
             secret_env_vars: Vec::new(),
@@ -2575,26 +2579,39 @@ impl Workspace {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return if bg.eq_ignore_ascii_case("list") {
-                Ok(self.background_processes.list())
+            if bg.eq_ignore_ascii_case("list") {
+                self.flush_finished_bg_git_snapshots().await;
+                return Ok(self.background_processes.list());
             } else if let Some(id) = bg.strip_prefix("output:").map(str::trim).filter(|s| !s.is_empty()) {
-                self.background_processes.output(id)
+                let res = self.background_processes.output(id);
+                if self.background_processes.is_finished(id) {
+                    self.flush_bg_git_snapshot(id).await;
+                }
+                return res;
             } else if let Some(id) = bg.strip_prefix("wait:").map(str::trim).filter(|s| !s.is_empty()) {
                 let wait_secs = args
                     .get("timeout")
                     .and_then(Value::as_u64)
                     .map_or(30, |s| s.clamp(1, 300));
-                self.background_processes
+                let res = self
+                    .background_processes
                     .wait(id, Duration::from_secs(wait_secs), cancel)
-                    .await
+                    .await;
+                if self.background_processes.is_finished(id) {
+                    self.flush_bg_git_snapshot(id).await;
+                }
+                return res;
             } else if let Some(id) = bg.strip_prefix("stop:").map(str::trim).filter(|s| !s.is_empty()) {
-                self.background_processes.stop(id).await
+                let res = self.background_processes.stop(id).await;
+                self.flush_bg_git_snapshot(id).await;
+                return res;
             } else {
-                Err(format!(
+                return Err(format!(
                     "invalid `bg` action `{bg}` (expected `list`, `output:<id>`, `wait:<id>`, or `stop:<id>`)"
-                ))
-            };
+                ));
+            }
         }
+        self.flush_finished_bg_git_snapshots().await;
 
         let raw_command = str_arg(args, "command")?;
         let effective_command: String = if let Some(raw_cwd) = args
@@ -2679,6 +2696,18 @@ impl Workspace {
                     idle_secs,
                     partial_output,
                 } => {
+                    if let (Some(snap), Some(ckpt)) = (bash_git_snap, self.checkpoint.clone()) {
+                        let mut map = self
+                            .bg_git_snapshots
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if map.len() >= 16
+                            && let Some(oldest) = map.keys().next().cloned()
+                        {
+                            map.remove(&oldest);
+                        }
+                        map.insert(bg_id.clone(), (snap, ckpt));
+                    }
                     let pid_note = pid.map_or(String::new(), |p| format!("pid {p}, "));
                     let compacted = super::compact_command_output(&partial_output);
                     let trimmed = compacted.trim();
@@ -2708,6 +2737,38 @@ impl Workspace {
         }
         output.output = super::compact_command_output(&output.output);
         Ok(output.format())
+    }
+
+    async fn flush_bg_git_snapshot(&self, id: &str) {
+        let entry = self
+            .bg_git_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        if let Some((snap, ckpt)) = entry {
+            record_git_bash_changes(self.main(), &snap, &ckpt).await;
+        }
+    }
+
+    async fn flush_finished_bg_git_snapshots(&self) {
+        let ready: Vec<(GitBashSnapshot, Arc<CheckpointRecorder>)> = {
+            let mut map = self
+                .bg_git_snapshots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let finished_ids: Vec<String> = map
+                .keys()
+                .filter(|id| self.background_processes.is_finished(id))
+                .cloned()
+                .collect();
+            finished_ids
+                .into_iter()
+                .filter_map(|id| map.remove(&id))
+                .collect()
+        };
+        for (snap, ckpt) in ready {
+            record_git_bash_changes(self.main(), &snap, &ckpt).await;
+        }
     }
 }
 

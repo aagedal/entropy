@@ -482,21 +482,45 @@ fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: us
     let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
 
     let mut body: Vec<Vec<Span<'static>>> = Vec::new();
-    // Show a compact geometric Entropy prism crest + tagline on comfortable terminals;
-    // collapse gracefully on narrow splits or tiny `--inline` viewports.
+    // Show a compact geometric Entropy prism crest + tagline + live theme swatch on comfortable
+    // terminals; collapse gracefully on narrow splits or tiny `--inline` viewports.
     if card_inner >= 50 {
         let ver = concat!("v", env!("CARGO_PKG_VERSION"));
         let tagline = welcome_tagline(&state.chat.id);
         let theme_name = super::active_theme_name();
-        body.push(vec![
+        // While connecting (when the animation ticker is already active), shimmer the prism core
+        // subtly; once idle, render completely still with zero background ticks.
+        let (crest_mid, crest_mid_col) = if state.connection.connecting {
+            const CREST_FRAMES: &[&str] = &["  ◢◈◆◈◣ ", "  ◢◇❖◇◣ ", "  ◢◆◈◆◣ ", "  ◢◈◇◈◣ "];
+            let phase = (state.tick as usize / 3) % CREST_FRAMES.len();
+            let col = if phase.is_multiple_of(2) {
+                c_accent_alt()
+            } else {
+                c_accent()
+            };
+            (CREST_FRAMES[phase], col)
+        } else {
+            ("  ◢◈◆◈◣ ", c_accent_alt())
+        };
+        let mut crest_top = vec![
             Span::styled("   ◢▲◣  ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
             Span::styled("ENTROPY", Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD)),
             Span::styled(format!(" {ver}"), Style::default().fg(c_muted())),
             Span::styled("  ·  ", Style::default().fg(c_border_subtle())),
             Span::styled(theme_name.to_string(), Style::default().fg(c_branch())),
-        ]);
+        ];
+        if card_inner >= 56 && c_accent() != Color::Reset {
+            crest_top.extend([
+                Span::raw(" "),
+                Span::styled("●", Style::default().fg(c_accent())),
+                Span::styled("●", Style::default().fg(c_accent_alt())),
+                Span::styled("●", Style::default().fg(c_branch())),
+                Span::styled("●", Style::default().fg(c_ok())),
+            ]);
+        }
+        body.push(crest_top);
         body.push(vec![
-            Span::styled("  ◢◈◆◈◣ ", Style::default().fg(c_accent_alt()).add_modifier(Modifier::BOLD)),
+            Span::styled(crest_mid, Style::default().fg(crest_mid_col).add_modifier(Modifier::BOLD)),
             Span::styled(tagline.to_string(), Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC)),
         ]);
         body.push(vec![
@@ -2661,6 +2685,12 @@ fn has_closing_delim(chars: &[char], start: usize, delim: char) -> bool {
             return false;
         }
         if chars[j] == delim && j > start && !chars[j - 1].is_whitespace() {
+            // For `_italic_`, require non-alphanumeric after the closing `_` (matching the
+            // parser's closing condition) so `_snake_case` identifiers never leak italics.
+            if delim == '_' && j + 1 < chars.len() && chars[j + 1].is_alphanumeric() {
+                j += 1;
+                continue;
+            }
             return true;
         }
         j += 1;

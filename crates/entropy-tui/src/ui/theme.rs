@@ -1,5 +1,5 @@
 //! Adaptive TUI color palette supporting curated truecolor themes (`dark`, `tokyo`, `catppuccin`,
-//! `gruvbox`, `synthwave`, `light`), ANSI-16, and `NO_COLOR`.
+//! `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`), ANSI-16, and `NO_COLOR`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -46,6 +46,18 @@ pub const THEME_PRESETS: &[ThemePresetInfo] = &[
         label: "Synthwave",
         tagline: "Twilight violet with neon cyan & magenta flair",
         palette: Theme::synthwave,
+    },
+    ThemePresetInfo {
+        name: "nord",
+        label: "Nord Frost",
+        tagline: "Arctic polar slate with glacier frost & aurora tones",
+        palette: Theme::nord,
+    },
+    ThemePresetInfo {
+        name: "rose-pine",
+        label: "Rosé Pine",
+        tagline: "Deep pine dusk with rose, iris, foam & warm gold",
+        palette: Theme::rose_pine,
     },
     ThemePresetInfo {
         name: "light",
@@ -293,6 +305,80 @@ impl Theme {
         }
     }
 
+    pub const fn nord() -> Self {
+        Self {
+            accent: Color::Rgb(136, 192, 208),
+            accent_alt: Color::Rgb(129, 161, 193),
+            branch: Color::Rgb(180, 142, 173),
+            muted: Color::Rgb(132, 145, 168),
+            border_subtle: Color::Rgb(67, 76, 94),
+            border_focus: Color::Rgb(136, 192, 208),
+            ok: Color::Rgb(163, 190, 140),
+            warn: Color::Rgb(235, 203, 139),
+            err: Color::Rgb(191, 97, 106),
+            code_fg: Color::Rgb(208, 135, 112),
+            text_fg: Color::Reset,
+            surface_fg: Color::Rgb(229, 233, 240),
+            user_fg: Color::Rgb(236, 239, 244),
+            user_bg: Color::Rgb(59, 66, 82),
+            user_border: Color::Rgb(136, 192, 208),
+            surface_bg: Color::Rgb(46, 52, 64),
+            tool_border: Color::Rgb(76, 86, 106),
+            sel_bg: Color::Rgb(67, 76, 94),
+            key_bg: Color::Rgb(59, 66, 82),
+            code_bg: Color::Rgb(39, 44, 54),
+            diff_add_bg: Color::Rgb(44, 62, 52),
+            diff_del_bg: Color::Rgb(68, 44, 50),
+            err_bg: Color::Rgb(64, 42, 48),
+            badge_fg: Color::Rgb(36, 41, 51),
+            syn_plain: Color::Rgb(229, 233, 240),
+            syn_kw: Color::Rgb(129, 161, 193),
+            syn_type: Color::Rgb(143, 188, 187),
+            syn_str: Color::Rgb(163, 190, 140),
+            syn_num: Color::Rgb(180, 142, 173),
+            syn_comment: Color::Rgb(110, 122, 146),
+            syn_macro: Color::Rgb(136, 192, 208),
+            syn_del: Color::Rgb(191, 97, 106),
+        }
+    }
+
+    pub const fn rose_pine() -> Self {
+        Self {
+            accent: Color::Rgb(156, 207, 216),
+            accent_alt: Color::Rgb(235, 188, 186),
+            branch: Color::Rgb(196, 167, 231),
+            muted: Color::Rgb(144, 140, 170),
+            border_subtle: Color::Rgb(64, 61, 82),
+            border_focus: Color::Rgb(235, 188, 186),
+            ok: Color::Rgb(156, 207, 216),
+            warn: Color::Rgb(246, 193, 119),
+            err: Color::Rgb(235, 111, 146),
+            code_fg: Color::Rgb(246, 193, 119),
+            text_fg: Color::Reset,
+            surface_fg: Color::Rgb(224, 222, 244),
+            user_fg: Color::Rgb(235, 233, 250),
+            user_bg: Color::Rgb(38, 35, 58),
+            user_border: Color::Rgb(235, 188, 186),
+            surface_bg: Color::Rgb(31, 29, 46),
+            tool_border: Color::Rgb(82, 79, 103),
+            sel_bg: Color::Rgb(54, 49, 78),
+            key_bg: Color::Rgb(42, 39, 63),
+            code_bg: Color::Rgb(25, 23, 36),
+            diff_add_bg: Color::Rgb(32, 52, 56),
+            diff_del_bg: Color::Rgb(64, 34, 48),
+            err_bg: Color::Rgb(58, 30, 44),
+            badge_fg: Color::Rgb(25, 23, 36),
+            syn_plain: Color::Rgb(224, 222, 244),
+            syn_kw: Color::Rgb(196, 167, 231),
+            syn_type: Color::Rgb(156, 207, 216),
+            syn_str: Color::Rgb(246, 193, 119),
+            syn_num: Color::Rgb(235, 188, 186),
+            syn_comment: Color::Rgb(110, 106, 134),
+            syn_macro: Color::Rgb(235, 111, 146),
+            syn_del: Color::Rgb(235, 111, 146),
+        }
+    }
+
     pub const fn light_truecolor() -> Self {
         Self {
             accent: Color::Rgb(15, 118, 110),
@@ -498,6 +584,8 @@ fn resolve_named_theme(name: &str) -> Option<(&'static str, Theme)> {
         }
         "gruvbox" | "gruvbox-dark" => Some(("gruvbox", Theme::gruvbox_dark())),
         "synthwave" | "neon" | "synth" => Some(("synthwave", Theme::synthwave())),
+        "nord" | "frost" => Some(("nord", Theme::nord())),
+        "rose-pine" | "rosepine" | "rose" => Some(("rose-pine", Theme::rose_pine())),
         "light" => Some(("light", Theme::light_truecolor())),
         "ansi" | "16" | "basic" => Some(("ansi", Theme::ansi16())),
         "mono" | "none" | "no-color" | "nocolor" => Some(("mono", Theme::no_color_palette())),
@@ -515,7 +603,7 @@ pub fn set_theme_by_name(name: &str) -> Result<&'static str, String> {
         found
     } else {
         return Err(format!(
-            "Unknown theme `{}`. Use `dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `light`, `ansi`, `mono`, or `auto`.",
+            "Unknown theme `{}`. Use `dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`, `ansi`, `mono`, or `auto`.",
             name.trim()
         ));
     };

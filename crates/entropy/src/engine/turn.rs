@@ -2674,19 +2674,34 @@ async fn apply_subagent_worktree_patch(
         .await
         .and_then(|root| ws_canon.strip_prefix(&root).ok().map(std::path::Path::to_path_buf))
         .filter(|p| !p.as_os_str().is_empty());
-    let touched: Vec<String> = raw_touched
-        .into_iter()
-        .filter_map(|rel| {
-            if let Some(prefix) = &ws_prefix {
-                std::path::Path::new(&rel)
-                    .strip_prefix(prefix)
-                    .ok()
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-            } else {
-                Some(rel)
+    let mut touched = Vec::with_capacity(raw_touched.len());
+    let mut escaped = Vec::new();
+    for rel in raw_touched {
+        let p = std::path::Path::new(&rel);
+        let unsafe_rel = p.is_absolute()
+            || p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)));
+        if unsafe_rel {
+            escaped.push(rel);
+            continue;
+        }
+        if let Some(prefix) = &ws_prefix {
+            match p.strip_prefix(prefix) {
+                Ok(sub) if !sub.as_os_str().is_empty() => {
+                    touched.push(sub.to_string_lossy().replace('\\', "/"));
+                }
+                _ => escaped.push(rel),
             }
-        })
-        .collect();
+        } else {
+            touched.push(rel);
+        }
+    }
+    if !escaped.is_empty() {
+        return format!(
+            "Error: refusing to apply worktree patch `{raw_patch}` because it modifies path(s) outside the current workspace: {}.",
+            escaped.join(", ")
+        );
+    }
     for rel in &touched {
         cfg.workspace.record_checkpoint_before_write(rel);
     }

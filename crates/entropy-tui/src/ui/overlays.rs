@@ -18,7 +18,7 @@ use super::{
     ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_ENTER_LABEL, ALT_M_LABEL, ALT_P_LABEL, ALT_R_LABEL,
     SPINNER, c_accent, c_accent_alt, c_border_focus, c_border_subtle, c_branch,
     c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted, c_ok, c_sel_bg, c_surface_bg,
-    c_surface_fg, c_user_bg, c_user_fg, c_warn,
+    c_surface_fg, c_user_bg, c_user_fg, c_warn, context_meter_bar,
 };
 use super::format::{
     fmt_relative_age, fmt_tokens, sanitize_terminal_multiline, truncate_display, wrap_plain,
@@ -101,8 +101,13 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             draw_status_overlay(frame, popup, state, *tab, *scroll);
         }
         Overlay::Rewind { turns, selected } => {
+            let title_pos = if turns.is_empty() {
+                " Rewind / Fork ".to_string()
+            } else {
+                format!(" Rewind / Fork ({}/{}) ", (*selected).min(turns.len() - 1) + 1, turns.len())
+            };
             let block = Block::default()
-                .title(Span::styled(" Rewind / Fork ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
+                .title(Span::styled(title_pos, Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
                 .title_bottom(Span::styled(" Enter fork+edit · r rewind+restore · f fork · Esc close ", Style::default().fg(c_muted())))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
@@ -451,9 +456,14 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         }
         Overlay::Models { items, filter, selected, loading, error } => {
             let filtered = filtered_models(items, filter);
+            let pos_tag = if filtered.is_empty() {
+                String::new()
+            } else {
+                format!(" ({}/{})", (*selected).min(filtered.len() - 1) + 1, filtered.len())
+            };
             let block = Block::default()
                 .title(Span::styled(
-                    format!(" Models · {} ", sanitize_terminal_text(&state.connection.source_label)),
+                    format!(" Models · {}{pos_tag} ", sanitize_terminal_text(&state.connection.source_label)),
                     Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
                 ))
                 .title_bottom(Span::styled(" Enter select · Ctrl+R refresh · Esc close ", Style::default().fg(c_muted())))
@@ -541,8 +551,17 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         }
         Overlay::Providers { items, filter, selected } => {
             let filtered = filtered_providers(items, filter);
+            let title_pos = if filtered.is_empty() {
+                " Providers & Profiles ".to_string()
+            } else {
+                format!(
+                    " Providers & Profiles ({}/{}) ",
+                    (*selected).min(filtered.len() - 1) + 1,
+                    filtered.len()
+                )
+            };
             let block = Block::default()
-                .title(Span::styled(" Providers & Profiles ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
+                .title(Span::styled(title_pos, Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
                 .title_bottom(Span::styled(" Enter switch · Ctrl+S pin to project · Esc close ", Style::default().fg(c_muted())))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
@@ -604,8 +623,13 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
         Overlay::Skills { items, selected } => {
+            let title_pos = if items.is_empty() {
+                " Skills ".to_string()
+            } else {
+                format!(" Skills ({}/{}) ", (*selected).min(items.len() - 1) + 1, items.len())
+            };
             let block = Block::default()
-                .title(Span::styled(" Skills ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
+                .title(Span::styled(title_pos, Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
                 .title_bottom(Span::styled(" Enter insert `/skill` · Esc close ", Style::default().fg(c_muted())))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
@@ -655,9 +679,15 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             original_theme,
         } => {
             let presets = super::THEME_PRESETS;
+            let sel = (*selected).min(presets.len().saturating_sub(1));
+            let title_pos = if presets.is_empty() {
+                " Themes · Live Preview ".to_string()
+            } else {
+                format!(" Themes · Live Preview ({}/{}) ", sel + 1, presets.len())
+            };
             let block = Block::default()
                 .title(Span::styled(
-                    " Themes · Live Preview ",
+                    title_pos,
                     Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
                 ))
                 .title_bottom(Span::styled(
@@ -670,7 +700,17 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .style(surface_style());
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
-            let inner_w = inner.width.saturating_sub(4) as usize;
+            let show_preview = inner.height >= 12 && inner.width >= 36;
+            let (list_area, preview_area) = if show_preview {
+                let parts = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(4), Constraint::Length(5)])
+                    .split(inner);
+                (parts[0], Some(parts[1]))
+            } else {
+                (inner, None)
+            };
+            let inner_w = list_area.width.saturating_sub(4) as usize;
             let list_items: Vec<ListItem> = presets
                 .iter()
                 .map(|preset| {
@@ -710,8 +750,49 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .highlight_style(list_highlight_style())
                 .highlight_symbol("▸ ");
             let mut list_state = ListState::default();
-            list_state.select(Some((*selected).min(presets.len().saturating_sub(1))));
-            frame.render_stateful_widget(list, inner, &mut list_state);
+            list_state.select(Some(sel));
+            frame.render_stateful_widget(list, list_area, &mut list_state);
+
+            if let Some(p_area) = preview_area {
+                let pw = p_area.width as usize;
+                let div_label = " Live Sample ";
+                let div_right = pw.saturating_sub(div_label.width() + 2);
+                let mut in_blk = false;
+                let code_spans = crate::highlight::highlight_line_stateful(
+                    crate::highlight::Lang::Rust,
+                    "fn solve(n: usize) -> Result<&str> { Ok(\"fast\") } // 0ms",
+                    &mut in_blk,
+                );
+                let mut code_line = vec![Span::styled("  │ ", Style::default().fg(c_muted()).bg(super::c_code_bg()))];
+                code_line.extend(code_spans);
+                let preview_lines = vec![
+                    Line::from(vec![
+                        Span::styled("──", Style::default().fg(c_border_subtle())),
+                        Span::styled(div_label, Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
+                        Span::styled("─".repeat(div_right), Style::default().fg(c_border_subtle())),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("  ◆ ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
+                        Span::styled("ENTROPY", Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD)),
+                        Span::styled(" · ", Style::default().fg(c_border_subtle())),
+                        Span::styled("⎇ main", Style::default().fg(c_branch())),
+                        Span::styled(" · ", Style::default().fg(c_border_subtle())),
+                        Span::styled(format!("{} 72%", context_meter_bar(72, 5)), Style::default().fg(c_warn())),
+                        Span::styled(" · ", Style::default().fg(c_border_subtle())),
+                        Span::styled("⚡84 tok/s", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
+                    ]),
+                    Line::from(code_line),
+                    Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled("- let latency_ms = 420; ", Style::default().fg(c_err()).bg(c_diff_del_bg())),
+                    ]),
+                    Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled("+ let latency_ms = 0;   ", Style::default().fg(c_ok()).bg(c_diff_add_bg())),
+                    ]),
+                ];
+                frame.render_widget(Paragraph::new(preview_lines).style(surface_style()), p_area);
+            }
         }
         Overlay::Mcp => {
             let mut lines: Vec<Line<'static>> = Vec::new();
@@ -893,12 +974,12 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/model [id]", "Pick or filter active model"),
                 help_row("/connect [tgt] [key]", "Auto-detect local servers or connect to preset/URL"),
                 help_row("/plan · /build", "Toggle read-only Plan mode vs Build mode"),
-                help_row("/status", "Open tabbed live status panel (overview, cost, sandbox, tools)"),
+                help_row("/status", "Open tabbed status & settings panel (with quick-edit hotkeys)"),
                 help_row("/sandbox [mode]", "OS shell sandbox: workspace | workspace-net | off"),
                 help_row("/approvals <mode>", "Approval policy: commands | everything | never"),
                 help_row("/trust [status|revoke]", "Review or manage trusted .entropy/config.toml settings"),
-                help_row("/config [save|edit|project]", "Save defaults, edit TOML, or pin workspace"),
-                help_row("/theme [preset]", "Open live-preview theme picker (dark, tokyo, catppuccin, gruvbox, synthwave, light, ansi, mono)"),
+                help_row("/config [save|edit|project]", "Save defaults, edit TOML (auto-reloads), or pin workspace"),
+                help_row("/theme [preset]", "Open live-preview theme picker (dark, tokyo, catppuccin, gruvbox, synthwave, nord, rose-pine, light, ansi, mono)"),
                 Line::default(),
                 Line::from(Span::styled("Sessions, History & Context", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
                 help_row("/sessions", "Browse & filter hierarchical session tree"),
@@ -1102,14 +1183,24 @@ fn render_scrollable_modal_lines(
 ) {
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
-    if inner.width == 0 || inner.height == 0 {
+    render_wrapped_scrollable_lines(frame, inner, state, state.overlay_scroll, lines);
+}
+
+fn render_wrapped_scrollable_lines(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    scroll: usize,
+    lines: Vec<Line<'static>>,
+) {
+    if area.width == 0 || area.height == 0 {
         state.overlay_max_scroll.set(0);
         return;
     }
-    let text_w = if inner.width > 2 {
-        inner.width.saturating_sub(1)
+    let text_w = if area.width > 2 {
+        area.width.saturating_sub(1)
     } else {
-        inner.width
+        area.width
     };
     let wrap_w = (text_w.max(1)) as usize;
     let total_rows: usize = lines
@@ -1123,36 +1214,46 @@ fn render_scrollable_modal_lines(
             }
         })
         .sum();
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let max_scroll = total_rows.saturating_sub(inner.height as usize);
+    let max_scroll = total_rows.saturating_sub(area.height as usize);
     state.overlay_max_scroll.set(max_scroll);
-    let scroll_top = state.overlay_scroll.min(max_scroll);
-    let text_area = if max_scroll > 0 && inner.width > 2 {
+    let scroll_top = scroll.min(max_scroll);
+    let text_area = if max_scroll > 0 && area.width > 2 {
         Rect {
-            width: inner.width - 1,
-            ..inner
+            width: area.width.saturating_sub(1),
+            ..area
         }
     } else {
-        inner
+        area
     };
     frame.render_widget(
-        paragraph.scroll((scroll_top.min(u16::MAX as usize) as u16, 0)),
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_top.min(u16::MAX as usize) as u16, 0)),
         text_area,
     );
-    if max_scroll > 0 && inner.width > 2 {
+    if max_scroll > 0 && area.width > 2 {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
             .end_symbol(None)
             .thumb_symbol("┃")
             .thumb_style(Style::default().fg(c_border_subtle()));
-        frame.render_stateful_widget(scrollbar, inner, &mut sb_state);
+        frame.render_stateful_widget(scrollbar, area, &mut sb_state);
     }
 }
 
 fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, selected: usize) {
+    let total = state.subagent_order.len();
+    let title = if total == 0 {
+        " Sub-agents (Enter inspect · x cancel running · Esc close) ".to_string()
+    } else {
+        format!(
+            " Sub-agents ({}/{total}) · Enter inspect · x cancel · Esc close ",
+            selected.min(total - 1) + 1
+        )
+    };
     let block = Block::default()
-        .title(" Sub-agents (Enter inspect · x cancel running · Esc close) ")
+        .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(c_accent()))
@@ -1591,15 +1692,17 @@ fn draw_status_overlay(
         "4 Tools & MCP/LSP",
     ];
     let tab = active_tab % TABS.len();
+    let bottom_hint = if popup.width >= 94 {
+        " Tab/←→/1-4 tabs · p provider · m model · t theme · e edit config · ↑↓ scroll · Esc close "
+    } else {
+        " 1-4 tabs · p/m/t/e quick edit · ↑↓ scroll · Esc close "
+    };
     let block = Block::default()
         .title(Span::styled(
-            " Status ",
+            " Status & Settings ",
             Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ))
-        .title_bottom(Span::styled(
-            " Tab/←→/1-4 switch tab · ↑↓/j/k scroll · Esc/q close ",
-            Style::default().fg(c_muted()),
-        ))
+        .title_bottom(Span::styled(bottom_hint, Style::default().fg(c_muted())))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(c_border_focus()))
@@ -1618,10 +1721,14 @@ fn draw_status_overlay(
             tab_spans.push(Span::styled("  ", Style::default().fg(c_border_subtle())));
         }
         let style = if i == tab {
-            Style::default()
-                .fg(c_user_fg())
-                .bg(c_sel_bg())
-                .add_modifier(Modifier::BOLD)
+            if c_sel_bg() == Color::Reset {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(c_user_fg())
+                    .bg(c_sel_bg())
+                    .add_modifier(Modifier::BOLD)
+            }
         } else {
             Style::default().fg(c_muted())
         };
@@ -1640,9 +1747,26 @@ fn draw_status_overlay(
 
     let kv = |k: &str, v: String, col: Color| -> Line<'static> {
         Line::from(vec![
-            Span::styled(format!("  {k:<22}"), Style::default().fg(c_muted())),
+            Span::styled(format!("  {k:<20}"), Style::default().fg(c_muted())),
             Span::styled(sanitize_terminal_text(&v), Style::default().fg(col)),
         ])
+    };
+    let kv_hint = |k: &str, v: String, col: Color, how: &str| -> Line<'static> {
+        let mut spans = vec![
+            Span::styled(format!("  {k:<20}"), Style::default().fg(c_muted())),
+            Span::styled(sanitize_terminal_text(&v), Style::default().fg(col)),
+        ];
+        if !how.is_empty() {
+            spans.push(Span::styled("  → ", Style::default().fg(c_border_subtle())));
+            spans.push(Span::styled(how.to_string(), Style::default().fg(c_muted())));
+        }
+        Line::from(spans)
+    };
+    let section_hdr = |title: &'static str| -> Line<'static> {
+        Line::from(Span::styled(
+            title,
+            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+        ))
     };
 
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1650,11 +1774,23 @@ fn draw_status_overlay(
         0 => {
             let ep = state.connection.endpoint();
             let mode = if state.plan_mode { "Plan (read-only)" } else { "Build" };
-            lines.push(Line::from(Span::styled(
-                "Endpoint & Model",
-                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-            )));
-            lines.push(kv(
+            let provider_hint = format!("[p] or /provider ({ALT_P_LABEL})");
+            let model_hint = format!("[m] or /model ({ALT_M_LABEL})");
+            let reasoning_val = match state.connection.first_step_effort {
+                Some(first) => format!(
+                    "effort={} · first={} · summary={}",
+                    state.connection.reasoning_effort.config_value(),
+                    first.config_value(),
+                    state.connection.reasoning_summary.config_value(),
+                ),
+                None => format!(
+                    "effort={} · summary={}",
+                    state.connection.reasoning_effort.config_value(),
+                    state.connection.reasoning_summary.config_value(),
+                ),
+            };
+            lines.push(section_hdr("Endpoint & Model"));
+            lines.push(kv_hint(
                 "Provider / Source",
                 if state.connection.auto_detected {
                     format!(
@@ -1665,8 +1801,9 @@ fn draw_status_overlay(
                     sanitize_terminal_text(&state.connection.source_label)
                 },
                 c_surface_fg(),
+                &provider_hint,
             ));
-            lines.push(kv(
+            lines.push(kv_hint(
                 "Model",
                 if state.connection.model.is_empty() {
                     "(none)".into()
@@ -1674,9 +1811,15 @@ fn draw_status_overlay(
                     sanitize_terminal_text(&state.connection.model)
                 },
                 c_accent_alt(),
+                &model_hint,
             ));
-            lines.push(kv("Wire protocol", state.connection.wire.label().into(), c_surface_fg()));
-            lines.push(kv(
+            lines.push(kv_hint(
+                "Wire protocol",
+                state.connection.wire.label().into(),
+                c_surface_fg(),
+                "config.toml: wire ([e]) or provider preset",
+            ));
+            lines.push(kv_hint(
                 "Base URL",
                 if state.connection.base_url.is_empty() {
                     "(none — auto-detect)".into()
@@ -1684,22 +1827,21 @@ fn draw_status_overlay(
                     sanitize_terminal_text(&state.connection.base_url)
                 },
                 c_muted(),
+                "/connect <url> · --url · config.toml: base_url",
             ));
-            lines.push(kv(
+            lines.push(kv_hint(
                 "Reasoning",
-                format!(
-                    "effort={} · summary={}",
-                    state.connection.reasoning_effort.config_value(),
-                    state.connection.reasoning_summary.config_value()
-                ),
+                reasoning_val,
                 c_surface_fg(),
+                "/think <effort|first|summary> · --think",
             ));
-            lines.push(kv(
+            lines.push(kv_hint(
                 "Idle timeout",
                 format!("{}s", ep.effective_idle_timeout().as_secs()),
                 c_surface_fg(),
+                "config.toml: stream_idle_timeout_secs ([e])",
             ));
-            lines.push(kv(
+            lines.push(kv_hint(
                 "Cache warming",
                 state.connection.cache_warming.config_value().into(),
                 if state.connection.cache_warming == entropy::CacheWarmingMode::Idle {
@@ -1707,29 +1849,68 @@ fn draw_status_overlay(
                 } else {
                     c_muted()
                 },
+                "config.toml: cache_warming = \"idle\"|\"off\" ([e])",
             ));
             lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                "Session & Workspace",
-                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-            )));
-            lines.push(kv("Session ID", state.chat.id.clone(), c_surface_fg()));
-            lines.push(kv("Mode", mode.into(), if state.plan_mode { c_warn() } else { c_ok() }));
+            lines.push(section_hdr("Session, Appearance & Workspace"));
+            lines.push(kv_hint(
+                "Mode",
+                mode.into(),
+                if state.plan_mode { c_warn() } else { c_ok() },
+                "Shift+Tab · /plan · /build",
+            ));
+            lines.push(kv_hint(
+                "Theme",
+                super::active_theme_name().to_string(),
+                c_branch(),
+                "[t] or /theme · ENTROPY_THEME",
+            ));
+            lines.push(kv_hint(
+                "Transcript UI",
+                format!(
+                    "thinking={} · tools={}",
+                    if state.show_thinking { "shown" } else { "collapsed" },
+                    if state.expand_tools { "full" } else { "compact" },
+                ),
+                c_surface_fg(),
+                "Ctrl+T (/thinking) · Ctrl+E (/tools)",
+            ));
+            lines.push(kv_hint(
+                "Persistent shell",
+                if state.persistent_shell {
+                    "enabled (cwd/env)".into()
+                } else {
+                    "off (ephemeral)".into()
+                },
+                if state.persistent_shell { c_ok() } else { c_muted() },
+                "--persistent-shell · config.toml: persistent_shell",
+            ));
+            lines.push(kv_hint(
+                "Session ID",
+                state.chat.id.clone(),
+                c_surface_fg(),
+                "/sessions · /new · /fork",
+            ));
             lines.push(kv("Workspace", state.workspace_root.display().to_string(), c_surface_fg()));
             if let Some(wt) = &state.worktree_info {
-                lines.push(kv(
+                lines.push(kv_hint(
                     "Session worktree",
                     format!("{} ({})", wt.branch, wt.path.display()),
                     c_branch(),
+                    "launched via -w / --worktree",
                 ));
             }
             if let Some(g) = &state.git {
-                lines.push(kv("Git", g.badge(), c_branch()));
+                lines.push(kv_hint("Git", g.badge(), c_branch(), "/git · /diff · /commit"));
             }
-            lines.push(kv(
-                "Persistent shell",
-                if state.persistent_shell { "enabled (cwd/env)" } else { "off (ephemeral)" }.into(),
-                if state.persistent_shell { c_ok() } else { c_muted() },
+            let global_cfg_display = entropy::EntropyConfig::global_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "~/.config/entropy/config.toml".into());
+            lines.push(kv_hint(
+                "Global config",
+                global_cfg_display,
+                c_muted(),
+                "[e] /config edit · /config save · /config project",
             ));
         }
         1 => {
@@ -1741,20 +1922,21 @@ fn draw_status_overlay(
             let used = state.usage_used;
             let size = budget.context_window.max(1);
             let pct = ((used as f64 / size as f64) * 100.0).min(100.0);
-            let bar_w = 24usize;
-            let filled = ((pct / 100.0) * bar_w as f64).round() as usize;
-            let bar = format!(
-                "[{}{}] {:.0}%",
-                "█".repeat(filled.min(bar_w)),
-                "░".repeat(bar_w.saturating_sub(filled)),
-                pct
-            );
-            lines.push(Line::from(Span::styled(
-                "Context Window & Compaction",
-                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-            )));
-            lines.push(kv("Usage meter", format!("{bar} ({} / {})", fmt_tokens(used), fmt_tokens(size)), if pct >= 80.0 { c_warn() } else { c_ok() }));
-            lines.push(kv(
+            let bar = format!("[{}] {:.0}%", context_meter_bar(pct.round() as u64, 20), pct);
+            lines.push(section_hdr("Context Window & Compaction"));
+            lines.push(kv_hint(
+                "Usage meter",
+                format!("{bar} ({} / {})", fmt_tokens(used), fmt_tokens(size)),
+                if pct >= 80.0 { c_warn() } else { c_ok() },
+                "/compact [focus] · /context",
+            ));
+            lines.push(kv_hint(
+                "Context window",
+                format!("{} tokens", fmt_tokens(budget.context_window)),
+                c_surface_fg(),
+                "--context <n> · config.toml: context_window",
+            ));
+            lines.push(kv_hint(
                 "Stage 1 prune",
                 format!(
                     "{} ({:.0}% → {:.0}%) · pruned {} (epoch {})",
@@ -1765,8 +1947,9 @@ fn draw_status_overlay(
                     state.chat.prune_state.epoch,
                 ),
                 c_surface_fg(),
+                "automatic (scales with window & wire)",
             ));
-            lines.push(kv(
+            lines.push(kv_hint(
                 "Stage 2 compact",
                 format!(
                     "{} ({:.0}%) · bg={} ({}) · buffer={}",
@@ -1777,12 +1960,10 @@ fn draw_status_overlay(
                     state.config.compaction.buffer.as_deref().unwrap_or("default"),
                 ),
                 c_surface_fg(),
+                "config.toml: [compaction] buffer / background ([e])",
             ));
             lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                "Session Token & Cost Telemetry",
-                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-            )));
+            lines.push(section_hdr("Session Token & Cost Telemetry"));
             lines.push(kv("Completed turns", state.session_turns.to_string(), c_surface_fg()));
             lines.push(kv(
                 "Main tokens",
@@ -1833,7 +2014,7 @@ fn draw_status_overlay(
                 entropy::ApprovalPolicy::Commands => "commands (ask shell; auto-allow safe reads)",
                 entropy::ApprovalPolicy::Everything => "everything (ask edits + shell)",
                 entropy::ApprovalPolicy::Never if state.sessions.is_auto_allow_session() => {
-                    "auto-allow for session (reset with /approvals reset)"
+                    "auto-allow for session"
                 }
                 entropy::ApprovalPolicy::Never => "never (auto-run; denylist active)",
             };
@@ -1843,62 +2024,94 @@ fn draw_status_overlay(
                 entropy::WorkspaceTrustStatus::Trusted { .. } => "trusted (SHA-256 pinned)",
                 entropy::WorkspaceTrustStatus::Untrusted { .. } => "untrusted (sensitive settings withheld)",
             };
-            lines.push(Line::from(Span::styled(
-                "Approvals, Sandbox & Workspace Trust",
-                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-            )));
-            lines.push(kv("Approval policy", approval_str.into(), c_surface_fg()));
-            lines.push(kv(
+            lines.push(section_hdr("Approvals, Sandbox & Workspace Trust"));
+            lines.push(kv_hint(
+                "Approval policy",
+                approval_str.into(),
+                c_surface_fg(),
+                "/approvals commands|everything|never|reset · --approvals",
+            ));
+            lines.push(kv_hint(
                 "OS sandbox",
                 state.sandbox.config_value().into(),
                 if state.sandbox.is_enabled() { c_ok() } else { c_warn() },
+                "/sandbox workspace|workspace-net|off · --sandbox",
             ));
-            if !state.config.sandbox_writable_paths.is_empty() {
-                lines.push(kv(
-                    "Writable paths",
-                    state.config.sandbox_writable_paths.join(", "),
-                    c_surface_fg(),
-                ));
-            }
-            lines.push(kv(
+            let writable_val = if state.config.sandbox_writable_paths.is_empty() {
+                "(workspace + temp only)".into()
+            } else {
+                state.config.sandbox_writable_paths.join(", ")
+            };
+            lines.push(kv_hint(
+                "Writable paths",
+                writable_val,
+                if state.config.sandbox_writable_paths.is_empty() {
+                    c_muted()
+                } else {
+                    c_surface_fg()
+                },
+                "config.toml: sandbox_writable_paths = [...] ([e])",
+            ));
+            lines.push(kv_hint(
                 "Workspace trust",
                 trust_str.into(),
                 if state.workspace_trust.is_untrusted() { c_warn() } else { c_ok() },
+                "/trust · /trust revoke · --trust-workspace",
             ));
-            lines.push(kv(
+            lines.push(kv_hint(
                 "Safe-read auto",
                 if state.config.permissions.default_allow_safe { "on" } else { "off" }.into(),
                 c_surface_fg(),
+                "config.toml: [permissions].default_allow_safe ([e])",
             ));
-            lines.push(kv(
+            lines.push(kv_hint(
                 "Danger denylist",
                 if state.config.permissions.default_deny_dangerous { "on" } else { "off" }.into(),
                 if state.config.permissions.default_deny_dangerous { c_ok() } else { c_err() },
+                "config.toml: [permissions].default_deny_dangerous ([e])",
             ));
-            if !state.config.permissions.allow_commands.is_empty() {
-                lines.push(kv(
-                    "Allow rules",
-                    state.config.permissions.allow_commands.join(", "),
-                    c_ok(),
-                ));
-            }
-            if !state.config.permissions.deny_commands.is_empty() {
-                lines.push(kv(
-                    "Deny rules",
-                    state.config.permissions.deny_commands.join(", "),
-                    c_err(),
-                ));
-            }
+            let allow_val = if state.config.permissions.allow_commands.is_empty() {
+                "(none)".into()
+            } else {
+                state.config.permissions.allow_commands.join(", ")
+            };
+            lines.push(kv_hint(
+                "Allow rules",
+                allow_val,
+                if state.config.permissions.allow_commands.is_empty() {
+                    c_muted()
+                } else {
+                    c_ok()
+                },
+                "config.toml: [permissions].allow_commands · [P] on prompt",
+            ));
+            let deny_val = if state.config.permissions.deny_commands.is_empty() {
+                "(none)".into()
+            } else {
+                state.config.permissions.deny_commands.join(", ")
+            };
+            lines.push(kv_hint(
+                "Deny rules",
+                deny_val,
+                if state.config.permissions.deny_commands.is_empty() {
+                    c_muted()
+                } else {
+                    c_err()
+                },
+                "config.toml: [permissions].deny_commands ([e])",
+            ));
             let sess_prefixes = state.sessions.session_allowed_prefixes();
             if !sess_prefixes.is_empty() {
-                lines.push(kv("Session prefixes", sess_prefixes.join(", "), c_accent_alt()));
+                lines.push(kv_hint(
+                    "Session prefixes",
+                    sess_prefixes.join(", "),
+                    c_accent_alt(),
+                    "/approvals reset to clear",
+                ));
             }
         }
         _ => {
-            lines.push(Line::from(Span::styled(
-                "Built-in Capabilities & Extensions",
-                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-            )));
+            lines.push(section_hdr("Built-in Capabilities & Extensions"));
             let mut caps = vec!["read", "glob", "grep"];
             if state.capabilities.edits {
                 caps.extend(["write", "edit"]);
@@ -1915,40 +2128,100 @@ fn draw_status_overlay(
             if state.config.web_search.is_enabled() && state.sandbox.allows_network() {
                 caps.push("web_search");
             }
-            lines.push(kv("Active tools", caps.join(", "), c_surface_fg()));
-            lines.push(kv(
+            lines.push(kv_hint(
+                "Active tools",
+                caps.join(", "),
+                c_surface_fg(),
+                "Shift+Tab (Plan/Build) · --no-edits · --no-bash · --no-subagents",
+            ));
+            let web_search_val = if !state.config.web_search.is_enabled() {
+                "off".into()
+            } else if !state.sandbox.allows_network() {
+                format!("blocked by sandbox ({})", state.config.web_search.effective_provider().as_str())
+            } else {
+                format!("on ({})", state.config.web_search.effective_provider().as_str())
+            };
+            lines.push(kv_hint(
+                "Web search",
+                web_search_val,
+                if state.config.web_search.is_enabled() && state.sandbox.allows_network() {
+                    c_ok()
+                } else {
+                    c_muted()
+                },
+                "/web-search on|off · config.toml: [web_search] ([e])",
+            ));
+            let web_fetch_val = if !state.config.web_fetch.unwrap_or(false) {
+                "off".into()
+            } else if !state.sandbox.allows_network() {
+                "blocked by offline sandbox".into()
+            } else {
+                "on".into()
+            };
+            lines.push(kv_hint(
+                "Web fetch",
+                web_fetch_val,
+                if state.config.web_fetch.unwrap_or(false) && state.sandbox.allows_network() {
+                    c_ok()
+                } else {
+                    c_muted()
+                },
+                "--web-fetch · config.toml: web_fetch = true ([e])",
+            ));
+            lines.push(kv_hint(
                 "Post-edit check",
                 state
                     .post_edit_check
                     .clone()
                     .unwrap_or_else(|| "off".into()),
                 c_surface_fg(),
+                "/check <cmd|lsp|auto|off> · config.toml: post_edit_check",
             ));
             let lsp_active = state.lsp_manager.is_some()
                 && state.capabilities.bash
                 && !state.sandbox.is_enabled();
-            lines.push(kv(
+            let lsp_auto = entropy::is_lsp_post_edit_mode(state.post_edit_check.as_deref());
+            let lsp_custom = state.config.lsp.len();
+            let lsp_label = if lsp_active {
+                match (lsp_auto, lsp_custom) {
+                    (true, 0) => "active (auto-detect)".into(),
+                    (true, n) => format!("active (auto + {n} custom)"),
+                    (false, n) => format!("active ({n} configured)"),
+                }
+            } else if state.lsp_manager.is_some() {
+                "disabled (sandbox / plan / no-bash)".into()
+            } else {
+                "inactive".into()
+            };
+            lines.push(kv_hint(
                 "LSP servers",
-                if lsp_active {
-                    format!("active ({} configured)", state.config.lsp.len())
-                } else if state.lsp_manager.is_some() {
-                    "disabled (sandbox / plan / no-bash)".into()
-                } else {
-                    "inactive".into()
-                },
+                lsp_label,
                 if lsp_active { c_ok() } else { c_muted() },
+                "/check lsp · config.toml: [lsp.<name>] ([e])",
             ));
-            lines.push(kv("Custom tools", state.config.tools.len().to_string(), c_surface_fg()));
-            lines.push(kv("Lifecycle hooks", state.config.hooks.len().to_string(), c_surface_fg()));
-            lines.push(kv("Discovered skills", state.skills.len().to_string(), c_surface_fg()));
+            lines.push(kv_hint(
+                "Custom tools",
+                state.config.tools.len().to_string(),
+                c_surface_fg(),
+                "config.toml: [[tools]] ([e])",
+            ));
+            lines.push(kv_hint(
+                "Lifecycle hooks",
+                state.config.hooks.len().to_string(),
+                c_surface_fg(),
+                "config.toml: [[hooks]] ([e])",
+            ));
+            lines.push(kv_hint(
+                "Discovered skills",
+                state.skills.len().to_string(),
+                c_surface_fg(),
+                "/skills · /import skills · .entropy/skills/",
+            ));
             lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                "MCP Servers",
-                Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
-            )));
+            lines.push(section_hdr("MCP Servers"));
             if state.mcp_statuses.is_empty() {
                 lines.push(Line::from(Span::styled(
-                    "  None configured (run `/import` to migrate from Claude Code, Codex, Pi, or OpenCode).",
+                    "  None configured — run `/import` or add `[mcp.<name>]` in config.toml ([e]).",
                     Style::default().fg(c_muted()),
                 )));
             } else {
@@ -1981,53 +2254,24 @@ fn draw_status_overlay(
                         Span::styled(format!("{proto} — {detail}"), Style::default().fg(c_muted())),
                     ]));
                 }
+                lines.push(Line::from(Span::styled(
+                    "  Manage via `/mcp`, `/mcp auth <server>`, `/mcp reconnect`, or `[mcp.<name>]` in config.toml ([e]).",
+                    Style::default().fg(c_muted()),
+                )));
             }
         }
     }
 
-    let text_w = if chunks[1].width > 2 {
-        chunks[1].width.saturating_sub(1)
-    } else {
-        chunks[1].width
-    };
-    let wrap_w = (text_w.max(1)) as usize;
-    let total_rows: usize = lines
-        .iter()
-        .map(|line| {
-            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            if plain.is_empty() {
-                1
-            } else {
-                wrap_plain(&plain, wrap_w).len().max(1)
-            }
-        })
-        .sum();
-    let max_scroll = total_rows.saturating_sub(chunks[1].height as usize);
-    state.overlay_max_scroll.set(max_scroll);
-    let scroll_top = scroll.min(max_scroll);
-    let text_area = if max_scroll > 0 && chunks[1].width > 2 {
-        Rect {
-            width: chunks[1].width.saturating_sub(1),
-            ..chunks[1]
-        }
-    } else {
-        chunks[1]
-    };
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll_top.min(u16::MAX as usize) as u16, 0)),
-        text_area,
-    );
-    if max_scroll > 0 && chunks[1].width > 2 {
-        let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .thumb_symbol("┃")
-            .thumb_style(Style::default().fg(c_border_subtle()));
-        frame.render_stateful_widget(scrollbar, chunks[1], &mut sb_state);
-    }
+    lines.push(Line::default());
+    lines.push(Line::from(vec![
+        Span::styled("  Tip: ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            "Press [p] provider, [m] model, [t] theme, or [e] to edit config.toml directly (auto-reloads on save); use `/config save` to persist session defaults.",
+            Style::default().fg(c_muted()),
+        ),
+    ]));
+
+    render_wrapped_scrollable_lines(frame, chunks[1], state, scroll, lines);
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {

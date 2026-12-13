@@ -164,7 +164,7 @@ pub fn highlight_line_stateful(
     }
 
     if lang == Lang::HtmlCss {
-        return highlight_html_css_line(line, t, plain);
+        return highlight_html_css_line(line, t, plain, in_block_comment);
     }
 
     let bytes = line.as_bytes();
@@ -487,7 +487,12 @@ fn classify_word(lang: Lang, word: &str, trailing: &str) -> Style {
     Style::default().fg(t.syn_plain).bg(t.code_bg)
 }
 
-fn highlight_html_css_line(line: &str, t: crate::ui::theme::Theme, plain: Style) -> Vec<Span<'static>> {
+fn highlight_html_css_line(
+    line: &str,
+    t: crate::ui::theme::Theme,
+    plain: Style,
+    in_block_comment: &mut bool,
+) -> Vec<Span<'static>> {
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
     let mut i = 0usize;
@@ -502,7 +507,19 @@ fn highlight_html_css_line(line: &str, t: crate::ui::theme::Theme, plain: Style)
         .add_modifier(Modifier::ITALIC);
 
     while i < bytes.len() {
-        // HTML `<!-- ... -->` or CSS `/* ... */` comments on the same line.
+        // Active multi-line CSS `/* ... */` block comment continuation.
+        if *in_block_comment {
+            if let Some(rel_end) = line[i..].find("*/") {
+                let end = i + rel_end + 2;
+                push_span(&mut spans, &line[i..end], comment_style);
+                i = end;
+                *in_block_comment = false;
+                continue;
+            }
+            push_span(&mut spans, &line[i..], comment_style);
+            break;
+        }
+        // HTML `<!-- ... -->` or CSS `/* ... */` comments (supporting multi-line CSS block comments).
         if line[i..].starts_with("<!--") {
             let end = line[i + 4..].find("-->").map_or(bytes.len(), |r| i + 4 + r + 3);
             push_span(&mut spans, &line[i..end], comment_style);
@@ -510,10 +527,15 @@ fn highlight_html_css_line(line: &str, t: crate::ui::theme::Theme, plain: Style)
             continue;
         }
         if line[i..].starts_with("/*") {
-            let end = line[i + 2..].find("*/").map_or(bytes.len(), |r| i + 2 + r + 2);
-            push_span(&mut spans, &line[i..end], comment_style);
-            i = end;
-            continue;
+            if let Some(rel_end) = line[i + 2..].find("*/") {
+                let end = i + 2 + rel_end + 2;
+                push_span(&mut spans, &line[i..end], comment_style);
+                i = end;
+                continue;
+            }
+            push_span(&mut spans, &line[i..], comment_style);
+            *in_block_comment = true;
+            break;
         }
         // Quoted strings.
         if matches!(bytes[i], b'"' | b'\'') {

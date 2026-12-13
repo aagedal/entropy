@@ -6,7 +6,14 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 fn workspace(name: &str) -> (PathBuf, Workspace) {
-    let root = std::env::temp_dir().join(format!("entropy-tools-{name}-{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "entropy-tools-{name}-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
     let main = root.join("app");
     let docs = root.join("docs");
     std::fs::create_dir_all(main.join("src")).unwrap();
@@ -2847,5 +2854,87 @@ async fn background_process_wait_and_stop_reap_cleanly() {
         assert!(list.contains("bg_2 [exited:"), "{list}");
     }
 
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn head_tail_buffer_preserves_multibyte_utf8_across_streaming_chunks() {
+    let mut buf = process::HeadTailBuffer::default();
+    let streamed = Arc::new(std::sync::Mutex::new(String::new()));
+    let streamed_clone = Arc::clone(&streamed);
+    let cb: Option<OutputCallback> = Some(Arc::new(move |chunk: &str| {
+        streamed_clone.lock().unwrap().push_str(chunk);
+    }));
+
+    // Split a 4-byte UTF-8 emoji (`🦀` = [0xF0, 0x9F, 0xA6, 0x80]) across two pipe chunks.
+    let full = "hi 🦀 world";
+    let bytes = full.as_bytes();
+    let split_at = 5; // inside `🦀` (after 2 of its 4 bytes)
+    buf.push(&bytes[..split_at], &cb);
+    buf.push(&bytes[split_at..], &cb);
+    buf.flush_stream(&cb);
+
+    assert_eq!(*streamed.lock().unwrap(), full);
+    assert_eq!(buf.format_output(), full);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_backgrounded_bash_records_git_checkpoint_on_wait() {
+    let (root, _) = workspace("bg-undo");
+    let app = root.join("app");
+    let git_init = std::process::Command::new("git")
+        .args(["init"])
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+    for args in [
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "."][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let ckpt = Arc::new(crate::checkpoint::CheckpointRecorder::new(0, "bg-undo"));
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&app));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: app.clone(), writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_checkpoint(Arc::clone(&ckpt))
+    .with_idle_background_timeout(Some(Duration::from_millis(120)));
+
+    // Silent long enough to auto-background, then mutates tracked `src/lib.rs`.
+    let res = run(
+        &ws,
+        "bash",
+        json!({"command": "sleep 0.25 && printf 'changed\\n' > src/lib.rs"}),
+    )
+    .await;
+    assert!(res.contains("bg_1"), "expected auto-backgrounding: {res}");
+
+    let waited = run(&ws, "bash", json!({"bg": "wait:bg_1"})).await;
+    assert!(waited.contains("exit code 0"), "{waited}");
+    assert_eq!(std::fs::read_to_string(app.join("src/lib.rs")).unwrap(), "changed\n");
+
+    let turn_ckpt = ckpt.finish().expect("auto-backgrounded bash mutation must be checkpointed");
+    let restored = turn_ckpt.restore().unwrap();
+    assert!(!restored.restored.is_empty());
+    assert!(
+        std::fs::read_to_string(app.join("src/lib.rs"))
+            .unwrap()
+            .contains("fn one() {}"),
+        "undo should restore pre-bash file contents"
+    );
     std::fs::remove_dir_all(root).ok();
 }

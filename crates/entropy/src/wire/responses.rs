@@ -358,9 +358,10 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
                     .and_then(VecDeque::pop_front)
                     .or_else(|| last_emitted.get(raw_id).cloned());
                 let call_id = match resolved {
-                    Some(None) => continue,
                     Some(Some(id)) => id,
-                    None => alloc_unique_id(raw_id),
+                    // Drop orphaned or skipped `role: "tool"` messages rather than synthesizing an
+                    // unmatched `call_id` that OpenAI Responses rejects with HTTP 400.
+                    Some(None) | None => continue,
                 };
                 let output = if let Some(arr) = msg["content"].as_array() {
                     let mut items = Vec::new();

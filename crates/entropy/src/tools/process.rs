@@ -1445,6 +1445,15 @@ impl BackgroundProcessManager {
         Self::default()
     }
 
+    /// Returns `true` if `id` has exited or is no longer tracked by this manager.
+    pub fn is_finished(&self, id: &str) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .get(id)
+            .and_then(|e| e.state.lock().ok())
+            .is_none_or(|g| g.exit_summary.is_some())
+    }
+
     /// Checks whether there is room for another concurrent background process and evicts oldest
     /// exited entries above `MAX_RETAINED_BG`.
     fn prepare_slot(&self) -> Result<(), String> {
@@ -1975,17 +1984,41 @@ pub async fn run_process(
 
 /// Bounded head+tail byte accumulator shared by foreground and auto-backgrounding process runners.
 #[derive(Default)]
-struct HeadTailBuffer {
+pub(super) struct HeadTailBuffer {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     total: usize,
+    /// Trailing 0..=3 bytes of an incomplete multi-byte UTF-8 sequence split across pipe reads,
+    /// held back until the next chunk arrives so live `on_output` callbacks never emit spurious
+    /// U+FFFD replacement characters.
+    utf8_carry: Vec<u8>,
 }
 
 impl HeadTailBuffer {
-    fn push(&mut self, bytes: &[u8], on_output: &Option<OutputCallback>) {
+    pub(super) fn push(&mut self, bytes: &[u8], on_output: &Option<OutputCallback>) {
         self.total += bytes.len();
         if let Some(cb) = on_output {
-            cb(&String::from_utf8_lossy(bytes));
+            if self.utf8_carry.is_empty() {
+                let rem = trim_incomplete_utf8_suffix(bytes);
+                let complete_len = bytes.len() - rem;
+                if complete_len > 0 {
+                    cb(&String::from_utf8_lossy(&bytes[..complete_len]));
+                }
+                if rem > 0 {
+                    self.utf8_carry.extend_from_slice(&bytes[complete_len..]);
+                }
+            } else {
+                let mut combined = std::mem::take(&mut self.utf8_carry);
+                combined.extend_from_slice(bytes);
+                let rem = trim_incomplete_utf8_suffix(&combined);
+                let complete_len = combined.len() - rem;
+                if complete_len > 0 {
+                    cb(&String::from_utf8_lossy(&combined[..complete_len]));
+                }
+                if rem > 0 {
+                    self.utf8_carry.extend_from_slice(&combined[complete_len..]);
+                }
+            }
         }
         let head_rem = OUTPUT_HEAD.saturating_sub(self.head.len());
         if head_rem > 0 {
@@ -1996,6 +2029,15 @@ impl HeadTailBuffer {
             }
         } else {
             push_ring_bytes(&mut self.tail, bytes, OUTPUT_TAIL);
+        }
+    }
+
+    pub(super) fn flush_stream(&mut self, on_output: &Option<OutputCallback>) {
+        if !self.utf8_carry.is_empty() {
+            let trailing = std::mem::take(&mut self.utf8_carry);
+            if let Some(cb) = on_output {
+                cb(&String::from_utf8_lossy(&trailing));
+            }
         }
     }
 
@@ -2012,7 +2054,7 @@ impl HeadTailBuffer {
         }
     }
 
-    fn format_output(self) -> String {
+    pub(super) fn format_output(self) -> String {
         format_head_tail_output(self.head, self.tail, self.total)
     }
 
@@ -2107,15 +2149,18 @@ pub async fn run_process_streaming(
                 Ok(n) => capture.push(&err_buf[..n], &on_output),
             },
             _ = &mut deadline => {
+                capture.flush_stream(&on_output);
                 kill_process_group(group_guard.0.take());
                 return Err(capture.format_timeout_err(timeout));
             }
             _ = wait_cancelled(&mut cancel) => {
+                capture.flush_stream(&on_output);
                 kill_process_group(group_guard.0.take());
                 return Err("the user stopped the command".to_string());
             }
         }
     }
+    capture.flush_stream(&on_output);
 
     let status = tokio::select! {
         status = child.wait() => {
@@ -2251,6 +2296,7 @@ async fn run_process_or_background(
                     break;
                 }
                 if bg_manager.prepare_slot().is_ok() {
+                    capture.flush_stream(&on_output);
                     let seed = capture.seed_bytes();
                     let total = capture.total;
                     let partial_output = capture.format_output();
@@ -2285,15 +2331,18 @@ async fn run_process_or_background(
                 idle_armed = false;
             },
             _ = &mut deadline => {
+                capture.flush_stream(&on_output);
                 kill_process_group(group_guard.0.take());
                 return Err(capture.format_timeout_err(timeout));
             }
             _ = wait_cancelled(&mut cancel) => {
+                capture.flush_stream(&on_output);
                 kill_process_group(group_guard.0.take());
                 return Err("the user stopped the command".to_string());
             }
         }
     }
+    capture.flush_stream(&on_output);
 
     let status = if let Some(status) = reaped_status {
         Ok(status)

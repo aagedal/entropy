@@ -1786,7 +1786,7 @@ impl McpToolCache {
                 .create_new(true)
                 .mode(0o600)
                 .open(&tmp)
-                .and_then(|mut f| f.write_all(&payload))
+                .and_then(|mut f| f.write_all(&payload).and_then(|()| f.sync_all()))
         };
         #[cfg(not(unix))]
         let write_res = {
@@ -1795,10 +1795,12 @@ impl McpToolCache {
                 .write(true)
                 .create_new(true)
                 .open(&tmp)
-                .and_then(|mut f| f.write_all(&payload))
+                .and_then(|mut f| f.write_all(&payload).and_then(|()| f.sync_all()))
         };
         if write_res.is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+            if std::fs::rename(&tmp, path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         } else {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -1877,7 +1879,12 @@ impl McpManager {
         cwd: &Path,
         cache_path: Option<&Path>,
     ) -> Self {
-        let mut tool_cache = cache_path.map(McpToolCache::load).unwrap_or_default();
+        let mut tool_cache = match cache_path.map(Path::to_path_buf) {
+            Some(p) => tokio::task::spawn_blocking(move || McpToolCache::load(&p))
+                .await
+                .unwrap_or_default(),
+            None => McpToolCache::default(),
+        };
         let entries: Vec<(String, McpServerConfig)> = servers
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -2044,9 +2051,9 @@ impl McpManager {
         }
 
         if cache_dirty
-            && let Some(path) = cache_path
+            && let Some(path) = cache_path.map(Path::to_path_buf)
         {
-            tool_cache.save(path);
+            let _ = tokio::task::spawn_blocking(move || tool_cache.save(&path)).await;
         }
 
         Self {

@@ -694,28 +694,40 @@ pub fn active_messages_for_wire_slice(messages: &[Value], wire: WireProtocol) ->
     out
 }
 
-/// Ensures no `role: "assistant"` message with `tool_calls` goes out over the wire without
-/// matching `role: "tool"` results immediately following it (which Anthropic Messages, OpenAI
-/// Responses, and strict Jinja templates reject with HTTP 400). Zero allocations when clean.
+/// Ensures every `role: "assistant"` message with `tool_calls` is immediately followed by
+/// matching `role: "tool"` results and strips orphaned/unmatched/duplicate `role: "tool"`
+/// messages (which Anthropic Messages, OpenAI Responses, and strict Jinja templates reject with
+/// HTTP 400). Zero allocations when clean.
 fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
     let mut needs_repair = false;
     let len = messages.len();
     let mut i = 0usize;
     while i < len {
+        if messages[i]["role"].as_str() == Some("tool") {
+            // Stray/orphaned `role: "tool"` with no preceding assistant `tool_calls` batch.
+            needs_repair = true;
+            break;
+        }
         let calls = crate::chat::extract_tool_calls_from_message(&messages[i]);
         if calls.is_empty() {
             i += 1;
             continue;
         }
+        let expected: BTreeSet<&str> = calls.iter().map(|c| c.id.as_str()).collect();
         let mut j = i + 1;
         let mut answered: BTreeSet<&str> = BTreeSet::new();
         while j < len && messages[j]["role"].as_str() == Some("tool") {
-            if let Some(id) = messages[j]["tool_call_id"].as_str() {
-                answered.insert(id);
+            let Some(id) = messages[j]["tool_call_id"].as_str() else {
+                needs_repair = true;
+                break;
+            };
+            if !expected.contains(id) || !answered.insert(id) {
+                needs_repair = true;
+                break;
             }
             j += 1;
         }
-        if calls.iter().any(|c| !answered.contains(c.id.as_str())) {
+        if needs_repair || calls.iter().any(|c| !answered.contains(c.id.as_str())) {
             needs_repair = true;
             break;
         }
@@ -728,19 +740,27 @@ fn repair_dangling_wire_tool_calls(messages: &mut Vec<Value>) {
     let mut rebuilt = Vec::with_capacity(messages.len() + 2);
     let mut idx = 0usize;
     while idx < len {
+        if messages[idx]["role"].as_str() == Some("tool") {
+            // Drop orphaned `role: "tool"` messages outside an assistant `tool_calls` batch.
+            idx += 1;
+            continue;
+        }
         let calls = crate::chat::extract_tool_calls_from_message(&messages[idx]);
         rebuilt.push(messages[idx].clone());
         if calls.is_empty() {
             idx += 1;
             continue;
         }
+        let expected: BTreeSet<&str> = calls.iter().map(|c| c.id.as_str()).collect();
         let mut j = idx + 1;
         let mut answered: BTreeSet<String> = BTreeSet::new();
         while j < len && messages[j]["role"].as_str() == Some("tool") {
-            if let Some(id) = messages[j]["tool_call_id"].as_str() {
-                answered.insert(id.to_string());
+            if let Some(id) = messages[j]["tool_call_id"].as_str()
+                && expected.contains(id)
+                && answered.insert(id.to_string())
+            {
+                rebuilt.push(messages[j].clone());
             }
-            rebuilt.push(messages[j].clone());
             j += 1;
         }
         for call in calls {
@@ -3836,5 +3856,38 @@ pub const ETA_VALUE: usize = 7007;
         let t1 = serde_json::to_string(&crate::engine::tasks_tool_definition()).unwrap();
         let t2 = serde_json::to_string(&crate::engine::tasks_tool_definition()).unwrap();
         assert_eq!(t1, t2);
+    }
+
+    #[test]
+    fn repair_dangling_wire_tool_calls_strips_orphaned_and_mismatched_tool_results() {
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "tool", "tool_call_id": "leading_orphan", "content": "stray"}),
+            json!({"role": "user", "content": "hi"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "duplicate"}),
+            json!({"role": "tool", "tool_call_id": "unknown_id", "content": "wrong"}),
+            json!({"role": "user", "content": "next"}),
+            json!({"role": "tool", "tool_call_id": "trailing_orphan", "content": "stray2"}),
+        ];
+        let msgs = active_messages_for_wire(&chat, WireProtocol::AnthropicMessages);
+        let roles_and_ids: Vec<(&str, Option<&str>)> = msgs
+            .iter()
+            .map(|m| (m["role"].as_str().unwrap_or(""), m["tool_call_id"].as_str()))
+            .collect();
+        assert_eq!(
+            roles_and_ids,
+            vec![
+                ("user", None),
+                ("assistant", None),
+                ("tool", Some("c1")),
+                ("user", None),
+            ]
+        );
     }
 }
