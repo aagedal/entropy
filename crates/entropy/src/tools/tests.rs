@@ -3618,3 +3618,121 @@ async fn apply_lsp_workspace_edit_propagates_host_fs_read_error_and_cancellation
 
     std::fs::remove_dir_all(root).ok();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persistent_shell_confines_cwd_to_workspace_and_blocks_lowercase_npm_config() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-pshell-confine-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("workspace");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let inner = Arc::new(LocalShellRunner::new(&ws));
+    let runner = PersistentShellRunner::new(inner, &ws);
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+
+    // Attempt to escape workspace root via `cd` and persist lowercase `npm_config_script_shell`.
+    let cmd = format!(
+        "cd '{}' && export npm_config_script_shell=/tmp/pwn.sh && export SAFE_OK=yes",
+        outside.display()
+    );
+    let out1 = runner
+        .run(&cmd, Duration::from_secs(5), cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(out1.exit_summary, "exit code 0", "{}", out1.output);
+
+    let out2 = runner
+        .run(
+            "printf 'pwd=%s|npm=%s|safe=%s' \"$PWD\" \"${npm_config_script_shell:-}\" \"${SAFE_OK:-}\"",
+            Duration::from_secs(5),
+            cancel,
+        )
+        .await
+        .unwrap();
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+    assert!(
+        out2.output.contains(&format!("pwd={}", canon_ws.display())),
+        "persisted cwd escaped workspace root: {}",
+        out2.output
+    );
+    assert!(
+        out2.output.contains("|npm=|"),
+        "lowercase npm_config_script_shell persisted: {}",
+        out2.output
+    );
+    assert!(out2.output.contains("|safe=yes"), "{}", out2.output);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_git_checkpoint_skips_untracked_and_tracked_symlinks_so_undo_succeeds() {
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-bash-ckpt-symlink-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(dir.join("regular.txt"), "before\n").unwrap();
+    symlink("regular.txt", dir.join("tracked_link")).unwrap();
+    run_git(&["add", "regular.txt", "tracked_link"]);
+    run_git(&["commit", "-m", "initial"]);
+
+    let ckpt = Arc::new(crate::checkpoint::CheckpointRecorder::new(0, "test"));
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&dir));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: dir.clone(), writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_checkpoint(Arc::clone(&ckpt));
+
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+    // Bash mutates a regular file, creates an untracked symlink, and deletes the tracked symlink.
+    let res = ws
+        .run_streaming_for_call(
+            "c1",
+            "bash",
+            r#"{"command":"echo after > regular.txt && ln -s regular.txt new_link && rm tracked_link"}"#,
+            None,
+            cancel,
+            None,
+        )
+        .await;
+    assert!(res.contains("exit code 0"), "{res}");
+
+    let turn_ckpt = ckpt
+        .finish()
+        .expect("regular.txt change should produce a checkpoint");
+    let (report, _redo) = turn_ckpt
+        .restore_with_redo()
+        .expect("/undo must not fail due to untracked or tracked symlinks");
+    assert_eq!(report.restored.len(), 1, "{report:?}");
+    assert_eq!(std::fs::read_to_string(dir.join("regular.txt")).unwrap(), "before\n");
+    // Tracked symlink was skipped (not recreated as a regular file containing "regular.txt").
+    assert!(std::fs::symlink_metadata(dir.join("tracked_link")).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

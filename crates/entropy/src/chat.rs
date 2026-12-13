@@ -140,9 +140,15 @@ pub fn format_task_list(tasks: &[TaskItem]) -> String {
     let done = tasks.iter().filter(|t| t.status == TaskStatus::Done).count();
     let mut out = format!("Tasks ({done}/{} done):\n", tasks.len());
     for (idx, item) in tasks.iter().enumerate() {
+        let label = item.id.trim();
+        let display_id = if label.is_empty() {
+            (idx + 1).to_string()
+        } else {
+            label.to_string()
+        };
         out.push_str(&format!(
             "{}. {} {}\n",
-            idx + 1,
+            display_id,
             item.status.symbol(),
             item.title
         ));

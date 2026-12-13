@@ -1913,7 +1913,7 @@ fn resolve_editor_command(editor: &str) -> (String, Vec<String>) {
         return (trimmed.to_string(), Vec::new());
     }
     let mut parts = split_editor_args(trimmed, cfg!(windows));
-    if parts.is_empty() {
+    if parts.is_empty() || parts[0].trim().is_empty() {
         return (default_editor.into(), Vec::new());
     }
     let program = parts.remove(0);

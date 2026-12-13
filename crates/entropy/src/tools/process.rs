@@ -287,12 +287,13 @@ impl ToolProvider for CustomToolRegistry {
             let args_val: Value = if trimmed.is_empty() {
                 json!({})
             } else {
-                match serde_json::from_str::<Value>(trimmed).or_else(|_| {
-                    let repaired = crate::wire::repair_tool_arguments(trimmed);
-                    serde_json::from_str::<Value>(&repaired)
-                }) {
-                    Ok(v) if v.is_object() => v,
-                    _ => return format!("Error: invalid JSON object arguments for custom tool `{name}`"),
+                match crate::wire::parse_tool_args_object(trimmed) {
+                    Some(v) => v,
+                    None => {
+                        return format!(
+                            "Error: invalid JSON object arguments for custom tool `{name}`"
+                        );
+                    }
                 }
             };
             let body = interpolate_custom_command(&tool.command, &args_val);
@@ -1210,9 +1211,8 @@ fn absorb_state_file_into(
             if candidate.is_dir()
                 && let Ok(canon) = std::fs::canonicalize(&candidate)
             {
-                let allowed = !sandboxed
-                    || canon.starts_with(root_cwd)
-                    || writable_temp.is_some_and(|t| canon.starts_with(t));
+                let allowed = canon.starts_with(root_cwd)
+                    || (sandboxed && writable_temp.is_some_and(|t| canon.starts_with(t)));
                 if allowed {
                     new_cwd = Some(canon);
                 }
@@ -1295,39 +1295,39 @@ fn is_trackable_persistent_env(key: &str, val: &str) -> bool {
     ) {
         return true;
     }
-    if key.starts_with("LD_")
-        || key.starts_with("DYLD_")
-        || key.starts_with("BASH_")
-        || key.starts_with("ZSH_")
-        || key.starts_with("CARGO_")
-        || key.starts_with("RUSTC")
-        || key.starts_with("RUSTUP_")
-        || key.starts_with("RUST_")
-        || key.starts_with("GIT_")
-        || key.starts_with("PYTHON")
-        || key.starts_with("PYTEST_")
-        || key.starts_with("PIP_")
-        || key.starts_with("UV_")
-        || key.starts_with("CMAKE_")
-        || key.starts_with("PKG_CONFIG")
-        || key.starts_with("ENTROPY_")
-        || key.starts_with("GO")
-        || key.starts_with("NPM_CONFIG_")
-        || key.starts_with("PERL5")
-        || key.starts_with("PERL_")
-        || key.starts_with("RUBY")
-        || key.starts_with("NODE_")
-        || key.starts_with("SSL_")
-        || key.starts_with("AWS_")
-        || key.ends_with("_PROXY")
-        || key.ends_with("_proxy")
-        || key.ends_with("_CA_BUNDLE")
-        || key.starts_with("__")
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("BASH_")
+        || upper.starts_with("ZSH_")
+        || upper.starts_with("CARGO_")
+        || upper.starts_with("RUSTC")
+        || upper.starts_with("RUSTUP_")
+        || upper.starts_with("RUST_")
+        || upper.starts_with("GIT_")
+        || upper.starts_with("PYTHON")
+        || upper.starts_with("PYTEST_")
+        || upper.starts_with("PIP_")
+        || upper.starts_with("UV_")
+        || upper.starts_with("CMAKE_")
+        || upper.starts_with("PKG_CONFIG")
+        || upper.starts_with("ENTROPY_")
+        || upper.starts_with("GO")
+        || upper.starts_with("NPM_CONFIG_")
+        || upper.starts_with("PERL5")
+        || upper.starts_with("PERL_")
+        || upper.starts_with("RUBY")
+        || upper.starts_with("NODE_")
+        || upper.starts_with("SSL_")
+        || upper.starts_with("AWS_")
+        || upper.ends_with("_PROXY")
+        || upper.ends_with("_CA_BUNDLE")
+        || upper.starts_with("__")
     {
         return false;
     }
     !matches!(
-        key,
+        upper.as_str(),
         "PWD"
             | "OLDPWD"
             | "SHLVL"

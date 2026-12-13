@@ -3450,3 +3450,98 @@ fn replay_policy_for_tool_call_fails_closed_on_malformed_subagent_args() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn recovery_effort_override_respects_model_capabilities_and_explicit_off() {
+    use crate::WireProtocol;
+    use crate::models::ReasoningEffort;
+
+    // Non-reasoning OpenAI Responses and non-thinking Gemini models must not receive `Low`.
+    assert_eq!(
+        turn::recovery_effort_override(
+            WireProtocol::OpenAiResponses,
+            "gpt-4o",
+            ReasoningEffort::Auto,
+            false,
+        ),
+        None
+    );
+    assert_eq!(
+        turn::recovery_effort_override(
+            WireProtocol::GoogleGenAi,
+            "gemini-2.0-flash",
+            ReasoningEffort::Auto,
+            false,
+        ),
+        None
+    );
+    // Explicit `Off` must never be upgraded to `Low` on any protocol.
+    assert_eq!(
+        turn::recovery_effort_override(
+            WireProtocol::OpenAiResponses,
+            "gpt-5",
+            ReasoningEffort::Off,
+            true,
+        ),
+        None
+    );
+    assert_eq!(
+        turn::recovery_effort_override(
+            WireProtocol::GoogleGenAi,
+            "gemini-2.5-pro",
+            ReasoningEffort::Off,
+            true,
+        ),
+        None
+    );
+    // Reasoning models with Auto/High temper cleanly to Low.
+    assert_eq!(
+        turn::recovery_effort_override(
+            WireProtocol::OpenAiResponses,
+            "gpt-5",
+            ReasoningEffort::Auto,
+            true,
+        ),
+        Some(ReasoningEffort::Low)
+    );
+    assert_eq!(
+        turn::recovery_effort_override(
+            WireProtocol::GoogleGenAi,
+            "gemini-2.5-pro",
+            ReasoningEffort::High,
+            true,
+        ),
+        Some(ReasoningEffort::Low)
+    );
+}
+
+#[test]
+fn format_task_list_and_tasks_tool_preserve_real_ids_after_remove_and_for_integer_ids() {
+    let mut chat = Chat::new("p1");
+    let sink = CollectingSink::new();
+
+    // Create tasks with integer IDs and custom string IDs.
+    let out1 = run_tasks_tool(
+        &mut chat,
+        r#"{"items":[{"id":1,"title":"Step A"},{"id":2,"title":"Step B"},{"id":"tests","title":"Step C"}]}"#,
+        &sink,
+    );
+    assert!(out1.contains("1. [ ] Step A"), "{out1}");
+    assert!(out1.contains("2. [ ] Step B"), "{out1}");
+    assert!(out1.contains("tests. [ ] Step C"), "{out1}");
+
+    // Removing task "1" must keep displaying "2" (not renumbered "1") and "tests".
+    let out2 = run_tasks_tool(&mut chat, r#"{"remove":["1"]}"#, &sink);
+    assert!(out2.contains("2. [ ] Step B"), "{out2}");
+    assert!(out2.contains("tests. [ ] Step C"), "{out2}");
+    assert!(!out2.contains("1. [ ] Step B"), "{out2}");
+
+    // Updating id "2" updates Step B accurately.
+    let out3 = run_tasks_tool(
+        &mut chat,
+        r#"{"update":[{"id":"2","status":"done"}]}"#,
+        &sink,
+    );
+    assert!(out3.contains("2. [x] Step B"), "{out3}");
+    assert!(out3.contains("tests. [ ] Step C"), "{out3}");
+}

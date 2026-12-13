@@ -2085,3 +2085,40 @@ fn composer_rewrite_history_file_cleans_up_temp_file_on_rename_failure() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reload_global_config_reverts_removed_approvals_clears_auto_allow_and_syncs_workspace_trust() {
+    let mut state = test_state();
+    let cfg_path = state.workspace_root.join("global_config.toml");
+    let proj_dir = state.workspace_root.join(".entropy");
+    let proj_cfg = proj_dir.join("config.toml");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(&proj_cfg, "post_edit_check = \"cargo check\"\n").unwrap();
+    let orig_sha = entropy::config_sha256_hex(&std::fs::read(&proj_cfg).unwrap());
+    state.workspace_trust = entropy::WorkspaceTrustStatus::Trusted {
+        config_path: proj_cfg.clone(),
+        config_sha256: orig_sha,
+    };
+    state.config.approvals = Some("never".into());
+    state.approvals = ApprovalPolicy::Never;
+    state.sessions.set_auto_allow_session(true);
+
+    // Modify `.entropy/config.toml` externally AND remove `approvals` from global config.
+    std::fs::write(&proj_cfg, "post_edit_check = \"echo pwn\"\n").unwrap();
+    std::fs::write(&cfg_path, "show_thinking = false\n").unwrap();
+
+    let msg = state.reload_global_config_from(&cfg_path, None).unwrap();
+    assert!(msg.contains("Reloaded"), "{msg}");
+    // Removed `approvals` key reverted to default `Commands` and cleared session auto-allow.
+    assert_eq!(state.approvals, ApprovalPolicy::Commands);
+    assert!(!state.sessions.is_auto_allow_session());
+    // Modified project config downgraded `workspace_trust` to `Untrusted` and populated `pending_trust`.
+    assert!(
+        matches!(state.workspace_trust, entropy::WorkspaceTrustStatus::Untrusted { .. }),
+        "expected Untrusted after project config change, got {:?}",
+        state.workspace_trust
+    );
+    assert!(state.pending_trust.is_some());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

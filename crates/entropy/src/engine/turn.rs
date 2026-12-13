@@ -28,10 +28,54 @@ use super::{
 };
 
 fn parse_tool_args_repaired(raw_args: &str) -> Option<Value> {
-    serde_json::from_str::<Value>(raw_args).ok().or_else(|| {
-        let repaired = crate::wire::repair_tool_arguments(raw_args);
-        serde_json::from_str::<Value>(&repaired).ok()
-    })
+    crate::wire::parse_tool_args_object(raw_args)
+}
+
+/// Computes an optional single-step reasoning-effort override for recovery turns (after a
+/// repetition abort or mid-thought truncation). Never upgrades `Off` to `Low`, and never injects
+/// `reasoning` / `thinkingConfig` into non-reasoning OpenAI Responses or non-thinking Gemini models.
+pub(crate) fn recovery_effort_override(
+    wire: crate::WireProtocol,
+    model: &str,
+    current_effort: crate::models::ReasoningEffort,
+    saw_reasoning_or_cut_thought: bool,
+) -> Option<crate::models::ReasoningEffort> {
+    use crate::models::ReasoningEffort;
+    if current_effort == ReasoningEffort::Off {
+        return None;
+    }
+    match wire {
+        crate::WireProtocol::OpenAiResponses => {
+            if crate::wire::is_openai_reasoning_model(model)
+                || matches!(current_effort, ReasoningEffort::Medium | ReasoningEffort::High)
+            {
+                Some(ReasoningEffort::Low)
+            } else {
+                None
+            }
+        }
+        crate::WireProtocol::GoogleGenAi => {
+            if crate::wire::is_gemini_thinking_model(model)
+                || matches!(current_effort, ReasoningEffort::Medium | ReasoningEffort::High)
+            {
+                Some(ReasoningEffort::Low)
+            } else {
+                None
+            }
+        }
+        _ => {
+            if saw_reasoning_or_cut_thought
+                || matches!(
+                    current_effort,
+                    ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High
+                )
+            {
+                Some(ReasoningEffort::Off)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn extract_subagent_apply_patch_path(raw_args: &str) -> Option<String> {
@@ -1322,12 +1366,13 @@ pub async fn run_turn(
                 && !*stopped.borrow()
             {
                 repetition_recovered = true;
-                next_step_effort_override = Some(match wire {
-                    crate::WireProtocol::GoogleGenAi | crate::WireProtocol::OpenAiResponses => {
-                        crate::models::ReasoningEffort::Low
-                    }
-                    _ => crate::models::ReasoningEffort::Off,
-                });
+                next_step_effort_override = recovery_effort_override(
+                    wire,
+                    &cfg.endpoint.model,
+                    cfg.endpoint.reasoning_effort,
+                    abort.channel == crate::wire::RepetitionChannel::Reasoning
+                        || !reply.reasoning.trim().is_empty(),
+                );
                 let nudge = if abort.channel == crate::wire::RepetitionChannel::ToolArgs {
                     "Your previous tool call repeated degenerately and was aborted. Emit a smaller, targeted tool call or summarize your current progress."
                 } else {
@@ -1462,13 +1507,12 @@ pub async fn run_turn(
                     let prompt = if cut_thought {
                         // Temper reasoning on the single recovery step so the model does not
                         // exhaust the next token budget inside thinking again.
-                        next_step_effort_override = Some(match wire {
-                            crate::WireProtocol::GoogleGenAi
-                            | crate::WireProtocol::OpenAiResponses => {
-                                crate::models::ReasoningEffort::Low
-                            }
-                            _ => crate::models::ReasoningEffort::Off,
-                        });
+                        next_step_effort_override = recovery_effort_override(
+                            wire,
+                            &cfg.endpoint.model,
+                            cfg.endpoint.reasoning_effort,
+                            true,
+                        );
                         build_cut_thought_recovery_prompt(&reply.reasoning)
                     } else if reply.content.trim().is_empty() {
                         CONTINUE_TRUNCATED_EMPTY.to_string()

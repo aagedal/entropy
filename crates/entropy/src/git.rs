@@ -1886,12 +1886,23 @@ pub async fn apply_patch_file(root: &Path, patch_path: &Path) -> anyhow::Result<
     apply_patch_file_with_options(root, patch_path, false).await
 }
 
+fn is_git_symlink_mode_token(token: &str) -> bool {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match u32::from_str_radix(trimmed, 8) {
+        Ok(mode) => (mode & 0o170000) == 0o120000,
+        Err(_) => true,
+    }
+}
+
 /// Returns `true` when `patch_text` contains any git extended-header entry touching a symlink
-/// (`mode 120000`), ignoring diff hunk body lines (`+`/`-`/` `).
+/// (`S_ISLNK`, octal `0120000` file-type bits), ignoring diff hunk body lines (`+`/`-`/` `).
 pub fn patch_contains_symlink_entries(patch_text: &str) -> bool {
     let mut in_header = false;
     for raw_line in patch_text.lines() {
-        let line = raw_line.trim_end_matches('\r');
+        let line = raw_line.trim_end_matches(['\r', ' ', '\t']);
         if line.starts_with("diff --git ") {
             in_header = true;
             continue;
@@ -1906,17 +1917,21 @@ pub fn patch_contains_symlink_entries(patch_text: &str) -> bool {
             in_header = false;
             continue;
         }
-        if matches!(
-            line,
-            "new file mode 120000"
-                | "new mode 120000"
-                | "old mode 120000"
-                | "deleted file mode 120000"
-        ) {
-            return true;
+        for prefix in [
+            "new file mode ",
+            "new mode ",
+            "old mode ",
+            "deleted file mode ",
+        ] {
+            if let Some(mode_tok) = line.strip_prefix(prefix)
+                && is_git_symlink_mode_token(mode_tok)
+            {
+                return true;
+            }
         }
         if let Some(rest) = line.strip_prefix("index ")
-            && rest.split_whitespace().nth(1) == Some("120000")
+            && let Some(mode_tok) = rest.split_whitespace().nth(1)
+            && is_git_symlink_mode_token(mode_tok)
         {
             return true;
         }
@@ -2490,6 +2505,20 @@ index 1111111..2222222 120000
 +/etc/hosts
 ";
         assert!(patch_contains_symlink_entries(retarget_symlink));
+
+        // Octal mode variants accepted by `git apply` (leading zero, non-zero perm bits, trailing spaces).
+        assert!(patch_contains_symlink_entries(
+            "diff --git a/l b/l\nnew file mode 0120000\n"
+        ));
+        assert!(patch_contains_symlink_entries(
+            "diff --git a/l b/l\nnew file mode 120777\n"
+        ));
+        assert!(patch_contains_symlink_entries(
+            "diff --git a/l b/l\nnew file mode 120000   \n"
+        ));
+        assert!(patch_contains_symlink_entries(
+            "diff --git a/l b/l\nindex 0000000..1111111 0120000\n"
+        ));
 
         // 2. Normal patch whose hunk body literally mentions `new file mode 120000` must NOT trip.
         let doc_patch = "\

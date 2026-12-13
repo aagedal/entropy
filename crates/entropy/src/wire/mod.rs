@@ -32,8 +32,8 @@ pub use gemini::{
     consume_gemini_sse,
 };
 pub use repair::{
-    extract_text_tool_calls, find_tool_parameters_schema, repair_tool_arguments,
-    repair_tool_arguments_with_schema,
+    extract_text_tool_calls, find_tool_parameters_schema, parse_tool_args_object,
+    repair_tool_arguments, repair_tool_arguments_with_schema,
 };
 pub use repetition::{
     RepetitionAbort, RepetitionChannel, RepetitionDetector, RepetitionKind, StreamRepetitionGuard,
@@ -1019,7 +1019,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                 && calls.is_empty()
                 && !raw_non_sse.is_empty()
                 && let Ok(val) = serde_json::from_slice::<Value>(&raw_non_sse)
-                && let Some(err) = val.get("error").filter(|v| !v.is_null())
+                && let Some(err) = extract_json_error(&val)
             {
                 let msg = err["message"]
                     .as_str()
@@ -1164,7 +1164,33 @@ pub async fn complete_text(
             )
         })?
         .context("invalid JSON response from model")?;
+    if let Some(err) = extract_json_error(&payload) {
+        let msg = err["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        anyhow::bail!("the model server said: {msg}");
+    }
     Ok(extract_text_response(wire, &payload))
+}
+
+fn extract_json_error(val: &Value) -> Option<&Value> {
+    val.get("error")
+        .filter(|v| !v.is_null())
+        .or_else(|| {
+            val.as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("error"))
+                .filter(|v| !v.is_null())
+        })
+}
+
+pub(crate) fn is_gemini_thinking_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("2.5")
+        || lower.contains("gemini-3")
+        || lower.contains("gemini-4")
+        || lower.contains("thinking")
 }
 
 pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
@@ -1351,6 +1377,13 @@ pub async fn complete_cached_prefix_text(
             )
         })?
         .context("invalid JSON response from model")?;
+    if let Some(err) = extract_json_error(&payload) {
+        let msg = err["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        anyhow::bail!("the model server said: {msg}");
+    }
     Ok(extract_text_response(wire, &payload))
 }
 
@@ -1561,7 +1594,7 @@ pub fn resolve_request_url(endpoint: &ModelEndpoint, wire: WireProtocol, streami
     }
     let raw = endpoint.completions_url.trim().trim_end_matches('/');
     let (path_part, query_part) = match raw.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
+        Some((p, q)) => (p.trim_end_matches('/'), Some(q)),
         None => (raw, None),
     };
     let lower_path = path_part.to_ascii_lowercase();
@@ -2168,33 +2201,36 @@ pub fn build_text_request(
     }
 }
 
-/// Strips inline `<think>...</think>` / `<thought>...</thought>` reasoning blocks emitted by
-/// local thinking models inside non-streaming `content` fields so raw thoughts never leak into
-/// compaction summaries, `/learn` memory, commit messages, or skill drafts.
+/// Strips leading inline `<think>...</think>` / `<thought>...</thought>` reasoning blocks emitted
+/// by local thinking models inside non-streaming `content` fields so raw thoughts never leak into
+/// compaction summaries, `/learn` memory, commit messages, or skill drafts—while leaving later
+/// prose or code references to `<think>` / `<thought>` untouched.
 fn strip_inline_think_blocks(raw: &str) -> String {
-    let mut s = raw.to_string();
-    for (open, close) in [
-        ("<think>", "</think>"),
-        ("<thought>", "</thought>"),
-        ("<|thought|>", "<|/thought|>"),
-    ] {
-        loop {
-            let lower = s.to_ascii_lowercase();
-            let Some(start) = lower.find(open) else {
-                break;
-            };
-            let after_open = start + open.len();
-            if let Some(rel_end) = lower[after_open..].find(close) {
-                let end = after_open + rel_end + close.len();
-                s.replace_range(start..end, "");
-            } else {
-                // Unclosed thinking block (truncated mid-thought): drop the unclosed thought tail.
-                s.truncate(start);
-                break;
-            }
+    let mut rest = raw.trim_start();
+    loop {
+        let matched = [
+            ("<think>", "</think>"),
+            ("<thought>", "</thought>"),
+            ("<|thought|>", "<|/thought|>"),
+        ]
+        .into_iter()
+        .find(|(open, _)| {
+            rest.len() >= open.len()
+                && rest.as_bytes()[..open.len()].eq_ignore_ascii_case(open.as_bytes())
+        });
+        let Some((open, close)) = matched else {
+            break;
+        };
+        let after_open = &rest[open.len()..];
+        let lower_after = after_open.to_ascii_lowercase();
+        if let Some(rel_end) = lower_after.find(close) {
+            rest = after_open[rel_end + close.len()..].trim_start();
+        } else {
+            // Unclosed leading thinking block (truncated mid-thought): drop the unclosed thought.
+            return String::new();
         }
     }
-    s.trim().to_string()
+    rest.trim().to_string()
 }
 
 /// Extracts plain text from a non-streaming response payload for any [`WireProtocol`].

@@ -210,12 +210,7 @@ impl SubagentMode {
 
     /// Parses the requested [`SubagentMode`] from raw JSON `subagent` tool arguments.
     pub fn from_args(raw_args: &str) -> Self {
-        serde_json::from_str::<Value>(raw_args)
-            .ok()
-            .or_else(|| {
-                let repaired = crate::wire::repair_tool_arguments(raw_args);
-                serde_json::from_str::<Value>(&repaired).ok()
-            })
+        crate::wire::parse_tool_args_object(raw_args)
             .and_then(|v| v.get("mode").and_then(Value::as_str).map(Self::parse))
             .unwrap_or(Self::ReadOnly)
     }
@@ -269,13 +264,7 @@ impl SubagentRequest {
         let args: Value = if call.arguments.trim().is_empty() {
             json!({})
         } else {
-            serde_json::from_str::<Value>(&call.arguments)
-                .ok()
-                .or_else(|| {
-                    let repaired = crate::wire::repair_tool_arguments(&call.arguments);
-                    serde_json::from_str::<Value>(&repaired).ok()
-                })
-                .unwrap_or_else(|| json!({}))
+            crate::wire::parse_tool_args_object(&call.arguments).unwrap_or_else(|| json!({}))
         };
         let mode = args
             .get("mode")

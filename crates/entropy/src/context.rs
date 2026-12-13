@@ -1919,11 +1919,7 @@ pub fn collect_compacted_files(chat: &Chat, split_index: usize) -> (Vec<String>,
         for call in calls {
             let name = call["function"]["name"].as_str().unwrap_or("");
             let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
-            let parsed = serde_json::from_str::<Value>(raw_args).ok().or_else(|| {
-                let repaired = crate::wire::repair_tool_arguments(raw_args);
-                serde_json::from_str::<Value>(&repaired).ok()
-            });
-            let Some(parsed) = parsed else {
+            let Some(parsed) = crate::wire::parse_tool_args_object(raw_args) else {
                 continue;
             };
             match name {

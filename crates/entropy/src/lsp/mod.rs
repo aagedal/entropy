@@ -2997,12 +2997,7 @@ where
 
 /// Extracts the normalized lowercase `"op"` (or `"action"` alias) from raw `lsp` tool JSON arguments.
 pub fn lsp_op_from_args(raw_args: &str) -> Option<String> {
-    let parsed = serde_json::from_str::<Value>(raw_args)
-        .ok()
-        .or_else(|| {
-            let repaired = crate::wire::repair_tool_arguments(raw_args);
-            serde_json::from_str::<Value>(&repaired).ok()
-        })?;
+    let parsed = crate::wire::parse_tool_args_object(raw_args)?;
     parsed
         .get("op")
         .or_else(|| parsed.get("action"))
@@ -3014,12 +3009,8 @@ pub fn lsp_op_from_args(raw_args: &str) -> Option<String> {
 /// Returns `true` when an `lsp` tool call's arguments request a workspace-mutating operation
 /// (`rename`, or `code_action` with a truthy/non-empty `apply` selector).
 pub fn is_lsp_mutating_args(raw_args: &str) -> bool {
-    let parsed = match serde_json::from_str::<Value>(raw_args).ok().or_else(|| {
-        let repaired = crate::wire::repair_tool_arguments(raw_args);
-        serde_json::from_str::<Value>(&repaired).ok()
-    }) {
-        Some(v) => v,
-        None => return false,
+    let Some(parsed) = crate::wire::parse_tool_args_object(raw_args) else {
+        return false;
     };
     let op = parsed
         .get("op")

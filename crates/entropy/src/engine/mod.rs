@@ -384,10 +384,13 @@ pub(crate) fn run_tasks_tool(
             .unwrap_or(crate::chat::TaskStatus::Pending);
         let id = item
             .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
             .unwrap_or_else(|| (idx + 1).to_string());
         next_tasks.push(crate::chat::TaskItem {
             id,
@@ -895,10 +898,7 @@ fn canonicalize_args(raw: &str) -> String {
 }
 
 fn extract_normalized_path(raw_args: &str) -> Option<String> {
-    let parsed = serde_json::from_str::<Value>(raw_args).ok().or_else(|| {
-        let repaired = crate::wire::repair_tool_arguments(raw_args);
-        serde_json::from_str::<Value>(&repaired).ok()
-    })?;
+    let parsed = crate::wire::parse_tool_args_object(raw_args)?;
     let raw = parsed.get("path").and_then(Value::as_str)?.trim();
     if raw.is_empty() {
         return None;
