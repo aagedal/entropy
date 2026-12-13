@@ -865,11 +865,10 @@ pub fn normalize_and_validate_git_url(raw: &str) -> anyhow::Result<String> {
         bail!("Git repository URL must not contain whitespace or control characters.");
     }
 
-    // Expand `github:owner/repo` shorthand safely.
-    if let Some(rest) = trimmed
-        .strip_prefix("github:")
-        .or_else(|| trimmed.strip_prefix("GITHUB:"))
-    {
+    // Expand `github:owner/repo` shorthand safely (case-insensitive prefix).
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("github:") {
+        let rest = &trimmed["github:".len()..];
         let rest = rest.trim_end_matches(".git").trim_end_matches('/');
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() != 2
@@ -887,18 +886,22 @@ pub fn normalize_and_validate_git_url(raw: &str) -> anyhow::Result<String> {
         return Ok(format!("https://github.com/{}/{}.git", parts[0], parts[1]));
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") {
-        let host_and_path = &trimmed["https://".len()..];
-        if host_and_path.is_empty() || !host_and_path.contains('/') {
-            bail!("Invalid HTTPS Git repository URL `{trimmed}`.");
-        }
-        return Ok(trimmed.to_string());
-    }
-    if lower.starts_with("ssh://") {
-        let host_and_path = &trimmed["ssh://".len()..];
-        if host_and_path.is_empty() || !host_and_path.contains('/') {
-            bail!("Invalid SSH Git repository URL `{trimmed}`.");
+    if lower.starts_with("https://") || lower.starts_with("ssh://") {
+        let is_https = lower.starts_with("https://");
+        let scheme_len = if is_https { "https://".len() } else { "ssh://".len() };
+        let host_and_path = &trimmed[scheme_len..];
+        let Some((authority, path)) = host_and_path.split_once('/') else {
+            bail!(
+                "Invalid {} Git repository URL `{trimmed}`.",
+                if is_https { "HTTPS" } else { "SSH" }
+            );
+        };
+        let host_part = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if host_part.is_empty() || host_part.starts_with('-') || path.is_empty() {
+            bail!(
+                "Invalid {} Git repository URL `{trimmed}`.",
+                if is_https { "HTTPS" } else { "SSH" }
+            );
         }
         return Ok(trimmed.to_string());
     }
@@ -1229,32 +1232,51 @@ pub async fn discover_skill_imports_from_git(
         dir: clone_dir.clone(),
     };
 
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.args([
-        "-c",
-        "core.symlinks=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "protocol.ext.allow=never",
-        "clone",
-        "--depth",
-        "1",
-        "--single-branch",
-        "--",
-        &url,
-    ])
-    .arg(&clone_dir)
-    .env("GIT_TERMINAL_PROMPT", "0")
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped())
-    .kill_on_drop(true);
+    let mut std_cmd = std::process::Command::new("git");
+    std_cmd
+        .args([
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "clone",
+            "--depth",
+            "1",
+            "--single-branch",
+            "--no-recurse-submodules",
+            "--",
+            &url,
+        ])
+        .arg(&clone_dir)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    crate::secrets::strip_provider_env(&mut std_cmd, &[]);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut std_cmd, 0);
 
-    let output = tokio::time::timeout(GIT_CLONE_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| anyhow::anyhow!("`git clone` timed out after {}s for {url}", GIT_CLONE_TIMEOUT.as_secs()))?
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = crate::tools::spawn_tokio_command(&mut cmd)
         .with_context(|| format!("failed to run `git clone` for {url}"))?;
+    let child_pid = child.id();
+
+    let output = match tokio::time::timeout(GIT_CLONE_TIMEOUT, child.wait_with_output()).await {
+        Ok(res) => res.with_context(|| format!("failed to run `git clone` for {url}"))?,
+        Err(_) => {
+            crate::tools::kill_process_group(child_pid);
+            bail!(
+                "`git clone` timed out after {}s for {url}",
+                GIT_CLONE_TIMEOUT.as_secs()
+            );
+        }
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1295,19 +1317,27 @@ fn create_private_temp_dir(prefix: &str) -> anyhow::Result<PathBuf> {
     let base = std::env::temp_dir();
     for _ in 0..32 {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = base.join(format!("{prefix}-{}-{seq}", std::process::id()));
-        match std::fs::create_dir(&candidate) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let _ = std::fs::set_permissions(
-                        &candidate,
-                        std::fs::Permissions::from_mode(0o700),
-                    );
-                }
-                return Ok(candidate);
-            }
+        let mut rand_bytes = [0u8; 8];
+        if getrandom::fill(&mut rand_bytes).is_err() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0u64, |d| d.as_nanos() as u64);
+            rand_bytes = nanos.to_le_bytes();
+        }
+        let candidate = base.join(format!(
+            "{prefix}-{}-{seq}-{}",
+            std::process::id(),
+            hex::encode(rand_bytes)
+        ));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return Err(e).with_context(|| format!("creating temp dir {}", candidate.display()));
@@ -2386,6 +2416,12 @@ fn parse_frontmatter_and_body(
             let mut i = 0;
             while i < fm_lines.len() {
                 let line = fm_lines[i];
+                // Ignore indented lines belonging to nested mappings so e.g. `author:\n  name:`
+                // never overwrites the top-level `name` or `description`.
+                if line.starts_with([' ', '\t']) {
+                    i += 1;
+                    continue;
+                }
                 if let Some((k, v)) = line.split_once(':') {
                     let key = k.trim();
                     let raw_val = v.trim();
@@ -3241,5 +3277,16 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_url_validation_blocks_dash_ssh_hosts_and_accepts_mixed_case_github() {
+        assert!(normalize_and_validate_git_url("ssh://-oProxyCommand=id/repo").is_err());
+        assert!(normalize_and_validate_git_url("ssh:///repo").is_err());
+        assert!(normalize_and_validate_git_url("https:///repo").is_err());
+        assert_eq!(
+            normalize_and_validate_git_url("GitHub:owner/repo").unwrap(),
+            "https://github.com/owner/repo.git"
+        );
     }
 }

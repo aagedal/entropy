@@ -47,26 +47,27 @@ pub const PROVIDER_SECRET_ENV_VARS: &[&str] = &[
 ];
 
 /// Collects additional custom secret environment variable names referenced in `config`
-/// (`profiles.*.api_key_env`, `web_search.api_key_env`, and `mcp.*.bearer_token_env`).
+/// (`api_key_env`, `subagent.api_key_env`, `profiles.*.api_key_env`, `web_search.api_key_env`,
+/// `mcp.*.bearer_token_env`, and `mcp.*.oauth.client_secret_env`).
 pub fn collect_config_secret_env_vars(config: &crate::config::EntropyConfig) -> Vec<String> {
     let mut vars = BTreeSet::new();
-    for profile in config.profiles.values() {
-        if let Some(var) = profile.api_key_env.as_deref().map(str::trim)
+    let mut insert = |raw: Option<&str>| {
+        if let Some(var) = raw.map(str::trim)
             && !var.is_empty()
         {
             vars.insert(var.to_string());
         }
+    };
+    insert(config.api_key_env.as_deref());
+    insert(config.subagent.api_key_env.as_deref());
+    for profile in config.profiles.values() {
+        insert(profile.api_key_env.as_deref());
     }
-    if let Some(var) = config.web_search.api_key_env.as_deref().map(str::trim)
-        && !var.is_empty()
-    {
-        vars.insert(var.to_string());
-    }
+    insert(config.web_search.api_key_env.as_deref());
     for server in config.mcp.values() {
-        if let Some(var) = server.bearer_token_env.as_deref().map(str::trim)
-            && !var.is_empty()
-        {
-            vars.insert(var.to_string());
+        insert(server.bearer_token_env.as_deref());
+        if let Some(oauth) = server.oauth.as_ref() {
+            insert(oauth.client_secret_env.as_deref());
         }
     }
     vars.into_iter().collect()
@@ -101,6 +102,7 @@ struct SecretNeedle {
 pub struct SecretMasker {
     needles: Vec<SecretNeedle>,
     min_needle_len: usize,
+    max_needle_len: usize,
 }
 
 impl SecretMasker {
@@ -136,9 +138,11 @@ impl SecretMasker {
         });
         needles.dedup_by(|a, b| a.needle == b.needle);
         let min_needle_len = needles.iter().map(|n| n.needle.len()).min().unwrap_or(0);
+        let max_needle_len = needles.first().map_or(0, |n| n.needle.len());
         Self {
             needles,
             min_needle_len,
+            max_needle_len,
         }
     }
 
@@ -179,6 +183,11 @@ impl SecretMasker {
         self.needles.is_empty()
     }
 
+    /// Maximum byte length among all registered needles (0 when empty).
+    pub fn max_needle_len(&self) -> usize {
+        self.max_needle_len
+    }
+
     /// Masks any registered secret needles in `text`, returning `Cow::Borrowed` with zero
     /// allocations when nothing matches.
     pub fn mask<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -186,54 +195,69 @@ impl SecretMasker {
             return Cow::Borrowed(text);
         }
         // Fast probe: in the 99.99% case where no secret appears in tool output, check via
-        // optimized `str::find` without allocating an output buffer.
-        let mut first_pos: Option<usize> = None;
-        for entry in &self.needles {
+        // optimized `str::find` without allocating an output buffer or match-position table.
+        let mut first_hit: Option<(usize, usize)> = None;
+        for (idx, entry) in self.needles.iter().enumerate() {
             if let Some(pos) = text.find(&entry.needle) {
-                first_pos = Some(first_pos.map_or(pos, |cur| cur.min(pos)));
+                first_hit = Some((idx, pos));
+                break;
             }
         }
-        let Some(start_at) = first_pos else {
+        let Some((hit_idx, hit_pos)) = first_hit else {
             return Cow::Borrowed(text);
         };
 
+        // Cache each needle's next match offset so every needle scans `text` at most once (O(M*N)
+        // instead of O(K*M*N) on outputs with many matches). Needles before `hit_idx` are already
+        // known not to occur anywhere in `text`.
+        let mut next_match: Vec<Option<usize>> = vec![None; self.needles.len()];
+        next_match[hit_idx] = Some(hit_pos);
+        for (idx, entry) in self.needles.iter().enumerate().skip(hit_idx + 1) {
+            next_match[idx] = text.find(&entry.needle);
+        }
+
         let mut out = String::with_capacity(text.len() + 32);
-        out.push_str(&text[..start_at]);
-        let mut cursor = start_at;
+        let mut cursor = 0usize;
         while cursor < text.len() {
-            let rem = &text[cursor..];
-            // Find the earliest match; on ties, `self.needles` is sorted longest-first so the
-            // first needle achieving the minimum offset wins.
-            let mut best: Option<(usize, &SecretNeedle)> = None;
-            for entry in &self.needles {
-                if rem.len() < entry.needle.len() {
-                    continue;
-                }
-                if let Some(rel) = rem.find(&entry.needle) {
+            // Pick the earliest match; on ties, `self.needles` is sorted longest-first so the
+            // first index achieving the minimum offset wins.
+            let mut best: Option<(usize, usize)> = None;
+            for (idx, &pos_opt) in next_match.iter().enumerate() {
+                if let Some(pos) = pos_opt {
                     match best {
-                        Some((best_rel, _)) if rel >= best_rel => {}
-                        _ => {
-                            best = Some((rel, entry));
-                            if rel == 0 {
-                                break;
-                            }
-                        }
+                        Some((best_pos, _)) if pos >= best_pos => {}
+                        _ => best = Some((pos, idx)),
                     }
                 }
             }
-            match best {
-                Some((rel, entry)) => {
-                    out.push_str(&rem[..rel]);
-                    out.push_str(&entry.marker);
-                    cursor += rel + entry.needle.len();
-                }
-                None => {
-                    out.push_str(rem);
-                    break;
+            let Some((pos, best_idx)) = best else {
+                out.push_str(&text[cursor..]);
+                break;
+            };
+            let entry = &self.needles[best_idx];
+            out.push_str(&text[cursor..pos]);
+            out.push_str(&entry.marker);
+            cursor = pos + entry.needle.len();
+            let rem = &text[cursor..];
+            for (idx, slot) in next_match.iter_mut().enumerate() {
+                if let Some(prev) = *slot
+                    && prev < cursor
+                {
+                    let needle = &self.needles[idx].needle;
+                    *slot = if rem.len() >= needle.len() {
+                        rem.find(needle).map(|rel| cursor + rel)
+                    } else {
+                        None
+                    };
                 }
             }
         }
         Cow::Owned(out)
+    }
+
+    /// Creates a stateful streaming wrapper that masks secrets even when split across chunks.
+    pub fn streaming(self: &std::sync::Arc<Self>) -> StreamingSecretMasker {
+        StreamingSecretMasker::new(std::sync::Arc::clone(self))
     }
 
     /// Masks text fields of a `role: "tool"` message (`content` string, text content parts, and
@@ -264,14 +288,103 @@ impl SecretMasker {
     }
 }
 
+/// Stateful streaming secret masker that buffers up to `max_needle_len - 1` trailing bytes
+/// across chunk boundaries so secrets split across pipe reads are never emitted unmasked.
+#[derive(Debug, Clone)]
+pub struct StreamingSecretMasker {
+    masker: std::sync::Arc<SecretMasker>,
+    pending: String,
+}
+
+impl StreamingSecretMasker {
+    pub fn new(masker: std::sync::Arc<SecretMasker>) -> Self {
+        Self {
+            masker,
+            pending: String::new(),
+        }
+    }
+
+    /// Feeds one decoded chunk and returns the prefix that is guaranteed safe to emit immediately.
+    pub fn push(&mut self, chunk: &str) -> String {
+        let max_len = self.masker.max_needle_len();
+        if self.masker.is_empty() || max_len == 0 {
+            return chunk.to_string();
+        }
+        if chunk.is_empty() {
+            return String::new();
+        }
+        self.pending.push_str(chunk);
+        if self.pending.len() < max_len {
+            return String::new();
+        }
+        // Any match starting strictly before `cutoff` ends at or before `self.pending.len()`, so no
+        // future bytes can extend or supersede it with a longer needle.
+        let cutoff = self.pending.len() - max_len + 1;
+        let mut out = String::new();
+        let mut cursor = 0usize;
+        while cursor < cutoff {
+            let rem = &self.pending[cursor..];
+            let mut best: Option<(usize, &SecretNeedle)> = None;
+            for entry in &self.masker.needles {
+                if rem.len() < entry.needle.len() {
+                    continue;
+                }
+                if let Some(rel) = rem.find(&entry.needle) {
+                    match best {
+                        Some((best_rel, _)) if rel >= best_rel => {}
+                        _ => {
+                            best = Some((rel, entry));
+                            if rel == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            match best {
+                Some((rel, entry)) if cursor + rel < cutoff => {
+                    out.push_str(&rem[..rel]);
+                    out.push_str(&entry.marker);
+                    cursor += rel + entry.needle.len();
+                }
+                _ => {
+                    // No needle can match starting in `cursor..cutoff`. Emit up to the largest
+                    // UTF-8 char boundary <= `cutoff`.
+                    let mut emit_end = cutoff;
+                    while emit_end > cursor && !self.pending.is_char_boundary(emit_end) {
+                        emit_end -= 1;
+                    }
+                    out.push_str(&self.pending[cursor..emit_end]);
+                    cursor = emit_end;
+                    break;
+                }
+            }
+        }
+        if cursor > 0 {
+            self.pending.drain(..cursor);
+        }
+        out
+    }
+
+    /// Flushes and masks any remaining buffered tail when the stream finishes.
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = std::mem::take(&mut self.pending);
+        self.masker.mask(&tail).into_owned()
+    }
+}
+
 fn is_maskable_secret(val: &str) -> bool {
     val.len() >= MIN_MASKABLE_SECRET_LEN && val.chars().count() >= MIN_MASKABLE_SECRET_LEN
 }
 
 fn format_secret_marker(var_name: &str, val: &str) -> String {
+    let prefix_chars = if val.chars().count() >= 16 { 4 } else { 2 };
     let prefix: String = val
         .chars()
-        .take(4)
+        .take(prefix_chars)
         .map(|c| if c.is_control() { '?' } else { c })
         .collect();
     format!("⟦{var_name}: {prefix}… elided⟧")
@@ -481,5 +594,75 @@ mod tests {
         assert!(removed.iter().any(|k| k == "OPENROUTER_API_KEY"));
         assert!(removed.iter().any(|k| k == "GEMINI_API_KEY"));
         assert!(removed.iter().any(|k| k == "CUSTOM_LLM_KEY"));
+    }
+
+    #[test]
+    fn collect_config_secret_env_vars_includes_top_level_subagent_and_oauth() {
+        let mut cfg = crate::config::EntropyConfig {
+            api_key_env: Some("TOP_LEVEL_KEY".into()),
+            ..Default::default()
+        };
+        cfg.subagent.api_key_env = Some("SUBAGENT_CUSTOM_KEY".into());
+        cfg.web_search.api_key_env = Some("SEARCH_CUSTOM_KEY".into());
+        cfg.profiles.insert(
+            "work".into(),
+            crate::config::ProfileConfig {
+                api_key_env: Some("PROFILE_CUSTOM_KEY".into()),
+                ..Default::default()
+            },
+        );
+        cfg.mcp.insert(
+            "docs".into(),
+            crate::config::McpServerConfig {
+                bearer_token_env: Some("MCP_BEARER_KEY".into()),
+                oauth: Some(crate::config::McpOAuthConfig {
+                    client_secret_env: Some("MCP_OAUTH_SECRET".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let vars = collect_config_secret_env_vars(&cfg);
+        for expected in [
+            "TOP_LEVEL_KEY",
+            "SUBAGENT_CUSTOM_KEY",
+            "SEARCH_CUSTOM_KEY",
+            "PROFILE_CUSTOM_KEY",
+            "MCP_BEARER_KEY",
+            "MCP_OAUTH_SECRET",
+        ] {
+            assert!(
+                vars.iter().any(|v| v == expected),
+                "missing `{expected}` in {vars:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_masker_masks_secrets_split_across_arbitrary_boundaries_and_utf8() {
+        let long_secret = "sk-ant-api03-SuperSecretKey99";
+        let short_secret = "SuperSecret";
+        let masker = std::sync::Arc::new(SecretMasker::new([
+            ("ANTHROPIC_API_KEY", long_secret),
+            ("SHORT_KEY", short_secret),
+        ]));
+        let input = format!("prefix café {long_secret} middle {short_secret} tail 🚀 {long_secret}");
+        let expected = masker.mask(&input).into_owned();
+        assert!(!expected.contains(long_secret));
+        assert!(!expected.contains(short_secret));
+        assert!(expected.contains("⟦SHORT_KEY: Su… elided⟧"), "{expected}");
+
+        // Feed 1 char at a time and also fixed small chunks to exercise every possible split.
+        for chunk_chars in [1usize, 3, 7, 15] {
+            let mut stream = masker.streaming();
+            let mut rebuilt = String::new();
+            let chars: Vec<char> = input.chars().collect();
+            for chunk in chars.chunks(chunk_chars) {
+                let piece: String = chunk.iter().collect();
+                rebuilt.push_str(&stream.push(&piece));
+            }
+            rebuilt.push_str(&stream.finish());
+            assert_eq!(rebuilt, expected, "chunk_chars={chunk_chars}");
+        }
     }
 }

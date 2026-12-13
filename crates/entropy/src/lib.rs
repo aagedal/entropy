@@ -118,7 +118,7 @@ pub use sandbox::{
     build_linux_landlock_policy, expand_sandbox_path,
 };
 pub use secrets::{
-    MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker,
+    MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,
     collect_config_secret_env_vars, strip_provider_env,
 };
 pub use skills::{Skill, SkillScope, format_skill_index};
