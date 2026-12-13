@@ -119,6 +119,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 .await;
                 return true;
             }
+            super::refresh_acp_mcp(sess, internal_tx);
             emit_session_update(
                 writer,
                 session_id,

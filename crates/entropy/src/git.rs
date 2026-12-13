@@ -1886,6 +1886,44 @@ pub async fn apply_patch_file(root: &Path, patch_path: &Path) -> anyhow::Result<
     apply_patch_file_with_options(root, patch_path, false).await
 }
 
+/// Returns `true` when `patch_text` contains any git extended-header entry touching a symlink
+/// (`mode 120000`), ignoring diff hunk body lines (`+`/`-`/` `).
+pub fn patch_contains_symlink_entries(patch_text: &str) -> bool {
+    let mut in_header = false;
+    for raw_line in patch_text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with("diff --git ") {
+            in_header = true;
+            continue;
+        }
+        if !in_header {
+            continue;
+        }
+        if line.starts_with("@@ ")
+            || line == "GIT binary patch"
+            || line.starts_with("Binary files ")
+        {
+            in_header = false;
+            continue;
+        }
+        if matches!(
+            line,
+            "new file mode 120000"
+                | "new mode 120000"
+                | "old mode 120000"
+                | "deleted file mode 120000"
+        ) {
+            return true;
+        }
+        if let Some(rest) = line.strip_prefix("index ")
+            && rest.split_whitespace().nth(1) == Some("120000")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validates and applies a unified diff patch file to the repository at `root`.
 ///
 /// Always tries strict `git apply --check` + `git apply` first. When `allow_three_way` is `true`
@@ -1898,6 +1936,14 @@ pub async fn apply_patch_file_with_options(
 ) -> anyhow::Result<String> {
     if !patch_path.is_file() {
         bail!("Patch file not found: {}", patch_path.display());
+    }
+    let patch_bytes = tokio::fs::read(patch_path).await?;
+    let patch_text = String::from_utf8_lossy(&patch_bytes);
+    if patch_contains_symlink_entries(&patch_text) {
+        bail!(
+            "refusing to apply patch `{}` because it creates or modifies symlink entries (mode 120000); use `bash` if a symlink change is intended",
+            patch_path.display()
+        );
     }
     // Git for Windows (MSYS2) cannot open Rust's `\\?\` verbatim UNC paths returned by `canonicalize()`.
     let abs_patch = strip_windows_verbatim_prefix(
@@ -2409,6 +2455,73 @@ mod tests {
         assert!(ok.diff.contains("extra_untracked_file_0.txt"), "{}", ok.diff);
 
         wt.cleanup().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_rejects_mode_120000_symlinks_and_allows_hunk_text_mentions() {
+        // 1. Header detection across all symlink diff forms.
+        let new_symlink = "\
+diff --git a/leaked b/leaked
+new file mode 120000
+index 0000000..1111111
+--- /dev/null
++++ b/leaked
+@@ -0,0 +1 @@
++/etc/hosts
+\\ No newline at end of file
+";
+        assert!(patch_contains_symlink_entries(new_symlink));
+
+        let mode_change_symlink = "\
+diff --git a/README.md b/README.md
+old mode 100644
+new mode 120000
+";
+        assert!(patch_contains_symlink_entries(mode_change_symlink));
+
+        let retarget_symlink = "\
+diff --git a/link b/link
+index 1111111..2222222 120000
+--- a/link
++++ b/link
+@@ -1 +1 @@
+-a.txt
++/etc/hosts
+";
+        assert!(patch_contains_symlink_entries(retarget_symlink));
+
+        // 2. Normal patch whose hunk body literally mentions `new file mode 120000` must NOT trip.
+        let doc_patch = "\
+diff --git a/docs.md b/docs.md
+index 1111111..2222222 100644
+--- a/docs.md
++++ b/docs.md
+@@ -1 +1,2 @@
+ header
++new file mode 120000
+";
+        assert!(!patch_contains_symlink_entries(doc_patch));
+
+        // 3. `apply_patch_file_with_options` refuses symlink patches without modifying the repo.
+        let dir = std::env::temp_dir().join(format!("entropy-git-symlink-patch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_cmd("git", &["init"], &repo, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.name", "Test"], &repo, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.email", "test@example.com"], &repo, Duration::from_secs(5)).await.unwrap();
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        commit(&repo, "Initial", true).await.unwrap();
+
+        let patch_file = dir.join("symlink.patch");
+        std::fs::write(&patch_file, new_symlink).unwrap();
+        let err = apply_patch_file_with_options(&repo, &patch_file, true)
+            .await
+            .expect_err("mode 120000 symlink patch must be rejected");
+        assert!(err.to_string().contains("mode 120000"), "{err}");
+        assert!(std::fs::symlink_metadata(repo.join("leaked")).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

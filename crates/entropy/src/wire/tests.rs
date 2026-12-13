@@ -4030,3 +4030,41 @@ fn wire_adapters_drop_duplicate_and_orphaned_tool_results() {
     assert!(!gem_str.contains("orphan output"), "{gem_str}");
     assert!(!gem_str.contains("ghost output"), "{gem_str}");
 }
+
+#[test]
+fn clamp_reply_limit_preserves_explicit_zero_gemini_thinking_budget() {
+    let mut body = json!({
+        "generationConfig": {
+            "maxOutputTokens": 4096,
+            "thinkingConfig": {
+                "thinkingBudget": 0
+            }
+        }
+    });
+    assert!(clamp_reply_limit_in_body(
+        WireProtocol::GoogleGenAi,
+        &mut body,
+        "input length and max_tokens exceed context limit: 126720 + 4096 > 128000"
+    ));
+    assert_eq!(body["generationConfig"]["maxOutputTokens"], 1024);
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0,
+        "explicit thinkingBudget: 0 (reasoning_effort=off) must not be stripped on clamp"
+    );
+
+    // By contrast, a non-zero thinkingBudget is still removed when clamped below the 512 floor.
+    let mut active_thinking = json!({
+        "generationConfig": {
+            "maxOutputTokens": 4096,
+            "thinkingConfig": {
+                "thinkingBudget": 2048
+            }
+        }
+    });
+    assert!(clamp_reply_limit_in_body(
+        WireProtocol::GoogleGenAi,
+        &mut active_thinking,
+        "input length and max_tokens exceed context limit: 126720 + 4096 > 128000"
+    ));
+    assert!(active_thinking["generationConfig"].get("thinkingConfig").is_none());
+}

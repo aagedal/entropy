@@ -531,7 +531,7 @@ impl Composer {
         }
     }
 
-    fn rewrite_history_file(&self, path: &std::path::Path) {
+    pub(super) fn rewrite_history_file(&self, path: &std::path::Path) {
         use std::io::Write as _;
         let mut payload = String::new();
         for item in &self.history {
@@ -548,11 +548,14 @@ impl Composer {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
         }
-        if let Ok(mut f) = opts.open(&tmp)
-            && f.write_all(payload.as_bytes()).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, path);
-        } else {
+        let wrote = {
+            if let Ok(mut f) = opts.open(&tmp) {
+                f.write_all(payload.as_bytes()).is_ok() && f.flush().is_ok()
+            } else {
+                false
+            }
+        };
+        if !wrote || std::fs::rename(&tmp, path).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
     }

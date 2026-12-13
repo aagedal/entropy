@@ -2200,3 +2200,119 @@ async fn acp_step_limit_error_maps_to_max_turn_requests() {
     server.await.unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn acp_refresh_mcp_updates_active_configs_and_clears_manager_on_mode_and_sandbox_changes() {
+    use std::collections::BTreeMap;
+
+    let root = std::env::temp_dir().join(format!("entropy-acp-mcp-refresh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut cfg_mcp = BTreeMap::new();
+    cfg_mcp.insert(
+        "local_stdio".into(),
+        entropy::McpServerConfig {
+            command: "echo".into(),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    cfg_mcp.insert(
+        "remote_http".into(),
+        entropy::McpServerConfig {
+            url: Some("https://mcp.example.com/mcp".into()),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let entropy_cfg = EntropyConfig {
+        mcp: cfg_mcp,
+        ..Default::default()
+    };
+
+    let store = ChatStore::at(root.join("chats"));
+    let project_id = project_id_for_path(&root);
+    let chat = Chat::new(&project_id);
+    let (_closed_tx, closed_rx) = watch::channel(false);
+    let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
+
+    let acp_cfg = AcpConfig {
+        workspace_root: root.clone(),
+        store,
+        connection: Connection {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            model: "mock-model".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Off,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            first_step_effort: None,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        config: entropy_cfg,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: true,
+        max_steps: 2,
+        workspace_trusted: true,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
+    };
+
+    // Starting in Plan mode preserves candidates while keeping active MCP configs empty.
+    let mut sess = build_acp_session(
+        chat,
+        root.clone(),
+        project_id,
+        "test".into(),
+        &json!({ "mcpServers": [] }),
+        &acp_cfg,
+        AcpClientCapabilities::default(),
+        closed_rx,
+        None,
+        &internal_tx,
+    );
+    assert_eq!(sess.mcp_candidates.len(), 2);
+    assert!(sess.mcp_active_configs.is_empty());
+
+    // Switching to Build with `sandbox = workspace-net` activates only the HTTP server and bumps seq.
+    let seq0 = sess.mcp_seq;
+    assert!(apply_session_mode(&mut sess, "build"));
+    sess.sandbox = SandboxMode::WorkspaceNet;
+    refresh_acp_mcp(&mut sess, &internal_tx);
+    assert!(sess.mcp_seq > seq0);
+    assert_eq!(
+        sess.mcp_active_configs.keys().cloned().collect::<Vec<_>>(),
+        vec!["remote_http".to_string()]
+    );
+
+    // Switching to offline `workspace` sandbox clears active configs, drops manager, and bumps seq.
+    let seq1 = sess.mcp_seq;
+    sess.mcp_manager = Some(Arc::new(
+        McpManager::connect_all(&BTreeMap::new(), &root).await,
+    ));
+    sess.sandbox = SandboxMode::Workspace;
+    refresh_acp_mcp(&mut sess, &internal_tx);
+    assert!(sess.mcp_seq > seq1);
+    assert!(sess.mcp_active_configs.is_empty());
+    assert!(sess.mcp_manager.is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

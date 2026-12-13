@@ -1897,6 +1897,112 @@ where
     Ok(output)
 }
 
+/// Splits an `$VISUAL` / `$EDITOR` command string into `(program, args)`.
+///
+/// If the trimmed string directly matches an existing file path (e.g. an unquoted path with spaces
+/// such as `C:\Program Files\Notepad++\notepad++.exe`), it is executed directly without splitting.
+/// Otherwise, tokens are split respecting single and double quotes (with POSIX backslash escaping
+/// on Unix and preserving Windows path backslashes outside `\"`).
+fn resolve_editor_command(editor: &str) -> (String, Vec<String>) {
+    let default_editor = if cfg!(windows) { "notepad" } else { "vi" };
+    let trimmed = editor.trim();
+    if trimmed.is_empty() {
+        return (default_editor.into(), Vec::new());
+    }
+    if std::path::Path::new(trimmed).is_file() {
+        return (trimmed.to_string(), Vec::new());
+    }
+    let mut parts = split_editor_args(trimmed, cfg!(windows));
+    if parts.is_empty() {
+        return (default_editor.into(), Vec::new());
+    }
+    let program = parts.remove(0);
+    (program, parts)
+}
+
+fn split_editor_args(input: &str, windows: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if windows {
+                        if next == '"' {
+                            chars.next();
+                            cur.push('"');
+                        } else {
+                            cur.push('\\');
+                        }
+                    } else if matches!(next, '"' | '\\' | '$' | '`') {
+                        chars.next();
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push('\\');
+                }
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            if has_token {
+                out.push(std::mem::take(&mut cur));
+                has_token = false;
+            }
+        } else if ch == '\'' {
+            in_single = true;
+            has_token = true;
+        } else if ch == '"' {
+            in_double = true;
+            has_token = true;
+        } else if ch == '\\' {
+            has_token = true;
+            if let Some(&next) = chars.peek() {
+                if windows {
+                    if next == '"' {
+                        chars.next();
+                        cur.push('"');
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    chars.next();
+                    cur.push(next);
+                }
+            } else {
+                cur.push('\\');
+            }
+        } else {
+            cur.push(ch);
+            has_token = true;
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
 /// Resolves `$VISUAL` / `$EDITOR`, suspends the TUI, runs the editor on `path`, and restores the TUI.
 fn run_external_editor_on_path(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -1919,10 +2025,9 @@ fn run_external_editor_on_path(
     let had_kbd = KBD_ENHANCED.swap(false, Ordering::SeqCst);
     let mut ops = CrosstermSuspendOps(terminal);
     let status = run_with_terminal_suspend(&mut ops, inline_mode, had_kbd, || {
-        let mut parts = editor.split_whitespace();
-        let program = parts.next().unwrap_or("vi");
-        let mut cmd = std::process::Command::new(program);
-        for arg in parts {
+        let (program, args) = resolve_editor_command(&editor);
+        let mut cmd = std::process::Command::new(&program);
+        for arg in &args {
             cmd.arg(arg);
         }
         cmd.arg(path);
@@ -2151,60 +2256,35 @@ fn try_attach_dropped_image(state: &mut AppState, pasted: &str) -> bool {
 fn spawn_clipboard_image_attach(tx: &mpsc::UnboundedSender<TuiEvent>) {
     let tx = tx.clone();
     tokio::task::spawn_blocking(move || {
-        let tmp = std::env::temp_dir().join(format!(
-            "entropy-clip-{}-{}.png",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis())
-        ));
-        let result = if !capture_clipboard_png(&tmp) {
-            let _ = std::fs::remove_file(&tmp);
-            Err("No image found in clipboard (requires `wl-paste`, `xclip`, `pngpaste`, or macOS clipboard image).".into())
-        } else {
-            let loaded = ImageAttachment::from_path(&tmp)
-                .map(|mut img| {
-                    img.name = "clipboard.png".into();
-                    img
-                })
-                .map_err(|e| format!("Clipboard image error: {e:#}"));
-            let _ = std::fs::remove_file(&tmp);
-            loaded
-        };
+        let result = capture_clipboard_image();
         let _ = tx.send(TuiEvent::ClipboardImageLoaded { result });
     });
 }
 
-fn capture_clipboard_png(dest: &std::path::Path) -> bool {
-    #[cfg(unix)]
-    use std::process::{Command, Stdio};
+fn capture_clipboard_image() -> Result<ImageAttachment, String> {
+    const NO_IMAGE_MSG: &str = "No image found in clipboard (requires `wl-paste`, `xclip`, `pngpaste`, or macOS clipboard image).";
     #[cfg(target_os = "macos")]
     {
-        if Command::new("pngpaste")
-            .arg(dest)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-            && dest.is_file()
-        {
-            return true;
-        }
-        let script = format!(
-            "try\nset img to the clipboard as «class PNGf»\nset f to open for access POSIX file \"{}\" with write permission\nwrite img to f\nclose access f\nreturn \"ok\"\non error\nreturn \"err\"\nend try",
-            dest.display()
-        );
-        if let Ok(out) = Command::new("osascript").args(["-e", &script]).output()
-            && out.status.success()
-            && String::from_utf8_lossy(&out.stdout).trim() == "ok"
-            && dest.is_file()
-        {
-            return true;
-        }
-        false
+        let tmp = create_private_clipboard_temp_file()
+            .map_err(|e| format!("Clipboard temp file error: {e}"))?;
+        let captured = capture_macos_clipboard_png(&tmp);
+        let result = if !captured {
+            Err(NO_IMAGE_MSG.into())
+        } else {
+            ImageAttachment::from_path(&tmp)
+                .map(|mut img| {
+                    img.name = "clipboard.png".into();
+                    img.path = None;
+                    img
+                })
+                .map_err(|e| format!("Clipboard image error: {e:#}"))
+        };
+        let _ = std::fs::remove_file(&tmp);
+        result
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        use std::process::{Command, Stdio};
         for (bin, args) in [
             ("wl-paste", &["--no-newline", "--type", "image/png"][..]),
             ("xclip", &["-selection", "clipboard", "-t", "image/png", "-o"][..]),
@@ -2216,18 +2296,94 @@ fn capture_clipboard_png(dest: &std::path::Path) -> bool {
                 .output()
                 && out.status.success()
                 && !out.stdout.is_empty()
-                && std::fs::write(dest, &out.stdout).is_ok()
             {
-                return true;
+                return ImageAttachment::from_bytes("clipboard.png", &out.stdout)
+                    .map_err(|e| format!("Clipboard image error: {e:#}"));
             }
         }
-        false
+        Err(NO_IMAGE_MSG.into())
     }
     #[cfg(not(unix))]
     {
-        let _ = dest;
-        false
+        Err(NO_IMAGE_MSG.into())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn create_private_clipboard_temp_file() -> io::Result<std::path::PathBuf> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher as _, Hasher as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut last_err: Option<io::Error> = None;
+    for _ in 0..16 {
+        let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(seq);
+        hasher.write_u32(std::process::id());
+        let rand_hex = format!("{:016x}", hasher.finish());
+        let path = std::env::temp_dir().join(format!(
+            "entropy-clip-{}-{seq}-{rand_hex}.png",
+            std::process::id()
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        match opts.open(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "temp file collision")))
+}
+
+#[cfg(target_os = "macos")]
+fn capture_macos_clipboard_png(dest: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+
+    if Command::new("pngpaste")
+        .arg(dest)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+        && std::fs::metadata(dest).is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        return true;
+    }
+    const SCRIPT: &str = "\
+on run argv\n\
+  set outPath to item 1 of argv\n\
+  set f to missing value\n\
+  try\n\
+    set img to the clipboard as «class PNGf»\n\
+    set f to open for access (POSIX file outPath) with write permission\n\
+    set eof f to 0\n\
+    write img to f\n\
+    close access f\n\
+    return \"ok\"\n\
+  on error\n\
+    if f is not missing value then\n\
+      try\n\
+        close access f\n\
+      end try\n\
+    end if\n\
+    return \"err\"\n\
+  end try\n\
+end run";
+    if let Ok(out) = Command::new("osascript")
+        .args(["-e", SCRIPT, "--"])
+        .arg(dest)
+        .output()
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout).trim() == "ok"
+        && std::fs::metadata(dest).is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        return true;
+    }
+    false
 }
 
 /// Copies the last non-empty assistant response to the clipboard (OSC 52 + OS clipboard tool).

@@ -129,6 +129,8 @@ pub(super) struct AcpSession {
     pub(super) capabilities: WorkspaceCapabilities,
     /// Per-session `SessionManager` isolating approvals, file tracker, and background processes.
     pub(super) sessions: Arc<SessionManager>,
+    pub(super) mcp_candidates: BTreeMap<String, McpServerConfig>,
+    pub(super) mcp_active_configs: BTreeMap<String, McpServerConfig>,
     pub(super) mcp_manager: Option<Arc<McpManager>>,
     pub(super) mcp_seq: u64,
     pub(super) lsp_manager: Option<Arc<LspManager>>,
@@ -814,6 +816,7 @@ async fn handle_client_message(
                 .await;
                 return;
             }
+            refresh_acp_mcp(sess, internal_tx);
             emit_session_update(
                 writer,
                 session_id,
@@ -882,6 +885,7 @@ async fn handle_client_message(
                             .await;
                             return;
                         }
+                        refresh_acp_mcp(sess, internal_tx);
                         emit_session_update(
                             writer,
                             session_id,
@@ -958,6 +962,7 @@ async fn handle_client_message(
                             return;
                         }
                         sess.sandbox = mode;
+                        refresh_acp_mcp(sess, internal_tx);
                     }
                     other => {
                         write_rpc_error(
@@ -1454,6 +1459,50 @@ fn stricter_sandbox_mode(a: SandboxMode, b: SandboxMode) -> SandboxMode {
     if rank(a) >= rank(b) { a } else { b }
 }
 
+fn next_acp_mcp_seq() -> u64 {
+    static ACP_MCP_SEQ: AtomicU64 = AtomicU64::new(1);
+    ACP_MCP_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(super) fn refresh_acp_mcp(
+    sess: &mut AcpSession,
+    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
+) {
+    let in_plan = sess.mode == "plan";
+    let next_allowed: BTreeMap<String, McpServerConfig> = sess
+        .mcp_candidates
+        .iter()
+        .filter(|(_, srv)| acp_mcp_server_allowed(srv, in_plan, sess.capabilities.bash, sess.sandbox))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if next_allowed == sess.mcp_active_configs {
+        return;
+    }
+    sess.mcp_seq = next_acp_mcp_seq();
+    sess.mcp_manager = None;
+    sess.mcp_active_configs = next_allowed.clone();
+    if !next_allowed.is_empty() {
+        let sid = sess.chat.id.clone();
+        let mcp_cwd = sess.cwd.clone();
+        let seq = sess.mcp_seq;
+        let tx = internal_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(mgr) = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                McpManager::connect_all(&next_allowed, &mcp_cwd),
+            )
+            .await
+            {
+                let _ = tx.send(InternalEvent::McpReady {
+                    session_id: sid,
+                    seq,
+                    manager: Arc::new(mgr),
+                });
+            }
+        });
+    }
+}
+
 fn acp_mcp_server_allowed(
     srv: &McpServerConfig,
     in_plan: bool,
@@ -1563,37 +1612,33 @@ fn build_acp_session(
         cfg.capabilities
     };
 
-    let mut mcp_configs: BTreeMap<String, McpServerConfig> = session_config
-        .mcp
-        .iter()
-        .filter(|(_, srv)| acp_mcp_server_allowed(srv, in_plan, cfg.capabilities.bash, sandbox))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let mut mcp_candidates: BTreeMap<String, McpServerConfig> = session_config.mcp.clone();
     if let Some(arr) = params.get("mcpServers").and_then(Value::as_array) {
         for (idx, item) in arr.iter().take(16).enumerate() {
             if let Some((name, srv)) = parse_acp_mcp_server(item, idx) {
-                // Never let client-supplied `mcpServers` overwrite configured servers, and
-                // enforce mode/capability/sandbox rules for both stdio and HTTP transports.
-                if mcp_configs.contains_key(&name) || session_config.mcp.contains_key(&name) {
+                // Never let client-supplied `mcpServers` overwrite configured servers.
+                if mcp_candidates.contains_key(&name) {
                     continue;
                 }
-                if !acp_mcp_server_allowed(&srv, in_plan, cfg.capabilities.bash, sandbox) {
-                    continue;
-                }
-                mcp_configs.insert(name, srv);
+                mcp_candidates.insert(name, srv);
             }
         }
     }
-    static ACP_MCP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let mcp_seq = ACP_MCP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mcp_configs: BTreeMap<String, McpServerConfig> = mcp_candidates
+        .iter()
+        .filter(|(_, srv)| acp_mcp_server_allowed(srv, in_plan, active_caps.bash, sandbox))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mcp_seq = next_acp_mcp_seq();
     if !mcp_configs.is_empty() {
         let sid = chat.id.clone();
         let mcp_cwd = cwd.clone();
         let tx = internal_tx.clone();
+        let connect_configs = mcp_configs.clone();
         tokio::spawn(async move {
             if let Ok(mgr) = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
-                McpManager::connect_all(&mcp_configs, &mcp_cwd),
+                McpManager::connect_all(&connect_configs, &mcp_cwd),
             )
             .await
             {
@@ -1633,6 +1678,8 @@ fn build_acp_session(
         base_capabilities: cfg.capabilities,
         capabilities: active_caps,
         sessions: Arc::new(SessionManager::new()),
+        mcp_candidates,
+        mcp_active_configs: mcp_configs,
         mcp_manager: None,
         mcp_seq,
         lsp_manager,

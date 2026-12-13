@@ -164,8 +164,10 @@ impl HookRunner {
             if !hook.matches(HookEvent::PreTool, Some(tool_name)) {
                 continue;
             }
-            let cmd = render_hook_command(hook, Some(tool_name), path, raw_args);
-            match self.runner.run(&cmd, hook.timeout(), cancel.clone()).await {
+            match self
+                .run_hook(hook, Some(tool_name), path, raw_args, cancel.clone())
+                .await
+            {
                 Ok(out) if out.exit_summary == "exit code 0" => {}
                 Ok(out) => {
                     let tail = hook_tail(&out.output);
@@ -298,8 +300,7 @@ impl HookRunner {
             if !hook.matches(HookEvent::Stop, None) {
                 continue;
             }
-            let cmd = render_hook_command(hook, None, None, None);
-            match self.runner.run(&cmd, hook.timeout(), cancel.clone()).await {
+            match self.run_hook(hook, None, None, None, cancel.clone()).await {
                 Ok(out) if out.exit_summary == "exit code 0" => {}
                 Ok(out) => {
                     if *cancel.borrow() {
@@ -347,6 +348,41 @@ impl HookRunner {
         notes
     }
 
+    async fn run_hook(
+        &self,
+        hook: &HookConfig,
+        tool_name: Option<&str>,
+        path: Option<&str>,
+        raw_args: Option<&str>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<crate::tools::CommandOutput, String> {
+        #[cfg(unix)]
+        {
+            let cmd = render_hook_command(hook, tool_name, path, raw_args);
+            self.runner.run(&cmd, hook.timeout(), cancel).await
+        }
+        #[cfg(not(unix))]
+        {
+            let tool = tool_name.unwrap_or("");
+            let path_str = path.unwrap_or("");
+            let args_owned = truncate_hook_args(raw_args);
+            let body = interpolate_hook_template(&hook.command, tool, path_str, &args_owned);
+            match self.runner.build_command(&body) {
+                Ok(mut cmd) => {
+                    cmd.env("ENTROPY_HOOK_EVENT", hook.event.label());
+                    cmd.env("ENTROPY_TOOL_NAME", tool);
+                    cmd.env("ENTROPY_TOOL_PATH", path_str);
+                    cmd.env("ENTROPY_TOOL_ARGS", &args_owned);
+                    crate::tools::run_process(cmd, hook.timeout(), cancel).await
+                }
+                Err(_) => {
+                    let rendered = render_hook_command(hook, tool_name, path, raw_args);
+                    self.runner.run(&rendered, hook.timeout(), cancel).await
+                }
+            }
+        }
+    }
+
     async fn exec_diagnostic_hook(
         &self,
         hook: &HookConfig,
@@ -355,8 +391,7 @@ impl HookRunner {
         raw_args: Option<&str>,
         cancel: watch::Receiver<bool>,
     ) -> Option<String> {
-        let cmd = render_hook_command(hook, tool_name, path, raw_args);
-        match self.runner.run(&cmd, hook.timeout(), cancel).await {
+        match self.run_hook(hook, tool_name, path, raw_args, cancel).await {
             Ok(out) if out.exit_summary == "exit code 0" => None,
             Ok(out) => {
                 let tail = hook_tail(&out.output);
@@ -485,16 +520,9 @@ pub fn resolve_post_edit_check_with_trust(
     Some(raw.to_string())
 }
 
-fn render_hook_command(
-    hook: &HookConfig,
-    tool_name: Option<&str>,
-    path: Option<&str>,
-    raw_args: Option<&str>,
-) -> String {
+fn truncate_hook_args(raw_args: Option<&str>) -> String {
     const MAX_HOOK_ARGS_BYTES: usize = 8 * 1024;
-    let tool = tool_name.unwrap_or("");
-    let path_str = path.unwrap_or("");
-    let args_owned: String = raw_args
+    raw_args
         .map(|s| {
             if s.len() <= MAX_HOOK_ARGS_BYTES {
                 s.to_string()
@@ -506,7 +534,18 @@ fn render_hook_command(
                 s[..end].to_string()
             }
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn render_hook_command(
+    hook: &HookConfig,
+    tool_name: Option<&str>,
+    path: Option<&str>,
+    raw_args: Option<&str>,
+) -> String {
+    let tool = tool_name.unwrap_or("");
+    let path_str = path.unwrap_or("");
+    let args_owned = truncate_hook_args(raw_args);
     let body = interpolate_hook_template(&hook.command, tool, path_str, &args_owned);
     #[cfg(unix)]
     {

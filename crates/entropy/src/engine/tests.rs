@@ -3366,3 +3366,87 @@ async fn run_turn_recovers_from_repetition_abort_inside_inline_think() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sse_usage_handles_zero_total_tokens_and_empty_usage_timings_fallback() {
+    // 1. Non-zero prompt/completion tokens must not be dropped when a gateway emits `total_tokens: 0`.
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let zero_total = br#"data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":300,"total_tokens":0}}"#;
+    consume_sse_event(zero_total, &mut reply, &mut calls).unwrap();
+    let u = reply.usage.expect("usage should be preserved when total_tokens is 0");
+    assert_eq!(u.prompt_tokens, 1200);
+    assert_eq!(u.completion_tokens, 300);
+    assert_eq!(u.total_tokens, 1500);
+
+    // 2. Empty/zero `usage` alongside `timings` must fall back to `timings`.
+    let mut timings_reply = StreamReply::default();
+    let empty_usage_with_timings =
+        br#"data: {"choices":[],"usage":{},"timings":{"cache_n":800,"prompt_n":200,"predicted_n":50}}"#;
+    consume_sse_event(empty_usage_with_timings, &mut timings_reply, &mut calls).unwrap();
+    let tu = timings_reply
+        .usage
+        .expect("timings fallback should populate usage when usage object is empty");
+    assert_eq!(tu.prompt_tokens, 1000);
+    assert_eq!(tu.completion_tokens, 50);
+    assert_eq!(tu.total_tokens, 1050);
+    assert_eq!(tu.cached_tokens, 800);
+}
+
+#[test]
+fn replay_policy_for_tool_call_fails_closed_on_malformed_subagent_args() {
+    let dir = std::env::temp_dir().join(format!("entropy-replay-subagent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let sub = Arc::new(SlowSubagent {
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        peak: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let cfg = TurnConfig::new(
+        ChatStore::at(dir.join("chats")),
+        ModelEndpoint::new("http://127.0.0.1:1/v1/chat/completions", "", "test", 32_768),
+        "sys",
+        ws,
+    )
+    .with_subagents(sub);
+
+    for bad_args in [
+        "",
+        "not json",
+        "[]",
+        r#"{"prompt":"edit","mode":"workt"#,
+        r#"{"prompt":"edit","mode":123}"#,
+        r#"{"prompt":"edit","apply_patch":true}"#,
+        r#"{"prompt":"edit","mode":"worktree"}"#,
+    ] {
+        let call = ToolCall {
+            id: "s1".into(),
+            name: "subagent".into(),
+            arguments: bad_args.into(),
+        };
+        assert_eq!(
+            turn::replay_policy_for_tool_call(&call, &cfg),
+            crate::tools::ReplayPolicy::Unsafe,
+            "expected Unsafe for subagent args: {bad_args}"
+        );
+    }
+
+    let ok_ro = ToolCall {
+        id: "s2".into(),
+        name: "subagent".into(),
+        arguments: r#"{"prompt":"inspect","mode":"read_only"}"#.into(),
+    };
+    assert_eq!(
+        turn::replay_policy_for_tool_call(&ok_ro, &cfg),
+        crate::tools::ReplayPolicy::Safe
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

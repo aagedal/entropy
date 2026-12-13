@@ -725,7 +725,15 @@ pub async fn run_turn(
                         cfg.store.save(chat)?;
                     }
                     // Drain any steering message that arrived while waiting on background compaction.
-                    let _ = drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
+                    if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
+                        truncation_recovered = false;
+                        repetition_recovered = false;
+                        intent_nudges = 0;
+                        malformed_tool_nudges = 0;
+                        stop_hook_retries = 0;
+                        is_first_request_of_prompt = true;
+                        doom_guard.reset_nudges();
+                    }
                     active = context::active_messages_for_wire(chat, wire);
                     let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
                         &system,
@@ -810,7 +818,15 @@ pub async fn run_turn(
                 }
                 // Drain any steering message that arrived during synchronous Stage 2 compaction so
                 // the very next inference call reflects the user's updated direction immediately.
-                let _ = drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)?;
+                if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
+                    truncation_recovered = false;
+                    repetition_recovered = false;
+                    intent_nudges = 0;
+                    malformed_tool_nudges = 0;
+                    stop_hook_retries = 0;
+                    is_first_request_of_prompt = true;
+                    doom_guard.reset_nudges();
+                }
                 active = context::active_messages_for_wire(chat, wire);
                 let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
                     &system,
@@ -1041,13 +1057,22 @@ pub async fn run_turn(
                                     let _ = cfg.store.save(chat);
                                 }
                                 // Drain any steering message that arrived during overflow compaction.
-                                let _ = drain_messages(
+                                if drain_messages(
                                     sessions,
                                     sink.as_ref(),
                                     &cfg.store,
                                     chat,
                                     &mut steer_rx,
-                                )?;
+                                )? > 0
+                                {
+                                    truncation_recovered = false;
+                                    repetition_recovered = false;
+                                    intent_nudges = 0;
+                                    malformed_tool_nudges = 0;
+                                    stop_hook_retries = 0;
+                                    is_first_request_of_prompt = true;
+                                    doom_guard.reset_nudges();
+                                }
                                 active = context::active_messages_for_wire(chat, wire);
                                 // Re-apply any retained prune stubs (and allow one emergency prune pass
                                 // on the compacted tail if it still overflows).
@@ -2465,16 +2490,9 @@ fn build_cut_thought_recovery_prompt(reasoning: &str) -> String {
     format!("[Previous reasoning ended here before reaching a final answer]\n{excerpt}\n\n{CONTINUE_CUT_THOUGHT}")
 }
 
-fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolicy {
+pub(super) fn replay_policy_for_tool_call(call: &ToolCall, cfg: &TurnConfig) -> ReplayPolicy {
     if call.name == "subagent" && cfg.subagents.is_some() {
-        if extract_subagent_apply_patch_path(&call.arguments).is_some() {
-            return ReplayPolicy::Unsafe;
-        }
-        return if SubagentMode::from_args(&call.arguments).is_readonly() {
-            ReplayPolicy::Safe
-        } else {
-            ReplayPolicy::Unsafe
-        };
+        return crate::tools::replay_policy_for_args(&call.name, &call.arguments);
     }
     if call.name == "lsp" && crate::lsp::is_lsp_mutating_args(&call.arguments) {
         return ReplayPolicy::Unsafe;
@@ -2664,6 +2682,11 @@ async fn apply_subagent_worktree_patch(
         Ok(s) => s,
         Err(e) => return format!("Error: couldn't read patch `{raw_patch}`: {e}"),
     };
+    if crate::git::patch_contains_symlink_entries(&patch_text) {
+        return format!(
+            "Error: refusing to apply worktree patch `{raw_patch}` because it creates or modifies symlink entries (mode 120000); use `bash` if a symlink change is intended."
+        );
+    }
     let raw_touched = crate::subagent::extract_patch_touched_files(&patch_text);
     // Diff paths from `EphemeralWorktree::collect_changes` are relative to the Git repo toplevel.
     // Convert them to workspace-relative paths when Entropy is opened in a repo subdirectory so

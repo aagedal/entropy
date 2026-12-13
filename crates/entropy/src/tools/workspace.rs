@@ -1849,9 +1849,14 @@ impl Workspace {
         .map_err(|e| format!("lsp read task failed: {e}"))??;
 
         // If a host editor serves unsaved buffers via `HostFileSystem`, prefer its text for position resolution.
+        // Propagate host read errors (e.g. cancellation or failed dirty-buffer fetch) instead of
+        // silently falling back to potentially stale disk contents.
         let text_opt = if needs_text {
             if let Some(host_fs) = &self.host_fs
-                && let Ok(Some(host_text)) = host_fs.read_text_file(&path).await
+                && let Some(host_text) = host_fs
+                    .read_text_file(&path)
+                    .await
+                    .map_err(|e| format!("{shown}: {e}"))?
             {
                 Some(host_text)
             } else {
@@ -2045,7 +2050,7 @@ impl Workspace {
 
     /// Validates, checkpoints, and applies an [`crate::lsp::LspWorkspaceEdit`] across one or more
     /// writable workspace files atomically in memory before writing to disk.
-    async fn apply_lsp_workspace_edit(
+    pub(super) async fn apply_lsp_workspace_edit(
         &self,
         label: &str,
         ws_edit: &crate::lsp::LspWorkspaceEdit,
@@ -2095,7 +2100,10 @@ impl Workspace {
                 existing_idx
             } else {
                 let before = if let Some(host_fs) = &self.host_fs
-                    && let Ok(Some(host_text)) = host_fs.read_text_file(&path).await
+                    && let Some(host_text) = host_fs
+                        .read_text_file(&path)
+                        .await
+                        .map_err(|e| format!("{shown}: {e}"))?
                 {
                     host_text
                 } else {
@@ -2135,6 +2143,9 @@ impl Workspace {
             .collect();
         if changed.is_empty() {
             return Ok(format!("{label} (no changes)."));
+        }
+        if *cancel.borrow() {
+            return Err("LSP workspace edit cancelled.".into());
         }
 
         // Phase 2: checkpoint every touched file before writing, write via HostFileSystem or

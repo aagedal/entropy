@@ -2884,6 +2884,7 @@ pub(crate) fn clamp_reply_limit_in_body(
                         .get_mut("thinkingConfig")
                         .and_then(Value::as_object_mut)
                         && let Some(budget) = tcfg.get("thinkingBudget").and_then(Value::as_u64)
+                        && budget > 0
                     {
                         let headroom =
                             u64::from(answer_headroom_tokens(next.min(u32::MAX as u64) as u32));
