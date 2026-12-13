@@ -1141,3 +1141,54 @@ fn terminal_suspend_recovers_on_partial_suspend_and_restore_failures() {
         ]
     );
 }
+
+#[test]
+fn resolve_and_split_editor_command_handles_quotes_spaces_and_windows_paths() {
+    // 1. Unix: quoted path with spaces + flags.
+    assert_eq!(
+        split_editor_args(
+            r#""/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" --wait"#,
+            false,
+        ),
+        vec![
+            "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code",
+            "--wait",
+        ]
+    );
+    // 2. Unix: single-quoted argument containing spaces and backslash-escaped path spaces.
+    assert_eq!(
+        split_editor_args(
+            r#"/Applications/My\ Editor/bin/ed --dir '/tmp/my dir' --flag"#,
+            false,
+        ),
+        vec!["/Applications/My Editor/bin/ed", "--dir", "/tmp/my dir", "--flag"]
+    );
+    // 3. Windows: quoted path preserves backslashes while stripping surrounding quotes.
+    assert_eq!(
+        split_editor_args(
+            r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst -nosession"#,
+            true,
+        ),
+        vec![
+            r"C:\Program Files\Notepad++\notepad++.exe",
+            "-multiInst",
+            "-nosession",
+        ]
+    );
+    // 4. Windows: unquoted path without spaces keeps backslashes intact.
+    assert_eq!(
+        split_editor_args(r#"C:\Tools\nvim\bin\nvim.exe -u NONE"#, true),
+        vec![r"C:\Tools\nvim\bin\nvim.exe", "-u", "NONE"]
+    );
+    // 5. Exact existing file path containing spaces (unquoted) resolves as a single program token.
+    let dir = std::env::temp_dir().join(format!("entropy-editor-space-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let spaced_dir = dir.join("My Editor App");
+    std::fs::create_dir_all(&spaced_dir).unwrap();
+    let fake_bin = spaced_dir.join("edit bin");
+    std::fs::write(&fake_bin, "").unwrap();
+    let (prog, args) = resolve_editor_command(&fake_bin.to_string_lossy());
+    assert_eq!(prog, fake_bin.to_string_lossy());
+    assert!(args.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

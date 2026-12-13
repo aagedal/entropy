@@ -1897,6 +1897,112 @@ where
     Ok(output)
 }
 
+/// Splits an `$VISUAL` / `$EDITOR` command string into `(program, args)`.
+///
+/// If the trimmed string directly matches an existing file path (e.g. an unquoted path with spaces
+/// such as `C:\Program Files\Notepad++\notepad++.exe`), it is executed directly without splitting.
+/// Otherwise, tokens are split respecting single and double quotes (with POSIX backslash escaping
+/// on Unix and preserving Windows path backslashes outside `\"`).
+fn resolve_editor_command(editor: &str) -> (String, Vec<String>) {
+    let default_editor = if cfg!(windows) { "notepad" } else { "vi" };
+    let trimmed = editor.trim();
+    if trimmed.is_empty() {
+        return (default_editor.into(), Vec::new());
+    }
+    if std::path::Path::new(trimmed).is_file() {
+        return (trimmed.to_string(), Vec::new());
+    }
+    let mut parts = split_editor_args(trimmed, cfg!(windows));
+    if parts.is_empty() {
+        return (default_editor.into(), Vec::new());
+    }
+    let program = parts.remove(0);
+    (program, parts)
+}
+
+fn split_editor_args(input: &str, windows: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if windows {
+                        if next == '"' {
+                            chars.next();
+                            cur.push('"');
+                        } else {
+                            cur.push('\\');
+                        }
+                    } else if matches!(next, '"' | '\\' | '$' | '`') {
+                        chars.next();
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push('\\');
+                }
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            if has_token {
+                out.push(std::mem::take(&mut cur));
+                has_token = false;
+            }
+        } else if ch == '\'' {
+            in_single = true;
+            has_token = true;
+        } else if ch == '"' {
+            in_double = true;
+            has_token = true;
+        } else if ch == '\\' {
+            has_token = true;
+            if let Some(&next) = chars.peek() {
+                if windows {
+                    if next == '"' {
+                        chars.next();
+                        cur.push('"');
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    chars.next();
+                    cur.push(next);
+                }
+            } else {
+                cur.push('\\');
+            }
+        } else {
+            cur.push(ch);
+            has_token = true;
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
 /// Resolves `$VISUAL` / `$EDITOR`, suspends the TUI, runs the editor on `path`, and restores the TUI.
 fn run_external_editor_on_path(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -1919,10 +2025,9 @@ fn run_external_editor_on_path(
     let had_kbd = KBD_ENHANCED.swap(false, Ordering::SeqCst);
     let mut ops = CrosstermSuspendOps(terminal);
     let status = run_with_terminal_suspend(&mut ops, inline_mode, had_kbd, || {
-        let mut parts = editor.split_whitespace();
-        let program = parts.next().unwrap_or("vi");
-        let mut cmd = std::process::Command::new(program);
-        for arg in parts {
+        let (program, args) = resolve_editor_command(&editor);
+        let mut cmd = std::process::Command::new(&program);
+        for arg in &args {
             cmd.arg(arg);
         }
         cmd.arg(path);
