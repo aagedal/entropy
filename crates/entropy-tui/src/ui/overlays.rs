@@ -955,15 +955,19 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
     frame.render_widget(block, popup);
 
     let subagents_desc = format!("Inspect, cycle ({ALT_ARROWS_COMPACT}), cancel, or review/apply worktree patches");
+    let provider_keys = format!("{ALT_P_LABEL} / F2");
+    let model_keys = format!("{ALT_M_LABEL} / F3");
+    let raw_keys = format!("{ALT_R_LABEL} / F4");
     let sections: &[(&str, &[(&str, &str)])] = &[
         (
             "Frequent & Modes",
             &[
                 ("Shift+Tab", "Toggle Plan (read-only) ↔ Build mode"),
-                (ALT_P_LABEL, "Switch local server, cloud API provider, or profile"),
-                (ALT_M_LABEL, "Filter & switch active model"),
+                (provider_keys.as_str(), "Switch local server, cloud API provider, or profile"),
+                (model_keys.as_str(), "Filter & switch active model"),
                 ("Ctrl+S", "Open hierarchical sessions tree"),
                 ("? / F1", "Open this keyboard shortcuts viewer (when input empty / anytime)"),
+                ("Remote Mac Opt", "Set `macos_option_shortcuts = true` in config.toml (or use F2–F4)"),
                 ("Ctrl+Q", "Quit Entropy (or double-tap Ctrl+C)"),
             ],
         ),
@@ -987,7 +991,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
                 ("Ctrl+T", "Collapse / expand model reasoning blocks"),
                 ("Ctrl+E", "Toggle compact vs. full tool output (when composer empty; else line end)"),
                 ("Ctrl+O", "Copy last assistant response to clipboard (OSC 52 + OS)"),
-                (ALT_R_LABEL, "Toggle borderless raw native scrollback for text selection"),
+                (raw_keys.as_str(), "Toggle borderless raw native scrollback for text selection"),
                 ("PgUp / PgDn", "Scroll transcript (also Shift+↑/↓, Ctrl+U/D, mouse wheel, Home/End)"),
             ],
         ),

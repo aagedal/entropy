@@ -50,7 +50,7 @@ use crate::connect::{Connection, ConnectionSpec, resolve_connection_spec};
 use crate::headless::run_headless;
 use crate::input::{
     AltShortcut, LoopEffect, handle_key_event, handle_overlay_mouse_scroll, handle_overlay_paste,
-    match_alt_shortcut,
+    match_alt_shortcut_with,
 };
 use crate::state::{
     AppState, CliConfigOverrides, PendingWorkspaceTrust, QueuedPrompt, TuiEvent, TuiEventSink,
@@ -1624,17 +1624,21 @@ fn enter_raw_scrollback_view(
     }
     writeln!(
         out,
-        "--- Press Enter, Esc, q, or {} to return to Entropy ---",
+        "--- Press Enter, Esc, q, {}, or F4 to return to Entropy ---",
         ui::ALT_R_LABEL
     )?;
     out.flush()?;
 
+    let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
     enable_raw_mode()?;
     loop {
         match crossterm::event::read() {
             Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                 let exit = matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
-                    || matches!(match_alt_shortcut(key), Some(AltShortcut::RawScrollback))
+                    || matches!(
+                        match_alt_shortcut_with(key, macos_opt_chars),
+                        Some(AltShortcut::RawScrollback)
+                    )
                     || (key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c'));
                 if exit {

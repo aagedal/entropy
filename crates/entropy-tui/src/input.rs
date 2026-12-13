@@ -43,10 +43,29 @@ pub(crate) enum AltShortcut {
     FollowUpEnter,
 }
 
+#[cfg(test)]
 pub(crate) fn match_alt_shortcut(key: KeyEvent) -> Option<AltShortcut> {
+    match_alt_shortcut_with(key, cfg!(target_os = "macos"))
+}
+
+pub(crate) fn match_alt_shortcut_with(
+    key: KeyEvent,
+    macos_option_chars: bool,
+) -> Option<AltShortcut> {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return None;
     }
+
+    // Non-Alt function-key fallbacks that never collide with Unicode symbols or remote Mac Option keys.
+    if !key.modifiers.contains(KeyModifiers::ALT) {
+        match key.code {
+            KeyCode::F(2) => return Some(AltShortcut::Provider),
+            KeyCode::F(3) => return Some(AltShortcut::Model),
+            KeyCode::F(4) => return Some(AltShortcut::RawScrollback),
+            _ => {}
+        }
+    }
+
     if key.modifiers.contains(KeyModifiers::ALT) {
         match key.code {
             KeyCode::Char('p' | 'P') => return Some(AltShortcut::Provider),
@@ -62,14 +81,20 @@ pub(crate) fn match_alt_shortcut(key: KeyEvent) -> Option<AltShortcut> {
     }
 
     // Default macOS terminals (without "Use Option as Meta") translate Opt+P -> `π`,
-    // Opt+M -> `µ` (US/most layouts), and Opt+R -> `®` with no ALT modifier flag.
+    // Opt+M -> `µ`, Opt+R -> `®`, Opt+B -> `∫`, Opt+F -> `ƒ`, and Opt+D -> `∂` with no ALT flag.
+    // Enabled by default on macOS and opt-in (`macos_option_shortcuts = true`) elsewhere so
+    // Linux/Windows users can still type `µ`/`®` via AltGr unless they opt in for Mac remote sessions.
     // Note: do NOT match `’` (curly apostrophe), as users legitimately type/paste it in prose.
-    #[cfg(target_os = "macos")]
-    match key.code {
-        KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
-        KeyCode::Char('µ' | 'μ') => return Some(AltShortcut::Model),
-        KeyCode::Char('®') => return Some(AltShortcut::RawScrollback),
-        _ => {}
+    if macos_option_chars {
+        match key.code {
+            KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
+            KeyCode::Char('µ' | 'μ') => return Some(AltShortcut::Model),
+            KeyCode::Char('®') => return Some(AltShortcut::RawScrollback),
+            KeyCode::Char('∫') => return Some(AltShortcut::WordLeft),
+            KeyCode::Char('ƒ') => return Some(AltShortcut::WordRight),
+            KeyCode::Char('∂') => return Some(AltShortcut::DeleteWordForward),
+            _ => {}
+        }
     }
 
     None
@@ -304,8 +329,9 @@ pub(crate) fn handle_key_event(
         return LoopEffect::None;
     }
 
-    // Alt / macOS Option shortcuts when composer is focused.
-    if let Some(shortcut) = match_alt_shortcut(key) {
+    // Alt / macOS Option / F2-F4 shortcuts when composer is focused.
+    let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
+    if let Some(shortcut) = match_alt_shortcut_with(key, macos_opt_chars) {
         match shortcut {
             AltShortcut::RawScrollback => return LoopEffect::RawScrollback,
             AltShortcut::Provider => {
@@ -948,8 +974,11 @@ fn handle_overlay_key(
                     .map_or(0, |s| s.steps.len());
 
                 // `Alt+←` / `Alt+→` (macOS `Opt+←` / `Opt+→`, or `[` / `]`) cycles between sibling sub-agents.
-                if matches!(match_alt_shortcut(key), Some(AltShortcut::WordLeft))
-                    || key.code == KeyCode::Char('[')
+                let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
+                if matches!(
+                    match_alt_shortcut_with(key, macos_opt_chars),
+                    Some(AltShortcut::WordLeft)
+                ) || key.code == KeyCode::Char('[')
                 {
                     if total > 1 {
                         view.index = if idx == 0 { total - 1 } else { idx - 1 };
@@ -957,8 +986,10 @@ fn handle_overlay_key(
                         view.focused_step = 0;
                         view.expanded_steps.clear();
                     }
-                } else if matches!(match_alt_shortcut(key), Some(AltShortcut::WordRight))
-                    || key.code == KeyCode::Char(']')
+                } else if matches!(
+                    match_alt_shortcut_with(key, macos_opt_chars),
+                    Some(AltShortcut::WordRight)
+                ) || key.code == KeyCode::Char(']')
                 {
                     if total > 1 {
                         view.index = (idx + 1) % total;
@@ -1541,7 +1572,7 @@ fn handle_overlay_key(
             }
         }
         Overlay::Models { items, filter, selected, loading, error } => {
-            match match_alt_shortcut(key) {
+            match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
                 Some(AltShortcut::Provider) => {
                     state.open_providers_overlay();
                     return;
@@ -1608,7 +1639,7 @@ fn handle_overlay_key(
             }
         }
         Overlay::Providers { items, filter, selected } => {
-            match match_alt_shortcut(key) {
+            match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
                 Some(AltShortcut::Model) => {
                     let action = state.open_models_overlay();
                     let _ = dispatch_action(state, action, tx);

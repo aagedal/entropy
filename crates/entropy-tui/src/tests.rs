@@ -153,25 +153,82 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
         None
     );
 
-    #[cfg(target_os = "macos")]
-    {
+    // Non-Alt function-key fallbacks work on every OS regardless of `macos_option_shortcuts`.
+    for opt in [false, true] {
         assert_eq!(
-            match_alt_shortcut(KeyEvent::new(KeyCode::Char('π'), KeyModifiers::NONE)),
+            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE), opt),
             Some(AltShortcut::Provider)
         );
         assert_eq!(
-            match_alt_shortcut(KeyEvent::new(KeyCode::Char('µ'), KeyModifiers::NONE)),
+            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE), opt),
             Some(AltShortcut::Model)
         );
         assert_eq!(
-            match_alt_shortcut(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::NONE)),
-            None
-        );
-        assert_eq!(
-            match_alt_shortcut(KeyEvent::new(KeyCode::Char('®'), KeyModifiers::NONE)),
+            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE), opt),
             Some(AltShortcut::RawScrollback)
         );
+        assert_eq!(
+            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(2), KeyModifiers::CONTROL), opt),
+            None
+        );
     }
+
+    // Opt-in macOS Option-composed characters: off leaves symbols free to type; on maps shortcuts.
+    for ch in ['π', '∏', 'µ', 'μ', '®', '∫', 'ƒ', '∂'] {
+        assert_eq!(
+            match_alt_shortcut_with(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), false),
+            None,
+            "{ch} must stay typeable when macos_option_shortcuts is false"
+        );
+    }
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('π'), KeyModifiers::NONE), true),
+        Some(AltShortcut::Provider)
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('µ'), KeyModifiers::NONE), true),
+        Some(AltShortcut::Model)
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('®'), KeyModifiers::NONE), true),
+        Some(AltShortcut::RawScrollback)
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('∫'), KeyModifiers::NONE), true),
+        Some(AltShortcut::WordLeft)
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('ƒ'), KeyModifiers::NONE), true),
+        Some(AltShortcut::WordRight)
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('∂'), KeyModifiers::NONE), true),
+        Some(AltShortcut::DeleteWordForward)
+    );
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::NONE), true),
+        None
+    );
+
+    // Config helper defaults to OS behavior and respects explicit overrides + safe project split.
+    let default_cfg = EntropyConfig::default();
+    assert_eq!(
+        default_cfg.macos_option_shortcuts_enabled(),
+        cfg!(target_os = "macos")
+    );
+    let enabled_cfg = EntropyConfig {
+        macos_option_shortcuts: Some(true),
+        ..Default::default()
+    };
+    assert!(enabled_cfg.macos_option_shortcuts_enabled());
+    let split = enabled_cfg.split_safe_and_sensitive();
+    assert!(!split.has_sensitive());
+    assert_eq!(split.safe.macos_option_shortcuts, Some(true));
+    let disabled_cfg = EntropyConfig {
+        macos_option_shortcuts: Some(false),
+        ..Default::default()
+    };
+    assert!(!disabled_cfg.macos_option_shortcuts_enabled());
 }
 
 #[tokio::test]

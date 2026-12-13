@@ -113,6 +113,9 @@ impl AppState {
         if self.config.theme.is_some() {
             to_save.theme = self.config.theme.clone();
         }
+        if self.config.macos_option_shortcuts.is_some() {
+            to_save.macos_option_shortcuts = self.config.macos_option_shortcuts;
+        }
         to_save.post_edit_check = self.post_edit_check.clone();
         to_save.web_fetch = self.config.web_fetch;
         to_save.web_search = self.config.web_search.clone();

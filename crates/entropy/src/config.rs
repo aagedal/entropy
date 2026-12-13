@@ -794,6 +794,12 @@ pub struct EntropyConfig {
     /// Persisted TUI theme preset (`dark` | `tokyo` | `catppuccin` | `gruvbox` | `synthwave` | `light` | `ansi` | `mono`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Map macOS Option-composed characters (`π`, `µ`, `®`, `∫`, `ƒ`, `∂`) to Alt shortcuts.
+    /// Defaults to `true` on macOS and `false` elsewhere; set `true` on Linux/Windows when driving
+    /// Entropy remotely from a Mac terminal without Option-as-Meta, or `false` on macOS to type
+    /// those symbols directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_option_shortcuts: Option<bool>,
     /// Optional shell command run after `edit`/`write` to append diagnostics on non-zero exit
     /// (e.g. `"cargo check --message-format=short"` or `"tsc --noEmit"`). Supports `{{path}}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1272,6 +1278,7 @@ impl EntropyConfig {
         safe.show_thinking = self.show_thinking;
         safe.expand_tools = self.expand_tools;
         safe.theme = self.theme.clone();
+        safe.macos_option_shortcuts = self.macos_option_shortcuts;
         safe.compaction = self.compaction.clone();
         if let Some(secs) = self.stream_idle_timeout_secs {
             if (30..=600).contains(&secs) {
@@ -1994,6 +2001,9 @@ impl EntropyConfig {
         if other.theme.is_some() {
             self.theme = other.theme;
         }
+        if other.macos_option_shortcuts.is_some() {
+            self.macos_option_shortcuts = other.macos_option_shortcuts;
+        }
         if other_post_edit_check.is_some() {
             self.post_edit_check = other_post_edit_check;
         }
@@ -2144,6 +2154,13 @@ impl EntropyConfig {
 
     pub fn sandbox_mode(&self) -> Option<SandboxMode> {
         self.sandbox.as_deref().and_then(SandboxMode::parse)
+    }
+
+    /// Returns whether macOS Option-composed characters (`π`, `µ`, `®`, `∫`, `ƒ`, `∂`) should
+    /// trigger Alt shortcuts (`true` by default on macOS, opt-in `false` by default elsewhere).
+    pub fn macos_option_shortcuts_enabled(&self) -> bool {
+        self.macos_option_shortcuts
+            .unwrap_or(cfg!(target_os = "macos"))
     }
 
     /// Resolves a dedicated [`ModelEndpoint`] for read-only sub-agents from `[subagent]`,
