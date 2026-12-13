@@ -1054,6 +1054,7 @@ impl Workspace {
             let resolved: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
                 raw_paths
                     .iter()
+                    .filter(|raw| !raw.trim().is_empty())
                     .filter_map(|raw| resolver.resolve(raw, Access::Read).ok())
                     .collect()
             })
@@ -1070,7 +1071,7 @@ impl Workspace {
                 .unwrap_or_else(|| Arc::clone(runner));
             let shell_diag = if checker.command.contains("{{path}}") {
                 let mut diags = Vec::new();
-                for raw_path in paths {
+                for raw_path in paths.iter().filter(|p| !p.trim().is_empty()) {
                     let cmd = interpolate_shell_template(&checker.command, |key| {
                         (key == "path").then(|| raw_path.clone())
                     });

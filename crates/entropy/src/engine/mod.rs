@@ -322,16 +322,18 @@ pub(crate) fn run_tasks_tool(
             } else if let Some(title) = title_opt
                 && chat.tasks.len() < MAX_TASKS
             {
-                let next_num = chat
+                let mut candidate = chat
                     .tasks
                     .iter()
                     .filter_map(|t| t.id.parse::<usize>().ok())
                     .max()
-                    .unwrap_or(0)
-                    .saturating_add(1);
-                let mut candidate = next_num;
-                while chat.tasks.iter().any(|t| t.id == candidate.to_string()) {
-                    candidate = candidate.saturating_add(1);
+                    .and_then(|n| n.checked_add(1))
+                    .unwrap_or(1);
+                for _ in 0..=MAX_TASKS {
+                    if !chat.tasks.iter().any(|t| t.id == candidate.to_string()) {
+                        break;
+                    }
+                    candidate = candidate.checked_add(1).unwrap_or(1);
                 }
                 chat.tasks.push(crate::chat::TaskItem {
                     id: candidate.to_string(),
