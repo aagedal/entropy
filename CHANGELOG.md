@@ -2,6 +2,20 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.11.1] - 2026-12-13
+
+### Security, Approvals & Sandbox Hardening
+- **Double-encoded tool-argument unwrapping & session-key isolation**: Added a shared `parse_tool_args_object` helper across `lsp`, `mcp_call`, `subagent`, approvals, tools, engine, and context classifiers so double-encoded JSON string arguments can never bypass mutating-call classification or approval gates; isolated `subagent` `apply_patch` into its own `subagent:apply_patch` session-approval key separate from `verify`/`worktree`/`read_only`.
+- **Shell, heredoc, wrapper & worktree-patch hardening**: Inspected shell-owned and shell-piped heredoc bodies (`bash <<'EOF'`, `cat <<'EOF' | sh`) under hard-deny rules while keeping data heredocs unflagged; preserved token case in `strip_env_and_wrappers` so `chrt -P`/`-D`/`-T` and `env -P`/`-C` are parsed accurately; required approval for `bash` `cwd` values outside safe relative workspace subdirs; confined `PersistentShellRunner` persisted `cwd` to the workspace root and matched its env denylist case-insensitively (blocking lowercase `npm_config_script_shell`); rejected symlink entries (all octal `S_ISLNK` variants) in worktree patch application; rejected SSH userinfo option injection and HTTPS embedded credentials in skill Git URLs; and required workspace trust for project `[mcp.<name>] enabled = false` overrides so they apply cleanly when trusted.
+
+### Core Engine, Wire, LSP & Checkpoint Reliability
+- **Wire & recovery fixes**: Guarded recovery-step `reasoning_effort` overrides against injecting unsupported `reasoning`/`thinkingConfig` into non-reasoning OpenAI Responses and Gemini models or upgrading explicit `Off` to `Low`; preserved explicit Gemini `thinkingBudget: 0` when clamping `maxOutputTokens`; restricted `strip_inline_think_blocks` to leading thinking blocks so prose mentioning `<think>`/`<thought>` is never truncated; surfaced HTTP 200 JSON error bodies (object and Gemini array forms) in `complete_text`, `complete_cached_prefix_text`, and streaming; preserved OpenAI SSE usage when `total_tokens == 0` with `timings` fallback; and trimmed trailing slashes before Gemini query strings.
+- **Engine, sub-agent, tasks, LSP & Windows fixes**: Reset per-prompt counters when draining steers during compaction; validated sub-agent capabilities/worktrees before mutating child chats and cleared stale `meta.patch_path` on clean resumed diffs; delegated sub-agent crash-replay policy to fail-closed `replay_policy_for_args`; preserved real task IDs in `format_task_list` and accepted integer IDs in `tasks(items)`; skipped untracked/tracked symlinks and embedded git repos in bash Git checkpoints so `/undo` never fails; propagated `HostFileSystem::read_text_file` errors and cancellation in LSP queries/edits; improved Windows LSP `PATH` probing, hook env propagation, and non-Unix `write_file_contained` readonly/attribute preservation.
+
+### TUI, ACP, RPC & Benchmarking
+- **TUI `/config edit`, file-restore & editor hardening**: Synced `workspace_trust` and `pending_trust`, reverted removed `approvals`/`sandbox` keys, warned on unavailable sandbox backends, and cleared session auto-allow during `/config edit` hot-reload; gated `/undo`, `/redo`, and checkpoint-restoring `/rewind` on `capabilities.edits`; parsed quoted/space-containing `$VISUAL`/`$EDITOR` commands safely with default fallback for empty quotes; hardened composer history rewrites and clipboard PNG I/O; and handled legacy Windows console restore APIs cleanly.
+- **ACP/RPC & context-bench fixes**: Refreshed MCP servers on plan/build and sandbox transitions in ACP and RPC; honored `session/cancel` during ACP `/review` diff collection, approval updates, streaming tails, and checkpoint trimming; fixed `context-bench` proxy snapshot race (`close_and_snapshot`), skipped-row baseline comparisons, Anthropic cache/input token accounting, S4 `--exact` test matching, and long-context hidden-test verification.
+
 ## [0.11.0] - 2026-12-13
 
 ### TUI Rendering Performance, Themes & UX
