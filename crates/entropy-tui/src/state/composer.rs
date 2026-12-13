@@ -495,6 +495,14 @@ impl Composer {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        // Compact the on-disk history file once it grows well past `MAX_PERSISTED_HISTORY` so
+        // `load_persisted_history` never reads an unbounded file.
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > 64 * 1024
+        {
+            self.rewrite_history_file(&path);
+            return;
+        }
         let Ok(encoded) = serde_json::to_string(entry) else {
             return;
         };
@@ -508,6 +516,32 @@ impl Composer {
         }
         if let Ok(mut f) = opts.open(&path) {
             let _ = writeln!(f, "{encoded}");
+        }
+    }
+
+    fn rewrite_history_file(&self, path: &std::path::Path) {
+        use std::io::Write as _;
+        let mut payload = String::new();
+        for item in &self.history {
+            if let Ok(encoded) = serde_json::to_string(item) {
+                payload.push_str(&encoded);
+                payload.push('\n');
+            }
+        }
+        let tmp = path.with_extension(format!("txt.tmp.{}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&tmp)
+            && f.write_all(payload.as_bytes()).is_ok()
+        {
+            let _ = std::fs::rename(&tmp, path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -1273,13 +1307,18 @@ impl AppState {
     }
 }
 
-/// Strips inline API keys from `/connect <target> <key>` before storing in prompt history.
+/// Strips inline API keys from `/connect`, `/provider`, `/providers`, `/profile`, and `/profiles`
+/// commands before storing them in prompt history.
 fn redact_sensitive_command_for_history(submitted: &str) -> String {
     let mut parts = submitted.split_whitespace();
     let Some(cmd) = parts.next() else {
         return submitted.to_string();
     };
-    if cmd.eq_ignore_ascii_case("/connect") {
+    let lower = cmd.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "/connect" | "/provider" | "/providers" | "/profile" | "/profiles"
+    ) {
         let target = parts.next();
         let has_key = parts.next().is_some();
         if let Some(t) = target

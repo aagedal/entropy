@@ -505,6 +505,7 @@ async fn verify_subagent_runs_bash_and_blocks_dangerous_commands() {
         sandbox_writable_paths: Vec::new(),
         allow_worktree: false,
         rules: ApprovalRules::default(),
+        secret_env_vars: Vec::new(),
     };
 
     let out = run_subagent_loop_with_capabilities(
@@ -587,6 +588,7 @@ async fn worktree_subagent_edits_isolated_git_worktree_captures_patch_and_cleans
         sandbox_writable_paths: Vec::new(),
         allow_worktree: true,
         rules: ApprovalRules::default(),
+        secret_env_vars: Vec::new(),
     };
 
     let out = run_subagent_loop_with_capabilities(
@@ -807,6 +809,7 @@ async fn subagent_cancellation_during_tool_exec_emits_step_finished_and_records_
         sandbox_writable_paths: Vec::new(),
         allow_worktree: false,
         rules: ApprovalRules::default(),
+        secret_env_vars: Vec::new(),
     };
     let req = SubagentRequest {
         id: "sub_cancel_1".into(),

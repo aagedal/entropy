@@ -774,7 +774,11 @@ impl LspClient {
             .collect()
     }
 
-    async fn sync_file(&self, path: &Path, notify_save: bool) -> anyhow::Result<(String, u64)> {
+    async fn sync_file(
+        &self,
+        path: &Path,
+        notify_save: bool,
+    ) -> anyhow::Result<(String, u64, bool)> {
         let canonical = tokio::fs::canonicalize(path)
             .await
             .unwrap_or_else(|_| path.to_path_buf());
@@ -847,7 +851,7 @@ impl LspClient {
         };
 
         let Some(raw_bytes) = raw_bytes_opt else {
-            return Ok((uri, prev_rev));
+            return Ok((uri, prev_rev, false));
         };
         let _ = meta_len;
         let text = String::from_utf8(raw_bytes)
@@ -858,7 +862,7 @@ impl LspClient {
         if let Some(existing) = versions.get_mut(&uri) {
             if !notify_save && existing.len == cur_len && existing.content_hash == cur_hash {
                 existing.mtime = meta_mtime;
-                return Ok((uri, prev_rev));
+                return Ok((uri, prev_rev, false));
             }
             let next_ver = existing.version + 1;
             self.notify(
@@ -910,7 +914,7 @@ impl LspClient {
             )
             .await?;
         }
-        Ok((uri, prev_rev))
+        Ok((uri, prev_rev, true))
     }
 
     async fn wait_for_updates(
@@ -1280,7 +1284,7 @@ impl LspManager {
             let mut synced: Vec<(String, String, u64)> = Vec::new();
             for path in paths {
                 match client.sync_file(&path, true).await {
-                    Ok((uri, prev_rev)) => {
+                    Ok((uri, prev_rev, _)) => {
                         let rel = display_rel_path_cached(&self.canonical_workspace_root, &path);
                         synced.push((rel, uri, prev_rev));
                     }
@@ -1316,7 +1320,7 @@ impl LspManager {
         &self,
         path: &Path,
         cancel: &watch::Receiver<bool>,
-    ) -> Result<(Arc<LspClient>, String, u64), String> {
+    ) -> Result<(Arc<LspClient>, String, u64, bool), String> {
         if !self.is_active() {
             return Err("no active LSP server configured".into());
         }
@@ -1335,11 +1339,11 @@ impl LspManager {
             c = self.get_or_spawn(&server_name, &cfg) => c.ok_or_else(|| format!("LSP server `{server_name}` could not be started"))?,
             _ = wait_cancelled(&mut cancel_rx) => return Err("cancelled".into()),
         };
-        let (uri, prev_rev) = client
+        let (uri, prev_rev, sent_update) = client
             .sync_file(path, false)
             .await
             .map_err(|e| format!("failed to sync file to LSP: {e}"))?;
-        Ok((client, uri, prev_rev))
+        Ok((client, uri, prev_rev, sent_update))
     }
 
     /// Queries diagnostics for a single file, surfacing explicit errors when no LSP server is
@@ -1349,10 +1353,12 @@ impl LspManager {
         path: &Path,
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<String>, String> {
-        let (client, uri, prev_rev) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
+        let (client, uri, prev_rev, sent_update) =
+            self.client_and_synced_uri_with_rev(path, &cancel).await?;
         let tracked = vec![(uri.clone(), prev_rev)];
-        // If diagnostics were already published for this unchanged file, skip an unnecessary wait.
-        if client.diagnostics_of(&uri).is_empty() {
+        // Wait for fresh diagnostics whenever we sent a document open/change or have never
+        // received diagnostics for this URI yet; skip waiting for unchanged, already-diagnosed files.
+        if sent_update || prev_rev == 0 {
             client
                 .wait_for_updates(&tracked, self.wait, cancel.clone())
                 .await;
@@ -1374,7 +1380,7 @@ impl LspManager {
         path: &Path,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Option<Vec<LspSymbol>>, String> {
-        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _)| (c, u))?;
+        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _, _)| (c, u))?;
         let params = json!({ "textDocument": { "uri": uri } });
         let resp = tokio::select! {
             r = client.request("textDocument/documentSymbol", params, DEFAULT_LSP_QUERY_TIMEOUT) => {
@@ -1404,7 +1410,7 @@ impl LspManager {
         col: u32,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Option<Vec<LspLocation>>, String> {
-        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _)| (c, u))?;
+        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _, _)| (c, u))?;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": {
@@ -1442,7 +1448,7 @@ impl LspManager {
         include_declaration: bool,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Option<Vec<LspLocation>>, String> {
-        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _)| (c, u))?;
+        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _, _)| (c, u))?;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": {
@@ -1486,7 +1492,7 @@ impl LspManager {
         col: u32,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Option<String>, String> {
-        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _)| (c, u))?;
+        let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _, _)| (c, u))?;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": {
@@ -1530,7 +1536,7 @@ impl LspManager {
         }
         let mut clients: Vec<Arc<LspClient>> = Vec::new();
         if let Some(p) = hint_path {
-            let (client, _, _) = self.client_and_synced_uri_with_rev(p, &cancel).await?;
+            let (client, _, _, _) = self.client_and_synced_uri_with_rev(p, &cancel).await?;
             clients.push(client);
         } else {
             {
@@ -1646,7 +1652,7 @@ impl LspManager {
         if new_name.is_empty() {
             return Err("`new_name` must not be empty".into());
         }
-        let (client, uri, _) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
+        let (client, uri, _, _) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": {
@@ -1719,14 +1725,15 @@ impl LspManager {
         only_kind: Option<&str>,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Vec<LspCodeAction>, String> {
-        let (client, uri, prev_rev) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
-        // If this document has never received diagnostics yet, wait briefly for initial
-        // `publishDiagnostics` so quickfixes on a freshly opened file have diagnostic context.
-        if prev_rev == 0 {
+        let (client, uri, prev_rev, sent_update) =
+            self.client_and_synced_uri_with_rev(path, &cancel).await?;
+        // Wait briefly for `publishDiagnostics` when opening or updating a document so
+        // quickfixes operate on up-to-date diagnostics.
+        if sent_update || prev_rev == 0 {
             let initial_wait = self.wait.min(Duration::from_millis(800));
             if !initial_wait.is_zero() {
                 client
-                    .wait_for_updates(&[(uri.clone(), 0)], initial_wait, cancel.clone())
+                    .wait_for_updates(&[(uri.clone(), prev_rev)], initial_wait, cancel.clone())
                     .await;
             }
         }
@@ -1777,7 +1784,7 @@ impl LspManager {
         if !action.raw.is_object() || action.raw.get("command").is_some_and(Value::is_string) {
             return Ok(None);
         }
-        let (client, _, _) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
+        let (client, _, _, _) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
         let resp = tokio::select! {
             r = client.request("codeAction/resolve", action.raw.clone(), DEFAULT_LSP_EDIT_TIMEOUT) => {
                 r.map_err(|e| e.to_string())?

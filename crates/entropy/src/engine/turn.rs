@@ -27,16 +27,139 @@ use super::{
     is_short_intent_without_action, offered_tool_names,
 };
 
+fn parse_tool_args_repaired(raw_args: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(raw_args).ok().or_else(|| {
+        let repaired = crate::wire::repair_tool_arguments(raw_args);
+        serde_json::from_str::<Value>(&repaired).ok()
+    })
+}
+
 fn extract_subagent_apply_patch_path(raw_args: &str) -> Option<String> {
-    serde_json::from_str::<Value>(raw_args)
-        .ok()
-        .and_then(|v| {
-            v.get("apply_patch")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
+    parse_tool_args_repaired(raw_args).and_then(|v| {
+        v.get("apply_patch")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Chunk-boundary-safe streaming output emitter backed by [`crate::secrets::StreamingSecretMasker`].
+/// Automatically flushes any buffered tail when dropped so no trailing output is lost.
+struct StreamingOutputEmitter {
+    sink: Arc<dyn EventSink>,
+    chat_id: String,
+    call_id: String,
+    stream: Arc<std::sync::Mutex<crate::secrets::StreamingSecretMasker>>,
+}
+
+impl StreamingOutputEmitter {
+    fn new(
+        sink: Arc<dyn EventSink>,
+        chat_id: String,
+        call_id: String,
+        masker: &Arc<crate::secrets::SecretMasker>,
+    ) -> Self {
+        Self {
+            sink,
+            chat_id,
+            call_id,
+            stream: Arc::new(std::sync::Mutex::new(masker.streaming())),
+        }
+    }
+
+    fn callback(&self) -> OutputCallback {
+        let sink = self.sink.clone();
+        let chat_id = self.chat_id.clone();
+        let call_id = self.call_id.clone();
+        let stream = self.stream.clone();
+        Arc::new(move |chunk: &str| {
+            if chunk.is_empty() {
+                return;
+            }
+            let out = stream
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(chunk);
+            if !out.is_empty() {
+                sink.emit(HarnessEvent::ToolOutput {
+                    chat: chat_id.clone(),
+                    call: call_id.clone(),
+                    chunk: out,
+                });
+            }
         })
+    }
+}
+
+impl Drop for StreamingOutputEmitter {
+    fn drop(&mut self) {
+        let tail = self
+            .stream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish();
+        if !tail.is_empty() {
+            self.sink.emit(HarnessEvent::ToolOutput {
+                chat: self.chat_id.clone(),
+                call: self.call_id.clone(),
+                chunk: tail,
+            });
+        }
+    }
+}
+
+async fn mask_and_offload_tool_output(
+    mut raw: String,
+    call_id: String,
+    inline_cap: usize,
+    ws_main: std::path::PathBuf,
+    masker: &crate::secrets::SecretMasker,
+) -> String {
+    if !crate::attachments::is_encoded_tool_image(&raw)
+        && let std::borrow::Cow::Owned(masked) = masker.mask(&raw)
+    {
+        raw = masked;
+    }
+    offload_if_large_for_workspace_async(raw, call_id, inline_cap, Some(ws_main)).await
+}
+
+async fn flush_pending_post_edit(
+    cfg: &TurnConfig,
+    pending_edited_paths: &mut Vec<String>,
+    pending_edited_by_tool: &mut Vec<(String, Vec<String>)>,
+    stopped: &watch::Receiver<bool>,
+) -> Vec<String> {
+    let mut diags = Vec::new();
+    if pending_edited_paths.is_empty() || *stopped.borrow() {
+        return diags;
+    }
+    if let Some(hooks) = &cfg.hooks
+        && hooks.has_event(HookEvent::PostEdit)
+    {
+        for (tool_name, paths) in pending_edited_by_tool.iter() {
+            if let Some(diag) = hooks
+                .run_post_edit(tool_name, paths, stopped.clone())
+                .await
+            {
+                diags.push(diag);
+            }
+        }
+        // Refresh tracked file stamps in case a `post-edit` auto-formatter modified disk.
+        cfg.workspace
+            .refresh_tracked_paths_async(pending_edited_paths)
+            .await;
+    }
+    if let Some(diag) = cfg
+        .workspace
+        .run_post_edit_check_batch(pending_edited_paths, stopped.clone())
+        .await
+    {
+        diags.push(diag);
+    }
+    pending_edited_paths.clear();
+    pending_edited_by_tool.clear();
+    diags
 }
 
 /// Returns true when a tool call is purely read-only and never requires interactive approval,
@@ -538,12 +661,11 @@ pub async fn run_turn(
                 .and_then(PendingBackgroundCompaction::plan_split_index)
                 && split <= chat.messages.len()
             {
-                let tail_est_raw = context::estimate_request_tokens(
-                    &system,
-                    &chat.messages[split..],
-                    &tools,
-                )
-                .saturating_add(800);
+                let mut tail_wire =
+                    context::active_messages_for_wire_slice(&chat.messages[split..], wire);
+                context::reapply_existing_pruning_stubs(&mut tail_wire, &budget, &chat.prune_state);
+                let tail_est_raw = context::estimate_request_tokens(&system, &tail_wire, &tools)
+                    .saturating_add(800);
                 if calibrator.adjust(tail_est_raw) >= budget.compact_threshold() {
                     bg_compact = None;
                 }
@@ -1434,6 +1556,7 @@ pub async fn run_turn(
                 && !reply.is_refusal()
                 && let StopHookOutcome::Block { reason } = hooks.run_stop(stopped.clone()).await
             {
+                let reason = secret_masker.mask(&reason);
                 if stop_hook_retries < MAX_STOP_HOOK_RETRIES && step + 2 < effective_max_steps {
                     stop_hook_retries += 1;
                     sink.emit(HarnessEvent::Notice {
@@ -1472,9 +1595,10 @@ pub async fn run_turn(
                 && !*stopped.borrow()
             {
                 for note in hooks.run_post_turn(stopped.clone()).await {
+                    let masked_note = secret_masker.mask(note.trim());
                     sink.emit(HarnessEvent::Notice {
                         chat: chat.id.clone(),
-                        text: note.trim().to_string(),
+                        text: masked_note.into_owned(),
                     });
                 }
             }
@@ -1587,35 +1711,16 @@ pub async fn run_turn(
             }
             if !pending_steers.is_empty() {
                 // Flush post-edit hooks / checks for any edits already applied before steering.
-                let mut steer_diag = String::new();
-                if !pending_edited_paths.is_empty() && !*stopped.borrow() {
-                    if let Some(hooks) = &cfg.hooks
-                        && hooks.has_event(HookEvent::PostEdit)
-                    {
-                        for (tool_name, paths) in &pending_edited_by_tool {
-                            if let Some(diag) = hooks
-                                .run_post_edit(tool_name, paths, stopped.clone())
-                                .await
-                            {
-                                steer_diag.push_str(&diag);
-                            }
-                        }
-                        cfg.workspace
-                            .refresh_tracked_paths_async(&pending_edited_paths)
-                            .await;
-                    }
-                    if let Some(diag) = cfg
-                        .workspace
-                        .run_post_edit_check_batch(&pending_edited_paths, stopped.clone())
-                        .await
-                    {
-                        steer_diag.push_str(&diag);
-                    }
-                    pending_edited_paths.clear();
-                    pending_edited_by_tool.clear();
-                }
+                let steer_diag = flush_pending_post_edit(
+                    &cfg,
+                    &mut pending_edited_paths,
+                    &mut pending_edited_by_tool,
+                    &stopped,
+                )
+                .await
+                .concat();
                 let skipped_count = total_calls - idx;
-                let skipped_msgs: Vec<Value> = reply.calls[idx..]
+                let mut skipped_msgs: Vec<Value> = reply.calls[idx..]
                     .iter()
                     .enumerate()
                     .map(|(offset, skipped_call)| {
@@ -1631,6 +1736,9 @@ pub async fn run_turn(
                         })
                     })
                     .collect();
+                for msg in &mut skipped_msgs {
+                    secret_masker.mask_tool_message(msg);
+                }
                 append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, skipped_msgs)?;
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
@@ -1782,6 +1890,7 @@ pub async fn run_turn(
                         let sub = sub.clone();
                         let sem = sem.clone();
                         let ws_main = cfg.workspace.main().to_path_buf();
+                        let masker = secret_masker.clone();
                         async move {
                             match auth {
                                 Ok(()) => {
@@ -1790,11 +1899,12 @@ pub async fn run_turn(
                                         NOT_RUN.to_string()
                                     } else {
                                         let raw = sub.run(chat_id, call.clone(), stopped).await;
-                                        offload_if_large_for_workspace_async(
+                                        mask_and_offload_tool_output(
                                             raw,
                                             call.id.clone(),
                                             inline_cap,
-                                            Some(ws_main),
+                                            ws_main,
+                                            &masker,
                                         )
                                         .await
                                     }
@@ -1840,20 +1950,13 @@ pub async fn run_turn(
                 .calls
                 .get(idx + 1)
                 .is_some_and(|c| matches!(c.name.as_str(), "write" | "edit"));
-            let make_output_cb = || -> OutputCallback {
-                let sink = sink.clone();
-                let chat_id = chat.id.clone();
-                let call_id = call.id.clone();
-                let masker = secret_masker.clone();
-                Arc::new(move |chunk: &str| {
-                    if !chunk.is_empty() {
-                        sink.emit(HarnessEvent::ToolOutput {
-                            chat: chat_id.clone(),
-                            call: call_id.clone(),
-                            chunk: masker.mask(chunk).into_owned(),
-                        });
-                    }
-                })
+            let make_output_emitter = || {
+                StreamingOutputEmitter::new(
+                    sink.clone(),
+                    chat.id.clone(),
+                    call.id.clone(),
+                    &secret_masker,
+                )
             };
 
             let mut executed = false;
@@ -1882,11 +1985,12 @@ pub async fn run_turn(
                     )
                     .await
             {
+                let masked_reason = secret_masker.mask(&reason);
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
-                    text: format!("Hook blocked `{}`: {reason}", call.name),
+                    text: format!("Hook blocked `{}`: {masked_reason}", call.name),
                 });
-                format!("Error: Blocked by hook ({reason})")
+                format!("Error: Blocked by hook ({masked_reason})")
             } else if call.name == "tasks" {
                 executed = true;
                 super::run_tasks_tool(chat, &call.arguments, sink.as_ref())
@@ -1935,11 +2039,12 @@ pub async fn run_turn(
                     Ok(()) => {
                         executed = true;
                         let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
-                        offload_if_large_for_workspace_async(
+                        mask_and_offload_tool_output(
                             raw,
                             call.id.clone(),
                             inline_cap,
-                            Some(cfg.workspace.main().to_path_buf()),
+                            cfg.workspace.main().to_path_buf(),
+                            &secret_masker,
                         )
                         .await
                     }
@@ -1959,14 +2064,17 @@ pub async fn run_turn(
                 {
                     Ok(()) => {
                         executed = true;
+                        let emitter = make_output_emitter();
                         let raw = provider
-                            .run(&call.name, &call.arguments, stopped.clone(), Some(make_output_cb()))
+                            .run(&call.name, &call.arguments, stopped.clone(), Some(emitter.callback()))
                             .await;
-                        offload_if_large_for_workspace_async(
+                        drop(emitter);
+                        mask_and_offload_tool_output(
                             raw,
                             call.id.clone(),
                             inline_cap,
-                            Some(cfg.workspace.main().to_path_buf()),
+                            cfg.workspace.main().to_path_buf(),
+                            &secret_masker,
                         )
                         .await
                     }
@@ -1986,17 +2094,22 @@ pub async fn run_turn(
                 {
                     Ok(()) => {
                         executed = true;
-                        cfg.workspace
-                            .run_streaming_for_call_opts(
+                        let emitter = make_output_emitter();
+                        let out = cfg
+                            .workspace
+                            .run_streaming_for_call_masked(
                                 &call.id,
                                 &call.name,
                                 &call.arguments,
                                 Some(inline_cap),
                                 is_edit_call,
                                 stopped.clone(),
-                                Some(make_output_cb()),
+                                Some(emitter.callback()),
+                                Some(&secret_masker),
                             )
-                            .await
+                            .await;
+                        drop(emitter);
+                        out
                     }
                     Err(msg) => msg,
                 }
@@ -2046,31 +2159,16 @@ pub async fn run_turn(
             }
 
             if !next_is_edit && !pending_edited_paths.is_empty() && !*stopped.borrow() {
-                if let Some(hooks) = &cfg.hooks
-                    && hooks.has_event(HookEvent::PostEdit)
-                {
-                    for (tool_name, paths) in &pending_edited_by_tool {
-                        if let Some(diag) = hooks
-                            .run_post_edit(tool_name, paths, stopped.clone())
-                            .await
-                        {
-                            crate::attachments::append_tool_result_note(&mut result, &diag);
-                        }
-                    }
-                    // Refresh tracked file stamps in case a `post-edit` auto-formatter modified disk.
-                    cfg.workspace
-                        .refresh_tracked_paths_async(&pending_edited_paths)
-                        .await;
-                }
-                if let Some(diag) = cfg
-                    .workspace
-                    .run_post_edit_check_batch(&pending_edited_paths, stopped.clone())
-                    .await
+                for diag in flush_pending_post_edit(
+                    &cfg,
+                    &mut pending_edited_paths,
+                    &mut pending_edited_by_tool,
+                    &stopped,
+                )
+                .await
                 {
                     crate::attachments::append_tool_result_note(&mut result, &diag);
                 }
-                pending_edited_paths.clear();
-                pending_edited_by_tool.clear();
             }
 
             if executed
@@ -2405,8 +2503,7 @@ fn tool_call_needs_approval(call: &ToolCall, cfg: &TurnConfig) -> bool {
 }
 
 fn extract_tool_path(raw_args: &str) -> Option<String> {
-    serde_json::from_str::<Value>(raw_args)
-        .ok()
+    parse_tool_args_repaired(raw_args)
         .and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_string))
 }
 
@@ -2480,40 +2577,46 @@ async fn execute_readonly_call(
         && let Some(sub) = &cfg.subagents
     {
         let raw = sub.run(chat_id.to_string(), call.clone(), stopped).await;
-        return offload_if_large_for_workspace_async(
+        return mask_and_offload_tool_output(
             raw,
             call.id.clone(),
             inline_cap,
-            Some(cfg.workspace.main().to_path_buf()),
+            cfg.workspace.main().to_path_buf(),
+            &secret_masker,
         )
         .await;
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
-        let cb_sink = sink.clone();
-        let cb_chat = chat_id.to_string();
-        let cb_call = call.id.clone();
-        let cb: OutputCallback = Arc::new(move |chunk: &str| {
-            if !chunk.is_empty() {
-                cb_sink.emit(HarnessEvent::ToolOutput {
-                    chat: cb_chat.clone(),
-                    call: cb_call.clone(),
-                    chunk: secret_masker.mask(chunk).into_owned(),
-                });
-            }
-        });
+        let emitter = StreamingOutputEmitter::new(
+            sink,
+            chat_id.to_string(),
+            call.id.clone(),
+            &secret_masker,
+        );
         let raw = provider
-            .run(&call.name, &call.arguments, stopped, Some(cb))
+            .run(&call.name, &call.arguments, stopped, Some(emitter.callback()))
             .await;
-        return offload_if_large_for_workspace_async(
+        drop(emitter);
+        return mask_and_offload_tool_output(
             raw,
             call.id.clone(),
             inline_cap,
-            Some(cfg.workspace.main().to_path_buf()),
+            cfg.workspace.main().to_path_buf(),
+            &secret_masker,
         )
         .await;
     }
     cfg.workspace
-        .run_streaming_for_call(&call.id, &call.name, &call.arguments, Some(inline_cap), stopped, None)
+        .run_streaming_for_call_masked(
+            &call.id,
+            &call.name,
+            &call.arguments,
+            Some(inline_cap),
+            false,
+            stopped,
+            None,
+            Some(&secret_masker),
+        )
         .await
 }
 
@@ -2589,12 +2692,19 @@ async fn apply_subagent_worktree_patch(
     }
     match crate::git::apply_patch_file_with_options(cfg.workspace.main(), &canon, true).await {
         Ok(msg) => {
-            if !touched.is_empty() {
-                cfg.workspace.refresh_tracked_paths_async(&touched).await;
-            }
             let mut out = format!("Applied worktree patch `{}` ({msg}).", canon.display());
             if !touched.is_empty() {
                 out.push_str(&format!("\nTouched files: {}", touched.join(", ")));
+                if !*cancel.borrow()
+                    && let Some(hooks) = &cfg.hooks
+                    && hooks.has_event(HookEvent::PostEdit)
+                    && let Some(diag) = hooks
+                        .run_post_edit("subagent", &touched, cancel.clone())
+                        .await
+                {
+                    crate::attachments::append_tool_result_note(&mut out, &diag);
+                }
+                cfg.workspace.refresh_tracked_paths_async(&touched).await;
             }
             if !*cancel.borrow()
                 && let Some(diag) = cfg

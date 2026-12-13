@@ -521,7 +521,7 @@ impl ChatStore {
             let was_running = child
                 .subagent
                 .as_ref()
-                .is_some_and(|m| m.status.as_deref() == Some("running"));
+                .is_some_and(|m| matches!(m.status.as_deref(), Some("running" | "synthesizing")));
             let transcript_report = child.reconcile_interrupted();
             if was_running {
                 if let Some(meta) = &mut child.subagent {
@@ -1061,6 +1061,8 @@ fn is_synthetic_harness_user_message(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed.starts_with("Your previous response ")
         || trimmed.starts_with("Your previous message wrote a tool call")
+        || trimmed.starts_with("Your previous tool call repeated degenerately")
+        || trimmed.starts_with("Your previous reasoning repeated degenerately")
         || trimmed.starts_with("You stated your next action without invoking a tool")
         || trimmed.starts_with("[Previous reasoning ended here")
         || trimmed.starts_with("A project `stop` verification hook failed")

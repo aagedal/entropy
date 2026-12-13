@@ -323,16 +323,22 @@ impl EphemeralWorktree {
 
         // Mark untracked files intent-to-add inside the ephemeral worktree so `git diff` emits
         // spec-compliant, `git apply`-safe patches for new files, empty files, nested dirs, and
-        // non-ASCII/spaced paths alike.
-        if !untracked.is_empty() {
-            for chunk in untracked.chunks(128) {
+        // non-ASCII/spaced paths alike. Skip trailing-`/` entries (embedded git repositories)
+        // which `git add -N` rejects.
+        let regular_untracked: Vec<&str> = untracked
+            .iter()
+            .map(String::as_str)
+            .filter(|rel| !rel.ends_with('/'))
+            .collect();
+        if !regular_untracked.is_empty() {
+            for chunk in regular_untracked.chunks(128) {
                 let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 4);
                 args.push("--literal-pathspecs");
                 args.push("add");
                 args.push("-N");
                 args.push("--");
-                for rel in chunk {
-                    args.push(rel.as_str());
+                for &rel in chunk {
+                    args.push(rel);
                 }
                 let out = run_cmd("git", &args, &self.path, Duration::from_secs(10)).await?;
                 if !out.status.success() {
@@ -1111,37 +1117,36 @@ pub async fn working_diff(dir: &Path, extra_args: &[String]) -> anyhow::Result<S
         && !untracked.is_empty()
     {
         // Resolve repository root so `/diff` invoked from a subdirectory finds every untracked
-        // file across the worktree accurately.
-        let repo_root = run_cmd(
-            "git",
-            &["rev-parse", "--show-toplevel"],
-            dir,
-            Duration::from_secs(5),
-        )
-        .await
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
-        .unwrap_or_else(|| dir.to_path_buf());
-
-        let mut appended_bytes = 0usize;
-        let mut omitted: Vec<&str> = Vec::new();
-        for (idx, rel) in untracked.iter().enumerate() {
-            if idx >= MAX_UNTRACKED_DIFF_FILES || appended_bytes >= MAX_UNTRACKED_TOTAL_BYTES {
-                omitted.push(rel.as_str());
-                continue;
-            }
-            if let Some(chunk) = format_untracked_file_diff(&repo_root, rel) {
-                if appended_bytes > 0 && appended_bytes + chunk.len() > MAX_UNTRACKED_TOTAL_BYTES {
-                    omitted.push(rel.as_str());
+        // file across the worktree accurately (preserving trailing spaces via `repo_root_for`).
+        let repo_root = repo_root_for(dir).await.unwrap_or_else(|| dir.to_path_buf());
+        let untracked_owned = untracked;
+        let (untracked_chunks, omitted) = tokio::task::spawn_blocking(move || {
+            let mut appended_bytes = 0usize;
+            let mut chunks: Vec<String> = Vec::new();
+            let mut omitted: Vec<String> = Vec::new();
+            for (idx, rel) in untracked_owned.into_iter().enumerate() {
+                if idx >= MAX_UNTRACKED_DIFF_FILES || appended_bytes >= MAX_UNTRACKED_TOTAL_BYTES {
+                    omitted.push(rel);
                     continue;
                 }
-                if !diff.is_empty() && !diff.ends_with('\n') {
-                    diff.push('\n');
+                if let Some(chunk) = format_untracked_file_diff(&repo_root, &rel) {
+                    if appended_bytes > 0 && appended_bytes + chunk.len() > MAX_UNTRACKED_TOTAL_BYTES {
+                        omitted.push(rel);
+                        continue;
+                    }
+                    appended_bytes += chunk.len();
+                    chunks.push(chunk);
                 }
-                appended_bytes += chunk.len();
-                diff.push_str(&chunk);
             }
+            (chunks, omitted)
+        })
+        .await
+        .unwrap_or_default();
+        for chunk in untracked_chunks {
+            if !diff.is_empty() && !diff.ends_with('\n') {
+                diff.push('\n');
+            }
+            diff.push_str(&chunk);
         }
         if !omitted.is_empty() {
             if !diff.is_empty() && !diff.ends_with('\n') {

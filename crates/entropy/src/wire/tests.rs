@@ -3260,3 +3260,50 @@ fn responses_encrypted_reasoning_roundtrips_and_tool_arg_repetition_guard_trigge
     assert_eq!(r.content, "writing file");
     assert_eq!(r.stop_reason, Some(StopReason::RepetitionLoop));
 }
+
+#[test]
+fn review_regressions_tool_call_json_with_xml_tag_reasoning_prefixes_and_responses_done() {
+    // 1. JSON `<tool_call>` containing `<function=` in an argument string must parse as JSON.
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_string": { "type": "string" },
+                    "new_string": { "type": "string" }
+                }
+            }
+        }
+    })];
+    let text = r#"<tool_call>{"name":"edit","arguments":{"path":"repair.rs","old_string":"if raw.contains(\"<function=\")","new_string":"if raw.starts_with(\"<function=\")"}}</tool_call>"#;
+    let (cleaned, calls) = extract_text_tool_calls(text, &tools);
+    assert!(cleaned.trim().is_empty(), "cleaned={cleaned:?}");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "edit");
+    assert!(calls[0].arguments.contains("<function="));
+
+    // 2. Gateway-prefixed OpenAI reasoning models and gpt-6 omit temperature & use max_completion_tokens.
+    for model in ["openai/gpt-5", "openai/o3-mini", "gpt-6"] {
+        let req = build_text_request(
+            WireProtocol::OpenAiCompletions,
+            model,
+            "sys",
+            "user",
+            512,
+            Some(0.2),
+        );
+        assert!(req.get("temperature").is_none(), "model={model}: {req}");
+        assert!(req.get("max_completion_tokens").is_some(), "model={model}: {req}");
+    }
+
+    // 3. Responses SSE populates content from `response.output_text.done` when no deltas arrived.
+    let mut state = ResponsesStreamState::default();
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let payload = b"event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"text\":\"Hello from done\"}\n\n";
+    consume_responses_sse(payload, &mut reply, &mut calls, &mut state).unwrap();
+    assert_eq!(reply.content, "Hello from done");
+}

@@ -110,13 +110,14 @@ impl AppState {
                     self.last_turn_metrics = Some(metrics);
                     self.last_llm_activity = Some(Instant::now());
                     self.idle_warm_count = 0;
-                    // Persist cumulative cost & token totals on `Chat` so they survive `/sessions` resume.
+                    // Update in-memory totals only; `TuiEvent::TurnFinished` persists them onto
+                    // the freshly reloaded `Chat` so we never overwrite `compaction`/`prune_state`
+                    // written by `run_turn` with TUI's stale in-memory snapshot.
                     self.chat.session_prompt_tokens = self.session_metrics.prompt_tokens;
                     self.chat.session_completion_tokens = self.session_metrics.completion_tokens;
                     if let Some(usd) = self.total_session_cost_usd() {
                         self.chat.session_cost_usd = usd;
                     }
-                    let _ = self.store.save(&mut self.chat);
                 }
                 HarnessEvent::Notice { chat, text } if chat == self.chat.id => {
                     self.push_notice(text, false);
@@ -693,7 +694,21 @@ impl AppState {
                             &self.checkpoints,
                         );
                     }
-                    if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
+                    if let Ok(mut reloaded) = self.store.load(&self.project_id, &chat_id) {
+                        let cost = self
+                            .total_session_cost_usd()
+                            .unwrap_or(reloaded.session_cost_usd);
+                        let need_save = reloaded.session_prompt_tokens
+                            != self.session_metrics.prompt_tokens
+                            || reloaded.session_completion_tokens
+                                != self.session_metrics.completion_tokens
+                            || (reloaded.session_cost_usd - cost).abs() > f64::EPSILON;
+                        reloaded.session_prompt_tokens = self.session_metrics.prompt_tokens;
+                        reloaded.session_completion_tokens = self.session_metrics.completion_tokens;
+                        reloaded.session_cost_usd = cost;
+                        if need_save {
+                            let _ = self.store.save(&mut reloaded);
+                        }
                         let prev = std::mem::replace(&mut self.chat, reloaded);
                         self.transcript_cache
                             .borrow_mut()

@@ -153,6 +153,10 @@ impl SubagentMode {
     pub fn from_args(raw_args: &str) -> Self {
         serde_json::from_str::<Value>(raw_args)
             .ok()
+            .or_else(|| {
+                let repaired = crate::wire::repair_tool_arguments(raw_args);
+                serde_json::from_str::<Value>(&repaired).ok()
+            })
             .and_then(|v| v.get("mode").and_then(Value::as_str).map(Self::parse))
             .unwrap_or(Self::ReadOnly)
     }
@@ -183,6 +187,8 @@ pub struct SubagentCapabilities {
     pub allow_worktree: bool,
     /// Approval/denylist rules enforced on shell commands inside `verify` / `worktree` sub-agents.
     pub rules: ApprovalRules,
+    /// Config-defined secret env var names to strip from child shells and mask in sub-agent output.
+    pub secret_env_vars: Vec<String>,
 }
 
 /// Parsed fields from a `subagent` tool call.
@@ -201,12 +207,17 @@ pub struct SubagentRequest {
 
 impl SubagentRequest {
     pub fn from_call(call: &ToolCall) -> Result<Self, String> {
-        let args: Value = serde_json::from_str(if call.arguments.trim().is_empty() {
-            "{}"
+        let args: Value = if call.arguments.trim().is_empty() {
+            json!({})
         } else {
-            &call.arguments
-        })
-        .unwrap_or_else(|_| json!({}));
+            serde_json::from_str::<Value>(&call.arguments)
+                .ok()
+                .or_else(|| {
+                    let repaired = crate::wire::repair_tool_arguments(&call.arguments);
+                    serde_json::from_str::<Value>(&repaired).ok()
+                })
+                .unwrap_or_else(|| json!({}))
+        };
         let mode = args
             .get("mode")
             .and_then(Value::as_str)
@@ -648,12 +659,22 @@ pub async fn run_subagent_loop_with_capabilities(
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_file());
+    let direct_keys: Vec<(&str, &str)> = if endpoint.api_key.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![("ENDPOINT_API_KEY", endpoint.api_key.as_str())]
+    };
+    let secret_masker = crate::secrets::SecretMasker::from_provider_env(
+        &caps.secret_env_vars,
+        &direct_keys,
+    );
     let mut worktree: Option<EphemeralWorktree> = None;
     let outcome: anyhow::Result<SubagentOutcome> = async {
         let mut resume_patch_warning: Option<String> = None;
         let (mut workspace, mut system_text) = match req.mode {
             SubagentMode::ReadOnly => {
-                let ws = Workspace::new(folders, None, false)?;
+                let ws = Workspace::new(folders, None, false)?
+                    .with_secret_env_vars(caps.secret_env_vars.clone());
                 // Keep `req.role` out of the system prompt prefix so sibling sub-agents share an
                 // identical system + tools + AGENTS.md + MEMORY.md KV/prompt cache prefix.
                 let prompt = format!(
@@ -672,7 +693,8 @@ pub async fn run_subagent_loop_with_capabilities(
                 // Avoid sharing mutable session `PersistentShellRunner` state across parallel sub-agents.
                 let verify_runner = runner.stateless_inner().unwrap_or(runner);
                 let ws = Workspace::new(folders, Some(verify_runner), false)?
-                    .with_idle_background_timeout(None);
+                    .with_idle_background_timeout(None)
+                    .with_secret_env_vars(caps.secret_env_vars.clone());
                 let prompt = format!(
                     "You are a focused verification sub-agent helping a parent coding agent on project \"{project_name}\". \
                      You may inspect files (`read`, `glob`, `grep`) and run verification commands (`bash`, e.g. tests, builds, linters) without editing files. Return a concise, structured summary of pass/fail results, exact failing locations, and root causes."
@@ -729,7 +751,8 @@ pub async fn run_subagent_loop_with_capabilities(
                         if caps.sandbox.is_enabled() && !wt_r.is_sandboxed() {
                             Arc::new(
                                 SandboxedShellRunner::new(&wt.workspace_path, caps.sandbox)
-                                    .with_extra_writable_paths(caps.sandbox_writable_paths.clone()),
+                                    .with_extra_writable_paths(caps.sandbox_writable_paths.clone())
+                                    .with_stripped_env(caps.secret_env_vars.clone()),
                             ) as Arc<dyn CommandRunner>
                         } else {
                             wt_r
@@ -742,7 +765,8 @@ pub async fn run_subagent_loop_with_capabilities(
                 let runtime_profile = crate::profile::RuntimeProfile::detect(endpoint);
                 let ws = Workspace::new(&wt_folders, wt_runner, true)?
                     .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
-                    .with_read_dedup_window(runtime_profile.read_dedup_window);
+                    .with_read_dedup_window(runtime_profile.read_dedup_window)
+                    .with_secret_env_vars(caps.secret_env_vars.clone());
                 let prompt = format!(
                     "You are an isolated implementation sub-agent working in a dedicated git worktree of \"{project_name}\". \
                      Inspect relevant files, apply focused edits (`edit`/`write`), verify with `bash` when available, and return a concise summary of what changed and what was verified. Your worktree diff will be captured automatically for the parent agent."
@@ -757,15 +781,6 @@ pub async fn run_subagent_loop_with_capabilities(
             workspace = workspace.with_lsp(lsp_mgr);
         }
         let main_ws_root = folders.first().map(|f| f.path.as_path());
-        let direct_keys: Vec<(&str, &str)> = if endpoint.api_key.trim().is_empty() {
-            Vec::new()
-        } else {
-            vec![("ENDPOINT_API_KEY", endpoint.api_key.as_str())]
-        };
-        let secret_masker = crate::secrets::SecretMasker::from_provider_env(
-            workspace.secret_env_vars(),
-            &direct_keys,
-        );
         if let Some(root) = main_ws_root {
             for name in ["AGENTS.md", "CLAUDE.md"] {
                 let p = root.join(name);
@@ -975,6 +990,9 @@ pub async fn run_subagent_loop_with_capabilities(
             est_cumulative_tokens = est_cumulative_tokens.saturating_add(step_tokens);
 
             let mut reply = reply;
+            if reply.content.trim().is_empty() && !reply.refusal.trim().is_empty() {
+                reply.content = format!("Refusal: {}", reply.refusal.trim());
+            }
             crate::engine::ensure_unique_call_ids_in_messages(&messages, &mut reply.calls);
             let msg = build_assistant_message(&reply, wire, true);
             messages.push(msg.clone());
@@ -1051,6 +1069,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     && !sub_tool_names.is_empty()
                     && !reply.is_truncated()
                     && !reply.is_cut_mid_thought()
+                    && !reply.is_refusal()
                     && step + 1 < max_steps
                     && !*parent_cancel.borrow()
                     && !*subagent_cancel.borrow()
@@ -1079,6 +1098,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     && !sub_tool_names.is_empty()
                     && !reply.is_truncated()
                     && !reply.is_cut_mid_thought()
+                    && !reply.is_refusal()
                     && step + 1 < max_steps
                     && !*parent_cancel.borrow()
                     && !*subagent_cancel.borrow()
@@ -1128,6 +1148,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     &mut child_chat,
                     has_usage.then_some(cumulative_usage),
                     started_at,
+                    &secret_masker,
                 );
                 return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
             }
@@ -1144,6 +1165,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     &mut child_chat,
                     has_usage.then_some(cumulative_usage),
                     started_at,
+                    &secret_masker,
                 );
                 return Ok(SubagentOutcome::Cancelled(reason.to_string()));
             }
@@ -1168,19 +1190,22 @@ pub async fn run_subagent_loop_with_capabilities(
                 let reply_ref = &reply;
                 let futs = reply.calls.iter().map(|sub_call| {
                     let ws_ref = &workspace;
+                    let masker_ref = &secret_masker;
                     let cancel_rx = tool_cancel_rx.clone();
                     async move {
                         if crate::engine::sse::is_truncated_tool_call(reply_ref, sub_call) {
                             return truncated_tool_call_error(&sub_call.name);
                         }
                         ws_ref
-                            .run_streaming_for_call(
+                            .run_streaming_for_call_masked(
                                 &sub_call.id,
                                 &sub_call.name,
                                 &sub_call.arguments,
                                 Some(inline_cap),
+                                false,
                                 cancel_rx,
                                 None,
+                                Some(masker_ref),
                             )
                             .await
                     }
@@ -1199,6 +1224,7 @@ pub async fn run_subagent_loop_with_capabilities(
                             &mut child_chat,
                             has_usage.then_some(cumulative_usage),
                             started_at,
+                            &secret_masker,
                         );
                         return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
                     }
@@ -1215,6 +1241,7 @@ pub async fn run_subagent_loop_with_capabilities(
                             &mut child_chat,
                             has_usage.then_some(cumulative_usage),
                             started_at,
+                            &secret_masker,
                         );
                         return Ok(SubagentOutcome::Cancelled(reason.to_string()));
                     }
@@ -1244,6 +1271,7 @@ pub async fn run_subagent_loop_with_capabilities(
                             &mut child_chat,
                             has_usage.then_some(cumulative_usage),
                             started_at,
+                            &secret_masker,
                         );
                         return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
                     }
@@ -1260,6 +1288,7 @@ pub async fn run_subagent_loop_with_capabilities(
                             &mut child_chat,
                             has_usage.then_some(cumulative_usage),
                             started_at,
+                            &secret_masker,
                         );
                         return Ok(SubagentOutcome::Cancelled(reason.to_string()));
                     }
@@ -1342,13 +1371,15 @@ pub async fn run_subagent_loop_with_capabilities(
                         }
                     }
                     let res = tokio::select! {
-                        r = workspace.run_streaming_for_call(
+                        r = workspace.run_streaming_for_call_masked(
                             &sub_call.id,
                             &sub_call.name,
                             &effective_args,
                             Some(inline_cap),
+                            false,
                             tool_cancel_rx.clone(),
                             None,
+                            Some(&secret_masker),
                         ) => r,
                         _ = wait_cancelled(&mut parent_cancel) => {
                             record_cancelled_tool_batch(
@@ -1362,6 +1393,7 @@ pub async fn run_subagent_loop_with_capabilities(
                                 &mut child_chat,
                                 has_usage.then_some(cumulative_usage),
                                 started_at,
+                                &secret_masker,
                             );
                             return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
                         }
@@ -1378,6 +1410,7 @@ pub async fn run_subagent_loop_with_capabilities(
                                 &mut child_chat,
                                 has_usage.then_some(cumulative_usage),
                                 started_at,
+                                &secret_masker,
                             );
                             return Ok(SubagentOutcome::Cancelled(reason.to_string()));
                         }
@@ -1562,7 +1595,13 @@ pub async fn run_subagent_loop_with_capabilities(
                                 observer,
                             );
                             no_tools_fallback_used = true;
-                            if wire == crate::WireProtocol::AnthropicMessages {
+                            if matches!(
+                                wire,
+                                crate::WireProtocol::AnthropicMessages
+                                    | crate::WireProtocol::GoogleGenAi
+                                    | crate::WireProtocol::OpenAiResponses
+                            ) || !crate::is_local_url(&endpoint.completions_url)
+                            {
                                 disable_tool_calls = true;
                             } else {
                                 synth_tools = &[];
@@ -1653,6 +1692,9 @@ pub async fn run_subagent_loop_with_capabilities(
 
     match outcome {
         Ok(SubagentOutcome::Completed(mut text)) => {
+            if let std::borrow::Cow::Owned(masked) = secret_masker.mask(&text) {
+                text = masked;
+            }
             if let Some(patch) = saved_patch_path.as_ref()
                 && let Some(chat) = child_chat.as_mut()
                 && let Some(meta) = chat.subagent.as_mut()
@@ -1736,6 +1778,7 @@ fn record_cancelled_tool_batch(
     child_chat: &mut Option<Chat>,
     usage: Option<TokenUsage>,
     started_at: Instant,
+    secret_masker: &crate::secrets::SecretMasker,
 ) {
     for (idx, sub_call) in calls.iter().enumerate() {
         let (tool_out, failed) = if let Some(existing) = completed_outputs.get(idx) {
@@ -1749,15 +1792,14 @@ fn record_cancelled_tool_batch(
             (receipt, true)
         };
         let mut tool_msg = crate::attachments::build_tool_message(&sub_call.id, &tool_out);
-        let fallback_masker = crate::secrets::SecretMasker::from_provider_env(&[], &[]);
-        fallback_masker.mask_tool_message(&mut tool_msg);
+        secret_masker.mask_tool_message(&mut tool_msg);
         if steps_started
             && let Some(obs) = observer
         {
             let display_out = if let Some(s) = tool_msg["content"].as_str() {
                 std::borrow::Cow::Borrowed(s)
             } else {
-                let masked = fallback_masker.mask(&tool_out);
+                let masked = secret_masker.mask(&tool_out);
                 std::borrow::Cow::Owned(
                     crate::attachments::redact_tool_image_for_display(&masked).to_owned(),
                 )

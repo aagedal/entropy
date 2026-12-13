@@ -2049,10 +2049,9 @@ impl EntropyConfig {
         }
 
         // 2. Named profile (`--profile` or config `profile = "..."`).
-        let selected_profile = cli_profile
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        let cli_profile = cli_profile.map(str::trim).filter(|s| !s.is_empty());
+        let selected_profile =
+            cli_profile.or_else(|| self.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()));
 
         if let Some(name) = selected_profile {
             if let Some(prof) = self.profiles.get(name) {
@@ -2062,28 +2061,7 @@ impl EntropyConfig {
                 // (e.g. `profile = "openrouter"` + `model = "google/gemini-2.5-pro"` in `.entropy/config.toml`)
                 // when the profile itself wasn't overridden via `--profile`.
                 if cli_profile.is_none() {
-                    if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        out.model = Some(m.to_string());
-                    }
-                    if let Some(ctx) = self.context_window {
-                        out.context_window = Some(ctx);
-                    }
-                    if let Some(effort) = self.reasoning_effort {
-                        out.reasoning_effort = Some(effort);
-                    }
-                    if let Some(first_effort) = self.first_step_effort {
-                        out.first_step_effort = Some(first_effort);
-                    }
-                    if let Some(summary) = self.reasoning_summary {
-                        out.reasoning_summary = Some(summary);
-                    }
-                    if let Some(warming) = self.cache_warming {
-                        out.cache_warming = Some(warming);
-                    }
-                    if let Some(timeout) = self.stream_idle_timeout_secs {
-                        out.stream_idle_timeout_secs = Some(timeout);
-                    }
-                    out.request_overrides.merge_from(&self.top_level_request_overrides());
+                    self.apply_top_level_refinements(&mut out);
                 }
                 return out;
             }
@@ -2092,28 +2070,7 @@ impl EntropyConfig {
             if let Some(preset) = find_provider_preset(name) {
                 apply_preset(&mut out, preset);
                 if cli_profile.is_none() {
-                    if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                        out.model = Some(m.to_string());
-                    }
-                    if let Some(ctx) = self.context_window {
-                        out.context_window = Some(ctx);
-                    }
-                    if let Some(effort) = self.reasoning_effort {
-                        out.reasoning_effort = Some(effort);
-                    }
-                    if let Some(first_effort) = self.first_step_effort {
-                        out.first_step_effort = Some(first_effort);
-                    }
-                    if let Some(summary) = self.reasoning_summary {
-                        out.reasoning_summary = Some(summary);
-                    }
-                    if let Some(warming) = self.cache_warming {
-                        out.cache_warming = Some(warming);
-                    }
-                    if let Some(timeout) = self.stream_idle_timeout_secs {
-                        out.stream_idle_timeout_secs = Some(timeout);
-                    }
-                    out.request_overrides.merge_from(&self.top_level_request_overrides());
+                    self.apply_top_level_refinements(&mut out);
                 }
                 return out;
             }
@@ -2129,12 +2086,7 @@ impl EntropyConfig {
             out.wire = Some(wire);
         }
         if let Some(url) = self.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if out.wire.is_none() {
-                out.wire = WireProtocol::explicit_from_endpoint_url(url)
-                    .or_else(|| find_provider_by_url(url).map(|p| p.wire));
-            }
-            out.raw_endpoint_url = preserve_raw_endpoint_url(url);
-            out.base_url = Some(normalize_base_url(url));
+            apply_endpoint_url_wire(&mut out, url, self.wire.is_some());
         }
         if let Some(env_name) = self.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.api_key_env = Some(env_name.to_string());
@@ -2231,8 +2183,7 @@ impl EntropyConfig {
             resolved.wire = Some(wire);
         }
         if let Some(url) = sub.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            resolved.raw_endpoint_url = preserve_raw_endpoint_url(url);
-            resolved.base_url = Some(normalize_base_url(url));
+            apply_endpoint_url_wire(&mut resolved, url, sub.wire.is_some());
         }
         if let Some(env_name) = sub.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             resolved.api_key_env = Some(env_name.to_string());
@@ -2318,6 +2269,44 @@ impl EntropyConfig {
             },
         })
     }
+
+    fn apply_top_level_refinements(&self, out: &mut ResolvedEndpointConfig) {
+        if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.model = Some(m.to_string());
+        }
+        if let Some(ctx) = self.context_window {
+            out.context_window = Some(ctx);
+        }
+        if let Some(effort) = self.reasoning_effort {
+            out.reasoning_effort = Some(effort);
+        }
+        if let Some(first_effort) = self.first_step_effort {
+            out.first_step_effort = Some(first_effort);
+        }
+        if let Some(summary) = self.reasoning_summary {
+            out.reasoning_summary = Some(summary);
+        }
+        if let Some(warming) = self.cache_warming {
+            out.cache_warming = Some(warming);
+        }
+        if let Some(timeout) = self.stream_idle_timeout_secs {
+            out.stream_idle_timeout_secs = Some(timeout);
+        }
+        out.request_overrides
+            .merge_from(&self.top_level_request_overrides());
+    }
+}
+
+fn apply_endpoint_url_wire(out: &mut ResolvedEndpointConfig, url: &str, has_explicit_wire: bool) {
+    if !has_explicit_wire {
+        if let Some(explicit_url_wire) = WireProtocol::explicit_from_endpoint_url(url) {
+            out.wire = Some(explicit_url_wire);
+        } else if out.wire.is_none() {
+            out.wire = find_provider_by_url(url).map(|p| p.wire);
+        }
+    }
+    out.raw_endpoint_url = preserve_raw_endpoint_url(url);
+    out.base_url = Some(normalize_base_url(url));
 }
 
 fn preserve_raw_endpoint_url(url: &str) -> Option<String> {
@@ -2359,12 +2348,7 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
         out.wire = Some(wire);
     }
     if let Some(url) = prof.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if out.wire.is_none() {
-            out.wire = WireProtocol::explicit_from_endpoint_url(url)
-                .or_else(|| find_provider_by_url(url).map(|p| p.wire));
-        }
-        out.raw_endpoint_url = preserve_raw_endpoint_url(url);
-        out.base_url = Some(normalize_base_url(url));
+        apply_endpoint_url_wire(out, url, prof.wire.is_some());
     }
     if let Some(env_name) = prof.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         out.api_key_env = Some(env_name.to_string());
@@ -3295,5 +3279,35 @@ top_k = 40
         assert_eq!(split.safe.top_p, Some(0.9));
         assert!(split.safe.extra_body.is_empty());
         assert!(split.sensitive_items.iter().any(|r| r.contains("[extra_body]")));
+    }
+
+    #[test]
+    fn explicit_endpoint_url_wire_overrides_preset_and_blank_cli_profile_keeps_refinements() {
+        let cfg: EntropyConfig = toml::from_str(
+            r#"
+provider = "openai"
+base_url = "https://gateway.internal/v1/chat/completions"
+"#,
+        )
+        .unwrap();
+        let resolved = cfg.resolve_endpoint(None, None);
+        assert_eq!(resolved.wire, Some(WireProtocol::OpenAiCompletions));
+        assert_eq!(
+            resolved.raw_endpoint_url.as_deref(),
+            Some("https://gateway.internal/v1/chat/completions")
+        );
+
+        let cfg2: EntropyConfig = toml::from_str(
+            r#"
+profile = "work"
+model = "refined-model"
+[profiles.work]
+provider = "openrouter"
+model = "base-model"
+"#,
+        )
+        .unwrap();
+        let resolved2 = cfg2.resolve_endpoint(Some("   "), None);
+        assert_eq!(resolved2.model.as_deref(), Some("refined-model"));
     }
 }

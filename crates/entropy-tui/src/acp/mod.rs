@@ -1276,21 +1276,8 @@ pub(super) async fn spawn_acp_turn(
             {
                 r.clone()
             } else {
-                let inner: Arc<dyn entropy::CommandRunner> = if sess.sandbox.is_enabled() {
-                    let extra_paths: Vec<PathBuf> = sess
-                        .config
-                        .sandbox_writable_paths
-                        .iter()
-                        .filter_map(|raw| entropy::expand_sandbox_path(raw, &sess.cwd))
-                        .collect();
-                    Arc::new(
-                        entropy::SandboxedShellRunner::new(&sess.cwd, sess.sandbox)
-                            .with_extra_writable_paths(extra_paths),
-                    )
-                } else {
-                    Arc::new(entropy::LocalShellRunner::new(&sess.cwd))
-                };
-                let wrapped = Arc::new(entropy::PersistentShellRunner::new(inner, &sess.cwd));
+                let wrapped =
+                    crate::build_persistent_shell_runner(&sess.cwd, sess.sandbox, &sess.config);
                 sess.persistent_runner = Some((sess.sandbox, wrapped.clone()));
                 wrapped
             };

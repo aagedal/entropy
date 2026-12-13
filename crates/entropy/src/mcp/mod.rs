@@ -1729,8 +1729,12 @@ struct McpToolCache {
 
 impl McpToolCache {
     fn default_path() -> Option<PathBuf> {
-        directories::BaseDirs::new()
-            .map(|b| b.home_dir().join(".config").join("entropy").join("mcp-tool-cache.json"))
+        crate::config::EntropyConfig::global_path()
+            .map(|p| p.with_file_name("mcp-tool-cache.json"))
+            .or_else(|| {
+                directories::BaseDirs::new()
+                    .map(|b| b.home_dir().join(".config").join("entropy").join("mcp-tool-cache.json"))
+            })
     }
 
     fn cache_key(server_name: &str, url: &str) -> String {
@@ -1770,21 +1774,29 @@ impl McpToolCache {
         let Ok(payload) = serde_json::to_vec_pretty(self) else {
             return;
         };
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
         #[cfg(unix)]
         let write_res = {
             use std::io::Write as _;
             use std::os::unix::fs::OpenOptionsExt as _;
             std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .open(&tmp)
                 .and_then(|mut f| f.write_all(&payload))
         };
         #[cfg(not(unix))]
-        let write_res = std::fs::write(&tmp, &payload);
+        let write_res = {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .and_then(|mut f| f.write_all(&payload))
+        };
         if write_res.is_ok() {
             let _ = std::fs::rename(&tmp, path);
         } else {
@@ -2798,6 +2810,7 @@ fn extract_mcp_call_target_name(arguments: &str) -> Option<String> {
 }
 
 fn format_mcp_result(result: &Value) -> String {
+    use base64::Engine as _;
     if let Some(content) = result["content"].as_array() {
         let is_error = result["isError"].as_bool().unwrap_or(false);
         let mut text_parts = Vec::new();
@@ -2808,25 +2821,48 @@ fn format_mcp_result(result: &Value) -> String {
             if let Some(text) = item["text"].as_str() {
                 text_parts.push(text.to_string());
             } else if item["type"].as_str() == Some("image")
-                && let Some(data) = item["data"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                && let Some(raw_data) = item["data"].as_str().map(str::trim).filter(|s| !s.is_empty())
             {
-                let mime = item["mimeType"]
+                let raw_mime = item["mimeType"]
                     .as_str()
                     .map(str::trim)
-                    .filter(|s| s.starts_with("image/"))
                     .unwrap_or("image/png");
-                // Estimate decoded byte size from base64 length and enforce MAX_IMAGE_BYTES.
-                let approx_bytes = (data.len() * 3) / 4;
-                if approx_bytes > crate::attachments::MAX_IMAGE_BYTES {
+                let normalized_mime = raw_mime
+                    .split(';')
+                    .next()
+                    .unwrap_or(raw_mime)
+                    .trim()
+                    .to_ascii_lowercase();
+                let supported_mime = matches!(
+                    normalized_mime.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                );
+                let clean_b64: String = raw_data
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+                let approx_bytes = (clean_b64.len() * 3) / 4;
+                if !supported_mime {
                     text_parts.push(format!(
-                        "[image omitted ({mime}, ~{approx_bytes} bytes exceeds {} byte limit)]",
+                        "[image omitted (unsupported MIME type `{raw_mime}`)]"
+                    ));
+                } else if approx_bytes > crate::attachments::MAX_IMAGE_BYTES {
+                    text_parts.push(format!(
+                        "[image omitted ({normalized_mime}, ~{approx_bytes} bytes exceeds {} byte limit)]",
                         crate::attachments::MAX_IMAGE_BYTES
                     ));
+                } else if base64::engine::general_purpose::STANDARD
+                    .decode(&clean_b64)
+                    .is_err()
+                {
+                    text_parts.push(format!(
+                        "[image omitted ({normalized_mime}, invalid base64 payload)]"
+                    ));
                 } else if !is_error && first_image.is_none() {
-                    first_image = Some((mime.to_string(), data.to_string(), approx_bytes));
+                    first_image = Some((normalized_mime, clean_b64, approx_bytes));
                 } else {
                     extra_images += 1;
-                    text_parts.push(format!("[image ({mime}, ~{approx_bytes} bytes)]"));
+                    text_parts.push(format!("[image ({normalized_mime}, ~{approx_bytes} bytes)]"));
                 }
             } else {
                 text_parts.push(item.to_string());
@@ -2841,7 +2877,8 @@ fn format_mcp_result(result: &Value) -> String {
                 &data,
             );
             if !text_parts.is_empty() {
-                let note = format!("\n{}", text_parts.join("\n"));
+                let joined_notes = clip(&text_parts.join("\n"), MCP_MAX_TOOL_OUTPUT_CHARS);
+                let note = format!("\n{joined_notes}");
                 crate::attachments::append_tool_result_note(&mut encoded, &note);
             } else if extra_images > 0 {
                 let note = format!("\n(+{extra_images} additional image(s) omitted)");

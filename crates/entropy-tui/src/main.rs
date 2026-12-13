@@ -634,6 +634,31 @@ pub(crate) struct TurnHostOverrides {
     pub workspace_trusted: bool,
 }
 
+/// Constructs a session-scoped [`entropy::PersistentShellRunner`] that applies OS sandboxing (if
+/// enabled) and always strips Entropy's built-in + config-referenced provider secret env vars.
+pub(crate) fn build_persistent_shell_runner(
+    workspace_root: &std::path::Path,
+    sandbox: SandboxMode,
+    config: &EntropyConfig,
+) -> Arc<entropy::PersistentShellRunner> {
+    let stripped_env = entropy::collect_config_secret_env_vars(config);
+    let inner: Arc<dyn CommandRunner> = if sandbox.is_enabled() {
+        let extra_paths: Vec<PathBuf> = config
+            .sandbox_writable_paths
+            .iter()
+            .filter_map(|raw| entropy::expand_sandbox_path(raw, workspace_root))
+            .collect();
+        Arc::new(
+            SandboxedShellRunner::new(workspace_root, sandbox)
+                .with_extra_writable_paths(extra_paths)
+                .with_stripped_env(stripped_env),
+        )
+    } else {
+        Arc::new(LocalShellRunner::new(workspace_root).with_stripped_env(stripped_env))
+    };
+    Arc::new(entropy::PersistentShellRunner::new(inner, workspace_root))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_turn_config_with_host(
     project_name: &str,
@@ -733,7 +758,7 @@ pub(crate) fn build_turn_config_with_host(
     let runtime_profile = entropy::RuntimeProfile::detect(&endpoint);
     let mut workspace = Workspace::new(&folders, runner.clone(), capabilities.edits)?
         .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
-        .with_secret_env_vars(config_secret_env_vars);
+        .with_secret_env_vars(config_secret_env_vars.clone());
     if let Some(host_fs) = host.host_fs {
         workspace = workspace.with_host_fs(host_fs);
     }
@@ -798,6 +823,7 @@ pub(crate) fn build_turn_config_with_host(
                 sandbox_writable_paths: extra_sandbox_paths,
                 allow_worktree: capabilities.edits,
                 rules: effective_rules.clone(),
+                secret_env_vars: config_secret_env_vars.clone(),
             },
         }) as Arc<dyn SubagentHandler>
     });
@@ -1304,6 +1330,14 @@ async fn tui_event_loop(
                     Event::Paste(pasted) => {
                         if state.overlay.is_some() {
                             if handle_overlay_paste(&mut state, &pasted, &tx) {
+                                dirty = true;
+                            }
+                        } else if let Some(search) = state.transcript_search.as_mut() {
+                            let clean = crate::ui::format::sanitize_terminal_text(&pasted);
+                            let single = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if !single.is_empty() {
+                                search.query.push_str(&single);
+                                search.current = 0;
                                 dirty = true;
                             }
                         } else if let Some(draft) = state.approval_feedback.as_mut() {
@@ -2079,6 +2113,7 @@ pub(crate) fn spawn_quick_shell(
     workspace_root: &std::path::Path,
     sandbox: SandboxMode,
     sandbox_writable_paths: Vec<String>,
+    stripped_env: Vec<String>,
     command: String,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
@@ -2093,10 +2128,12 @@ pub(crate) fn spawn_quick_shell(
                 .collect();
             SandboxedShellRunner::new(&root, sandbox)
                 .with_extra_writable_paths(extra)
+                .with_stripped_env(stripped_env)
                 .run(&command, Duration::from_secs(60), cancel_rx)
                 .await
         } else {
             LocalShellRunner::new(&root)
+                .with_stripped_env(stripped_env)
                 .run(&command, Duration::from_secs(60), cancel_rx)
                 .await
         };
@@ -2158,12 +2195,13 @@ fn flush_queued_prompt(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent
         }
         submit_user_message(state, queued.text, tx);
     } else {
-        let combined = if state.composer.text.is_empty() {
+        let existing = state.composer.expanded_text();
+        let combined = if existing.is_empty() {
             queued.text
         } else if !queued.text.is_empty() {
-            format!("{}\n\n{}", queued.text, state.composer.text)
+            format!("{}\n\n{}", queued.text, existing)
         } else {
-            state.composer.text.clone()
+            existing
         };
         state.composer.clear();
         state.composer.insert_str(&combined);
@@ -2379,7 +2417,9 @@ fn launch_turn_task(
     state.active_turn_id = state.active_turn_id.wrapping_add(1).max(1);
     let turn_id = state.active_turn_id;
     state.busy = true;
+    state.busy_label = None;
     state.turn_started_at = Some(Instant::now());
+    state.step_started_at = None;
     state.streaming_content.clear();
     state.streaming_reasoning.clear();
     state.live_tool_outputs.clear();

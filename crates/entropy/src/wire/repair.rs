@@ -634,13 +634,23 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
         let body_end = body_start + rel_end;
         let raw_inner = content[body_start..body_end].trim();
 
-        let parsed_call = if raw_inner.contains("<function=") {
-            parse_xml_function_call(raw_inner, &allowed_names, allowed_tools)
-        } else {
+        let parse_json = || {
             let repaired_inner = repair_tool_arguments(raw_inner);
             serde_json::from_str::<Value>(&repaired_inner)
                 .ok()
                 .and_then(|v| parse_json_tool_call_value(&v, &allowed_names, allowed_tools))
+        };
+        let parsed_call = if raw_inner.starts_with('{') {
+            parse_json().or_else(|| {
+                raw_inner
+                    .contains("<function=")
+                    .then(|| parse_xml_function_call(raw_inner, &allowed_names, allowed_tools))
+                    .flatten()
+            })
+        } else if raw_inner.contains("<function=") {
+            parse_xml_function_call(raw_inner, &allowed_names, allowed_tools)
+        } else {
+            parse_json()
         };
 
         if let Some((name, arguments)) = parsed_call {

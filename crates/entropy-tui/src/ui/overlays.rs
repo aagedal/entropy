@@ -770,7 +770,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     Style::default().fg(c_warn()).add_modifier(Modifier::BOLD),
                 ))
                 .title_bottom(Span::styled(
-                    " y/Enter trust & save · o session only · n/Esc keep untrusted · ↑↓ scroll ",
+                    " y trust & save · o session only · n/Esc keep untrusted · ↑↓ scroll ",
                     Style::default().fg(c_muted()),
                 ))
                 .borders(Borders::ALL)
@@ -1857,16 +1857,40 @@ fn draw_status_overlay(
         }
     }
 
-    let max_scroll = lines.len().saturating_sub(chunks[1].height as usize);
+    let text_w = if chunks[1].width > 2 {
+        chunks[1].width.saturating_sub(1)
+    } else {
+        chunks[1].width
+    };
+    let wrap_w = (text_w.max(1)) as usize;
+    let total_rows: usize = lines
+        .iter()
+        .map(|line| {
+            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if plain.is_empty() {
+                1
+            } else {
+                wrap_plain(&plain, wrap_w).len().max(1)
+            }
+        })
+        .sum();
+    let max_scroll = total_rows.saturating_sub(chunks[1].height as usize);
     state.overlay_max_scroll.set(max_scroll);
     let scroll_top = scroll.min(max_scroll);
-    let visible_end = (scroll_top + chunks[1].height as usize).min(lines.len());
-    let visible: Vec<Line<'static>> = lines
-        .into_iter()
-        .skip(scroll_top)
-        .take(visible_end - scroll_top)
-        .collect();
-    frame.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), chunks[1]);
+    let text_area = if max_scroll > 0 && chunks[1].width > 2 {
+        Rect {
+            width: chunks[1].width.saturating_sub(1),
+            ..chunks[1]
+        }
+    } else {
+        chunks[1]
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_top.min(u16::MAX as usize) as u16, 0)),
+        text_area,
+    );
     if max_scroll > 0 && chunks[1].width > 2 {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)

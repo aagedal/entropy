@@ -624,6 +624,13 @@ pub(super) fn extract_message_text(content: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts
             .iter()
+            .filter(|p| {
+                !p.get("entropy_meta").and_then(Value::as_bool).unwrap_or(false)
+                    && !p
+                        .get("superviser_meta")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+            })
             .filter_map(|p| p.get("text").and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join("\n"),
