@@ -131,6 +131,28 @@ impl ImageAttachment {
         })
     }
 
+    /// Validates and encodes raw image bytes in memory (PNG, JPEG, WebP, or GIF, up to 10 MiB).
+    pub fn from_bytes(name: impl Into<String>, bytes: &[u8]) -> anyhow::Result<Self> {
+        let name = name.into();
+        if bytes.len() > MAX_IMAGE_BYTES {
+            bail!(
+                "{name} is too large ({:.1} MiB; max {} MiB)",
+                (bytes.len() as f64) / (1024.0 * 1024.0),
+                MAX_IMAGE_BYTES / (1024 * 1024)
+            );
+        }
+        let mime = detect_mime(bytes).ok_or_else(|| {
+            anyhow::anyhow!("unsupported image format (expected PNG, JPEG, WebP, or GIF): {name}")
+        })?;
+        Ok(Self {
+            name,
+            mime: mime.to_string(),
+            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            size_bytes: bytes.len(),
+            path: None,
+        })
+    }
+
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.mime, self.base64)
     }

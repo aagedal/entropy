@@ -2076,6 +2076,18 @@ impl AppState {
         }
         let prompt = extract_user_text(&self.chat.messages[msg_idx]["content"]);
         if in_place {
+            if !self.capabilities.edits
+                && self
+                    .checkpoints
+                    .last()
+                    .is_some_and(|c| c.turn_message_index >= msg_idx)
+            {
+                self.push_notice(
+                    "In-place rewind with file restoration is disabled when file edits are off (`--no-edits` or Plan mode).",
+                    true,
+                );
+                return false;
+            }
             // Restore checkpoints from newest back to `msg_idx`.
             let mut restored_files = 0usize;
             let mut removed_files = 0usize;
@@ -2158,6 +2170,13 @@ impl AppState {
 
     /// Reverts the most recent turn's file checkpoint (`/undo`), pushing its inverse onto the redo stack.
     pub fn undo_last_checkpoint(&mut self) -> bool {
+        if !self.capabilities.edits {
+            self.push_notice(
+                "`/undo` is disabled when file edits are off (`--no-edits` or Plan mode).",
+                true,
+            );
+            return false;
+        }
         if self.busy {
             self.push_notice("Wait for the current turn to finish before running `/undo`.", true);
             return false;
@@ -2210,6 +2229,13 @@ impl AppState {
 
     /// Re-applies the most recently undone turn checkpoint (`/redo`).
     pub fn redo_last_checkpoint(&mut self) -> bool {
+        if !self.capabilities.edits {
+            self.push_notice(
+                "`/redo` is disabled when file edits are off (`--no-edits` or Plan mode).",
+                true,
+            );
+            return false;
+        }
         if self.busy {
             self.push_notice("Wait for the current turn to finish before running `/redo`.", true);
             return false;

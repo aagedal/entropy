@@ -248,11 +248,11 @@ where
         };
     }
 
-    let allowed_mcp =
+    let mut mcp_active_configs =
         crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox);
-    let mcp_manager = if !allowed_mcp.is_empty() {
+    let mut mcp_manager = if !mcp_active_configs.is_empty() {
         Some(Arc::new(
-            McpManager::connect_all(&allowed_mcp, &cfg.workspace_root).await,
+            McpManager::connect_all(&mcp_active_configs, &cfg.workspace_root).await,
         ))
     } else {
         None
@@ -1222,6 +1222,12 @@ where
                                 plan_mode = true;
                                 cfg.capabilities.edits = false;
                                 cfg.capabilities.bash = false;
+                                sync_rpc_mcp_manager(
+                                    &cfg,
+                                    &mut mcp_active_configs,
+                                    &mut mcp_manager,
+                                )
+                                .await;
                                 write_ok(
                                     &writer,
                                     req_id,
@@ -1245,6 +1251,12 @@ where
                                 }
                                 plan_mode = false;
                                 cfg.capabilities = build_capabilities;
+                                sync_rpc_mcp_manager(
+                                    &cfg,
+                                    &mut mcp_active_configs,
+                                    &mut mcp_manager,
+                                )
+                                .await;
                                 write_ok(
                                     &writer,
                                     req_id,
@@ -1352,6 +1364,7 @@ where
                             continue;
                         }
                         cfg.sandbox = parsed;
+                        sync_rpc_mcp_manager(&cfg, &mut mcp_active_configs, &mut mcp_manager).await;
                         write_ok(
                             &writer,
                             req_id,
@@ -1787,6 +1800,28 @@ fn spawn_rpc_turn(
     });
 
     Ok(())
+}
+
+async fn sync_rpc_mcp_manager(
+    cfg: &RpcConfig,
+    active_configs: &mut std::collections::BTreeMap<String, entropy::McpServerConfig>,
+    mcp_manager: &mut Option<Arc<McpManager>>,
+) {
+    let next = crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox);
+    if next == *active_configs {
+        return;
+    }
+    *mcp_manager = None;
+    *active_configs = next.clone();
+    if !next.is_empty()
+        && let Ok(mgr) = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            McpManager::connect_all(&next, &cfg.workspace_root),
+        )
+        .await
+    {
+        *mcp_manager = Some(Arc::new(mgr));
+    }
 }
 
 fn check_rpc_mcp_allowed(

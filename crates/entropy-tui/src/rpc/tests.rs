@@ -1236,6 +1236,13 @@ async fn rpc_mcp_read_resource_and_get_prompt_respect_runtime_mode_and_sandbox()
     unit_cfg.sandbox = SandboxMode::Workspace;
     assert!(check_rpc_mcp_allowed(&unit_cfg, &empty_mgr, Some("remote_http"), &[]).is_err());
 
+    // `sync_rpc_mcp_manager` clears disallowed MCP servers on mode/sandbox transitions.
+    let mut active_cfgs = unit_cfg.config.mcp.clone();
+    let mut mgr_opt = Some(Arc::new(empty_mgr));
+    sync_rpc_mcp_manager(&unit_cfg, &mut active_cfgs, &mut mgr_opt).await;
+    assert!(active_cfgs.is_empty());
+    assert!(mgr_opt.is_none());
+
     mock_mcp.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

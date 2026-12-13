@@ -2012,3 +2012,76 @@ fn transcript_cache_sync_after_reload_invalidates_stale_cross_message_renders() 
     cache.sync_after_reload(&prev, &prev);
     assert_eq!(cache.rendered_messages.len(), 3);
 }
+
+#[test]
+fn undo_redo_and_inplace_rewind_refuse_file_restores_when_edits_disabled() {
+    let mut state = test_state();
+    let file = state.workspace_root.join("guarded.txt");
+    std::fs::write(&file, "before\n").unwrap();
+
+    // Record a checkpoint for turn at message 0, then mutate the file on disk.
+    let rec = entropy::CheckpointRecorder::new(0, "edit guarded.txt");
+    rec.record_before_write(&file);
+    std::fs::write(&file, "after\n").unwrap();
+    let ckpt = rec.finish().expect("checkpoint");
+
+    state.chat.messages = vec![
+        json!({"role": "user", "content": "edit file"}),
+        json!({"role": "assistant", "content": "done"}),
+    ];
+    state.checkpoints = vec![ckpt.clone()];
+    state.redo_checkpoints = vec![ckpt];
+    state.capabilities.edits = false;
+
+    assert!(!state.undo_last_checkpoint());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+    assert_eq!(state.checkpoints.len(), 1);
+
+    assert!(!state.redo_last_checkpoint());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+    assert_eq!(state.redo_checkpoints.len(), 1);
+
+    assert!(!state.rewind_to_turn(0, true, false));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+    assert_eq!(state.chat.messages.len(), 2);
+
+    // Re-enabling edits allows `/undo` to restore the original contents.
+    state.capabilities.edits = true;
+    assert!(state.undo_last_checkpoint());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn composer_rewrite_history_file_cleans_up_temp_file_on_rename_failure() {
+    let dir = std::env::temp_dir().join(format!("entropy-hist-rewrite-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut composer = Composer::default();
+    composer.history = vec!["first prompt".into(), "second prompt".into()];
+
+    // Point `path` at an existing non-empty directory so `std::fs::rename` fails across platforms.
+    let target_dir = dir.join("history.txt");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::write(target_dir.join("keep"), "x").unwrap();
+    let tmp_path = target_dir.with_extension(format!("txt.tmp.{}", std::process::id()));
+
+    composer.rewrite_history_file(&target_dir);
+    assert!(
+        !tmp_path.exists(),
+        "rewrite_history_file must remove temp file when rename fails: {}",
+        tmp_path.display()
+    );
+
+    // Normal target file rewrites cleanly without leaving a `.tmp.<pid>` file behind.
+    let normal_path = dir.join("clean_history.txt");
+    let normal_tmp = normal_path.with_extension(format!("txt.tmp.{}", std::process::id()));
+    composer.rewrite_history_file(&normal_path);
+    assert!(!normal_tmp.exists());
+    let contents = std::fs::read_to_string(&normal_path).unwrap();
+    assert!(contents.contains("first prompt") && contents.contains("second prompt"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
