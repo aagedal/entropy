@@ -2682,6 +2682,11 @@ async fn apply_subagent_worktree_patch(
         Ok(s) => s,
         Err(e) => return format!("Error: couldn't read patch `{raw_patch}`: {e}"),
     };
+    if crate::git::patch_contains_symlink_entries(&patch_text) {
+        return format!(
+            "Error: refusing to apply worktree patch `{raw_patch}` because it creates or modifies symlink entries (mode 120000); use `bash` if a symlink change is intended."
+        );
+    }
     let raw_touched = crate::subagent::extract_patch_touched_files(&patch_text);
     // Diff paths from `EphemeralWorktree::collect_changes` are relative to the Git repo toplevel.
     // Convert them to workspace-relative paths when Entropy is opened in a repo subdirectory so
