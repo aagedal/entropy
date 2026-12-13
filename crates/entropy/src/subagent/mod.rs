@@ -598,12 +598,12 @@ pub async fn run_subagent_loop_with_capabilities(
     } else {
         None
     };
-    let mut child_chat = if let Some(resume_id) = req.resume.as_deref() {
+    let mut loaded_resume_chat = if let Some(resume_id) = req.resume.as_deref() {
         let Some(p) = persistence else {
             return "Sub-agent error: `resume` requires sub-agent transcript persistence.".into();
         };
         match p.store.load(&p.project_id, resume_id) {
-            Ok(mut loaded) => {
+            Ok(loaded) => {
                 let belongs_to_parent = loaded
                     .subagent
                     .as_ref()
@@ -613,104 +613,22 @@ pub async fn run_subagent_loop_with_capabilities(
                         "Sub-agent error: `{resume_id}` is not a sub-agent belonging to this chat."
                     );
                 }
-                if let Some(meta) = loaded.subagent.as_mut() {
-                    meta.status = Some("running".into());
-                    // Promote to `worktree` when resumed in worktree mode, but never demote an
-                    // existing `worktree` sub-agent (or one with a saved patch) so its patch stays
-                    // visible in `list_worktree_patches`.
-                    let has_worktree_patch = meta
-                        .patch_path
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty());
-                    let was_worktree = meta
-                        .mode
-                        .as_deref()
-                        .is_some_and(|m| SubagentMode::parse(m) == SubagentMode::Worktree);
-                    if req.mode == SubagentMode::Worktree || (!has_worktree_patch && !was_worktree)
-                    {
-                        meta.mode = Some(req.mode.label().to_string());
-                    }
-                }
-                loaded
-                    .messages
-                    .push(json!({ "role": "user", "content": req.prompt }));
-                let _ = p.store.save(&mut loaded);
-                prior_messages = loaded.messages.clone();
                 Some(loaded)
             }
             Err(e) => {
-                return format!("Sub-agent error: couldn't load sub-agent `{resume_id}` to resume: {e:#}");
+                return format!(
+                    "Sub-agent error: couldn't load sub-agent `{resume_id}` to resume: {e:#}"
+                );
             }
         }
     } else {
-        persistence.map(|p| {
-            let mut chat = Chat::new_subagent(
-                &p.project_id,
-                parent_chat_id,
-                &req.id,
-                &req.role,
-                &req.title,
-                model_label,
-            );
-            if let Some(meta) = chat.subagent.as_mut() {
-                meta.mode = Some(req.mode.label().to_string());
-            }
-            chat.messages
-                .push(json!({ "role": "user", "content": req.prompt }));
-            let _ = p.store.save(&mut chat);
-            chat
-        })
+        None
     };
-    let child_chat_id = child_chat.as_ref().map(|c| c.id.clone());
-    if _resume_lock.is_none()
-        && let Some(cid) = child_chat_id.as_deref()
-    {
-        _resume_lock = acquire_subagent_resume_lock(parent_chat_id, cid);
-    }
 
-    if let Some(obs) = observer {
-        obs.on_event(SubagentEvent::Started {
-            id: req.id.clone(),
-            parent_chat: parent_chat_id.to_string(),
-            child_chat: child_chat_id.clone(),
-            role: req.role.clone(),
-            title: req.title.clone(),
-            prompt: req.prompt.clone(),
-            model_label: model_label.to_string(),
-        });
-    }
-
-    let mut cumulative_usage = TokenUsage::default();
-    let mut has_usage = false;
-    let mut est_cumulative_tokens: u64 = 0;
-    let inline_cap = subagent_inline_output_cap(endpoint.context_window);
-    let mut saved_patch_path: Option<std::path::PathBuf> = None;
-    let deadline = sub_budget
-        .max_duration
-        .map(|d| tokio::time::Instant::now() + d);
-
-    // Combine parent and subagent cancel signals into a single receiver passed to child tools
-    // so parent cancellation cleanly notifies `CommandRunner` and `LspManager` instead of abruptly
-    // dropping futures mid-flight.
-    struct AbortOnDrop(tokio::task::JoinHandle<()>);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    let (tool_cancel_tx, tool_cancel_rx) =
-        watch::channel(*parent_cancel.borrow() || *subagent_cancel.borrow());
-    let mut p_fwd = parent_cancel.clone();
-    let mut s_fwd = subagent_cancel.clone();
-    let fwd_tx = tool_cancel_tx.clone();
-    let _cancel_fwd_guard = AbortOnDrop(tokio::spawn(async move {
-        tokio::select! {
-            _ = wait_cancelled(&mut p_fwd) => { let _ = fwd_tx.send(true); }
-            _ = wait_cancelled(&mut s_fwd) => { let _ = fwd_tx.send(true); }
-        }
-    }));
-
-    let prior_patch_path: Option<std::path::PathBuf> = child_chat
+    // Validate mode capabilities and set up the workspace / ephemeral worktree BEFORE mutating or
+    // persisting `child_chat` or emitting `SubagentEvent::Started`, so pre-flight failures leave
+    // any resumed child transcript untouched and avoid orphan failed chats on disk.
+    let prior_patch_path: Option<std::path::PathBuf> = loaded_resume_chat
         .as_ref()
         .and_then(|c| c.subagent.as_ref())
         .and_then(|m| m.patch_path.as_deref())
@@ -718,20 +636,10 @@ pub async fn run_subagent_loop_with_capabilities(
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_file());
-    let direct_keys: Vec<(&str, &str)> = if endpoint.api_key.trim().is_empty() {
-        Vec::new()
-    } else {
-        vec![("ENDPOINT_API_KEY", endpoint.api_key.as_str())]
-    };
-    let secret_masker = crate::secrets::SecretMasker::from_provider_env(
-        &caps.secret_env_vars,
-        &direct_keys,
-    );
     let mut worktree: Option<EphemeralWorktree> = None;
-    let _local_subagent_guard = LocalSubagentGuard::acquire(is_local_url(&endpoint.completions_url));
-    let outcome: anyhow::Result<SubagentOutcome> = async {
-        let mut resume_patch_warning: Option<String> = None;
-        let (mut workspace, mut system_text) = match req.mode {
+    let mut resume_patch_warning: Option<String> = None;
+    let preflight: anyhow::Result<Result<(Workspace, String), String>> = async {
+        match req.mode {
             SubagentMode::ReadOnly => {
                 let ws = Workspace::new(folders, None, false)?
                     .with_secret_env_vars(caps.secret_env_vars.clone());
@@ -742,7 +650,7 @@ pub async fn run_subagent_loop_with_capabilities(
                      Start with `read(outline: true)` (works on directories and files) or `grep` before full-file reads; batch targeted `read` (`offset`/`limit`) calls in parallel. \
                      Avoid re-reading files already inspected; once you have the required facts, stop calling tools and return a terse, structured bullet/table answer without redundant prose."
                 );
-                (ws, prompt)
+                Ok(Ok((ws, prompt)))
             }
             SubagentMode::Verify => {
                 let Some(runner) = caps.runner.clone() else {
@@ -759,7 +667,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     "You are a focused verification sub-agent helping a parent coding agent on project \"{project_name}\". \
                      You may inspect files (`read`, `glob`, `grep`) and run verification commands (`bash`, e.g. tests, builds, linters) without editing files. Return a concise, structured summary of pass/fail results, exact failing locations, and root causes."
                 );
-                (ws, prompt)
+                Ok(Ok((ws, prompt)))
             }
             SubagentMode::Worktree => {
                 if !caps.allow_worktree {
@@ -774,10 +682,10 @@ pub async fn run_subagent_loop_with_capabilities(
                 let wt = tokio::select! {
                     res = EphemeralWorktree::create(main_folder, &req.id) => res?,
                     _ = wait_cancelled(&mut parent_cancel) => {
-                        return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
+                        return Ok(Err(NOT_RUN.to_string()));
                     }
                     _ = wait_cancelled(&mut subagent_cancel) => {
-                        return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
+                        return Ok(Err("Stopped by user.".to_string()));
                     }
                 };
                 // When resuming a previous `worktree` sub-agent, re-apply its saved patch into the
@@ -823,7 +731,9 @@ pub async fn run_subagent_loop_with_capabilities(
                     writable: true,
                 }];
                 let runtime_profile = crate::profile::RuntimeProfile::detect(endpoint);
-                let ws = Workspace::new(&wt_folders, wt_runner, true)?
+                let ws_res = Workspace::new(&wt_folders, wt_runner, true);
+                worktree = Some(wt);
+                let ws = ws_res?
                     .with_block_anchor_threshold(runtime_profile.block_anchor_threshold as f32)
                     .with_read_dedup_window(runtime_profile.read_dedup_window)
                     .with_secret_env_vars(caps.secret_env_vars.clone());
@@ -831,10 +741,133 @@ pub async fn run_subagent_loop_with_capabilities(
                     "You are an isolated implementation sub-agent working in a dedicated git worktree of \"{project_name}\". \
                      Inspect relevant files, apply focused edits (`edit`/`write`), verify with `bash` when available, and return a concise summary of what changed and what was verified. Your worktree diff will be captured automatically for the parent agent."
                 );
-                worktree = Some(wt);
-                (ws, prompt)
+                Ok(Ok((ws, prompt)))
             }
-        };
+        }
+    }
+    .await;
+
+    let (mut workspace, mut system_text) = match preflight {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(cancel_msg)) => {
+            if let Some(wt) = worktree.take() {
+                wt.cleanup().await;
+            }
+            return cancel_msg;
+        }
+        Err(err) => {
+            if let Some(wt) = worktree.take() {
+                wt.cleanup().await;
+            }
+            return format!("Sub-agent error: {err:#}");
+        }
+    };
+
+    let mut child_chat = if let Some(mut loaded) = loaded_resume_chat.take() {
+        let p = persistence.expect("resume requires persistence");
+        if let Some(meta) = loaded.subagent.as_mut() {
+            meta.status = Some("running".into());
+            // Promote to `worktree` when resumed in worktree mode, but never demote an
+            // existing `worktree` sub-agent (or one with a saved patch) so its patch stays
+            // visible in `list_worktree_patches`.
+            let has_worktree_patch = meta
+                .patch_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            let was_worktree = meta
+                .mode
+                .as_deref()
+                .is_some_and(|m| SubagentMode::parse(m) == SubagentMode::Worktree);
+            if req.mode == SubagentMode::Worktree || (!has_worktree_patch && !was_worktree) {
+                meta.mode = Some(req.mode.label().to_string());
+            }
+        }
+        loaded
+            .messages
+            .push(json!({ "role": "user", "content": req.prompt }));
+        let _ = p.store.save(&mut loaded);
+        prior_messages = loaded.messages.clone();
+        Some(loaded)
+    } else {
+        persistence.map(|p| {
+            let mut chat = Chat::new_subagent(
+                &p.project_id,
+                parent_chat_id,
+                &req.id,
+                &req.role,
+                &req.title,
+                model_label,
+            );
+            if let Some(meta) = chat.subagent.as_mut() {
+                meta.mode = Some(req.mode.label().to_string());
+            }
+            chat.messages
+                .push(json!({ "role": "user", "content": req.prompt }));
+            let _ = p.store.save(&mut chat);
+            chat
+        })
+    };
+    let child_chat_id = child_chat.as_ref().map(|c| c.id.clone());
+    if _resume_lock.is_none()
+        && let Some(cid) = child_chat_id.as_deref()
+    {
+        _resume_lock = acquire_subagent_resume_lock(parent_chat_id, cid);
+    }
+
+    if let Some(obs) = observer {
+        obs.on_event(SubagentEvent::Started {
+            id: req.id.clone(),
+            parent_chat: parent_chat_id.to_string(),
+            child_chat: child_chat_id.clone(),
+            role: req.role.clone(),
+            title: req.title.clone(),
+            prompt: req.prompt.clone(),
+            model_label: model_label.to_string(),
+        });
+    }
+
+    let mut cumulative_usage = TokenUsage::default();
+    let mut has_usage = false;
+    let mut est_cumulative_tokens: u64 = 0;
+    let inline_cap = subagent_inline_output_cap(endpoint.context_window);
+    let mut saved_patch_path: Option<std::path::PathBuf> = None;
+    let mut worktree_diff_clean = false;
+    let deadline = sub_budget
+        .max_duration
+        .map(|d| tokio::time::Instant::now() + d);
+
+    // Combine parent and subagent cancel signals into a single receiver passed to child tools
+    // so parent cancellation cleanly notifies `CommandRunner` and `LspManager` instead of abruptly
+    // dropping futures mid-flight.
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let (tool_cancel_tx, tool_cancel_rx) =
+        watch::channel(*parent_cancel.borrow() || *subagent_cancel.borrow());
+    let mut p_fwd = parent_cancel.clone();
+    let mut s_fwd = subagent_cancel.clone();
+    let fwd_tx = tool_cancel_tx.clone();
+    let _cancel_fwd_guard = AbortOnDrop(tokio::spawn(async move {
+        tokio::select! {
+            _ = wait_cancelled(&mut p_fwd) => { let _ = fwd_tx.send(true); }
+            _ = wait_cancelled(&mut s_fwd) => { let _ = fwd_tx.send(true); }
+        }
+    }));
+
+    let direct_keys: Vec<(&str, &str)> = if endpoint.api_key.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![("ENDPOINT_API_KEY", endpoint.api_key.as_str())]
+    };
+    let secret_masker = crate::secrets::SecretMasker::from_provider_env(
+        &caps.secret_env_vars,
+        &direct_keys,
+    );
+    let _local_subagent_guard = LocalSubagentGuard::acquire(is_local_url(&endpoint.completions_url));
+    let outcome: anyhow::Result<SubagentOutcome> = async {
         if let Some(lsp_mgr) = lsp
             && req.mode != SubagentMode::Worktree
         {
@@ -1079,9 +1112,10 @@ pub async fn run_subagent_loop_with_capabilities(
                             abort.summary()
                         )
                     };
-                    let (final_text, patch) =
+                    let (final_text, patch, clean_diff) =
                         finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                     saved_patch_path = patch;
+                    worktree_diff_clean = clean_diff;
                     return Ok(SubagentOutcome::Completed(final_text));
                 }
                 if (reply.is_truncated() || reply.is_cut_mid_thought()) && trimmed.is_empty() {
@@ -1119,9 +1153,10 @@ pub async fn run_subagent_loop_with_capabilities(
                         continue;
                     }
                     let base = "Sub-agent response was truncated at the token limit before producing a final summary.".to_string();
-                    let (final_text, patch) =
+                    let (final_text, patch, clean_diff) =
                         finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                     saved_patch_path = patch;
+                    worktree_diff_clean = clean_diff;
                     return Ok(SubagentOutcome::Completed(final_text));
                 }
                 let sub_tool_names = crate::engine::offered_tool_names(&tools);
@@ -1190,9 +1225,10 @@ pub async fn run_subagent_loop_with_capabilities(
                 } else {
                     trimmed.to_string()
                 };
-                let (final_text, patch) =
+                let (final_text, patch, clean_diff) =
                     finalize_worktree_summary(base, worktree.as_ref(), &req.id, main_ws_root).await;
                 saved_patch_path = patch;
+                worktree_diff_clean = clean_diff;
                 return Ok(SubagentOutcome::Completed(final_text));
             }
 
@@ -1533,14 +1569,8 @@ pub async fn run_subagent_loop_with_capabilities(
                 let mut tool_msg = crate::attachments::build_tool_message(&sub_call.id, &tool_out);
                 secret_masker.mask_tool_message(&mut tool_msg);
                 if let Some(obs) = observer {
-                    let display_out = if let Some(s) = tool_msg["content"].as_str() {
-                        std::borrow::Cow::Borrowed(s)
-                    } else {
-                        let masked = secret_masker.mask(&tool_out);
-                        std::borrow::Cow::Owned(
-                            crate::attachments::redact_tool_image_for_display(&masked).to_owned(),
-                        )
-                    };
+                    let display_out =
+                        subagent_step_display_text(&tool_msg, &tool_out, &secret_masker);
                     obs.on_event(SubagentEvent::StepFinished {
                         id: req.id.clone(),
                         step_id: sub_call.id.clone(),
@@ -1678,7 +1708,7 @@ pub async fn run_subagent_loop_with_capabilities(
                             continue;
                         }
                         if worktree.is_some() {
-                            let (salvaged, patch) = finalize_worktree_summary(
+                            let (salvaged, patch, clean_diff) = finalize_worktree_summary(
                                 format!("Sub-agent synthesis failed ({err}), but worktree edits were saved:"),
                                 worktree.as_ref(),
                                 &req.id,
@@ -1687,6 +1717,7 @@ pub async fn run_subagent_loop_with_capabilities(
                             .await;
                             if patch.is_some() {
                                 saved_patch_path = patch;
+                                worktree_diff_clean = clean_diff;
                                 return Ok(SubagentOutcome::Completed(salvaged));
                             }
                         }
@@ -1694,7 +1725,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     }
                     Err(err) => {
                         if worktree.is_some() {
-                            let (salvaged, patch) = finalize_worktree_summary(
+                            let (salvaged, patch, clean_diff) = finalize_worktree_summary(
                                 format!("Sub-agent synthesis failed ({err}), but worktree edits were saved:"),
                                 worktree.as_ref(),
                                 &req.id,
@@ -1703,6 +1734,7 @@ pub async fn run_subagent_loop_with_capabilities(
                             .await;
                             if patch.is_some() {
                                 saved_patch_path = patch;
+                                worktree_diff_clean = clean_diff;
                                 return Ok(SubagentOutcome::Completed(salvaged));
                             }
                         }
@@ -1737,9 +1769,10 @@ pub async fn run_subagent_loop_with_capabilities(
             summary
         };
         let main_ws_root = folders.first().map(|f| f.path.as_path());
-        let (final_text, patch) =
+        let (final_text, patch, clean_diff) =
             finalize_worktree_summary(base_summary, worktree.as_ref(), &req.id, main_ws_root).await;
         saved_patch_path = patch;
+        worktree_diff_clean = clean_diff;
         Ok(SubagentOutcome::Completed(final_text))
     }
     .await;
@@ -1755,11 +1788,16 @@ pub async fn run_subagent_loop_with_capabilities(
             if let std::borrow::Cow::Owned(masked) = secret_masker.mask(&text) {
                 text = masked;
             }
-            if let Some(patch) = saved_patch_path.as_ref()
-                && let Some(chat) = child_chat.as_mut()
+            if let Some(chat) = child_chat.as_mut()
                 && let Some(meta) = chat.subagent.as_mut()
             {
-                meta.patch_path = Some(patch.display().to_string());
+                if let Some(patch) = saved_patch_path.as_ref() {
+                    meta.patch_path = Some(patch.display().to_string());
+                } else if req.mode == SubagentMode::Worktree && worktree_diff_clean {
+                    // Resumed worktree runs that cleanly revert all prior changes should not leave
+                    // a stale `patch_path` behind for `/patches` or future resumes.
+                    meta.patch_path = None;
+                }
             }
             finalize_child_meta(persistence, &mut child_chat, "done", final_usage, started_at);
             if let Some(obs) = observer {
@@ -1856,14 +1894,7 @@ fn record_cancelled_tool_batch(
         if steps_started
             && let Some(obs) = observer
         {
-            let display_out = if let Some(s) = tool_msg["content"].as_str() {
-                std::borrow::Cow::Borrowed(s)
-            } else {
-                let masked = secret_masker.mask(&tool_out);
-                std::borrow::Cow::Owned(
-                    crate::attachments::redact_tool_image_for_display(&masked).to_owned(),
-                )
-            };
+            let display_out = subagent_step_display_text(&tool_msg, &tool_out, secret_masker);
             obs.on_event(SubagentEvent::StepFinished {
                 id: req_id.to_string(),
                 step_id: sub_call.id.clone(),
@@ -2172,23 +2203,51 @@ async fn wait_deadline(deadline: Option<tokio::time::Instant>) {
     }
 }
 
+fn subagent_step_display_text<'a>(
+    tool_msg: &'a Value,
+    tool_out: &str,
+    secret_masker: &crate::secrets::SecretMasker,
+) -> std::borrow::Cow<'a, str> {
+    if let Some(display) = tool_msg.get("entropy_display").and_then(Value::as_str) {
+        return std::borrow::Cow::Borrowed(display);
+    }
+    if let Some(content) = tool_msg.get("content").and_then(Value::as_str) {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    if let Some(parts) = tool_msg.get("content").and_then(Value::as_array) {
+        let mut texts = Vec::new();
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                texts.push(text);
+            }
+        }
+        if !texts.is_empty() {
+            return std::borrow::Cow::Owned(texts.join("\n"));
+        }
+    }
+    let redacted = crate::attachments::redact_tool_image_for_display(tool_out);
+    std::borrow::Cow::Owned(secret_masker.mask(redacted).into_owned())
+}
+
 async fn finalize_worktree_summary(
     mut summary: String,
     worktree: Option<&EphemeralWorktree>,
     call_id: &str,
     workspace_root: Option<&std::path::Path>,
-) -> (String, Option<std::path::PathBuf>) {
+) -> (String, Option<std::path::PathBuf>, bool) {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static PATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
     let Some(wt) = worktree else {
-        return (summary, None);
+        return (summary, None, false);
     };
     let mut saved_patch: Option<std::path::PathBuf> = None;
+    let mut diff_collected_cleanly = false;
     match wt.collect_changes().await {
         Ok(changes) if !changes.is_empty() => {
+            diff_collected_cleanly = true;
             let safe_id: String = call_id
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -2260,13 +2319,14 @@ async fn finalize_worktree_summary(
             summary.push_str(&section);
         }
         Ok(_) => {
+            diff_collected_cleanly = true;
             summary.push_str("\n\n[Worktree changes: none]");
         }
         Err(e) => {
             summary.push_str(&format!("\n\n[Worktree diff error: {e:#}]"));
         }
     }
-    (summary, saved_patch)
+    (summary, saved_patch, diff_collected_cleanly)
 }
 
 struct SubagentResumeLockGuard {

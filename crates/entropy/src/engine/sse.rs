@@ -288,6 +288,7 @@ pub(crate) fn consume_sse_event_with_state(
                 .unwrap_or_else(|| error.to_string());
             bail!("the model server said: {msg}");
         }
+        let mut usage_recorded = false;
         if let Some(usage) = value.get("usage").and_then(Value::as_object) {
             let prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
             let completion_tokens = usage.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -311,10 +312,12 @@ pub(crate) fn consume_sse_event_with_state(
             {
                 reply.reasoning_tokens = rt;
             }
+            let computed_total = prompt_tokens.saturating_add(completion_tokens);
             let total_tokens = usage
                 .get("total_tokens")
                 .and_then(Value::as_u64)
-                .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
+                .filter(|&n| n > 0)
+                .unwrap_or(computed_total);
             if total_tokens > 0 {
                 reply.usage = Some(TokenUsage {
                     prompt_tokens,
@@ -323,8 +326,12 @@ pub(crate) fn consume_sse_event_with_state(
                     cached_tokens,
                     cache_write_tokens: 0,
                 });
+                usage_recorded = true;
             }
-        } else if let Some(timings) = value.get("timings").and_then(Value::as_object) {
+        }
+        if !usage_recorded
+            && let Some(timings) = value.get("timings").and_then(Value::as_object)
+        {
             let cache_n = timings.get("cache_n").and_then(Value::as_u64).unwrap_or(0);
             if let Some(u) = reply.usage.as_mut() {
                 if cache_n > 0 {

@@ -1359,3 +1359,205 @@ fn subagent_slot_selection_synthesis_timeout_and_endpoint_idle_timeout_scale() {
     assert_eq!(local_1m.effective_idle_timeout(), Duration::from_secs(900));
     assert_eq!(cloud_1m.effective_idle_timeout(), Duration::from_secs(300));
 }
+
+#[test]
+fn subagent_step_display_text_prefers_entropy_display_and_image_text_parts() {
+    let masker = crate::secrets::SecretMasker::from_provider_env(&[], &[("API_KEY", "sk-secret-value-12345")]);
+    let raw_envelope = crate::attachments::encode_tool_with_display(
+        "Edited src/lib.rs.",
+        "Edited src/lib.rs.\n-old sk-secret-value-12345\n+new",
+    );
+    let mut msg = crate::attachments::build_tool_message("c1", &raw_envelope);
+    masker.mask_tool_message(&mut msg);
+    let display = subagent_step_display_text(&msg, &raw_envelope, &masker);
+    assert!(
+        display.contains("-old ") && !display.contains("sk-secret-value-12345"),
+        "expected masked entropy_display diff, got: {display}"
+    );
+
+    // Multimodal image tool message extracts masked header text without scanning raw base64.
+    let img_msg = json!({
+        "role": "tool",
+        "tool_call_id": "c2",
+        "content": [
+            { "type": "text", "text": "Read image diagram.png (128 bytes)" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+        ]
+    });
+    let img_display = subagent_step_display_text(&img_msg, "raw-unused", &masker);
+    assert_eq!(img_display.as_ref(), "Read image diagram.png (128 bytes)");
+}
+
+#[tokio::test]
+async fn subagent_resume_disallowed_mode_leaves_persisted_child_chat_untouched() {
+    let dir = std::env::temp_dir().join(format!("entropy-sub-preflight-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut child = Chat::new_subagent("proj", "parent_1", "sub_1", "Explore", "Inspect", "local");
+    child.subagent.as_mut().unwrap().mode = Some("read_only".into());
+    child.subagent.as_mut().unwrap().status = Some("done".into());
+    child.messages.push(json!({"role": "user", "content": "initial prompt"}));
+    child.messages.push(json!({"role": "assistant", "content": "initial answer"}));
+    store.save(&mut child).unwrap();
+
+    let persistence = SubagentPersistence {
+        store: store.clone(),
+        project_id: "proj".into(),
+    };
+    let endpoint = ModelEndpoint::new("http://127.0.0.1:1/v1/chat/completions", "", "local", 32_768);
+    let (_ptx, prx) = watch::channel(false);
+    let (_stx, srx) = watch::channel(false);
+    let req = SubagentRequest {
+        id: "call_resume_wt".into(),
+        role: "Edit".into(),
+        title: "Try worktree".into(),
+        prompt: "edit something".into(),
+        mode: SubagentMode::Worktree,
+        resume: Some(child.id.clone()),
+        max_steps: None,
+    };
+    let caps = SubagentCapabilities {
+        runner: None,
+        rules: crate::approval::ApprovalRules::default(),
+        allow_worktree: false,
+        sandbox: crate::SandboxMode::Off,
+        sandbox_writable_paths: Vec::new(),
+        secret_env_vars: Vec::new(),
+    };
+
+    let res = run_subagent_loop_with_capabilities(
+        "proj",
+        "parent_1",
+        &[WorkspaceFolder { path: dir.clone(), writable: true }],
+        &endpoint,
+        "local",
+        &req,
+        prx,
+        srx,
+        None,
+        Some(&persistence),
+        SubagentBudget::for_endpoint(&endpoint),
+        None,
+        caps,
+    )
+    .await;
+    assert!(res.contains("disabled in read-only / Plan mode"), "{res}");
+
+    let reloaded = store.load("proj", &child.id).unwrap();
+    assert_eq!(reloaded.messages.len(), 2, "resumed chat messages must stay untouched");
+    let meta = reloaded.subagent.as_ref().unwrap();
+    assert_eq!(meta.status.as_deref(), Some("done"));
+    assert_eq!(meta.mode.as_deref(), Some("read_only"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn resumed_worktree_subagent_clears_stale_patch_path_when_changes_are_reverted() {
+    let dir = std::env::temp_dir().join(format!("entropy-sub-clear-patch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Initialize a minimal git repo with one committed file.
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    std::fs::write(dir.join("note.txt"), "original\n").unwrap();
+    run_git(&["add", "note.txt"]);
+    run_git(&["commit", "-m", "init"]);
+
+    // Save a prior patch modifying note.txt.
+    let old_patch = dir.join("entropy-out-wt-prior.txt");
+    std::fs::write(
+        &old_patch,
+        "diff --git a/note.txt b/note.txt\n--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-original\n+changed\n",
+    )
+    .unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut child = Chat::new_subagent("proj", "parent_wt", "sub_wt", "Edit", "Edit note", "local");
+    child.subagent.as_mut().unwrap().mode = Some("worktree".into());
+    child.subagent.as_mut().unwrap().status = Some("done".into());
+    child.subagent.as_mut().unwrap().patch_path = Some(old_patch.display().to_string());
+    child.messages.push(json!({"role": "user", "content": "change note"}));
+    child.messages.push(json!({"role": "assistant", "content": "changed note"}));
+    store.save(&mut child).unwrap();
+
+    // Mock LLM: step 1 reverts note.txt back to "original\n", step 2 finishes.
+    let step1_sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"e1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\",\\\"content\\\":\\\"original\\\\n\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let step2_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Reverted changes.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+    let (url, _captured) = spawn_mock_sse_server(vec![step1_sse, step2_sse]).await;
+
+    let persistence = SubagentPersistence {
+        store: store.clone(),
+        project_id: "proj".into(),
+    };
+    let endpoint = ModelEndpoint::new(url, "", "local", 32_768);
+    let (_ptx, prx) = watch::channel(false);
+    let (_stx, srx) = watch::channel(false);
+    let req = SubagentRequest {
+        id: "call_resume_revert".into(),
+        role: "Edit".into(),
+        title: "Revert note".into(),
+        prompt: "revert note.txt".into(),
+        mode: SubagentMode::Worktree,
+        resume: Some(child.id.clone()),
+        max_steps: None,
+    };
+    let caps = SubagentCapabilities {
+        runner: None,
+        rules: crate::approval::ApprovalRules::default(),
+        allow_worktree: true,
+        sandbox: crate::SandboxMode::Off,
+        sandbox_writable_paths: Vec::new(),
+        secret_env_vars: Vec::new(),
+    };
+
+    let out = run_subagent_loop_with_capabilities(
+        "proj",
+        "parent_wt",
+        &[WorkspaceFolder { path: dir.clone(), writable: true }],
+        &endpoint,
+        "local",
+        &req,
+        prx,
+        srx,
+        None,
+        Some(&persistence),
+        SubagentBudget::for_endpoint(&endpoint),
+        None,
+        caps,
+    )
+    .await;
+    assert!(out.contains("[Worktree changes: none]"), "{out}");
+
+    let reloaded = store.load("proj", &child.id).unwrap();
+    assert_eq!(
+        reloaded.subagent.as_ref().unwrap().patch_path,
+        None,
+        "stale patch_path must be cleared when resumed worktree finishes with clean empty diff"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
