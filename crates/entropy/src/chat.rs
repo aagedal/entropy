@@ -1306,10 +1306,20 @@ mod tests {
         let store = ChatStore::in_data_dir(&root);
 
         let mut chat = Chat::new("p1");
+        let make_call = |id: &str| {
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": id, "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+            })
+        };
         chat.messages = vec![
             json!({"role": "user", "content": "one"}),
+            make_call("c1"),
             json!({"role": "tool", "tool_call_id": "c1", "content": "x".repeat(1000)}),
+            make_call("c2"),
             json!({"role": "tool", "tool_call_id": "c2", "content": "y".repeat(1000)}),
+            make_call("c3"),
             json!({"role": "tool", "tool_call_id": "c3", "content": "recent"}),
         ];
         let mut active = crate::context::active_messages(&chat);
@@ -1322,14 +1332,14 @@ mod tests {
         assert_eq!(reloaded.prune_state.epoch, 1);
 
         // Forking before `c2` retains only `c1` in prune_state.
-        let forked = reloaded.fork(2);
+        let forked = reloaded.fork(3);
         assert_eq!(forked.prune_state.pruned_count(), 1);
 
         // Compaction retains pruned IDs still in the tail (`c2`) and resets once none remain.
         let mut compacted = reloaded;
-        compacted.set_compaction(2, "Summary".into());
+        compacted.set_compaction(3, "Summary".into());
         assert_eq!(compacted.prune_state.pruned_count(), 1);
-        compacted.set_compaction(4, "Full summary".into());
+        compacted.set_compaction(7, "Full summary".into());
         assert!(compacted.prune_state.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);

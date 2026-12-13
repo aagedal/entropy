@@ -1006,6 +1006,7 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     // Qwen3 XML `<function=...>`, or Mistral `[TOOL_CALLS]` in text when server-side
     // tool-call parsing slips.
     if reply.calls.is_empty()
+        && !disable_tool_calls
         && !tools.is_empty()
         && (reply.content.contains("<tool_call>")
             || reply.content.contains("<function=")

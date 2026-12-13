@@ -312,9 +312,10 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                     .and_then(VecDeque::pop_front)
                     .or_else(|| last_emitted.get(raw_id).cloned());
                 let tool_use_id = match resolved {
-                    Some(None) => continue,
                     Some(Some(id)) => id,
-                    None => alloc_unique_id(raw_id),
+                    // Drop orphaned or skipped `role: "tool"` messages rather than synthesizing an
+                    // unmatched `tool_use_id` that Anthropic Messages rejects with HTTP 400.
+                    Some(None) | None => continue,
                 };
                 let (content_val, is_error) = if msg["content"].is_array() {
                     let blocks = content_to_anthropic_user_blocks(&msg["content"]);
