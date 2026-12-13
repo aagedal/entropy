@@ -93,10 +93,10 @@ pub fn build_responses_request_with_options(
             }
         }
         ReasoningEffort::Off => {
-            // GPT-5 models accept `reasoning.effort = "none"` to disable thinking; o1/o3/o4 reject it.
+            // GPT-5/6 models accept `reasoning.effort = "none"` to disable thinking; o1/o3/o4 reject it.
             let lower = model.to_ascii_lowercase();
             let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
-            if base.starts_with("gpt-5") {
+            if base.starts_with("gpt-5") || base.starts_with("gpt-6") {
                 body["reasoning"] = json!({ "effort": "none" });
             }
         }
@@ -242,7 +242,6 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
     let mut input: Vec<Value> = Vec::new();
     let mut used_ids: HashSet<String> = HashSet::new();
     let mut active_id_queues: HashMap<String, VecDeque<Option<String>>> = HashMap::new();
-    let mut last_emitted: HashMap<String, Option<String>> = HashMap::new();
     let mut next_suffix = 0usize;
     let mut alloc_unique_id = |raw: &str| -> String {
         let base = if raw.is_empty() { "call_0" } else { raw };
@@ -332,7 +331,6 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
                                 .entry(raw_id.to_string())
                                 .or_default()
                                 .push_back(None);
-                            last_emitted.insert(raw_id.to_string(), None);
                             continue;
                         }
                         let call_id = alloc_unique_id(raw_id);
@@ -340,7 +338,6 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
                             .entry(raw_id.to_string())
                             .or_default()
                             .push_back(Some(call_id.clone()));
-                        last_emitted.insert(raw_id.to_string(), Some(call_id.clone()));
                         let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
                         input.push(json!({
                             "type": "function_call",
@@ -355,12 +352,11 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
                 let raw_id = msg["tool_call_id"].as_str().unwrap_or("call_0");
                 let resolved = active_id_queues
                     .get_mut(raw_id)
-                    .and_then(VecDeque::pop_front)
-                    .or_else(|| last_emitted.get(raw_id).cloned());
+                    .and_then(VecDeque::pop_front);
                 let call_id = match resolved {
                     Some(Some(id)) => id,
-                    // Drop orphaned or skipped `role: "tool"` messages rather than synthesizing an
-                    // unmatched `call_id` that OpenAI Responses rejects with HTTP 400.
+                    // Drop duplicate, orphaned, or skipped `role: "tool"` messages rather than
+                    // emitting duplicate/unmatched `call_id`s that OpenAI Responses rejects.
                     Some(None) | None => continue,
                 };
                 let output = if let Some(arr) = msg["content"].as_array() {

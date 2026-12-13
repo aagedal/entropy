@@ -880,18 +880,17 @@ fn renders_status_overlay_split_diff_and_router_model_badges() {
     }
 
     // 3. Split-pane `/diff` renders side-by-side on wide terminals (130x30) with toggle hint.
-    state.overlay = Some(Overlay::Diff {
-        title: "git diff HEAD".into(),
-        lines: vec![
+    state.open_diff_overlay(
+        "git diff HEAD".into(),
+        vec![
             "diff --git a/src/lib.rs b/src/lib.rs".into(),
             "@@ -1,1 +1,1 @@".into(),
             "-old_fn()".into(),
             "+new_fn()".into(),
         ],
-        scroll: 0,
-        split_pane: true,
-        return_to: None,
-    });
+        true,
+        None,
+    );
     let split_frame = render(&state, 130, 30);
     assert!(split_frame.contains("git diff HEAD"), "{split_frame}");
     assert!(split_frame.contains("s modal"), "{split_frame}");
@@ -1944,13 +1943,7 @@ fn launch_screen_animates_across_ticks_and_caches_diff_and_cow_sanitizer() {
     let diff_lines: Vec<String> = (0..120)
         .map(|i| format!("+let line_{i} = {i};"))
         .collect();
-    state.overlay = Some(Overlay::Diff {
-        title: "git diff".into(),
-        lines: diff_lines,
-        scroll: 0,
-        split_pane: false,
-        return_to: None,
-    });
+    state.open_diff_overlay("git diff".into(), diff_lines, false, None);
     term.draw(|f| draw(f, &state)).unwrap();
     let cached_len = state.diff_cache.borrow().rendered.len();
     assert_eq!(cached_len, 120);
@@ -1959,6 +1952,250 @@ fn launch_screen_animates_across_ticks_and_caches_diff_and_cow_sanitizer() {
     }
     term.draw(|f| draw(f, &state)).unwrap();
     assert_eq!(state.diff_cache.borrow().rendered.len(), 120);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn streaming_markdown_cache_does_not_prematurely_commit_gfm_table_on_unterminated_lines() {
+    let table_doc = "| Col A | Col B |\n\
+| --- | --- |\n\
+| 1 | alpha |\n\
+| 2 | beta |\n\n\
+Done.\n";
+    let viewport_w = 64usize;
+    let body_w = viewport_w.saturating_sub(3).max(16);
+    let theme_gen = super::theme_generation();
+    let mut cache = crate::state::StreamingRenderCache::default();
+
+    // Feed 1 byte at a time so we hit both an unterminated delimiter (`| Col A | Col B |\n|---`)
+    // and an unterminated trailing table row (`...| 1 | alpha |\n| 2`).
+    for end in 1..=table_doc.len() {
+        let partial = &table_doc[..end];
+        super::transcript::update_streaming_content_cache(&mut cache, partial, viewport_w, theme_gen);
+
+        if partial == "| Col A | Col B |\n|---" {
+            assert_eq!(
+                cache.prefix_bytes, 0,
+                "header row must not commit while delimiter line is unterminated"
+            );
+        }
+        if partial == "| Col A | Col B |\n| --- | --- |\n| 1 | alpha |\n| 2" {
+            assert_eq!(
+                cache.prefix_bytes, 0,
+                "open table must not commit while the following line is unterminated"
+            );
+        }
+
+        let inc_text: Vec<String> = cache
+            .prefix_lines
+            .iter()
+            .chain(cache.tail_lines.iter())
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+        let full_text: Vec<String> = super::transcript::render_markdown_rows(partial, body_w)
+            .into_iter()
+            .map(|row| {
+                let mut s = String::from("  ");
+                for sp in row {
+                    s.push_str(sp.content.as_ref());
+                }
+                s
+            })
+            .collect();
+        assert_eq!(
+            inc_text, full_text,
+            "streaming markdown cache diverged from full render at byte {end} ({partial:?})"
+        );
+    }
+
+    assert!(
+        cache.prefix_bytes > 0,
+        "completed table followed by a terminated paragraph should commit to prefix_lines"
+    );
+    let joined: String = cache
+        .prefix_lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("─┼─"), "expected rendered GFM table separator:\n{joined}");
+}
+
+#[test]
+fn diff_overlay_cache_keys_on_overlay_id_and_clears_on_reset() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-diff-key-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p_diff_key");
+    let conn = Connection::pending(&crate::connect::ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(65_536),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat,
+    );
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+
+    // Two distinct diffs with identical title, line count, first, middle (index 2), and last lines,
+    // differing ONLY on index 1 (which previously collided under the 3-line sample hash).
+    state.open_diff_overlay(
+        "git diff".into(),
+        vec![
+            "diff --git a/x.rs b/x.rs".into(),
+            "+OLD_LINE_ONE".into(),
+            "+SHARED_MID".into(),
+            "+SHARED_THREE".into(),
+            "+SHARED_LAST".into(),
+        ],
+        false,
+        None,
+    );
+    let first_id = match state.overlay {
+        Some(Overlay::Diff { id, .. }) => id,
+        _ => panic!("expected Overlay::Diff"),
+    };
+    term.draw(|f| draw(f, &state)).unwrap();
+    let frame1 = render_buf_text(term.backend().buffer());
+    assert!(frame1.contains("+OLD_LINE_ONE"), "{frame1}");
+    assert_eq!(state.diff_cache.borrow().overlay_id, first_id);
+
+    state.open_diff_overlay(
+        "git diff".into(),
+        vec![
+            "diff --git a/x.rs b/x.rs".into(),
+            "+NEW_LINE_ONE".into(),
+            "+SHARED_MID".into(),
+            "+SHARED_THREE".into(),
+            "+SHARED_LAST".into(),
+        ],
+        false,
+        None,
+    );
+    let second_id = match state.overlay {
+        Some(Overlay::Diff { id, .. }) => id,
+        _ => panic!("expected Overlay::Diff"),
+    };
+    assert_ne!(first_id, second_id);
+    term.draw(|f| draw(f, &state)).unwrap();
+    let frame2 = render_buf_text(term.backend().buffer());
+    assert!(frame2.contains("+NEW_LINE_ONE"), "cache must miss on new overlay_id:\n{frame2}");
+    assert!(!frame2.contains("+OLD_LINE_ONE"), "stale cached line leaked:\n{frame2}");
+    assert_eq!(state.diff_cache.borrow().overlay_id, second_id);
+
+    // `reset_transient_session_state` clears `diff_cache` memory and keys.
+    state.reset_transient_session_state(false, false);
+    let cache = state.diff_cache.borrow();
+    assert!(cache.rendered.is_empty());
+    assert_eq!(cache.overlay_id, 0);
+    assert_eq!(cache.width, 0);
+    assert_eq!(cache.theme_gen, 0);
+    drop(cache);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn transcript_search_cache_tracks_rolling_live_tool_output_and_close_reopen() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-search-roll-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let mut chat = Chat::new("p_search_roll");
+    chat.messages.push(json!({ "role": "user", "content": "Run noisy command" }));
+    chat.messages.push(json!({
+        "role": "assistant",
+        "content": "Running command now.",
+        "tool_calls": [{
+            "id": "call_roll",
+            "type": "function",
+            "function": { "name": "bash", "arguments": "{\"command\":\"yes\"}" }
+        }]
+    }));
+    let chat_id = chat.id.clone();
+    let conn = Connection::pending(&crate::connect::ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(65_536),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat,
+    );
+    state.busy = true;
+
+    // 1. Saturate `live_tool_outputs` past its 16 KiB rolling cap with 64-byte lines.
+    let filler_line = format!("{}\n", "a".repeat(63));
+    assert_eq!(filler_line.len(), 64);
+    state.apply_event(crate::state::TuiEvent::Harness {
+        turn_id: 0,
+        event: entropy::HarnessEvent::ToolOutput {
+            chat: chat_id.clone(),
+            call: "call_roll".into(),
+            chunk: filler_line.repeat(260),
+        },
+    });
+    assert_eq!(state.live_tool_outputs["call_roll"].len(), 16_384);
+
+    let mut term = Terminal::new(TestBackend::new(100, 26)).unwrap();
+    state.open_transcript_search();
+    if let Some(s) = state.transcript_search.as_mut() {
+        s.query = "sentinel_needle".into();
+    }
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert!(state.transcript_search_matches.borrow().is_empty());
+
+    // Push another 64-byte line containing `sentinel_needle`: byte length stays capped at 16_384
+    // and visible tail line count stays identical, so only `live_tool_output_gen` invalidates cache.
+    let needle_line = format!("sentinel_needle_{}\n", "b".repeat(47));
+    assert_eq!(needle_line.len(), 64);
+    let gen_before = state.live_tool_output_gen;
+    state.apply_event(crate::state::TuiEvent::Harness {
+        turn_id: 0,
+        event: entropy::HarnessEvent::ToolOutput {
+            chat: chat_id,
+            call: "call_roll".into(),
+            chunk: needle_line,
+        },
+    });
+    assert_eq!(state.live_tool_outputs["call_roll"].len(), 16_384);
+    assert_ne!(state.live_tool_output_gen, gen_before);
+
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert!(
+        !state.transcript_search_matches.borrow().is_empty(),
+        "search cache must recompute when live tool output rolls past 16 KiB"
+    );
+
+    // 2. Closing search and immediately reopening with the same query WITHOUT an intermediate draw
+    // must still recompute and repopulate `state.transcript_search_matches`.
+    state.close_transcript_search();
+    assert!(state.transcript_search_matches.borrow().is_empty());
+    assert!(state.transcript_cache.borrow().search.query_lower.is_empty());
+    assert!(state.transcript_cache.borrow().search.layout_key.is_none());
+
+    state.open_transcript_search();
+    if let Some(s) = state.transcript_search.as_mut() {
+        s.query = "sentinel_needle".into();
+    }
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert!(
+        !state.transcript_search_matches.borrow().is_empty(),
+        "reopening search with the same query must repopulate transcript_search_matches"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

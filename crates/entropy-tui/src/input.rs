@@ -135,8 +135,14 @@ pub(crate) fn handle_key_event(
     // composer draft if idle; otherwise require double-tap within ~1.6s to quit.
     if is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('c') {
         if let Some(prev_overlay) = state.overlay.take() {
-            if let Overlay::Themes { original_theme, .. } = prev_overlay {
-                let _ = crate::ui::set_theme_by_name(&original_theme);
+            match prev_overlay {
+                Overlay::Themes { original_theme, .. } => {
+                    let _ = crate::ui::set_theme_by_name(&original_theme);
+                }
+                Overlay::Diff { .. } => {
+                    state.diff_cache.borrow_mut().clear();
+                }
+                _ => {}
             }
             state.overlay_scroll = 0;
             state.confirm_delete_session = None;
@@ -774,9 +780,12 @@ fn handle_overlay_key(
     // return to list; inside filterable modals clear filter first.
     if key.code == KeyCode::Esc {
         match &mut overlay {
-            Overlay::Diff { return_to, .. } if return_to.is_some() => {
+            Overlay::Diff { return_to, .. } => {
+                state.diff_cache.borrow_mut().clear();
                 if let Some(prev) = return_to.take() {
                     state.overlay = Some(*prev);
+                } else {
+                    state.overlay_scroll = 0;
                 }
                 return LoopEffect::None;
             }
@@ -1112,13 +1121,12 @@ fn handle_overlay_key(
                                         let title = format!("Worktree patch: {}", sub.title);
                                         let lines: Vec<String> =
                                             diff.lines().map(str::to_string).collect();
-                                        state.overlay = Some(Overlay::Diff {
+                                        state.open_diff_overlay(
                                             title,
                                             lines,
-                                            scroll: 0,
-                                            split_pane: false,
-                                            return_to: Some(Box::new(overlay)),
-                                        });
+                                            false,
+                                            Some(Box::new(overlay)),
+                                        );
                                         return LoopEffect::None;
                                     }
                                     Ok(_) => {
@@ -1265,7 +1273,7 @@ fn handle_overlay_key(
                 }
             }
         }
-        Overlay::Diff { title, lines, scroll, split_pane, return_to } => {
+        Overlay::Diff { title, lines, scroll, split_pane, return_to, .. } => {
             let max_scroll = state.overlay_max_scroll.get();
             match key.code {
                 KeyCode::Up => {
@@ -1304,6 +1312,7 @@ fn handle_overlay_key(
                     return effect;
                 }
                 KeyCode::Char('q') if no_ctrl_alt => {
+                    state.diff_cache.borrow_mut().clear();
                     if let Some(prev) = return_to.take() {
                         state.overlay = Some(*prev);
                     }

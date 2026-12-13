@@ -3287,3 +3287,82 @@ fn tasks_tool_does_not_hang_when_existing_task_has_usize_max_id() {
     assert_eq!(chat.tasks.len(), 2);
     assert_eq!(chat.tasks[1].id, "1");
 }
+
+#[tokio::test]
+async fn run_turn_recovers_from_repetition_abort_inside_inline_think() {
+    let dir = std::env::temp_dir().join(format!("entropy-rep-inline-think-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut sse_loop = String::from(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<think>Checking the header parser carefully.\\n\"}}]}\n\n",
+    );
+    for _ in 0..10 {
+        sse_loop.push_str(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Repeating the exact same stuck thought over and over again.\\n\"}}]}\n\n",
+        );
+    }
+    sse_loop.push_str("data: [DONE]\n\n");
+
+    let sse_recovered = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Recovered final answer.\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+
+    let (url, captured) =
+        spawn_engine_mock_sse_at("/v1/chat/completions", vec![sse_loop, sse_recovered]).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "analyze"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let sink = Arc::new(CollectingSink::new());
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "qwen4-35b", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_non_interactive(true)
+    .with_max_steps(4);
+
+    run_turn(&sessions, sink.clone(), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "repetition abort inside inline <think> must trigger single-shot recovery"
+    );
+    let second_req: Value = serde_json::from_str(&reqs[1]).unwrap();
+    assert_eq!(second_req["reasoning_effort"], json!("none"));
+    assert!(
+        second_req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("reasoning repeated degenerately"))),
+        "expected reasoning-repetition recovery nudge in second request: {second_req}"
+    );
+    let last = chat.messages.last().unwrap();
+    assert_eq!(last["role"], json!("assistant"));
+    assert_eq!(last["content"], json!("Recovered final answer."));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

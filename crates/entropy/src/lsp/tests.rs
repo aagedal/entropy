@@ -917,3 +917,216 @@ async fn parse_code_actions_preserves_valid_actions_when_sibling_has_unsupported
         .unwrap_err();
     assert!(err.contains("unsupported resource operation `create`"), "{err}");
 }
+
+#[test]
+fn apply_lsp_text_edits_handles_u32_max_without_overflow() {
+    let out_of_range = vec![LspTextEdit {
+        start_line: u32::MAX,
+        start_char: 0,
+        end_line: u32::MAX,
+        end_char: 0,
+        new_text: "x".into(),
+    }];
+    let err = apply_lsp_text_edits("hello\n", &out_of_range).unwrap_err();
+    assert!(
+        err.contains("4294967296"),
+        "expected exact 1-based u64 line number without overflow, got: {err}"
+    );
+
+    let inverted = vec![LspTextEdit {
+        start_line: 0,
+        start_char: u32::MAX,
+        end_line: 0,
+        end_char: 0,
+        new_text: "x".into(),
+    }];
+    let err = apply_lsp_text_edits("hello", &inverted).unwrap_err();
+    assert!(
+        err.contains("1:4294967296..1:1"),
+        "expected exact inverted range without u32 overflow, got: {err}"
+    );
+}
+
+#[test]
+fn parse_workspace_symbols_normalizes_nonexistent_paths_and_saturates_u64_coords() {
+    let root = std::env::temp_dir().join(format!(
+        "entropy-ws-sym-nonexistent-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+
+    let escape_path = root.join("sub").join("..").join("..").join("outside.rs");
+    let inside_path = root.join("a").join("..").join("src").join("lib.rs");
+    let expected_inside = lexical_normalize_path(&inside_path);
+    let huge_coord: u64 = (1u64 << 32) + 5;
+
+    let payload = json!([
+        {
+            "name": "escaped_sym",
+            "kind": 12,
+            "location": {
+                "uri": path_to_file_uri(&escape_path),
+                "range": { "start": { "line": 0, "character": 0 } }
+            }
+        },
+        {
+            "name": "inside_sym",
+            "kind": 12,
+            "location": {
+                "uri": path_to_file_uri(&inside_path),
+                "range": { "start": { "line": huge_coord, "character": huge_coord } }
+            }
+        }
+    ]);
+
+    let syms = parse_workspace_symbols(&payload, &root);
+    assert_eq!(syms.len(), 1, "traversal escape must be rejected: {syms:?}");
+    assert_eq!(syms[0].name, "inside_sym");
+    assert_eq!(syms[0].path, expected_inside);
+    assert_eq!(syms[0].line, u32::MAX);
+    assert_eq!(syms[0].col, u32::MAX);
+}
+
+#[test]
+fn file_stat_fingerprint_enforces_racy_git_age_and_inode_ctime_checks() {
+    let now = SystemTime::now();
+    let old_mtime = now - Duration::from_secs(5);
+    let fresh_mtime = now - Duration::from_millis(200);
+    let future_mtime = now + Duration::from_secs(5);
+
+    let make = |mtime: Option<SystemTime>, len: u64, ctime_sec: i64, ino: u64| {
+        #[cfg(unix)]
+        {
+            FileStatFingerprint {
+                mtime,
+                ctime: (ctime_sec, 0),
+                dev_ino: (1, ino),
+                len,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = ino;
+            let ctime = u64::try_from(ctime_sec)
+                .ok()
+                .map(|secs| std::time::UNIX_EPOCH + Duration::from_secs(secs));
+            FileStatFingerprint { mtime, ctime, len }
+        }
+    };
+
+    let base = make(Some(old_mtime), 42, 1000, 7);
+    assert!(
+        base.can_skip_read(&base, now),
+        "identical metadata older than 1s may take fast-path"
+    );
+
+    // Same-tick / sub-second mtime must never skip content read (racy-git rule).
+    let fresh = make(Some(fresh_mtime), 42, 1000, 7);
+    assert!(
+        !fresh.can_skip_read(&fresh, now),
+        "mtime < 1s old must not skip read"
+    );
+
+    // Clock skew (mtime in future) must not skip read.
+    let skewed = make(Some(future_mtime), 42, 1000, 7);
+    assert!(!skewed.can_skip_read(&skewed, now));
+
+    // Different length must not skip read.
+    let diff_len = make(Some(old_mtime), 43, 1000, 7);
+    assert!(!diff_len.can_skip_read(&base, now));
+
+    // Different ctime must not skip read.
+    let diff_ctime = make(Some(old_mtime), 42, 1001, 7);
+    assert!(!diff_ctime.can_skip_read(&base, now));
+
+    // On Unix, atomic replace changing inode must not skip read.
+    #[cfg(unix)]
+    {
+        let diff_ino = make(Some(old_mtime), 42, 1000, 8);
+        assert!(!diff_ino.can_skip_read(&base, now));
+    }
+}
+
+#[test]
+fn col_lands_on_symbol_rejects_mid_surrogate_utf16_column() {
+    // `let x = "` is 9 UTF-16 code units; `🚀` starts at 1-based UTF-16 col 10 (len_utf16 = 2),
+    // so col 11 lands mid-surrogate and `f` starts at col 12.
+    let line = "let x = \"🚀foo\";";
+    assert!(col_lands_on_symbol(line, 10, "🚀foo"));
+    assert!(
+        !col_lands_on_symbol(line, 11, "🚀foo"),
+        "mid-surrogate UTF-16 column must return false"
+    );
+    assert!(col_lands_on_symbol(line, 12, "🚀foo"));
+
+    // `resolve_symbol_position` must fall through to exact UTF-16 lookup when given a mid-surrogate col.
+    assert_eq!(
+        resolve_symbol_position(line, Some(1), Some(11), Some("🚀foo")),
+        Ok((1, 10))
+    );
+}
+
+#[test]
+fn parse_workspace_edit_rejects_caps_before_parsing_edits() {
+    let uri = path_to_file_uri(Path::new("/tmp/cap_test.rs"));
+    // Deliberately invalid `null` edit items: if `parse_lsp_text_edits` ran first, it would fail
+    // with "LSP TextEdit missing `range`" instead of the edit-count cap error.
+    let too_many_null_edits = vec![Value::Null; MAX_LSP_WORKSPACE_TEXT_EDITS + 1];
+
+    let doc_changes_err = parse_workspace_edit(&json!({
+        "documentChanges": [{
+            "textDocument": { "uri": &uri, "version": 1 },
+            "edits": &too_many_null_edits
+        }]
+    }))
+    .unwrap_err();
+    assert!(
+        doc_changes_err.contains("exceeded maximum") && doc_changes_err.contains("text edits"),
+        "expected edit-count cap before parsing in documentChanges, got: {doc_changes_err}"
+    );
+
+    let changes_err = parse_workspace_edit(&json!({
+        "changes": {
+            &uri: &too_many_null_edits
+        }
+    }))
+    .unwrap_err();
+    assert!(
+        changes_err.contains("exceeded maximum") && changes_err.contains("text edits"),
+        "expected edit-count cap before parsing in changes, got: {changes_err}"
+    );
+
+    // File-count cap must also trigger before parsing the (N+1)th file's malformed edit array.
+    let valid_edit = json!({
+        "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+        "newText": "a"
+    });
+    let mut doc_entries = Vec::with_capacity(MAX_LSP_WORKSPACE_EDIT_FILES + 1);
+    let mut changes_map = serde_json::Map::new();
+    for i in 0..MAX_LSP_WORKSPACE_EDIT_FILES {
+        let u = path_to_file_uri(Path::new(&format!("/tmp/cap_file_{i:04}.rs")));
+        doc_entries.push(json!({
+            "textDocument": { "uri": &u, "version": 1 },
+            "edits": [&valid_edit]
+        }));
+        changes_map.insert(u, json!([&valid_edit]));
+    }
+    let overflow_uri = path_to_file_uri(Path::new("/tmp/cap_file_zzzz_overflow.rs"));
+    doc_entries.push(json!({
+        "textDocument": { "uri": &overflow_uri, "version": 1 },
+        "edits": [Value::Null]
+    }));
+    changes_map.insert(overflow_uri, json!([Value::Null]));
+
+    let doc_files_err = parse_workspace_edit(&json!({ "documentChanges": doc_entries })).unwrap_err();
+    assert!(
+        doc_files_err.contains("exceeded maximum") && doc_files_err.contains("files"),
+        "expected file-count cap before parsing in documentChanges, got: {doc_files_err}"
+    );
+
+    let changes_files_err = parse_workspace_edit(&json!({ "changes": changes_map })).unwrap_err();
+    assert!(
+        changes_files_err.contains("exceeded maximum") && changes_files_err.contains("files"),
+        "expected file-count cap before parsing in changes, got: {changes_files_err}"
+    );
+}

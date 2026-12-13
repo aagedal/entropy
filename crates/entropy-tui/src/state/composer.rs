@@ -954,31 +954,15 @@ impl AppState {
         let Some((_, query)) = self.active_at_mention() else {
             return Vec::new();
         };
-        let files_len = self.workspace_files.len();
-        let fp = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            files_len.hash(&mut h);
-            if let Some(first) = self.workspace_files.first() {
-                first.hash(&mut h);
-            }
-            if let Some(last) = self.workspace_files.last() {
-                last.hash(&mut h);
-            }
-            h.finish()
-        };
+        let files_gen = self.workspace_files_gen;
         let mut cache = self.at_suggest_cache.borrow_mut();
-        if cache.files_len == files_len
-            && cache.files_fingerprint == fp
-            && cache.query == query
-        {
+        if cache.files_gen == Some(files_gen) && cache.query == query {
             return cache.items.clone();
         }
         let items = files::match_files(&self.workspace_files, query, 10);
         cache.query.clear();
         cache.query.push_str(query);
-        cache.files_len = files_len;
-        cache.files_fingerprint = fp;
+        cache.files_gen = Some(files_gen);
         cache.items = items.clone();
         items
     }

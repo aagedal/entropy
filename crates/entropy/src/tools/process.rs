@@ -346,9 +346,28 @@ where
         DoubleQuoted,
     }
 
+    #[cfg(not(windows))]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FrameKind {
+        Root,
+        CmdSubst { paren_depth: usize },
+        Backtick,
+    }
+
+    struct QuoteFrame {
+        state: QuoteState,
+        quote_open_out_idx: Option<usize>,
+        #[cfg(not(windows))]
+        kind: FrameKind,
+    }
+
     let mut out = String::with_capacity(template.len());
-    let mut state = QuoteState::Outside;
-    let mut quote_open_out_idx: Option<usize> = None;
+    let mut frames = vec![QuoteFrame {
+        state: QuoteState::Outside,
+        quote_open_out_idx: None,
+        #[cfg(not(windows))]
+        kind: FrameKind::Root,
+    }];
     #[cfg_attr(windows, allow(unused_mut))]
     let mut escaped = false;
     let mut i = 0;
@@ -361,24 +380,43 @@ where
             let key = &template[i + 2..i + 2 + close];
             if let Some(val) = lookup(key) {
                 let end = i + 2 + close + 2;
-                match state {
+                #[cfg(not(windows))]
+                let backtick_depth = frames
+                    .iter()
+                    .filter(|f| f.kind == FrameKind::Backtick)
+                    .count();
+                let frame = frames.last_mut().unwrap();
+                match frame.state {
                     QuoteState::Outside => {
                         #[cfg(not(windows))]
                         if ends_with_unescaped_dollar(&out) {
                             out.push_str("\"\"");
                         }
+                        #[cfg(not(windows))]
+                        out.push_str(&escape_for_backticks(
+                            &shell_single_quote(&val),
+                            backtick_depth,
+                        ));
+                        #[cfg(windows)]
                         out.push_str(&shell_single_quote(&val));
                         i = end;
                     }
                     QuoteState::SingleQuoted => {
-                        let is_sole_token = quote_open_out_idx
+                        let is_sole_token = frame
+                            .quote_open_out_idx
                             .is_some_and(|idx| idx + 1 == out.len())
                             && template[end..].starts_with('\'');
                         if is_sole_token {
                             out.pop();
+                            #[cfg(not(windows))]
+                            out.push_str(&escape_for_backticks(
+                                &shell_single_quote(&val),
+                                backtick_depth,
+                            ));
+                            #[cfg(windows)]
                             out.push_str(&shell_single_quote(&val));
-                            state = QuoteState::Outside;
-                            quote_open_out_idx = None;
+                            frame.state = QuoteState::Outside;
+                            frame.quote_open_out_idx = None;
                             i = end + 1;
                         } else {
                             #[cfg(windows)]
@@ -387,16 +425,20 @@ where
                             }
                             #[cfg(not(windows))]
                             {
-                                out.push_str(&val.replace('\'', "'\\''"));
+                                out.push_str(&escape_for_backticks(
+                                    &val.replace('\'', "'\\''"),
+                                    backtick_depth,
+                                ));
                             }
-                            quote_open_out_idx = None;
+                            frame.quote_open_out_idx = None;
                             i = end;
                         }
                     }
                     QuoteState::AnsiCQuoted => {
                         // Inside bash/zsh `$'...'`, backslashes are escape characters, so plain
                         // `'\''` substitution can break out when `val` contains `\'` or ends with `\`.
-                        let is_sole_token = quote_open_out_idx
+                        let is_sole_token = frame
+                            .quote_open_out_idx
                             .is_some_and(|idx| idx + 2 == out.len())
                             && template[end..].starts_with('\'');
                         if is_sole_token {
@@ -407,33 +449,54 @@ where
                             if ends_with_unescaped_dollar(&out) {
                                 out.push_str("\"\"");
                             }
+                            #[cfg(not(windows))]
+                            out.push_str(&escape_for_backticks(
+                                &shell_single_quote(&val),
+                                backtick_depth,
+                            ));
+                            #[cfg(windows)]
                             out.push_str(&shell_single_quote(&val));
-                            state = QuoteState::Outside;
-                            quote_open_out_idx = None;
+                            frame.state = QuoteState::Outside;
+                            frame.quote_open_out_idx = None;
                             i = end + 1;
                         } else {
                             // Close `$'...'`, splice a safe single-quoted literal, and reopen `$'`.
                             out.push('\'');
+                            #[cfg(not(windows))]
+                            out.push_str(&escape_for_backticks(
+                                &shell_single_quote(&val),
+                                backtick_depth,
+                            ));
+                            #[cfg(windows)]
                             out.push_str(&shell_single_quote(&val));
                             out.push_str("$'");
-                            quote_open_out_idx = None;
+                            frame.quote_open_out_idx = None;
                             i = end;
                         }
                     }
                     QuoteState::DoubleQuoted => {
                         #[cfg(not(windows))]
-                        let preceded_by_dollar = quote_open_out_idx
+                        let preceded_by_dollar = frame
+                            .quote_open_out_idx
                             .is_some_and(|idx| ends_with_unescaped_dollar(&out[..idx]));
                         #[cfg(windows)]
                         let preceded_by_dollar = false;
                         let is_sole_token = !preceded_by_dollar
-                            && quote_open_out_idx.is_some_and(|idx| idx + 1 == out.len())
+                            && frame
+                                .quote_open_out_idx
+                                .is_some_and(|idx| idx + 1 == out.len())
                             && template[end..].starts_with('"');
                         if is_sole_token {
                             out.pop();
+                            #[cfg(not(windows))]
+                            out.push_str(&escape_for_backticks(
+                                &shell_single_quote(&val),
+                                backtick_depth,
+                            ));
+                            #[cfg(windows)]
                             out.push_str(&shell_single_quote(&val));
-                            state = QuoteState::Outside;
-                            quote_open_out_idx = None;
+                            frame.state = QuoteState::Outside;
+                            frame.quote_open_out_idx = None;
                             i = end + 1;
                         } else {
                             #[cfg(windows)]
@@ -451,10 +514,13 @@ where
                             #[cfg(not(windows))]
                             {
                                 out.push('"');
-                                out.push_str(&shell_single_quote(&val));
+                                out.push_str(&escape_for_backticks(
+                                    &shell_single_quote(&val),
+                                    backtick_depth,
+                                ));
                                 out.push('"');
                             }
-                            quote_open_out_idx = None;
+                            frame.quote_open_out_idx = None;
                             i = end;
                         }
                     }
@@ -471,7 +537,8 @@ where
             i += ch_len;
             continue;
         }
-        match state {
+        let cur_state = frames.last().unwrap().state;
+        match cur_state {
             QuoteState::Outside => {
                 #[cfg(not(windows))]
                 if ch == '\\' {
@@ -481,24 +548,84 @@ where
                     continue;
                 }
                 #[cfg(not(windows))]
+                if ch == '$' && template[i + ch_len..].starts_with('(') {
+                    frames.push(QuoteFrame {
+                        state: QuoteState::Outside,
+                        quote_open_out_idx: None,
+                        kind: FrameKind::CmdSubst { paren_depth: 0 },
+                    });
+                    out.push_str("$(");
+                    i += ch_len + 1;
+                    continue;
+                }
+                #[cfg(not(windows))]
                 if ch == '$' && template[i + ch_len..].starts_with('\'') {
-                    quote_open_out_idx = Some(out.len());
-                    state = QuoteState::AnsiCQuoted;
+                    let frame = frames.last_mut().unwrap();
+                    frame.quote_open_out_idx = Some(out.len());
+                    frame.state = QuoteState::AnsiCQuoted;
                     out.push_str("$'");
                     i += ch_len + 1;
                     continue;
                 }
                 #[cfg(not(windows))]
+                if ch == '`' {
+                    if frames.last().unwrap().kind == FrameKind::Backtick && frames.len() > 1 {
+                        frames.pop();
+                    } else {
+                        frames.push(QuoteFrame {
+                            state: QuoteState::Outside,
+                            quote_open_out_idx: None,
+                            kind: FrameKind::Backtick,
+                        });
+                    }
+                    out.push(ch);
+                    i += ch_len;
+                    continue;
+                }
+                #[cfg(not(windows))]
+                if ch == '(' {
+                    if let FrameKind::CmdSubst { paren_depth } =
+                        &mut frames.last_mut().unwrap().kind
+                    {
+                        *paren_depth += 1;
+                    }
+                    out.push(ch);
+                    i += ch_len;
+                    continue;
+                }
+                #[cfg(not(windows))]
+                if ch == ')' {
+                    let pop_frame = match &mut frames.last_mut().unwrap().kind {
+                        FrameKind::CmdSubst { paren_depth } => {
+                            if *paren_depth > 0 {
+                                *paren_depth -= 1;
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                        FrameKind::Root | FrameKind::Backtick => false,
+                    };
+                    if pop_frame && frames.len() > 1 {
+                        frames.pop();
+                    }
+                    out.push(ch);
+                    i += ch_len;
+                    continue;
+                }
+                #[cfg(not(windows))]
                 if ch == '\'' {
-                    quote_open_out_idx = Some(out.len());
-                    state = QuoteState::SingleQuoted;
+                    let frame = frames.last_mut().unwrap();
+                    frame.quote_open_out_idx = Some(out.len());
+                    frame.state = QuoteState::SingleQuoted;
                     out.push(ch);
                     i += ch_len;
                     continue;
                 }
                 if ch == '"' {
-                    quote_open_out_idx = Some(out.len());
-                    state = QuoteState::DoubleQuoted;
+                    let frame = frames.last_mut().unwrap();
+                    frame.quote_open_out_idx = Some(out.len());
+                    frame.state = QuoteState::DoubleQuoted;
                     out.push(ch);
                     i += ch_len;
                     continue;
@@ -507,8 +634,9 @@ where
             }
             QuoteState::SingleQuoted => {
                 if ch == '\'' {
-                    state = QuoteState::Outside;
-                    quote_open_out_idx = None;
+                    let frame = frames.last_mut().unwrap();
+                    frame.state = QuoteState::Outside;
+                    frame.quote_open_out_idx = None;
                 }
                 out.push(ch);
             }
@@ -521,8 +649,9 @@ where
                     continue;
                 }
                 if ch == '\'' {
-                    state = QuoteState::Outside;
-                    quote_open_out_idx = None;
+                    let frame = frames.last_mut().unwrap();
+                    frame.state = QuoteState::Outside;
+                    frame.quote_open_out_idx = None;
                 }
                 out.push(ch);
             }
@@ -534,9 +663,34 @@ where
                     i += ch_len;
                     continue;
                 }
+                #[cfg(not(windows))]
+                if ch == '$' && template[i + ch_len..].starts_with('(') {
+                    frames.last_mut().unwrap().quote_open_out_idx = None;
+                    frames.push(QuoteFrame {
+                        state: QuoteState::Outside,
+                        quote_open_out_idx: None,
+                        kind: FrameKind::CmdSubst { paren_depth: 0 },
+                    });
+                    out.push_str("$(");
+                    i += ch_len + 1;
+                    continue;
+                }
+                #[cfg(not(windows))]
+                if ch == '`' {
+                    frames.last_mut().unwrap().quote_open_out_idx = None;
+                    frames.push(QuoteFrame {
+                        state: QuoteState::Outside,
+                        quote_open_out_idx: None,
+                        kind: FrameKind::Backtick,
+                    });
+                    out.push(ch);
+                    i += ch_len;
+                    continue;
+                }
                 if ch == '"' {
-                    state = QuoteState::Outside;
-                    quote_open_out_idx = None;
+                    let frame = frames.last_mut().unwrap();
+                    frame.state = QuoteState::Outside;
+                    frame.quote_open_out_idx = None;
                 }
                 out.push(ch);
             }
@@ -545,6 +699,25 @@ where
     }
 
     out
+}
+
+#[cfg(not(windows))]
+fn escape_for_backticks(s: &str, depth: usize) -> String {
+    if depth == 0 {
+        return s.to_string();
+    }
+    let mut cur = s.to_string();
+    for _ in 0..depth {
+        let mut next = String::with_capacity(cur.len());
+        for ch in cur.chars() {
+            if matches!(ch, '\\' | '`' | '$') {
+                next.push('\\');
+            }
+            next.push(ch);
+        }
+        cur = next;
+    }
+    cur
 }
 
 /// Single-pass `{{key}}` template substitution for custom tool commands.
@@ -1630,6 +1803,16 @@ impl BackgroundProcessManager {
         runner: &dyn CommandRunner,
         command: &str,
     ) -> Result<String, String> {
+        self.start_with_id(runner, command)
+            .await
+            .map(|(_, msg)| msg)
+    }
+
+    pub(crate) async fn start_with_id(
+        &self,
+        runner: &dyn CommandRunner,
+        command: &str,
+    ) -> Result<(String, String), String> {
         self.prepare_slot()?;
 
         #[cfg_attr(not(unix), allow(unused_mut))]
@@ -1688,7 +1871,7 @@ impl BackgroundProcessManager {
             msg.push_str("\n\nInitial output:\n");
             msg.push_str(&clip(&initial_out, 4_000));
         }
-        Ok(msg)
+        Ok((id, msg))
     }
 
     /// Reads new output (or recent tail when nothing new arrived) and status of background job `id`.
@@ -1804,6 +1987,7 @@ impl BackgroundProcessManager {
             .await;
         }
 
+        #[cfg(unix)]
         {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             let remaining_pid = if st.exit_summary.is_none() {
@@ -1811,12 +1995,21 @@ impl BackgroundProcessManager {
             } else {
                 None
             };
-            #[cfg(unix)]
             kill_process_group(remaining_pid);
-            #[cfg(not(unix))]
-            {
-                let _ = remaining_pid;
-                kill_process_group(pid);
+        }
+        #[cfg(not(unix))]
+        {
+            let remaining_pid = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.exit_summary.is_none() {
+                    st.pid.take()
+                } else {
+                    None
+                }
+            };
+            if remaining_pid.is_some() {
+                let _ =
+                    tokio::task::spawn_blocking(move || kill_process_group(remaining_pid)).await;
             }
         }
         let _ = pid;
@@ -1913,6 +2106,37 @@ fn terminate_process_group(pid: Option<u32>) {
     {
         unsafe {
             libc::kill(-raw, libc::SIGTERM);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn child_has_exited_unreaped(pid: Option<u32>) -> bool {
+    let Some(pid) = pid else {
+        return false;
+    };
+    let id = libc::id_t::from(pid);
+    if id == 0 {
+        return false;
+    }
+    loop {
+        let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `waitid(P_PID, id, ..., WEXITED | WNOHANG | WNOWAIT)` probes whether our direct
+        // child `pid` has exited without reaping it, keeping its PID pinned as a zombie so any
+        // subsequent `kill(-pgid, SIGKILL)` can never target an OS-recycled PID.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &mut siginfo,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return siginfo.si_signo == libc::SIGCHLD;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
         }
     }
 }
@@ -2267,11 +2491,20 @@ async fn run_process_or_background(
                 }
             },
             _ = &mut idle_deadline, if idle_armed => {
-                if let Ok(Some(status)) = child.try_wait() {
+                #[cfg(unix)]
+                let child_exited = child_has_exited_unreaped(group_guard.0);
+                #[cfg(not(unix))]
+                let child_exited = if let Ok(Some(status)) = child.try_wait() {
+                    reaped_status = Some(status);
+                    true
+                } else {
+                    false
+                };
+                if child_exited {
                     // Direct child already exited while stdout/stderr stayed open and silent for
                     // `idle_timeout` (e.g. an orphaned background grandchild kept the pipes open).
-                    // Briefly drain any buffered output, then tear down remaining processes in the
-                    // group so we neither hang until `timeout` nor leak grandchildren.
+                    // On Unix `child_has_exited_unreaped` left the child as an unreaped zombie so
+                    // its PID/PGID stay pinned during the brief drain and `kill_process_group`.
                     let drain_deadline = tokio::time::sleep(Duration::from_millis(50));
                     tokio::pin!(drain_deadline);
                     while !(out_done && err_done) {
@@ -2292,7 +2525,10 @@ async fn run_process_or_background(
                     } else {
                         group_guard.0 = None;
                     }
-                    reaped_status = Some(status);
+                    #[cfg(unix)]
+                    if let Ok(Some(status)) = child.try_wait() {
+                        reaped_status = Some(status);
+                    }
                     break;
                 }
                 if bg_manager.prepare_slot().is_ok() {

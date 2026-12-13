@@ -1653,3 +1653,550 @@ async fn acp_sink_preserves_entropy_display_chains_diffs_and_avoids_think_duplic
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn acp_sink_delta_reset_and_message_overlap_do_not_truncate_leading_text() {
+    use entropy::{EventSink, HarnessEvent};
+
+    // Unit checks on `unemitted_tail` overlap computation.
+    assert_eq!(sink::unemitted_tail("<think>plan</think>Hel", "Hello world"), "lo world");
+    assert_eq!(sink::unemitted_tail("<think>plan</think>", "Hello world"), "Hello world");
+    assert_eq!(sink::unemitted_tail("<think>plan</think>Answer.", "Answer."), "");
+    assert_eq!(sink::unemitted_tail("Hello world extra", "Hello world"), "");
+    assert_eq!(sink::unemitted_tail("Hello", "Hello world"), " world");
+    assert_eq!(sink::unemitted_tail("你好世界", "世界和平"), "和平");
+
+    let dir = std::env::temp_dir().join(format!("entropy-acp-sink-overlap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (closed_tx, _closed_rx) = watch::channel(false);
+    let (writer, _closed_rx2, writer_done) =
+        AsyncFrameWriter::spawn(Box::new(SharedBuffer(out_buf.clone())), 64, closed_tx);
+    let sessions = Arc::new(SessionManager::new());
+    let pending_reqs = Arc::new(Mutex::new(HashMap::new()));
+    let next_id = Arc::new(AtomicU64::new(1));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (acp_sink, flusher) = sink::AcpEventSink::new(
+        "s_overlap".into(),
+        dir.clone(),
+        writer.clone(),
+        sessions,
+        pending_reqs,
+        next_id,
+        cancelled,
+    );
+
+    // Case 1: streamed `<think>plan</think>Hel` followed by normalized final `Hello world` -> emits `lo world`.
+    acp_sink.emit(HarnessEvent::Delta {
+        chat: "s_overlap".into(),
+        content: "<think>plan</think>Hel".into(),
+        reasoning: String::new(),
+    });
+    acp_sink.emit(HarnessEvent::Message {
+        chat: "s_overlap".into(),
+        message: json!({
+            "role": "assistant",
+            "content": "Hello world"
+        }),
+    });
+
+    // Case 2: streamed `<think>plan</think>` followed by normalized final `Hello world` -> emits full `Hello world`.
+    // Wait briefly so the flusher drains durable items before the next Delta.
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    acp_sink.emit(HarnessEvent::Delta {
+        chat: "s_overlap".into(),
+        content: "<think>plan</think>".into(),
+        reasoning: "alpha".into(),
+    });
+    // Case 3: divergent Delta of same length (`bravo` != `alpha`) resets cursor and emits `bravo`.
+    acp_sink.emit(HarnessEvent::Delta {
+        chat: "s_overlap".into(),
+        content: "<think>plan</think>".into(),
+        reasoning: "bravo".into(),
+    });
+    acp_sink.emit(HarnessEvent::Message {
+        chat: "s_overlap".into(),
+        message: json!({
+            "role": "assistant",
+            "reasoning": "bravo!",
+            "content": "Hello world"
+        }),
+    });
+
+    drop(acp_sink);
+    let _ = flusher.await;
+    drop(writer);
+    let _ = writer_done.await;
+
+    let emitted = read_emitted_json(&out_buf);
+    let msg_chunks: Vec<&str> = emitted
+        .iter()
+        .filter(|m| m["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .filter_map(|m| m["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        msg_chunks,
+        vec!["<think>plan</think>Hel", "lo world", "<think>plan</think>", "Hello world"],
+        "unexpected message chunks: {msg_chunks:?}"
+    );
+
+    let thought_chunks: Vec<&str> = emitted
+        .iter()
+        .filter(|m| m["params"]["update"]["sessionUpdate"] == "agent_thought_chunk")
+        .filter_map(|m| m["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert_eq!(
+        thought_chunks,
+        vec!["alpha", "bravo", "!"],
+        "unexpected thought chunks: {thought_chunks:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn acp_host_fs_write_returns_cancelled_even_when_write_disabled() {
+    use entropy::HostFileSystem as _;
+
+    let out_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let (closed_tx, closed_rx) = watch::channel(false);
+    let (writer, _writer_closed_rx, writer_done) =
+        AsyncFrameWriter::spawn(Box::new(SharedBuffer(out_buf)), 16, closed_tx.clone());
+    let pending: PendingClientRequests = Arc::new(Mutex::new(HashMap::new()));
+    let next_req_id = Arc::new(AtomicU64::new(1));
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+
+    let fs = host::AcpHostFileSystem::new(
+        "s_write_cancel".into(),
+        PathBuf::from("."),
+        writer.clone(),
+        pending,
+        next_req_id,
+        closed_rx,
+        cancel_rx,
+        true,
+        false,
+    );
+
+    // Active (not cancelled, transport open) with `write_enabled = false` falls back (`Ok(false)`).
+    let res = fs.write_text_file(Path::new("demo.txt"), "data").await;
+    assert_eq!(res, Ok(false));
+
+    // Cancelled turn must return `Err("cancelled")` instead of falling through to local disk.
+    let _ = cancel_tx.send(true);
+    let res_cancelled = fs.write_text_file(Path::new("demo.txt"), "data").await;
+    assert_eq!(res_cancelled, Err("cancelled".into()));
+
+    // Closed transport with cancel=false must also return `Err("cancelled")`.
+    let _ = cancel_tx.send(false);
+    let _ = closed_tx.send(true);
+    let res_closed = fs.write_text_file(Path::new("demo.txt"), "data").await;
+    assert_eq!(res_closed, Err("cancelled".into()));
+
+    drop(writer);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), writer_done).await;
+}
+
+#[tokio::test]
+async fn acp_set_config_option_approvals_never_auto_allows_mid_turn() {
+    let root = std::env::temp_dir().join(format!("entropy-acp-midturn-never-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_bash_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf one\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let step2 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_bash_2\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf two\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let step3 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"All done.\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let base_url = spawn_mock_llm(vec![step1, step2, step3]).await;
+
+    let cfg = AcpConfig {
+        workspace_root: root.clone(),
+        store: ChatStore::at(root.join("chats")),
+        connection: mock_connection(base_url),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Commands,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 6,
+        workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let new_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session/new",
+        "params": { "cwd": root.display().to_string(), "mcpServers": [] }
+    });
+    client_tx
+        .write_all(format!("{new_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let session_id = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if let Some(resp) = msgs.iter().find(|m| m.get("id") == Some(&json!(1))) {
+            break resp["result"]["sessionId"].as_str().unwrap().to_string();
+        }
+    };
+
+    let prompt_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "Run two commands" }]
+        }
+    });
+    client_tx
+        .write_all(format!("{prompt_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    // Wait for first permission prompt, then switch approvals to `never` mid-turn.
+    let perm_req_id = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if let Some(req) = msgs
+            .iter()
+            .find(|m| m.get("method").and_then(Value::as_str) == Some("session/request_permission"))
+        {
+            break req["id"].as_u64().unwrap();
+        }
+    };
+    let set_never = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/set_config_option",
+        "params": { "sessionId": session_id, "configId": "approvals", "value": "never" }
+    });
+    client_tx
+        .write_all(format!("{set_never}\n").as_bytes())
+        .await
+        .unwrap();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if msgs.iter().any(|m| m.get("id") == Some(&json!(3))) {
+            break;
+        }
+    }
+
+    // Approve call 1 with `allow_once`; call 2 must run automatically without a second prompt.
+    let perm_resp = json!({
+        "jsonrpc": "2.0",
+        "id": perm_req_id,
+        "result": { "outcome": { "outcome": "selected", "optionId": "allow_once" } }
+    });
+    client_tx
+        .write_all(format!("{perm_resp}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let prompt_res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            let msgs = read_emitted_json(&out_buf);
+            if let Some(resp) = msgs.iter().find(|m| m.get("id") == Some(&json!(2))) {
+                return resp.clone();
+            }
+        }
+    })
+    .await
+    .expect("second bash call should auto-allow after mid-turn approvals=never");
+    assert_eq!(prompt_res["result"]["stopReason"], "end_turn");
+
+    drop(client_tx);
+    server.await.unwrap();
+
+    let msgs = read_emitted_json(&out_buf);
+    let perm_count = msgs
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/request_permission"))
+        .count();
+    assert_eq!(perm_count, 1, "expected only 1 permission request before approvals=never");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn acp_checkpoints_trimmed_to_max_persisted_on_turn_and_redo() {
+    let root = std::env::temp_dir().join(format!("entropy-acp-ckpt-cap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let target = root.join("item.txt");
+    std::fs::write(&target, "v0\n").unwrap();
+
+    let store = ChatStore::at(root.join("chats"));
+    let project_id = project_id_for_path(&std::fs::canonicalize(&root).unwrap_or(root.clone()));
+    let mut seeded = Chat::new(&project_id);
+    seeded.title = "Ckpt cap".into();
+    store.save(&mut seeded).unwrap();
+    let seeded_id = seeded.id.clone();
+
+    let make_ckpt = |label: &str| {
+        let rec = CheckpointRecorder::new(0, label);
+        rec.record_before_write(&target);
+        rec.finish().unwrap()
+    };
+    let initial: Vec<_> = (0..crate::state::MAX_PERSISTED_CHECKPOINTS)
+        .map(|i| make_ckpt(&format!("seed-{i}")))
+        .collect();
+    store
+        .save_checkpoints(&project_id, &seeded_id, &initial)
+        .unwrap();
+
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_write\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"item.txt\\\",\\\"content\\\":\\\"v1\\\\n\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let step2 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Wrote v1.\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let base_url = spawn_mock_llm(vec![step1, step2]).await;
+
+    let cfg = AcpConfig {
+        workspace_root: root.clone(),
+        store: store.clone(),
+        connection: mock_connection(base_url),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 4,
+        workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let resume_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session/resume",
+        "params": { "sessionId": seeded_id, "cwd": root.display().to_string() }
+    });
+    let prompt_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": seeded_id,
+            "prompt": [{ "type": "text", "text": "Write v1" }]
+        }
+    });
+    client_tx
+        .write_all(format!("{resume_req}\n{prompt_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        if read_emitted_json(&out_buf)
+            .iter()
+            .any(|m| m.get("id") == Some(&json!(2)))
+        {
+            break;
+        }
+    }
+
+    let after_turn = store.load_checkpoints(&project_id, &seeded_id);
+    assert_eq!(after_turn.len(), crate::state::MAX_PERSISTED_CHECKPOINTS);
+    assert_eq!(after_turn.last().unwrap().label, "Write v1");
+
+    // Undo latest checkpoint, re-pad disk to the cap, then redo and confirm cap is enforced.
+    let undo_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": seeded_id,
+            "prompt": [{ "type": "text", "text": "/undo" }]
+        }
+    });
+    client_tx
+        .write_all(format!("{undo_req}\n").as_bytes())
+        .await
+        .unwrap();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        if read_emitted_json(&out_buf)
+            .iter()
+            .any(|m| m.get("id") == Some(&json!(3)))
+        {
+            break;
+        }
+    }
+    let mut padded = store.load_checkpoints(&project_id, &seeded_id);
+    while padded.len() < crate::state::MAX_PERSISTED_CHECKPOINTS {
+        padded.push(make_ckpt("pad"));
+    }
+    store
+        .save_checkpoints(&project_id, &seeded_id, &padded)
+        .unwrap();
+
+    let redo_req = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": seeded_id,
+            "prompt": [{ "type": "text", "text": "/redo" }]
+        }
+    });
+    client_tx
+        .write_all(format!("{redo_req}\n").as_bytes())
+        .await
+        .unwrap();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        if read_emitted_json(&out_buf)
+            .iter()
+            .any(|m| m.get("id") == Some(&json!(4)))
+        {
+            break;
+        }
+    }
+
+    let after_redo = store.load_checkpoints(&project_id, &seeded_id);
+    assert_eq!(after_redo.len(), crate::state::MAX_PERSISTED_CHECKPOINTS);
+
+    drop(client_tx);
+    server.await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn acp_step_limit_error_maps_to_max_turn_requests() {
+    assert!(is_step_limit_error("reached 4 steps without finishing"));
+    assert!(is_step_limit_error("step limit reached while draining follow-up"));
+    assert!(!is_step_limit_error("upstream HTTP 500"));
+
+    let root = std::env::temp_dir().join(format!("entropy-acp-step-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_read\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+    let base_url = spawn_mock_llm(vec![step1]).await;
+
+    let cfg = AcpConfig {
+        workspace_root: root.clone(),
+        store: ChatStore::at(root.join("chats")),
+        connection: mock_connection(base_url),
+        config: EntropyConfig::default(),
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        max_steps: 1,
+        workspace_trusted: false,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let new_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session/new",
+        "params": { "cwd": root.display().to_string(), "mcpServers": [] }
+    });
+    client_tx
+        .write_all(format!("{new_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let session_id = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if let Some(resp) = msgs.iter().find(|m| m.get("id") == Some(&json!(1))) {
+            break resp["result"]["sessionId"].as_str().unwrap().to_string();
+        }
+    };
+
+    let prompt_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "Read a.txt" }]
+        }
+    });
+    client_tx
+        .write_all(format!("{prompt_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let prompt_res = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let msgs = read_emitted_json(&out_buf);
+        if let Some(resp) = msgs.iter().find(|m| m.get("id") == Some(&json!(2))) {
+            break resp.clone();
+        }
+    };
+    assert!(prompt_res.get("error").is_none(), "expected stopReason result, got error: {prompt_res}");
+    assert_eq!(prompt_res["result"]["stopReason"], "max_turn_requests");
+
+    drop(client_tx);
+    server.await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

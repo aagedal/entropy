@@ -3484,3 +3484,549 @@ fn anthropic_uses_four_cache_breakpoints_and_local_slot_registry_caches() {
     record_local_total_slots("http://127.0.0.1:49199/props", 4);
     assert_eq!(cached_local_total_slots(url), Some(4));
 }
+
+#[test]
+fn clamp_reply_limit_inserts_ceiling_when_omitted_and_room_is_known() {
+    let sglang_msg = "This model's maximum context length is 262144 tokens. However, you requested 262500 tokens (200000 in the messages, 62500 in the completion).";
+    let expected_room = 262_144 - 200_000 - 256;
+
+    // OpenAiCompletions non-reasoning model without explicit max_tokens -> inserts `max_tokens`.
+    let mut oai_plain = json!({ "model": "qwen3-32b", "messages": [], "stream": true });
+    assert!(clamp_reply_limit_in_body(
+        WireProtocol::OpenAiCompletions,
+        &mut oai_plain,
+        sglang_msg
+    ));
+    assert_eq!(oai_plain["max_tokens"], json!(expected_room));
+    assert!(oai_plain.get("max_completion_tokens").is_none());
+
+    // OpenAiCompletions reasoning model without explicit limit -> inserts `max_completion_tokens`.
+    let mut oai_reasoning = json!({ "model": "gpt-5", "messages": [], "stream": true });
+    assert!(clamp_reply_limit_in_body(
+        WireProtocol::OpenAiCompletions,
+        &mut oai_reasoning,
+        sglang_msg
+    ));
+    assert_eq!(oai_reasoning["max_completion_tokens"], json!(expected_room));
+    assert!(oai_reasoning.get("max_tokens").is_none());
+
+    // OpenAiResponses without explicit max_output_tokens -> inserts `max_output_tokens`.
+    let mut resp_body = json!({ "model": "gpt-5", "input": [], "stream": true });
+    assert!(clamp_reply_limit_in_body(
+        WireProtocol::OpenAiResponses,
+        &mut resp_body,
+        sglang_msg
+    ));
+    assert_eq!(resp_body["max_output_tokens"], json!(expected_room));
+
+    // GoogleGenAi without generationConfig -> creates generationConfig.maxOutputTokens.
+    let mut gem_plain = json!({ "contents": [] });
+    assert!(clamp_reply_limit_in_body(
+        WireProtocol::GoogleGenAi,
+        &mut gem_plain,
+        sglang_msg
+    ));
+    assert_eq!(gem_plain["generationConfig"]["maxOutputTokens"], json!(expected_room));
+
+    // GoogleGenAi with thinkingConfig.thinkingBudget and no maxOutputTokens -> inserts ceiling
+    // and clamps thinkingBudget strictly below the new ceiling.
+    let tight_msg = "input length and `max_tokens` exceed context limit: 195000 + 16384 > 200000";
+    let mut gem_thinking = json!({
+        "contents": [],
+        "generationConfig": {
+            "thinkingConfig": { "thinkingBudget": 8192, "includeThoughts": true }
+        }
+    });
+    assert!(clamp_reply_limit_in_body(
+        WireProtocol::GoogleGenAi,
+        &mut gem_thinking,
+        tight_msg
+    ));
+    let gem_max = gem_thinking["generationConfig"]["maxOutputTokens"].as_u64().unwrap();
+    assert_eq!(gem_max, 4_744);
+    let gem_budget = gem_thinking["generationConfig"]["thinkingConfig"]["thinkingBudget"]
+        .as_u64()
+        .unwrap();
+    assert!(gem_budget < gem_max, "budget ({gem_budget}) must stay below {gem_max}");
+
+    // Unknown parsed room with no pre-existing limit must keep returning false.
+    let unknown_msg = "max_tokens is too large for this model";
+    let mut oai_unknown = json!({ "model": "qwen3-32b", "messages": [] });
+    assert!(!clamp_reply_limit_in_body(
+        WireProtocol::OpenAiCompletions,
+        &mut oai_unknown,
+        unknown_msg
+    ));
+    assert!(oai_unknown.get("max_tokens").is_none());
+
+    let mut resp_unknown = json!({ "model": "gpt-5", "input": [] });
+    assert!(!clamp_reply_limit_in_body(
+        WireProtocol::OpenAiResponses,
+        &mut resp_unknown,
+        unknown_msg
+    ));
+    assert!(resp_unknown.get("max_output_tokens").is_none());
+
+    let mut gem_unknown = json!({ "contents": [] });
+    assert!(!clamp_reply_limit_in_body(
+        WireProtocol::GoogleGenAi,
+        &mut gem_unknown,
+        unknown_msg
+    ));
+    assert!(gem_unknown.get("generationConfig").is_none());
+
+    // Pre-existing limit already at floor (1024) must not be inflated or replaced.
+    let mut at_floor = json!({ "model": "qwen3-32b", "max_tokens": 1024 });
+    assert!(!clamp_reply_limit_in_body(
+        WireProtocol::OpenAiCompletions,
+        &mut at_floor,
+        tight_msg
+    ));
+    assert_eq!(at_floor["max_tokens"], json!(1024));
+}
+
+#[test]
+fn request_overrides_inspect_serialized_body_and_responses_supports_gpt6_off() {
+    let ov = crate::models::RequestOverrides {
+        temperature: Some(0.2),
+        top_p: Some(0.85),
+        extra_body: Default::default(),
+    };
+
+    // o3 with ReasoningEffort::Off does NOT emit `reasoning.effort = "none"`, so reasoning stays
+    // active and `temperature`/`top_p` must still be omitted.
+    let mut o3_ep = ModelEndpoint::new("https://api.openai.com/v1/responses", "sk-oai", "o3", 200_000)
+        .with_reasoning_effort(ReasoningEffort::Off);
+    o3_ep.request_overrides = ov.clone();
+    let mut o3_body = build_responses_request_with_options(
+        "o3",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        true,
+        None,
+        ReasoningEffort::Off,
+        ReasoningSummary::Auto,
+    );
+    assert!(o3_body.get("reasoning").is_none(), "o3 must not emit effort=none: {o3_body}");
+    apply_endpoint_request_overrides(&mut o3_body, &o3_ep, WireProtocol::OpenAiResponses);
+    assert!(o3_body.get("temperature").is_none(), "{o3_body}");
+    assert!(o3_body.get("top_p").is_none(), "{o3_body}");
+
+    // gpt-6 with ReasoningEffort::Off emits `reasoning.effort = "none"` and allows temperature/top_p.
+    let mut gpt6_ep = ModelEndpoint::new("https://api.openai.com/v1/responses", "sk-oai", "gpt-6", 200_000)
+        .with_reasoning_effort(ReasoningEffort::Off);
+    gpt6_ep.request_overrides = ov.clone();
+    let mut gpt6_body = build_responses_request_with_options(
+        "gpt-6",
+        "sys",
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        true,
+        None,
+        ReasoningEffort::Off,
+        ReasoningSummary::Auto,
+    );
+    assert_eq!(gpt6_body["reasoning"]["effort"], json!("none"));
+    apply_endpoint_request_overrides(&mut gpt6_body, &gpt6_ep, WireProtocol::OpenAiResponses);
+    assert_eq!(gpt6_body["temperature"], json!(0.2));
+    assert_eq!(gpt6_body["top_p"], json!(0.85));
+
+    // OpenAiCompletions reasoning model with ReasoningEffort::Off:
+    // - when `reasoning_effort` was stripped (cloud), omit temperature/top_p
+    // - when `reasoning_effort: "none"` is present in body, allow temperature/top_p.
+    let mut cc_ep = ModelEndpoint::new(
+        "https://api.openai.com/v1/chat/completions",
+        "sk-oai",
+        "gpt-5",
+        200_000,
+    )
+    .with_reasoning_effort(ReasoningEffort::Off);
+    cc_ep.request_overrides = ov;
+
+    let mut cc_stripped = json!({ "model": "gpt-5", "messages": [] });
+    apply_endpoint_request_overrides(&mut cc_stripped, &cc_ep, WireProtocol::OpenAiCompletions);
+    assert!(cc_stripped.get("temperature").is_none(), "{cc_stripped}");
+    assert!(cc_stripped.get("top_p").is_none(), "{cc_stripped}");
+
+    let mut cc_none = json!({ "model": "gpt-5", "messages": [], "reasoning_effort": "none" });
+    apply_endpoint_request_overrides(&mut cc_none, &cc_ep, WireProtocol::OpenAiCompletions);
+    assert_eq!(cc_none["temperature"], json!(0.2));
+    assert_eq!(cc_none["top_p"], json!(0.85));
+}
+
+#[tokio::test]
+async fn local_id_slot_rejection_only_records_single_slot_for_slot_range_errors() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_slot_rejector(err_msg: &'static str, expected_conns: usize) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for _ in 0..expected_conns {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if expected_total.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        let cl: usize = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + cl);
+                    }
+                    if let Some(tot) = expected_total
+                        && raw.len() >= tot
+                    {
+                        break;
+                    }
+                }
+                let body_start = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(0, |p| p + 4);
+                let parsed: Value = serde_json::from_slice(&raw[body_start..]).unwrap_or_else(|_| json!({}));
+                if parsed.get("id_slot").is_some() {
+                    let err = json!({"error": {"message": err_msg}}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        err.len(),
+                        err
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        (format!("http://{addr}/v1/chat/completions"), handle)
+    }
+
+    let client = http_client();
+    let msgs = vec![json!({"role": "user", "content": "hi"})];
+
+    // 1. Slot-range rejection (llama-server -np 1) records `total_slots = 1`.
+    let (slot_url, slot_srv) = spawn_slot_rejector("Invalid slot ID", 2).await;
+    let slot_ep = ModelEndpoint::new(slot_url.clone(), "", "local-llama", 32_768);
+    let reply_a = stream_chat_with_cache(
+        &client,
+        &slot_ep,
+        "sys",
+        &msgs,
+        &[],
+        Duration::from_millis(50),
+        StreamOptions::default(),
+        Some(&CacheHint::subagent("sub_slot_a")),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply_a.content, "ok");
+    slot_srv.await.unwrap();
+    assert_eq!(cached_local_total_slots(&slot_url), Some(1));
+
+    // 2. Unknown/extra parameter rejection (non-llama-server concurrent backend) downgrades to
+    //    `PromptOnly` without forcing `total_slots = 1`.
+    let (extra_url, extra_srv) = spawn_slot_rejector("Extra inputs are not permitted: id_slot", 3).await;
+    let extra_ep = ModelEndpoint::new(extra_url.clone(), "", "local-vllm", 32_768);
+    let reply_b1 = stream_chat_with_cache(
+        &client,
+        &extra_ep,
+        "sys",
+        &msgs,
+        &[],
+        Duration::from_millis(50),
+        StreamOptions::default(),
+        Some(&CacheHint::subagent("sub_extra_1")),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply_b1.content, "ok");
+    let reply_b2 = stream_chat_with_cache(
+        &client,
+        &extra_ep,
+        "sys",
+        &msgs,
+        &[],
+        Duration::from_millis(50),
+        StreamOptions::default(),
+        Some(&CacheHint::subagent("sub_extra_2")),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply_b2.content, "ok");
+    extra_srv.await.unwrap();
+    assert_eq!(
+        cached_local_total_slots(&extra_url),
+        None,
+        "unknown/extra id_slot rejection must not cap local concurrency to 1 slot"
+    );
+}
+
+#[tokio::test]
+async fn deepseek_proactively_fills_pruned_active_turn_reasoning_content_and_recovers_on_400() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Layer 2 (proactive): DeepSeek thinking model populates `reasoning_content: ""` only on
+    // active-turn assistant `tool_calls` messages lacking it, leaving completed turns untouched
+    // and preserving intact reasoning on recent turns.
+    let msgs = vec![
+        json!({"role": "user", "content": "turn 1"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+        }),
+        json!({"role": "tool", "tool_call_id": "c0", "content": "r0"}),
+        json!({"role": "assistant", "content": "done 1"}),
+        json!({"role": "user", "content": "turn 2"}),
+        // Pruned older active-turn assistant tool_calls message (missing `reasoning_content`).
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]
+        }),
+        json!({"role": "tool", "tool_call_id": "c1", "content": "r1"}),
+        // Recent active-turn assistant tool_calls message with intact `reasoning_content`.
+        json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "recent plan",
+            "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "grep", "arguments": "{}"}}]
+        }),
+        json!({"role": "tool", "tool_call_id": "c2", "content": "r2"}),
+    ];
+
+    let ds_req = build_stream_request(
+        WireProtocol::OpenAiCompletions,
+        "deepseek-reasoner",
+        "sys",
+        &msgs,
+        &[],
+    );
+    let ds_msgs = ds_req["messages"].as_array().unwrap();
+    // Index 0 is system, index 2 is turn-1 assistant tool_calls (completed turn).
+    assert!(
+        ds_msgs[2].get("reasoning_content").is_none(),
+        "completed earlier turn must stay without reasoning_content: {}",
+        ds_msgs[2]
+    );
+    // Index 6 is pruned active-turn assistant tool_calls -> filled with "".
+    assert_eq!(ds_msgs[6]["reasoning_content"], json!(""));
+    // Index 8 is recent active-turn assistant tool_calls -> preserved verbatim.
+    assert_eq!(ds_msgs[8]["reasoning_content"], json!("recent plan"));
+
+    // Layer 1 (HTTP 400 recovery): Self-hosted / custom-aliased DeepSeek gateway returns 400
+    // complaining about missing `reasoning_content`; wire layer fills `""` and retries once.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen_srv = seen.clone();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&raw[..pos]);
+                    let cl: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + cl);
+                }
+                if let Some(tot) = expected_total
+                    && raw.len() >= tot
+                {
+                    break;
+                }
+            }
+            let body_start = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(0, |p| p + 4);
+            let parsed: Value = serde_json::from_slice(&raw[body_start..]).unwrap_or_else(|_| json!({}));
+            let missing_rc = parsed["messages"]
+                .as_array()
+                .is_some_and(|arr| {
+                    arr.iter().any(|m| {
+                        m["role"] == "assistant"
+                            && m.get("tool_calls").and_then(Value::as_array).is_some_and(|c| !c.is_empty())
+                            && !m.get("reasoning_content").is_some_and(Value::is_string)
+                    })
+                });
+            seen_srv.lock().unwrap().push(parsed);
+
+            if missing_rc {
+                let err = r#"{"error":{"message":"Missing reasoning_content field in the assistant message at message index 2."}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err.len(),
+                    err
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            } else {
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "custom-local-reasoner",
+        65_536,
+    );
+    let client = http_client();
+    let active_msgs = &msgs[4..];
+    let reply = stream_chat_with_cache(
+        &client,
+        &ep,
+        "sys",
+        active_msgs,
+        &[],
+        Duration::from_millis(50),
+        StreamOptions::default(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(reply.content, "recovered");
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 2, "expected initial 400 + single recovery retry");
+    assert!(requests[0]["messages"][2].get("reasoning_content").is_none());
+    assert_eq!(requests[1]["messages"][2]["reasoning_content"], json!(""));
+    assert_eq!(requests[1]["messages"][4]["reasoning_content"], json!("recent plan"));
+}
+
+#[test]
+fn wire_adapters_drop_duplicate_and_orphaned_tool_results() {
+    let msgs = vec![
+        json!({"role": "user", "content": "hi"}),
+        json!({"role": "tool", "tool_call_id": "orphan_0", "content": "orphan output"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.rs\"}"}}
+            ]
+        }),
+        json!({"role": "tool", "tool_call_id": "call_1", "content": "first result"}),
+        json!({"role": "tool", "tool_call_id": "call_1", "content": "duplicate result"}),
+        json!({"role": "tool", "tool_call_id": "ghost_2", "content": "ghost output"}),
+    ];
+
+    // 1. Anthropic: only one tool_result matching call_1; duplicate and orphans dropped.
+    let ant = build_anthropic_request("claude-sonnet-4-6", "sys", &msgs, &[], true, 4096);
+    let ant_str = serde_json::to_string(&ant).unwrap();
+    let mut ant_results = Vec::new();
+    for m in ant["messages"].as_array().unwrap() {
+        for b in m["content"].as_array().unwrap() {
+            if b["type"] == "tool_result" {
+                ant_results.push((
+                    b["tool_use_id"].as_str().unwrap().to_string(),
+                    b["content"].as_str().unwrap().to_string(),
+                ));
+            }
+        }
+    }
+    assert_eq!(ant_results, vec![("call_1".into(), "first result".into())]);
+    assert!(!ant_str.contains("duplicate result"), "{ant_str}");
+    assert!(!ant_str.contains("orphan output"), "{ant_str}");
+    assert!(!ant_str.contains("ghost output"), "{ant_str}");
+
+    // 2. OpenAI Responses: only one function_call_output matching call_1; duplicate and orphans dropped.
+    let resp = build_responses_request("gpt-5", "sys", &msgs, &[], true, None);
+    let resp_str = serde_json::to_string(&resp).unwrap();
+    let fcos: Vec<(String, String)> = resp["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["type"] == "function_call_output")
+        .map(|i| {
+            (
+                i["call_id"].as_str().unwrap().to_string(),
+                i["output"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(fcos, vec![("call_1".into(), "first result".into())]);
+    assert!(!resp_str.contains("duplicate result"), "{resp_str}");
+    assert!(!resp_str.contains("orphan output"), "{resp_str}");
+    assert!(!resp_str.contains("ghost output"), "{resp_str}");
+
+    // 3. Gemini: only one functionResponse named "read"; no fallback "name":"tool", duplicate/orphans dropped.
+    let gem = build_gemini_request("sys", &msgs, &[], Some(512), None);
+    let gem_str = serde_json::to_string(&gem).unwrap();
+    let mut frs = Vec::new();
+    for turn in gem["contents"].as_array().unwrap() {
+        for p in turn["parts"].as_array().unwrap() {
+            if let Some(fr) = p.get("functionResponse") {
+                frs.push((
+                    fr["name"].as_str().unwrap().to_string(),
+                    fr["response"]["output"].as_str().unwrap().to_string(),
+                ));
+            }
+        }
+    }
+    assert_eq!(frs, vec![("read".into(), "first result".into())]);
+    assert!(!gem_str.contains("duplicate result"), "{gem_str}");
+    assert!(!gem_str.contains("orphan output"), "{gem_str}");
+    assert!(!gem_str.contains("ghost output"), "{gem_str}");
+}

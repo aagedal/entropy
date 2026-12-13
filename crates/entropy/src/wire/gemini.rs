@@ -1,6 +1,6 @@
 //! Google Gemini Native API (`/v1beta/models/{model}:streamGenerateContent`) translation and SSE parsing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use anyhow::bail;
 use serde_json::{Value, json};
@@ -58,11 +58,10 @@ pub fn build_gemini_request_for_window(
     reasoning_effort: ReasoningEffort,
     remaining_window: Option<u64>,
 ) -> Value {
-    // Track `tool_call_id -> tool_name` incrementally as we walk turns so even legacy transcripts
-    // with reused call IDs (e.g. `gemini_call_0` in multiple turns) match their own preceding
-    // assistant turn's tool name.
-    let mut call_names: HashMap<String, String> = HashMap::new();
-    let mut skipped_call_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Track unanswered `tool_call_id -> FIFO queue of tool names` (or `None` for skipped empty-name
+    // calls) as we walk turns so reused call IDs match their own preceding assistant call 1:1 while
+    // orphaned or duplicate `role: "tool"` messages are dropped cleanly.
+    let mut call_name_queues: HashMap<String, VecDeque<Option<String>>> = HashMap::new();
     let mut contents: Vec<Value> = Vec::new();
     for msg in messages {
         let role = msg["role"].as_str().unwrap_or("");
@@ -110,12 +109,13 @@ pub fn build_gemini_request_for_window(
                 if let Some(calls) = msg["tool_calls"].as_array() {
                     let mut sig_attached = false;
                     for call in calls {
+                        let raw_id = call["id"].as_str().unwrap_or("");
                         let name = call["function"]["name"].as_str().unwrap_or("").trim();
                         if name.is_empty() {
-                            if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
-                                skipped_call_ids.insert(id.to_string());
-                                call_names.remove(id);
-                            }
+                            call_name_queues
+                                .entry(raw_id.to_string())
+                                .or_default()
+                                .push_back(None);
                             continue;
                         }
                         let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
@@ -127,10 +127,12 @@ pub fn build_gemini_request_for_window(
                             "name": name,
                             "args": args,
                         });
-                        if let Some(id) = call["id"].as_str().filter(|s| !s.is_empty()) {
-                            skipped_call_ids.remove(id);
-                            call_names.insert(id.to_string(), name.to_string());
-                            fc["id"] = json!(id);
+                        call_name_queues
+                            .entry(raw_id.to_string())
+                            .or_default()
+                            .push_back(Some(name.to_string()));
+                        if !raw_id.is_empty() {
+                            fc["id"] = json!(raw_id);
                         }
                         let mut part = json!({ "functionCall": fc });
                         // Gemini 2.5/3 requires the turn's `thoughtSignature` echoed on the
@@ -150,13 +152,15 @@ pub fn build_gemini_request_for_window(
             }
             "tool" => {
                 let call_id = msg["tool_call_id"].as_str().unwrap_or("");
-                if !call_id.is_empty() && skipped_call_ids.contains(call_id) {
-                    continue;
-                }
-                let name = call_names
-                    .get(call_id)
-                    .map(String::as_str)
-                    .unwrap_or("tool");
+                let name = match call_name_queues
+                    .get_mut(call_id)
+                    .and_then(VecDeque::pop_front)
+                {
+                    Some(Some(name)) => name,
+                    // Drop duplicate, orphaned, or skipped `role: "tool"` messages rather than
+                    // emitting a fallback `"name": "tool"` or duplicate `functionResponse` parts.
+                    Some(None) | None => continue,
+                };
                 let (output_text, extra_inline_parts) = if let Some(arr) = msg["content"].as_array() {
                     let mut texts = Vec::new();
                     let mut extras = Vec::new();

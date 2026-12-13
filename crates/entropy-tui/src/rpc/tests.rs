@@ -930,3 +930,312 @@ async fn rpc_broken_stdout_cancels_active_turn_instead_of_bypassing_cleanup() {
     mock_server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn rpc_mcp_read_resource_and_get_prompt_respect_runtime_mode_and_sandbox() {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+
+    let call_hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_srv = call_hits.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_addr = listener.local_addr().unwrap();
+    let mock_mcp = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = hits_for_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && raw.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let body_bytes = header_end.map(|e| &raw[e..]).unwrap_or(&[]);
+                let req: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
+                let method = req["method"].as_str().unwrap_or("");
+                if method == "notifications/initialized" {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let _ = sock.shutdown().await;
+                    return;
+                }
+                let id = req.get("id").cloned().unwrap_or(json!(1));
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": { "resources": {}, "prompts": {} },
+                        "serverInfo": { "name": "mock-mcp", "version": "0.1" }
+                    }),
+                    "resources/list" => json!({
+                        "resources": [{ "uri": "demo://hello", "name": "hello" }]
+                    }),
+                    "prompts/list" => json!({
+                        "prompts": [{ "name": "greet", "description": "Greeting prompt" }]
+                    }),
+                    "resources/read" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "contents": [{ "uri": "demo://hello", "text": "hello_payload" }]
+                        })
+                    }
+                    "prompts/get" => {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "messages": [{ "role": "user", "content": { "type": "text", "text": "hi there" } }]
+                        })
+                    }
+                    _ => json!({}),
+                };
+                let body = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(http.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("entropy-rpc-mcp-gate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let mut chat = Chat::new(&project_id);
+    store.save(&mut chat).unwrap();
+
+    let mut entropy_cfg = EntropyConfig::default();
+    entropy_cfg.mcp.insert(
+        "demo".into(),
+        entropy::McpServerConfig {
+            url: Some(format!("http://{mcp_addr}/mcp")),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+
+    let cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store: store.clone(),
+        connection: Connection {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            model: "mock-model".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Auto,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            first_step_effort: None,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        config: entropy_cfg,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        initial_chat: chat.clone(),
+        max_steps: 4,
+        include_deltas: false,
+        workspace_trusted: false,
+    };
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuf(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_rpc_io(cfg, BufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+
+    let _ = wait_for_event(&out_buf, |v| v["type"] == "ready").await;
+
+    // 1. In build mode (sandbox=off), both `mcp_read_resource` and `mcp_get_prompt` succeed.
+    client_tx
+        .write_all(b"{\"id\":\"r1\",\"cmd\":\"mcp_read_resource\",\"uri\":\"demo://hello\"}\n")
+        .await
+        .unwrap();
+    let r1 = wait_for_event(&out_buf, |v| v["id"] == "r1").await;
+    assert_eq!(r1["ok"], true, "expected resource read to succeed in build mode: {r1}");
+    assert!(r1["content"].as_str().unwrap_or("").contains("hello_payload"));
+
+    client_tx
+        .write_all(b"{\"id\":\"p1\",\"cmd\":\"mcp_get_prompt\",\"name\":\"greet\"}\n")
+        .await
+        .unwrap();
+    let p1 = wait_for_event(&out_buf, |v| v["id"] == "p1").await;
+    assert_eq!(p1["ok"], true, "expected prompt get to succeed in build mode: {p1}");
+    assert_eq!(p1["messages"][0]["content"], "hi there");
+    assert_eq!(call_hits.load(Ordering::SeqCst), 2);
+
+    // 2. Switching to `plan` mode blocks both `mcp_read_resource` and `mcp_get_prompt`.
+    client_tx
+        .write_all(b"{\"id\":\"m1\",\"cmd\":\"set_mode\",\"mode\":\"plan\"}\n")
+        .await
+        .unwrap();
+    let m1 = wait_for_event(&out_buf, |v| v["id"] == "m1").await;
+    assert_eq!(m1["ok"], true);
+
+    client_tx
+        .write_all(
+            b"{\"id\":\"r2\",\"cmd\":\"mcp_read_resource\",\"uri\":\"demo://hello\"}\n\
+              {\"id\":\"p2\",\"cmd\":\"mcp_get_prompt\",\"server\":\"demo\",\"name\":\"greet\"}\n",
+        )
+        .await
+        .unwrap();
+    let r2 = wait_for_event(&out_buf, |v| v["id"] == "r2").await;
+    let p2 = wait_for_event(&out_buf, |v| v["id"] == "p2").await;
+    assert_eq!(r2["ok"], false, "plan mode must block mcp_read_resource: {r2}");
+    assert_eq!(p2["ok"], false, "plan mode must block mcp_get_prompt: {p2}");
+    assert_eq!(call_hits.load(Ordering::SeqCst), 2);
+
+    // 3. Switching back to `build` and enabling offline `workspace` sandbox (when available) also blocks them.
+    client_tx
+        .write_all(b"{\"id\":\"m2\",\"cmd\":\"set_mode\",\"mode\":\"build\"}\n")
+        .await
+        .unwrap();
+    let m2 = wait_for_event(&out_buf, |v| v["id"] == "m2").await;
+    assert_eq!(m2["ok"], true);
+    if entropy::SandboxedShellRunner::check_available_for_mode(SandboxMode::Workspace).is_ok() {
+        client_tx
+            .write_all(b"{\"id\":\"sb1\",\"cmd\":\"set_sandbox\",\"mode\":\"workspace\"}\n")
+            .await
+            .unwrap();
+        let sb1 = wait_for_event(&out_buf, |v| v["id"] == "sb1").await;
+        assert_eq!(sb1["ok"], true);
+
+        client_tx
+            .write_all(
+                b"{\"id\":\"r3\",\"cmd\":\"mcp_read_resource\",\"server\":\"demo\",\"uri\":\"demo://hello\"}\n\
+                  {\"id\":\"p3\",\"cmd\":\"mcp_get_prompt\",\"name\":\"greet\"}\n",
+            )
+            .await
+            .unwrap();
+        let r3 = wait_for_event(&out_buf, |v| v["id"] == "r3").await;
+        let p3 = wait_for_event(&out_buf, |v| v["id"] == "p3").await;
+        assert_eq!(r3["ok"], false, "offline sandbox must block mcp_read_resource: {r3}");
+        assert_eq!(p3["ok"], false, "offline sandbox must block mcp_get_prompt: {p3}");
+        assert_eq!(call_hits.load(Ordering::SeqCst), 2);
+    }
+
+    client_tx
+        .write_all(b"{\"id\":\"q\",\"cmd\":\"quit\"}\n")
+        .await
+        .unwrap();
+    server.await.unwrap();
+
+    // 4. Direct unit coverage of `check_rpc_mcp_allowed` across mixed stdio + HTTP servers and sandbox modes.
+    let mut mixed_cfg = EntropyConfig::default();
+    mixed_cfg.mcp.insert(
+        "local_stdio".into(),
+        entropy::McpServerConfig {
+            command: "echo".into(),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    mixed_cfg.mcp.insert(
+        "remote_http".into(),
+        entropy::McpServerConfig {
+            url: Some("https://mcp.example.com/mcp".into()),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let mut unit_cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store,
+        connection: Connection {
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            model: "mock-model".into(),
+            context_window: 32_768,
+            available_models: Vec::new(),
+            source_label: "mock".into(),
+            profile: None,
+            provider: Some("mock".into()),
+            wire: entropy::WireProtocol::OpenAiCompletions,
+            reasoning_effort: entropy::ReasoningEffort::Auto,
+            reasoning_summary: entropy::ReasoningSummary::Auto,
+            cache_warming: entropy::CacheWarmingMode::Off,
+            stream_idle_timeout_secs: None,
+            request_overrides: entropy::RequestOverrides::default(),
+            first_step_effort: None,
+            api_key_env: None,
+            reachable: true,
+            connecting: false,
+            auto_detected: false,
+            startup_warning: None,
+        },
+        config: mixed_cfg,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::WorkspaceNet,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: false,
+        initial_chat: chat,
+        max_steps: 4,
+        include_deltas: false,
+        workspace_trusted: false,
+    };
+    let empty_mgr = McpManager::connect_all(&BTreeMap::new(), &dir).await;
+    // Under `workspace-net`, HTTP is allowed while unsandboxed stdio is disallowed (both explicit and matched).
+    assert!(check_rpc_mcp_allowed(&unit_cfg, &empty_mgr, Some("remote_http"), &[]).is_ok());
+    assert!(check_rpc_mcp_allowed(&unit_cfg, &empty_mgr, Some("local_stdio"), &[]).is_err());
+    assert!(check_rpc_mcp_allowed(&unit_cfg, &empty_mgr, None, &["local_stdio"]).is_err());
+    assert!(check_rpc_mcp_allowed(&unit_cfg, &empty_mgr, None, &["remote_http"]).is_ok());
+    // Under offline `workspace` sandbox, even HTTP is disallowed.
+    unit_cfg.sandbox = SandboxMode::Workspace;
+    assert!(check_rpc_mcp_allowed(&unit_cfg, &empty_mgr, Some("remote_http"), &[]).is_err());
+
+    mock_mcp.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

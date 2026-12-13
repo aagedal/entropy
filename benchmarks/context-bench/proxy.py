@@ -137,6 +137,16 @@ def analyze_request_payload(protocol: str, body: dict[str, Any], raw_bytes_len: 
     }
 
 
+def _non_neg_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
 def extract_usage_from_sse(protocol: str, raw_sse: bytes) -> dict[str, int]:
     """Parses real server-reported prompt/completion/cached tokens from SSE events."""
     usage = {
@@ -146,6 +156,7 @@ def extract_usage_from_sse(protocol: str, raw_sse: bytes) -> dict[str, int]:
         "cached_tokens": 0,
         "cache_write_tokens": 0,
     }
+    state = {"base_input_tokens": 0}
     text = raw_sse.decode("utf-8", errors="replace")
     for line in text.splitlines():
         line = line.strip()
@@ -160,7 +171,7 @@ def extract_usage_from_sse(protocol: str, raw_sse: bytes) -> dict[str, int]:
             continue
         if not isinstance(obj, dict):
             continue
-        _merge_usage_object(protocol, obj, usage)
+        _merge_usage_object(protocol, obj, usage, state)
 
     if usage["total_tokens"] == 0 and (usage["prompt_tokens"] or usage["completion_tokens"]):
         usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
@@ -175,34 +186,66 @@ def extract_usage_from_json(protocol: str, raw_json: bytes) -> dict[str, int]:
         "cached_tokens": 0,
         "cache_write_tokens": 0,
     }
+    state = {"base_input_tokens": 0}
     try:
         obj = json.loads(raw_json.decode("utf-8", errors="replace"))
     except json.JSONDecodeError:
         return usage
     if isinstance(obj, dict):
-        _merge_usage_object(protocol, obj, usage)
+        _merge_usage_object(protocol, obj, usage, state)
         if "usage" in obj and isinstance(obj["usage"], dict):
-            _merge_usage_fields(protocol, obj["usage"], usage)
+            _merge_usage_fields(protocol, obj["usage"], usage, state)
     if usage["total_tokens"] == 0 and (usage["prompt_tokens"] or usage["completion_tokens"]):
         usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
     return usage
 
 
-def _merge_usage_object(protocol: str, obj: dict[str, Any], usage: dict[str, int]) -> None:
+def _merge_usage_object(
+    protocol: str,
+    obj: dict[str, Any],
+    usage: dict[str, int],
+    state: dict[str, int] | None = None,
+) -> None:
     if protocol == "anthropic-messages":
         ev_type = obj.get("type")
         if ev_type == "message_start":
             u = (obj.get("message") or {}).get("usage")
             if isinstance(u, dict):
-                _merge_usage_fields(protocol, u, usage)
+                _merge_usage_fields(protocol, u, usage, state)
         elif ev_type == "message_delta":
             u = obj.get("usage")
             if isinstance(u, dict):
-                out = int(u.get("output_tokens") or 0)
-                if out:
+                out = _non_neg_int(u.get("output_tokens"))
+                if out is not None and out > 0:
                     usage["completion_tokens"] = out
+                base_opt = _non_neg_int(u.get("input_tokens"))
+                cache_read_opt = _non_neg_int(u.get("cache_read_input_tokens"))
+                cache_write_opt = _non_neg_int(u.get("cache_creation_input_tokens"))
+                if base_opt is not None or cache_read_opt is not None or cache_write_opt is not None:
+                    prev_base = (
+                        state["base_input_tokens"]
+                        if state is not None
+                        else max(
+                            0,
+                            usage["prompt_tokens"]
+                            - usage["cached_tokens"]
+                            - usage["cache_write_tokens"],
+                        )
+                    )
+                    base = base_opt if base_opt is not None else prev_base
+                    cache_read = cache_read_opt if cache_read_opt is not None else usage["cached_tokens"]
+                    cache_write = (
+                        cache_write_opt if cache_write_opt is not None else usage["cache_write_tokens"]
+                    )
+                    total_in = base + cache_read + cache_write
+                    if total_in > 0:
+                        if state is not None:
+                            state["base_input_tokens"] = base
+                        usage["prompt_tokens"] = total_in
+                        usage["cached_tokens"] = cache_read
+                        usage["cache_write_tokens"] = cache_write
         elif isinstance(obj.get("usage"), dict):
-            _merge_usage_fields(protocol, obj["usage"], usage)
+            _merge_usage_fields(protocol, obj["usage"], usage, state)
     elif protocol == "openai-responses":
         resp = (
             obj.get("response")
@@ -210,10 +253,10 @@ def _merge_usage_object(protocol: str, obj: dict[str, Any], usage: dict[str, int
             else obj
         )
         if isinstance(resp, dict) and isinstance(resp.get("usage"), dict):
-            _merge_usage_fields(protocol, resp["usage"], usage)
+            _merge_usage_fields(protocol, resp["usage"], usage, state)
     else:
         if isinstance(obj.get("usage"), dict):
-            _merge_usage_fields(protocol, obj["usage"], usage)
+            _merge_usage_fields(protocol, obj["usage"], usage, state)
         # llama-server emits `timings: { cache_n, prompt_n, predicted_n }` on final chunk.
         timings = obj.get("timings")
         if isinstance(timings, dict):
@@ -228,19 +271,24 @@ def _merge_usage_object(protocol: str, obj: dict[str, Any], usage: dict[str, int
                 usage["completion_tokens"] = pred_n
 
 
-def _merge_usage_fields(protocol: str, u: dict[str, Any], usage: dict[str, int]) -> None:
+def _merge_usage_fields(
+    protocol: str,
+    u: dict[str, Any],
+    usage: dict[str, int],
+    state: dict[str, int] | None = None,
+) -> None:
     if protocol == "anthropic-messages":
-        base = int(u.get("input_tokens") or 0)
-        cache_read = int(u.get("cache_read_input_tokens") or 0)
-        cache_write = int(u.get("cache_creation_input_tokens") or 0)
+        base = _non_neg_int(u.get("input_tokens")) or 0
+        cache_read = _non_neg_int(u.get("cache_read_input_tokens")) or 0
+        cache_write = _non_neg_int(u.get("cache_creation_input_tokens")) or 0
         total_in = base + cache_read + cache_write
         if total_in > 0:
+            if state is not None:
+                state["base_input_tokens"] = base
             usage["prompt_tokens"] = total_in
-        if cache_read > 0:
             usage["cached_tokens"] = cache_read
-        if cache_write > 0:
             usage["cache_write_tokens"] = cache_write
-        out = int(u.get("output_tokens") or 0)
+        out = _non_neg_int(u.get("output_tokens")) or 0
         if out > 0:
             usage["completion_tokens"] = out
     elif protocol == "openai-responses":

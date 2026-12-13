@@ -930,8 +930,13 @@ async fn handle_client_message(
                             return;
                         };
                         sess.approvals = policy;
-                        if matches!(policy, ApprovalPolicy::Commands | ApprovalPolicy::Everything) {
-                            sess.sessions.clear_session_approvals();
+                        match policy {
+                            ApprovalPolicy::Commands | ApprovalPolicy::Everything => {
+                                sess.sessions.clear_session_approvals();
+                            }
+                            ApprovalPolicy::Never => {
+                                sess.sessions.set_auto_allow_session(true);
+                            }
                         }
                     }
                     "sandbox" => {
@@ -1395,6 +1400,10 @@ pub(super) async fn spawn_acp_turn(
         if let Some(ckpt) = checkpoint.finish() {
             let mut existing = store.load_checkpoints(&project_id, &sid);
             existing.push(ckpt);
+            if existing.len() > crate::state::MAX_PERSISTED_CHECKPOINTS {
+                let excess = existing.len() - crate::state::MAX_PERSISTED_CHECKPOINTS;
+                existing.drain(..excess);
+            }
             let _ = store.save_checkpoints(&project_id, &sid, &existing);
         }
         let was_cancelled = cancelled.load(Ordering::SeqCst);
@@ -1404,7 +1413,7 @@ pub(super) async fn spawn_acp_turn(
             Err(_) if was_cancelled => ("cancelled", None),
             Err(e) => {
                 let msg = format!("{e:#}");
-                if msg.contains("steps without finishing") {
+                if is_step_limit_error(&msg) {
                     ("max_turn_requests", None)
                 } else {
                     ("end_turn", Some(msg))
@@ -1421,6 +1430,10 @@ pub(super) async fn spawn_acp_turn(
         });
     });
     true
+}
+
+fn is_step_limit_error(msg: &str) -> bool {
+    msg.contains("steps without finishing") || msg.contains("step limit reached")
 }
 
 fn stricter_approval_policy(a: ApprovalPolicy, b: ApprovalPolicy) -> ApprovalPolicy {

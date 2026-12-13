@@ -37,6 +37,7 @@ const RESERVED_OAUTH_QUERY_PARAMS: &[&str] = &[
     "response_type",
     "scope",
     "resource",
+    "audience",
 ];
 
 // ---------------------------------------------------------------------------
@@ -358,6 +359,34 @@ impl McpTokenStore {
         let mut store = Self::load_unlocked(path)?;
         store.insert(server_url, record);
         store.save_unlocked(path)
+    }
+
+    /// Atomically updates one server entry under `<store>.lock` only when the current on-disk
+    /// record still matches `(expected_access_token, expected_updated_at_unix)` (or no record
+    /// exists on disk).
+    ///
+    /// If a concurrent writer (such as an interactive `authorize_mcp_oauth` login) wrote a
+    /// different token while a background refresh was in flight, preserves and returns that newer
+    /// on-disk record instead of clobbering it.
+    pub fn compare_and_swap_save(
+        path: &Path,
+        server_url: &str,
+        expected_access_token: &str,
+        expected_updated_at_unix: u64,
+        record: McpOAuthTokenRecord,
+    ) -> anyhow::Result<McpOAuthTokenRecord> {
+        let _guard = token_store_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _file_lock = acquire_token_store_file_lock(path)?;
+        let mut store = Self::load_unlocked(path)?;
+        if let Some(on_disk) = store.get(server_url)
+            && (on_disk.access_token != expected_access_token
+                || on_disk.updated_at_unix != expected_updated_at_unix)
+        {
+            return Ok(on_disk.clone());
+        }
+        store.insert(server_url, record.clone());
+        store.save_unlocked(path)?;
+        Ok(record)
     }
 
     /// Atomically removes one server entry under both the in-process store mutex and a
@@ -717,6 +746,7 @@ pub struct OAuthMetadata {
     pub token_endpoint: String,
     pub registration_endpoint: Option<String>,
     pub scopes_supported: Vec<String>,
+    pub prm_resource: Option<String>,
 }
 
 /// Extracts `resource_metadata="..."` from an HTTP `WWW-Authenticate` header (RFC 9728 §5.1),
@@ -823,6 +853,7 @@ async fn discover_oauth_metadata_pinned(
             token_endpoint,
             registration_endpoint,
             scopes_supported: Vec::new(),
+            prm_resource: None,
         });
     }
 
@@ -848,6 +879,7 @@ async fn discover_oauth_metadata_pinned(
 
     let mut auth_server_base = origin.clone();
     let mut prm_scopes: Vec<String> = Vec::new();
+    let mut prm_resource: Option<String> = None;
     for candidate in prm_candidates {
         if let Some(doc) =
             fetch_json_best_effort(&candidate, "resource_metadata", allow_loopback).await
@@ -859,6 +891,15 @@ async fn discover_oauth_metadata_pinned(
                     "ignoring RFC 9728 metadata with mismatched `resource`"
                 );
                 continue;
+            }
+            if let Some(raw_res) = doc
+                .get("resource")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && validate_oauth_endpoint_url_scoped(raw_res, "resource", allow_loopback).is_ok()
+            {
+                prm_resource = Some(raw_res.to_string());
             }
             if let Some(first_as) = doc["authorization_servers"]
                 .as_array()
@@ -976,6 +1017,7 @@ async fn discover_oauth_metadata_pinned(
         token_endpoint,
         registration_endpoint,
         scopes_supported,
+        prm_resource,
     })
 }
 
@@ -1180,14 +1222,17 @@ pub async fn refresh_oauth_token(
             status.as_u16()
         );
     }
-    let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
     if !status.is_success() {
+        let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
         bail!(
             "OAuth token refresh failed with HTTP {}: {}",
             status.as_u16(),
             clip_error_body(&body)
         );
     }
+    let body = read_bounded_oauth_text(resp)
+        .await
+        .with_context(|| format!("reading OAuth token refresh response from {token_url}"))?;
 
     parse_token_response(
         &body,
@@ -1294,8 +1339,9 @@ pub async fn load_or_refresh_stored_token_with_options(
         return Ok(None);
     };
     let fast_disk_refreshed = force_refresh
-        && failed_token.is_some_and(|ft| ft != existing.access_token)
-        && !existing.is_expired(skew_secs);
+        && !existing.is_expired(skew_secs)
+        && (failed_token.is_some_and(|ft| ft != existing.access_token)
+            || (failed_token.is_none() && existing.refresh_token.is_none()));
     if (!force_refresh && !existing.is_expired(skew_secs)) || fast_disk_refreshed {
         return Ok(Some(existing));
     }
@@ -1348,22 +1394,31 @@ pub async fn load_or_refresh_stored_token_with_options(
             return Ok(None);
         }
 
+        let expected_access_token = latest.access_token.clone();
+        let expected_updated_at_unix = latest.updated_at_unix;
         let refreshed = refresh_oauth_token(&http_owned, &latest).await?;
         let save_path = store_path_owned.clone();
         let save_url = server_url_owned.clone();
         let save_record = refreshed.clone();
         let save_res = tokio::task::spawn_blocking(move || {
-            McpTokenStore::upsert_and_save(&save_path, &save_url, save_record)
+            McpTokenStore::compare_and_swap_save(
+                &save_path,
+                &save_url,
+                &expected_access_token,
+                expected_updated_at_unix,
+                save_record,
+            )
         })
         .await;
-        match save_res {
-            Ok(Ok(())) => {}
+        let winning = match save_res {
+            Ok(Ok(saved)) => saved,
             Ok(Err(err)) => {
                 tracing::warn!(
                     server_url = %server_url_owned,
                     error = %err,
                     "failed to persist refreshed MCP OAuth token"
                 );
+                refreshed
             }
             Err(err) => {
                 tracing::warn!(
@@ -1371,9 +1426,10 @@ pub async fn load_or_refresh_stored_token_with_options(
                     error = %err,
                     "token persistence task failed"
                 );
+                refreshed
             }
-        }
-        Ok(Some(refreshed))
+        };
+        Ok(Some(winning))
     })
     .await
     .map_err(|e| anyhow::anyhow!("OAuth refresh task failed: {e}"))?
@@ -1474,6 +1530,11 @@ pub async fn authorize_mcp_oauth(
         .filter(|v| !v.is_empty())
         .unwrap_or_default();
 
+    let resource = metadata
+        .prm_resource
+        .clone()
+        .unwrap_or_else(|| McpTokenStore::canonical_key(&server_url));
+
     let mut params: Vec<(&str, String)> = vec![
         ("response_type", "code".to_string()),
         ("client_id", client_id.clone()),
@@ -1481,7 +1542,7 @@ pub async fn authorize_mcp_oauth(
         ("code_challenge", pkce.challenge.clone()),
         ("code_challenge_method", "S256".to_string()),
         ("state", state.clone()),
-        ("resource", server_url.clone()),
+        ("resource", resource.clone()),
     ];
     if !scopes.is_empty() {
         params.push(("scope", scopes.join(" ")));
@@ -1511,7 +1572,7 @@ pub async fn authorize_mcp_oauth(
         ("redirect_uri", redirect_uri),
         ("client_id", client_id.clone()),
         ("code_verifier", pkce.verifier),
-        ("resource", server_url.clone()),
+        ("resource", resource.clone()),
     ];
     if let Some(secret) = &client_secret {
         form.push(("client_secret", secret.clone()));
@@ -1540,14 +1601,20 @@ pub async fn authorize_mcp_oauth(
             metadata.token_endpoint
         );
     }
-    let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
     if !status.is_success() {
+        let body = read_bounded_oauth_text(resp).await.unwrap_or_default();
         bail!(
             "OAuth token exchange failed with HTTP {}: {}",
             status.as_u16(),
             clip_error_body(&body)
         );
     }
+    let body = read_bounded_oauth_text(resp).await.with_context(|| {
+        format!(
+            "reading OAuth token exchange response from {}",
+            metadata.token_endpoint
+        )
+    })?;
 
     let record = parse_token_response(
         &body,
@@ -1555,7 +1622,7 @@ pub async fn authorize_mcp_oauth(
         &client_id,
         client_secret,
         scopes,
-        Some(server_url.clone()),
+        Some(resource),
         None,
     )?;
     let token_expires_in = record
@@ -2232,6 +2299,7 @@ mod tests {
 
     #[test]
     fn rejects_reserved_oauth_query_param_pollution() {
+        assert!(RESERVED_OAUTH_QUERY_PARAMS.contains(&"audience"));
         for reserved in RESERVED_OAUTH_QUERY_PARAMS {
             let poisoned = format!("https://auth.example.com/authorize?{reserved}=evil");
             assert!(

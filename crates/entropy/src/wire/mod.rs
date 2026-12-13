@@ -197,9 +197,24 @@ fn set_local_cache_support(url: &str, support: LocalCacheSupport) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(url.to_string(), support);
-    if support == LocalCacheSupport::PromptOnly {
-        record_local_total_slots(url, 1);
-    }
+}
+
+/// Returns `true` when an HTTP 400/422 error specifically indicates a single-slot / slot-ID
+/// range rejection (e.g. `llama-server -np 1` returning `"Invalid slot ID"`) rather than a
+/// non-`llama-server` backend rejecting `id_slot` as an unknown/extra request parameter.
+fn is_single_slot_rejection_error(lower_msg: &str) -> bool {
+    lower_msg.contains("slot")
+        && ![
+            "unknown",
+            "extra",
+            "unrecognized",
+            "unexpected",
+            "not allowed",
+            "not permitted",
+            "unsupported",
+        ]
+        .iter()
+        .any(|k| lower_msg.contains(k))
 }
 
 fn local_slots_table() -> &'static Mutex<HashMap<String, usize>> {
@@ -498,15 +513,16 @@ pub(crate) fn apply_endpoint_request_overrides(
     // OpenAI reasoning models (o1/o3/o4/gpt-5+) reject `temperature`/`top_p` while reasoning is active.
     let anthropic_thinking =
         wire == WireProtocol::AnthropicMessages && body.get("thinking").is_some();
-    let openai_reasoning_active = matches!(
-        wire,
-        WireProtocol::OpenAiResponses | WireProtocol::OpenAiCompletions
-    ) && is_openai_reasoning_model(&endpoint.model)
-        && endpoint.reasoning_effort != ReasoningEffort::Off
-        && body
-            .pointer("/reasoning/effort")
-            .and_then(Value::as_str)
-            != Some("none");
+    let openai_reasoning_active = is_openai_reasoning_model(&endpoint.model)
+        && match wire {
+            WireProtocol::OpenAiResponses => {
+                body.pointer("/reasoning/effort").and_then(Value::as_str) != Some("none")
+            }
+            WireProtocol::OpenAiCompletions => {
+                body.get("reasoning_effort").and_then(Value::as_str) != Some("none")
+            }
+            WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi => false,
+        };
 
     if let Some(temp) = ov.temperature.filter(|t| t.is_finite()) {
         let allow_temp = !openai_reasoning_active
@@ -812,6 +828,11 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
             obj.remove("reasoning_effort");
         }
     }
+    if wire == WireProtocol::OpenAiCompletions
+        && is_deepseek_endpoint(&endpoint.completions_url, &endpoint.model)
+    {
+        fill_missing_reasoning_content_in_body(&mut body, true);
+    }
     apply_cache_hints(&mut body, endpoint, wire, cache_hint);
     apply_endpoint_request_overrides(&mut body, endpoint, wire);
 
@@ -1032,6 +1053,13 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     if reply.is_repetition_aborted() {
         // Normalize any partial `<think>` tag in the preserved prefix, keep `calls` empty.
         crate::engine::sse::normalize_inline_thinking(&mut reply);
+        if (reply.cut_mid_thought
+            || (reply.content.trim().is_empty() && !reply.reasoning.trim().is_empty()))
+            && let Some(abort) = reply.repetition_abort.as_mut()
+            && abort.channel == RepetitionChannel::Content
+        {
+            abort.channel = RepetitionChannel::Reasoning;
+        }
         return Ok(reply);
     }
 
@@ -1194,6 +1222,9 @@ pub fn build_cached_prefix_text_request(
                 if !tools.is_empty() {
                     obj.insert("tool_choice".into(), json!("none"));
                 }
+            }
+            if is_deepseek_endpoint(&endpoint.completions_url, &endpoint.model) {
+                fill_missing_reasoning_content_in_body(&mut body, true);
             }
             apply_cache_hints(&mut body, endpoint, wire, cache_hint);
             // Match the active turn's local thinking template so `id_slot: 0` keeps a valid KV
@@ -1594,9 +1625,11 @@ async fn send_request_with_retry<'a, 'b>(
     let url = resolve_request_url(endpoint, wire, streaming);
     let mut outgoing: Cow<'_, Value> = Cow::Borrowed(body);
     let mut pending_downgrade: Option<LocalCacheSupport> = None;
+    let mut pending_single_slot = false;
     let mut images_stripped = false;
     let mut pending_mark_text_only = false;
     let mut max_tokens_clamped = false;
+    let mut reasoning_content_filled = false;
     if is_endpoint_text_only(&endpoint.completions_url, &endpoint.model)
         && strip_images_from_body(wire, outgoing.to_mut())
     {
@@ -1628,6 +1661,9 @@ async fn send_request_with_retry<'a, 'b>(
             Ok(Ok(response)) if response.status().is_success() => {
                 if let Some(level) = pending_downgrade {
                     set_local_cache_support(&endpoint.completions_url, level);
+                    if level == LocalCacheSupport::PromptOnly && pending_single_slot {
+                        record_local_total_slots(&endpoint.completions_url, 1);
+                    }
                 }
                 if pending_mark_text_only {
                     mark_endpoint_text_only(&endpoint.completions_url, &endpoint.model);
@@ -1690,8 +1726,22 @@ async fn send_request_with_retry<'a, 'b>(
                     if wire == WireProtocol::OpenAiCompletions
                         && lower_msg.contains("reasoning_content")
                         && !lower_msg.contains("missing")
+                        && !lower_msg.contains("required")
                         && strip_reasoning_content_from_body(outgoing.to_mut())
                     {
+                        continue;
+                    }
+                    // DeepSeek Thinking Mode (and DeepSeek-compatible gateways) require
+                    // `reasoning_content` on assistant `tool_calls` messages within the active
+                    // turn; if Stage 1 pruning or an interrupted turn omitted it, populate `""`
+                    // and retry once automatically.
+                    if wire == WireProtocol::OpenAiCompletions
+                        && !reasoning_content_filled
+                        && lower_msg.contains("reasoning_content")
+                        && (lower_msg.contains("missing") || lower_msg.contains("required"))
+                        && fill_missing_reasoning_content_in_body(outgoing.to_mut(), false)
+                    {
+                        reasoning_content_filled = true;
                         continue;
                     }
                     if wire == WireProtocol::OpenAiCompletions
@@ -1737,6 +1787,7 @@ async fn send_request_with_retry<'a, 'b>(
                                 map.remove("id_slot");
                             }
                             pending_downgrade = Some(LocalCacheSupport::PromptOnly);
+                            pending_single_slot = is_single_slot_rejection_error(&lower_msg);
                             continue;
                         }
                         if likely_slot_or_field_err && outgoing.get("cache_prompt").is_some() {
@@ -1744,6 +1795,7 @@ async fn send_request_with_retry<'a, 'b>(
                                 map.remove("cache_prompt");
                             }
                             pending_downgrade = Some(LocalCacheSupport::None);
+                            pending_single_slot = false;
                             continue;
                         }
                     } else if outgoing.get("prompt_cache_key").is_some()
@@ -1993,6 +2045,9 @@ pub fn build_stream_request_for_window_with_summary(
                     body["reasoning_effort"] = json!(effective_effort.config_value());
                     body["chat_template_kwargs"] = json!({ "enable_thinking": true });
                 }
+            }
+            if is_deepseek_thinking_model(model) {
+                fill_missing_reasoning_content_in_body(&mut body, true);
             }
             body
         }
@@ -2382,6 +2437,56 @@ fn strip_reasoning_content_from_body(body: &mut Value) -> bool {
     removed
 }
 
+fn is_deepseek_thinking_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.contains("deepseek-reasoner")
+        || lower.contains("deepseek-r1")
+        || lower.contains("deepseek-v3.2")
+        || lower.contains("deepseek-v4")
+}
+
+fn is_deepseek_endpoint(url: &str, model: &str) -> bool {
+    url.to_ascii_lowercase().contains("deepseek") || is_deepseek_thinking_model(model)
+}
+
+/// Populates `"reasoning_content": ""` on OpenAI Chat Completions assistant `tool_calls`
+/// messages that lack a string `reasoning_content` field (e.g. after Stage 1 reasoning pruning or
+/// interrupted turns). When `active_turn_only` is `true`, only assistant messages after the
+/// latest `role: "user"` boundary are touched; when `false` (HTTP 400 recovery), any assistant
+/// `tool_calls` message lacking `reasoning_content` is populated.
+pub(crate) fn fill_missing_reasoning_content_in_body(
+    body: &mut Value,
+    active_turn_only: bool,
+) -> bool {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let start_idx = if active_turn_only {
+        messages
+            .iter()
+            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .map_or(0, |pos| pos + 1)
+    } else {
+        0
+    };
+    let mut changed = false;
+    for msg in &mut messages[start_idx..] {
+        let is_asst_with_calls = msg.get("role").and_then(Value::as_str) == Some("assistant")
+            && msg
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty());
+        if is_asst_with_calls
+            && let Some(obj) = msg.as_object_mut()
+            && !obj.get("reasoning_content").is_some_and(Value::is_string)
+        {
+            obj.insert("reasoning_content".into(), Value::String(String::new()));
+            changed = true;
+        }
+    }
+    changed
+}
+
 const IMAGE_OMITTED_NOTE: &str =
     "[Image omitted: active model/server does not accept image inputs]";
 
@@ -2676,9 +2781,10 @@ pub(crate) fn parse_strict_window_room(msg: &str) -> Option<u64> {
     }
 }
 
-/// Lowers an explicit reply-token limit in `body` after a strict-server HTTP 400/422 window
-/// rejection, keeping Anthropic/Gemini thinking budgets strictly below the new ceiling.
-/// Returns `true` if a reply limit was present and strictly reduced.
+/// Lowers an explicit reply-token limit in `body` (or inserts one when the server reported exact
+/// remaining context room and the request omitted an explicit ceiling) after a strict-server
+/// HTTP 400/422 window rejection, keeping Anthropic/Gemini thinking budgets strictly below the
+/// new ceiling. Returns `true` if `body` was updated with a strictly smaller or newly bounded limit.
 pub(crate) fn clamp_reply_limit_in_body(
     wire: WireProtocol,
     body: &mut Value,
@@ -2703,21 +2809,44 @@ pub(crate) fn clamp_reply_limit_in_body(
 
     match wire {
         WireProtocol::OpenAiCompletions => {
+            let mut has_explicit = false;
             for field in ["max_completion_tokens", "max_tokens"] {
-                if let Some(cur) = body.get(field).and_then(Value::as_u64)
-                    && let Some(next) = compute_new(cur)
-                {
-                    body[field] = json!(next);
-                    return true;
+                if let Some(cur) = body.get(field).and_then(Value::as_u64) {
+                    has_explicit = true;
+                    if let Some(next) = compute_new(cur) {
+                        body[field] = json!(next);
+                        return true;
+                    }
                 }
+            }
+            if !has_explicit
+                && let ParsedStrictRoom::Enough(room) = parsed_room
+            {
+                let target = room.max(MIN_CLAMPED_MAX);
+                let field = if body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_openai_reasoning_model)
+                {
+                    "max_completion_tokens"
+                } else {
+                    "max_tokens"
+                };
+                body[field] = json!(target);
+                return true;
             }
             false
         }
         WireProtocol::OpenAiResponses => {
-            if let Some(cur) = body.get("max_output_tokens").and_then(Value::as_u64)
-                && let Some(next) = compute_new(cur)
-            {
-                body["max_output_tokens"] = json!(next);
+            if let Some(cur) = body.get("max_output_tokens").and_then(Value::as_u64) {
+                if let Some(next) = compute_new(cur) {
+                    body["max_output_tokens"] = json!(next);
+                    return true;
+                }
+                return false;
+            }
+            if let ParsedStrictRoom::Enough(room) = parsed_room {
+                body["max_output_tokens"] = json!(room.max(MIN_CLAMPED_MAX));
                 return true;
             }
             false
@@ -2748,31 +2877,56 @@ pub(crate) fn clamp_reply_limit_in_body(
             false
         }
         WireProtocol::GoogleGenAi => {
-            if let Some(gen_cfg) = body
-                .get_mut("generationConfig")
-                .and_then(Value::as_object_mut)
-                && let Some(cur) = gen_cfg.get("maxOutputTokens").and_then(Value::as_u64)
-                && let Some(next) = compute_new(cur)
-            {
-                gen_cfg.insert("maxOutputTokens".into(), json!(next));
-                let mut remove_thinking_cfg = false;
-                if let Some(tcfg) = gen_cfg
-                    .get_mut("thinkingConfig")
-                    .and_then(Value::as_object_mut)
-                    && let Some(budget) = tcfg.get("thinkingBudget").and_then(Value::as_u64)
-                {
-                    let headroom = u64::from(answer_headroom_tokens(next.min(u32::MAX as u64) as u32));
-                    let max_budget = next.saturating_sub(headroom);
-                    if max_budget < 512 {
-                        remove_thinking_cfg = true;
-                    } else if budget > max_budget {
-                        tcfg.insert("thinkingBudget".into(), json!(max_budget));
+            let reconcile_gemini_thinking =
+                |gen_cfg: &mut serde_json::Map<String, Value>, next: u64| {
+                    let mut remove_thinking_cfg = false;
+                    if let Some(tcfg) = gen_cfg
+                        .get_mut("thinkingConfig")
+                        .and_then(Value::as_object_mut)
+                        && let Some(budget) = tcfg.get("thinkingBudget").and_then(Value::as_u64)
+                    {
+                        let headroom =
+                            u64::from(answer_headroom_tokens(next.min(u32::MAX as u64) as u32));
+                        let max_budget = next.saturating_sub(headroom);
+                        if max_budget < 512 {
+                            remove_thinking_cfg = true;
+                        } else if budget > max_budget {
+                            tcfg.insert("thinkingBudget".into(), json!(max_budget));
+                        }
                     }
+                    if remove_thinking_cfg {
+                        gen_cfg.remove("thinkingConfig");
+                    }
+                };
+            if let Some(cur) = body
+                .get("generationConfig")
+                .and_then(|g| g.get("maxOutputTokens"))
+                .and_then(Value::as_u64)
+            {
+                if let Some(next) = compute_new(cur)
+                    && let Some(gen_cfg) = body
+                        .get_mut("generationConfig")
+                        .and_then(Value::as_object_mut)
+                {
+                    gen_cfg.insert("maxOutputTokens".into(), json!(next));
+                    reconcile_gemini_thinking(gen_cfg, next);
+                    return true;
                 }
-                if remove_thinking_cfg {
-                    gen_cfg.remove("thinkingConfig");
+                return false;
+            }
+            if let ParsedStrictRoom::Enough(room) = parsed_room {
+                let next = room.max(MIN_CLAMPED_MAX);
+                if !body.get("generationConfig").is_some_and(Value::is_object) {
+                    body["generationConfig"] = json!({});
                 }
-                return true;
+                if let Some(gen_cfg) = body
+                    .get_mut("generationConfig")
+                    .and_then(Value::as_object_mut)
+                {
+                    gen_cfg.insert("maxOutputTokens".into(), json!(next));
+                    reconcile_gemini_thinking(gen_cfg, next);
+                    return true;
+                }
             }
             false
         }

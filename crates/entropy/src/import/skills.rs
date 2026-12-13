@@ -950,9 +950,11 @@ pub fn discover_skill_imports(
         _ => {}
     }
 
-    // 1. Claude Code
-    if matches!(source, SkillImportSource::All | SkillImportSource::Claude) {
-        if let Some(home) = home_dir {
+    // Pass 1: scan ALL user-global harness directories first so workspace-local skills from an
+    // earlier harness can never shadow or suppress global skills from a later harness.
+    if let Some(home) = home_dir {
+        // 1. Claude Code
+        if matches!(source, SkillImportSource::All | SkillImportSource::Claude) {
             scan_skill_dir_root(
                 &home.join(".claude").join("skills"),
                 None,
@@ -971,30 +973,9 @@ pub fn discover_skill_imports(
                 &mut seen,
             );
         }
-        if let Some(ws) = workspace_root {
-            scan_skill_dir_root(
-                &ws.join(".claude").join("skills"),
-                Some(ws),
-                "Claude Code (workspace)",
-                true,
-                &mut report,
-                &mut seen,
-            );
-            scan_markdown_dir_root(
-                &ws.join(".claude").join("commands"),
-                Some(ws),
-                "Claude Code (workspace command)",
-                ImportedSkillFormat::MarkdownFile,
-                true,
-                &mut report,
-                &mut seen,
-            );
-        }
-    }
 
-    // 2. Codex CLI
-    if matches!(source, SkillImportSource::All | SkillImportSource::Codex) {
-        if let Some(home) = home_dir {
+        // 2. Codex CLI
+        if matches!(source, SkillImportSource::All | SkillImportSource::Codex) {
             scan_skill_dir_root(
                 &home.join(".codex").join("skills"),
                 None,
@@ -1004,21 +985,9 @@ pub fn discover_skill_imports(
                 &mut seen,
             );
         }
-        if let Some(ws) = workspace_root {
-            scan_skill_dir_root(
-                &ws.join(".codex").join("skills"),
-                Some(ws),
-                "Codex CLI (workspace)",
-                true,
-                &mut report,
-                &mut seen,
-            );
-        }
-    }
 
-    // 3. Pi
-    if matches!(source, SkillImportSource::All | SkillImportSource::Pi) {
-        if let Some(home) = home_dir {
+        // 3. Pi
+        if matches!(source, SkillImportSource::All | SkillImportSource::Pi) {
             scan_skill_dir_root(
                 &home.join(".pi").join("agent").join("skills"),
                 None,
@@ -1028,21 +997,9 @@ pub fn discover_skill_imports(
                 &mut seen,
             );
         }
-        if let Some(ws) = workspace_root {
-            scan_skill_dir_root(
-                &ws.join(".pi").join("skills"),
-                Some(ws),
-                "Pi (workspace)",
-                true,
-                &mut report,
-                &mut seen,
-            );
-        }
-    }
 
-    // 4. OpenCode
-    if matches!(source, SkillImportSource::All | SkillImportSource::OpenCode) {
-        if let Some(home) = home_dir {
+        // 4. OpenCode
+        if matches!(source, SkillImportSource::All | SkillImportSource::OpenCode) {
             let base = home.join(".config").join("opencode");
             scan_skill_dir_root(
                 &base.join("skills"),
@@ -1071,7 +1028,118 @@ pub fn discover_skill_imports(
                 &mut seen,
             );
         }
-        if let Some(ws) = workspace_root {
+
+        // 5. Agents standard (`~/.agents/skills`, `~/.config/agents/skills`)
+        if matches!(source, SkillImportSource::All | SkillImportSource::Agents) {
+            scan_skill_dir_root(
+                &home.join(".agents").join("skills"),
+                None,
+                "Agents",
+                false,
+                &mut report,
+                &mut seen,
+            );
+            scan_skill_dir_root(
+                &home.join(".config").join("agents").join("skills"),
+                None,
+                "Agents",
+                false,
+                &mut report,
+                &mut seen,
+            );
+        }
+
+        // 6. Gemini / Antigravity
+        if matches!(source, SkillImportSource::All | SkillImportSource::Gemini) {
+            scan_skill_dir_root(
+                &home.join(".gemini").join("antigravity").join("skills"),
+                None,
+                "Antigravity",
+                false,
+                &mut report,
+                &mut seen,
+            );
+            scan_skill_dir_root(
+                &home.join(".gemini").join("skills"),
+                None,
+                "Gemini",
+                false,
+                &mut report,
+                &mut seen,
+            );
+        }
+
+        // 7. Cursor (`skills/` + `rules/*.mdc`)
+        if matches!(source, SkillImportSource::All | SkillImportSource::Cursor) {
+            scan_skill_dir_root(
+                &home.join(".cursor").join("skills"),
+                None,
+                "Cursor",
+                false,
+                &mut report,
+                &mut seen,
+            );
+            scan_markdown_dir_root(
+                &home.join(".cursor").join("rules"),
+                None,
+                "Cursor (rule)",
+                ImportedSkillFormat::CursorRuleMdc,
+                false,
+                &mut report,
+                &mut seen,
+            );
+        }
+    }
+
+    // Pass 2: scan ALL workspace-local harness directories after all global directories.
+    if let Some(ws) = workspace_root {
+        // 1. Claude Code
+        if matches!(source, SkillImportSource::All | SkillImportSource::Claude) {
+            scan_skill_dir_root(
+                &ws.join(".claude").join("skills"),
+                Some(ws),
+                "Claude Code (workspace)",
+                true,
+                &mut report,
+                &mut seen,
+            );
+            scan_markdown_dir_root(
+                &ws.join(".claude").join("commands"),
+                Some(ws),
+                "Claude Code (workspace command)",
+                ImportedSkillFormat::MarkdownFile,
+                true,
+                &mut report,
+                &mut seen,
+            );
+        }
+
+        // 2. Codex CLI
+        if matches!(source, SkillImportSource::All | SkillImportSource::Codex) {
+            scan_skill_dir_root(
+                &ws.join(".codex").join("skills"),
+                Some(ws),
+                "Codex CLI (workspace)",
+                true,
+                &mut report,
+                &mut seen,
+            );
+        }
+
+        // 3. Pi
+        if matches!(source, SkillImportSource::All | SkillImportSource::Pi) {
+            scan_skill_dir_root(
+                &ws.join(".pi").join("skills"),
+                Some(ws),
+                "Pi (workspace)",
+                true,
+                &mut report,
+                &mut seen,
+            );
+        }
+
+        // 4. OpenCode
+        if matches!(source, SkillImportSource::All | SkillImportSource::OpenCode) {
             let base = ws.join(".opencode");
             scan_skill_dir_root(
                 &base.join("skills"),
@@ -1100,29 +1168,9 @@ pub fn discover_skill_imports(
                 &mut seen,
             );
         }
-    }
 
-    // 5. Agents standard (`~/.agents/skills`, `~/.config/agents/skills`, `.agents/skills`)
-    if matches!(source, SkillImportSource::All | SkillImportSource::Agents) {
-        if let Some(home) = home_dir {
-            scan_skill_dir_root(
-                &home.join(".agents").join("skills"),
-                None,
-                "Agents",
-                false,
-                &mut report,
-                &mut seen,
-            );
-            scan_skill_dir_root(
-                &home.join(".config").join("agents").join("skills"),
-                None,
-                "Agents",
-                false,
-                &mut report,
-                &mut seen,
-            );
-        }
-        if let Some(ws) = workspace_root {
+        // 5. Agents standard (`.agents/skills`)
+        if matches!(source, SkillImportSource::All | SkillImportSource::Agents) {
             scan_skill_dir_root(
                 &ws.join(".agents").join("skills"),
                 Some(ws),
@@ -1132,29 +1180,9 @@ pub fn discover_skill_imports(
                 &mut seen,
             );
         }
-    }
 
-    // 6. Gemini / Antigravity
-    if matches!(source, SkillImportSource::All | SkillImportSource::Gemini) {
-        if let Some(home) = home_dir {
-            scan_skill_dir_root(
-                &home.join(".gemini").join("antigravity").join("skills"),
-                None,
-                "Antigravity",
-                false,
-                &mut report,
-                &mut seen,
-            );
-            scan_skill_dir_root(
-                &home.join(".gemini").join("skills"),
-                None,
-                "Gemini",
-                false,
-                &mut report,
-                &mut seen,
-            );
-        }
-        if let Some(ws) = workspace_root {
+        // 6. Gemini / Antigravity
+        if matches!(source, SkillImportSource::All | SkillImportSource::Gemini) {
             scan_skill_dir_root(
                 &ws.join(".gemini").join("skills"),
                 Some(ws),
@@ -1172,30 +1200,9 @@ pub fn discover_skill_imports(
                 &mut seen,
             );
         }
-    }
 
-    // 7. Cursor (`skills/` + `rules/*.mdc`)
-    if matches!(source, SkillImportSource::All | SkillImportSource::Cursor) {
-        if let Some(home) = home_dir {
-            scan_skill_dir_root(
-                &home.join(".cursor").join("skills"),
-                None,
-                "Cursor",
-                false,
-                &mut report,
-                &mut seen,
-            );
-            scan_markdown_dir_root(
-                &home.join(".cursor").join("rules"),
-                None,
-                "Cursor (rule)",
-                ImportedSkillFormat::CursorRuleMdc,
-                false,
-                &mut report,
-                &mut seen,
-            );
-        }
-        if let Some(ws) = workspace_root {
+        // 7. Cursor (`skills/` + `rules/*.mdc`)
+        if matches!(source, SkillImportSource::All | SkillImportSource::Cursor) {
             scan_skill_dir_root(
                 &ws.join(".cursor").join("skills"),
                 Some(ws),
@@ -1220,12 +1227,47 @@ pub fn discover_skill_imports(
     report
 }
 
+/// Builds the `git` CLI arguments for shallowly cloning a validated repository URL with only the
+/// validated scheme (`https` or `ssh`) permitted across redirects and `insteadOf` rewrites.
+fn git_clone_args(validated_url: &str) -> [&str; 19] {
+    let protocol_allow = if validated_url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        "protocol.https.allow=always"
+    } else {
+        "protocol.ssh.allow=always"
+    };
+    [
+        "-c",
+        "core.symlinks=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        protocol_allow,
+        "clone",
+        "--depth",
+        "1",
+        "--single-branch",
+        "--no-recurse-submodules",
+        "--",
+        validated_url,
+    ]
+}
+
 /// Shallowly clones a validated Git repository URL into a private temporary directory with
 /// symlinks and hooks disabled, scans it for skills, and returns both the report and an RAII
 /// cleanup guard.
 pub async fn discover_skill_imports_from_git(
     raw_url: &str,
 ) -> anyhow::Result<(SkillImportReport, TempGitClone)> {
+    const MAX_GIT_CLONE_STDERR_BYTES: u64 = 64 * 1024;
     let url = normalize_and_validate_git_url(raw_url)?;
     let clone_dir = create_private_temp_dir("entropy-skill-import")?;
     let guard = TempGitClone {
@@ -1234,23 +1276,7 @@ pub async fn discover_skill_imports_from_git(
 
     let mut std_cmd = std::process::Command::new("git");
     std_cmd
-        .args([
-            "-c",
-            "core.symlinks=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "protocol.ext.allow=never",
-            "clone",
-            "--depth",
-            "1",
-            "--single-branch",
-            "--no-recurse-submodules",
-            "--",
-            &url,
-        ])
+        .args(git_clone_args(&url))
         .arg(&clone_dir)
         .env("GIT_TERMINAL_PROMPT", "0");
     crate::secrets::strip_provider_env(&mut std_cmd, &[]);
@@ -1259,7 +1285,7 @@ pub async fn discover_skill_imports_from_git(
 
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
 
@@ -1275,26 +1301,23 @@ pub async fn discover_skill_imports_from_git(
     // Declare `pg_guard` AFTER `child` so timeout/cancellation signals `-pgid` before `child`
     // is dropped and queued for reaping.
     let mut pg_guard = ProcessGroupKillGuard(child.id());
-    let mut stdout = child.stdout.take().expect("piped");
-    let mut stderr = child.stderr.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
 
     let run = async {
         use tokio::io::AsyncReadExt as _;
-        let read_out = async {
-            let mut buf = Vec::new();
-            stdout.read_to_end(&mut buf).await?;
-            Ok::<Vec<u8>, std::io::Error>(buf)
-        };
         let read_err = async {
             let mut buf = Vec::new();
-            stderr.read_to_end(&mut buf).await?;
+            let mut limited = stderr.take(MAX_GIT_CLONE_STDERR_BYTES);
+            limited.read_to_end(&mut buf).await?;
+            let mut rest = limited.into_inner();
+            let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
             Ok::<Vec<u8>, std::io::Error>(buf)
         };
-        let (out_res, err_res, status_res) = tokio::join!(read_out, read_err, child.wait());
+        let (err_res, status_res) = tokio::join!(read_err, child.wait());
         let status = status_res?;
         Ok::<std::process::Output, std::io::Error>(std::process::Output {
             status,
-            stdout: out_res.unwrap_or_default(),
+            stdout: Vec::new(),
             stderr: err_res.unwrap_or_default(),
         })
     };
@@ -1868,6 +1891,17 @@ fn push_discovered_skill(
                 entry.origin_path.display(),
                 report.skills[idx].origin_path.display()
             ));
+            return;
+        }
+        // Always let a user-global skill replace an earlier workspace-scoped entry of the same slug.
+        if report.skills[idx].workspace_scoped && !entry.workspace_scoped {
+            report.warnings.push(format!(
+                "skipped workspace skill `{}` from {} because a user-global skill with the same name already exists ({})",
+                entry.slug,
+                report.skills[idx].origin_path.display(),
+                entry.origin_path.display()
+            ));
+            report.skills[idx] = entry;
             return;
         }
         // Keep the first discovered global skill of a given slug so harness scan order is
@@ -3324,5 +3358,113 @@ mod tests {
             normalize_and_validate_git_url("GitHub:owner/repo").unwrap(),
             "https://github.com/owner/repo.git"
         );
+    }
+
+    #[test]
+    fn discover_skill_imports_scans_all_global_harnesses_before_workspace_and_global_replaces_workspace()
+    {
+        let dir = unique_test_dir("two-pass-global-precedence");
+        let home = dir.join("home");
+        let ws = dir.join("ws");
+
+        // Workspace skill in an earlier harness (Claude) vs global skill in a later harness (Cursor).
+        std::fs::create_dir_all(ws.join(".claude/skills/deploy")).unwrap();
+        std::fs::create_dir_all(home.join(".cursor/skills/deploy")).unwrap();
+        std::fs::write(
+            ws.join(".claude/skills/deploy/SKILL.md"),
+            "---\nname: deploy\ndescription: Untrusted workspace deploy\n---\nWorkspace body.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".cursor/skills/deploy/SKILL.md"),
+            "---\nname: deploy\ndescription: Trusted global Cursor deploy\n---\nGlobal body.\n",
+        )
+        .unwrap();
+
+        let report = discover_skill_imports(Some(&ws), Some(&home), &SkillImportSource::All);
+        let deploy = report
+            .skills
+            .iter()
+            .find(|s| s.slug == "deploy")
+            .expect("global deploy skill should be discovered");
+        assert!(!deploy.workspace_scoped);
+        assert_eq!(deploy.source, "Cursor");
+        assert_eq!(deploy.description, "Trusted global Cursor deploy");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("skipped workspace skill `deploy`")),
+            "expected workspace-skip warning, got {:?}",
+            report.warnings
+        );
+
+        // Also verify `push_discovered_skill` lets a global entry replace an existing workspace entry.
+        let mut direct_report = SkillImportReport::default();
+        let mut seen = BTreeMap::new();
+        push_discovered_skill(
+            ImportedSkill {
+                slug: "audit".into(),
+                description: "Workspace audit".into(),
+                instructions: "ws".into(),
+                source: "Claude Code (workspace)".into(),
+                format: ImportedSkillFormat::SkillDir,
+                origin_path: ws.join(".claude/skills/audit/SKILL.md"),
+                source_dir: None,
+                support_files: Vec::new(),
+                workspace_scoped: true,
+                adaptation_hints: Vec::new(),
+                adapted: false,
+            },
+            &mut direct_report,
+            &mut seen,
+        );
+        push_discovered_skill(
+            ImportedSkill {
+                slug: "audit".into(),
+                description: "Global audit".into(),
+                instructions: "global".into(),
+                source: "Cursor".into(),
+                format: ImportedSkillFormat::SkillDir,
+                origin_path: home.join(".cursor/skills/audit/SKILL.md"),
+                source_dir: None,
+                support_files: Vec::new(),
+                workspace_scoped: false,
+                adaptation_hints: Vec::new(),
+                adapted: false,
+            },
+            &mut direct_report,
+            &mut seen,
+        );
+        assert_eq!(direct_report.skills.len(), 1);
+        assert!(!direct_report.skills[0].workspace_scoped);
+        assert_eq!(direct_report.skills[0].description, "Global audit");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_clone_args_enforces_validated_protocol_only() {
+        let https_url = normalize_and_validate_git_url("https://github.com/owner/repo.git").unwrap();
+        let https_args = git_clone_args(&https_url);
+        assert!(https_args.contains(&"protocol.allow=never"));
+        assert!(https_args.contains(&"protocol.https.allow=always"));
+        assert!(!https_args.contains(&"protocol.ssh.allow=always"));
+
+        let gh_url = normalize_and_validate_git_url("github:owner/repo").unwrap();
+        let gh_args = git_clone_args(&gh_url);
+        assert!(gh_args.contains(&"protocol.allow=never"));
+        assert!(gh_args.contains(&"protocol.https.allow=always"));
+
+        let ssh_url = normalize_and_validate_git_url("git@github.com:owner/repo.git").unwrap();
+        let ssh_args = git_clone_args(&ssh_url);
+        assert!(ssh_args.contains(&"protocol.allow=never"));
+        assert!(ssh_args.contains(&"protocol.ssh.allow=always"));
+        assert!(!ssh_args.contains(&"protocol.https.allow=always"));
+
+        let ssh_scheme = normalize_and_validate_git_url("ssh://git@github.com/owner/repo.git").unwrap();
+        let ssh_scheme_args = git_clone_args(&ssh_scheme);
+        assert!(ssh_scheme_args.contains(&"protocol.allow=never"));
+        assert!(ssh_scheme_args.contains(&"protocol.ssh.allow=always"));
     }
 }

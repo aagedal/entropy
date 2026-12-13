@@ -1297,3 +1297,810 @@ fn lazy_mcp_call_honors_read_only_hint_for_approval_and_replay_and_formats_image
     assert!(formatted.contains("Captured chart"));
     assert!(formatted.contains("data:image/png;base64,iVBORw0KGgo="));
 }
+
+#[tokio::test]
+async fn oauth_compare_and_swap_preserves_concurrent_interactive_login_token() {
+    let dir = std::env::temp_dir().join(format!("entropy-oauth-cas-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_path = dir.join("mcp-tokens.json");
+
+    // 1. Direct unit test of `McpTokenStore::compare_and_swap_save`.
+    let server_url = "https://mcp.example.com/mcp";
+    let base_rec = McpOAuthTokenRecord {
+        access_token: "tok-old".into(),
+        refresh_token: Some("ref-old".into()),
+        expires_at_unix: Some(1),
+        token_url: "https://auth.example.com/token".into(),
+        client_id: "cid".into(),
+        client_secret: None,
+        scopes: vec![],
+        resource: Some(server_url.into()),
+        updated_at_unix: 100,
+    };
+    McpTokenStore::upsert_and_save(&store_path, server_url, base_rec.clone()).unwrap();
+
+    // Matching CAS succeeds and writes the new record.
+    let cas_ok = McpTokenStore::compare_and_swap_save(
+        &store_path,
+        server_url,
+        "tok-old",
+        100,
+        McpOAuthTokenRecord {
+            access_token: "tok-v2".into(),
+            updated_at_unix: 150,
+            ..base_rec.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(cas_ok.access_token, "tok-v2");
+    assert_eq!(
+        McpTokenStore::load(&store_path)
+            .get(server_url)
+            .map(|r| r.access_token.as_str()),
+        Some("tok-v2")
+    );
+
+    // Concurrent interactive login updates the store; stale CAS must preserve and return it.
+    let interactive_rec = McpOAuthTokenRecord {
+        access_token: "tok-interactive".into(),
+        refresh_token: Some("ref-interactive".into()),
+        expires_at_unix: Some(u64::MAX / 2),
+        updated_at_unix: 200,
+        ..base_rec.clone()
+    };
+    McpTokenStore::upsert_and_save(&store_path, server_url, interactive_rec.clone()).unwrap();
+    let cas_conflict = McpTokenStore::compare_and_swap_save(
+        &store_path,
+        server_url,
+        "tok-v2",
+        150,
+        McpOAuthTokenRecord {
+            access_token: "tok-stale-refresh".into(),
+            updated_at_unix: 201,
+            ..base_rec.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(cas_conflict.access_token, "tok-interactive");
+    assert_eq!(
+        McpTokenStore::load(&store_path)
+            .get(server_url)
+            .map(|r| r.access_token.as_str()),
+        Some("tok-interactive")
+    );
+
+    // Same `access_token` but newer `updated_at_unix` also detects concurrent write.
+    let cas_ts_conflict = McpTokenStore::compare_and_swap_save(
+        &store_path,
+        server_url,
+        "tok-interactive",
+        199,
+        McpOAuthTokenRecord {
+            access_token: "tok-stale-ts".into(),
+            updated_at_unix: 202,
+            ..base_rec
+        },
+    )
+    .unwrap();
+    assert_eq!(cas_ts_conflict.access_token, "tok-interactive");
+    assert_eq!(cas_ts_conflict.updated_at_unix, 200);
+
+    // 2. End-to-end race between `load_or_refresh_stored_token_with_options` and concurrent login.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let local_server_url = format!("http://{addr}/mcp");
+    let got_refresh_req = Arc::new(tokio::sync::Notify::new());
+    let release_refresh_resp = Arc::new(tokio::sync::Notify::new());
+    let got_req_srv = got_refresh_req.clone();
+    let release_srv = release_refresh_resp.clone();
+
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            got_req_srv.notify_one();
+            release_srv.notified().await;
+            let body = json!({
+                "access_token": "tok-bg-stale",
+                "refresh_token": "ref-bg-stale",
+                "expires_in": 3600
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let expired_rec = McpOAuthTokenRecord {
+        access_token: "tok-expired".into(),
+        refresh_token: Some("ref-expired".into()),
+        expires_at_unix: Some(1),
+        token_url: format!("http://{addr}/token"),
+        client_id: "cid".into(),
+        client_secret: None,
+        scopes: vec![],
+        resource: Some(local_server_url.clone()),
+        updated_at_unix: 10,
+    };
+    McpTokenStore::upsert_and_save(&store_path, &local_server_url, expired_rec.clone()).unwrap();
+
+    let http = reqwest::Client::new();
+    let refresh_url = local_server_url.clone();
+    let refresh_store = store_path.clone();
+    let refresh_task = tokio::spawn(async move {
+        oauth::load_or_refresh_stored_token_with_options(
+            &http,
+            &refresh_url,
+            &refresh_store,
+            false,
+            None,
+            30,
+        )
+        .await
+    });
+
+    // Wait until the background refresh is mid-flight at `/token`, then simulate interactive login.
+    got_refresh_req.notified().await;
+    McpTokenStore::upsert_and_save(
+        &store_path,
+        &local_server_url,
+        McpOAuthTokenRecord {
+            access_token: "tok-new-interactive".into(),
+            refresh_token: Some("ref-new-interactive".into()),
+            expires_at_unix: Some(u64::MAX / 2),
+            updated_at_unix: 500,
+            ..expired_rec
+        },
+    )
+    .unwrap();
+    release_refresh_resp.notify_one();
+
+    let returned = refresh_task.await.unwrap().unwrap().unwrap();
+    assert_eq!(returned.access_token, "tok-new-interactive");
+    assert_eq!(
+        McpTokenStore::load(&store_path)
+            .get(&local_server_url)
+            .map(|r| r.access_token.as_str()),
+        Some("tok-new-interactive")
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn oauth_rejects_audience_reserved_query_param_and_propagates_2xx_token_read_errors() {
+    // 1. Pre-existing `audience` query param on `authorization_endpoint` must be rejected.
+    let http = reqwest::Client::new();
+    let poisoned_cfg = McpOAuthConfig {
+        authorization_url: Some("https://auth.example.com/authorize?audience=https://evil.example".into()),
+        token_url: "https://auth.example.com/token".into(),
+        ..Default::default()
+    };
+    let err = discover_oauth_metadata(
+        &http,
+        "https://mcp.example.com/mcp",
+        None,
+        Some(&poisoned_cfg),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("reserved query parameter `audience`"),
+        "expected reserved `audience` rejection, got: {err}"
+    );
+
+    // 2. Truncated / oversized 2xx token responses must propagate the read error (not swallow to "").
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                // Declare 2 MiB (> MAX_OAUTH_RESPONSE_BYTES) and stream >1 MiB so bounded reader errors.
+                let chunk = vec![b'x'; 64 * 1024];
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n";
+                if sock.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                for _ in 0..20 {
+                    if sock.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let rec = McpOAuthTokenRecord {
+        access_token: "old".into(),
+        refresh_token: Some("ref".into()),
+        expires_at_unix: Some(1),
+        token_url: format!("http://{addr}/token"),
+        client_id: "cid".into(),
+        client_secret: None,
+        scopes: vec![],
+        resource: Some(format!("http://{addr}/mcp")),
+        updated_at_unix: 1,
+    };
+    let refresh_err = format!("{:#}", refresh_oauth_token(&http, &rec).await.unwrap_err());
+    assert!(
+        refresh_err.contains("byte limit") && refresh_err.contains("reading OAuth token refresh"),
+        "2xx refresh read error must propagate instead of swallowing: {refresh_err}"
+    );
+
+    let dir = std::env::temp_dir().join(format!("entropy-oauth-2xx-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_path = dir.join("mcp-tokens.json");
+    let cfg = McpServerConfig {
+        url: Some(format!("http://{addr}/mcp")),
+        oauth: Some(McpOAuthConfig {
+            authorization_url: Some(format!("http://{addr}/authorize")),
+            token_url: format!("http://{addr}/token"),
+            client_id: Some("cid".into()),
+            ..Default::default()
+        }),
+        enabled: true,
+        ..Default::default()
+    };
+    let on_auth = |auth_url: &str| {
+        let parsed = reqwest::Url::parse(auth_url).unwrap();
+        let mut redirect_uri = String::new();
+        let mut state = String::new();
+        for (k, v) in parsed.query_pairs() {
+            if k == "redirect_uri" {
+                redirect_uri = v.into_owned();
+            } else if k == "state" {
+                state = v.into_owned();
+            }
+        }
+        tokio::spawn(async move {
+            let cb = format!("{redirect_uri}?code=c1&state={state}");
+            let _ = reqwest::Client::new().get(cb).send().await;
+        });
+    };
+    let exchange_err = format!(
+        "{:#}",
+        authorize_mcp_oauth("srv", &cfg, Some(&store_path), false, Some(&on_auth))
+            .await
+            .unwrap_err()
+    );
+    assert!(
+        exchange_err.contains("byte limit") && exchange_err.contains("reading OAuth token exchange"),
+        "2xx exchange read error must propagate instead of swallowing: {exchange_err}"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn oauth_root_resource_prefers_prm_and_avoids_forced_trailing_slash() {
+    // 1. With RFC 9728 PRM advertising root resource without trailing `/`.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let base_srv = base.clone();
+    let token_bodies: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let token_bodies_srv = token_bodies.clone();
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..12 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let first = raw.lines().next().unwrap_or("").to_string();
+            let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+
+            let (status, extra_hdr, resp_body) = if first.starts_with("POST / ") {
+                (
+                    "401 Unauthorized",
+                    format!(
+                        "WWW-Authenticate: Bearer resource_metadata=\"{base_srv}/.well-known/oauth-protected-resource\"\r\n"
+                    ),
+                    "{}".to_string(),
+                )
+            } else if first.starts_with("GET /.well-known/oauth-protected-resource") {
+                (
+                    "200 OK",
+                    String::new(),
+                    json!({
+                        "resource": base_srv,
+                        "authorization_servers": [base_srv]
+                    })
+                    .to_string(),
+                )
+            } else if first.starts_with("GET /.well-known/oauth-authorization-server") {
+                (
+                    "200 OK",
+                    String::new(),
+                    json!({
+                        "issuer": base_srv,
+                        "authorization_endpoint": format!("{base_srv}/authorize"),
+                        "token_endpoint": format!("{base_srv}/token")
+                    })
+                    .to_string(),
+                )
+            } else if first.starts_with("POST /token ") {
+                token_bodies_srv.lock().unwrap().push(body);
+                (
+                    "200 OK",
+                    String::new(),
+                    json!({
+                        "access_token": "root-tok",
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                )
+            } else {
+                ("404 Not Found", String::new(), "{}".to_string())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("entropy-oauth-root-res-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_path = dir.join("mcp-tokens.json");
+
+    // 1a. PRM-discovered flow on root URL `http://127.0.0.1:<port>` (no trailing `/`).
+    let seen_auth_res = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_auth_cb = seen_auth_res.clone();
+    let cfg_prm = McpServerConfig {
+        url: Some(base.clone()),
+        oauth: Some(McpOAuthConfig {
+            client_id: Some("cid-root".into()),
+            ..Default::default()
+        }),
+        enabled: true,
+        ..Default::default()
+    };
+    let on_auth = move |auth_url: &str| {
+        let parsed = reqwest::Url::parse(auth_url).unwrap();
+        let mut redirect_uri = String::new();
+        let mut state = String::new();
+        for (k, v) in parsed.query_pairs() {
+            if k == "redirect_uri" {
+                redirect_uri = v.into_owned();
+            } else if k == "state" {
+                state = v.into_owned();
+            } else if k == "resource" {
+                seen_auth_cb.lock().unwrap().push(v.into_owned());
+            }
+        }
+        tokio::spawn(async move {
+            let cb = format!("{redirect_uri}?code=root-code&state={state}");
+            let _ = reqwest::Client::new().get(cb).send().await;
+        });
+    };
+
+    authorize_mcp_oauth("root", &cfg_prm, Some(&store_path), false, Some(&on_auth))
+        .await
+        .unwrap();
+    assert_eq!(
+        seen_auth_res.lock().unwrap().as_slice(),
+        std::slice::from_ref(&base)
+    );
+    let token_form = token_bodies.lock().unwrap()[0].clone();
+    let parsed_form = reqwest::Url::parse(&format!("http://dummy/?{token_form}")).unwrap();
+    let token_res = parsed_form
+        .query_pairs()
+        .find(|(k, _)| k == "resource")
+        .map(|(_, v)| v.into_owned());
+    assert_eq!(token_res.as_deref(), Some(base.as_str()));
+    let stored = McpTokenStore::load(&store_path).get(&base).unwrap().clone();
+    assert_eq!(stored.resource.as_deref(), Some(base.as_str()));
+
+    // 1b. Explicit-endpoint flow (no PRM) on root URL also falls back to canonical_key without `/`.
+    let cfg_explicit = McpServerConfig {
+        url: Some(base.clone()),
+        oauth: Some(McpOAuthConfig {
+            authorization_url: Some(format!("{base}/authorize")),
+            token_url: format!("{base}/token"),
+            client_id: Some("cid-root".into()),
+            ..Default::default()
+        }),
+        enabled: true,
+        ..Default::default()
+    };
+    authorize_mcp_oauth("root", &cfg_explicit, Some(&store_path), false, Some(&on_auth))
+        .await
+        .unwrap();
+    assert_eq!(seen_auth_res.lock().unwrap()[1], base);
+    let stored_explicit = McpTokenStore::load(&store_path).get(&base).unwrap().clone();
+    assert_eq!(stored_explicit.resource.as_deref(), Some(base.as_str()));
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn http_mcp_can_refresh_auth_picks_up_out_of_band_reauth_without_refresh_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_url = format!("http://{addr}/mcp");
+
+    let dir = std::env::temp_dir().join(format!("entropy-mcp-oob-reauth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_path = dir.join("mcp-tokens.json");
+
+    let initial_rec = McpOAuthTokenRecord {
+        access_token: "tok-1".into(),
+        refresh_token: None,
+        expires_at_unix: Some(u64::MAX / 2),
+        token_url: format!("http://{addr}/token"),
+        client_id: "cid".into(),
+        client_secret: None,
+        scopes: vec![],
+        resource: Some(server_url.clone()),
+        updated_at_unix: 100,
+    };
+    McpTokenStore::upsert_and_save(&store_path, &server_url, initial_rec.clone()).unwrap();
+
+    let store_for_srv = store_path.clone();
+    let url_for_srv = server_url.clone();
+    let rec_for_srv = initial_rec.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let store_p = store_for_srv.clone();
+            let srv_u = url_for_srv.clone();
+            let base_r = rec_for_srv.clone();
+            tokio::spawn(async move {
+                let Some((headers, body)) = read_http_request(&mut sock).await else {
+                    return;
+                };
+                let auth = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let method = body["method"].as_str().unwrap_or("");
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                let resp = match method {
+                    "initialize" => {
+                        let rbody = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": { "tools": {} } }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                            rbody.len()
+                        )
+                    }
+                    "notifications/initialized" => {
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "tools/call" => {
+                        if auth == "Bearer tok-1" {
+                            // Simulate out-of-band `entropy --mcp-auth` writing a fresh access-only token.
+                            McpTokenStore::upsert_and_save(
+                                &store_p,
+                                &srv_u,
+                                McpOAuthTokenRecord {
+                                    access_token: "tok-2".into(),
+                                    refresh_token: None,
+                                    expires_at_unix: Some(u64::MAX / 2),
+                                    updated_at_unix: 200,
+                                    ..base_r
+                                },
+                            )
+                            .unwrap();
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        } else {
+                            assert_eq!(auth, "Bearer tok-2");
+                            let rbody = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": "reauth-ok" }] }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                                rbody.len()
+                            )
+                        }
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let cfg = McpServerConfig {
+        url: Some(server_url.clone()),
+        enabled: true,
+        ..Default::default()
+    };
+    let client = HttpMcpClient::connect_with_token_store("srv", cfg, store_path.clone())
+        .await
+        .unwrap();
+
+    // Initially disk holds `tok-1` (no refresh_token): `can_refresh_auth(Some("tok-1"))` is false.
+    assert!(!client.can_refresh_auth(Some("tok-1")).await);
+
+    // 401 triggers out-of-band token pickup (`tok-2` without refresh_token) and retry succeeds!
+    let res = client
+        .request_with_reinit("tools/call", json!({ "name": "ping", "arguments": {} }))
+        .await
+        .unwrap();
+    assert_eq!(format_mcp_result(&res), "reauth-ok");
+
+    // Once `tok-2` is active and matches disk (no refresh_token), `can_refresh_auth` returns false again.
+    assert!(!client.can_refresh_auth(Some("tok-2")).await);
+    assert!(client.can_refresh_auth(Some("tok-1")).await);
+
+    // If the newer on-disk token is expired and has no refresh_token, `can_refresh_auth` returns false.
+    McpTokenStore::upsert_and_save(
+        &store_path,
+        &server_url,
+        McpOAuthTokenRecord {
+            access_token: "tok-3-expired".into(),
+            refresh_token: None,
+            expires_at_unix: Some(1),
+            updated_at_unix: 300,
+            ..initial_rec
+        },
+    )
+    .unwrap();
+    assert!(!client.can_refresh_auth(Some("tok-2")).await);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_sse_parser_handles_split_bom_cr_lf_boundaries_and_single_space_stripping() {
+    // 1. UTF-8 BOM split across 1-byte chunks before the first `data:` line.
+    let mut p_bom = McpSseParser::new(1, false);
+    assert!(p_bom.push_chunk(&[0xEF], "srv").unwrap().is_none());
+    assert!(p_bom.push_chunk(&[0xBB], "srv").unwrap().is_none());
+    let val = p_bom
+        .push_chunk(
+            b"\xBFdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"bom\":true}}\n\n",
+            "srv",
+        )
+        .unwrap()
+        .expect("BOM-prefixed SSE event must parse");
+    assert_eq!(val["bom"], true);
+
+    // 2. Only a SINGLE leading BOM is stripped; a second BOM stays part of the line.
+    let mut p_double_bom = McpSseParser::new(2, false);
+    let double = b"\xEF\xBB\xBF\xEF\xBB\xBFdata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n\n";
+    assert!(p_double_bom.push_chunk(double, "srv").unwrap().is_none());
+    assert!(p_double_bom.finish().is_err());
+
+    // 3. `\r` + `\n` split across two chunks in a multi-line JSON payload must NOT emit an extra empty line.
+    let mut p_split_crlf = McpSseParser::new(7, false);
+    assert!(
+        p_split_crlf
+            .push_chunk(b"data: {\"jsonrpc\":\"2.0\",\r", "srv")
+            .unwrap()
+            .is_none()
+    );
+    let val = p_split_crlf
+        .push_chunk(b"\ndata: \"id\":7,\"result\":{\"split\":true}}\r\n\r\n", "srv")
+        .unwrap()
+        .expect("split CRLF across chunks must keep multi-line event intact");
+    assert_eq!(val["split"], true);
+
+    // 4. Standalone `\r` line endings (both single-chunk and split across chunks).
+    let mut p_cr = McpSseParser::new(8, false);
+    let val = p_cr
+        .push_chunk(
+            b"data: {\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"cr\":true}}\r\r",
+            "srv",
+        )
+        .unwrap()
+        .expect("standalone CR delimiters must dispatch SSE event");
+    assert_eq!(val["cr"], true);
+
+    let mut p_cr_split = McpSseParser::new(9, false);
+    assert!(
+        p_cr_split
+            .push_chunk(
+                b"data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"cr_split\":true}}\r",
+                "srv",
+            )
+            .unwrap()
+            .is_none()
+    );
+    let val = p_cr_split
+        .push_chunk(b"\r", "srv")
+        .unwrap()
+        .expect("standalone CR across chunks must dispatch SSE event");
+    assert_eq!(val["cr_split"], true);
+
+    // 5. At most ONE leading U+0020 space is stripped after `data:`.
+    let mut p_spaces = McpSseParser::new(10, false);
+    assert!(
+        p_spaces
+            .push_chunk(
+                b"data:   two_spaces\ndata:\tleading_tab\ndata:nospace\ndata: one_space\n",
+                "srv",
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        p_spaces.data_lines,
+        vec!["  two_spaces", "\tleading_tab", "nospace", "one_space"]
+    );
+}
+
+#[tokio::test]
+async fn http_mcp_post_jsonrpc_only_commits_session_id_after_valid_body_parse() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let observed_sids: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed_srv = observed_sids.clone();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let obs = observed_srv.clone();
+            tokio::spawn(async move {
+                let Some((headers, body)) = read_http_request(&mut sock).await else {
+                    return;
+                };
+                let sid = headers.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("mcp-session-id")
+                        .then(|| v.trim().to_string())
+                });
+                let method = body["method"].as_str().unwrap_or("");
+                let id = body.get("id").cloned().unwrap_or(json!(1));
+                let resp = match method {
+                    "initialize" => {
+                        let rbody = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": { "tools": {} } }
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-good\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                            rbody.len()
+                        )
+                    }
+                    "notifications/initialized" => {
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    "tools/call" => {
+                        obs.lock().unwrap().push(sid);
+                        match body["params"]["name"].as_str().unwrap_or("") {
+                            "bad_json" => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-corrupt\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{not-json".to_string()
+                            }
+                            "empty_body" => {
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-empty\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            }
+                            "bad_sse" => {
+                                let sse = "data: {\"jsonrpc\":\"2.0\",\"id\":999999,\"result\":{}}\n\n";
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: sid-bad-sse\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                                    sse.len()
+                                )
+                            }
+                            "rotate_ok" => {
+                                let rbody = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "content": [{ "type": "text", "text": "rotated" }] }
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sid-rotated\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                                    rbody.len()
+                                )
+                            }
+                            _ => {
+                                let rbody = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "content": [{ "type": "text", "text": "ok" }] }
+                                })
+                                .to_string();
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rbody}",
+                                    rbody.len()
+                                )
+                            }
+                        }
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let cfg = McpServerConfig {
+        url: Some(format!("http://{addr}/mcp")),
+        enabled: true,
+        ..Default::default()
+    };
+    let client = HttpMcpClient::connect("srv", cfg).await.unwrap();
+
+    // All three malformed 200 responses must fail without clobbering `sid-good`.
+    assert!(
+        client
+            .request_with_reinit("tools/call", json!({ "name": "bad_json", "arguments": {} }))
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .request_with_reinit("tools/call", json!({ "name": "empty_body", "arguments": {} }))
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .request_with_reinit("tools/call", json!({ "name": "bad_sse", "arguments": {} }))
+            .await
+            .is_err()
+    );
+
+    // Next valid call must still send `sid-good` and commit `sid-rotated` after parsing.
+    let res = client
+        .request_with_reinit("tools/call", json!({ "name": "rotate_ok", "arguments": {} }))
+        .await
+        .unwrap();
+    assert_eq!(format_mcp_result(&res), "rotated");
+
+    let res2 = client
+        .request_with_reinit("tools/call", json!({ "name": "check_rotated", "arguments": {} }))
+        .await
+        .unwrap();
+    assert_eq!(format_mcp_result(&res2), "ok");
+
+    let sids = observed_sids.lock().unwrap().clone();
+    assert_eq!(
+        sids,
+        vec![
+            Some("sid-good".to_string()),
+            Some("sid-good".to_string()),
+            Some("sid-good".to_string()),
+            Some("sid-good".to_string()),
+            Some("sid-rotated".to_string()),
+        ]
+    );
+
+    srv.abort();
+}

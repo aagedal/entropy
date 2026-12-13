@@ -418,10 +418,30 @@ pub fn detect_post_edit_check(workspace_root: &Path) -> Option<String> {
 fn read_bounded_marker_text(path: &Path) -> Option<String> {
     use std::io::Read as _;
     const MAX_MARKER_BYTES: u64 = 256 * 1024;
-    let file = std::fs::File::open(path).ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is owned by `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+            // SAFETY: clearing `O_NONBLOCK` after confirming `file` is a regular file.
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
     }
     let mut buf = Vec::new();
     file.take(MAX_MARKER_BYTES).read_to_end(&mut buf).ok()?;
@@ -720,5 +740,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_marker_text_skips_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = std::env::temp_dir().join(format!("entropy-hooks-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fifo = dir.join("pyproject.toml");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        // Must return `None` immediately without blocking on a FIFO with no writer.
+        assert_eq!(read_bounded_marker_text(&fifo), None);
+        assert_eq!(detect_post_edit_check(&dir), None);
+
+        // Regular marker file still reads normally.
+        let regular = dir.join("package.json");
+        std::fs::write(&regular, r#"{"scripts":{"typecheck":"tsc --noEmit"}}"#).unwrap();
+        assert!(read_bounded_marker_text(&regular).is_some_and(|s| s.contains("typecheck")));
+        assert_eq!(
+            detect_post_edit_check(&dir).as_deref(),
+            Some("npm run typecheck")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

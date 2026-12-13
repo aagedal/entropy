@@ -345,6 +345,9 @@ impl HostFileSystem for AcpHostFileSystem {
         let path_str = path.display().to_string();
         let body = content.to_string();
         Box::pin(async move {
+            if self.bridge.is_closed() || *self.cancel.borrow() {
+                return Err("cancelled".into());
+            }
             if !self.write_enabled {
                 return Ok(false);
             }

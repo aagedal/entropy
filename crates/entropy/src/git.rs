@@ -319,7 +319,14 @@ impl EphemeralWorktree {
     /// Collects `--stat`, unified diff (including newly created untracked files, nested dirs,
     /// and any commits made inside the ephemeral worktree), and untracked file list.
     pub async fn collect_changes(&self) -> anyhow::Result<WorktreeChanges> {
-        let untracked = untracked_files(&self.path).await.unwrap_or_default();
+        self.collect_changes_with_limit(MAX_GIT_OUTPUT_BYTES).await
+    }
+
+    async fn collect_changes_with_limit(
+        &self,
+        max_stdout_bytes: usize,
+    ) -> anyhow::Result<WorktreeChanges> {
+        let untracked = untracked_files_with_limit(&self.path, max_stdout_bytes).await?;
 
         // Mark untracked files intent-to-add inside the ephemeral worktree so `git diff` emits
         // spec-compliant, `git apply`-safe patches for new files, empty files, nested dirs, and
@@ -372,7 +379,7 @@ impl EphemeralWorktree {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
 
-        let diff_out = run_cmd(
+        let diff_res = run_cmd_with_limit(
             "git",
             &[
                 "-c",
@@ -391,8 +398,15 @@ impl EphemeralWorktree {
             ],
             &self.path,
             Duration::from_secs(15),
+            max_stdout_bytes,
         )
         .await?;
+        if diff_res.stdout_truncated {
+            bail!(
+                "git diff output in worktree exceeded {max_stdout_bytes} bytes; refusing truncated patch"
+            );
+        }
+        let diff_out = diff_res.output;
         if !diff_out.status.success() {
             let stderr = String::from_utf8_lossy(&diff_out.stderr).trim().to_string();
             bail!("git diff failed in worktree: {stderr}");
@@ -749,15 +763,36 @@ fn sanitize_worktree_slug(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+const MAX_GIT_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+
+struct GitCmdOutput {
+    output: std::process::Output,
+    stdout_truncated: bool,
+}
+
 /// Lists all untracked files recursively (unquoted, NUL-delimited) via `git status --porcelain -uall -z`.
 async fn untracked_files(dir: &Path) -> anyhow::Result<Vec<String>> {
-    let out = run_cmd(
+    untracked_files_with_limit(dir, MAX_GIT_OUTPUT_BYTES).await
+}
+
+async fn untracked_files_with_limit(
+    dir: &Path,
+    max_stdout_bytes: usize,
+) -> anyhow::Result<Vec<String>> {
+    let res = run_cmd_with_limit(
         "git",
         &["status", "--porcelain", "-uall", "-z"],
         dir,
         Duration::from_secs(5),
+        max_stdout_bytes,
     )
     .await?;
+    if res.stdout_truncated {
+        bail!(
+            "git status output exceeded {max_stdout_bytes} bytes; refusing truncated untracked file list"
+        );
+    }
+    let out = res.output;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!("git status failed: {stderr}");
@@ -787,8 +822,19 @@ async fn run_cmd(
     cwd: &Path,
     timeout: Duration,
 ) -> anyhow::Result<std::process::Output> {
+    run_cmd_with_limit(program, args, cwd, timeout, MAX_GIT_OUTPUT_BYTES)
+        .await
+        .map(|res| res.output)
+}
+
+async fn run_cmd_with_limit(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> anyhow::Result<GitCmdOutput> {
     use tokio::io::AsyncReadExt as _;
-    const MAX_GIT_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -831,17 +877,24 @@ async fn run_cmd(
         let read_bounded = |mut pipe: tokio::process::ChildStdout| async move {
             let mut buf = Vec::new();
             let mut chunk = [0u8; 8192];
+            let mut truncated = false;
             loop {
                 let n = pipe.read(&mut chunk).await?;
                 if n == 0 {
                     break;
                 }
-                let rem = MAX_GIT_OUTPUT_BYTES.saturating_sub(buf.len());
+                let rem = max_stdout_bytes.saturating_sub(buf.len());
                 if rem > 0 {
-                    buf.extend_from_slice(&chunk[..n.min(rem)]);
+                    let take = n.min(rem);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
                 }
             }
-            Ok::<Vec<u8>, std::io::Error>(buf)
+            Ok::<(Vec<u8>, bool), std::io::Error>((buf, truncated))
         };
         let read_err = |mut pipe: tokio::process::ChildStderr| async move {
             let mut buf = Vec::new();
@@ -869,12 +922,15 @@ async fn run_cmd(
         {
             pg_guard.0 = None;
         }
-        let stdout_bytes = out_res.unwrap_or_default();
+        let (stdout_bytes, stdout_truncated) = out_res.unwrap_or_default();
         let stderr_bytes = err_res.unwrap_or_default();
-        Ok::<std::process::Output, anyhow::Error>(std::process::Output {
-            status,
-            stdout: stdout_bytes,
-            stderr: stderr_bytes,
+        Ok::<GitCmdOutput, anyhow::Error>(GitCmdOutput {
+            output: std::process::Output {
+                status,
+                stdout: stdout_bytes,
+                stderr: stderr_bytes,
+            },
+            stdout_truncated,
         })
     };
 
@@ -2292,6 +2348,67 @@ mod tests {
             "{diff}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_worktree_collect_changes_errors_on_truncated_diff_or_status() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-wt-trunc-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_cmd("git", &["init"], &repo, Duration::from_secs(5)).await.unwrap();
+        run_cmd("git", &["config", "user.name", "Entropy Test"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+        run_cmd("git", &["config", "user.email", "test@example.com"], &repo, Duration::from_secs(5))
+            .await
+            .unwrap();
+        std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        commit(&repo, "Initial", true).await.unwrap();
+
+        let wt = EphemeralWorktree::create(&repo, "trunc-test").await.unwrap();
+        // Modify tracked file with a payload exceeding a small stdout cap.
+        std::fs::write(wt.path.join("README.md"), "x".repeat(4096)).unwrap();
+
+        // 1. Truncated `git diff` must return an explicit Err rather than a corrupt patch.
+        let diff_err = wt
+            .collect_changes_with_limit(256)
+            .await
+            .expect_err("truncated git diff must error");
+        assert!(
+            diff_err.to_string().contains("refusing truncated patch"),
+            "{diff_err}"
+        );
+
+        // 2. Truncated `git status` must return an explicit Err rather than dropping untracked files.
+        for idx in 0..8 {
+            std::fs::write(wt.path.join(format!("extra_untracked_file_{idx}.txt")), "hi\n")
+                .unwrap();
+        }
+        let status_err = wt
+            .collect_changes_with_limit(32)
+            .await
+            .expect_err("truncated git status must error");
+        assert!(
+            status_err
+                .to_string()
+                .contains("refusing truncated untracked file list"),
+            "{status_err}"
+        );
+
+        // 3. With full limit, `collect_changes` succeeds normally.
+        let ok = wt.collect_changes().await.unwrap();
+        assert!(ok.diff.contains("extra_untracked_file_0.txt"), "{}", ok.diff);
+
+        wt.cleanup().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

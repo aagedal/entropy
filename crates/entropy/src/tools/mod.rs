@@ -110,19 +110,34 @@ pub fn replay_policy(name: &str) -> ReplayPolicy {
 /// whether they are read-only (excluding `apply_patch`).
 pub fn replay_policy_for_args(name: &str, raw_args: &str) -> ReplayPolicy {
     if name == "subagent" {
-        let is_apply_patch = serde_json::from_str::<serde_json::Value>(raw_args)
+        if raw_args.trim().is_empty() {
+            return ReplayPolicy::Unsafe;
+        }
+        let parsed = serde_json::from_str::<serde_json::Value>(raw_args)
             .ok()
-            .and_then(|v| {
-                v.get("apply_patch")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|_| ())
-            })
-            .is_some();
-        return if !is_apply_patch
-            && crate::subagent::SubagentMode::from_args(raw_args).is_readonly()
-        {
+            .or_else(|| {
+                let repaired = crate::wire::repair_tool_arguments(raw_args);
+                serde_json::from_str::<serde_json::Value>(&repaired).ok()
+            });
+        let Some(obj) = parsed.as_ref().and_then(serde_json::Value::as_object) else {
+            // Fail closed on unparseable or non-object arguments so potentially mutating
+            // calls are never silently replayed on crash recovery.
+            return ReplayPolicy::Unsafe;
+        };
+        let is_apply_patch = match obj.get("apply_patch") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+            Some(_) => true,
+        };
+        if is_apply_patch {
+            return ReplayPolicy::Unsafe;
+        }
+        let mode = match obj.get("mode") {
+            None | Some(serde_json::Value::Null) => crate::subagent::SubagentMode::ReadOnly,
+            Some(serde_json::Value::String(s)) => crate::subagent::SubagentMode::parse(s),
+            Some(_) => return ReplayPolicy::Unsafe,
+        };
+        return if mode.is_readonly() {
             ReplayPolicy::Safe
         } else {
             ReplayPolicy::Unsafe

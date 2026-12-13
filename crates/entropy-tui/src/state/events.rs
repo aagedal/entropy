@@ -44,7 +44,9 @@ impl AppState {
                     } else if role == "tool"
                         && let Some(id) = message["tool_call_id"].as_str()
                     {
-                        self.live_tool_outputs.remove(id);
+                        if self.live_tool_outputs.remove(id).is_some() {
+                            self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
+                        }
                         if let Some(started) = self.tool_started_at.remove(id) {
                             self.tool_durations_ms
                                 .insert(id.to_string(), started.elapsed().as_millis() as u64);
@@ -84,6 +86,7 @@ impl AppState {
                         }
                         entry.drain(..cut);
                     }
+                    self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
                     if self.auto_follow {
                         self.scroll_from_bottom = 0;
                     }
@@ -344,13 +347,7 @@ impl AppState {
                         self.push_notice("Working tree has no diff.", false);
                     } else {
                         let lines = diff.lines().map(str::to_string).collect();
-                        self.overlay = Some(Overlay::Diff {
-                            title,
-                            lines,
-                            scroll: 0,
-                            split_pane: true,
-                            return_to: None,
-                        });
+                        self.open_diff_overlay(title, lines, true, None);
                     }
                 }
                 Err(e) => self.push_notice(format!("Diff failed: {e}"), true),
@@ -364,7 +361,7 @@ impl AppState {
                 self.push_notice(text, is_error);
             }
             TuiEvent::FilesIndexed(files) => {
-                self.workspace_files = files;
+                self.set_workspace_files(files);
             }
             TuiEvent::SearchResults { seq, query, hits } => {
                 if seq == self.search_seq
@@ -688,6 +685,7 @@ impl AppState {
                     self.streaming_content.clear();
                     self.streaming_reasoning.clear();
                     self.live_tool_outputs.clear();
+                    self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
                     self.tool_started_at.clear();
                     self.queued_turn_items.clear();
                     self.pending_approval = None;
@@ -881,13 +879,7 @@ impl AppState {
         };
         let (title, lines) =
             super::compute_approval_full_preview(&self.workspace_root, &pending.name, &pending.arguments);
-        self.overlay = Some(super::Overlay::Diff {
-            title,
-            lines,
-            scroll: 0,
-            split_pane: false,
-            return_to: None,
-        });
+        self.open_diff_overlay(title, lines, false, None);
     }
 
     /// Enters inline denial-feedback mode (`[f]`) without denying the tool call yet so the

@@ -180,7 +180,6 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut used_ids: HashSet<String> = HashSet::new();
     let mut active_id_queues: HashMap<String, VecDeque<Option<String>>> = HashMap::new();
-    let mut last_emitted: HashMap<String, Option<String>> = HashMap::new();
     let mut next_suffix = 0usize;
     let mut alloc_unique_id = |raw: &str| -> String {
         let valid = !raw.is_empty()
@@ -286,7 +285,6 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                                 .entry(raw_id.to_string())
                                 .or_default()
                                 .push_back(None);
-                            last_emitted.insert(raw_id.to_string(), None);
                             continue;
                         }
                         let id = alloc_unique_id(raw_id);
@@ -294,7 +292,6 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                             .entry(raw_id.to_string())
                             .or_default()
                             .push_back(Some(id.clone()));
-                        last_emitted.insert(raw_id.to_string(), Some(id.clone()));
                         let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
                         let input: Value = serde_json::from_str(raw_args)
                             .ok()
@@ -316,12 +313,11 @@ fn translate_messages_to_anthropic(messages: &[Value]) -> Vec<Value> {
                 let raw_id = msg["tool_call_id"].as_str().unwrap_or("call_0");
                 let resolved = active_id_queues
                     .get_mut(raw_id)
-                    .and_then(VecDeque::pop_front)
-                    .or_else(|| last_emitted.get(raw_id).cloned());
+                    .and_then(VecDeque::pop_front);
                 let tool_use_id = match resolved {
                     Some(Some(id)) => id,
-                    // Drop orphaned or skipped `role: "tool"` messages rather than synthesizing an
-                    // unmatched `tool_use_id` that Anthropic Messages rejects with HTTP 400.
+                    // Drop duplicate, orphaned, or skipped `role: "tool"` messages rather than
+                    // emitting duplicate/unmatched `tool_use_id`s that Anthropic Messages rejects.
                     Some(None) | None => continue,
                 };
                 let (content_val, is_error) = if msg["content"].is_array() {

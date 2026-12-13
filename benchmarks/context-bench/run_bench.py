@@ -756,6 +756,16 @@ def _stats_float(vals: list[float], digits: int = 2) -> tuple[float | None, floa
     )
 
 
+def _stats_int(vals: list[int]) -> tuple[int, float, int]:
+    if not vals:
+        return 0, 0.0, 0
+    return (
+        min(vals),
+        round(sum(vals) / len(vals), 1),
+        max(vals),
+    )
+
+
 def aggregate_trials(
     rows: list[dict[str, Any]],
     token_cost_weight: float = DEFAULT_TOKEN_COST_WEIGHT,
@@ -773,17 +783,22 @@ def aggregate_trials(
 
     summary: list[dict[str, Any]] = []
     for (scenario, harness, model, source), group in grouped.items():
-        score = compute_blended_score(group, token_cost_weight=token_cost_weight)
-        cum_prompts = [int(r.get("cumulative_prompt_tokens", 0)) for r in group]
-        peaks = [int(r.get("peak_prompt_tokens", 0)) for r in group]
-        steps_list = [int(r.get("steps", 0)) for r in group]
-        elapsed = [float(r.get("elapsed_s", 0.0)) for r in group]
+        scorable = [r for r in group if not row_is_skipped(r)]
+        score = compute_blended_score(scorable, token_cost_weight=token_cost_weight)
+        cum_prompts = [int(r.get("cumulative_prompt_tokens", 0)) for r in scorable]
+        peaks = [int(r.get("peak_prompt_tokens", 0)) for r in scorable]
+        steps_list = [int(r.get("steps", 0)) for r in scorable]
+        elapsed = [float(r.get("elapsed_s", 0.0)) for r in scorable]
         cache_hits = [
             float(r["cache_hit_pct"])
-            for r in group
+            for r in scorable
             if r.get("cache_hit_pct") is not None
         ]
+        min_steps, mean_steps, max_steps = _stats_int(steps_list)
+        min_peak, mean_peak, max_peak = _stats_int(peaks)
+        min_cum, mean_cum, max_cum = _stats_int(cum_prompts)
         min_ch, mean_ch, max_ch = _stats_float(cache_hits, digits=1)
+        min_el, mean_el, max_el = _stats_float(elapsed, digits=2)
         summary.append(
             {
                 "scenario": scenario,
@@ -794,21 +809,21 @@ def aggregate_trials(
                 "passed": score["passed"],
                 "pass_rate": score["pass_rate"],
                 "catastrophic_failures": score["catastrophic_failures"],
-                "min_steps": min(steps_list),
-                "mean_steps": round(sum(steps_list) / len(steps_list), 1),
-                "max_steps": max(steps_list),
-                "min_peak_prompt_tokens": min(peaks),
-                "mean_peak_prompt_tokens": round(sum(peaks) / len(peaks), 1),
-                "max_peak_prompt_tokens": max(peaks),
-                "mean_cumulative_prompt_tokens": round(sum(cum_prompts) / len(cum_prompts), 1),
-                "min_cumulative_prompt_tokens": min(cum_prompts),
-                "max_cumulative_prompt_tokens": max(cum_prompts),
+                "min_steps": min_steps,
+                "mean_steps": mean_steps,
+                "max_steps": max_steps,
+                "min_peak_prompt_tokens": min_peak,
+                "mean_peak_prompt_tokens": mean_peak,
+                "max_peak_prompt_tokens": max_peak,
+                "mean_cumulative_prompt_tokens": mean_cum,
+                "min_cumulative_prompt_tokens": min_cum,
+                "max_cumulative_prompt_tokens": max_cum,
                 "min_cache_hit_pct": min_ch,
                 "mean_cache_hit_pct": mean_ch,
                 "max_cache_hit_pct": max_ch,
-                "mean_elapsed_s": round(sum(elapsed) / len(elapsed), 2),
-                "min_elapsed_s": round(min(elapsed), 2),
-                "max_elapsed_s": round(max(elapsed), 2),
+                "mean_elapsed_s": 0.0 if mean_el is None else mean_el,
+                "min_elapsed_s": 0.0 if min_el is None else min_el,
+                "max_elapsed_s": 0.0 if max_el is None else max_el,
                 "blended_score": score["blended_score"],
             }
         )
@@ -831,38 +846,42 @@ def aggregate_by_harness(
 
     summary: list[dict[str, Any]] = []
     for (harness, model, source), group in grouped.items():
-        score = compute_blended_score(group, token_cost_weight=token_cost_weight)
-        cum_prompts = [int(r.get("cumulative_prompt_tokens", 0)) for r in group]
-        peaks = [int(r.get("peak_prompt_tokens", 0)) for r in group]
-        elapsed = [float(r.get("elapsed_s", 0.0)) for r in group]
+        scorable = [r for r in group if not row_is_skipped(r)]
+        score = compute_blended_score(scorable, token_cost_weight=token_cost_weight)
+        cum_prompts = [int(r.get("cumulative_prompt_tokens", 0)) for r in scorable]
+        peaks = [int(r.get("peak_prompt_tokens", 0)) for r in scorable]
+        elapsed = [float(r.get("elapsed_s", 0.0)) for r in scorable]
         cache_hits = [
             float(r["cache_hit_pct"])
-            for r in group
+            for r in scorable
             if r.get("cache_hit_pct") is not None
         ]
+        min_peak, mean_peak, max_peak = _stats_int(peaks)
+        min_cum, mean_cum, max_cum = _stats_int(cum_prompts)
         min_ch, mean_ch, max_ch = _stats_float(cache_hits, digits=1)
+        min_el, mean_el, max_el = _stats_float(elapsed, digits=2)
         summary.append(
             {
                 "harness": harness,
                 "model": model,
                 "source": source,
-                "scenarios": len({str(r.get("scenario", "")) for r in group}),
+                "scenarios": len({str(r.get("scenario", "")) for r in scorable}),
                 "trials": score["trials"],
                 "passed": score["passed"],
                 "pass_rate": score["pass_rate"],
                 "catastrophic_failures": score["catastrophic_failures"],
-                "min_peak_prompt_tokens": min(peaks),
-                "mean_peak_prompt_tokens": round(sum(peaks) / len(peaks), 1),
-                "max_peak_prompt_tokens": max(peaks),
-                "min_cumulative_prompt_tokens": min(cum_prompts),
-                "mean_cumulative_prompt_tokens": round(sum(cum_prompts) / len(cum_prompts), 1),
-                "max_cumulative_prompt_tokens": max(cum_prompts),
+                "min_peak_prompt_tokens": min_peak,
+                "mean_peak_prompt_tokens": mean_peak,
+                "max_peak_prompt_tokens": max_peak,
+                "min_cumulative_prompt_tokens": min_cum,
+                "mean_cumulative_prompt_tokens": mean_cum,
+                "max_cumulative_prompt_tokens": max_cum,
                 "min_cache_hit_pct": min_ch,
                 "mean_cache_hit_pct": mean_ch,
                 "max_cache_hit_pct": max_ch,
-                "min_elapsed_s": round(min(elapsed), 2),
-                "mean_elapsed_s": round(sum(elapsed) / len(elapsed), 2),
-                "max_elapsed_s": round(max(elapsed), 2),
+                "min_elapsed_s": 0.0 if min_el is None else min_el,
+                "mean_elapsed_s": 0.0 if mean_el is None else mean_el,
+                "max_elapsed_s": 0.0 if max_el is None else max_el,
                 "blended_score": score["blended_score"],
             }
         )

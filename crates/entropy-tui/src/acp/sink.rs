@@ -134,6 +134,39 @@ impl AcpEventSink {
     }
 }
 
+/// Computes the unemitted suffix of `final_text` given the already-streamed `sent` text.
+///
+/// - When `sent` already covers `final_text` (exact match, stripped prefix such as inline
+///   `<think>...</think>`, or repetition-abort truncation), returns `""`.
+/// - When `final_text` extends `sent`, returns `&final_text[sent.len()..]`.
+/// - Otherwise finds the longest UTF-8 char-boundary suffix of `sent` that is a prefix of
+///   `final_text` and returns the remaining tail so leading text is never truncated.
+pub(super) fn unemitted_tail<'a>(sent: &str, final_text: &'a str) -> &'a str {
+    if final_text.is_empty() {
+        return "";
+    }
+    if sent.is_empty() {
+        return final_text;
+    }
+    if sent.ends_with(final_text) || sent.starts_with(final_text) {
+        return "";
+    }
+    if let Some(tail) = final_text.strip_prefix(sent) {
+        return tail;
+    }
+    let mut start = sent.len().saturating_sub(final_text.len());
+    while start < sent.len() && !sent.is_char_boundary(start) {
+        start += 1;
+    }
+    for (rel, _) in sent[start..].char_indices() {
+        let suffix = &sent[start + rel..];
+        if let Some(tail) = final_text.strip_prefix(suffix) {
+            return tail;
+        }
+    }
+    final_text
+}
+
 impl EventSink for AcpEventSink {
     fn emit(&self, event: HarnessEvent) {
         match event {
@@ -148,6 +181,7 @@ impl EventSink for AcpEventSink {
                 let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
                 if reasoning.len() < cur.sent_reasoning
                     || !reasoning.is_char_boundary(cur.sent_reasoning)
+                    || !reasoning.starts_with(&cur.sent_reasoning_text)
                 {
                     cur.sent_reasoning = 0;
                     cur.sent_reasoning_text.clear();
@@ -159,7 +193,10 @@ impl EventSink for AcpEventSink {
                         cur.sent_reasoning_text.push_str(chunk);
                     }
                 }
-                if content.len() < cur.sent_content || !content.is_char_boundary(cur.sent_content) {
+                if content.len() < cur.sent_content
+                    || !content.is_char_boundary(cur.sent_content)
+                    || !content.starts_with(&cur.sent_content_text)
+                {
                     cur.sent_content = 0;
                     cur.sent_content_text.clear();
                 }
@@ -176,39 +213,15 @@ impl EventSink for AcpEventSink {
                     Some("assistant") => {
                         let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(reasoning) = message.get("reasoning").and_then(Value::as_str) {
-                            let already_emitted = !cur.sent_reasoning_text.is_empty()
-                                && (cur.sent_reasoning_text.ends_with(reasoning)
-                                    || cur.sent_reasoning_text.starts_with(reasoning));
-                            if !already_emitted {
-                                if reasoning.len() < cur.sent_reasoning
-                                    || !reasoning.is_char_boundary(cur.sent_reasoning)
-                                {
-                                    cur.sent_reasoning = 0;
-                                }
-                                if reasoning.len() > cur.sent_reasoning {
-                                    let tail = &reasoning[cur.sent_reasoning..];
-                                    self.enqueue_durable_text("agent_thought_chunk", tail);
-                                }
-                            }
+                            let tail = unemitted_tail(&cur.sent_reasoning_text, reasoning);
+                            self.enqueue_durable_text("agent_thought_chunk", tail);
                         }
                         if let Some(content) = message.get("content").and_then(Value::as_str) {
                             // Post-stream normalization (stripping inline `<think>`/`<tool_call>`
-                            // tags or repetition-abort truncation) can shrink `content` below
-                            // `cur.sent_content`; avoid re-emitting text already sent in deltas.
-                            let already_emitted = !cur.sent_content_text.is_empty()
-                                && (cur.sent_content_text.ends_with(content)
-                                    || cur.sent_content_text.starts_with(content));
-                            if !already_emitted {
-                                if content.len() < cur.sent_content
-                                    || !content.is_char_boundary(cur.sent_content)
-                                {
-                                    cur.sent_content = 0;
-                                }
-                                if content.len() > cur.sent_content {
-                                    let tail = &content[cur.sent_content..];
-                                    self.enqueue_durable_text("agent_message_chunk", tail);
-                                }
-                            }
+                            // tags or repetition-abort truncation) can shift or shrink `content`
+                            // relative to streamed deltas; emit only the unemitted suffix.
+                            let tail = unemitted_tail(&cur.sent_content_text, content);
+                            self.enqueue_durable_text("agent_message_chunk", tail);
                         }
                         cur.sent_content = 0;
                         cur.sent_content_text.clear();
