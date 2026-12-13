@@ -182,6 +182,18 @@ impl Composer {
         out
     }
 
+    /// Cheap O(1)-allocation-free byte-length estimate of the expanded composer draft (used for
+    /// the live composer token-budget chip without copying large pastes on every render frame).
+    pub fn expanded_char_estimate(&self) -> usize {
+        let mut total = self.text.len();
+        for (chip, full) in &self.pasted_blocks {
+            if self.text.contains(chip.as_str()) {
+                total = total.saturating_sub(chip.len()).saturating_add(full.len());
+            }
+        }
+        total
+    }
+
     /// Searches prompt history in reverse chronological order (newest first) for entries
     /// matching all whitespace-separated query tokens (case-insensitive).
     pub fn filtered_history(&self, query: &str) -> Vec<&str> {
@@ -826,7 +838,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("skills", "[import ...]", "Browse discovered SKILL.md skills or import from other harnesses", false),
     ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high", true),
     ("thinking", "", "Toggle reasoning visibility (Ctrl+T)", false),
-    ("theme", "[preset]", "Switch TUI palette live: dark | light | ansi | mono | auto", false),
+    ("theme", "[preset]", "Open live theme picker or switch palette (dark, tokyo, catppuccin, gruvbox, synthwave, light, ansi, mono)", false),
     ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
     ("help", "", "Show slash commands", false),
     ("quit", "", "Exit Entropy", false),
@@ -866,8 +878,12 @@ const THINK_OPTIONS: &[(&str, &str)] = &[
 ];
 
 const THEME_OPTIONS: &[(&str, &str)] = &[
-    ("dark", "Dark truecolor palette"),
-    ("light", "Light truecolor palette for light terminals"),
+    ("dark", "Default slate & teal truecolor palette"),
+    ("tokyo", "Tokyo Night — deep indigo with electric cyan & lavender"),
+    ("catppuccin", "Catppuccin Mocha — velvety slate with mauve, sky & peach"),
+    ("gruvbox", "Gruvbox Dark — retro warm charcoal with amber & aqua"),
+    ("synthwave", "Synthwave — twilight violet with neon cyan & magenta flair"),
+    ("light", "Crisp daylight palette for light terminals"),
     ("ansi", "ANSI 16-color terminal palette"),
     ("mono", "Monochrome NO_COLOR-compatible palette"),
     ("auto", "Auto-detect palette from terminal environment"),

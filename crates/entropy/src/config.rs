@@ -791,7 +791,7 @@ pub struct EntropyConfig {
     pub show_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expand_tools: Option<bool>,
-    /// Persisted TUI theme preset (`dark` | `light` | `ansi` | `mono`).
+    /// Persisted TUI theme preset (`dark` | `tokyo` | `catppuccin` | `gruvbox` | `synthwave` | `light` | `ansi` | `mono`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
     /// Optional shell command run after `edit`/`write` to append diagnostics on non-zero exit

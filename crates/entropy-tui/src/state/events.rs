@@ -899,7 +899,15 @@ impl AppState {
         // Queue the steering message BEFORE sending the denial so `steer_rx` already holds the
         // user's guidance the instant the engine resumes from the declined tool call.
         let msg = entropy::build_user_message(&trimmed, &[], None);
-        let _ = self.sessions.steer(&self.chat.id, msg);
+        if self.sessions.steer(&self.chat.id, msg) {
+            let preview = truncate_inline(&trimmed, 70);
+            let insert_at = self
+                .queued_turn_items
+                .iter()
+                .position(|(is_steer, _)| !*is_steer)
+                .unwrap_or(self.queued_turn_items.len());
+            self.queued_turn_items.insert(insert_at, (true, preview));
+        }
         self.answer_approval(false, false);
         self.set_toast("Denied tool call with guidance.");
     }
@@ -977,7 +985,13 @@ impl AppState {
             } else {
                 format!("{} (+{} image(s))", truncate_inline(text, 56), images.len())
             };
-            self.queued_turn_items.push((true, preview.clone()));
+            // Insert steers ahead of pending follow-ups to match engine dispatch priority.
+            let insert_at = self
+                .queued_turn_items
+                .iter()
+                .position(|(is_steer, _)| !*is_steer)
+                .unwrap_or(self.queued_turn_items.len());
+            self.queued_turn_items.insert(insert_at, (true, preview.clone()));
             self.set_info_toast(format!("Steer queued: {preview}"));
             true
         } else {

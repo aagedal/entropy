@@ -16,10 +16,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::state::{AppState, NoticeEntry, TranscriptLayoutKey};
 use super::{
-    ALT_P_LABEL, SPINNER, c_accent, c_accent_alt, c_badge_fg, c_border_subtle, c_branch, c_code_bg,
-    c_code_fg, c_diff_add_bg, c_diff_del_bg, c_err, c_err_bg, c_muted, c_ok, c_sel_bg,
-    c_surface_bg, c_surface_fg, c_text_fg, c_tool_border, c_user_bg, c_user_border, c_user_fg,
-    c_warn,
+    ALT_M_LABEL, ALT_P_LABEL, SPINNER, c_accent, c_accent_alt, c_badge_fg, c_border_subtle,
+    c_branch, c_code_bg, c_code_fg, c_diff_add_bg, c_diff_del_bg, c_err, c_err_bg, c_key_bg,
+    c_muted, c_ok, c_sel_bg, c_surface_bg, c_surface_fg, c_text_fg, c_tool_border, c_user_bg,
+    c_user_border, c_user_fg, c_warn,
 };
 use super::format::{
     extract_image_names, extract_text, sanitize_terminal_multiline, sanitize_terminal_text,
@@ -151,7 +151,18 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
                 cache.streaming.width = body_w;
                 cache.streaming.theme_gen = theme_gen;
             }
-            let body = cache.streaming.rows.clone();
+            let mut body = cache.streaming.rows.clone();
+            let cursor_glyph = if (state.tick / 4).is_multiple_of(2) {
+                "▍"
+            } else {
+                "▎"
+            };
+            let cursor_span = Span::styled(cursor_glyph, Style::default().fg(c_accent()));
+            if let Some(last_row) = body.last_mut() {
+                last_row.push(cursor_span);
+            } else {
+                body.push(vec![cursor_span]);
+            }
             render_assistant_block(
                 &mut live_lines,
                 vec![Span::styled(
@@ -163,6 +174,10 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             );
             live_lines.push(Line::default());
         } else if state.streaming_reasoning.is_empty() && state.pending_approval.is_none() {
+            let phase_text = state
+                .busy_label
+                .as_deref()
+                .unwrap_or_else(|| busy_phase_label(state));
             render_assistant_block(
                 &mut live_lines,
                 vec![Span::styled(
@@ -170,7 +185,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
                     Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
                 )],
                 vec![vec![Span::styled(
-                    state.busy_label.as_deref().unwrap_or("thinking…").to_string(),
+                    phase_text.to_string(),
                     Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
                 )]],
                 width,
@@ -183,25 +198,8 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
     let max_scroll = total_lines.saturating_sub(visible);
     state.max_scroll.set(max_scroll);
 
-    // Anchor to `scroll_top` when scrolled up (`!auto_follow`) so live streaming at the bottom
-    // never shifts what the user is actively reading off the top of the screen.
-    let scroll_top = if state.auto_follow || max_scroll == 0 {
-        state.scroll_top_anchor.set(None);
-        max_scroll
-    } else {
-        let anchored = state
-            .scroll_top_anchor
-            .get()
-            .unwrap_or_else(|| max_scroll.saturating_sub(state.scroll_from_bottom.min(max_scroll)))
-            .min(max_scroll);
-        state.scroll_top_anchor.set(Some(anchored));
-        anchored
-    };
-    let lines_below = max_scroll.saturating_sub(scroll_top);
-    let end = (scroll_top + visible).min(total_lines);
-
-    // If in-transcript search (`Ctrl+F`) is active, scan rendered lines for case-insensitive
-    // matches so we can highlight hits and support `Enter`/`Shift+Enter` jumping.
+    // If in-transcript search (`Ctrl+F`) is active, scan rendered lines BEFORE finalizing
+    // `scroll_top` so typing a query immediately jumps to match #1 on the same frame.
     let search_needle = state
         .transcript_search
         .as_ref()
@@ -233,11 +231,38 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             Some(match_lines[cur])
         };
         *state.transcript_search_matches.borrow_mut() = match_lines;
+        if let Some(search) = state.transcript_search.as_ref()
+            && search.pending_jump.replace(false)
+            && let Some(target_line) = chosen
+        {
+            let target_top = target_line.saturating_sub(3).min(max_scroll);
+            state.scroll_top_anchor.set(Some(target_top));
+        }
         chosen
     } else {
         state.transcript_search_matches.borrow_mut().clear();
+        if let Some(search) = state.transcript_search.as_ref() {
+            search.pending_jump.set(false);
+        }
         None
     };
+
+    // Anchor to `scroll_top` when scrolled up (`!auto_follow`) so live streaming at the bottom
+    // never shifts what the user is actively reading off the top of the screen.
+    let scroll_top = if state.auto_follow || max_scroll == 0 {
+        state.scroll_top_anchor.set(None);
+        max_scroll
+    } else {
+        let anchored = state
+            .scroll_top_anchor
+            .get()
+            .unwrap_or_else(|| max_scroll.saturating_sub(state.scroll_from_bottom.min(max_scroll)))
+            .min(max_scroll);
+        state.scroll_top_anchor.set(Some(anchored));
+        anchored
+    };
+    let lines_below = max_scroll.saturating_sub(scroll_top);
+    let end = (scroll_top + visible).min(total_lines);
 
     // Clone ONLY the lines inside the visible viewport (`scroll_top..end`).
     let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(scroll_top));
@@ -255,27 +280,8 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
                 let abs_line = cursor + local_start + off;
                 let mut line = raw_line.clone();
                 if let Some(ref needle) = search_needle {
-                    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-                    if plain.to_ascii_lowercase().contains(needle.as_str()) {
-                        let is_current = active_match_line == Some(abs_line);
-                        let tint = if is_current {
-                            Style::default()
-                                .bg(c_warn())
-                                .fg(c_badge_fg())
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().bg(c_sel_bg())
-                        };
-                        line = Line::from(
-                            line.spans
-                                .into_iter()
-                                .map(|mut sp| {
-                                    sp.style = sp.style.patch(tint);
-                                    sp
-                                })
-                                .collect::<Vec<_>>(),
-                        );
-                    }
+                    let is_current = active_match_line == Some(abs_line);
+                    line = highlight_search_matches_in_line(line, needle, is_current);
                 }
                 visible_lines.push(line);
             }
@@ -324,10 +330,185 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 }
 
+/// Calm, slowly rotating Entropy-flavored status phrases shown while waiting for the first token.
+fn busy_phase_label(state: &AppState) -> &'static str {
+    const WAIT_PHASES: &[&str] = &[
+        "reducing entropy…",
+        "mapping the codebase…",
+        "weighing paths…",
+        "aligning context…",
+        "converging on a solution…",
+    ];
+    const SYNTH_PHASES: &[&str] = &[
+        "synthesizing results…",
+        "reducing entropy…",
+        "distilling findings…",
+        "converging on a solution…",
+    ];
+    let after_tool = state
+        .chat
+        .messages
+        .last()
+        .is_some_and(|m| m["role"].as_str() == Some("tool"));
+    let table = if after_tool { SYNTH_PHASES } else { WAIT_PHASES };
+    // Rotate gently (~2.8s per phrase at 80ms tick) so it feels alive without ever jittering.
+    let idx = (state.tick as usize / 35) % table.len();
+    table[idx]
+}
+
+/// Highlights only the exact case-insensitive occurrences of `needle` inside `line`, preserving
+/// syntax highlighting and Markdown formatting on surrounding spans.
+pub(super) fn highlight_search_matches_in_line(
+    line: Line<'static>,
+    needle_lower: &str,
+    is_current: bool,
+) -> Line<'static> {
+    if needle_lower.is_empty() {
+        return line;
+    }
+    let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    let lower = plain.to_ascii_lowercase();
+    if !lower.contains(needle_lower) {
+        return line;
+    }
+
+    // Collect matched character-index ranges in `plain` so multi-byte spans split safely on char
+    // boundaries even when `to_ascii_lowercase` matches across adjacent spans.
+    let plain_chars: Vec<char> = plain.chars().collect();
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    let nlen = needle_chars.len();
+    if nlen == 0 || plain_chars.len() < nlen {
+        return line;
+    }
+    let mut matched = vec![false; plain_chars.len()];
+    let mut i = 0usize;
+    while i + nlen <= plain_chars.len() {
+        let mut eq = true;
+        for j in 0..nlen {
+            if plain_chars[i + j].to_ascii_lowercase() != needle_chars[j] {
+                eq = false;
+                break;
+            }
+        }
+        if eq {
+            for slot in &mut matched[i..i + nlen] {
+                *slot = true;
+            }
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+
+    let hit_style = if is_current {
+        Style::default()
+            .fg(c_badge_fg())
+            .bg(c_warn())
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(c_badge_fg())
+            .bg(c_accent())
+            .add_modifier(Modifier::BOLD)
+    };
+    let row_tint = is_current.then(|| Style::default().bg(c_sel_bg()));
+
+    let mut out_spans: Vec<Span<'static>> = Vec::with_capacity(line.spans.len() + 2);
+    let mut char_pos = 0usize;
+    for span in line.spans {
+        let base_style = match row_tint {
+            Some(tint) => span.style.patch(tint),
+            None => span.style,
+        };
+        let mut run = String::new();
+        let mut run_is_hit: Option<bool> = None;
+        for ch in span.content.chars() {
+            let is_hit = matched.get(char_pos).copied().unwrap_or(false);
+            char_pos += 1;
+            if run_is_hit.is_some_and(|prev| prev != is_hit) && !run.is_empty() {
+                let st = if run_is_hit == Some(true) {
+                    hit_style
+                } else {
+                    base_style
+                };
+                out_spans.push(Span::styled(std::mem::take(&mut run), st));
+            }
+            run.push(ch);
+            run_is_hit = Some(is_hit);
+        }
+        if !run.is_empty() {
+            let st = if run_is_hit == Some(true) {
+                hit_style
+            } else {
+                base_style
+            };
+            out_spans.push(Span::styled(run, st));
+        }
+    }
+    Line::from(out_spans)
+}
+
+fn shorten_home_path(path: &std::path::Path) -> String {
+    let raw = path.display().to_string();
+    if let Some(dirs) = directories::BaseDirs::new() {
+        let home = dirs.home_dir().display().to_string();
+        if !home.is_empty() && raw.starts_with(&home) {
+            let rest = &raw[home.len()..];
+            if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+                return format!("~{rest}");
+            }
+        }
+    }
+    raw
+}
+
+fn welcome_tagline(seed: &str) -> &'static str {
+    const TAGLINES: &[&str] = &[
+        "Low token overhead, high signal.",
+        "Order from chaos, one diff at a time.",
+        "Local-first speed, zero prompt bloat.",
+        "Minimizing prompt entropy since v0.10.",
+        "Crisp context, fast edits, clean diffs.",
+    ];
+    let hash = seed
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+    TAGLINES[hash % TAGLINES.len()]
+}
+
 fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: usize) {
-    let card_max = width.saturating_sub(6).clamp(24, 76);
+    let card_max = width.saturating_sub(6).clamp(24, 78);
     let card_inner = card_max.saturating_sub(4).max(16);
     let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+
+    let mut body: Vec<Vec<Span<'static>>> = Vec::new();
+    // Show a compact geometric Entropy prism crest + tagline on comfortable terminals;
+    // collapse gracefully on narrow splits or tiny `--inline` viewports.
+    if card_inner >= 50 {
+        let ver = concat!("v", env!("CARGO_PKG_VERSION"));
+        let tagline = welcome_tagline(&state.chat.id);
+        let theme_name = super::active_theme_name();
+        body.push(vec![
+            Span::styled("   ◢▲◣  ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
+            Span::styled("ENTROPY", Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {ver}"), Style::default().fg(c_muted())),
+            Span::styled("  ·  ", Style::default().fg(c_border_subtle())),
+            Span::styled(theme_name.to_string(), Style::default().fg(c_branch())),
+        ]);
+        body.push(vec![
+            Span::styled("  ◢◈◆◈◣ ", Style::default().fg(c_accent_alt()).add_modifier(Modifier::BOLD)),
+            Span::styled(tagline.to_string(), Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC)),
+        ]);
+        body.push(vec![
+            Span::styled("   ◥▼◤  ", Style::default().fg(c_branch())),
+            Span::styled(
+                "─".repeat(card_inner.saturating_sub(9).min(46)),
+                Style::default().fg(c_border_subtle()),
+            ),
+        ]);
+        body.push(vec![]);
+    }
+
     let backend_line = if state.connection.connecting {
         vec![
             Span::styled("Backend    ", Style::default().fg(c_muted())),
@@ -368,19 +549,28 @@ fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: us
         ]
     };
 
-    let mut body: Vec<Vec<Span<'static>>> = vec![
-        backend_line,
-        vec![
-            Span::styled("Workspace  ", Style::default().fg(c_muted())),
+    let ws_display = shorten_home_path(&state.workspace_root);
+    body.push(backend_line);
+    body.push(vec![
+        Span::styled("Workspace  ", Style::default().fg(c_muted())),
+        Span::styled(
+            truncate_display(&ws_display, card_inner.saturating_sub(11)),
+            Style::default().fg(c_accent_alt()),
+        ),
+    ]);
+    if let Some(git) = &state.git {
+        let color = if git.dirty > 0 { c_warn() } else { c_branch() };
+        body.push(vec![
+            Span::styled("Branch     ", Style::default().fg(c_muted())),
             Span::styled(
-                truncate_display(
-                    &state.workspace_root.display().to_string(),
-                    card_inner.saturating_sub(11),
+                format!(
+                    "⎇ {}",
+                    truncate_display(&git.badge(), card_inner.saturating_sub(13))
                 ),
-                Style::default().fg(c_accent_alt()),
+                Style::default().fg(color),
             ),
-        ],
-    ];
+        ]);
+    }
     if !state.skills.is_empty() {
         let names: Vec<String> = state
             .skills
@@ -394,23 +584,53 @@ fn render_welcome_card(out: &mut Vec<Line<'static>>, state: &AppState, width: us
         ]);
     }
     body.push(vec![]);
-    body.push(vec![
-        Span::styled("Type a prompt below, ", Style::default().fg(c_muted())),
+    let key_chip = |k: &str| {
         Span::styled(
-            "/",
+            format!(" {k} "),
             Style::default()
-                .fg(c_surface_fg())
+                .fg(c_accent_alt())
+                .bg(c_key_bg())
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" for commands, or ", Style::default().fg(c_muted())),
-        Span::styled(
-            "?",
-            Style::default()
-                .fg(c_surface_fg())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" for shortcuts.", Style::default().fg(c_muted())),
-    ]);
+        )
+    };
+    if card_inner >= 52 {
+        body.push(vec![
+            key_chip("/"),
+            Span::styled(" commands  ", Style::default().fg(c_muted())),
+            key_chip("@file"),
+            Span::styled(" context  ", Style::default().fg(c_muted())),
+            key_chip("/theme"),
+            Span::styled(" palette  ", Style::default().fg(c_muted())),
+            key_chip("?"),
+            Span::styled(" keys", Style::default().fg(c_muted())),
+        ]);
+        body.push(vec![
+            key_chip(ALT_P_LABEL),
+            Span::styled(" provider  ", Style::default().fg(c_muted())),
+            key_chip(ALT_M_LABEL),
+            Span::styled(" model  ", Style::default().fg(c_muted())),
+            key_chip("Shift+Tab"),
+            Span::styled(" plan", Style::default().fg(c_muted())),
+        ]);
+    } else {
+        body.push(vec![
+            Span::styled("Type below, ", Style::default().fg(c_muted())),
+            Span::styled(
+                "/",
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" commands, ", Style::default().fg(c_muted())),
+            Span::styled(
+                "?",
+                Style::default()
+                    .fg(c_surface_fg())
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" keys.", Style::default().fg(c_muted())),
+        ]);
+    }
 
     render_centered_card(
         out,
@@ -782,12 +1002,17 @@ fn render_message_lines(
                     let args = call["function"]["arguments"].as_str().unwrap_or("");
                     if let Some(live) = state.live_tool_outputs.get(id) {
                         let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+                        let elapsed_ms = state
+                            .tool_started_at
+                            .get(id)
+                            .map(|s| s.elapsed().as_millis() as u64);
                         render_live_tool_card(
                             &mut out,
                             spin,
                             name,
                             args,
                             live,
+                            elapsed_ms,
                             state.expand_tools,
                             width,
                         );
@@ -838,17 +1063,31 @@ fn render_message_lines(
                 width,
             );
             // Stack consecutive compact read-only exploration lines (`read`/`glob`/`grep`)
-            // tightly without double-spacing bursts of file reads.
+            // tightly without double-spacing bursts of file reads (unless the next tool errored).
             let next_is_compact_ro = compact_ro
                 && state.chat.messages.get(idx + 1).is_some_and(|next_msg| {
                     if next_msg["role"].as_str() != Some("tool") {
                         return false;
                     }
                     let next_id = next_msg["tool_call_id"].as_str().unwrap_or("");
-                    call_meta
+                    let next_ro = call_meta
                         .get(next_id)
-                        .is_some_and(|(n, _)| matches!(n.as_str(), "read" | "glob" | "grep"))
+                        .is_some_and(|(n, _)| matches!(n.as_str(), "read" | "glob" | "grep"));
+                    if !next_ro {
+                        return false;
+                    }
+                    let next_text = tool_display_text(next_msg);
+                    let t = next_text.trim();
+                    !t.is_empty()
+                        && !t.starts_with("Error:")
+                        && !t.starts_with("Not run:")
+                        && !t.starts_with("The user declined")
                 });
+            // If this is a trailing compact read while a turn is still running, don't permanently
+            // cache its trailing blank line yet because sibling reads in the batch may still arrive.
+            if compact_ro && state.busy && idx + 1 == state.chat.messages.len() {
+                is_finalized = false;
+            }
             if !next_is_compact_ro {
                 out.push(Line::default());
             }
@@ -1353,22 +1592,30 @@ fn render_live_tool_card(
     tool_name: &str,
     tool_args: &str,
     live_output: &str,
+    elapsed_ms: Option<u64>,
     expand_tools: bool,
     width: usize,
 ) {
     let inner_max = width.saturating_sub(5).max(16);
     let clean_name = sanitize_terminal_text(tool_name);
     let summary = summarize_tool_args(tool_name, tool_args);
+    let running_tag = match elapsed_ms {
+        Some(ms) if ms >= 300 => format!(" (running · {})", crate::state::fmt_duration_ms(ms)),
+        _ => " (running)".to_string(),
+    };
     let label_spans = vec![
         Span::styled(
             format!("{spinner} {clean_name} "),
             Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            truncate_display(&summary, inner_max.saturating_sub(clean_name.width() + 14)),
+            truncate_display(
+                &summary,
+                inner_max.saturating_sub(clean_name.width() + running_tag.width() + 4),
+            ),
             Style::default().fg(c_muted()),
         ),
-        Span::styled(" (running)", Style::default().fg(c_accent())),
+        Span::styled(running_tag, Style::default().fg(c_accent())),
     ];
 
     let raw_trimmed = live_output.trim_end();

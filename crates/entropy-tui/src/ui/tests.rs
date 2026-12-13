@@ -1331,3 +1331,253 @@ fn markdown_italic_closes_fence_info_strings_block_comments_and_paste_chips() {
     assert!(!in_blk, "block comment must close even when line starts with `//`: {after_close:?}");
     assert!(after_close.iter().any(|s| s.content.contains("let")));
 }
+
+#[test]
+fn theme_picker_live_previews_reverts_on_esc_and_commits_on_enter() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let root = std::env::temp_dir().join(format!("entropy-tui-theme-picker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p_theme");
+    let conn = Connection::pending(&crate::connect::ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(65_536),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+
+    let prev = super::active_theme_name();
+    let _ = super::set_theme_by_name("dark");
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // `/theme` with no args opens live-preview theme picker.
+    let _ = state.handle_slash_command("/theme");
+    assert!(matches!(state.overlay, Some(Overlay::Themes { selected: 0, .. })));
+
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let picker_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        picker_screen.contains("Themes · Live Preview")
+            && picker_screen.contains("Tokyo Night")
+            && picker_screen.contains("Synthwave"),
+        "{picker_screen}"
+    );
+
+    // Moving down live-previews Tokyo Night immediately.
+    let gen_before = super::theme_generation();
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    assert_eq!(super::active_theme_name(), "tokyo");
+    assert!(super::theme_generation() > gen_before);
+
+    // Esc cancels and reverts cleanly back to `dark`.
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+    assert_eq!(super::active_theme_name(), "dark");
+
+    // Re-open, move to Catppuccin Mocha, and press Enter to commit.
+    let _ = state.handle_slash_command("/theme");
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    assert_eq!(super::active_theme_name(), "catppuccin");
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+    assert_eq!(super::active_theme_name(), "catppuccin");
+    assert_eq!(state.config.theme.as_deref(), Some("catppuccin"));
+
+    // Every built-in preset name switches cleanly and renders without panic.
+    for preset in super::THEME_PRESETS {
+        assert_eq!(super::set_theme_by_name(preset.name).unwrap(), preset.name);
+        term.draw(|f| draw(f, &state)).unwrap();
+    }
+
+    let _ = super::set_theme_by_name(prev);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn transcript_search_auto_jumps_to_first_match_and_highlights_substring_only() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::style::Color;
+    use tokio::sync::mpsc;
+
+    // 1. Substring highlighter preserves surrounding span styling while popping only the match.
+    let styled_line = Line::from(vec![
+        Span::styled("fn ", Style::default().fg(Color::Magenta)),
+        Span::styled("find_needle_here", Style::default().fg(Color::Cyan)),
+        Span::styled("() {}", Style::default().fg(Color::Gray)),
+    ]);
+    let highlighted = super::transcript::highlight_search_matches_in_line(styled_line, "needle", true);
+    let rebuilt: String = highlighted.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(rebuilt, "fn find_needle_here() {}");
+    let fn_span = highlighted.spans.iter().find(|s| s.content == "fn ").unwrap();
+    assert_eq!(fn_span.style.fg, Some(Color::Magenta), "surrounding syntax color should stay intact");
+    let hit_span = highlighted.spans.iter().find(|s| s.content == "needle").unwrap();
+    assert_eq!(hit_span.style.bg, Some(super::c_warn()), "matched substring should pop with warn bg");
+
+    // 2. Typing into Ctrl+F jumps immediately to match #1 (off-screen near top), and Enter advances to #2.
+    let root = std::env::temp_dir().join(format!("entropy-tui-search-jump-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let mut chat = Chat::new("p_search");
+    chat.messages.push(json!({ "role": "user", "content": "ALPHA_TARGET_ONE at top" }));
+    for i in 0..24 {
+        chat.messages.push(json!({ "role": "assistant", "content": format!("filler message number {i}") }));
+    }
+    chat.messages.push(json!({ "role": "assistant", "content": "ALPHA_TARGET_TWO near bottom" }));
+    let conn = Connection::pending(&crate::connect::ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(65_536),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat,
+    );
+
+    let mut term = Terminal::new(TestBackend::new(90, 22)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // Open Ctrl+F and type "ALPHA_TARGET".
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL), &tx);
+    for ch in "ALPHA_TARGET".chars() {
+        crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+    }
+    term.draw(|f| draw(f, &state)).unwrap();
+    let first_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        first_screen.contains("ALPHA_TARGET_ONE") && first_screen.contains("[1/2]"),
+        "typing search query should immediately jump viewport to match #1:\n{first_screen}"
+    );
+
+    // Pressing Enter advances cleanly to match #2 without skipping #1.
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    term.draw(|f| draw(f, &state)).unwrap();
+    let second_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        second_screen.contains("ALPHA_TARGET_TWO") && second_screen.contains("[2/2]"),
+        "Enter should advance to match #2:\n{second_screen}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn welcome_crest_fractional_context_gauge_live_flair_and_steer_order() {
+    use unicode_width::UnicodeWidthStr as _;
+
+    // 1. Fractional context gauge keeps exact width and smooth intermediate glyphs.
+    for pct in [0u64, 5, 18, 50, 77, 100] {
+        let bar = super::context_meter_bar(pct, 5);
+        assert_eq!(bar.width(), 5, "pct={pct} bar={bar:?}");
+    }
+    assert_eq!(super::context_meter_bar(0, 5), "░░░░░");
+    assert_eq!(super::context_meter_bar(100, 5), "█████");
+    assert_ne!(
+        super::context_meter_bar(5, 5),
+        super::context_meter_bar(18, 5),
+        "fractional gauge should distinguish 5% from 18%"
+    );
+
+    // 2. Empty-chat welcome card renders geometric Entropy crest & git branch on wide screen,
+    //    and degrades cleanly on narrow screens.
+    let root = std::env::temp_dir().join(format!("entropy-tui-flair-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p_flair");
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: Vec::new(),
+        source_label: "llama-server".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        first_step_effort: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat,
+    );
+    state.git = Some(entropy::GitSummary {
+        branch: "feat/tui".into(),
+        detached: false,
+        upstream: None,
+        dirty: 0,
+        ahead: 0,
+        behind: 0,
+    });
+
+    let mut wide = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    wide.draw(|f| draw(f, &state)).unwrap();
+    let welcome_screen = render_buf_text(wide.backend().buffer());
+    assert!(
+        welcome_screen.contains("◢◈◆◈◣") && welcome_screen.contains("feat/tui") && welcome_screen.contains("/theme"),
+        "expected welcome crest, branch, and /theme chip:\n{welcome_screen}"
+    );
+
+    // Narrow split collapses crest cleanly without panics.
+    let mut narrow = Terminal::new(TestBackend::new(42, 18)).unwrap();
+    narrow.draw(|f| draw(f, &state)).unwrap();
+
+    // 3. Streaming output appends pulsing cursor; busy waiting shows phase label.
+    state.busy = true;
+    state.streaming_content = "Hello world".into();
+    wide.draw(|f| draw(f, &state)).unwrap();
+    let stream_screen = render_buf_text(wide.backend().buffer());
+    assert!(
+        stream_screen.contains("Hello world▍") || stream_screen.contains("Hello world▎"),
+        "expected streaming cursor:\n{stream_screen}"
+    );
+
+    // 4. Steers always insert ahead of follow-ups in `queued_turn_items` matching engine priority.
+    let _turn_chans = state
+        .sessions
+        .begin_turn(&state.chat.id, &state.project_id)
+        .unwrap();
+    assert!(state.queue_follow_up("later task"));
+    assert!(state.steer_running_turn_with_images("urgent pivot", &[]));
+    assert!(state.queued_turn_items[0].0, "steer should precede follow-up");
+    assert!(!state.queued_turn_items[1].0, "follow-up should stay behind steer");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -394,29 +394,11 @@ impl AppState {
             }
             "theme" => {
                 if rest.is_empty() {
-                    let cur = crate::ui::active_theme_name();
-                    self.push_notice(
-                        format!("Active theme: {cur}. Switch with `/theme dark|light|ansi|mono|auto`."),
-                        false,
-                    );
+                    self.open_themes_overlay();
                 } else {
-                    match crate::ui::set_theme_by_name(rest) {
+                    match self.commit_theme_selection(rest) {
                         Ok(applied) => {
-                            let persisted_val = if rest.trim().eq_ignore_ascii_case("auto") {
-                                None
-                            } else {
-                                Some(applied.to_string())
-                            };
-                            self.config.theme = persisted_val.clone();
-                            // Persist theme choice to global `~/.config/entropy/config.toml` (skip in unit tests).
-                            if !cfg!(test)
-                                && let Some(path) = EntropyConfig::global_path()
-                            {
-                                let mut global = EntropyConfig::load_file(&path).unwrap_or_default();
-                                global.theme = persisted_val;
-                                let _ = global.save_file(&path);
-                            }
-                            self.push_notice(format!("Switched theme to `{applied}`."), false);
+                            self.set_toast(format!("Theme switched to `{applied}`."));
                         }
                         Err(err) => {
                             self.push_notice(err, true);
@@ -1615,6 +1597,9 @@ impl AppState {
                         .then_some(self.connection.context_window);
                     to_save.show_thinking = Some(self.show_thinking);
                     to_save.expand_tools = Some(self.expand_tools);
+                    if self.config.theme.is_some() {
+                        to_save.theme = self.config.theme.clone();
+                    }
                     to_save.post_edit_check = self.post_edit_check.clone();
                     to_save.web_fetch = self.config.web_fetch;
                     to_save.web_search = self.config.web_search.clone();

@@ -1338,6 +1338,8 @@ async fn tui_event_loop(
                             if !single.is_empty() {
                                 search.query.push_str(&single);
                                 search.current = 0;
+                                search.pending_jump.set(true);
+                                state.auto_follow = false;
                                 dirty = true;
                             }
                         } else if let Some(draft) = state.approval_feedback.as_mut() {

@@ -9,7 +9,7 @@ mod transcript;
 #[cfg(test)]
 mod tests;
 
-pub use theme::{active_theme_name, set_theme_by_name, theme, theme_generation};
+pub use theme::{THEME_PRESETS, active_theme_name, set_theme_by_name, theme, theme_generation};
 #[cfg(test)]
 pub use transcript::render_message_for_scrollback;
 pub use transcript::{format_plain_transcript, render_message_for_scrollback_with_completed};
@@ -29,6 +29,7 @@ use overlays::draw_overlay;
 use transcript::draw_transcript;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const BRAND_PULSE: &[&str] = &["◆", "❖", "◇", "◈"];
 
 // Platform-appropriate modifier label (`Opt` on macOS, `Alt` on Linux/Windows).
 #[cfg(target_os = "macos")]
@@ -260,7 +261,7 @@ fn draw_transcript_search_bar(frame: &mut Frame, area: Rect, state: &AppState) {
         Span::raw(" "),
         Span::styled(
             truncate_display(&sanitize_terminal_text(&search.query), query_budget),
-            Style::default().fg(c_text_fg()).add_modifier(Modifier::BOLD),
+            Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
         ),
         Span::styled("▏", Style::default().fg(c_accent())),
         Span::styled(
@@ -481,9 +482,19 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
 
 fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let (brand_glyph, brand_color) = if state.busy || state.connection.connecting {
+        let phase = (state.tick as usize / 3) % BRAND_PULSE.len();
+        let col = if phase.is_multiple_of(2) { c_accent() } else { c_accent_alt() };
+        (BRAND_PULSE[phase], col)
+    } else {
+        ("◆", c_accent())
+    };
     let mut left: Vec<Span<'static>> = vec![
         Span::raw(" "),
-        Span::styled("◆ ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("{brand_glyph} "),
+            Style::default().fg(brand_color).add_modifier(Modifier::BOLD),
+        ),
         Span::styled("ENTROPY", Style::default().fg(c_text_fg()).add_modifier(Modifier::BOLD)),
     ];
 
@@ -507,7 +518,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     }
 
     if state.busy {
-        let timer = if let Some(started) = state.turn_started_at {
+        if let Some(started) = state.turn_started_at {
             let total_secs = started.elapsed().as_secs_f32();
             let step_secs = state
                 .step_started_at
@@ -515,14 +526,31 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
             let est_out_toks =
                 ((state.streaming_content.len() + state.streaming_reasoning.len()) as f32) / 4.0;
             if step_secs >= 0.4 && est_out_toks >= 8.0 {
-                format!("  {spin} {total_secs:.1}s · {:.0} tok/s", est_out_toks / step_secs)
+                let tps = est_out_toks / step_secs;
+                left.push(Span::styled(
+                    format!("  {spin} {total_secs:.1}s · "),
+                    Style::default().fg(c_accent()),
+                ));
+                if tps >= 45.0 {
+                    left.push(Span::styled(
+                        format!("⚡{tps:.0} tok/s"),
+                        Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    left.push(Span::styled(
+                        format!("{tps:.0} tok/s"),
+                        Style::default().fg(c_accent()),
+                    ));
+                }
             } else {
-                format!("  {spin} {total_secs:.1}s")
+                left.push(Span::styled(
+                    format!("  {spin} {total_secs:.1}s"),
+                    Style::default().fg(c_accent()),
+                ));
             }
         } else {
-            format!("  {spin}")
-        };
-        left.push(Span::styled(timer, Style::default().fg(c_accent())));
+            left.push(Span::styled(format!("  {spin}"), Style::default().fg(c_accent())));
+        }
     }
 
     left.push(Span::styled("  ", Style::default()));
@@ -717,12 +745,27 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(Paragraph::new(Line::from(combined)), area);
 }
 
+/// Renders a high-resolution fractional block gauge (`▏▎▍▌▋▊▉█` on `░`) giving 8× the visual
+/// granularity of whole-cell meters in the exact same column budget.
 fn context_meter_bar(pct: u64, slots: usize) -> String {
+    const PARTIALS: [char; 8] = ['░', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
     let clamped = pct.min(100) as usize;
-    let filled = (clamped * slots).div_ceil(100).min(slots);
+    let total_eighths = if clamped == 0 {
+        0
+    } else {
+        ((clamped * slots * 8) / 100).clamp(1, slots * 8)
+    };
+    let full = total_eighths / 8;
+    let rem = total_eighths % 8;
     let mut s = String::with_capacity(slots * 3);
     for i in 0..slots {
-        s.push(if i < filled { '▓' } else { '░' });
+        if i < full {
+            s.push('█');
+        } else if i == full && rem > 0 {
+            s.push(PARTIALS[rem]);
+        } else {
+            s.push('░');
+        }
     }
     s
 }
@@ -890,7 +933,8 @@ fn draw_composer(
         } else {
             "Ask Entropy to inspect, edit, or run tests…"
         };
-        let display = Paragraph::new(Span::styled(placeholder, Style::default().fg(c_muted())));
+        let shown = truncate_display(placeholder, inner.width.max(1) as usize);
+        let display = Paragraph::new(Span::styled(shown, Style::default().fg(c_muted())));
         frame.render_widget(display.block(block), area);
         if state.overlay.is_none()
             && state.pending_approval.is_none()
@@ -916,15 +960,25 @@ fn draw_composer(
     } else {
         0
     };
-    let block = if total_rows > inner_h {
-        let above = if scroll_y > 0 { "↑" } else { "" };
-        let below = if scroll_y + inner_h < total_rows { "↓" } else { "" };
+    let est_draft_chars = state.composer.expanded_char_estimate();
+    let draft_tok_hint = (est_draft_chars >= 240).then(|| format!("~{} tok", est_draft_chars.div_ceil(4)));
+    let right_badge = match (total_rows > inner_h, draft_tok_hint) {
+        (true, Some(tok)) => {
+            let above = if scroll_y > 0 { "↑" } else { "" };
+            let below = if scroll_y + inner_h < total_rows { "↓" } else { "" };
+            Some(format!(" {tok} · {above}{below} {}/{total_rows} ", cursor_row + 1))
+        }
+        (true, None) => {
+            let above = if scroll_y > 0 { "↑" } else { "" };
+            let below = if scroll_y + inner_h < total_rows { "↓" } else { "" };
+            Some(format!(" {above}{below} {}/{total_rows} ", cursor_row + 1))
+        }
+        (false, Some(tok)) => Some(format!(" {tok} ")),
+        (false, None) => None,
+    };
+    let block = if let Some(badge) = right_badge {
         block.title_top(
-            Line::from(Span::styled(
-                format!(" {above}{below} {}/{total_rows} ", cursor_row + 1),
-                Style::default().fg(c_muted()),
-            ))
-            .right_aligned(),
+            Line::from(Span::styled(badge, Style::default().fg(c_muted()))).right_aligned(),
         )
     } else {
         block
@@ -1151,7 +1205,7 @@ fn draw_slash_popup(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(c_accent()))
-        .style(Style::default().bg(c_surface_bg()));
+        .style(Style::default().fg(c_surface_fg()).bg(c_surface_bg()));
 
     frame.render_widget(List::new(items).block(block), popup_area);
 }
@@ -1251,7 +1305,7 @@ fn draw_at_popup(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(c_accent_alt()))
-        .style(Style::default().bg(c_surface_bg()));
+        .style(Style::default().fg(c_surface_fg()).bg(c_surface_bg()));
     frame.render_widget(List::new(list_items).block(block), popup_area);
 }
 

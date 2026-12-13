@@ -109,8 +109,10 @@ pub(crate) fn handle_key_event(
     // Ctrl+C: close overlays/search/feedback first; stop running turn if busy; clear non-empty
     // composer draft if idle; otherwise require double-tap within ~1.6s to quit.
     if is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('c') {
-        if state.overlay.is_some() {
-            state.overlay = None;
+        if let Some(prev_overlay) = state.overlay.take() {
+            if let Overlay::Themes { original_theme, .. } = prev_overlay {
+                let _ = crate::ui::set_theme_by_name(&original_theme);
+            }
             state.overlay_scroll = 0;
             state.confirm_delete_session = None;
             state.last_ctrl_c_at = None;
@@ -264,24 +266,37 @@ pub(crate) fn handle_key_event(
                 if let Some(search) = state.transcript_search.as_mut() {
                     search.query.pop();
                     search.current = 0;
+                    search.pending_jump.set(true);
+                    if !search.query.trim().is_empty() {
+                        state.auto_follow = false;
+                    }
                 }
             }
             KeyCode::Char('u') if is_ctrl_shortcut(key.modifiers) => {
                 if let Some(search) = state.transcript_search.as_mut() {
                     search.query.clear();
                     search.current = 0;
+                    search.pending_jump.set(false);
                 }
             }
             KeyCode::Char('w') if is_ctrl_shortcut(key.modifiers) => {
                 if let Some(search) = state.transcript_search.as_mut() {
                     pop_filter_word(&mut search.query);
                     search.current = 0;
+                    search.pending_jump.set(true);
+                    if !search.query.trim().is_empty() {
+                        state.auto_follow = false;
+                    }
                 }
             }
             KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
                 if let Some(search) = state.transcript_search.as_mut() {
                     search.query.push(ch);
                     search.current = 0;
+                    search.pending_jump.set(true);
+                    if !search.query.trim().is_empty() {
+                        state.auto_follow = false;
+                    }
                 }
             }
             _ => {}
@@ -792,6 +807,11 @@ fn handle_overlay_key(
                 state.decline_workspace_trust();
                 return;
             }
+            Overlay::Themes { original_theme, .. } => {
+                let _ = crate::ui::set_theme_by_name(original_theme);
+                state.overlay_scroll = 0;
+                return;
+            }
             _ => {
                 state.overlay_scroll = 0;
                 return;
@@ -1262,6 +1282,12 @@ fn handle_overlay_key(
                 KeyCode::PageDown => {
                     *scroll = scroll.saturating_add(10).min(max_scroll);
                 }
+                KeyCode::Char('g') => {
+                    *scroll = 0;
+                }
+                KeyCode::Char('G') => {
+                    *scroll = max_scroll;
+                }
                 KeyCode::Char('q') | KeyCode::Enter => {
                     return;
                 }
@@ -1695,6 +1721,7 @@ fn handle_overlay_key(
                 if let Some(skill) = items.get(*selected).cloned() {
                     state.composer.clear();
                     state.composer.insert_str(&format!("/{} ", skill.name));
+                    state.on_composer_edited();
                 }
                 return;
             }
@@ -1703,6 +1730,71 @@ fn handle_overlay_key(
             }
             _ => {}
         },
+        Overlay::Themes {
+            selected,
+            original_theme,
+        } => {
+            let presets = crate::ui::THEME_PRESETS;
+            let total = presets.len();
+            let no_ctrl_alt = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            let mut moved = false;
+            if is_ctrl_shortcut(key.modifiers) {
+                match key.code {
+                    KeyCode::Char('p') if total > 0 => {
+                        *selected = (*selected + total - 1) % total;
+                        moved = true;
+                    }
+                    KeyCode::Char('n') if total > 0 => {
+                        *selected = (*selected + 1) % total;
+                        moved = true;
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up if total > 0 => {
+                        *selected = (*selected + total - 1) % total;
+                        moved = true;
+                    }
+                    KeyCode::Char('k') if no_ctrl_alt && total > 0 => {
+                        *selected = (*selected + total - 1) % total;
+                        moved = true;
+                    }
+                    KeyCode::Down if total > 0 => {
+                        *selected = (*selected + 1) % total;
+                        moved = true;
+                    }
+                    KeyCode::Char('j') if no_ctrl_alt && total > 0 => {
+                        *selected = (*selected + 1) % total;
+                        moved = true;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(preset) = presets.get((*selected).min(total.saturating_sub(1))) {
+                            match state.commit_theme_selection(preset.name) {
+                                Ok(applied) => {
+                                    state.set_toast(format!(
+                                        "Theme switched to {} (`{applied}`).",
+                                        preset.label
+                                    ));
+                                }
+                                Err(err) => state.push_notice(err, true),
+                            }
+                        }
+                        return;
+                    }
+                    KeyCode::Char('q') if no_ctrl_alt => {
+                        let _ = crate::ui::set_theme_by_name(original_theme);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if moved && let Some(preset) = presets.get(*selected) {
+                let _ = crate::ui::set_theme_by_name(preset.name);
+            }
+        }
     }
 
     state.overlay = Some(overlay);
@@ -1760,6 +1852,20 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 *selected = selected.saturating_sub(1);
             } else if !items.is_empty() {
                 *selected = (*selected + 1).min(items.len() - 1);
+            }
+        }
+        Overlay::Themes { selected, .. } => {
+            let presets = crate::ui::THEME_PRESETS;
+            let total = presets.len();
+            if total > 0 {
+                if up {
+                    *selected = (*selected + total - 1) % total;
+                } else {
+                    *selected = (*selected + 1) % total;
+                }
+                if let Some(preset) = presets.get(*selected) {
+                    let _ = crate::ui::set_theme_by_name(preset.name);
+                }
             }
         }
         Overlay::Sessions { items, filter, selected } => {
