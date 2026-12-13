@@ -1363,6 +1363,21 @@ impl Workspace {
             } else {
                 format!("{content}\n")
             };
+            if body.is_empty() && formatted.len() > body_budget {
+                let orig_bytes = line.len();
+                let suffix = format!(
+                    " … [line {line_no} truncated at byte budget ({orig_bytes} bytes total)]\n"
+                );
+                let mut cut = body_budget.saturating_sub(suffix.len()).min(formatted.len());
+                while cut > 0 && !formatted.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                body.push_str(&formatted[..cut]);
+                body.push_str(&suffix);
+                end = line_no;
+                truncated_by_budget = true;
+                break;
+            }
             if !body.is_empty() && body.len() + formatted.len() > body_budget {
                 truncated_by_budget = true;
                 break;
@@ -1387,10 +1402,16 @@ impl Workspace {
             ""
         };
         let header = if truncated_by_budget {
-            let next = end + 1;
-            format!(
-                "[{shown}: lines {offset}–{end} of {total} (truncated at byte budget; use offset={next}){clip_note}]\n"
-            )
+            if end < total {
+                let next = end + 1;
+                format!(
+                    "[{shown}: lines {offset}–{end} of {total} (truncated at byte budget; use offset={next}){clip_note}]\n"
+                )
+            } else {
+                format!(
+                    "[{shown}: lines {offset}–{end} of {total} (truncated at byte budget){clip_note}]\n"
+                )
+            }
         } else if offset == 1 && end == total {
             format!("[{shown}: lines 1–{total} of {total} (complete file){clip_note}]\n")
         } else if end < total {
@@ -2230,7 +2251,11 @@ impl Workspace {
 
             let before_bytes = match host_fs.read_text_file(&path).await {
                 Ok(Some(text)) => Some(text.into_bytes()),
-                Ok(None) | Err(_) => disk_before,
+                Ok(None) => disk_before,
+                Err(e) if is_host_fs_cancelled_err(&e) => {
+                    return Err(format!("{shown}: {e}"));
+                }
+                Err(_) => disk_before,
             };
             let existed = existed_on_disk || before_bytes.is_some();
             if let Some(bytes) = &before_bytes {
@@ -2653,17 +2678,24 @@ impl Workspace {
         } else {
             raw_command.to_string()
         };
-        if args.get("background").and_then(Value::as_bool).unwrap_or(false) {
-            return self
-                .background_processes
-                .start(runner.as_ref(), &effective_command)
-                .await;
-        }
         let bash_git_snap = if self.checkpoint.is_some() {
             capture_git_bash_snapshot(self.main()).await
         } else {
             None
         };
+        if args.get("background").and_then(Value::as_bool).unwrap_or(false) {
+            let (bg_id, msg) = self
+                .background_processes
+                .start_with_id(runner.as_ref(), &effective_command)
+                .await?;
+            if let (Some(snap), Some(ckpt)) = (bash_git_snap, self.checkpoint.clone()) {
+                self.register_bg_git_snapshot(bg_id.clone(), snap, ckpt);
+                if self.background_processes.is_finished(&bg_id) {
+                    self.flush_bg_git_snapshot(&bg_id).await;
+                }
+            }
+            return Ok(msg);
+        }
         let explicit_timeout = args.get("timeout").and_then(Value::as_u64);
         let timeout = explicit_timeout
             .unwrap_or(DEFAULT_TIMEOUT)
@@ -2673,7 +2705,7 @@ impl Workspace {
             && let Some(idle_timeout) = self.idle_background_timeout
             && idle_timeout < timeout_dur
         {
-            match runner
+            let outcome = runner
                 .run_streaming_or_background(
                     &effective_command,
                     timeout_dur,
@@ -2682,32 +2714,26 @@ impl Workspace {
                     on_output,
                     self.background_processes.as_ref(),
                 )
-                .await?
-            {
-                ForegroundOutcome::Completed(mut output) => {
+                .await;
+            match outcome {
+                Ok(ForegroundOutcome::Completed(mut output)) => {
                     if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
                         record_git_bash_changes(self.main(), &snap, ckpt).await;
                     }
                     output.output = super::compact_command_output(&output.output);
                     return Ok(output.format());
                 }
-                ForegroundOutcome::AutoBackgrounded {
+                Ok(ForegroundOutcome::AutoBackgrounded {
                     bg_id,
                     pid,
                     idle_secs,
                     partial_output,
-                } => {
+                }) => {
                     if let (Some(snap), Some(ckpt)) = (bash_git_snap, self.checkpoint.clone()) {
-                        let mut map = self
-                            .bg_git_snapshots
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if map.len() >= 16
-                            && let Some(oldest) = map.keys().next().cloned()
-                        {
-                            map.remove(&oldest);
+                        self.register_bg_git_snapshot(bg_id.clone(), snap, ckpt);
+                        if self.background_processes.is_finished(&bg_id) {
+                            self.flush_bg_git_snapshot(&bg_id).await;
                         }
-                        map.insert(bg_id.clone(), (snap, ckpt));
                     }
                     let pid_note = pid.map_or(String::new(), |p| format!("pid {p}, "));
                     let compacted = super::compact_command_output(&partial_output);
@@ -2728,16 +2754,41 @@ impl Workspace {
                     }
                     return Ok(msg);
                 }
+                Err(err) => {
+                    if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
+                        record_git_bash_changes(self.main(), &snap, ckpt).await;
+                    }
+                    return Err(err);
+                }
             }
         }
-        let mut output = runner
+        let res = runner
             .run_streaming(&effective_command, timeout_dur, cancel, on_output)
-            .await?;
+            .await;
         if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
             record_git_bash_changes(self.main(), &snap, ckpt).await;
         }
+        let mut output = res?;
         output.output = super::compact_command_output(&output.output);
         Ok(output.format())
+    }
+
+    fn register_bg_git_snapshot(
+        &self,
+        bg_id: String,
+        snap: GitBashSnapshot,
+        ckpt: Arc<CheckpointRecorder>,
+    ) {
+        let mut map = self
+            .bg_git_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 16
+            && let Some(oldest) = map.keys().next().cloned()
+        {
+            map.remove(&oldest);
+        }
+        map.insert(bg_id, (snap, ckpt));
     }
 
     async fn flush_bg_git_snapshot(&self, id: &str) {
@@ -2863,6 +2914,11 @@ async fn git_porcelain_paths(
     Some((dirty, untracked))
 }
 
+fn is_host_fs_cancelled_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("cancelled") || lower.contains("canceled")
+}
+
 async fn read_git_head_blob_bounded(git_root: &Path, rel: &str) -> Option<Option<Vec<u8>>> {
     use tokio::io::AsyncReadExt as _;
     let spec = format!("HEAD:{rel}");
@@ -2870,17 +2926,29 @@ async fn read_git_head_blob_bounded(git_root: &Path, rel: &str) -> Option<Option
     cmd.args(["show", &spec])
         .current_dir(git_root)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let mut child = crate::tools::spawn_tokio_command(&mut cmd).ok()?;
     let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
     let limit = crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES + 1;
     let fut = async move {
-        let mut buf = Vec::new();
-        let mut limited = stdout.take(limit);
-        let _ = limited.read_to_end(&mut buf).await;
+        let read_out = async {
+            let mut buf = Vec::new();
+            let mut limited = stdout.take(limit);
+            let _ = limited.read_to_end(&mut buf).await;
+            buf
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            let mut limited = stderr.take(4096);
+            let _ = limited.read_to_end(&mut buf).await;
+            buf
+        };
+        let (buf, err_buf) = tokio::join!(read_out, read_err);
         if buf.len() as u64 > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -2890,8 +2958,18 @@ async fn read_git_head_blob_bounded(git_root: &Path, rel: &str) -> Option<Option
         if status.success() {
             Some(Some(buf))
         } else {
-            // File did not exist in HEAD (newly staged or rename destination).
-            Some(None)
+            let stderr_str = String::from_utf8_lossy(&err_buf);
+            if stderr_str.contains("exists on disk, but not in 'HEAD'")
+                || stderr_str.contains("does not exist in 'HEAD'")
+            {
+                // Valid `HEAD` exists and confirmed `rel` was absent from `HEAD`
+                // (newly staged or rename destination).
+                Some(None)
+            } else {
+                // Unborn `HEAD` or transient git error: fail safe instead of marking
+                // the file for deletion on `/undo`.
+                None
+            }
         }
     };
     tokio::time::timeout(Duration::from_secs(2), fut)
@@ -2965,25 +3043,8 @@ async fn record_git_bash_changes(
     else {
         return;
     };
-    // Any newly untracked file created by `bash` gets recorded as `None` (delete on `/undo`).
-    for rel in post_untracked
-        .difference(&snap.pre_untracked)
-        .take(MAX_BASH_CHECKPOINT_FILES)
-    {
-        ckpt.record_initial_bytes(&snap.git_root.join(rel), None);
-    }
-    // Any tracked file that was clean at `HEAD` before `bash` and is now modified/deleted gets
-    // its exact `HEAD` bytes recorded so `/undo` restores it cleanly (and newly staged or
-    // rename-destination files absent from `HEAD` are recorded as `None` to delete on `/undo`).
-    for rel in post_dirty
-        .difference(&snap.pre_dirty)
-        .take(MAX_BASH_CHECKPOINT_FILES)
-    {
-        if let Some(head_bytes) = read_git_head_blob_bounded(&snap.git_root, rel).await {
-            ckpt.record_initial_bytes(&snap.git_root.join(rel), head_bytes);
-        }
-    }
-    // Commit pre-existing dirty/untracked snapshots ONLY when `bash` actually modified or deleted them.
+    // 1. Commit pre-existing dirty/untracked snapshots FIRST (and ONLY when `bash` actually
+    // modified or deleted them) so later difference loops can never record `None` ahead of them.
     if !snap.pre_file_bytes.is_empty() {
         let git_root = snap.git_root.clone();
         let pre_entries: Vec<(String, Vec<u8>)> = snap
@@ -3013,6 +3074,30 @@ async fn record_git_bash_changes(
         .unwrap_or_default();
         for (path, before) in changed {
             ckpt.record_initial_bytes(&path, Some(before));
+        }
+    }
+    // 2. Any newly untracked file created by `bash` gets recorded as `None` (delete on `/undo`).
+    // Skip paths present in `pre_dirty` or `post_dirty` (e.g. `git rm --cached <tracked file>` or
+    // `git reset` on a previously staged file) so existing tracked/staged files are never deleted.
+    for rel in post_untracked
+        .difference(&snap.pre_untracked)
+        .filter(|&rel| !snap.pre_dirty.contains(rel) && !post_dirty.contains(rel))
+        .take(MAX_BASH_CHECKPOINT_FILES)
+    {
+        ckpt.record_initial_bytes(&snap.git_root.join(rel), None);
+    }
+    // 3. Any tracked file that was clean at `HEAD` before `bash` and is now modified/deleted gets
+    // its exact `HEAD` bytes recorded so `/undo` restores it cleanly (and newly staged or
+    // rename-destination files absent from `HEAD` are recorded as `None` to delete on `/undo`).
+    // Skip any path that already existed in `pre_untracked` (e.g. `git add <pre-existing file>`),
+    // which must never be recorded as `None` even if unchanged or absent from `pre_file_bytes`.
+    for rel in post_dirty
+        .difference(&snap.pre_dirty)
+        .filter(|&rel| !snap.pre_untracked.contains(rel))
+        .take(MAX_BASH_CHECKPOINT_FILES)
+    {
+        if let Some(head_bytes) = read_git_head_blob_bounded(&snap.git_root, rel).await {
+            ckpt.record_initial_bytes(&snap.git_root.join(rel), head_bytes);
         }
     }
 }

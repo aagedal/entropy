@@ -614,6 +614,7 @@ struct HttpMcpClient {
     reinit_lock: Mutex<()>,
     oauth_token: Mutex<Option<CachedOAuthToken>>,
     pkce_refresh_available: Mutex<Option<bool>>,
+    token_store_path: Option<PathBuf>,
     capabilities: Mutex<ServerCapabilities>,
     /// Active MCP protocol revision (`"2025-03-26"` stateful or `"2026-07-28"` stateless).
     protocol_version: Mutex<String>,
@@ -632,6 +633,23 @@ fn is_valid_protocol_version(v: &str) -> bool {
 
 impl HttpMcpClient {
     async fn connect(name: &str, cfg: McpServerConfig) -> anyhow::Result<Self> {
+        Self::connect_inner(name, cfg, None).await
+    }
+
+    #[cfg(test)]
+    async fn connect_with_token_store(
+        name: &str,
+        cfg: McpServerConfig,
+        token_store_path: PathBuf,
+    ) -> anyhow::Result<Self> {
+        Self::connect_inner(name, cfg, Some(token_store_path)).await
+    }
+
+    async fn connect_inner(
+        name: &str,
+        cfg: McpServerConfig,
+        token_store_path: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         let raw_url = cfg
             .url
             .as_deref()
@@ -684,6 +702,7 @@ impl HttpMcpClient {
             reinit_lock: Mutex::new(()),
             oauth_token: Mutex::new(None),
             pkce_refresh_available: Mutex::new(None),
+            token_store_path,
             capabilities: Mutex::new(initial_caps),
             protocol_version: Mutex::new(initial_proto),
             has_explicit_protocol,
@@ -717,7 +736,13 @@ impl HttpMcpClient {
         *self.capabilities.lock().await
     }
 
-    async fn can_refresh_auth(&self) -> bool {
+    fn resolved_token_store_path(&self) -> Option<PathBuf> {
+        self.token_store_path
+            .clone()
+            .or_else(McpTokenStore::default_path)
+    }
+
+    async fn can_refresh_auth(&self, sent_token: Option<&str>) -> bool {
         if self.cfg.resolved_bearer_token().is_some() {
             return false;
         }
@@ -729,21 +754,27 @@ impl HttpMcpClient {
         if *self.pkce_refresh_available.lock().await == Some(true) {
             return true;
         }
-        let Some(store_path) = McpTokenStore::default_path() else {
+        let Some(store_path) = self.resolved_token_store_path() else {
             return false;
         };
         let url = self.url.clone();
-        let has_refresh = tokio::task::spawn_blocking(move || {
-            McpTokenStore::load(&store_path)
-                .get(&url)
-                .is_some_and(|rec| rec.refresh_token.is_some())
+        let sent = sent_token.map(str::to_string);
+        let (has_refresh, has_newer_disk_token) = tokio::task::spawn_blocking(move || {
+            let store = McpTokenStore::load(&store_path);
+            let Some(rec) = store.get(&url) else {
+                return (false, false);
+            };
+            let has_refresh = rec.refresh_token.is_some();
+            let has_newer = !rec.is_expired(OAUTH_EXPIRY_SKEW.as_secs())
+                && sent.as_deref() != Some(rec.access_token.as_str());
+            (has_refresh, has_newer)
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or((false, false));
         if has_refresh {
             *self.pkce_refresh_available.lock().await = Some(true);
         }
-        has_refresh
+        has_refresh || has_newer_disk_token
     }
 
     async fn resolve_auth_token(
@@ -790,7 +821,7 @@ impl HttpMcpClient {
             }
         }
 
-        let Some(store_path) = McpTokenStore::default_path() else {
+        let Some(store_path) = self.resolved_token_store_path() else {
             *self.pkce_refresh_available.lock().await = Some(false);
             return Ok(None);
         };
@@ -851,7 +882,9 @@ impl HttpMcpClient {
                 self.switch_to_stateless().await;
                 return Ok(());
             }
-            Err(HttpMcpError::Unauthorized(failed_tok)) if self.can_refresh_auth().await => {
+            Err(HttpMcpError::Unauthorized(failed_tok))
+                if self.can_refresh_auth(failed_tok.as_deref()).await =>
+            {
                 match self
                     .post_jsonrpc(
                         "initialize",
@@ -934,7 +967,7 @@ impl HttpMcpClient {
             {
                 Ok(v) => return Ok(v),
                 Err(HttpMcpError::Unauthorized(tok))
-                    if !refreshed_auth && self.can_refresh_auth().await =>
+                    if !refreshed_auth && self.can_refresh_auth(tok.as_deref()).await =>
                 {
                     tracing::debug!(server = %self.name, "MCP HTTP 401; refreshing OAuth token");
                     refreshed_auth = true;
@@ -1059,7 +1092,7 @@ impl HttpMcpClient {
 
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            if !force_refresh_auth && self.can_refresh_auth().await {
+            if !force_refresh_auth && self.can_refresh_auth(sent_token.as_deref()).await {
                 return Err(HttpMcpError::Unauthorized(sent_token));
             }
             let www_auth = resp
@@ -1120,17 +1153,6 @@ impl HttpMcpClient {
             )));
         }
 
-        // Only update `session_id` after confirming `status.is_success()`, with a CAS check so
-        // stale concurrent responses cannot clobber a freshly re-initialized session ID.
-        if let Some(sid) = resp_sid {
-            let mut guard = self.session_id.lock().await;
-            if is_init || *guard == sent_sid {
-                *guard = Some(sid);
-            }
-        } else if is_init {
-            *self.session_id.lock().await = None;
-        }
-
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -1138,14 +1160,14 @@ impl HttpMcpClient {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        if content_type.contains("text/event-stream") {
+        let parsed_result = if content_type.contains("text/event-stream") {
             read_mcp_sse_stream(
                 resp,
                 id,
                 &self.name,
                 is_init && !self.has_explicit_protocol,
             )
-            .await
+            .await?
         } else {
             let body = read_bounded_http_body(resp, MCP_MAX_RESPONSE_BYTES)
                 .await
@@ -1169,13 +1191,28 @@ impl HttpMcpClient {
                 return Err(HttpMcpError::StatelessFallback);
             }
             if let Some(res) = extract_jsonrpc_response(&val, id) {
-                return res.map_err(HttpMcpError::Other);
+                res.map_err(HttpMcpError::Other)?
+            } else {
+                return Err(HttpMcpError::Other(anyhow::anyhow!(
+                    "MCP server `{}` response missing id {id}",
+                    self.name
+                )));
             }
-            Err(HttpMcpError::Other(anyhow::anyhow!(
-                "MCP server `{}` response missing id {id}",
-                self.name
-            )))
+        };
+
+        // Only commit `session_id` after confirming `status.is_success()` and parsing a valid
+        // response body, with a CAS check so stale concurrent responses cannot clobber a freshly
+        // re-initialized session ID.
+        if let Some(sid) = resp_sid {
+            let mut guard = self.session_id.lock().await;
+            if is_init || *guard == sent_sid {
+                *guard = Some(sid);
+            }
+        } else if is_init {
+            *self.session_id.lock().await = None;
         }
+
+        Ok(parsed_result)
     }
 }
 
@@ -1197,6 +1234,7 @@ fn is_jsonrpc_stateless_init_reject(val: &Value) -> bool {
         || msg.contains("initialize is not supported")
 }
 
+#[derive(Debug)]
 enum HttpMcpError {
     SessionExpired(Option<String>),
     Unauthorized(Option<String>),
@@ -1339,6 +1377,142 @@ async fn read_bounded_http_body(
     Ok(out)
 }
 
+struct McpSseParser {
+    expected_id: u64,
+    allow_stateless_fallback: bool,
+    buf: Vec<u8>,
+    total_bytes: usize,
+    bom_checked: bool,
+    skip_leading_lf: bool,
+    data_lines: Vec<String>,
+}
+
+impl McpSseParser {
+    fn new(expected_id: u64, allow_stateless_fallback: bool) -> Self {
+        Self {
+            expected_id,
+            allow_stateless_fallback,
+            buf: Vec::new(),
+            total_bytes: 0,
+            bom_checked: false,
+            skip_leading_lf: false,
+            data_lines: Vec::new(),
+        }
+    }
+
+    fn flush(&mut self) -> Option<Result<Value, HttpMcpError>> {
+        if self.data_lines.is_empty() {
+            return None;
+        }
+        let payload = self.data_lines.join("\n");
+        self.data_lines.clear();
+        let trimmed = payload.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return None;
+        }
+        let val: Value = serde_json::from_str(trimmed).ok()?;
+        if self.allow_stateless_fallback && is_jsonrpc_stateless_init_reject(&val) {
+            return Some(Err(HttpMcpError::StatelessFallback));
+        }
+        extract_jsonrpc_response(&val, self.expected_id).map(|r| r.map_err(HttpMcpError::Other))
+    }
+
+    fn process_line(&mut self, raw_line: &[u8]) -> Option<Result<Value, HttpMcpError>> {
+        let line = String::from_utf8_lossy(raw_line);
+        if line.is_empty() {
+            return self.flush();
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            self.data_lines
+                .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        }
+        None
+    }
+
+    fn push_chunk(
+        &mut self,
+        chunk: &[u8],
+        server_name: &str,
+    ) -> Result<Option<Value>, HttpMcpError> {
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+        if self.total_bytes > MCP_MAX_RESPONSE_BYTES {
+            return Err(HttpMcpError::Other(anyhow::anyhow!(
+                "MCP SSE stream from `{server_name}` exceeded {MCP_MAX_RESPONSE_BYTES} byte limit"
+            )));
+        }
+        self.buf.extend_from_slice(chunk);
+
+        if !self.bom_checked {
+            if self.buf.len() < 3 {
+                if [0xEF, 0xBB, 0xBF].starts_with(&self.buf) {
+                    return Ok(None);
+                }
+                self.bom_checked = true;
+            } else {
+                if self.buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    self.buf.drain(..3);
+                }
+                self.bom_checked = true;
+            }
+        }
+
+        let mut consumed = 0usize;
+        if self.skip_leading_lf && !self.buf.is_empty() {
+            self.skip_leading_lf = false;
+            if self.buf[0] == b'\n' {
+                consumed = 1;
+            }
+        }
+
+        while let Some(rel_sep) = self.buf[consumed..]
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+        {
+            let line_end = consumed + rel_sep;
+            let sep = self.buf[line_end];
+            let line_bytes = self.buf[consumed..line_end].to_vec();
+            if sep == b'\r' {
+                if line_end + 1 < self.buf.len() {
+                    consumed = if self.buf[line_end + 1] == b'\n' {
+                        line_end + 2
+                    } else {
+                        line_end + 1
+                    };
+                } else {
+                    consumed = line_end + 1;
+                    self.skip_leading_lf = true;
+                }
+            } else {
+                consumed = line_end + 1;
+            }
+            if let Some(res) = self.process_line(&line_bytes) {
+                return res.map(Some);
+            }
+        }
+
+        if consumed > 0 {
+            self.buf.drain(..consumed);
+        }
+        Ok(None)
+    }
+
+    fn finish(&mut self) -> Result<Value, HttpMcpError> {
+        if !self.buf.is_empty() {
+            let remaining = std::mem::take(&mut self.buf);
+            if let Some(res) = self.process_line(&remaining) {
+                return res;
+            }
+        }
+        if let Some(res) = self.flush() {
+            return res;
+        }
+        Err(HttpMcpError::Other(anyhow::anyhow!(
+            "MCP SSE stream ended without a matching JSON-RPC response for id {}",
+            self.expected_id
+        )))
+    }
+}
+
 async fn read_mcp_sse_stream(
     resp: reqwest::Response,
     expected_id: u64,
@@ -1346,69 +1520,17 @@ async fn read_mcp_sse_stream(
     allow_stateless_fallback: bool,
 ) -> Result<Value, HttpMcpError> {
     let mut stream = resp.bytes_stream();
-    let mut buf = Vec::new();
-    let mut total_bytes = 0usize;
-    let mut data_lines: Vec<String> = Vec::new();
-
-    let flush = |lines: &mut Vec<String>| -> Option<Result<Value, HttpMcpError>> {
-        if lines.is_empty() {
-            return None;
-        }
-        let payload = lines.join("\n");
-        lines.clear();
-        let trimmed = payload.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
-            return None;
-        }
-        let val: Value = serde_json::from_str(trimmed).ok()?;
-        if allow_stateless_fallback && is_jsonrpc_stateless_init_reject(&val) {
-            return Some(Err(HttpMcpError::StatelessFallback));
-        }
-        extract_jsonrpc_response(&val, expected_id).map(|r| r.map_err(HttpMcpError::Other))
-    };
+    let mut parser = McpSseParser::new(expected_id, allow_stateless_fallback);
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk
             .with_context(|| format!("reading MCP SSE stream from `{server_name}`"))
             .map_err(HttpMcpError::Other)?;
-        total_bytes = total_bytes.saturating_add(chunk.len());
-        if total_bytes > MCP_MAX_RESPONSE_BYTES {
-            return Err(HttpMcpError::Other(anyhow::anyhow!(
-                "MCP SSE stream from `{server_name}` exceeded {MCP_MAX_RESPONSE_BYTES} byte limit"
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-        let mut consumed = 0usize;
-        while let Some(rel_nl) = buf[consumed..].iter().position(|&b| b == b'\n') {
-            let line_end = consumed + rel_nl;
-            let line = String::from_utf8_lossy(&buf[consumed..line_end]);
-            let line = line.trim_end_matches('\r');
-            consumed = line_end + 1;
-            if line.is_empty() {
-                if let Some(res) = flush(&mut data_lines) {
-                    return res;
-                }
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                data_lines.push(rest.trim_start().to_string());
-            }
-        }
-        if consumed > 0 {
-            buf.drain(..consumed);
+        if let Some(val) = parser.push_chunk(&chunk, server_name)? {
+            return Ok(val);
         }
     }
-    if !buf.is_empty() {
-        let line = String::from_utf8_lossy(&buf);
-        let line = line.trim_end_matches(['\r', '\n']);
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.trim_start().to_string());
-        }
-    }
-    if let Some(res) = flush(&mut data_lines) {
-        return res;
-    }
-    Err(HttpMcpError::Other(anyhow::anyhow!(
-        "MCP SSE stream ended without a matching JSON-RPC response for id {expected_id}"
-    )))
+    parser.finish()
 }
 
 fn extract_jsonrpc_response(val: &Value, expected_id: u64) -> Option<anyhow::Result<Value>> {

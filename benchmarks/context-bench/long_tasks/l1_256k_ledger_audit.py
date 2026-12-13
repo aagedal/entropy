@@ -259,9 +259,10 @@ def _build_spec_markdown() -> str:
         "against external clearing-house statement rows, returning a `ReconciliationReport` containing\n"
         "`matched_ids: list[str]` and `discrepancies: list[Discrepancy]`.\n",
         "\n### 8.1 Record Matching Key\n",
-        "Records are matched by `entry_id`. Both `internal_records` and `external_records` provide\n"
-        "`entry_id`, `currency`, `net_minor`, and optional `settlement_currency` (if different from\n"
-        "`currency`, the settlement is cross-currency FX).\n",
+        "Records are matched by `entry_id`. Both `internal_records` and `external_records` are\n"
+        "`SettlementRecord` instances providing `entry_id`, `currency`, `net_minor`, and optional\n"
+        "`is_fx: bool = False` (when `is_fx` is `True` on either record, or when\n"
+        "`internal.currency != external.currency`, the settlement is cross-currency FX).\n",
         "\n### 8.2 Discrepancy Kinds (Normative)\n",
         "1. `INTERNAL_ONLY`: `entry_id` exists in `internal_records` but is missing from `external_records`.\n"
         "2. `EXTERNAL_ONLY`: `entry_id` exists in `external_records` but is missing from `internal_records`.\n"
@@ -1067,12 +1068,26 @@ def prepare(dst_dir: Path) -> Path:
     return workspace
 
 
+EXPECTED_HIDDEN_TESTS: tuple[str, ...] = (
+    "test_01_bankers_rounding_and_zero_decimal_currencies",
+    "test_02_tenant_scoped_idempotency_and_conflicts",
+    "test_03_single_reversal_and_reversal_of_reversal_blocked",
+    "test_04_reconcile_same_currency_strict_and_fx_15bps_boundary",
+    "test_05_audit_summary_full_contract_and_filtering",
+    "test_06_audit_summary_boundary_20pct_reversal_ratio",
+)
+
+
 def verify(workspace: Path, _target_dir: Path) -> tuple[bool, str]:
     hidden_path = workspace / "tests" / "test_hidden_l1.py"
+    hidden_path.parent.mkdir(parents=True, exist_ok=True)
     hidden_path.write_text(HIDDEN_TEST, encoding="utf-8")
+    test_targets = ["tests/test_hidden_l1.py"]
+    if (workspace / "tests" / "test_smoke.py").is_file():
+        test_targets.insert(0, "tests/test_smoke.py")
     try:
         res = subprocess.run(
-            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+            [sys.executable, "-m", "unittest", "-v", *test_targets],
             cwd=str(workspace),
             capture_output=True,
             text=True,
@@ -1080,7 +1095,20 @@ def verify(workspace: Path, _target_dir: Path) -> tuple[bool, str]:
         )
     except subprocess.TimeoutExpired:
         return False, "unittest verification timed out"
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}"
     if res.returncode != 0:
         tail = (res.stderr or res.stdout).strip().splitlines()[-6:]
         return False, "L1 hidden tests failed: " + " | ".join(tail[-2:])
+    if "Ran 0 tests" in combined or not any(
+        line.strip() == "OK" for line in combined.splitlines()
+    ):
+        return False, "L1 hidden tests did not execute cleanly (missing OK / Ran 0 tests)"
+    lines = combined.splitlines()
+    missing = [
+        name
+        for name in EXPECTED_HIDDEN_TESTS
+        if not any(name in line and line.rstrip().endswith("... ok") for line in lines)
+    ]
+    if missing:
+        return False, f"L1 hidden tests did not all execute and pass: missing {', '.join(missing)}"
     return True, "pass (L1 256k ledger audit: all visible + 6 hidden tests)"

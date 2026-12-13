@@ -1898,3 +1898,117 @@ fn mutate_global_config_refuses_corrupt_toml_and_reload_applies_settings() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn at_suggest_cache_invalidates_on_workspace_files_gen_even_with_same_endpoints() {
+    let mut state = test_state();
+
+    // Even before any `FilesIndexed` event, empty `@` query must not falsely hit default cache.
+    state.workspace_files = vec!["a.rs".into(), "src/init.rs".into(), "z.rs".into()];
+    state.composer.text = "@".into();
+    state.composer.cursor = 1;
+    assert_eq!(state.at_suggestions().len(), 3);
+
+    // Replace workspace files via `TuiEvent::FilesIndexed` and query `@mid`.
+    let gen0 = state.workspace_files_gen;
+    state.apply_event(TuiEvent::FilesIndexed(vec![
+        "a.rs".into(),
+        "src/alpha_middle.rs".into(),
+        "z.rs".into(),
+    ]));
+    assert_eq!(state.workspace_files_gen, gen0.wrapping_add(1));
+
+    state.composer.text = "@mid".into();
+    state.composer.cursor = state.composer.text.len();
+    assert_eq!(state.at_suggestions(), vec!["src/alpha_middle.rs"]);
+
+    // Update ONLY a middle entry while keeping len, first, and last identical.
+    state.apply_event(TuiEvent::FilesIndexed(vec![
+        "a.rs".into(),
+        "src/beta_middle.rs".into(),
+        "z.rs".into(),
+    ]));
+    assert_eq!(state.workspace_files_gen, gen0.wrapping_add(2));
+    assert_eq!(
+        state.at_suggestions(),
+        vec!["src/beta_middle.rs"],
+        "AtSuggestCache must invalidate via workspace_files_gen when middle entries change"
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn transcript_cache_sync_after_reload_invalidates_stale_cross_message_renders() {
+    let m0 = json!({"role": "user", "content": "read file"});
+    let m1 = json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "read", "arguments": "{\"path\":\"a.rs\"}"}
+        }]
+    });
+    let m2 = json!({"role": "tool", "tool_call_id": "call_1", "content": "ok"});
+    let m2_alt = json!({"role": "assistant", "content": "rewound"});
+    let m3 = json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call_2",
+            "type": "function",
+            "function": {"name": "read", "arguments": "{\"path\":\"b.rs\"}"}
+        }]
+    });
+
+    // 1. History mutation (`common < indexed_messages`) clears `rendered_messages` completely
+    // because `completed_calls` and `next_is_compact_ro` may have changed for earlier messages.
+    let mut cache = TranscriptCache::default();
+    let prev = vec![m0.clone(), m1.clone(), m2.clone()];
+    cache.sync_metadata(&prev);
+    cache.rendered_messages = vec![
+        Some(vec![Line::from("m0")]),
+        Some(vec![Line::from("m1")]),
+        Some(vec![Line::from("m2")]),
+    ];
+    let rewound = vec![m0.clone(), m2_alt];
+    cache.sync_after_reload(&prev, &rewound);
+    assert!(
+        cache.rendered_messages.is_empty(),
+        "expected full rendered_messages clear when common < indexed_messages, got len {}",
+        cache.rendered_messages.len()
+    );
+    assert!(!cache.completed_calls.contains("call_1"));
+    assert_eq!(cache.indexed_messages, 2);
+
+    // 2. Append-only reload evicts the boundary message (`common - 1`) so it re-evaluates
+    // `next_is_compact_ro` against the newly appended message, while preserving earlier renders.
+    let mut cache = TranscriptCache::default();
+    let prev = vec![m0.clone(), m1.clone(), m2.clone()];
+    cache.sync_metadata(&prev);
+    cache.rendered_messages = vec![
+        Some(vec![Line::from("m0")]),
+        Some(vec![Line::from("m1")]),
+        Some(vec![Line::from("m2")]),
+    ];
+    let appended = vec![m0.clone(), m1.clone(), m2.clone(), m3];
+    cache.sync_after_reload(&prev, &appended);
+    assert_eq!(
+        cache.rendered_messages.len(),
+        2,
+        "append-only reload must evict boundary message common-1 while keeping earlier prefix"
+    );
+    assert_eq!(cache.indexed_messages, 4);
+
+    // 3. Identical reload preserves all cached renders.
+    let mut cache = TranscriptCache::default();
+    cache.sync_metadata(&prev);
+    cache.rendered_messages = vec![
+        Some(vec![Line::from("m0")]),
+        Some(vec![Line::from("m1")]),
+        Some(vec![Line::from("m2")]),
+    ];
+    cache.sync_after_reload(&prev, &prev);
+    assert_eq!(cache.rendered_messages.len(), 3);
+}

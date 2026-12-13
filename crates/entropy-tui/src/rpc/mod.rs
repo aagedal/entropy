@@ -1428,6 +1428,16 @@ where
                             write_err(&writer, req_id, "no MCP servers connected").await;
                             continue;
                         };
+                        let matched: Vec<&str> = mcp
+                            .resources()
+                            .iter()
+                            .filter(|r| r.uri == uri)
+                            .map(|r| r.server.as_str())
+                            .collect();
+                        if let Err(err) = check_rpc_mcp_allowed(&cfg, &mcp, server.as_deref(), &matched) {
+                            write_err(&writer, req_id, err).await;
+                            continue;
+                        }
                         pending_async_ops += 1;
                         let writer = writer.clone();
                         let done_tx = internal_tx.clone();
@@ -1468,6 +1478,16 @@ where
                             write_err(&writer, req_id, "no MCP servers connected").await;
                             continue;
                         };
+                        let matched: Vec<&str> = mcp
+                            .prompts()
+                            .iter()
+                            .filter(|p| p.name == name)
+                            .map(|p| p.server.as_str())
+                            .collect();
+                        if let Err(err) = check_rpc_mcp_allowed(&cfg, &mcp, server.as_deref(), &matched) {
+                            write_err(&writer, req_id, err).await;
+                            continue;
+                        }
                         let args_obj = if arguments.is_object() { arguments } else { json!({}) };
                         pending_async_ops += 1;
                         let writer = writer.clone();
@@ -1766,6 +1786,47 @@ fn spawn_rpc_turn(
         });
     });
 
+    Ok(())
+}
+
+fn check_rpc_mcp_allowed(
+    cfg: &RpcConfig,
+    mcp: &McpManager,
+    explicit_server: Option<&str>,
+    matched_servers: &[&str],
+) -> Result<(), String> {
+    let allowed = crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox);
+    if allowed.is_empty() {
+        return Err("MCP access is disabled by the active mode or sandbox".into());
+    }
+    let target: Option<&str> =
+        if let Some(s) = explicit_server.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s)
+        } else {
+            match matched_servers {
+                [only] => Some(*only),
+                [] => {
+                    let enabled: Vec<&str> = mcp
+                        .statuses()
+                        .iter()
+                        .filter(|s| s.error.as_deref() != Some("disabled"))
+                        .map(|s| s.name.as_str())
+                        .collect();
+                    match enabled.as_slice() {
+                        [only] => Some(*only),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+    if let Some(srv) = target
+        && !allowed.contains_key(srv)
+    {
+        return Err(format!(
+            "MCP server `{srv}` is disallowed by the active mode or sandbox"
+        ));
+    }
     Ok(())
 }
 

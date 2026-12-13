@@ -2961,3 +2961,579 @@ fn long_context_inline_caps_scale_smoothly_above_128k() {
     assert_eq!(effective_tool_inline_cap("grep", 48_000), MAX_NON_READ_INLINE_CAP);
     assert_eq!(effective_tool_inline_cap("bash", 16_000), 16_000);
 }
+
+#[test]
+fn interpolate_shell_template_handles_nested_command_substitutions_and_backticks() {
+    #[cfg(not(windows))]
+    {
+        let payload = "$(id)";
+        let unquoted = super::process::interpolate_shell_template(
+            "echo \"$(basename {{path}})\"",
+            |k| (k == "path").then(|| payload.to_string()),
+        );
+        assert_eq!(unquoted, "echo \"$(basename '$(id)')\"");
+
+        let quoted = super::process::interpolate_shell_template(
+            "echo \"$(basename \"{{path}}\")\"",
+            |k| (k == "path").then(|| payload.to_string()),
+        );
+        assert_eq!(quoted, "echo \"$(basename '$(id)')\"");
+
+        let prefixed = super::process::interpolate_shell_template(
+            "echo \"$(basename \"pre-{{path}}\")\"",
+            |k| (k == "path").then(|| payload.to_string()),
+        );
+        assert_eq!(prefixed, "echo \"$(basename \"pre-\"'$(id)'\"\")\"");
+
+        let nested = super::process::interpolate_shell_template(
+            "echo \"$(printf '%s' \"$(basename \"{{path}}\")\")\"",
+            |k| (k == "path").then(|| payload.to_string()),
+        );
+        assert_eq!(nested, "echo \"$(printf '%s' \"$(basename '$(id)')\")\"");
+
+        let arith = super::process::interpolate_shell_template(
+            "echo \"$((1 + 2)) {{path}}\"",
+            |k| (k == "path").then(|| payload.to_string()),
+        );
+        assert_eq!(arith, "echo \"$((1 + 2)) \"'$(id)'\"\"");
+
+        let bt_payload = "f$(id)`id`x";
+        let backtick_in_dq = super::process::interpolate_shell_template(
+            "echo \"`basename \"{{path}}\"` {{other}}\"",
+            |k| match k {
+                "path" => Some(bt_payload.to_string()),
+                "other" => Some(payload.to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            backtick_in_dq,
+            "echo \"`basename 'f\\$(id)\\`id\\`x'` \"'$(id)'\"\""
+        );
+
+        if std::path::Path::new("/bin/bash").exists() {
+            for (cmd, expected) in [
+                (&unquoted, "$(id)"),
+                (&quoted, "$(id)"),
+                (&prefixed, "pre-$(id)"),
+                (&nested, "$(id)"),
+                (&arith, "3 $(id)"),
+                (&backtick_in_dq, "f$(id)`id`x $(id)"),
+            ] {
+                let out = std::process::Command::new("/bin/bash")
+                    .args(["-c", cmd])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "`{cmd}` failed");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert_eq!(
+                    stdout.trim_end_matches('\n'),
+                    expected,
+                    "command `{cmd}` executed injection or corrupted output"
+                );
+                assert!(!stdout.contains("uid="), "`{cmd}` executed `id`: {stdout}");
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let rendered = super::process::interpolate_shell_template(
+            "echo \"{{path}}\"",
+            |k| (k == "path").then(|| "dir/file.txt".to_string()),
+        );
+        assert_eq!(rendered, "echo \"dir/file.txt\"");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn child_has_exited_unreaped_keeps_zombie_pinned_until_reaped() {
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.args(["-c", "sleep 0.15"]);
+    let mut child = spawn_tokio_command(&mut cmd).unwrap();
+    let pid = child.id();
+    assert!(pid.is_some());
+    assert!(
+        !process::child_has_exited_unreaped(pid),
+        "running child must not report exited"
+    );
+
+    let mut seen_exited = false;
+    for _ in 0..40 {
+        if process::child_has_exited_unreaped(pid) {
+            seen_exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(seen_exited, "zombie child must be detected without reaping");
+
+    let status = child
+        .try_wait()
+        .expect("try_wait after WNOWAIT must not error")
+        .expect("child must still be unreaped after WNOWAIT probe");
+    assert!(status.success(), "expected exit 0, got {status:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_bash_orphaned_grandchild_reaps_cleanly_after_exited_shell() {
+    let (root, _) = workspace("idle-grandchild");
+    let runner = LocalShellRunner::new(root.join("app"));
+    let mgr = BackgroundProcessManager::new();
+
+    let started = std::time::Instant::now();
+    let outcome = runner
+        .run_streaming_or_background(
+            "echo direct-done; (sleep 30) &",
+            Duration::from_secs(5),
+            Duration::from_millis(120),
+            watch::channel(false).1,
+            None,
+            &mgr,
+        )
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "exited direct shell with silent grandchild should not wait for full timeout"
+    );
+    match outcome {
+        process::ForegroundOutcome::Completed(out) => {
+            assert_eq!(out.exit_summary, "exit code 0");
+            assert!(out.output.contains("direct-done"), "{}", out.output);
+        }
+        process::ForegroundOutcome::AutoBackgrounded { bg_id, .. } => {
+            panic!("exited direct shell should complete instead of auto-backgrounding as {bg_id}");
+        }
+    }
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[test]
+fn replay_policy_for_args_subagent_repairs_json_and_fails_closed() {
+    // Valid read-only sub-agent calls remain safe to replay.
+    assert_eq!(
+        replay_policy_for_args("subagent", r#"{"prompt":"inspect"}"#),
+        ReplayPolicy::Safe
+    );
+    assert_eq!(
+        replay_policy_for_args("subagent", r#"{"prompt":"inspect","mode":"read_only"}"#),
+        ReplayPolicy::Safe
+    );
+
+    // Repairable JSON carrying `apply_patch` or mutating `mode` must be classified Unsafe.
+    assert_eq!(
+        replay_policy_for_args("subagent", r#"{"apply_patch": "/tmp/a.patch",}"#),
+        ReplayPolicy::Unsafe
+    );
+    assert_eq!(
+        replay_policy_for_args("subagent", r#"{"prompt": "edit", "mode": "worktree",}"#),
+        ReplayPolicy::Unsafe
+    );
+    assert_eq!(
+        replay_policy_for_args("subagent", r#"{"prompt": "test", "mode": "verify",}"#),
+        ReplayPolicy::Unsafe
+    );
+
+    // Unparseable, truncated, empty, non-object, or mistyped arguments must fail closed.
+    for bad in [
+        "",
+        "not json at all",
+        r#"{"mode": "worktree""#,
+        r#"["read_only"]"#,
+        r#""read_only""#,
+        r#"{"mode": 123}"#,
+        r#"{"apply_patch": true}"#,
+    ] {
+        assert_eq!(
+            replay_policy_for_args("subagent", bad),
+            ReplayPolicy::Unsafe,
+            "expected fail-closed Unsafe for `{bad}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn read_full_lines_bounds_single_giant_line_to_budget() {
+    let (root, ws) = workspace("read-giant-full-line");
+    let app = root.join("app");
+    // 1-line file with ~120 KB of multibyte UTF-8 characters.
+    let giant = "🦀".repeat(30_000);
+    std::fs::write(app.join("giant_one.txt"), &giant).unwrap();
+    // 2-line file whose first line is giant.
+    std::fs::write(app.join("giant_two.txt"), format!("{giant}\nsecond line\n")).unwrap();
+
+    let out_one = ws
+        .run_streaming_for_call(
+            "c_giant_1",
+            "read",
+            &json!({"path": "giant_one.txt", "full_lines": true}).to_string(),
+            Some(2_000),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    assert!(
+        out_one.len() <= 2_500,
+        "full_lines read on giant 1-line file must stay bounded (got {} bytes)",
+        out_one.len()
+    );
+    assert!(out_one.contains("truncated at byte budget"), "{out_one}");
+    assert!(out_one.contains("bytes total)"), "{out_one}");
+    assert!(
+        !out_one.contains("use offset=2"),
+        "1-line file must not advertise out-of-bounds offset=2: {out_one}"
+    );
+
+    let out_two = ws
+        .run_streaming_for_call(
+            "c_giant_2",
+            "read",
+            &json!({"path": "giant_two.txt", "full_lines": true}).to_string(),
+            Some(2_000),
+            watch::channel(false).1,
+            None,
+        )
+        .await;
+    assert!(
+        out_two.len() <= 2_500,
+        "full_lines read on giant first line must stay bounded (got {} bytes)",
+        out_two.len()
+    );
+    assert!(
+        out_two.contains("truncated at byte budget; use offset=2"),
+        "{out_two}"
+    );
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn write_propagates_host_fs_cancellation_without_writing() {
+    use std::future::Future;
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    struct CancelTestHostFs {
+        cancel_target: PathBuf,
+        writes: Mutex<Vec<PathBuf>>,
+    }
+
+    impl HostFileSystem for CancelTestHostFs {
+        fn read_text_file(
+            &self,
+            path: &Path,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+            let is_cancel = path == self.cancel_target;
+            Box::pin(async move {
+                if is_cancel {
+                    Err("cancelled".to_string())
+                } else {
+                    Err("file not found".to_string())
+                }
+            })
+        }
+
+        fn write_text_file(
+            &self,
+            path: &Path,
+            _content: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+            let p = path.to_path_buf();
+            Box::pin(async move {
+                self.writes.lock().unwrap().push(p);
+                Ok(true)
+            })
+        }
+    }
+
+    let (root, ws) = workspace("host-fs-cancel-write");
+    let lib_path = std::fs::canonicalize(root.join("app/src/lib.rs")).unwrap();
+    let host_fs = Arc::new(CancelTestHostFs {
+        cancel_target: lib_path.clone(),
+        writes: Mutex::new(Vec::new()),
+    });
+    let ws = ws.with_host_fs(host_fs.clone());
+
+    let cancelled = run(
+        &ws,
+        "write",
+        json!({"path": "src/lib.rs", "content": "should not overwrite\n"}),
+    )
+    .await;
+    assert!(
+        cancelled.starts_with("Error:") && cancelled.contains("cancelled"),
+        "expected propagated cancellation error, got: {cancelled}"
+    );
+    assert!(
+        host_fs.writes.lock().unwrap().is_empty(),
+        "write_text_file must not be invoked after cancelled read_text_file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lib_path).unwrap(),
+        "fn one() {}\nfn two() {}\n"
+    );
+
+    // Non-cancellation host read errors (e.g. ENOENT for a brand-new file) still allow creating.
+    let created = run(
+        &ws,
+        "write",
+        json!({"path": "src/new_file.rs", "content": "pub fn ok() {}\n"}),
+    )
+    .await;
+    assert!(created.starts_with("Created src/new_file.rs"), "{created}");
+    assert_eq!(host_fs.writes.lock().unwrap().len(), 1);
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_checkpoint_preserves_staged_untracked_rm_cached_and_unborn_head() {
+    let git_ok = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // Part A: normal repo with commits — test `git add <pre-existing untracked>`,
+    // `git add <modified pre-existing untracked>`, `git rm --cached <tracked>`, and new staged file.
+    let (root, _) = workspace("bash-ckpt-git-edge");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("tracked.txt"), "v1\n").unwrap();
+    std::fs::write(repo.join("tracked_edited.txt"), "orig\n").unwrap();
+    git_ok(&repo, &["init"]);
+    git_ok(&repo, &["config", "user.email", "test@example.com"]);
+    git_ok(&repo, &["config", "user.name", "Test"]);
+    git_ok(&repo, &["add", "."]);
+    git_ok(&repo, &["commit", "-m", "init"]);
+
+    std::fs::write(repo.join("draft.txt"), "keep-draft\n").unwrap();
+    std::fs::write(repo.join("draft_mod.txt"), "before-mod\n").unwrap();
+
+    let ckpt = Arc::new(crate::checkpoint::CheckpointRecorder::new(0, "git-edge"));
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&repo));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: repo.clone(), writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_checkpoint(Arc::clone(&ckpt));
+
+    let res = run(
+        &ws,
+        "bash",
+        json!({
+            "command": "git add draft.txt && printf 'after-mod\\n' > draft_mod.txt && git add draft_mod.txt && git rm --cached tracked.txt && git rm --cached tracked_edited.txt && printf 'changed\\n' > tracked_edited.txt && printf 'brand-new\\n' > brand_new.txt && git add brand_new.txt"
+        }),
+    )
+    .await;
+    assert!(res.contains("exit code 0"), "{res}");
+
+    let turn_ckpt = ckpt.finish().expect("checkpoint must record bash mutations");
+    turn_ckpt.restore().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(repo.join("draft.txt")).unwrap(),
+        "keep-draft\n",
+        "staging a pre-existing untracked file must never delete it on undo"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("draft_mod.txt")).unwrap(),
+        "before-mod\n",
+        "staging a modified pre-existing untracked file must restore pre-bash contents"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
+        "v1\n",
+        "`git rm --cached` on a tracked file must never delete it on undo"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("tracked_edited.txt")).unwrap(),
+        "orig\n",
+        "`git rm --cached` + edit must restore HEAD contents on undo"
+    );
+    assert!(
+        !repo.join("brand_new.txt").exists(),
+        "brand-new file created & staged by bash should be removed on undo"
+    );
+
+    // Part B: unborn-HEAD repo (no commits yet) — `git add <pre-existing untracked>` must not delete.
+    let unborn = root.join("unborn");
+    std::fs::create_dir_all(&unborn).unwrap();
+    git_ok(&unborn, &["init"]);
+    std::fs::write(unborn.join("unborn_draft.txt"), "precious\n").unwrap();
+
+    let unborn_ckpt = Arc::new(crate::checkpoint::CheckpointRecorder::new(0, "unborn"));
+    let unborn_runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&unborn));
+    let unborn_ws = Workspace::new(
+        &[WorkspaceFolder { path: unborn.clone(), writable: true }],
+        Some(unborn_runner),
+        true,
+    )
+    .unwrap()
+    .with_checkpoint(Arc::clone(&unborn_ckpt));
+
+    let res_unborn = run(&unborn_ws, "bash", json!({"command": "git add unborn_draft.txt"})).await;
+    assert!(res_unborn.contains("exit code 0"), "{res_unborn}");
+    if let Some(turn_ckpt) = unborn_ckpt.finish() {
+        turn_ckpt.restore().unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(unborn.join("unborn_draft.txt")).unwrap(),
+        "precious\n",
+        "unborn-HEAD repo must never delete pre-existing file on undo"
+    );
+
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_checkpoint_records_changes_on_timeout_cancel_and_explicit_background() {
+    let init_repo = |dir: &std::path::Path| {
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    };
+
+    // 1. Timeout after mutating a tracked file must still record the checkpoint.
+    let (root1, _) = workspace("bash-ckpt-timeout");
+    let app1 = root1.join("app");
+    init_repo(&app1);
+    let ckpt1 = Arc::new(crate::checkpoint::CheckpointRecorder::new(0, "timeout"));
+    let ws1 = Workspace::new(
+        &[WorkspaceFolder { path: app1.clone(), writable: true }],
+        Some(Arc::new(LocalShellRunner::new(&app1))),
+        true,
+    )
+    .unwrap()
+    .with_checkpoint(Arc::clone(&ckpt1));
+
+    let out1 = run(
+        &ws1,
+        "bash",
+        json!({"command": "printf 'timed-out\\n' > src/lib.rs && sleep 5", "timeout": 1}),
+    )
+    .await;
+    assert!(out1.starts_with("Error:"), "expected timeout error, got: {out1}");
+    assert_eq!(std::fs::read_to_string(app1.join("src/lib.rs")).unwrap(), "timed-out\n");
+    ckpt1
+        .finish()
+        .expect("timed-out bash mutation must be checkpointed")
+        .restore()
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(app1.join("src/lib.rs"))
+            .unwrap()
+            .contains("fn one() {}")
+    );
+    std::fs::remove_dir_all(root1).ok();
+
+    // 2. Cancellation after mutating a tracked file must still record the checkpoint
+    //    (also exercises the `run_streaming_or_background` error path).
+    let (root2, _) = workspace("bash-ckpt-cancel");
+    let app2 = root2.join("app");
+    init_repo(&app2);
+    let ckpt2 = Arc::new(crate::checkpoint::CheckpointRecorder::new(0, "cancel"));
+    let ws2 = Workspace::new(
+        &[WorkspaceFolder { path: app2.clone(), writable: true }],
+        Some(Arc::new(LocalShellRunner::new(&app2))),
+        true,
+    )
+    .unwrap()
+    .with_checkpoint(Arc::clone(&ckpt2))
+    .with_idle_background_timeout(Some(Duration::from_secs(2)));
+
+    let (tx, rx) = watch::channel(false);
+    let lib_watch = app2.join("src/lib.rs");
+    tokio::spawn(async move {
+        for _ in 0..150 {
+            if std::fs::read_to_string(&lib_watch).is_ok_and(|s| s == "cancelled\n") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = tx.send(true);
+    });
+    let out2 = ws2
+        .run(
+            "bash",
+            &json!({"command": "printf 'cancelled\\n' > src/lib.rs && sleep 5"}).to_string(),
+            rx,
+        )
+        .await;
+    assert!(out2.starts_with("Error:"), "expected cancel error, got: {out2}");
+    assert_eq!(std::fs::read_to_string(app2.join("src/lib.rs")).unwrap(), "cancelled\n");
+    ckpt2
+        .finish()
+        .expect("cancelled bash mutation must be checkpointed")
+        .restore()
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(app2.join("src/lib.rs"))
+            .unwrap()
+            .contains("fn one() {}")
+    );
+    std::fs::remove_dir_all(root2).ok();
+
+    // 3. Explicit `bash(background: true)` must capture and flush git checkpoint on wait.
+    let (root3, _) = workspace("bash-ckpt-explicit-bg");
+    let app3 = root3.join("app");
+    init_repo(&app3);
+    let ckpt3 = Arc::new(crate::checkpoint::CheckpointRecorder::new(0, "explicit-bg"));
+    let ws3 = Workspace::new(
+        &[WorkspaceFolder { path: app3.clone(), writable: true }],
+        Some(Arc::new(LocalShellRunner::new(&app3))),
+        true,
+    )
+    .unwrap()
+    .with_checkpoint(Arc::clone(&ckpt3));
+
+    let started = run(
+        &ws3,
+        "bash",
+        json!({
+            "command": "sleep 0.15 && printf 'explicit-bg\\n' > src/lib.rs",
+            "background": true
+        }),
+    )
+    .await;
+    assert!(started.contains("bg_1"), "{started}");
+    let waited = run(&ws3, "bash", json!({"bg": "wait:bg_1"})).await;
+    assert!(waited.contains("exit code 0"), "{waited}");
+    assert_eq!(std::fs::read_to_string(app3.join("src/lib.rs")).unwrap(), "explicit-bg\n");
+    ckpt3
+        .finish()
+        .expect("explicit background bash mutation must be checkpointed")
+        .restore()
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(app3.join("src/lib.rs"))
+            .unwrap()
+            .contains("fn one() {}")
+    );
+    std::fs::remove_dir_all(root3).ok();
+}

@@ -909,6 +909,49 @@ pub(crate) fn build_turn_config_with_host(
 
 static KBD_ENHANCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Best-effort terminal mode teardown used by `TerminalGuard::restore_raw` (and panic hook).
+/// Always emits `EndSynchronizedUpdate` first so a mid-frame panic never leaves the terminal
+/// buffering output indefinitely, and attempts every restore step without short-circuiting.
+fn restore_terminal_with<W, F>(
+    out: &mut W,
+    pop_kbd: bool,
+    inline_mode: bool,
+    entered_alt: bool,
+    enabled_paste: bool,
+    disable_raw: F,
+) -> io::Result<()>
+where
+    W: io::Write,
+    F: FnOnce() -> io::Result<()>,
+{
+    let _ = execute!(out, EndSynchronizedUpdate);
+    if pop_kbd {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    let raw_res = disable_raw();
+    let exec_res = if inline_mode {
+        if enabled_paste {
+            execute!(out, DisableBracketedPaste)
+        } else {
+            Ok(())
+        }
+    } else if entered_alt {
+        execute!(
+            out,
+            LeaveAlternateScreen,
+            DisableMouseCapture,
+            DisableBracketedPaste
+        )
+    } else {
+        Ok(())
+    };
+    let cursor_res = execute!(out, crossterm::cursor::Show);
+    raw_res?;
+    exec_res?;
+    cursor_res?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_tui(
     workspace_root: PathBuf,
@@ -942,23 +985,15 @@ async fn run_tui(
     impl TerminalGuard {
         fn restore_raw(inline_mode: bool, entered_alt: bool, enabled_paste: bool) {
             let mut out = io::stdout();
-            if KBD_ENHANCED.swap(false, Ordering::SeqCst) {
-                let _ = execute!(out, PopKeyboardEnhancementFlags);
-            }
-            let _ = disable_raw_mode();
-            if inline_mode {
-                if enabled_paste {
-                    let _ = execute!(out, DisableBracketedPaste);
-                }
-            } else if entered_alt {
-                let _ = execute!(
-                    out,
-                    LeaveAlternateScreen,
-                    DisableMouseCapture,
-                    DisableBracketedPaste
-                );
-            }
-            let _ = execute!(out, crossterm::cursor::Show);
+            let pop_kbd = KBD_ENHANCED.swap(false, Ordering::SeqCst);
+            let _ = restore_terminal_with(
+                &mut out,
+                pop_kbd,
+                inline_mode,
+                entered_alt,
+                enabled_paste,
+                disable_raw_mode,
+            );
         }
     }
     impl Drop for TerminalGuard {
@@ -1069,6 +1104,7 @@ async fn run_tui(
 
     // Best-effort restore every terminal mode without short-circuiting so a failure in
     // `disable_raw_mode()` never skips leaving the alternate screen or showing the cursor.
+    let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
     if KBD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
     }
@@ -1348,35 +1384,7 @@ async fn tui_event_loop(
                         _ => {}
                     },
                     Event::Paste(pasted) => {
-                        if state.overlay.is_some() {
-                            if handle_overlay_paste(&mut state, &pasted, &tx) {
-                                dirty = true;
-                                urgent_draw = true;
-                            }
-                        } else if let Some(search) = state.transcript_search.as_mut() {
-                            let clean = crate::ui::format::sanitize_terminal_text(&pasted);
-                            let single = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-                            if !single.is_empty() {
-                                search.query.push_str(&single);
-                                search.current = 0;
-                                search.pending_jump.set(true);
-                                state.auto_follow = false;
-                                dirty = true;
-                                urgent_draw = true;
-                            }
-                        } else if let Some(draft) = state.approval_feedback.as_mut() {
-                            let clean = crate::ui::format::sanitize_terminal_text(&pasted);
-                            let single = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-                            if !single.is_empty() {
-                                draft.push_str(&single);
-                                dirty = true;
-                                urgent_draw = true;
-                            }
-                        } else if state.pending_approval.is_none() {
-                            if !try_attach_dropped_image(&mut state, &pasted) {
-                                state.composer.insert_paste(&pasted);
-                                state.on_composer_edited();
-                            }
+                        if handle_paste_event(&mut state, &pasted, &tx) {
                             dirty = true;
                             urgent_draw = true;
                         }
@@ -1715,6 +1723,180 @@ fn enter_raw_scrollback_view(
     Ok(())
 }
 
+/// Routes bracketed paste events with the same precedence as `handle_key_event`:
+/// modal overlay -> pending approval (inline feedback or ignored) -> transcript search -> composer.
+/// Returns `true` when state changed and a redraw is needed.
+pub(crate) fn handle_paste_event(
+    state: &mut AppState,
+    pasted: &str,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) -> bool {
+    if state.overlay.is_some() {
+        handle_overlay_paste(state, pasted, tx)
+    } else if state.pending_approval.is_some() {
+        if let Some(draft) = state.approval_feedback.as_mut() {
+            let clean = crate::ui::format::sanitize_terminal_text(pasted);
+            let single = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !single.is_empty() {
+                draft.push_str(&single);
+                return true;
+            }
+        }
+        false
+    } else if let Some(search) = state.transcript_search.as_mut() {
+        let clean = crate::ui::format::sanitize_terminal_text(pasted);
+        let single = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !single.is_empty() {
+            search.query.push_str(&single);
+            search.current = 0;
+            search.pending_jump.set(true);
+            state.auto_follow = false;
+            return true;
+        }
+        false
+    } else {
+        if !try_attach_dropped_image(state, pasted) {
+            state.composer.insert_paste(pasted);
+            state.on_composer_edited();
+        }
+        true
+    }
+}
+
+/// Terminal suspend/restore primitive operations used around external subprocesses (e.g. `$EDITOR`).
+trait TerminalSuspendOps {
+    fn pop_kbd(&mut self);
+    fn disable_raw(&mut self) -> io::Result<()>;
+    fn suspend_modes(&mut self, inline_mode: bool) -> io::Result<()>;
+    fn enable_raw(&mut self) -> io::Result<()>;
+    fn enter_alt(&mut self) -> io::Result<()>;
+    fn enable_mouse(&mut self) -> io::Result<()>;
+    fn enable_paste(&mut self) -> io::Result<()>;
+    fn push_kbd(&mut self) -> io::Result<()>;
+    fn clear_terminal(&mut self) -> io::Result<()>;
+}
+
+struct CrosstermSuspendOps<'a>(&'a mut Terminal<CrosstermBackend<io::Stdout>>);
+
+impl TerminalSuspendOps for CrosstermSuspendOps<'_> {
+    fn pop_kbd(&mut self) {
+        let _ = execute!(self.0.backend_mut(), PopKeyboardEnhancementFlags);
+    }
+
+    fn disable_raw(&mut self) -> io::Result<()> {
+        disable_raw_mode()
+    }
+
+    fn suspend_modes(&mut self, inline_mode: bool) -> io::Result<()> {
+        if inline_mode {
+            execute!(self.0.backend_mut(), DisableBracketedPaste)?;
+        } else {
+            execute!(
+                self.0.backend_mut(),
+                LeaveAlternateScreen,
+                DisableMouseCapture,
+                DisableBracketedPaste
+            )?;
+        }
+        self.0.show_cursor()
+    }
+
+    fn enable_raw(&mut self) -> io::Result<()> {
+        enable_raw_mode()
+    }
+
+    fn enter_alt(&mut self) -> io::Result<()> {
+        execute!(self.0.backend_mut(), EnterAlternateScreen)
+    }
+
+    fn enable_mouse(&mut self) -> io::Result<()> {
+        execute!(self.0.backend_mut(), EnableMouseCapture)
+    }
+
+    fn enable_paste(&mut self) -> io::Result<()> {
+        execute!(self.0.backend_mut(), EnableBracketedPaste)
+    }
+
+    fn push_kbd(&mut self) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        execute!(
+            self.0.backend_mut(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        KBD_ENHANCED.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn clear_terminal(&mut self) -> io::Result<()> {
+        self.0.clear()
+    }
+}
+
+/// Best-effort restoration of all TUI terminal modes after suspending for an external process.
+/// Attempts every step without short-circuiting on `?` and returns the first error encountered
+/// only after every restoration step has been attempted.
+fn restore_after_suspend<O: TerminalSuspendOps>(
+    ops: &mut O,
+    inline_mode: bool,
+    had_kbd: bool,
+) -> io::Result<()> {
+    let mut first_err: Option<io::Error> = None;
+    let mut record = |res: io::Result<()>| {
+        if let Err(err) = res
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    };
+    record(ops.enable_raw());
+    if inline_mode {
+        record(ops.enable_paste());
+    } else {
+        record(ops.enter_alt());
+        record(ops.enable_mouse());
+        record(ops.enable_paste());
+    }
+    if had_kbd {
+        let _ = ops.push_kbd();
+    }
+    record(ops.clear_terminal());
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Suspends the terminal, invokes `run_cmd`, and always performs best-effort terminal restoration.
+/// If suspend fails partway after `disable_raw()` succeeded, restores terminal modes before
+/// propagating the suspend error.
+fn run_with_terminal_suspend<O, F, T>(
+    ops: &mut O,
+    inline_mode: bool,
+    had_kbd: bool,
+    run_cmd: F,
+) -> anyhow::Result<T>
+where
+    O: TerminalSuspendOps,
+    F: FnOnce() -> T,
+{
+    if had_kbd {
+        ops.pop_kbd();
+    }
+    if let Err(err) = ops.disable_raw() {
+        if had_kbd {
+            let _ = ops.push_kbd();
+        }
+        return Err(err.into());
+    }
+    if let Err(suspend_err) = ops.suspend_modes(inline_mode) {
+        let _ = restore_after_suspend(ops, inline_mode, had_kbd);
+        return Err(suspend_err.into());
+    }
+    let output = run_cmd();
+    restore_after_suspend(ops, inline_mode, had_kbd)?;
+    Ok(output)
+}
+
 /// Resolves `$VISUAL` / `$EDITOR`, suspends the TUI, runs the editor on `path`, and restores the TUI.
 fn run_external_editor_on_path(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -1735,52 +1917,17 @@ fn run_external_editor_on_path(
 
     use std::sync::atomic::Ordering;
     let had_kbd = KBD_ENHANCED.swap(false, Ordering::SeqCst);
-    if had_kbd {
-        let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
-    }
-    disable_raw_mode()?;
-    if inline_mode {
-        execute!(terminal.backend_mut(), DisableBracketedPaste)?;
-    } else {
-        execute!(
-            terminal.backend_mut(),
-            LeaveAlternateScreen,
-            DisableMouseCapture,
-            DisableBracketedPaste
-        )?;
-    }
-    terminal.show_cursor()?;
-
-    let mut parts = editor.split_whitespace();
-    let program = parts.next().unwrap_or("vi");
-    let mut cmd = std::process::Command::new(program);
-    for arg in parts {
-        cmd.arg(arg);
-    }
-    cmd.arg(path);
-    let status = cmd.status();
-
-    enable_raw_mode()?;
-    if inline_mode {
-        execute!(terminal.backend_mut(), EnableBracketedPaste)?;
-    } else {
-        execute!(
-            terminal.backend_mut(),
-            EnterAlternateScreen,
-            EnableMouseCapture,
-            EnableBracketedPaste
-        )?;
-    }
-    if had_kbd
-        && execute!(
-            terminal.backend_mut(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        )
-        .is_ok()
-    {
-        KBD_ENHANCED.store(true, Ordering::SeqCst);
-    }
-    terminal.clear()?;
+    let mut ops = CrosstermSuspendOps(terminal);
+    let status = run_with_terminal_suspend(&mut ops, inline_mode, had_kbd, || {
+        let mut parts = editor.split_whitespace();
+        let program = parts.next().unwrap_or("vi");
+        let mut cmd = std::process::Command::new(program);
+        for arg in parts {
+            cmd.arg(arg);
+        }
+        cmd.arg(path);
+        cmd.status()
+    })?;
 
     Ok((editor, status))
 }
@@ -2482,6 +2629,7 @@ fn launch_turn_task(
     state.streaming_content.clear();
     state.streaming_reasoning.clear();
     state.live_tool_outputs.clear();
+    state.live_tool_output_gen = state.live_tool_output_gen.wrapping_add(1);
     state.scroll_to_bottom();
 
     let sessions = state.sessions.clone();

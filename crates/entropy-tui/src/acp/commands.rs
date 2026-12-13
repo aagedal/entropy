@@ -222,6 +222,10 @@ pub(super) async fn try_handle_acp_slash_command(
                 Ok((report, undo)) => {
                     let mut checkpoints = cfg.store.load_checkpoints(&sess.project_id, &sess.chat.id);
                     checkpoints.push(undo);
+                    if checkpoints.len() > crate::state::MAX_PERSISTED_CHECKPOINTS {
+                        let excess = checkpoints.len() - crate::state::MAX_PERSISTED_CHECKPOINTS;
+                        checkpoints.drain(..excess);
+                    }
                     let _ = cfg
                         .store
                         .save_checkpoints(&sess.project_id, &sess.chat.id, &checkpoints);

@@ -980,12 +980,26 @@ def prepare(dst_dir: Path) -> Path:
     return workspace
 
 
+EXPECTED_HIDDEN_TESTS: tuple[str, ...] = (
+    "test_01_upgrade_v2_shim_and_strict_validation",
+    "test_02_error_taxonomy_complete",
+    "test_03_all_64_services_migrated_and_dispatch_cleanly",
+    "test_04_canary_regressions_fixed_directly_in_service_handlers",
+    "test_05_migrated_services_emit_v3_error_codes_and_correlation_id",
+    "test_06_router_auto_upgrades_v2_and_handles_missing_service",
+)
+
+
 def verify(workspace: Path, _target_dir: Path) -> tuple[bool, str]:
     hidden_path = workspace / "tests" / "test_hidden_l2.py"
+    hidden_path.parent.mkdir(parents=True, exist_ok=True)
     hidden_path.write_text(HIDDEN_TEST, encoding="utf-8")
+    test_targets = ["tests/test_hidden_l2.py"]
+    if (workspace / "tests" / "test_smoke.py").is_file():
+        test_targets.insert(0, "tests/test_smoke.py")
     try:
         res = subprocess.run(
-            [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
+            [sys.executable, "-m", "unittest", "-v", *test_targets],
             cwd=str(workspace),
             capture_output=True,
             text=True,
@@ -993,7 +1007,20 @@ def verify(workspace: Path, _target_dir: Path) -> tuple[bool, str]:
         )
     except subprocess.TimeoutExpired:
         return False, "unittest verification timed out"
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}"
     if res.returncode != 0:
         tail = (res.stderr or res.stdout).strip().splitlines()[-6:]
         return False, "L2 hidden tests failed: " + " | ".join(tail[-2:])
+    if "Ran 0 tests" in combined or not any(
+        line.strip() == "OK" for line in combined.splitlines()
+    ):
+        return False, "L2 hidden tests did not execute cleanly (missing OK / Ran 0 tests)"
+    lines = combined.splitlines()
+    missing = [
+        name
+        for name in EXPECTED_HIDDEN_TESTS
+        if not any(name in line and line.rstrip().endswith("... ok") for line in lines)
+    ]
+    if missing:
+        return False, f"L2 hidden tests did not all execute and pass: missing {', '.join(missing)}"
     return True, "pass (L2 1M monorepo migration: all visible + 6 hidden tests)"

@@ -386,7 +386,6 @@ pub(crate) fn validate_skill_base_dir(base_dir: &Path, scope: SkillScope) -> any
                 && !prefix.as_os_str().is_empty()
             {
                 anchor = Some(prefix.clone());
-                break;
             }
             prefix.push(comp);
         }
@@ -877,5 +876,53 @@ mod tests {
         assert_eq!(skill.name, "top-skill");
         assert_eq!(skill.description, "First line second line");
         assert_eq!(skill.instructions, "Body instructions.");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_skill_base_dir_anchors_to_last_project_dir_component() {
+        let base = std::env::temp_dir().join(format!("entropy-skills-last-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_parent = base.join("real-agents");
+        let proj = real_parent.join("my-repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Legitimate user symlinked ancestor named `.agents` above the actual project root.
+        std::os::unix::fs::symlink(&real_parent, base.join(".agents")).unwrap();
+
+        let nested_skills_dir = base.join(".agents/my-repo/.entropy/skills");
+        let anchor = validate_skill_base_dir(&nested_skills_dir, SkillScope::Project)
+            .expect("should anchor to inner project root instead of outer `.agents` symlink");
+        assert_eq!(anchor, Some(std::fs::canonicalize(&proj).unwrap()));
+
+        // Saving a project skill succeeds when the project's own `.entropy` is safe.
+        let saved = save_skill_in(
+            &nested_skills_dir,
+            SkillScope::Project,
+            "nested-skill",
+            "Nested",
+            "Do nested work",
+        )
+        .expect("save should succeed under symlinked outer `.agents` ancestor");
+        assert!(saved.path.is_file());
+
+        // A symlinked `.entropy` inside the actual project root must still be rejected.
+        let proj2 = real_parent.join("evil-repo");
+        std::fs::create_dir_all(&proj2).unwrap();
+        std::os::unix::fs::symlink(&outside, proj2.join(".entropy")).unwrap();
+        let err = save_skill_in(
+            &base.join(".agents/evil-repo/.entropy/skills"),
+            SkillScope::Project,
+            "escape",
+            "Escape",
+            "Should fail",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!outside.join("skills").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

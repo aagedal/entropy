@@ -3,6 +3,7 @@ use crossterm::event::KeyEvent;
 use entropy::HarnessEvent;
 use crate::headless::*;
 use crate::input::*;
+use crate::state::{Overlay, PendingApproval};
 use std::sync::Mutex;
 
 struct SharedBuf(Arc<Mutex<Vec<u8>>>);
@@ -807,4 +808,336 @@ fn inline_approval_feedback_two_step_session_delete_grapheme_composer_and_backsl
     assert!(state.overlay.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dismissing_diff_overlay_clears_diff_cache() {
+    let dir = std::env::temp_dir().join(format!("entropy-tui-diff-dismiss-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let store = entropy::ChatStore::at(dir.join("chats"));
+    let mut chat = entropy::Chat::new("pdiffdismiss");
+    store.save(&mut chat).unwrap();
+    let conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        entropy::ApprovalPolicy::Commands,
+        state::WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat,
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    let seed_diff_cache = |state: &mut AppState, return_to: Option<Box<Overlay>>| {
+        state.open_diff_overlay("git diff".into(), vec!["+hello".into()], false, return_to);
+        let id = match state.overlay {
+            Some(Overlay::Diff { id, .. }) => id,
+            _ => panic!("expected Overlay::Diff"),
+        };
+        let mut cache = state.diff_cache.borrow_mut();
+        cache.overlay_id = id;
+        cache.width = 80;
+        cache.theme_gen = 1;
+        cache.rendered = vec![ratatui::text::Line::from("+hello")];
+    };
+
+    // 1. Esc without return_to clears diff_cache.
+    seed_diff_cache(&mut state, None);
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+    assert!(state.diff_cache.borrow().rendered.is_empty());
+    assert_eq!(state.diff_cache.borrow().overlay_id, 0);
+
+    // 2. Esc with return_to restores parent overlay AND clears diff_cache.
+    seed_diff_cache(&mut state, Some(Box::new(Overlay::Help)));
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Help)));
+    assert!(state.diff_cache.borrow().rendered.is_empty());
+    assert_eq!(state.diff_cache.borrow().overlay_id, 0);
+
+    // 3. `q` clears diff_cache.
+    seed_diff_cache(&mut state, None);
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+    assert!(state.diff_cache.borrow().rendered.is_empty());
+    assert_eq!(state.diff_cache.borrow().overlay_id, 0);
+
+    // 4. Ctrl+C clears diff_cache.
+    seed_diff_cache(&mut state, None);
+    input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+    assert!(state.overlay.is_none());
+    assert!(state.diff_cache.borrow().rendered.is_empty());
+    assert_eq!(state.diff_cache.borrow().overlay_id, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paste_event_precedence_matches_key_event_priority() {
+    let dir = std::env::temp_dir().join(format!("entropy-tui-paste-prec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let store = entropy::ChatStore::at(dir.join("chats"));
+    let mut chat = entropy::Chat::new("pdiffdismiss");
+    store.save(&mut chat).unwrap();
+    let conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        entropy::ApprovalPolicy::Commands,
+        state::WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat.clone(),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // Seed both a pending approval AND an active transcript search.
+    state.pending_approval = Some(PendingApproval {
+        chat: chat.id.clone(),
+        call: "c1".into(),
+        name: "bash".into(),
+        arguments: r#"{"command":"rm foo"}"#.into(),
+        diff_preview: Vec::new(),
+    });
+    state.open_transcript_search();
+    state.transcript_search.as_mut().unwrap().query = "orig".into();
+
+    // 1. Pending approval WITHOUT feedback draft ignores paste (never leaks into transcript_search or composer).
+    assert!(!handle_paste_event(&mut state, "should_be_ignored", &tx));
+    assert_eq!(state.transcript_search.as_ref().unwrap().query, "orig");
+    assert!(state.composer.text.is_empty());
+
+    // 2. Pending approval WITH feedback draft captures paste ahead of transcript_search.
+    state.start_approval_feedback();
+    assert!(handle_paste_event(&mut state, "deny  reason\x1b[31m!", &tx));
+    assert_eq!(state.approval_feedback.as_deref(), Some("deny reason!"));
+    assert_eq!(state.transcript_search.as_ref().unwrap().query, "orig");
+
+    // 3. Overlay takes highest priority over pending_approval and transcript_search.
+    state.overlay = Some(Overlay::HistorySearch {
+        query: String::new(),
+        selected: 0,
+    });
+    assert!(handle_paste_event(&mut state, "hist_q", &tx));
+    assert_eq!(state.approval_feedback.as_deref(), Some("deny reason!"));
+    assert_eq!(state.transcript_search.as_ref().unwrap().query, "orig");
+    match &state.overlay {
+        Some(Overlay::HistorySearch { query, .. }) => assert_eq!(query, "hist_q"),
+        other => panic!("expected Overlay::HistorySearch, got {other:?}"),
+    }
+    state.overlay = None;
+
+    // 4. Once pending_approval clears, transcript_search receives paste ahead of composer.
+    state.pending_approval = None;
+    state.approval_feedback = None;
+    assert!(handle_paste_event(&mut state, " extra", &tx));
+    assert_eq!(state.transcript_search.as_ref().unwrap().query, "origextra");
+    assert!(state.composer.text.is_empty());
+
+    // 5. Once transcript_search closes, composer receives paste.
+    state.close_transcript_search();
+    assert!(handle_paste_event(&mut state, "hello composer", &tx));
+    assert_eq!(state.composer.text, "hello composer");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn terminal_restore_emits_end_synchronized_update_first_and_does_not_short_circuit() {
+    let mut buf = Vec::new();
+    let res = restore_terminal_with(&mut buf, true, false, true, true, || {
+        Err(io::Error::other("raw mode failure"))
+    });
+    assert!(res.is_err(), "expected disable_raw error to be propagated");
+
+    let mut expected_end_sync = Vec::new();
+    execute!(&mut expected_end_sync, EndSynchronizedUpdate).unwrap();
+    assert!(!expected_end_sync.is_empty());
+
+    // `EndSynchronizedUpdate` must be emitted first.
+    assert!(
+        buf.starts_with(&expected_end_sync),
+        "expected EndSynchronizedUpdate at start of restore sequence, got: {:?}",
+        String::from_utf8_lossy(&buf)
+    );
+
+    // Even though `disable_raw` failed, all subsequent restore escape sequences must still be
+    // emitted. On headless Windows runners without VT console support, `crossterm::execute!`
+    // routes several commands through legacy WinAPI (or returns `Unsupported` for
+    // `PopKeyboardEnhancementFlags`) instead of writing ANSI bytes to `Vec<u8>`.
+    let contains = |haystack: &[u8], needle: &[u8]| {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    };
+
+    let mut expected_pop_kbd = Vec::new();
+    let pop_kbd_ok = execute!(&mut expected_pop_kbd, PopKeyboardEnhancementFlags).is_ok();
+    #[cfg(unix)]
+    assert!(pop_kbd_ok && !expected_pop_kbd.is_empty());
+    if pop_kbd_ok && !expected_pop_kbd.is_empty() {
+        assert!(
+            contains(&buf, &expected_pop_kbd),
+            "missing PopKeyboardEnhancementFlags"
+        );
+    }
+
+    let mut expected_leave_alt = Vec::new();
+    let leave_alt_ok = execute!(
+        &mut expected_leave_alt,
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    )
+    .is_ok();
+    #[cfg(unix)]
+    assert!(leave_alt_ok && !expected_leave_alt.is_empty());
+    if leave_alt_ok && !expected_leave_alt.is_empty() {
+        assert!(
+            contains(&buf, &expected_leave_alt),
+            "missing LeaveAlternateScreen/DisableMouseCapture/DisableBracketedPaste"
+        );
+    }
+
+    let mut expected_show = Vec::new();
+    let show_ok = execute!(&mut expected_show, crossterm::cursor::Show).is_ok();
+    #[cfg(unix)]
+    assert!(show_ok && !expected_show.is_empty());
+    if show_ok && !expected_show.is_empty() {
+        assert!(contains(&buf, &expected_show), "missing cursor::Show");
+    }
+}
+
+#[test]
+fn terminal_suspend_recovers_on_partial_suspend_and_restore_failures() {
+    #[derive(Default)]
+    struct MockSuspendOps {
+        log: Vec<&'static str>,
+        fail_suspend_modes: bool,
+        fail_enable_raw: bool,
+        fail_enable_mouse: bool,
+    }
+
+    impl TerminalSuspendOps for MockSuspendOps {
+        fn pop_kbd(&mut self) {
+            self.log.push("pop_kbd");
+        }
+        fn disable_raw(&mut self) -> io::Result<()> {
+            self.log.push("disable_raw");
+            Ok(())
+        }
+        fn suspend_modes(&mut self, _inline_mode: bool) -> io::Result<()> {
+            self.log.push("suspend_modes");
+            if self.fail_suspend_modes {
+                return Err(io::Error::other("suspend failed"));
+            }
+            Ok(())
+        }
+        fn enable_raw(&mut self) -> io::Result<()> {
+            self.log.push("enable_raw");
+            if self.fail_enable_raw {
+                return Err(io::Error::other("enable_raw failed"));
+            }
+            Ok(())
+        }
+        fn enter_alt(&mut self) -> io::Result<()> {
+            self.log.push("enter_alt");
+            Ok(())
+        }
+        fn enable_mouse(&mut self) -> io::Result<()> {
+            self.log.push("enable_mouse");
+            if self.fail_enable_mouse {
+                return Err(io::Error::other("enable_mouse failed"));
+            }
+            Ok(())
+        }
+        fn enable_paste(&mut self) -> io::Result<()> {
+            self.log.push("enable_paste");
+            Ok(())
+        }
+        fn push_kbd(&mut self) -> io::Result<()> {
+            self.log.push("push_kbd");
+            Ok(())
+        }
+        fn clear_terminal(&mut self) -> io::Result<()> {
+            self.log.push("clear_terminal");
+            Ok(())
+        }
+    }
+
+    // 1. Post-editor restoration attempts every step without short-circuiting on earlier failures.
+    let mut ops = MockSuspendOps {
+        fail_enable_raw: true,
+        fail_enable_mouse: true,
+        ..Default::default()
+    };
+    let mut ran_editor = false;
+    let err = run_with_terminal_suspend(&mut ops, false, true, || {
+        ran_editor = true;
+    })
+    .unwrap_err();
+    assert!(ran_editor);
+    assert!(err.to_string().contains("enable_raw failed"), "{err}");
+    assert_eq!(
+        ops.log,
+        vec![
+            "pop_kbd",
+            "disable_raw",
+            "suspend_modes",
+            "enable_raw",
+            "enter_alt",
+            "enable_mouse",
+            "enable_paste",
+            "push_kbd",
+            "clear_terminal",
+        ]
+    );
+
+    // 2. Partial suspend failure after `disable_raw` succeeded runs best-effort restore and skips editor.
+    let mut ops = MockSuspendOps {
+        fail_suspend_modes: true,
+        ..Default::default()
+    };
+    let mut ran_editor = false;
+    let err = run_with_terminal_suspend(&mut ops, false, true, || {
+        ran_editor = true;
+    })
+    .unwrap_err();
+    assert!(!ran_editor, "editor must not run when suspend fails");
+    assert!(err.to_string().contains("suspend failed"), "{err}");
+    assert_eq!(
+        ops.log,
+        vec![
+            "pop_kbd",
+            "disable_raw",
+            "suspend_modes",
+            "enable_raw",
+            "enter_alt",
+            "enable_mouse",
+            "enable_paste",
+            "push_kbd",
+            "clear_terminal",
+        ]
+    );
+
+    // 3. Inline mode restoration attempts enable_raw, enable_paste, push_kbd, clear_terminal without alt/mouse.
+    let mut ops = MockSuspendOps {
+        fail_enable_raw: true,
+        ..Default::default()
+    };
+    let err = run_with_terminal_suspend(&mut ops, true, true, || {}).unwrap_err();
+    assert!(err.to_string().contains("enable_raw failed"), "{err}");
+    assert_eq!(
+        ops.log,
+        vec![
+            "pop_kbd",
+            "disable_raw",
+            "suspend_modes",
+            "enable_raw",
+            "enable_paste",
+            "push_kbd",
+            "clear_terminal",
+        ]
+    );
 }

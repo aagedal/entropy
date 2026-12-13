@@ -201,10 +201,61 @@ struct LspShared {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStatFingerprint {
+    mtime: Option<SystemTime>,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    #[cfg(not(unix))]
+    ctime: Option<SystemTime>,
+    len: u64,
+}
+
+impl FileStatFingerprint {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (ctime, dev_ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            ((meta.ctime(), meta.ctime_nsec()), (meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let ctime = meta.created().ok();
+        Self {
+            mtime: meta.modified().ok(),
+            ctime,
+            #[cfg(unix)]
+            dev_ino,
+            len: meta.len(),
+        }
+    }
+
+    /// Returns `true` only when metadata matches `prev` and `mtime` is at least 1 second old
+    /// (the racy-git rule), so same-tick same-length writes are always re-read and content-hashed.
+    fn can_skip_read(&self, prev: &Self, now: SystemTime) -> bool {
+        let (Some(prev_mtime), Some(cur_mtime)) = (prev.mtime, self.mtime) else {
+            return false;
+        };
+        if prev_mtime != cur_mtime || prev.len != self.len {
+            return false;
+        }
+        #[cfg(unix)]
+        if prev.ctime != self.ctime || prev.dev_ino != self.dev_ino {
+            return false;
+        }
+        #[cfg(not(unix))]
+        if prev.ctime != self.ctime {
+            return false;
+        }
+        now.duration_since(cur_mtime)
+            .is_ok_and(|age| age >= Duration::from_secs(1))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SyncedDocState {
     version: i32,
-    mtime: Option<SystemTime>,
-    len: u64,
+    stat: FileStatFingerprint,
     content_hash: u64,
 }
 
@@ -790,62 +841,66 @@ impl LspClient {
         let prev_rev = self.revision_of(&uri);
 
         let read_path = canonical.clone();
-        let (meta_len, meta_mtime, raw_bytes_opt) = {
+        let (meta_stat, raw_bytes_opt) = {
             let existing = versions.get(&uri).copied();
-            tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, Option<std::time::SystemTime>, Option<Vec<u8>>)> {
-                use std::io::Read as _;
-                let mut opts = std::fs::OpenOptions::new();
-                opts.read(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    opts.custom_flags(libc::O_NONBLOCK);
-                }
-                let file = opts.open(&read_path)?;
-                let meta = file.metadata()?;
-                if !meta.is_file() {
-                    bail!("refusing to sync non-regular file to LSP: {}", read_path.display());
-                }
-                let meta_len = meta.len();
-                if meta_len > MAX_LSP_SYNC_FILE_BYTES {
-                    bail!(
-                        "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP ({meta_len} bytes): {}",
-                        read_path.display()
-                    );
-                }
-                let meta_mtime = meta.modified().ok();
-                if !notify_save
-                    && let Some(ex) = existing
-                    && let (Some(prev_mtime), Some(cur_mtime)) = (ex.mtime, meta_mtime)
-                    && prev_mtime == cur_mtime
-                    && ex.len == meta_len
-                {
-                    return Ok((meta_len, meta_mtime, None));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::io::AsRawFd as _;
-                    let fd = file.as_raw_fd();
-                    // SAFETY: `fd` is owned by `file`.
-                    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-                    if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
-                        // SAFETY: clearing `O_NONBLOCK` after confirming regular file.
-                        unsafe {
-                            let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            tokio::task::spawn_blocking(
+                move || -> anyhow::Result<(FileStatFingerprint, Option<Vec<u8>>)> {
+                    use std::io::Read as _;
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.read(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt as _;
+                        opts.custom_flags(libc::O_NONBLOCK);
+                    }
+                    let file = opts.open(&read_path)?;
+                    let meta = file.metadata()?;
+                    if !meta.is_file() {
+                        bail!(
+                            "refusing to sync non-regular file to LSP: {}",
+                            read_path.display()
+                        );
+                    }
+                    let meta_len = meta.len();
+                    if meta_len > MAX_LSP_SYNC_FILE_BYTES {
+                        bail!(
+                            "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP ({meta_len} bytes): {}",
+                            read_path.display()
+                        );
+                    }
+                    let stat = FileStatFingerprint::from_metadata(&meta);
+                    if !notify_save
+                        && let Some(ex) = existing
+                        && stat.can_skip_read(&ex.stat, SystemTime::now())
+                    {
+                        return Ok((stat, None));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd as _;
+                        let fd = file.as_raw_fd();
+                        // SAFETY: `fd` is owned by `file`.
+                        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+                            // SAFETY: clearing `O_NONBLOCK` after confirming regular file.
+                            unsafe {
+                                let _ =
+                                    libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+                            }
                         }
                     }
-                }
-                let mut raw_bytes = Vec::with_capacity((meta_len as usize).min(64 * 1024));
-                file.take(MAX_LSP_SYNC_FILE_BYTES + 1)
-                    .read_to_end(&mut raw_bytes)?;
-                if raw_bytes.len() as u64 > MAX_LSP_SYNC_FILE_BYTES {
-                    bail!(
-                        "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP: {}",
-                        read_path.display()
-                    );
-                }
-                Ok((meta_len, meta_mtime, Some(raw_bytes)))
-            })
+                    let mut raw_bytes = Vec::with_capacity((meta_len as usize).min(64 * 1024));
+                    file.take(MAX_LSP_SYNC_FILE_BYTES + 1)
+                        .read_to_end(&mut raw_bytes)?;
+                    if raw_bytes.len() as u64 > MAX_LSP_SYNC_FILE_BYTES {
+                        bail!(
+                            "refusing to sync file larger than {MAX_LSP_SYNC_FILE_BYTES} bytes to LSP: {}",
+                            read_path.display()
+                        );
+                    }
+                    Ok((stat, Some(raw_bytes)))
+                },
+            )
             .await
             .context("LSP file read task failed")??
         };
@@ -853,15 +908,16 @@ impl LspClient {
         let Some(raw_bytes) = raw_bytes_opt else {
             return Ok((uri, prev_rev, false));
         };
-        let _ = meta_len;
         let text = String::from_utf8(raw_bytes)
             .with_context(|| format!("LSP sync requires UTF-8 text: {}", canonical.display()))?;
         let cur_len = text.len() as u64;
         let cur_hash = fnv1a_64(text.as_bytes());
+        let mut cur_stat = meta_stat;
+        cur_stat.len = cur_len;
 
         if let Some(existing) = versions.get_mut(&uri) {
-            if !notify_save && existing.len == cur_len && existing.content_hash == cur_hash {
-                existing.mtime = meta_mtime;
+            if !notify_save && existing.stat.len == cur_len && existing.content_hash == cur_hash {
+                existing.stat = cur_stat;
                 return Ok((uri, prev_rev, false));
             }
             let next_ver = existing.version + 1;
@@ -875,8 +931,7 @@ impl LspClient {
             .await?;
             *existing = SyncedDocState {
                 version: next_ver,
-                mtime: meta_mtime,
-                len: cur_len,
+                stat: cur_stat,
                 content_hash: cur_hash,
             };
         } else {
@@ -897,8 +952,7 @@ impl LspClient {
                 uri.clone(),
                 SyncedDocState {
                     version: 1,
-                    mtime: meta_mtime,
-                    len: cur_len,
+                    stat: cur_stat,
                     content_hash: cur_hash,
                 },
             );
@@ -2199,8 +2253,8 @@ fn col_lands_on_symbol(line_text: &str, col_1based: u32, symbol: &str) -> bool {
         }
         u16_pos += ch.len_utf16();
         if u16_pos > target_u16 {
-            target_byte = Some(byte_idx);
-            break;
+            // Column falls in the middle of a UTF-16 surrogate pair; let caller snap to exact UTF-16 offset.
+            return false;
         }
     }
     let Some(byte_idx) = target_byte else {
@@ -2561,19 +2615,23 @@ fn parse_workspace_symbols(val: &Value, workspace_root: &Path) -> Vec<LspWorkspa
         if is_foreign_unc_path(&path, workspace_root) {
             continue;
         }
-        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !canon.starts_with(workspace_root) {
+        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| lexical_normalize_path(&path));
+        if canon
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !canon.starts_with(workspace_root)
+        {
             continue;
         }
         let start = loc.get("range").and_then(|r| r.get("start"));
         let line = start
             .and_then(|s| s.get("line"))
             .and_then(Value::as_u64)
-            .map_or(1, |n| (n as u32).saturating_add(1));
+            .map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX).saturating_add(1));
         let col = start
             .and_then(|s| s.get("character"))
             .and_then(Value::as_u64)
-            .map_or(1, |n| (n as u32).saturating_add(1));
+            .map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX).saturating_add(1));
         let kind = item
             .get("kind")
             .and_then(Value::as_u64)
@@ -2986,22 +3044,22 @@ pub fn parse_workspace_edit(val: &Value) -> Result<LspWorkspaceEdit, String> {
                 .get("edits")
                 .and_then(Value::as_array)
                 .ok_or_else(|| "LSP `documentChanges` entry missing `edits` array".to_string())?;
-            let edits = parse_lsp_text_edits(raw_edits)?;
-            if edits.is_empty() {
+            if raw_edits.is_empty() {
                 continue;
             }
-            seen_files.insert(path.clone());
-            if seen_files.len() > MAX_LSP_WORKSPACE_EDIT_FILES {
+            if !seen_files.contains(&path) && seen_files.len() >= MAX_LSP_WORKSPACE_EDIT_FILES {
                 return Err(format!(
                     "LSP WorkspaceEdit exceeded maximum of {MAX_LSP_WORKSPACE_EDIT_FILES} files"
                 ));
             }
-            total_edits = total_edits.saturating_add(edits.len());
-            if total_edits > MAX_LSP_WORKSPACE_TEXT_EDITS {
+            if total_edits.saturating_add(raw_edits.len()) > MAX_LSP_WORKSPACE_TEXT_EDITS {
                 return Err(format!(
                     "LSP WorkspaceEdit exceeded maximum of {MAX_LSP_WORKSPACE_TEXT_EDITS} text edits"
                 ));
             }
+            let edits = parse_lsp_text_edits(raw_edits)?;
+            seen_files.insert(path.clone());
+            total_edits = total_edits.saturating_add(edits.len());
             files.push((path, edits));
         }
         return Ok(LspWorkspaceEdit { files });
@@ -3014,24 +3072,24 @@ pub fn parse_workspace_edit(val: &Value) -> Result<LspWorkspaceEdit, String> {
             let Some(raw_edits) = changes.get(uri).and_then(Value::as_array) else {
                 continue;
             };
-            let edits = parse_lsp_text_edits(raw_edits)?;
-            if edits.is_empty() {
+            if raw_edits.is_empty() {
                 continue;
             }
             let path = file_uri_to_path(uri)
                 .ok_or_else(|| format!("LSP `changes` contained invalid file URI `{uri}`"))?;
-            seen_files.insert(path.clone());
-            if seen_files.len() > MAX_LSP_WORKSPACE_EDIT_FILES {
+            if !seen_files.contains(&path) && seen_files.len() >= MAX_LSP_WORKSPACE_EDIT_FILES {
                 return Err(format!(
                     "LSP WorkspaceEdit exceeded maximum of {MAX_LSP_WORKSPACE_EDIT_FILES} files"
                 ));
             }
-            total_edits = total_edits.saturating_add(edits.len());
-            if total_edits > MAX_LSP_WORKSPACE_TEXT_EDITS {
+            if total_edits.saturating_add(raw_edits.len()) > MAX_LSP_WORKSPACE_TEXT_EDITS {
                 return Err(format!(
                     "LSP WorkspaceEdit exceeded maximum of {MAX_LSP_WORKSPACE_TEXT_EDITS} text edits"
                 ));
             }
+            let edits = parse_lsp_text_edits(raw_edits)?;
+            seen_files.insert(path.clone());
+            total_edits = total_edits.saturating_add(edits.len());
             files.push((path, edits));
         }
     }
@@ -3174,7 +3232,7 @@ pub fn apply_lsp_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String,
         let Some(&(line_start, line_end)) = line_spans.get(line_idx) else {
             return Err(format!(
                 "LSP edit line {} is out of range (file has {} lines)",
-                line + 1,
+                u64::from(line) + 1,
                 line_spans.len()
             ));
         };
@@ -3196,10 +3254,10 @@ pub fn apply_lsp_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String,
         if s > e {
             return Err(format!(
                 "LSP edit has inverted range ({}:{}..{}:{})",
-                edit.start_line + 1,
-                edit.start_char + 1,
-                edit.end_line + 1,
-                edit.end_char + 1
+                u64::from(edit.start_line) + 1,
+                u64::from(edit.start_char) + 1,
+                u64::from(edit.end_line) + 1,
+                u64::from(edit.end_char) + 1
             ));
         }
         resolved.push((s, e, idx, edit.new_text.as_str()));

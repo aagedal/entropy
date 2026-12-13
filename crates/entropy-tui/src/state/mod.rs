@@ -141,6 +141,7 @@ pub struct TranscriptSearchCache {
     pub streaming_content_len: usize,
     pub streaming_reasoning_len: usize,
     pub live_tool_bytes: usize,
+    pub live_tool_output_gen: u64,
     pub match_lines: Vec<usize>,
 }
 
@@ -149,6 +150,7 @@ impl TranscriptSearchCache {
         self.query_lower.clear();
         self.total_lines = 0;
         self.layout_key = None;
+        self.live_tool_output_gen = 0;
         self.match_lines.clear();
     }
 }
@@ -156,20 +158,26 @@ impl TranscriptSearchCache {
 /// Cached wrapped & colorized lines for `Overlay::Diff` so scrolling large diffs is O(visible_height).
 #[derive(Debug, Default)]
 pub struct DiffOverlayCache {
-    pub title: String,
-    pub line_count: usize,
-    pub fingerprint: u64,
+    pub overlay_id: u64,
     pub width: usize,
     pub theme_gen: u64,
     pub rendered: Vec<Line<'static>>,
+}
+
+impl DiffOverlayCache {
+    pub fn clear(&mut self) {
+        self.overlay_id = 0;
+        self.width = 0;
+        self.theme_gen = 0;
+        self.rendered = Vec::new();
+    }
 }
 
 /// Cached `@file` fuzzy-match suggestions so 80ms ticks don't rescan workspace files.
 #[derive(Debug, Default)]
 pub struct AtSuggestCache {
     pub query: String,
-    pub files_len: usize,
-    pub files_fingerprint: u64,
+    pub files_gen: Option<u64>,
     pub items: Vec<String>,
 }
 
@@ -216,15 +224,22 @@ impl TranscriptCache {
             .take_while(|(a, b)| a == b)
             .count();
         if common == 0 || common < self.indexed_messages {
-            // Earlier history changed (e.g. compaction or rewind): rebuild metadata cleanly.
-            let keep_rendered = common.min(self.rendered_messages.len());
-            self.rendered_messages.truncate(keep_rendered);
+            // Earlier history changed (e.g. compaction or rewind): `completed_calls` and
+            // `next_is_compact_ro` may have changed for earlier messages, so clear all cached renders.
+            self.rendered_messages.clear();
             self.call_meta.clear();
             self.completed_calls.clear();
             self.indexed_messages = 0;
             self.sync_metadata(new_messages);
         } else {
-            self.rendered_messages.truncate(common);
+            // In append-only (or unindexed-tail-changed) reloads, evict the boundary message so it
+            // re-evaluates `next_is_compact_ro` against the newly appended message.
+            let keep = if common < new_messages.len() {
+                common.saturating_sub(1)
+            } else {
+                common
+            };
+            self.rendered_messages.truncate(keep);
             self.sync_metadata(new_messages);
         }
         self.streaming.clear();
@@ -807,6 +822,7 @@ pub enum Overlay {
         detail: Option<AgentDetailView>,
     },
     Diff {
+        id: u64,
         title: String,
         lines: Vec<String>,
         scroll: usize,
@@ -936,6 +952,8 @@ pub struct AppState {
     pub sandbox: SandboxMode,
     pub skills: Vec<Skill>,
     pub workspace_files: Vec<String>,
+    /// Monotonic generation bumped whenever `workspace_files` is replaced/mutated.
+    pub workspace_files_gen: u64,
     pub git: Option<GitSummary>,
     pub mcp_manager: Option<Arc<McpManager>>,
     pub mcp_statuses: Vec<McpServerStatus>,
@@ -954,6 +972,8 @@ pub struct AppState {
     pub streaming_content: String,
     pub streaming_reasoning: String,
     pub live_tool_outputs: HashMap<String, String>,
+    /// Monotonic generation bumped on every live tool output update/clear (handles 16 KiB rolling cap).
+    pub live_tool_output_gen: u64,
     /// Per-tool start timestamp and completed elapsed duration (ms) for duration badges on tool cards.
     pub tool_started_at: HashMap<String, Instant>,
     pub tool_durations_ms: HashMap<String, u64>,
@@ -1015,6 +1035,7 @@ pub struct AppState {
     pub emitted_message_count: usize,
     pub transcript_cache: RefCell<TranscriptCache>,
     pub diff_cache: RefCell<DiffOverlayCache>,
+    pub diff_overlay_seq: u64,
     pub at_suggest_cache: RefCell<AtSuggestCache>,
     pub search_seq: u64,
     pub connect_seq: u64,
@@ -1103,6 +1124,7 @@ impl AppState {
             // Skills are discovered asynchronously in the background after first render so TUI launch is instant.
             skills: Vec::new(),
             workspace_files: Vec::new(),
+            workspace_files_gen: 0,
             git: None,
             mcp_manager: None,
             mcp_statuses: Vec::new(),
@@ -1118,6 +1140,7 @@ impl AppState {
             streaming_content: String::new(),
             streaming_reasoning: String::new(),
             live_tool_outputs: HashMap::new(),
+            live_tool_output_gen: 0,
             tool_started_at: HashMap::new(),
             tool_durations_ms: HashMap::new(),
             usage_used: 0,
@@ -1164,6 +1187,7 @@ impl AppState {
             emitted_message_count: 0,
             transcript_cache: RefCell::new(TranscriptCache::default()),
             diff_cache: RefCell::new(DiffOverlayCache::default()),
+            diff_overlay_seq: 0,
             at_suggest_cache: RefCell::new(AtSuggestCache::default()),
             search_seq: 0,
             connect_seq: 0,
@@ -1823,9 +1847,41 @@ impl AppState {
         }
     }
 
+    /// Replaces the indexed workspace file list and bumps `workspace_files_gen` to invalidate `@` caches.
+    pub fn set_workspace_files(&mut self, files: Vec<String>) {
+        self.workspace_files = files;
+        self.workspace_files_gen = self.workspace_files_gen.wrapping_add(1);
+    }
+
+    /// Allocates a unique non-zero monotonic ID for a newly opened `Overlay::Diff`.
+    pub fn next_diff_overlay_id(&mut self) -> u64 {
+        self.diff_overlay_seq = self.diff_overlay_seq.wrapping_add(1).max(1);
+        self.diff_overlay_seq
+    }
+
+    /// Opens a new `Overlay::Diff` with a fresh unique ID.
+    pub fn open_diff_overlay(
+        &mut self,
+        title: String,
+        lines: Vec<String>,
+        split_pane: bool,
+        return_to: Option<Box<Overlay>>,
+    ) {
+        let id = self.next_diff_overlay_id();
+        self.overlay = Some(Overlay::Diff {
+            id,
+            title,
+            lines,
+            scroll: 0,
+            split_pane,
+            return_to,
+        });
+    }
+
     pub fn close_transcript_search(&mut self) {
         self.transcript_search = None;
         self.transcript_search_matches.borrow_mut().clear();
+        self.transcript_cache.borrow_mut().search.clear();
     }
 
     pub fn jump_transcript_search(&mut self, delta: isize) {
@@ -1856,6 +1912,8 @@ impl AppState {
         self.streaming_content.clear();
         self.streaming_reasoning.clear();
         self.live_tool_outputs.clear();
+        self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
+        self.diff_cache.borrow_mut().clear();
         self.tool_started_at.clear();
         self.tool_durations_ms.clear();
         self.turn_started_at = None;

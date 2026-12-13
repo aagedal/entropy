@@ -1139,6 +1139,166 @@ class ContextBenchTests(unittest.TestCase):
                 ok, note = run_bench.verify_long_context_workspace(scen, ws, tmp_path / "target")
                 self.assertFalse(ok, f"{scen} should fail unmodified: {note}")
 
+    def test_anthropic_message_delta_updates_input_and_cache_tokens_without_clobbering(self) -> None:
+        # 1. message_delta updates cache_read while sending null input_tokens and omitting cache_creation ->
+        #    preserves base_input_tokens (100) and cache_write_tokens (200).
+        sse_partial = (
+            b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":200}}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"input_tokens":null,"cache_read_input_tokens":950,"output_tokens":45}}\n\n'
+        )
+        u1 = proxy.extract_usage_from_sse("anthropic-messages", sse_partial)
+        self.assertEqual(u1["prompt_tokens"], 1250)
+        self.assertEqual(u1["cached_tokens"], 950)
+        self.assertEqual(u1["cache_write_tokens"], 200)
+        self.assertEqual(u1["completion_tokens"], 45)
+        self.assertEqual(u1["total_tokens"], 1295)
+
+        # 2. message_start reports 0 input tokens, real counts arrive in message_delta.
+        sse_late = (
+            b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":0,"output_tokens":0}}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"input_tokens":300,"cache_read_input_tokens":700,"cache_creation_input_tokens":50,"output_tokens":30}}\n\n'
+        )
+        u2 = proxy.extract_usage_from_sse("anthropic-messages", sse_late)
+        self.assertEqual(u2["prompt_tokens"], 1050)
+        self.assertEqual(u2["cached_tokens"], 700)
+        self.assertEqual(u2["cache_write_tokens"], 50)
+        self.assertEqual(u2["completion_tokens"], 30)
+
+        # 3. All-zero message_delta input fields must not clobber earlier message_start totals.
+        sse_zero = (
+            b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":900,"cache_creation_input_tokens":200}}}\n\n'
+            b'event: message_delta\ndata: {"type":"message_delta","usage":{"input_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":22}}\n\n'
+        )
+        u3 = proxy.extract_usage_from_sse("anthropic-messages", sse_zero)
+        self.assertEqual(u3["prompt_tokens"], 1200)
+        self.assertEqual(u3["cached_tokens"], 900)
+        self.assertEqual(u3["cache_write_tokens"], 200)
+        self.assertEqual(u3["completion_tokens"], 22)
+
+    def test_aggregate_trials_and_by_harness_exclude_skipped_rows_and_handle_all_skipped(self) -> None:
+        scorable_row = run_bench.summarize_trace(
+            [
+                {
+                    "model": "m",
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 100,
+                    "cached_tokens": 500,
+                    "tool_count": 2,
+                    "tools_chars": 200,
+                    "system_chars": 100,
+                }
+            ],
+            harness="entropy",
+            scenario="C1-rust-bug-hunt",
+            verified=True,
+            elapsed_s=5.0,
+            trial=1,
+        )
+        skipped_same_scen = run_bench.summarize_trace(
+            [
+                {
+                    "model": "m",
+                    "prompt_tokens": 99999,
+                    "completion_tokens": 500,
+                    "cached_tokens": 0,
+                    "tool_count": 2,
+                    "tools_chars": 200,
+                    "system_chars": 100,
+                }
+            ],
+            harness="entropy",
+            scenario="C1-rust-bug-hunt",
+            verified=None,
+            verify_note="skipped (toolchain missing)",
+            elapsed_s=999.0,
+            trial=2,
+        )
+        skipped_other_scen = run_bench.summarize_trace(
+            [
+                {
+                    "model": "m",
+                    "prompt_tokens": 88888,
+                    "completion_tokens": 400,
+                    "cached_tokens": 0,
+                    "tool_count": 2,
+                    "tools_chars": 200,
+                    "system_chars": 100,
+                }
+            ],
+            harness="entropy",
+            scenario="C5-swift-swiftui",
+            verified=None,
+            verify_note="skipped (swift toolchain not installed on this host)",
+            elapsed_s=888.0,
+            trial=1,
+        )
+
+        trial_agg = run_bench.aggregate_trials([scorable_row, skipped_same_scen])
+        self.assertEqual(len(trial_agg), 1)
+        t0 = trial_agg[0]
+        self.assertEqual(t0["trials"], 1)
+        self.assertEqual(t0["passed"], 1)
+        self.assertEqual(t0["min_cumulative_prompt_tokens"], 1000)
+        self.assertEqual(t0["max_cumulative_prompt_tokens"], 1000)
+        self.assertEqual(t0["mean_elapsed_s"], 5.0)
+        self.assertEqual(t0["mean_cache_hit_pct"], 50.0)
+
+        harness_agg = run_bench.aggregate_by_harness([scorable_row, skipped_other_scen])
+        self.assertEqual(len(harness_agg), 1)
+        h0 = harness_agg[0]
+        self.assertEqual(h0["scenarios"], 1)
+        self.assertEqual(h0["trials"], 1)
+        self.assertEqual(h0["max_cumulative_prompt_tokens"], 1000)
+        self.assertEqual(h0["max_elapsed_s"], 5.0)
+
+        # All-skipped group must not crash on min/max/division and renders cleanly.
+        all_skip_trials = run_bench.aggregate_trials([skipped_other_scen])
+        self.assertEqual(all_skip_trials[0]["trials"], 0)
+        self.assertEqual(all_skip_trials[0]["min_steps"], 0)
+        self.assertEqual(all_skip_trials[0]["mean_elapsed_s"], 0.0)
+        self.assertIsNone(all_skip_trials[0]["mean_cache_hit_pct"])
+
+        all_skip_harness = run_bench.aggregate_by_harness([skipped_other_scen])
+        self.assertEqual(all_skip_harness[0]["scenarios"], 0)
+        self.assertEqual(all_skip_harness[0]["trials"], 0)
+        self.assertEqual(all_skip_harness[0]["mean_peak_prompt_tokens"], 0.0)
+        self.assertIsNone(all_skip_harness[0]["mean_cache_hit_pct"])
+        md = run_bench.render_markdown_report([skipped_other_scen])
+        self.assertIn("SKIP", md)
+
+    def test_long_task_verify_recreates_tests_dir_rejects_zero_tests_and_l1_spec_documents_is_fx(self) -> None:
+        import shutil
+        import subprocess
+        from long_tasks import l1_256k_ledger_audit as l1
+        from long_tasks import l2_1m_monorepo_migration as l2
+
+        for mod in (l1, l2):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                ws = mod.prepare(tmp_path)
+                if mod is l1:
+                    spec_text = (ws / "docs" / "SETTLEMENT_SPEC_V2.md").read_text(encoding="utf-8")
+                    self.assertIn("is_fx: bool = False", spec_text)
+                    self.assertNotIn("settlement_currency", spec_text)
+
+                # Deleting tests/ before verify() must recreate tests/ and execute hidden tests cleanly.
+                shutil.rmtree(ws / "tests")
+                ok, note = mod.verify(ws, tmp_path / "target")
+                self.assertFalse(ok, note)
+                self.assertTrue((ws / "tests").is_dir())
+
+                # A subprocess returning exit 0 with "Ran 0 tests" must be rejected.
+                fake_zero = subprocess.CompletedProcess(
+                    args=["python3"],
+                    returncode=0,
+                    stdout="",
+                    stderr="----------------------------------------------------------------------\nRan 0 tests in 0.000s\n\nOK\n",
+                )
+                with patch.object(mod.subprocess, "run", return_value=fake_zero):
+                    ok_zero, note_zero = mod.verify(ws, tmp_path / "target")
+                self.assertFalse(ok_zero)
+                self.assertIn("Ran 0 tests", note_zero)
+
 
 if __name__ == "__main__":
     unittest.main()

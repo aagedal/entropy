@@ -295,7 +295,8 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             && cache.search.notice_count == state.notices.len()
             && cache.search.streaming_content_len == state.streaming_content.len()
             && cache.search.streaming_reasoning_len == state.streaming_reasoning.len()
-            && cache.search.live_tool_bytes == live_tool_bytes;
+            && cache.search.live_tool_bytes == live_tool_bytes
+            && cache.search.live_tool_output_gen == state.live_tool_output_gen;
 
         if !search_cache_hit {
             let mut match_lines = Vec::new();
@@ -325,6 +326,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             cache.search.streaming_content_len = state.streaming_content.len();
             cache.search.streaming_reasoning_len = state.streaming_reasoning.len();
             cache.search.live_tool_bytes = live_tool_bytes;
+            cache.search.live_tool_output_gen = state.live_tool_output_gen;
             cache.search.match_lines = match_lines;
             *state.transcript_search_matches.borrow_mut() = cache.search.match_lines.clone();
         }
@@ -2992,11 +2994,12 @@ pub(super) fn update_streaming_content_cache(
         );
         let last_consumed = i - 1;
         let all_terminated = entries[last_consumed].2;
+        let next_unterminated = i < raw_lines.len() && !entries[i].2;
         let maybe_table_header = fence_before.is_none()
             && !is_table
             && looks_like_table_row(raw_lines[start_i])
-            && i == raw_lines.len();
-        let table_still_open = is_table && i == raw_lines.len();
+            && (i == raw_lines.len() || next_unterminated);
+        let table_still_open = is_table && (i == raw_lines.len() || next_unterminated);
 
         if can_commit && all_terminated && !maybe_table_header && !table_still_open {
             for row in step_rows.drain(..) {

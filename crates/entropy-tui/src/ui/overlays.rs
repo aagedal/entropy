@@ -86,11 +86,12 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 draw_agents_list_overlay(frame, popup, state, *selected);
             }
         }
-        Overlay::Diff { title, lines, scroll, split_pane, .. } => {
+        Overlay::Diff { id, title, lines, scroll, split_pane, .. } => {
             draw_diff_overlay(
                 frame,
                 popup,
                 state,
+                *id,
                 title,
                 lines,
                 *scroll,
@@ -1621,6 +1622,7 @@ fn draw_diff_overlay(
     frame: &mut Frame,
     popup: Rect,
     state: &AppState,
+    overlay_id: u64,
     title: &str,
     diff_lines: &[String],
     scroll: usize,
@@ -1652,28 +1654,11 @@ fn draw_diff_overlay(
 
     let width = inner.width.saturating_sub(2).max(16) as usize;
     let theme_gen = super::theme_generation();
-    let fingerprint = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        diff_lines.len().hash(&mut h);
-        if let Some(first) = diff_lines.first() {
-            first.hash(&mut h);
-        }
-        if let Some(mid) = diff_lines.get(diff_lines.len() / 2) {
-            mid.hash(&mut h);
-        }
-        if let Some(last) = diff_lines.last() {
-            last.hash(&mut h);
-        }
-        h.finish()
-    };
 
     let mut diff_cache = state.diff_cache.borrow_mut();
-    if diff_cache.width != width
+    if diff_cache.overlay_id != overlay_id
+        || diff_cache.width != width
         || diff_cache.theme_gen != theme_gen
-        || diff_cache.line_count != diff_lines.len()
-        || diff_cache.fingerprint != fingerprint
-        || diff_cache.title != title
     {
         let mut wrapped_rendered: Vec<Line<'static>> = Vec::with_capacity(diff_lines.len());
         let style_hdr = Style::default().fg(c_accent()).add_modifier(Modifier::BOLD);
@@ -1709,10 +1694,7 @@ fn draw_diff_overlay(
                 wrapped_rendered.push(Line::from(spans));
             }
         }
-        diff_cache.title.clear();
-        diff_cache.title.push_str(title);
-        diff_cache.line_count = diff_lines.len();
-        diff_cache.fingerprint = fingerprint;
+        diff_cache.overlay_id = overlay_id;
         diff_cache.width = width;
         diff_cache.theme_gen = theme_gen;
         diff_cache.rendered = wrapped_rendered;
