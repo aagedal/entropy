@@ -1068,7 +1068,8 @@ fn col_lands_on_symbol_rejects_mid_surrogate_utf16_column() {
 
 #[test]
 fn parse_workspace_edit_rejects_caps_before_parsing_edits() {
-    let uri = path_to_file_uri(Path::new("/tmp/cap_test.rs"));
+    let dir = std::env::temp_dir();
+    let uri = path_to_file_uri(&dir.join("cap_test.rs"));
     // Deliberately invalid `null` edit items: if `parse_lsp_text_edits` ran first, it would fail
     // with "LSP TextEdit missing `range`" instead of the edit-count cap error.
     let too_many_null_edits = vec![Value::Null; MAX_LSP_WORKSPACE_TEXT_EDITS + 1];
@@ -1104,14 +1105,14 @@ fn parse_workspace_edit_rejects_caps_before_parsing_edits() {
     let mut doc_entries = Vec::with_capacity(MAX_LSP_WORKSPACE_EDIT_FILES + 1);
     let mut changes_map = serde_json::Map::new();
     for i in 0..MAX_LSP_WORKSPACE_EDIT_FILES {
-        let u = path_to_file_uri(Path::new(&format!("/tmp/cap_file_{i:04}.rs")));
+        let u = path_to_file_uri(&dir.join(format!("cap_file_{i:04}.rs")));
         doc_entries.push(json!({
             "textDocument": { "uri": &u, "version": 1 },
             "edits": [&valid_edit]
         }));
         changes_map.insert(u, json!([&valid_edit]));
     }
-    let overflow_uri = path_to_file_uri(Path::new("/tmp/cap_file_zzzz_overflow.rs"));
+    let overflow_uri = path_to_file_uri(&dir.join("cap_file_zzzz_overflow.rs"));
     doc_entries.push(json!({
         "textDocument": { "uri": &overflow_uri, "version": 1 },
         "edits": [Value::Null]

@@ -362,6 +362,7 @@ where
     }
 
     let mut out = String::with_capacity(template.len());
+    #[cfg_attr(windows, allow(clippy::useless_vec))]
     let mut frames = vec![QuoteFrame {
         state: QuoteState::Outside,
         quote_open_out_idx: None,
