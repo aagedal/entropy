@@ -894,6 +894,7 @@ fn draw_composer(
         frame.render_widget(display.block(block), area);
         if state.overlay.is_none()
             && state.pending_approval.is_none()
+            && state.transcript_search.is_none()
             && inner.width > 0
             && inner.height > 0
         {
@@ -939,6 +940,7 @@ fn draw_composer(
 
     if state.overlay.is_none()
         && state.pending_approval.is_none()
+        && state.transcript_search.is_none()
         && inner.width > 0
         && inner.height > 0
     {

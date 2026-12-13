@@ -122,6 +122,7 @@ pub trait CommandRunner: Send + Sync {
                         on_output,
                         bg_manager,
                         &mut cleanup_guard,
+                        None,
                     )
                     .await
                 })
@@ -1331,6 +1332,7 @@ impl CommandRunner for PersistentShellRunner {
                                 on_output,
                                 bg_manager,
                                 &mut cleanup_guard,
+                                None,
                             )
                             .await
                         }
@@ -1360,14 +1362,9 @@ impl CommandRunner for PersistentShellRunner {
                             on_output,
                             bg_manager,
                             &mut cleanup_guard,
+                            Some(&absorb_flag),
                         )
                         .await;
-                        // If promoted to a background job, disarm state absorption so its
-                        // eventual exit never overwrites live foreground cwd/env asynchronously
-                        // (the guard still deletes its temp state file on drop).
-                        if matches!(res, Ok(ForegroundOutcome::AutoBackgrounded { .. })) {
-                            absorb_flag.store(false, std::sync::atomic::Ordering::Release);
-                        }
                         drop(cleanup_guard);
                         res
                     }
@@ -1911,7 +1908,7 @@ fn terminate_process_group(pid: Option<u32>) {
     }
 }
 
-fn kill_process_group(pid: Option<u32>) {
+pub(crate) fn kill_process_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid
         && pid > 0
@@ -2159,6 +2156,7 @@ async fn run_process_or_background(
     on_output: Option<OutputCallback>,
     bg_manager: &BackgroundProcessManager,
     cleanup_guard: &mut Option<Box<dyn Send + 'static>>,
+    disarm_on_background: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ForegroundOutcome, String> {
     if *cancel.borrow() {
         return Err("the user stopped the command".to_string());
@@ -2256,8 +2254,13 @@ async fn run_process_or_background(
                     let seed = capture.seed_bytes();
                     let total = capture.total;
                     let partial_output = capture.format_output();
-                    // Disarm `group_guard` before transferring ownership of `child`.
+                    // Disarm `group_guard` and any persistent-shell state absorption BEFORE
+                    // transferring ownership to `bg_manager` so an immediate background exit
+                    // can never race and overwrite live foreground cwd/env.
                     group_guard.0 = None;
+                    if let Some(flag) = disarm_on_background {
+                        flag.store(false, std::sync::atomic::Ordering::Release);
+                    }
                     let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
                         command_label,
                         child,
@@ -2309,6 +2312,9 @@ async fn run_process_or_background(
                     let total = capture.total;
                     let partial_output = capture.format_output();
                     group_guard.0 = None;
+                    if let Some(flag) = disarm_on_background {
+                        flag.store(false, std::sync::atomic::Ordering::Release);
+                    }
                     let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
                         command_label,
                         child,

@@ -1676,3 +1676,95 @@ fn import_skills_slash_command_trust_gating_autocomplete_and_refresh() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn review_regressions_metrics_preserves_disk_compaction_history_redacts_provider_and_debug_hides_keys() {
+    let mut state = test_state();
+    // 1. Persist compaction & prune_state on disk (simulating `run_turn`), then deliver
+    //    `HarnessEvent::Metrics` followed by `TuiEvent::TurnFinished`. Disk compaction must
+    //    NOT be clobbered by stale TUI `self.chat`, while session totals are preserved.
+    let mut on_disk = state.chat.clone();
+    on_disk.compaction = Some(entropy::chat::Compaction {
+        before_index: 2,
+        summary: "Compacted summary".into(),
+        created: 1,
+        read_files: vec!["src/lib.rs".into()],
+        modified_files: vec!["src/main.rs".into()],
+        tasks: Vec::new(),
+        pinned_user_prompt: None,
+    });
+    state.store.save(&mut on_disk).unwrap();
+
+    state.active_turn_id = 1;
+    state.busy = true;
+    state.apply_event(TuiEvent::Harness {
+        turn_id: 1,
+        event: HarnessEvent::Metrics {
+            chat: state.chat.id.clone(),
+            metrics: entropy::TurnMetrics {
+                prompt_tokens: 1_200,
+                completion_tokens: 300,
+                ..Default::default()
+            },
+        },
+    });
+    state.apply_event(TuiEvent::TurnFinished {
+        chat_id: state.chat.id.clone(),
+        turn_id: 1,
+        error: None,
+        checkpoint: None,
+    });
+    let reloaded = state.store.load(&state.project_id, &state.chat.id).unwrap();
+    assert_eq!(
+        reloaded.compaction.as_ref().map(|c| c.summary.as_str()),
+        Some("Compacted summary")
+    );
+    assert_eq!(reloaded.session_prompt_tokens, 1_200);
+    assert_eq!(reloaded.session_completion_tokens, 300);
+
+    // 2. `/provider <target> <key>` inline key is redacted in composer history.
+    state.composer.insert_str("/provider openrouter sk-or-v1-supersecret");
+    let _ = state.composer.take_and_record();
+    assert_eq!(
+        state.composer.history.last().map(String::as_str),
+        Some("/provider openrouter")
+    );
+
+    // 3. Debug formatting redacts API keys on Connection, ConnectionSpec, and CliConfigOverrides.
+    state.connection.api_key = "sk-live-secret-999".into();
+    let conn_dbg = format!("{:?}", state.connection);
+    assert!(!conn_dbg.contains("sk-live-secret-999"), "{conn_dbg}");
+    let spec = crate::connect::ConnectionSpec {
+        api_key: Some("sk-spec-secret-888".into()),
+        ..Default::default()
+    };
+    let spec_dbg = format!("{spec:?}");
+    assert!(!spec_dbg.contains("sk-spec-secret-888"), "{spec_dbg}");
+    let cli = CliConfigOverrides {
+        api_key: Some("sk-cli-secret-777".into()),
+        ..Default::default()
+    };
+    let cli_dbg = format!("{cli:?}");
+    assert!(!cli_dbg.contains("sk-cli-secret-777"), "{cli_dbg}");
+
+    // 4. Ctrl+W in Ctrl+F transcript search with multibyte Unicode whitespace must not panic.
+    state.open_transcript_search();
+    if let Some(search) = state.transcript_search.as_mut() {
+        search.query = "alpha\u{3000}beta".into();
+    }
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    crate::input::handle_key_event(
+        &mut state,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('w'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        &tx,
+    );
+    assert_eq!(
+        state.transcript_search.as_ref().map(|s| s.query.as_str()),
+        Some("alpha\u{3000}")
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

@@ -109,7 +109,7 @@ impl ApprovalRules {
         session_auto_allow: bool,
     ) -> ApprovalDecision {
         // 1. Check bash command deny rules FIRST (enforced even under ApprovalPolicy::Never).
-        if tool_name == "bash" {
+        let bash_parsed = if tool_name == "bash" {
             let Some(parsed) = parse_bash_args_object(raw_args) else {
                 // Fail closed if bash arguments aren't valid JSON even after repair.
                 return ApprovalDecision::Ask;
@@ -121,7 +121,10 @@ impl ApprovalRules {
             if let Some(reason) = self.check_denied_command(cmd) {
                 return ApprovalDecision::Deny { reason };
             }
-        }
+            Some(parsed)
+        } else {
+            None
+        };
 
         // If the user explicitly pressed `[a]` ("Auto-allow session") or set policy = Never.
         if session_auto_allow || policy == ApprovalPolicy::Never {
@@ -136,12 +139,15 @@ impl ApprovalRules {
         }
 
         // 3. Built-in `bash` command prefix matching (plus read-only background job inspection/stop).
-        if tool_name == "bash" {
-            let cmd = extract_bash_command(raw_args);
+        if let Some(parsed) = bash_parsed {
+            let cmd = parsed
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let trimmed = cmd.trim();
             if trimmed.is_empty()
                 && policy != ApprovalPolicy::Everything
-                && is_bg_job_management(raw_args)
+                && is_bg_job_management_parsed(&parsed)
             {
                 return ApprovalDecision::Allow;
             }
@@ -795,10 +801,7 @@ pub fn extract_bash_command(raw_args: &str) -> String {
         .unwrap_or_default()
 }
 
-fn is_bg_job_management(raw_args: &str) -> bool {
-    let Some(val) = parse_tool_args_object(raw_args) else {
-        return false;
-    };
+fn is_bg_job_management_parsed(val: &Value) -> bool {
     let Some(bg) = val.get("bg").and_then(Value::as_str).map(str::trim) else {
         return false;
     };
@@ -1603,10 +1606,9 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
     // `git diff '--ext-diff'`, `go test -exec`, `ruff check --fix`, `tsc --noEmit false` cannot
     // smuggle execution or file mutation past safe-prefix allowlisting.
     let tokens = shell_split_unquote(command);
-    let Some(first) = tokens.first().map(String::as_str) else {
+    let Some((first, args)) = unwrap_builtin_verify_wrapper(&tokens) else {
         return false;
     };
-    let args = &tokens[1..];
     match first {
         "fd" => !args.iter().any(|t| {
             matches!(t.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
@@ -1824,7 +1826,44 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
             }
             true
         }
+        "eslint" => !args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            matches!(
+                flag,
+                "--fix"
+                    | "--fix-type"
+                    | "-o"
+                    | "--output-file"
+                    | "-c"
+                    | "--config"
+                    | "--rulesdir"
+                    | "--resolve-plugins-relative-to"
+                    | "--plugin"
+                    | "--cache-location"
+            ) || (t.starts_with('-')
+                && !t.starts_with("--")
+                && t[1..].bytes().any(|b| matches!(b, b'o' | b'c')))
+        }),
+        "biome" => !args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            matches!(
+                flag,
+                "--write" | "--unsafe" | "--apply" | "--apply-unsafe" | "--config-path"
+            )
+        }),
         _ => true,
+    }
+}
+
+/// Unwraps leading verify runner wrappers (`python3 -m <tool>`, `uv run <tool>`,
+/// `npx --no-install <tool>`) so the underlying tool's flag/path guards apply identically.
+fn unwrap_builtin_verify_wrapper(tokens: &[String]) -> Option<(&str, &[String])> {
+    let first = tokens.first()?.as_str();
+    match (first, tokens.get(1).map(String::as_str), tokens.get(2).map(String::as_str)) {
+        ("python3", Some("-m"), Some(tool))
+        | ("uv", Some("run"), Some(tool))
+        | ("npx", Some("--no-install"), Some(tool)) => Some((tool, &tokens[3..])),
+        _ => Some((first, &tokens[1..])),
     }
 }
 
@@ -2632,6 +2671,14 @@ fn requote_shell_arg_for_env_reconstruct(tok: &str) -> String {
     }
 }
 
+fn reconstruct_shell_command(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|t| requote_shell_arg_for_env_reconstruct(t))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Decodes GNU/BSD `env -S` escape sequences (notably `\_` → space, `\t`, `\n`, `\r`, `\#`,
 /// `\$`, `\\`) so `env -S 'sudo\_id'` splits into `sudo id` during recursive deny inspection.
 fn decode_env_split_string_payload(payload: &str) -> String {
@@ -2915,7 +2962,7 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                 }
             }
             if idx < orig_tokens.len() {
-                let inner = orig_tokens[idx..].join(" ");
+                let inner = reconstruct_shell_command(&orig_tokens[idx..]);
                 if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
                     return Some(reason);
                 }
@@ -2945,7 +2992,7 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                         .iter()
                         .position(|t| t == ";" || t == "+")
                         .map_or(orig_tokens.len(), |rel| i + 1 + rel);
-                    let inner = orig_tokens[i + 1..end].join(" ");
+                    let inner = reconstruct_shell_command(&orig_tokens[i + 1..end]);
                     if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
                         return Some(reason);
                     }
@@ -2972,8 +3019,12 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
             }
         }
 
-        if first_base.starts_with("mkfs.")
-            || (first_base == "dd" && tokens[1..].iter().any(|t| t.starts_with("if=")))
+        if first_base == "mkfs"
+            || first_base.starts_with("mkfs.")
+            || (first_base == "dd"
+                && tokens[1..]
+                    .iter()
+                    .any(|t| t.starts_with("if=") || t.starts_with("of=")))
         {
             return Some("dangerous low-level disk/fork operation");
         }
@@ -3056,16 +3107,23 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                     return Some("destructive working-tree discard (`git checkout -- .`)");
                 }
                 "branch"
-                    if orig_tokens
-                        .get(idx + 1..)
-                        .is_some_and(|args| {
-                            args.iter().any(|t| {
-                                t == "-D"
-                                    || (t.starts_with('-')
-                                        && !t.starts_with("--")
-                                        && t.contains('D'))
-                            })
-                        }) =>
+                    if orig_tokens.get(idx + 1..).is_some_and(|args| {
+                        let has_upper_d = args.iter().any(|t| {
+                            t == "-D"
+                                || (t.starts_with('-') && !t.starts_with("--") && t.contains('D'))
+                        });
+                        let has_delete = args.iter().any(|t| {
+                            t == "-d"
+                                || t == "--delete"
+                                || (t.starts_with('-') && !t.starts_with("--") && t.contains('d'))
+                        });
+                        let has_force = args.iter().any(|t| {
+                            t == "-f"
+                                || t == "--force"
+                                || (t.starts_with('-') && !t.starts_with("--") && t.contains('f'))
+                        });
+                        has_upper_d || (has_delete && has_force)
+                    }) =>
                 {
                     return Some("destructive forced branch deletion (`git branch -D`)");
                 }
@@ -3995,6 +4053,71 @@ mod tests {
                 rules.evaluate("bash", &bash_args(unsafe_cd), ApprovalPolicy::Commands, None, &[], &[], false),
                 ApprovalDecision::Allow,
                 "expected `{unsafe_cd}` NOT to auto-allow"
+            );
+        }
+    }
+
+    #[test]
+    fn hard_denies_requoted_exec_wrappers_mkfs_dd_of_and_git_branch_force_delete() {
+        let rules = ApprovalRules::default();
+        for dangerous in [
+            "find . -exec sh -c 'rm -rf /' \\;",
+            "find . -execdir bash -c 'rm -rf ~' +",
+            "echo x | xargs sh -c 'rm -rf /'",
+            "mkfs -t ext4 /dev/sda1",
+            "cat /dev/zero | dd of=/dev/sda",
+            "git branch --delete --force main",
+            "git branch -d -f main",
+            "git branch -df main",
+        ] {
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &bash_args(dangerous), ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected `{dangerous}` to be hard-denied even under ApprovalPolicy::Never"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_wrapper_prefixes_enforce_underlying_flag_guards_and_mutating_linters() {
+        let trusted = ApprovalRules {
+            allow_trusted_verify: true,
+            ..Default::default()
+        };
+
+        for allowed in [
+            "python3 -m pytest tests/test_ok.py",
+            "uv run pytest -q",
+            "uv run ruff check src/",
+            "npx --no-install tsc --noEmit",
+            "eslint src/",
+            "biome check src/",
+        ] {
+            assert_eq!(
+                trusted.evaluate("bash", &bash_args(allowed), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected `{allowed}` to auto-allow in trusted workspace"
+            );
+        }
+
+        for gated in [
+            "python3 -m pytest -o addopts=--version",
+            "uv run pytest /tmp/evil_test.py",
+            "uv run ruff check --fix src/",
+            "uv run ruff check -o out.txt src/",
+            "npx --no-install tsc --noEmit --outDir dist",
+            "npx --no-install tsc --noEmit false",
+            "eslint --fix src/",
+            "eslint -o report.json src/",
+            "biome check --write src/",
+            "biome check --unsafe src/",
+        ] {
+            assert_eq!(
+                trusted.evaluate("bash", &bash_args(gated), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected `{gated}` to remain gated"
             );
         }
     }

@@ -274,9 +274,7 @@ pub(crate) fn handle_key_event(
             }
             KeyCode::Char('w') if is_ctrl_shortcut(key.modifiers) => {
                 if let Some(search) = state.transcript_search.as_mut() {
-                    let trimmed = search.query.trim_end();
-                    let cut = trimmed.rfind(char::is_whitespace).map_or(0, |i| i + 1);
-                    search.query.truncate(cut);
+                    pop_filter_word(&mut search.query);
                     search.current = 0;
                 }
             }
@@ -496,7 +494,8 @@ pub(crate) fn handle_key_event(
                     if state.composer.text.is_empty() {
                         state.composer.insert_str(&queued.text);
                     } else {
-                        let merged = format!("{}\n{}", queued.text, state.composer.text);
+                        let existing = state.composer.expanded_text();
+                        let merged = format!("{}\n{}", queued.text, existing);
                         state.composer.clear();
                         state.composer.insert_str(&merged);
                     }
@@ -652,6 +651,7 @@ pub(crate) fn handle_key_event(
                         &state.workspace_root,
                         state.sandbox,
                         state.config.sandbox_writable_paths.clone(),
+                        entropy::collect_config_secret_env_vars(&state.config),
                         cmd,
                         tx,
                     );

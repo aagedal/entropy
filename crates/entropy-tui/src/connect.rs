@@ -16,7 +16,7 @@ use entropy::{
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 65_536;
 
 /// Target endpoint specification resolved from CLI flags, config/profiles, or `/connect`.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ConnectionSpec {
     pub profile: Option<String>,
     pub provider: Option<String>,
@@ -33,6 +33,28 @@ pub struct ConnectionSpec {
     pub cache_warming: Option<CacheWarmingMode>,
     pub stream_idle_timeout_secs: Option<u64>,
     pub request_overrides: RequestOverrides,
+}
+
+impl std::fmt::Debug for ConnectionSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionSpec")
+            .field("profile", &self.profile)
+            .field("provider", &self.provider)
+            .field("wire", &self.wire)
+            .field("label", &self.label)
+            .field("url", &self.url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("api_key_env", &self.api_key_env)
+            .field("model", &self.model)
+            .field("context_window", &self.context_window)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("first_step_effort", &self.first_step_effort)
+            .field("reasoning_summary", &self.reasoning_summary)
+            .field("cache_warming", &self.cache_warming)
+            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
+            .field("request_overrides", &self.request_overrides)
+            .finish()
+    }
 }
 
 impl ConnectionSpec {
@@ -343,7 +365,7 @@ impl ConnectionSpec {
 }
 
 /// Resolved (or optimistically pending) connection configuration for the TUI.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Connection {
     pub base_url: String,
     pub api_key: String,
@@ -378,6 +400,35 @@ pub struct Connection {
     pub connecting: bool,
     /// Optional status note if the server was unreachable, missing an API key, or had no loaded models.
     pub startup_warning: Option<String>,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection")
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() { "" } else { "<redacted>" },
+            )
+            .field("model", &self.model)
+            .field("context_window", &self.context_window)
+            .field("available_models_len", &self.available_models.len())
+            .field("source_label", &self.source_label)
+            .field("profile", &self.profile)
+            .field("provider", &self.provider)
+            .field("wire", &self.wire)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("first_step_effort", &self.first_step_effort)
+            .field("reasoning_summary", &self.reasoning_summary)
+            .field("cache_warming", &self.cache_warming)
+            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
+            .field("request_overrides", &self.request_overrides)
+            .field("api_key_env", &self.api_key_env)
+            .field("reachable", &self.reachable)
+            .field("connecting", &self.connecting)
+            .field("startup_warning", &self.startup_warning)
+            .finish()
+    }
 }
 
 impl Connection {

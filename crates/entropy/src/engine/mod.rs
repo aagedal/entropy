@@ -322,9 +322,19 @@ pub(crate) fn run_tasks_tool(
             } else if let Some(title) = title_opt
                 && chat.tasks.len() < MAX_TASKS
             {
-                let next_id = (chat.tasks.len() + 1).to_string();
+                let next_num = chat
+                    .tasks
+                    .iter()
+                    .filter_map(|t| t.id.parse::<usize>().ok())
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let mut candidate = next_num;
+                while chat.tasks.iter().any(|t| t.id == candidate.to_string()) {
+                    candidate = candidate.saturating_add(1);
+                }
                 chat.tasks.push(crate::chat::TaskItem {
-                    id: next_id,
+                    id: candidate.to_string(),
                     title,
                     status: status_opt.unwrap_or(crate::chat::TaskStatus::Pending),
                 });

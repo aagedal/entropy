@@ -278,42 +278,65 @@ fn compact_cargo_output(text: &str) -> Option<String> {
     compacted_any.then(|| out.join("\n"))
 }
 
+/// Generic line-run compactor that collapses contiguous runs of lines matching `pred` (of length
+/// `>= min_run`) using `emit_run`, while protecting Rust `---- <test> stdout ----` failure blocks.
+fn compact_line_runs(
+    text: &str,
+    pred: fn(&str) -> bool,
+    min_run: usize,
+    emit_run: impl Fn(&[&str]) -> String,
+) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.iter().filter(|l| pred(l)).count() < min_run {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    let mut in_failure_stdout = false;
+    let mut compacted_any = false;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
+            in_failure_stdout = true;
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if in_failure_stdout && (trimmed == "failures:" || trimmed.starts_with("test result:")) {
+            in_failure_stdout = false;
+        }
+        if !in_failure_stdout && pred(line) {
+            let start = i;
+            while i < lines.len() && pred(lines[i]) {
+                i += 1;
+            }
+            let run = &lines[start..i];
+            if run.len() >= min_run {
+                out.push(emit_run(run));
+                compacted_any = true;
+            } else {
+                for l in run {
+                    out.push((*l).to_string());
+                }
+            }
+            continue;
+        }
+        out.push(line.to_string());
+        i += 1;
+    }
+    compacted_any.then(|| out.join("\n"))
+}
+
 fn is_pytest_passing_line(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed.contains("::") && (trimmed.ends_with(" PASSED") || trimmed.contains(" PASSED ["))
 }
 
 fn compact_pytest_output(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let passing = lines.iter().filter(|l| is_pytest_passing_line(l)).count();
-    if passing < 6 {
-        return None;
-    }
-
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    let mut compacted_any = false;
-    while i < lines.len() {
-        if is_pytest_passing_line(lines[i]) {
-            let start = i;
-            while i < lines.len() && is_pytest_passing_line(lines[i]) {
-                i += 1;
-            }
-            let count = i - start;
-            if count >= 6 {
-                out.push(format!("[pytest: {count} passing tests omitted]"));
-                compacted_any = true;
-            } else {
-                for l in &lines[start..i] {
-                    out.push((*l).to_string());
-                }
-            }
-            continue;
-        }
-        out.push(lines[i].to_string());
-        i += 1;
-    }
-    compacted_any.then(|| out.join("\n"))
+    compact_line_runs(text, is_pytest_passing_line, 6, |run| {
+        format!("[pytest: {} passing tests omitted]", run.len())
+    })
 }
 
 fn is_go_passing_line(line: &str) -> bool {
@@ -402,36 +425,9 @@ fn is_js_passing_line(line: &str) -> bool {
 }
 
 fn compact_js_test_output(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let passing = lines.iter().filter(|l| is_js_passing_line(l)).count();
-    if passing < 8 {
-        return None;
-    }
-
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    let mut compacted_any = false;
-    while i < lines.len() {
-        if is_js_passing_line(lines[i]) {
-            let start = i;
-            while i < lines.len() && is_js_passing_line(lines[i]) {
-                i += 1;
-            }
-            let count = i - start;
-            if count >= 8 {
-                out.push(format!("[test runner: {count} passing tests omitted]"));
-                compacted_any = true;
-            } else {
-                for l in &lines[start..i] {
-                    out.push((*l).to_string());
-                }
-            }
-            continue;
-        }
-        out.push(lines[i].to_string());
-        i += 1;
-    }
-    compacted_any.then(|| out.join("\n"))
+    compact_line_runs(text, is_js_passing_line, 8, |run| {
+        format!("[test runner: {} passing tests omitted]", run.len())
+    })
 }
 
 fn is_unittest_passing_line(line: &str) -> bool {
@@ -440,36 +436,9 @@ fn is_unittest_passing_line(line: &str) -> bool {
 }
 
 fn compact_unittest_output(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let passing = lines.iter().filter(|l| is_unittest_passing_line(l)).count();
-    if passing < 6 {
-        return None;
-    }
-
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    let mut compacted_any = false;
-    while i < lines.len() {
-        if is_unittest_passing_line(lines[i]) {
-            let start = i;
-            while i < lines.len() && is_unittest_passing_line(lines[i]) {
-                i += 1;
-            }
-            let count = i - start;
-            if count >= 6 {
-                out.push(format!("[unittest: {count} passing tests omitted]"));
-                compacted_any = true;
-            } else {
-                for l in &lines[start..i] {
-                    out.push((*l).to_string());
-                }
-            }
-            continue;
-        }
-        out.push(lines[i].to_string());
-        i += 1;
-    }
-    compacted_any.then(|| out.join("\n"))
+    compact_line_runs(text, is_unittest_passing_line, 6, |run| {
+        format!("[unittest: {} passing tests omitted]", run.len())
+    })
 }
 
 fn is_cargo_nextest_pass_line(line: &str) -> bool {
@@ -478,35 +447,9 @@ fn is_cargo_nextest_pass_line(line: &str) -> bool {
 }
 
 fn compact_cargo_nextest_output(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let passes = lines.iter().filter(|l| is_cargo_nextest_pass_line(l)).count();
-    if passes < 6 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    let mut compacted_any = false;
-    while i < lines.len() {
-        if is_cargo_nextest_pass_line(lines[i]) {
-            let start = i;
-            while i < lines.len() && is_cargo_nextest_pass_line(lines[i]) {
-                i += 1;
-            }
-            let count = i - start;
-            if count >= 6 {
-                out.push(format!("[nextest: {count} passing tests omitted]"));
-                compacted_any = true;
-            } else {
-                for l in &lines[start..i] {
-                    out.push((*l).to_string());
-                }
-            }
-            continue;
-        }
-        out.push(lines[i].to_string());
-        i += 1;
-    }
-    compacted_any.then(|| out.join("\n"))
+    compact_line_runs(text, is_cargo_nextest_pass_line, 6, |run| {
+        format!("[nextest: {} passing tests omitted]", run.len())
+    })
 }
 
 fn is_build_progress_line(line: &str) -> bool {
@@ -521,8 +464,8 @@ fn is_build_progress_line(line: &str) -> bool {
     {
         let inside = after_open[..close].trim();
         let rest = after_open[close + 1..].trim_start();
-        let is_pct = inside.ends_with('%')
-            && inside[..inside.len() - 1].trim().bytes().all(|b| b.is_ascii_digit());
+        let pct_digits = inside.strip_suffix('%').map(str::trim);
+        let is_pct = pct_digits.is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
         let is_frac = inside.split_once('/').is_some_and(|(a, b)| {
             !a.is_empty()
                 && !b.is_empty()
@@ -547,35 +490,9 @@ fn is_build_progress_line(line: &str) -> bool {
 }
 
 fn compact_build_progress_output(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    let count = lines.iter().filter(|l| is_build_progress_line(l)).count();
-    if count < 6 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    let mut compacted_any = false;
-    while i < lines.len() {
-        if is_build_progress_line(lines[i]) {
-            let start = i;
-            while i < lines.len() && is_build_progress_line(lines[i]) {
-                i += 1;
-            }
-            let run = i - start;
-            if run >= 6 {
-                out.push(format!("[build: {run} progress lines omitted]"));
-                compacted_any = true;
-            } else {
-                for l in &lines[start..i] {
-                    out.push((*l).to_string());
-                }
-            }
-            continue;
-        }
-        out.push(lines[i].to_string());
-        i += 1;
-    }
-    compacted_any.then(|| out.join("\n"))
+    compact_line_runs(text, is_build_progress_line, 6, |run| {
+        format!("[build: {} progress lines omitted]", run.len())
+    })
 }
 
 fn is_pkg_manager_noise_line(line: &str) -> bool {
@@ -593,34 +510,9 @@ fn is_pkg_manager_noise_line(line: &str) -> bool {
 }
 
 fn compact_pkg_manager_output(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.iter().filter(|l| is_pkg_manager_noise_line(l)).count() < 6 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    let mut compacted_any = false;
-    while i < lines.len() {
-        if is_pkg_manager_noise_line(lines[i]) {
-            let start = i;
-            while i < lines.len() && is_pkg_manager_noise_line(lines[i]) {
-                i += 1;
-            }
-            let run = i - start;
-            if run >= 6 {
-                out.push(format!("[package manager: {run} install/fetch lines omitted]"));
-                compacted_any = true;
-            } else {
-                for l in &lines[start..i] {
-                    out.push((*l).to_string());
-                }
-            }
-            continue;
-        }
-        out.push(lines[i].to_string());
-        i += 1;
-    }
-    compacted_any.then(|| out.join("\n"))
+    compact_line_runs(text, is_pkg_manager_noise_line, 6, |run| {
+        format!("[package manager: {} install/fetch lines omitted]", run.len())
+    })
 }
 
 fn is_git_transfer_progress_line(line: &str) -> bool {
@@ -633,34 +525,9 @@ fn is_git_transfer_progress_line(line: &str) -> bool {
 }
 
 fn compact_git_transfer_output(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.iter().filter(|l| is_git_transfer_progress_line(l)).count() < 6 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    let mut compacted_any = false;
-    while i < lines.len() {
-        if is_git_transfer_progress_line(lines[i]) {
-            let start = i;
-            while i < lines.len() && is_git_transfer_progress_line(lines[i]) {
-                i += 1;
-            }
-            let run = i - start;
-            if run >= 6 {
-                out.push(lines[i - 1].to_string());
-                compacted_any = true;
-            } else {
-                for l in &lines[start..i] {
-                    out.push((*l).to_string());
-                }
-            }
-            continue;
-        }
-        out.push(lines[i].to_string());
-        i += 1;
-    }
-    compacted_any.then(|| out.join("\n"))
+    compact_line_runs(text, is_git_transfer_progress_line, 6, |run| {
+        run.last().copied().unwrap_or_default().to_string()
+    })
 }
 
 fn is_swift_passing_line(line: &str) -> bool {
@@ -669,34 +536,9 @@ fn is_swift_passing_line(line: &str) -> bool {
 }
 
 fn compact_swift_test_output(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.iter().filter(|l| is_swift_passing_line(l)).count() < 6 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    let mut compacted_any = false;
-    while i < lines.len() {
-        if is_swift_passing_line(lines[i]) {
-            let start = i;
-            while i < lines.len() && is_swift_passing_line(lines[i]) {
-                i += 1;
-            }
-            let run = i - start;
-            if run >= 6 {
-                out.push(format!("[swift test: {run} passing test cases omitted]"));
-                compacted_any = true;
-            } else {
-                for l in &lines[start..i] {
-                    out.push((*l).to_string());
-                }
-            }
-            continue;
-        }
-        out.push(lines[i].to_string());
-        i += 1;
-    }
-    compacted_any.then(|| out.join("\n"))
+    compact_line_runs(text, is_swift_passing_line, 6, |run| {
+        format!("[swift test: {} passing test cases omitted]", run.len())
+    })
 }
 
 fn is_tap_ok_line(line: &str) -> bool {
@@ -962,5 +804,19 @@ mod tests {
             "{go_out}"
         );
         assert!(go_out.contains("FAIL\texample.com/broken"), "{go_out}");
+
+        // Empty percentage `[%]` must not match build progress, and Rust failure stdout blocks
+        // must remain intact across downstream compactors.
+        assert!(!is_build_progress_line("[%] Building target"));
+        let mut rust_fail = String::from("---- tests::logs stdout ----\n");
+        for i in 1..=8 {
+            rust_fail.push_str(&format!("PASS [0.01s] fake::nextest_{i}\n"));
+        }
+        rust_fail.push_str("failures:\n    tests::logs\ntest result: FAILED. 0 passed; 1 failed\n");
+        let preserved = compact_command_output(&rust_fail);
+        assert!(
+            preserved.contains("PASS [0.01s] fake::nextest_1"),
+            "failure stdout block must not be compacted:\n{preserved}"
+        );
     }
 }

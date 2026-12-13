@@ -440,6 +440,11 @@ where
                         if chat_id == chat.id {
                             if let Some(ckpt) = checkpoint {
                                 checkpoints.push(ckpt);
+                                if checkpoints.len() > crate::state::MAX_PERSISTED_CHECKPOINTS {
+                                    let excess =
+                                        checkpoints.len() - crate::state::MAX_PERSISTED_CHECKPOINTS;
+                                    checkpoints.drain(..excess);
+                                }
                                 redo_checkpoints.clear();
                                 let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
                             }
@@ -805,6 +810,7 @@ where
                         prompt_cfg.commands = cfg.capabilities.bash;
                         prompt_cfg.subagents = cfg.capabilities.subagents;
                         prompt_cfg.skills = discovered_skills;
+                        prompt_cfg.trust_project_prompts = cfg.workspace_trusted;
                         let system_val = json!({
                             "role": "system",
                             "content": entropy::prompt::build(&prompt_cfg)
@@ -1044,6 +1050,11 @@ where
                         match redo.restore_with_redo_in(std::slice::from_ref(&cfg.workspace_root)) {
                             Ok((report, undo)) => {
                                 checkpoints.push(undo);
+                                if checkpoints.len() > crate::state::MAX_PERSISTED_CHECKPOINTS {
+                                    let excess =
+                                        checkpoints.len() - crate::state::MAX_PERSISTED_CHECKPOINTS;
+                                    checkpoints.drain(..excess);
+                                }
                                 let _ = cfg.store.save_checkpoints(&project_id, &chat.id, &checkpoints);
                                 write_ok(
                                     &writer,
@@ -1258,7 +1269,7 @@ where
                             continue;
                         }
                         if let Some(t) = think.as_deref() {
-                            let Some(parsed) = parse_reasoning_effort(t) else {
+                            let Some(parsed) = ReasoningEffort::parse(t) else {
                                 write_err(
                                     &writer,
                                     req_id,
@@ -1643,20 +1654,7 @@ fn rpc_persistent_runner(
     {
         return Some(runner.clone());
     }
-    let inner: Arc<dyn entropy::CommandRunner> = if sandbox.is_enabled() {
-        let extra_paths: Vec<PathBuf> = config
-            .sandbox_writable_paths
-            .iter()
-            .filter_map(|raw| entropy::expand_sandbox_path(raw, workspace_root))
-            .collect();
-        Arc::new(
-            entropy::SandboxedShellRunner::new(workspace_root, sandbox)
-                .with_extra_writable_paths(extra_paths),
-        )
-    } else {
-        Arc::new(entropy::LocalShellRunner::new(workspace_root))
-    };
-    let wrapped = Arc::new(entropy::PersistentShellRunner::new(inner, workspace_root));
+    let wrapped = crate::build_persistent_shell_runner(workspace_root, sandbox, config);
     *slot = Some((sandbox, wrapped.clone()));
     Some(wrapped)
 }
@@ -1776,17 +1774,6 @@ fn approval_policy_label(policy: ApprovalPolicy) -> &'static str {
         ApprovalPolicy::Commands => "commands",
         ApprovalPolicy::Everything => "everything",
         ApprovalPolicy::Never => "never",
-    }
-}
-
-fn parse_reasoning_effort(raw: &str) -> Option<ReasoningEffort> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Some(ReasoningEffort::Auto),
-        "off" | "none" => Some(ReasoningEffort::Off),
-        "low" => Some(ReasoningEffort::Low),
-        "medium" | "med" => Some(ReasoningEffort::Medium),
-        "high" => Some(ReasoningEffort::High),
-        _ => None,
     }
 }
 

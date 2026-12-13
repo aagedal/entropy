@@ -667,8 +667,14 @@ fn apply_indented_spans(
         // - Otherwise strip `new_indent` (when `old_indent` is non-empty) or `""` (top-level).
         let file_indent = m.file_indent.as_str();
         let base_indent = if old_indent.is_empty() {
-            if !file_indent.is_empty() && new_indent.starts_with(file_indent) {
-                file_indent
+            if !file_indent.is_empty() && !new_indent.is_empty() {
+                if new_indent.starts_with(file_indent) {
+                    file_indent
+                } else if file_indent.starts_with(new_indent) {
+                    new_indent
+                } else {
+                    ""
+                }
             } else {
                 ""
             }
@@ -704,7 +710,6 @@ fn apply_indented_spans(
     out
 }
 
-/// Order-sensitive LCS token similarity (`2 * lcs / (|a| + |b|)`) so transposed expressions
 /// Formats 1-based line numbers (and brief previews when few) for ambiguous edit matches.
 fn format_ambiguous_match_locations(text: &str, byte_positions: &[usize]) -> String {
     let mut lines = Vec::with_capacity(byte_positions.len().min(6));
@@ -773,6 +778,7 @@ fn tokenize_code_line(s: &str, cap: usize) -> Vec<&str> {
     toks
 }
 
+/// Order-sensitive LCS token similarity (`2 * lcs / (|a| + |b|)`) so transposed expressions
 /// such as `return a - b;` vs `return b - a;` cannot score 1.0 and trigger a silent mis-edit.
 fn token_similarity(a: &str, b: &str) -> f32 {
     if a == b {
@@ -1482,5 +1488,14 @@ mod tests {
         assert!(err.contains("Closest lines"), "{err}");
         assert!(err.contains("fn compute_total(a: i32, b: i32) -> i32 {"), "{err}");
         assert!(!err.contains("\tfn compute_total"), "closest snippet must not include tab line-number gutter: {err}");
+
+        // Model omits 8-space outer indent in old_string and guesses 4-space indent in new_string:
+        // must normalize cleanly to 8 spaces instead of double-indenting to 12 spaces.
+        let deep = "def outer():\n    def inner():\n        x = 1\n        y = 2\n";
+        let deep_out = apply_edit("app.py", deep, "x = 1\ny = 2", "    x = 10\n    y = 20", false).unwrap();
+        assert_eq!(
+            deep_out.updated,
+            "def outer():\n    def inner():\n        x = 10\n        y = 20\n"
+        );
     }
 }

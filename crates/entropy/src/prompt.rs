@@ -409,11 +409,11 @@ pub fn append_project_memory_bullets_capped(
 
     for raw in bullets {
         let existing_len = read_contained_project_file(workspace_root, PROJECT_MEMORY_FILE)
-            .map(|s| s.trim().len())
+            .map(|s| s.trim().chars().count())
             .unwrap_or(0);
         // Estimate the length after appending `- <note>\n` (plus `# Project Memory\n\n` if new).
         let overhead = if existing_len == 0 { 22 } else { 4 };
-        if existing_len + overhead + raw.trim().len() > MAX_MEMORY_CHARS {
+        if existing_len + overhead + raw.trim().chars().count() > MAX_MEMORY_CHARS {
             skipped_over_cap += 1;
             continue;
         }
@@ -445,7 +445,7 @@ pub async fn distill_project_memory(
     );
 
     let existing = load_project_memory(workspace_root).unwrap_or_default();
-    let remaining_budget = MAX_MEMORY_CHARS.saturating_sub(existing.len());
+    let remaining_budget = MAX_MEMORY_CHARS.saturating_sub(existing.chars().count());
     anyhow::ensure!(
         remaining_budget >= 40,
         "{PROJECT_MEMORY_FILE} is already near its {MAX_MEMORY_CHARS}-char cap; trim it with `/memory edit` first"
@@ -751,7 +751,7 @@ fn append_project_instructions(main: &Path, prompt: &mut String) {
                         name.to_string()
                     };
                     prompt.push_str(&format!("\nProject instructions ({label}):\n\n{clipped}\n"));
-                    remaining = remaining.saturating_sub(clipped.len());
+                    remaining = remaining.saturating_sub(clipped.chars().count());
                     break;
                 }
             }

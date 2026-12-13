@@ -926,6 +926,31 @@ impl Workspace {
         cancel: watch::Receiver<bool>,
         on_output: Option<OutputCallback>,
     ) -> String {
+        self.run_streaming_for_call_masked(
+            call_id,
+            name,
+            arguments,
+            max_inline_chars,
+            defer_post_edit,
+            cancel,
+            on_output,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_streaming_for_call_masked(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        max_inline_chars: Option<usize>,
+        defer_post_edit: bool,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+        secret_masker: Option<&crate::secrets::SecretMasker>,
+    ) -> String {
         let raw_args = if arguments.trim().is_empty() { "{}" } else { arguments };
         let defs = self.cached_definitions();
         let schema = crate::wire::find_tool_parameters_schema(defs, name);
@@ -970,6 +995,21 @@ impl Workspace {
                 let head_pct = if name == "bash" { 20 } else { 60 };
                 if let Some(cap) = max_inline_chars {
                     if !call_id.is_empty() {
+                        if !crate::attachments::is_encoded_tool_image(&text) {
+                            if let Some(masker) = secret_masker {
+                                if let std::borrow::Cow::Owned(masked) = masker.mask(&text) {
+                                    text = masked;
+                                }
+                            } else {
+                                let fallback = crate::secrets::SecretMasker::from_provider_env(
+                                    &self.secret_env_vars,
+                                    &[],
+                                );
+                                if let std::borrow::Cow::Owned(masked) = fallback.mask(&text) {
+                                    text = masked;
+                                }
+                            }
+                        }
                         offload_if_large_for_workspace_with_head_pct_async(
                             text,
                             call_id.to_string(),
@@ -1306,10 +1346,11 @@ impl Workspace {
             let content = if full_lines {
                 std::borrow::Cow::Borrowed(*line)
             } else {
-                if line.len() > MAX_LINE {
+                let clipped = clip_inline(line, MAX_LINE);
+                if clipped.len() != line.len() {
                     any_line_clipped = true;
                 }
-                std::borrow::Cow::Owned(clip_inline(line, MAX_LINE))
+                std::borrow::Cow::Owned(clipped)
             };
             let formatted = if line_numbers {
                 format!("{line_no}: {content}\n")
@@ -2707,15 +2748,17 @@ async fn git_porcelain_paths(
     if !scope_rel.as_os_str().is_empty() {
         cmd.arg("--").arg(scope_rel);
     }
-    let out = tokio::time::timeout(
-        Duration::from_secs(3),
-        cmd.current_dir(git_root)
-            .stdin(std::process::Stdio::null())
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    cmd.current_dir(git_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let child = crate::tools::spawn_tokio_command(&mut cmd).ok()?;
+    let out = tokio::time::timeout(Duration::from_secs(3), child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -2732,24 +2775,66 @@ async fn git_porcelain_paths(
         if path.is_empty() {
             continue;
         }
-        let abs = git_root.join(&path);
-        if !abs.starts_with(canon_workspace) {
-            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-                let _ = entries.next();
-            }
-            continue;
-        }
-        if x == b'?' && y == b'?' {
-            untracked.insert(path);
+        let is_rename_or_copy = matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C');
+        let orig_path = if is_rename_or_copy {
+            entries
+                .next()
+                .map(|b| String::from_utf8_lossy(b).to_string())
+                .filter(|s| !s.is_empty())
         } else {
-            dirty.insert(path);
-            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-                // Skip original rename path record in `-z` format.
-                let _ = entries.next();
+            None
+        };
+        if git_root.join(&path).starts_with(canon_workspace) {
+            if x == b'?' && y == b'?' {
+                untracked.insert(path);
+            } else {
+                dirty.insert(path);
             }
+        }
+        if let Some(orig) = orig_path
+            && git_root.join(&orig).starts_with(canon_workspace)
+        {
+            dirty.insert(orig);
         }
     }
     Some((dirty, untracked))
+}
+
+async fn read_git_head_blob_bounded(git_root: &Path, rel: &str) -> Option<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt as _;
+    let spec = format!("HEAD:{rel}");
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(["show", &spec])
+        .current_dir(git_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = crate::tools::spawn_tokio_command(&mut cmd).ok()?;
+    let stdout = child.stdout.take()?;
+    let limit = crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES + 1;
+    let fut = async move {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(limit);
+        let _ = limited.read_to_end(&mut buf).await;
+        if buf.len() as u64 > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return None;
+        }
+        let status = child.wait().await.ok()?;
+        if status.success() {
+            Some(Some(buf))
+        } else {
+            // File did not exist in HEAD (newly staged or rename destination).
+            Some(None)
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn read_regular_checkpoint_bytes(path: &Path) -> Option<Vec<u8>> {
@@ -2825,25 +2910,14 @@ async fn record_git_bash_changes(
         ckpt.record_initial_bytes(&snap.git_root.join(rel), None);
     }
     // Any tracked file that was clean at `HEAD` before `bash` and is now modified/deleted gets
-    // its exact `HEAD` bytes recorded so `/undo` restores it cleanly.
+    // its exact `HEAD` bytes recorded so `/undo` restores it cleanly (and newly staged or
+    // rename-destination files absent from `HEAD` are recorded as `None` to delete on `/undo`).
     for rel in post_dirty
         .difference(&snap.pre_dirty)
         .take(MAX_BASH_CHECKPOINT_FILES)
     {
-        let spec = format!("HEAD:{rel}");
-        let res = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::process::Command::new("git")
-                .args(["show", &spec])
-                .current_dir(&snap.git_root)
-                .stdin(std::process::Stdio::null())
-                .output(),
-        )
-        .await;
-        if let Ok(Ok(out)) = res
-            && out.status.success()
-        {
-            ckpt.record_initial_bytes(&snap.git_root.join(rel), Some(out.stdout));
+        if let Some(head_bytes) = read_git_head_blob_bounded(&snap.git_root, rel).await {
+            ckpt.record_initial_bytes(&snap.git_root.join(rel), head_bytes);
         }
     }
     // Commit pre-existing dirty/untracked snapshots ONLY when `bash` actually modified or deleted them.

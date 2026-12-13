@@ -638,11 +638,38 @@ pub fn parse_skill_md(
             offset += line.len();
         }
         if let Some(end) = fm_end {
-            let fm = &after_open[..end];
-            for line in fm.lines() {
+            let fm_lines: Vec<&str> = after_open[..end].lines().collect();
+            let mut i = 0usize;
+            while i < fm_lines.len() {
+                let line = fm_lines[i];
+                // Only inspect top-level keys so nested YAML mappings (e.g. `author:\n  name:`)
+                // cannot clobber the skill's `name` or `description`.
+                if line.starts_with([' ', '\t']) {
+                    i += 1;
+                    continue;
+                }
                 if let Some((k, v)) = line.split_once(':') {
                     let key = k.trim();
-                    let val = unquote_yaml(v.trim());
+                    let raw_val = v.trim();
+                    let val = if matches!(raw_val, "|" | ">" | "|-" | ">-") {
+                        let mut block_parts = Vec::new();
+                        let mut j = i + 1;
+                        while j < fm_lines.len() {
+                            let next = fm_lines[j];
+                            if next.starts_with([' ', '\t']) {
+                                block_parts.push(next.trim());
+                                j += 1;
+                            } else if next.trim().is_empty() {
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        i = j.saturating_sub(1);
+                        block_parts.join(" ")
+                    } else {
+                        unquote_yaml(raw_val)
+                    };
                     match key {
                         "name" if !val.is_empty() => {
                             let s = slugify(&val);
@@ -654,6 +681,7 @@ pub fn parse_skill_md(
                         _ => {}
                     }
                 }
+                i += 1;
             }
             body = after_open[rest_start..].trim().to_string();
         } else {
@@ -834,5 +862,20 @@ mod tests {
         assert_eq!(skill.name, "bom-skill");
         assert_eq!(skill.description, "Handles BOM");
         assert_eq!(skill.instructions, "Do the work.");
+    }
+
+    #[test]
+    fn parse_skill_md_ignores_nested_frontmatter_keys_and_handles_block_scalars() {
+        let raw = "---\nname: top-skill\ndescription: >\n  First line\n  second line\nauthor:\n  name: Jane Doe\n  description: Wrong nested\n---\nBody instructions.\n";
+        let skill = parse_skill_md(
+            raw,
+            "fallback",
+            SkillScope::Project,
+            PathBuf::from("/tmp/top-skill/SKILL.md"),
+        )
+        .expect("should parse skill");
+        assert_eq!(skill.name, "top-skill");
+        assert_eq!(skill.description, "First line second line");
+        assert_eq!(skill.instructions, "Body instructions.");
     }
 }

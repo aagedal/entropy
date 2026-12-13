@@ -1020,18 +1020,7 @@ pub async fn complete_text(
         body["reasoning_effort"] = json!("none");
         body["chat_template_kwargs"] = json!({ "enable_thinking": false });
     }
-    let opts = StreamOptions {
-        idle_timeout: endpoint
-            .stream_idle_timeout_secs
-            .map(Duration::from_secs)
-            .unwrap_or_else(|| {
-                crate::models::default_stream_idle_timeout(
-                    &endpoint.completions_url,
-                    &endpoint.model,
-                )
-            }),
-        ..StreamOptions::default()
-    };
+    let opts = StreamOptions::for_endpoint(endpoint);
     let response =
         send_request_with_retry(client, endpoint, wire, &body, false, opts, None)
             .await?;
@@ -1047,6 +1036,19 @@ pub async fn complete_text(
     Ok(extract_text_response(wire, &payload))
 }
 
+pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    base.starts_with("gpt-5")
+        || base.starts_with("gpt-6")
+        || base == "o1"
+        || base.starts_with("o1-")
+        || base == "o3"
+        || base.starts_with("o3-")
+        || base == "o4"
+        || base.starts_with("o4-")
+}
+
 /// Builds a non-streaming text completion payload that preserves the conversation's exact
 /// `system_prompt`, `tools`, and message prefix (with tool calling disabled via `tool_choice: none`)
 /// so prompt-caching cloud APIs and local `llama-server` KV caches hit on the warm prefix during
@@ -1060,11 +1062,7 @@ pub fn build_cached_prefix_text_request(
     max_tokens: u32,
     cache_hint: Option<&CacheHint>,
 ) -> Value {
-    let lower_model = endpoint.model.to_ascii_lowercase();
-    let is_openai_reasoning = lower_model.starts_with("gpt-5")
-        || lower_model.starts_with("o1")
-        || lower_model.starts_with("o3")
-        || lower_model.starts_with("o4");
+    let is_openai_reasoning = is_openai_reasoning_model(&endpoint.model);
     match wire {
         WireProtocol::OpenAiCompletions => {
             let local_endpoint = is_local_url(&endpoint.completions_url);
@@ -1161,6 +1159,7 @@ pub fn build_cached_prefix_text_request(
             body
         }
         WireProtocol::GoogleGenAi => {
+            let lower_model = endpoint.model.to_ascii_lowercase();
             let effective_max = if lower_model.contains("2.5") || lower_model.contains("gemini-3") {
                 max_tokens.saturating_add(1_024)
             } else {
@@ -1206,18 +1205,7 @@ pub async fn complete_cached_prefix_text(
         max_tokens,
         cache_hint,
     );
-    let opts = StreamOptions {
-        idle_timeout: endpoint
-            .stream_idle_timeout_secs
-            .map(Duration::from_secs)
-            .unwrap_or_else(|| {
-                crate::models::default_stream_idle_timeout(
-                    &endpoint.completions_url,
-                    &endpoint.model,
-                )
-            }),
-        ..StreamOptions::default()
-    };
+    let opts = StreamOptions::for_endpoint(endpoint);
     let response =
         send_request_with_retry(client, endpoint, wire, &body, false, opts, None).await?;
     let payload: Value = tokio::time::timeout(opts.idle_timeout, response.json())
@@ -1948,11 +1936,7 @@ pub fn build_text_request(
 ) -> Value {
     match wire {
         WireProtocol::OpenAiCompletions => {
-            let lower_model = model.to_ascii_lowercase();
-            let is_reasoning_model = lower_model.starts_with("gpt-5")
-                || lower_model.starts_with("o1")
-                || lower_model.starts_with("o3")
-                || lower_model.starts_with("o4");
+            let is_reasoning_model = is_openai_reasoning_model(model);
             let mut body = json!({
                 "model": model,
                 "messages": [
@@ -1981,13 +1965,9 @@ pub fn build_text_request(
         }
         WireProtocol::OpenAiResponses => {
             let msgs = vec![json!({ "role": "user", "content": user_prompt })];
-            // OpenAI reasoning models (gpt-5, o1, o3, o4) reject explicit `temperature` and charge
+            // OpenAI reasoning models (gpt-5, gpt-6, o1, o3, o4) reject explicit `temperature` and charge
             // reasoning tokens against `max_output_tokens`, which can starve short 350–1024 budgets.
-            let lower_model = model.to_ascii_lowercase();
-            let is_reasoning_model = lower_model.starts_with("gpt-5")
-                || lower_model.starts_with("o1")
-                || lower_model.starts_with("o3")
-                || lower_model.starts_with("o4");
+            let is_reasoning_model = is_openai_reasoning_model(model);
             let effective_max = if is_reasoning_model {
                 max_tokens.saturating_add(1_024)
             } else {

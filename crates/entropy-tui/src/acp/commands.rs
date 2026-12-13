@@ -682,6 +682,7 @@ fn format_acp_context_breakdown(sess: &AcpSession) -> String {
     prompt_cfg.commands = sess.capabilities.bash;
     prompt_cfg.subagents = sess.capabilities.subagents;
     prompt_cfg.skills = sess.skills.clone();
+    prompt_cfg.trust_project_prompts = sess.workspace_trusted;
     let system_val = json!({
         "role": "system",
         "content": entropy::prompt::build(&prompt_cfg)

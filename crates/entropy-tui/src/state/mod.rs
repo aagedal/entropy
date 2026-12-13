@@ -166,7 +166,7 @@ impl TranscriptCache {
 }
 
 /// CLI flag overrides preserved so accepting workspace trust mid-session does not clobber explicit CLI flags.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CliConfigOverrides {
     pub profile: Option<String>,
     pub provider: Option<String>,
@@ -181,6 +181,26 @@ pub struct CliConfigOverrides {
     pub web_fetch: bool,
     pub web_search: bool,
     pub persistent_shell: bool,
+}
+
+impl std::fmt::Debug for CliConfigOverrides {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliConfigOverrides")
+            .field("profile", &self.profile)
+            .field("provider", &self.provider)
+            .field("url", &self.url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("model", &self.model)
+            .field("context", &self.context)
+            .field("think", &self.think)
+            .field("approvals", &self.approvals)
+            .field("sandbox", &self.sandbox)
+            .field("check", &self.check)
+            .field("web_fetch", &self.web_fetch)
+            .field("web_search", &self.web_search)
+            .field("persistent_shell", &self.persistent_shell)
+            .finish()
+    }
 }
 
 /// Untrusted `.entropy/config.toml` metadata held while awaiting explicit user trust in TUI.
@@ -1231,24 +1251,8 @@ impl AppState {
         {
             return runner.clone();
         }
-        let inner: Arc<dyn entropy::CommandRunner> = if self.sandbox.is_enabled() {
-            let extra_paths: Vec<PathBuf> = self
-                .config
-                .sandbox_writable_paths
-                .iter()
-                .filter_map(|raw| entropy::expand_sandbox_path(raw, &self.workspace_root))
-                .collect();
-            Arc::new(
-                entropy::SandboxedShellRunner::new(&self.workspace_root, self.sandbox)
-                    .with_extra_writable_paths(extra_paths),
-            )
-        } else {
-            Arc::new(entropy::LocalShellRunner::new(&self.workspace_root))
-        };
-        let wrapped = Arc::new(entropy::PersistentShellRunner::new(
-            inner,
-            &self.workspace_root,
-        ));
+        let wrapped =
+            crate::build_persistent_shell_runner(&self.workspace_root, self.sandbox, &self.config);
         self.persistent_runner = Some((self.sandbox, wrapped.clone()));
         wrapped
     }
@@ -1814,12 +1818,12 @@ impl AppState {
         self.scroll_to_line(target_line);
     }
 
-    pub fn start_new_chat(&mut self) {
-        if self.busy {
-            self.sessions.stop(&self.chat.id);
+    /// Resets transient per-turn/per-session UI and runtime tracking state when switching,
+    /// starting, forking, or rewinding a session.
+    pub(crate) fn reset_transient_session_state(&mut self, clear_checkpoints: bool, clear_notices: bool) {
+        if clear_notices {
+            self.notices.clear();
         }
-        self.chat = Chat::new(&self.project_id);
-        self.notices.clear();
         self.streaming_content.clear();
         self.streaming_reasoning.clear();
         self.live_tool_outputs.clear();
@@ -1827,22 +1831,34 @@ impl AppState {
         self.tool_durations_ms.clear();
         self.turn_started_at = None;
         self.step_started_at = None;
+        self.busy_label = None;
         self.pending_approval = None;
+        self.approval_feedback = None;
         self.queued_prompt = None;
         self.queued_turn_items.clear();
         self.close_transcript_search();
         self.active_subagents.clear();
         self.subagent_order.clear();
-        self.checkpoints.clear();
+        if clear_checkpoints {
+            self.checkpoints.clear();
+        }
         self.redo_checkpoints.clear();
         self.sessions.file_tracker().clear();
         self.sessions.clear_session_approvals();
-        self.emitted_message_count = 0;
         self.invalidate_transcript_cache();
         self.usage_used = 0;
         self.usage_cached = 0;
         self.usage_cache_write = 0;
         self.reset_session_telemetry();
+    }
+
+    pub fn start_new_chat(&mut self) {
+        if self.busy {
+            self.sessions.stop(&self.chat.id);
+        }
+        self.chat = Chat::new(&self.project_id);
+        self.reset_transient_session_state(true, true);
+        self.emitted_message_count = 0;
         self.compact_seq = self.compact_seq.wrapping_add(1);
         self.busy = false;
         self.scroll_to_bottom();
@@ -2007,17 +2023,8 @@ impl AppState {
                 return false;
             }
             self.chat.messages.truncate(msg_idx);
-            self.invalidate_transcript_cache();
             self.chat.prune_state = Default::default();
-            self.redo_checkpoints.clear();
-            self.sessions.file_tracker().clear();
-            self.sessions.clear_session_approvals();
-            self.active_subagents.clear();
-            self.subagent_order.clear();
-            self.usage_used = 0;
-            self.usage_cached = 0;
-            self.usage_cache_write = 0;
-            self.reset_session_telemetry();
+            self.reset_transient_session_state(false, false);
             self.emitted_message_count = self.emitted_message_count.min(msg_idx);
             if let Some(comp) = &self.chat.compaction
                 && comp.before_index > msg_idx
@@ -2040,18 +2047,7 @@ impl AppState {
             match self.store.save(&mut forked) {
                 Ok(()) => {
                     self.chat = forked;
-                    self.invalidate_transcript_cache();
-                    self.notices.clear();
-                    self.checkpoints.clear();
-                    self.redo_checkpoints.clear();
-                    self.sessions.file_tracker().clear();
-                    self.sessions.clear_session_approvals();
-                    self.active_subagents.clear();
-                    self.subagent_order.clear();
-                    self.usage_used = 0;
-                    self.usage_cached = 0;
-                    self.usage_cache_write = 0;
-                    self.reset_session_telemetry();
+                    self.reset_transient_session_state(true, true);
                     self.emitted_message_count = 0;
                     self.push_notice(
                         format!("Forked from turn before message #{msg_idx} into \"{}\".", self.chat.title),
@@ -2400,26 +2396,9 @@ impl AppState {
                 self.active_turn_id = self.active_turn_id.wrapping_add(1);
                 self.compact_seq = self.compact_seq.wrapping_add(1);
                 self.chat = loaded;
-                self.invalidate_transcript_cache();
-                self.notices.clear();
-                self.streaming_content.clear();
-                self.streaming_reasoning.clear();
-                self.live_tool_outputs.clear();
-                self.turn_started_at = None;
-                self.pending_approval = None;
-                self.queued_prompt = None;
-                self.active_subagents.clear();
-                self.subagent_order.clear();
-                self.checkpoints.clear();
-                self.redo_checkpoints.clear();
-                self.sessions.file_tracker().clear();
-                self.sessions.clear_session_approvals();
+                self.reset_transient_session_state(true, true);
                 self.emitted_message_count = 0;
                 self.busy = false;
-                self.usage_used = 0;
-                self.usage_cached = 0;
-                self.usage_cache_write = 0;
-                self.reset_session_telemetry();
                 self.hydrate_loaded_session();
                 self.scroll_to_bottom();
                 self.push_notice(format!("Resumed session \"{}\".", self.chat.title), false);

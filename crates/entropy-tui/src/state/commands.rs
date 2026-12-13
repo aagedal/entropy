@@ -1087,19 +1087,7 @@ impl AppState {
                 match self.store.save(&mut forked) {
                     Ok(()) => {
                         self.chat = forked;
-                        self.invalidate_transcript_cache();
-                        self.sessions.file_tracker().clear();
-                        self.sessions.clear_session_approvals();
-                        self.notices.clear();
-                        self.queued_prompt = None;
-                        self.checkpoints.clear();
-                        self.redo_checkpoints.clear();
-                        self.active_subagents.clear();
-                        self.subagent_order.clear();
-                        self.usage_used = 0;
-                        self.usage_cached = 0;
-                        self.usage_cache_write = 0;
-                        self.reset_session_telemetry();
+                        self.reset_transient_session_state(true, true);
                         self.emitted_message_count = 0;
                         self.push_notice(
                             format!("Forked into new branch \"{}\" ({count} messages).", self.chat.title),

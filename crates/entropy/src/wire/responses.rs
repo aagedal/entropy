@@ -101,16 +101,7 @@ pub fn build_responses_request_with_options(
             }
         }
     }
-    let lower_model = model.to_ascii_lowercase();
-    let base_model = lower_model.rsplit('/').next().unwrap_or(lower_model.as_str());
-    let is_responses_reasoning_model = base_model.starts_with("gpt-5")
-        || base_model.starts_with("gpt-6")
-        || base_model == "o1"
-        || base_model.starts_with("o1-")
-        || base_model == "o3"
-        || base_model.starts_with("o3-")
-        || base_model == "o4"
-        || base_model.starts_with("o4-");
+    let is_responses_reasoning_model = super::is_openai_reasoning_model(model);
     let reasoning_active = reasoning_effort != ReasoningEffort::Off
         && (body.get("reasoning").is_some() || is_responses_reasoning_model);
     if reasoning_active {
@@ -466,6 +457,14 @@ pub fn consume_responses_sse(
                     reply.content.push_str(d);
                 }
             }
+            "response.output_text.done" => {
+                if reply.content.is_empty()
+                    && let Some(t) = value["text"].as_str()
+                    && !t.is_empty()
+                {
+                    reply.content.push_str(t);
+                }
+            }
             "response.refusal.delta" => {
                 if let Some(d) = value["delta"].as_str() {
                     reply.refusal.push_str(d);
@@ -562,11 +561,19 @@ pub fn consume_responses_sse(
                     block.insert("encrypted_content".into(), json!(enc));
                     reply.reasoning_blocks.push(Value::Object(block));
                 } else if item["type"].as_str() == Some("message")
-                    && reply.refusal.is_empty()
                     && let Some(parts) = item["content"].as_array()
                 {
+                    let fill_text = reply.content.is_empty();
+                    let fill_refusal = reply.refusal.is_empty();
                     for part in parts {
-                        if part["type"].as_str() == Some("refusal")
+                        if fill_text
+                            && part["type"].as_str() == Some("output_text")
+                            && let Some(t) = part["text"].as_str()
+                            && !t.is_empty()
+                        {
+                            reply.content.push_str(t);
+                        } else if fill_refusal
+                            && part["type"].as_str() == Some("refusal")
                             && let Some(r) = part["refusal"].as_str()
                             && !r.trim().is_empty()
                         {
