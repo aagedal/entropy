@@ -2,6 +2,25 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.11.0] - 2026-12-13
+
+### TUI Rendering Performance, Themes & UX
+- **60 FPS frame coalescing & incremental streaming caches**: Added incremental `StreamingRenderCache` and `StreamingThinkingCache` prefix/tail caching, lock-free thread-local theme caching, zero-allocation `Cow` terminal sanitization, bounded `O(max_cols)` inline truncation, plain/ASCII wrapping fast paths, and cached transcript search (`TranscriptSearchCache`), diff overlays (`DiffOverlayCache`), and `@file` suggestions (`AtSuggestCache`), while pacing high-frequency streaming bursts to a 16ms frame budget with immediate redraws for input, approvals, and turn completion.
+- **Live-preview `/theme` picker, new palettes & reasoning/tool separation**: Added 6 curated truecolor palettes (`tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `nord`, `rose-pine`) with an interactive `/theme` modal featuring live palette swatches and a 5-row live sample preview; separated reasoning blocks from tool executions across all themes with dedicated semantic tokens (`think_border`, `think_fg`, `think_bg`, `tool_bg`, `tool_accent`), italic dotted thought rails, and solid framed tool cards; added an animated idle launch prism screen with wordmark shimmer, orbital particles, and rippling swatches.
+- **Actionable `/status` view, hot-reloaded config & shortcut fallbacks**: Enhanced all 4 `/status` tabs with explicit `→ <how to change>` hints, quick-edit hotkeys (`[p]` provider, `[m]` model, `[t]` theme, `[e]` edit config), and live config hot-reload after `/config edit` (guarded by `mutate_global_config_file` to prevent overwriting malformed TOML); added `F2`/`F3`/`F4` non-Alt fallbacks and opt-in `macos_option_shortcuts`; preserved auto-detect across `/config save` and rejected non-model probe JSON; added instant substring-preserving `Ctrl+F` highlighting, an 8-step fractional context gauge, live tool elapsed timers, `~N tok` draft estimates, and picker `(cur/total)` counters.
+
+### Long-Context Harness (256k–1M) & Local KV-Cache Scaling
+- **Window-scaled output caps, pruning & compaction**: Split read `inline_output_cap` (48 KB at 256k, 84 KB at 1M+, `subagent_inline_output_cap` up to 32 KB) from non-read tools (`bash`/`grep`/`glob` capped at 28 KB); scaled Stage 1 pruning and Stage 2 compaction parameters (`keep_recent_tokens`, retention counts, `prune_ratio`, `min_prune_epoch_savings`, summary budget, and `0.95` cache-reusing `safe_ceiling`) plus local idle/synthesis timeouts (`600s` at `>=250k`, `900s` at `>=500k`) for 256k–1M context windows.
+- **Prompt & KV-cache alignment**: Added the 4th Anthropic ephemeral prompt-cache breakpoint on the penultimate `user` message, probed `llama-server` `/props` for `total_slots` to reserve Slot 0 for the parent while clamping `CapableLocal` sub-agent concurrency and pinning `SUBAGENT_CACHE_SLOT`, and added KV-cache prefix byte-stability regression coverage.
+
+### Security, Secret Masking & Core Reliability
+- **Provider secret stripping & streaming redaction**: Added `SecretMasker` and `StreamingSecretMasker` to strip built-in and config-defined provider secret env vars from local, persistent, and sandboxed child shells (including sub-agents and `!cmd`) and redact raw, multiline, JSON-escaped, URL-encoded, and 3-phase base64-aligned secrets across streaming tool output, offloaded temp files, hook/sub-agent outputs, and composer history.
+- **Approval, worktree & skill-import hardening**: Auto-allowed leading relative `cd <subpath> && <safe>` chains while keeping path escapes gated; closed approval bypasses across `xargs`/`find -exec` (re-quoting argv and unwrapping for custom `deny_commands`), `git branch`, `git grep --open-files-in-pager`, `python3 -m`/`uv run`/`npx --no-install`, `eslint`/`biome`, `node`/`mypy`/`jest`/`vitest`/`bun`/`unittest`, `mkfs`, and stdin-piped `dd`; rejected out-of-workspace sub-agent worktree patches; and hardened skill importer Git URLs, `0o700` temp dirs, and `git clone` timeouts (`ProcessGroupKillGuard`).
+- **Core engine, wire, LSP & TUI/ACP/RPC fixes**: Serialized Unix subprocess spawns via `spawn_tokio_command`, preserved pre-bash Git checkpoints across idle auto-backgrounding, added split multi-byte UTF-8 buffering in `HeadTailBuffer`, stripped orphaned/unmatched `role: "tool"` wire messages instead of synthesizing unmatched IDs, guarded sampling overrides on reasoning models and text tool-call extraction when `disable_tool_calls` is set, fixed stale `LspManager` diagnostics, fixed TUI `TurnFinished` disk overwrite, `Ctrl+W` UTF-8 panic in search, `_snake_case` italic leaks, and multi-line CSS block comments.
+
+### Benchmarking
+- **256k / 1M long-context benchmark suite (`--suite long`)**: Added hidden-graded `L1-256k-ledger-audit` (256k) and `L2-1m-monorepo-migration` (1M) tasks under `benchmarks/context-bench/long_tasks/` with per-scenario `min_timeout_s` and proxy `upstream_timeout` support, verified on `Qwen4-35B-A3B` (`llama-server`, 1M ctx) with 85.1% and 92.4% KV-cache hit rates.
+
 ## [0.10.0] - 2026-12-12
 
 ### TUI Overhaul & Daily-Driver UX
