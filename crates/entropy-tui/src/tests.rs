@@ -292,6 +292,7 @@ async fn headless_jsonl_emits_terminal_summary_on_early_config_error() {
         api_key_env: None,
         reachable: true,
         connecting: false,
+        auto_detected: false,
         startup_warning: None,
     };
     // Pass a nonexistent workspace root so `build_turn_config` -> `Workspace::new` fails early.
@@ -364,6 +365,7 @@ fn overlay_rewind_ignores_alt_r_and_submit_merges_queued_prompts() {
         api_key_env: None,
         reachable: false,
         connecting: true,
+        auto_detected: true,
         startup_warning: None,
     };
     let project_id = entropy::project_id_for_path(&dir);
@@ -446,6 +448,7 @@ fn enter_on_explicit_slash_args_does_not_overwrite_and_agents_patch_apply_is_gua
         api_key_env: None,
         reachable: true,
         connecting: false,
+        auto_detected: false,
         startup_warning: None,
     };
     let project_id = entropy::project_id_for_path(&dir);

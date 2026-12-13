@@ -2173,6 +2173,16 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
     state.models_seq = state.models_seq.wrapping_add(1);
     let seq = state.models_seq;
     let base_url = state.connection.base_url.clone();
+    if base_url.trim().is_empty() {
+        let _ = tx.send(TuiEvent::ModelsLoaded {
+            seq,
+            result: Err(format!(
+                "No endpoint connected. Start a local server and run `/connect`, or press {} (`/provider`).",
+                crate::ui::ALT_P_LABEL
+            )),
+        });
+        return;
+    }
     let api_key = state.connection.api_key.clone();
     let tx = tx.clone();
     tokio::spawn(async move {

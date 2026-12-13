@@ -398,6 +398,10 @@ pub struct Connection {
     pub reachable: bool,
     /// True while initial auto-discovery or `/connect` probe is still in flight.
     pub connecting: bool,
+    /// True when this endpoint was chosen via automatic discovery (rather than an explicit
+    /// profile, provider preset, CLI flag, or custom URL). Preserved so `/config save`
+    /// keeps auto-detection enabled and `/provider` marks Auto-detect as active.
+    pub auto_detected: bool,
     /// Optional status note if the server was unreachable, missing an API key, or had no loaded models.
     pub startup_warning: Option<String>,
 }
@@ -426,6 +430,7 @@ impl std::fmt::Debug for Connection {
             .field("api_key_env", &self.api_key_env)
             .field("reachable", &self.reachable)
             .field("connecting", &self.connecting)
+            .field("auto_detected", &self.auto_detected)
             .field("startup_warning", &self.startup_warning)
             .finish()
     }
@@ -449,6 +454,7 @@ impl Connection {
             .clone()
             .or_else(|| (!base_url.is_empty()).then(|| label_for_url(&base_url)))
             .unwrap_or_else(|| "local".into());
+        let auto_detected = base_url.is_empty();
         Self {
             base_url,
             api_key: spec.api_key.clone().unwrap_or_default(),
@@ -468,6 +474,7 @@ impl Connection {
             api_key_env: spec.api_key_env.clone(),
             reachable: false,
             connecting: true,
+            auto_detected,
             startup_warning: None,
         }
     }
@@ -562,6 +569,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 api_key_env: spec.api_key_env.clone(),
                 reachable: false,
                 connecting: false,
+                auto_detected: false,
                 startup_warning: Some(format!(
                     "{label} requires an API key. Export `{env_name}` in your shell, or run `/connect {} <api-key>`.",
                     preset.map(|p| p.id).unwrap_or("openai")
@@ -688,6 +696,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
+                auto_detected: true,
                 startup_warning: None,
             };
         }
@@ -716,6 +725,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 api_key_env: None,
                 reachable: true,
                 connecting: false,
+                auto_detected: true,
                 startup_warning: Some(format!(
                     "Connected to {label} ({base}), but no model is loaded yet. Load a model and press {} (or `/provider` to switch to an API model).",
                     crate::ui::ALT_M_LABEL,
@@ -757,6 +767,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
                 Duration::from_secs(5),
             )
             .await;
+            conn.auto_detected = true;
             conn.startup_warning = Some(format!(
                 "No local server found; auto-connected to {} via `{env_var}` (press {} to switch).",
                 preset.label,
@@ -768,8 +779,8 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
 
     // Fallback: open cleanly even if no local server is running yet.
     Connection {
-        base_url: "http://127.0.0.1:8787/v1".to_string(),
-        api_key: superviser_key,
+        base_url: String::new(),
+        api_key: String::new(),
         model: spec.model.unwrap_or_default(),
         context_window: spec.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
         available_models: Vec::new(),
@@ -786,6 +797,7 @@ pub async fn resolve_connection_spec(spec: ConnectionSpec) -> Connection {
         api_key_env: None,
         reachable: false,
         connecting: false,
+        auto_detected: true,
         startup_warning: Some(format!(
             "No local model server detected (probed :8787, :8080, :1234, :11434, :8000, :8888). Start a local server and run `/connect`, or press {} (`/provider`) to use an API provider.",
             crate::ui::ALT_P_LABEL,
@@ -850,6 +862,7 @@ async fn finalize_connection(
                 api_key_env,
                 reachable: true,
                 connecting: false,
+                auto_detected: false,
                 startup_warning: warning,
             }
         }
@@ -888,6 +901,7 @@ async fn finalize_connection(
                 api_key_env,
                 reachable: false,
                 connecting: false,
+                auto_detected: false,
                 startup_warning: warning,
             }
         }

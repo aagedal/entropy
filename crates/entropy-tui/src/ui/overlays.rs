@@ -1652,7 +1652,14 @@ fn draw_status_overlay(
             )));
             lines.push(kv(
                 "Provider / Source",
-                sanitize_terminal_text(&state.connection.source_label),
+                if state.connection.auto_detected {
+                    format!(
+                        "{} (auto-detected)",
+                        sanitize_terminal_text(&state.connection.source_label)
+                    )
+                } else {
+                    sanitize_terminal_text(&state.connection.source_label)
+                },
                 c_surface_fg(),
             ));
             lines.push(kv(
@@ -1667,7 +1674,11 @@ fn draw_status_overlay(
             lines.push(kv("Wire protocol", state.connection.wire.label().into(), c_surface_fg()));
             lines.push(kv(
                 "Base URL",
-                sanitize_terminal_text(&state.connection.base_url),
+                if state.connection.base_url.is_empty() {
+                    "(none — auto-detect)".into()
+                } else {
+                    sanitize_terminal_text(&state.connection.base_url)
+                },
                 c_muted(),
             ));
             lines.push(kv(

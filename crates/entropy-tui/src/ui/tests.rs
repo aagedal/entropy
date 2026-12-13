@@ -51,6 +51,7 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
         api_key_env: None,
         reachable: true,
         connecting: false,
+        auto_detected: false,
         startup_warning: None,
     };
     let mut state = AppState::new(
@@ -823,6 +824,7 @@ fn renders_status_overlay_split_diff_and_router_model_badges() {
         api_key_env: None,
         reachable: true,
         connecting: false,
+        auto_detected: false,
         startup_warning: None,
     };
     let mut state = AppState::new(
@@ -929,6 +931,7 @@ fn inline_viewport_popups_shortcuts_scroll_skills_sanitization_and_cjk_approval_
         api_key_env: None,
         reachable: true,
         connecting: false,
+        auto_detected: false,
         startup_warning: None,
     };
     let mut state = AppState::new(
@@ -1527,6 +1530,7 @@ fn welcome_crest_fractional_context_gauge_live_flair_and_steer_order() {
         api_key_env: None,
         reachable: true,
         connecting: false,
+        auto_detected: false,
         startup_warning: None,
     };
     let mut state = AppState::new(

@@ -16,6 +16,113 @@ use super::{AppState, CommandAction, Overlay, approval_label, fmt_duration_ms};
 use crate::connect::ConnectionSpec;
 
 impl AppState {
+    /// Saves current TUI defaults to the given global config path (e.g. `~/.config/entropy/config.toml`).
+    /// Preserves auto-detect mode when `self.connection.auto_detected` is true instead of pinning
+    /// whichever local server happened to respond.
+    pub fn save_global_config_to(&mut self, path: &Path) {
+        let mut to_save = if path.exists() {
+            match EntropyConfig::load_file(path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    self.push_notice(
+                        format!(
+                            "Existing config {} couldn't be parsed ({e:#}); fix it before running `/config save`.",
+                            path.display()
+                        ),
+                        true,
+                    );
+                    return;
+                }
+            }
+        } else {
+            EntropyConfig::default()
+        };
+        if self.connection.auto_detected {
+            // Preserve auto-detect mode instead of pinning whichever local server
+            // happened to respond (or an offline fallback) into global config.toml.
+            if to_save.profile.is_some()
+                || to_save.provider.is_some()
+                || to_save.base_url.is_some()
+            {
+                to_save.api_key = None;
+                to_save.api_key_env = None;
+            }
+            to_save.profile = None;
+            to_save.provider = None;
+            to_save.base_url = None;
+            to_save.wire = None;
+            to_save.model = None;
+            to_save.context_window = None;
+        } else {
+            let endpoint_changed = to_save.profile != self.connection.profile
+                || to_save.provider != self.connection.provider
+                || (self.connection.profile.is_none()
+                    && self.connection.provider.is_none()
+                    && to_save.base_url.as_deref()
+                        != Some(self.connection.base_url.as_str()));
+            to_save.profile = None;
+            to_save.provider = None;
+            to_save.base_url = None;
+            to_save.wire = None;
+            if endpoint_changed {
+                // Never carry an old provider's secret key or env var over to a different endpoint.
+                to_save.api_key = None;
+                to_save.api_key_env = None;
+            }
+            if let Some(profile) = &self.connection.profile {
+                to_save.profile = Some(profile.clone());
+            } else if let Some(provider) = &self.connection.provider {
+                to_save.provider = Some(provider.clone());
+                if let Some(env) = &self.connection.api_key_env {
+                    to_save.api_key_env = Some(env.clone());
+                }
+            } else if !self.connection.base_url.is_empty() {
+                to_save.base_url = Some(self.connection.base_url.clone());
+                if self.connection.wire != WireProtocol::OpenAiCompletions {
+                    to_save.wire = Some(self.connection.wire);
+                }
+                if let Some(env) = &self.connection.api_key_env {
+                    to_save.api_key_env = Some(env.clone());
+                }
+            }
+            if !self.connection.model.is_empty() {
+                to_save.model = Some(self.connection.model.clone());
+            } else {
+                to_save.model = None;
+            }
+            to_save.context_window = (self.connection.context_window
+                != crate::connect::DEFAULT_CONTEXT_WINDOW)
+                .then_some(self.connection.context_window);
+        }
+        to_save.approvals = Some(
+            match self.approvals {
+                ApprovalPolicy::Commands => "commands",
+                ApprovalPolicy::Everything => "everything",
+                ApprovalPolicy::Never => "never",
+            }
+            .to_string(),
+        );
+        to_save.sandbox = Some(self.sandbox.config_value().to_string());
+        to_save.reasoning_effort = (self.connection.reasoning_effort != ReasoningEffort::Auto)
+            .then_some(self.connection.reasoning_effort);
+        to_save.first_step_effort = self.connection.first_step_effort;
+        to_save.reasoning_summary = (self.connection.reasoning_summary != ReasoningSummary::Auto)
+            .then_some(self.connection.reasoning_summary);
+        to_save.show_thinking = Some(self.show_thinking);
+        to_save.expand_tools = Some(self.expand_tools);
+        if self.config.theme.is_some() {
+            to_save.theme = self.config.theme.clone();
+        }
+        to_save.post_edit_check = self.post_edit_check.clone();
+        to_save.web_fetch = self.config.web_fetch;
+        to_save.web_search = self.config.web_search.clone();
+        to_save.persistent_shell = Some(self.persistent_shell);
+        match to_save.save_file(path) {
+            Ok(()) => self.push_notice(format!("Saved defaults to {}.", path.display()), false),
+            Err(e) => self.push_notice(format!("Couldn't save config: {e:#}"), true),
+        }
+    }
+
     /// Saves the active provider/profile/model choice to `<workspace>/.entropy/config.toml`
     /// without ever writing raw API keys to disk.
     pub fn save_project_config(&mut self) {
@@ -77,6 +184,17 @@ impl AppState {
         } else {
             EntropyConfig::default()
         };
+        if !self.connection.reachable
+            && self.connection.profile.is_none()
+            && self.connection.provider.is_none()
+            && self.connection.base_url.trim().is_empty()
+        {
+            self.push_notice(
+                "No endpoint connected to pin. Connect to a server or pick a preset in `/provider` first.",
+                true,
+            );
+            return;
+        }
         // Clear previous endpoint overrides so the newly pinned target is unambiguous.
         proj.profile = None;
         proj.provider = None;
@@ -1500,11 +1618,15 @@ impl AppState {
                         .connection
                         .profile
                         .as_deref()
-                        .unwrap_or("(none)");
+                        .unwrap_or(if self.connection.auto_detected { "(auto-detect)" } else { "(none)" });
+                    let url_display = if self.connection.base_url.is_empty() {
+                        "(none)"
+                    } else {
+                        self.connection.base_url.as_str()
+                    };
                     self.push_notice(
                         format!(
-                            "Config: {loc} · profile={prof} · url={} · model={} · approvals={} · profiles={} · mcp={} · custom_tools={} · hooks={}",
-                            self.connection.base_url,
+                            "Config: {loc} · profile={prof} · url={url_display} · model={} · approvals={} · profiles={} · mcp={} · custom_tools={} · hooks={}",
                             if self.connection.model.is_empty() { "(none)" } else { &self.connection.model },
                             approval_label(self.approvals),
                             self.config.profiles.len(),
@@ -1524,93 +1646,7 @@ impl AppState {
                         true,
                     );
                 } else if let Some(path) = path {
-                    let mut to_save = if path.exists() {
-                        match EntropyConfig::load_file(&path) {
-                            Ok(cfg) => cfg,
-                            Err(e) => {
-                                self.push_notice(
-                                    format!(
-                                        "Existing config {} couldn't be parsed ({e:#}); fix it before running `/config save`.",
-                                        path.display()
-                                    ),
-                                    true,
-                                );
-                                return CommandAction::None;
-                            }
-                        }
-                    } else {
-                        EntropyConfig::default()
-                    };
-                    let endpoint_changed = to_save.profile != self.connection.profile
-                        || to_save.provider != self.connection.provider
-                        || (self.connection.profile.is_none()
-                            && self.connection.provider.is_none()
-                            && to_save.base_url.as_deref() != Some(self.connection.base_url.as_str()));
-                    to_save.profile = None;
-                    to_save.provider = None;
-                    to_save.base_url = None;
-                    to_save.wire = None;
-                    if endpoint_changed {
-                        // Never carry an old provider's secret key or env var over to a different endpoint.
-                        to_save.api_key = None;
-                        to_save.api_key_env = None;
-                    }
-                    if let Some(profile) = &self.connection.profile {
-                        to_save.profile = Some(profile.clone());
-                    } else if let Some(provider) = &self.connection.provider {
-                        to_save.provider = Some(provider.clone());
-                        if let Some(env) = &self.connection.api_key_env {
-                            to_save.api_key_env = Some(env.clone());
-                        }
-                    } else if !self.connection.base_url.is_empty() {
-                        to_save.base_url = Some(self.connection.base_url.clone());
-                        if self.connection.wire != WireProtocol::OpenAiCompletions {
-                            to_save.wire = Some(self.connection.wire);
-                        }
-                        if let Some(env) = &self.connection.api_key_env {
-                            to_save.api_key_env = Some(env.clone());
-                        }
-                    }
-                    if !self.connection.model.is_empty() {
-                        to_save.model = Some(self.connection.model.clone());
-                    } else {
-                        to_save.model = None;
-                    }
-                    to_save.approvals = Some(
-                        match self.approvals {
-                            ApprovalPolicy::Commands => "commands",
-                            ApprovalPolicy::Everything => "everything",
-                            ApprovalPolicy::Never => "never",
-                        }
-                        .to_string(),
-                    );
-                    to_save.sandbox = Some(self.sandbox.config_value().to_string());
-                    to_save.reasoning_effort =
-                        (self.connection.reasoning_effort != ReasoningEffort::Auto)
-                            .then_some(self.connection.reasoning_effort);
-                    to_save.first_step_effort = self.connection.first_step_effort;
-                    to_save.reasoning_summary =
-                        (self.connection.reasoning_summary != ReasoningSummary::Auto)
-                            .then_some(self.connection.reasoning_summary);
-                    to_save.context_window = (self.connection.context_window
-                        != crate::connect::DEFAULT_CONTEXT_WINDOW)
-                        .then_some(self.connection.context_window);
-                    to_save.show_thinking = Some(self.show_thinking);
-                    to_save.expand_tools = Some(self.expand_tools);
-                    if self.config.theme.is_some() {
-                        to_save.theme = self.config.theme.clone();
-                    }
-                    to_save.post_edit_check = self.post_edit_check.clone();
-                    to_save.web_fetch = self.config.web_fetch;
-                    to_save.web_search = self.config.web_search.clone();
-                    to_save.persistent_shell = Some(self.persistent_shell);
-                    match to_save.save_file(&path) {
-                        Ok(()) => self.push_notice(
-                            format!("Saved defaults to {}.", path.display()),
-                            false,
-                        ),
-                        Err(e) => self.push_notice(format!("Couldn't save config: {e:#}"), true),
-                    }
+                    self.save_global_config_to(&path);
                 } else {
                     self.push_notice("Couldn't determine home directory for config.toml.", true);
                 }

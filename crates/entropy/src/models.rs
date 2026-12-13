@@ -684,7 +684,25 @@ pub async fn fetch_models_with_timeout(
         bail!("GET {url} returned {status}: {text}");
     }
     let body: Value = resp.json().await.context("invalid JSON from /v1/models")?;
+    if !is_models_list_payload(&body) {
+        bail!("GET {url} returned JSON without a `data` or `models` model list");
+    }
     Ok(parse_models_response(&body))
+}
+
+/// Returns `true` when `body` matches a supported model-list envelope (`{"data": [...]}`,
+/// `{"models": [...]}`, or OpenAI/Ollama's empty `{"object": "list", "data": null}`).
+///
+/// Rejects arbitrary JSON objects returned by unrelated local HTTP servers on common ports
+/// (e.g. `:8080` or `:8000`) so local auto-discovery never misidentifies them as model servers.
+pub(crate) fn is_models_list_payload(body: &Value) -> bool {
+    let Some(obj) = body.as_object() else {
+        return false;
+    };
+    obj.get("data").is_some_and(Value::is_array)
+        || obj.get("models").is_some_and(Value::is_array)
+        || (obj.get("object").and_then(Value::as_str) == Some("list")
+            && obj.get("data").is_some_and(Value::is_null))
 }
 
 /// Parses OpenAI `/v1/models` (`{"data": [...]}`), llama.cpp (`{"models": [...]}`), and
@@ -1146,5 +1164,18 @@ mod tests {
         assert!(estimate_model_pricing("grok-4", false).is_some());
         assert!(estimate_model_pricing("codestral-latest", false).is_some());
         assert!(estimate_model_pricing("devstral-small", false).is_some());
+    }
+
+    #[test]
+    fn rejects_unrelated_json_payloads_during_model_list_probing() {
+        assert!(is_models_list_payload(&json!({ "data": [] })));
+        assert!(is_models_list_payload(&json!({ "models": [] })));
+        assert!(is_models_list_payload(&json!({ "object": "list", "data": null })));
+
+        assert!(!is_models_list_payload(&json!({})));
+        assert!(!is_models_list_payload(&json!({ "status": "ok" })));
+        assert!(!is_models_list_payload(&json!({ "error": "not found" })));
+        assert!(!is_models_list_payload(&json!({ "data": "not-an-array" })));
+        assert!(!is_models_list_payload(&json!([])));
     }
 }

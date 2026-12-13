@@ -29,6 +29,7 @@ fn test_state() -> AppState {
         api_key_env: None,
         reachable: true,
         connecting: false,
+        auto_detected: false,
         startup_warning: None,
     };
     AppState::new(
@@ -1765,6 +1766,80 @@ fn review_regressions_metrics_preserves_disk_compaction_history_redacts_provider
         state.transcript_search.as_ref().map(|s| s.query.as_str()),
         Some("alpha\u{3000}")
     );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn auto_detected_connection_stays_active_in_provider_list_and_unpinned_on_config_save() {
+    let mut state = test_state();
+    state.connection.source_label = "llama-server".into();
+    state.connection.provider = Some("llama-server".into());
+    state.connection.auto_detected = true;
+    state.config.theme = Some("tokyo".into());
+
+    // 1. `/provider` highlights Auto-detect (with live detected server status), not the pinned preset.
+    let opts = state.provider_options();
+    let auto_opt = opts
+        .iter()
+        .find(|o| o.kind == ProviderTarget::AutoLocal)
+        .unwrap();
+    let llama_opt = opts
+        .iter()
+        .find(|o| matches!(o.kind, ProviderTarget::Preset("llama-server")))
+        .unwrap();
+    assert!(auto_opt.is_active);
+    assert_eq!(auto_opt.status, "auto · llama-server");
+    assert!(!llama_opt.is_active);
+
+    // 2. `/config save` while auto-detected saves preferences without pinning `llama-server`,
+    //    and clears any previously pinned provider/base_url/model on disk.
+    let cfg_path = state.workspace_root.join("global-config.toml");
+    let preexisting = EntropyConfig {
+        provider: Some("llama-server".into()),
+        model: Some("old-model".into()),
+        ..Default::default()
+    };
+    preexisting.save_file(&cfg_path).unwrap();
+
+    state.save_global_config_to(&cfg_path);
+    let saved = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(saved.provider, None);
+    assert_eq!(saved.profile, None);
+    assert_eq!(saved.base_url, None);
+    assert_eq!(saved.model, None);
+    assert_eq!(saved.theme.as_deref(), Some("tokyo"));
+
+    // 3. Explicitly choosing a provider preset (`auto_detected = false`) DOES persist on `/config save`.
+    state.connection.auto_detected = false;
+    state.save_global_config_to(&cfg_path);
+    let pinned = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(pinned.provider.as_deref(), Some("llama-server"));
+    assert_eq!(pinned.model.as_deref(), Some("qwen3-coder"));
+
+    // 4. `Connection::pending` marks auto-detect specs vs explicit presets accurately.
+    let auto_spec = crate::connect::ConnectionSpec::from_cli_and_config(
+        &EntropyConfig::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(Connection::pending(&auto_spec).auto_detected);
+    let explicit_spec = crate::connect::ConnectionSpec::from_cli_and_config(
+        &EntropyConfig::default(),
+        None,
+        Some("llama-server".into()),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(!Connection::pending(&explicit_spec).auto_detected);
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

@@ -2298,15 +2298,27 @@ impl AppState {
         }
 
         // 2. Local auto-discovery shortcut.
+        let auto_active = self.connection.auto_detected && self.connection.profile.is_none();
+        let auto_status = if auto_active {
+            if self.connection.connecting {
+                "scanning…".into()
+            } else if self.connection.reachable {
+                format!("auto · {}", self.connection.source_label)
+            } else {
+                "auto · offline".into()
+            }
+        } else {
+            "auto".into()
+        };
         out.push(ProviderOption {
             target: "local".into(),
             kind: ProviderTarget::AutoLocal,
             label: "Auto-detect local servers".into(),
             category: "Local",
-            detail: "Agent Superviser, llama-server, LM Studio, Ollama, oMLX".into(),
-            status: "auto".into(),
+            detail: "Agent Superviser, llama-server, LM Studio, Ollama, oMLX, Unsloth".into(),
+            status: auto_status,
             key_ready: true,
-            is_active: false,
+            is_active: auto_active,
         });
 
         // 3. Built-in local & cloud presets.
@@ -2323,7 +2335,8 @@ impl AppState {
             } else {
                 "ready".into()
             };
-            let is_active = self.connection.profile.is_none()
+            let is_active = !auto_active
+                && self.connection.profile.is_none()
                 && self.connection.provider.as_deref() == Some(preset.id);
         let detail = preset
                 .default_model
