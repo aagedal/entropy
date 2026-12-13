@@ -16,7 +16,8 @@ use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::state::{
-    AppState, NoticeEntry, StreamingRenderCache, StreamingThinkingCache, TranscriptLayoutKey,
+    AppState, NoticeEntry, SelectionPoint, StreamingRenderCache, StreamingThinkingCache,
+    TranscriptLayoutKey, TranscriptSelection,
 };
 use super::{
     ALT_M_LABEL, ALT_P_LABEL, BRAND_PULSE, SPINNER, blend_color, c_accent, c_accent_alt,
@@ -30,18 +31,39 @@ use super::format::{
     sanitize_terminal_text_cow, summarize_tool_args, truncate_display, wrap_plain,
 };
 
-pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(c_border_subtle()));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+/// Lightweight segment referencing cached finalized messages or streaming caches directly
+/// so 80ms spinner ticks, scrolling, and mouse selection clone ONLY the lines they need.
+enum TranscriptSegment {
+    Cached(usize),
+    StreamingThinkPrefix,
+    StreamingThinkTail,
+    /// Slice of `cache.streaming.prefix_lines[..end]`.
+    StreamingContentPrefix(usize),
+    /// Slice of `cache.streaming.tail_lines[..end]` (omitting the last row when it carries the live cursor).
+    StreamingContentTail(usize),
+    Owned(Vec<Line<'static>>),
+}
 
-    let width = inner.width.saturating_sub(1).max(16) as usize;
-    let visible = inner.height as usize;
+fn seg_slice<'a>(
+    seg: &'a TranscriptSegment,
+    cache: &'a crate::state::TranscriptCache,
+) -> &'a [Line<'static>] {
+    match seg {
+        TranscriptSegment::Cached(idx) => cache.rendered_messages[*idx].as_deref().unwrap_or(&[]),
+        TranscriptSegment::StreamingThinkPrefix => cache.streaming_thinking.prefix_lines.as_slice(),
+        TranscriptSegment::StreamingThinkTail => cache.streaming_thinking.tail_lines.as_slice(),
+        TranscriptSegment::StreamingContentPrefix(end) => &cache.streaming.prefix_lines[..*end],
+        TranscriptSegment::StreamingContentTail(end) => &cache.streaming.tail_lines[..*end],
+        TranscriptSegment::Owned(v) => v.as_slice(),
+    }
+}
 
-    // Sync metadata & populate cache for finalized messages without cloning the entire chat per frame.
-    let theme_gen = super::theme_generation();
+fn build_transcript_segments(
+    state: &AppState,
+    cache: &mut crate::state::TranscriptCache,
+    width: usize,
+    theme_gen: u64,
+) -> (Vec<TranscriptSegment>, usize, TranscriptLayoutKey) {
     let layout_key = TranscriptLayoutKey {
         width,
         show_thinking: state.show_thinking,
@@ -50,7 +72,6 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
         compaction_before: state.chat.compaction.as_ref().map(|c| c.before_index),
         theme_gen,
     };
-    let mut cache = state.transcript_cache.borrow_mut();
     cache.sync_metadata(&state.chat.messages);
     cache.prepare_layout(layout_key, state.chat.messages.len());
 
@@ -60,30 +81,17 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
         0
     };
 
-    // Build lightweight segments referencing cached finalized messages or streaming caches directly
-    // so 80ms spinner ticks and scrolling clone ONLY the lines inside the visible viewport.
-    enum Segment {
-        Cached(usize),
-        StreamingThinkPrefix,
-        StreamingThinkTail,
-        /// Slice of `cache.streaming.prefix_lines[..end]`.
-        StreamingContentPrefix(usize),
-        /// Slice of `cache.streaming.tail_lines[..end]` (omitting the last row when it carries the live cursor).
-        StreamingContentTail(usize),
-        Owned(Vec<Line<'static>>),
-    }
-
-    let mut segments: Vec<Segment> = Vec::new();
+    let mut segments: Vec<TranscriptSegment> = Vec::new();
     let mut total_lines: usize = 0;
 
     fn push_owned(
-        segments: &mut Vec<Segment>,
+        segments: &mut Vec<TranscriptSegment>,
         total_lines: &mut usize,
         lines: Vec<Line<'static>>,
     ) {
         if !lines.is_empty() {
             *total_lines += lines.len();
-            segments.push(Segment::Owned(lines));
+            segments.push(TranscriptSegment::Owned(lines));
         }
     }
 
@@ -108,7 +116,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
     for (idx, msg) in state.chat.messages.iter().enumerate().skip(start_idx) {
         if let Some(cached) = cache.rendered_messages[idx].as_ref() {
             total_lines += cached.len();
-            segments.push(Segment::Cached(idx));
+            segments.push(TranscriptSegment::Cached(idx));
         } else {
             let (msg_lines, is_finalized) = render_message_lines(
                 idx,
@@ -121,7 +129,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             if is_finalized {
                 total_lines += msg_lines.len();
                 cache.rendered_messages[idx] = Some(msg_lines);
-                segments.push(Segment::Cached(idx));
+                segments.push(TranscriptSegment::Cached(idx));
             } else {
                 push_owned(&mut segments, &mut total_lines, msg_lines);
             }
@@ -167,11 +175,11 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
                 push_owned(&mut segments, &mut total_lines, hdr);
                 if !cache.streaming_thinking.prefix_lines.is_empty() {
                     total_lines += cache.streaming_thinking.prefix_lines.len();
-                    segments.push(Segment::StreamingThinkPrefix);
+                    segments.push(TranscriptSegment::StreamingThinkPrefix);
                 }
                 if !cache.streaming_thinking.tail_lines.is_empty() {
                     total_lines += cache.streaming_thinking.tail_lines.len();
-                    segments.push(Segment::StreamingThinkTail);
+                    segments.push(TranscriptSegment::StreamingThinkTail);
                 }
                 push_owned(
                     &mut segments,
@@ -214,11 +222,11 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             if tail_len > 0 {
                 if prefix_len > 0 {
                     total_lines += prefix_len;
-                    segments.push(Segment::StreamingContentPrefix(prefix_len));
+                    segments.push(TranscriptSegment::StreamingContentPrefix(prefix_len));
                 }
                 if tail_len > 1 {
                     total_lines += tail_len - 1;
-                    segments.push(Segment::StreamingContentTail(tail_len - 1));
+                    segments.push(TranscriptSegment::StreamingContentTail(tail_len - 1));
                 }
                 let mut last_line = cache.streaming.tail_lines[tail_len - 1].clone();
                 last_line.spans.push(cursor_span);
@@ -226,7 +234,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
             } else if prefix_len > 0 {
                 if prefix_len > 1 {
                     total_lines += prefix_len - 1;
-                    segments.push(Segment::StreamingContentPrefix(prefix_len - 1));
+                    segments.push(TranscriptSegment::StreamingContentPrefix(prefix_len - 1));
                 }
                 let mut last_line = cache.streaming.prefix_lines[prefix_len - 1].clone();
                 last_line.spans.push(cursor_span);
@@ -261,23 +269,27 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
         }
     }
 
+    (segments, total_lines, layout_key)
+}
+
+pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
+    let block = Block::default()
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(c_border_subtle()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let width = inner.width.saturating_sub(1).max(16) as usize;
+    let visible = inner.height as usize;
+
+    // Sync metadata & populate cache for finalized messages without cloning the entire chat per frame.
+    let theme_gen = super::theme_generation();
+    let mut cache = state.transcript_cache.borrow_mut();
+    let (segments, total_lines, layout_key) =
+        build_transcript_segments(state, &mut cache, width, theme_gen);
+
     let max_scroll = total_lines.saturating_sub(visible);
     state.max_scroll.set(max_scroll);
-
-    // Helper to borrow a segment's line slice without cloning.
-    fn seg_slice<'a>(
-        seg: &'a Segment,
-        cache: &'a crate::state::TranscriptCache,
-    ) -> &'a [Line<'static>] {
-        match seg {
-            Segment::Cached(idx) => cache.rendered_messages[*idx].as_deref().unwrap_or(&[]),
-            Segment::StreamingThinkPrefix => cache.streaming_thinking.prefix_lines.as_slice(),
-            Segment::StreamingThinkTail => cache.streaming_thinking.tail_lines.as_slice(),
-            Segment::StreamingContentPrefix(end) => &cache.streaming.prefix_lines[..*end],
-            Segment::StreamingContentTail(end) => &cache.streaming.tail_lines[..*end],
-            Segment::Owned(v) => v.as_slice(),
-        }
-    }
 
     // If in-transcript search (`Ctrl+F`) is active, reuse cached match line indices whenever the
     // query & transcript dimensions haven't changed (O(1) on scroll/next/prev/tick).
@@ -374,6 +386,26 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
     };
     let lines_below = max_scroll.saturating_sub(scroll_top);
     let end = (scroll_top + visible).min(total_lines);
+    let has_scrollbar = max_scroll > 0 && inner.width > 2 && inner.height > 2;
+    let text_width = if has_scrollbar {
+        inner.width.saturating_sub(1)
+    } else {
+        inner.width
+    };
+    state.transcript_viewport.set(inner);
+    state.transcript_text_width.set(text_width);
+    state.transcript_render_width.set(width);
+    state.transcript_scroll_top.set(scroll_top);
+    state.transcript_total_lines.set(total_lines);
+
+    let active_selection = if state.overlay.is_none() {
+        state
+            .transcript_selection
+            .filter(|sel| !sel.is_empty())
+            .map(TranscriptSelection::ordered)
+    } else {
+        None
+    };
 
     // Clone ONLY the lines inside the visible viewport (`scroll_top..end`).
     let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(end.saturating_sub(scroll_top));
@@ -391,6 +423,24 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
                     let is_current = active_match_line == Some(abs_line);
                     line = highlight_search_matches_in_line(line, needle, is_current);
                 }
+                if let Some((sel_start, sel_end)) = active_selection
+                    && abs_line >= sel_start.line
+                    && abs_line <= sel_end.line
+                {
+                    let c_start = if abs_line == sel_start.line {
+                        sel_start.col
+                    } else {
+                        0
+                    };
+                    let c_end = if abs_line == sel_end.line {
+                        sel_end.col
+                    } else {
+                        usize::MAX
+                    };
+                    if c_start < c_end {
+                        line = highlight_selection_in_line(line, c_start, c_end);
+                    }
+                }
                 visible_lines.push(line);
             }
         }
@@ -404,7 +454,7 @@ pub(super) fn draw_transcript(frame: &mut Frame, area: Rect, state: &AppState) {
     let paragraph = Paragraph::new(visible_lines);
     frame.render_widget(paragraph, inner);
 
-    if max_scroll > 0 && inner.width > 2 && inner.height > 2 {
+    if has_scrollbar {
         let mut sb_state = ScrollbarState::new(max_scroll).position(scroll_top);
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
@@ -554,6 +604,362 @@ pub(super) fn highlight_search_matches_in_line(
         }
     }
     Line::from(out_spans)
+}
+
+/// Returns `true` for right-side background fill-padding spans added solely to tint a full block width.
+#[inline]
+fn is_fill_padding_span(span: &Span<'_>) -> bool {
+    span.style.fg.is_none()
+        && span.style.add_modifier.is_empty()
+        && span.style.bg.is_some()
+        && !span.content.is_empty()
+        && span.content.bytes().all(|b| b == b' ')
+}
+
+/// Extracts the visible text of a rendered transcript line without trailing background-fill padding.
+fn line_content_text(line: &Line<'_>) -> String {
+    let mut end = line.spans.len();
+    while end > 0 && is_fill_padding_span(&line.spans[end - 1]) {
+        end -= 1;
+    }
+    let mut out = String::new();
+    for s in &line.spans[..end] {
+        out.push_str(s.content.as_ref());
+    }
+    out
+}
+
+/// Detects decorative left-rail gutters added by Entropy's transcript renderer.
+/// Returns `Some((display_cols, is_soft_wrap_continuation))`.
+fn decorative_gutter_cols(line_text: &str) -> Option<(usize, bool)> {
+    if line_text.starts_with("  ↳ ") {
+        Some((4, true))
+    } else if line_text.starts_with("  │ ")
+        || line_text.starts_with("  ┃ ")
+        || line_text.starts_with("  ┊ ")
+    {
+        Some((4, false))
+    } else if line_text.starts_with(" ▌ ") {
+        Some((3, false))
+    } else {
+        None
+    }
+}
+
+/// Slices characters overlapping display columns `[start_col, end_col)`.
+fn slice_by_display_cols(s: &str, start_col: usize, end_col: usize) -> String {
+    if start_col >= end_col || s.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut col = 0usize;
+    let mut last_selected = false;
+    for ch in s.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if cw == 0 {
+            if last_selected {
+                out.push(ch);
+            }
+            continue;
+        }
+        let selected = col + cw > start_col && col < end_col;
+        if selected {
+            out.push(ch);
+        }
+        last_selected = selected;
+        col += cw;
+        if col >= end_col {
+            break;
+        }
+    }
+    out
+}
+
+/// Applies `Modifier::REVERSED` to display columns `[col_start, col_end)` of a rendered line,
+/// stopping before trailing background-fill padding spans so the highlight hugs real text.
+pub(super) fn highlight_selection_in_line(
+    line: Line<'static>,
+    col_start: usize,
+    col_end: usize,
+) -> Line<'static> {
+    if col_start >= col_end {
+        return line;
+    }
+    let mut content_span_end = line.spans.len();
+    while content_span_end > 0 && is_fill_padding_span(&line.spans[content_span_end - 1]) {
+        content_span_end -= 1;
+    }
+    let mut out_spans: Vec<Span<'static>> = Vec::with_capacity(line.spans.len() + 2);
+    let mut col = 0usize;
+    let mut last_selected = false;
+
+    for (span_idx, span) in line.spans.into_iter().enumerate() {
+        if span_idx >= content_span_end {
+            out_spans.push(span);
+            continue;
+        }
+        let base_style = span.style;
+        let sel_style = base_style.add_modifier(Modifier::REVERSED);
+        let mut run = String::new();
+        let mut run_sel: Option<bool> = None;
+
+        for ch in span.content.chars() {
+            let cw = ch.width().unwrap_or(0);
+            let is_sel = if cw == 0 {
+                last_selected
+            } else {
+                let s = col + cw > col_start && col < col_end;
+                last_selected = s;
+                col += cw;
+                s
+            };
+            if run_sel.is_some_and(|prev| prev != is_sel) && !run.is_empty() {
+                let st = if run_sel == Some(true) {
+                    sel_style
+                } else {
+                    base_style
+                };
+                out_spans.push(Span::styled(std::mem::take(&mut run), st));
+            }
+            run.push(ch);
+            run_sel = Some(is_sel);
+        }
+        if !run.is_empty() {
+            let st = if run_sel == Some(true) {
+                sel_style
+            } else {
+                base_style
+            };
+            out_spans.push(Span::styled(run, st));
+        }
+    }
+    Line::from(out_spans)
+}
+
+/// Extracts clean text for `sel` from the rendered transcript, stripping right-edge padding,
+/// decorative left-rail gutters across multi-line selections, and rejoining soft-wrapped (`↳ `)
+/// code lines so long bash commands copy as a single unbroken command.
+pub fn extract_transcript_selection(
+    state: &AppState,
+    sel: TranscriptSelection,
+) -> Option<String> {
+    let (start, end) = sel.ordered();
+    if start == end {
+        return None;
+    }
+    let width = state.transcript_render_width.get().max(16);
+    let theme_gen = super::theme_generation();
+    let mut cache = state.transcript_cache.borrow_mut();
+    let (segments, total_lines, _) = build_transcript_segments(state, &mut cache, width, theme_gen);
+    if total_lines == 0 || start.line >= total_lines {
+        return None;
+    }
+    let last_line = end.line.min(total_lines - 1);
+    let multi_line = start.line < last_line;
+
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    let mut first_emitted = false;
+
+    for seg in &segments {
+        let slice = seg_slice(seg, &cache);
+        let seg_end = cursor + slice.len();
+        if seg_end > start.line && cursor <= last_line {
+            let local_start = start.line.saturating_sub(cursor);
+            let local_end = (last_line + 1).min(seg_end).saturating_sub(cursor);
+            for (off, line) in slice[local_start..local_end].iter().enumerate() {
+                let abs_line = cursor + local_start + off;
+                let plain = line_content_text(line);
+                let col_end = if abs_line == end.line {
+                    end.col
+                } else {
+                    usize::MAX
+                };
+
+                if !first_emitted {
+                    let mut col_start = start.col;
+                    if multi_line
+                        && col_start == 0
+                        && let Some((gutter_cols, _)) = decorative_gutter_cols(&plain)
+                    {
+                        col_start = gutter_cols;
+                    }
+                    out.push_str(&slice_by_display_cols(&plain, col_start, col_end));
+                    first_emitted = true;
+                } else {
+                    match decorative_gutter_cols(&plain) {
+                        Some((gutter_cols, true)) => {
+                            // Soft-wrapped code continuation (`  ↳ `): rejoin directly without `\n`.
+                            out.push_str(&slice_by_display_cols(&plain, gutter_cols, col_end));
+                        }
+                        Some((gutter_cols, false)) => {
+                            out.push('\n');
+                            out.push_str(&slice_by_display_cols(&plain, gutter_cols, col_end));
+                        }
+                        None => {
+                            out.push('\n');
+                            out.push_str(&slice_by_display_cols(&plain, 0, col_end));
+                        }
+                    }
+                }
+            }
+        }
+        cursor = seg_end;
+        if cursor > last_line {
+            break;
+        }
+    }
+
+    (!out.is_empty()).then_some(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordCharClass {
+    Space,
+    Word,
+    Punct,
+}
+
+fn classify_word_char(ch: char) -> WordCharClass {
+    if ch.is_whitespace() {
+        WordCharClass::Space
+    } else if ch.is_alphanumeric()
+        || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~' | '@' | '+' | '=')
+    {
+        WordCharClass::Word
+    } else {
+        WordCharClass::Punct
+    }
+}
+
+fn transcript_line_plain_at(
+    segments: &[TranscriptSegment],
+    cache: &crate::state::TranscriptCache,
+    target_line: usize,
+) -> Option<String> {
+    let mut cursor = 0usize;
+    for seg in segments {
+        let slice = seg_slice(seg, cache);
+        let seg_end = cursor + slice.len();
+        if target_line >= cursor && target_line < seg_end {
+            return Some(line_content_text(&slice[target_line - cursor]));
+        }
+        cursor = seg_end;
+    }
+    None
+}
+
+/// Computes word-selection bounds `(start, end)` around `pt` (for double-click selection).
+pub fn select_transcript_word(
+    state: &AppState,
+    pt: SelectionPoint,
+) -> Option<(SelectionPoint, SelectionPoint)> {
+    let width = state.transcript_render_width.get().max(16);
+    let theme_gen = super::theme_generation();
+    let mut cache = state.transcript_cache.borrow_mut();
+    let (segments, total_lines, _) = build_transcript_segments(state, &mut cache, width, theme_gen);
+    if pt.line >= total_lines {
+        return None;
+    }
+    let plain = transcript_line_plain_at(&segments, &cache, pt.line)?;
+    let mut spans: Vec<(usize, usize, WordCharClass)> = Vec::new();
+    let mut col = 0usize;
+    for ch in plain.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if cw == 0 {
+            continue;
+        }
+        spans.push((col, col + cw, classify_word_char(ch)));
+        col += cw;
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    let hit_idx = spans
+        .iter()
+        .position(|&(s, e, _)| pt.col >= s && pt.col < e)?;
+    let target_class = spans[hit_idx].2;
+    let mut start_i = hit_idx;
+    while start_i > 0 && spans[start_i - 1].2 == target_class {
+        start_i -= 1;
+    }
+    let mut end_i = hit_idx;
+    while end_i + 1 < spans.len() && spans[end_i + 1].2 == target_class {
+        end_i += 1;
+    }
+    Some((
+        SelectionPoint {
+            line: pt.line,
+            col: spans[start_i].0,
+        },
+        SelectionPoint {
+            line: pt.line,
+            col: spans[end_i].1,
+        },
+    ))
+}
+
+/// Computes logical line-selection bounds `(start, end)` for `line_idx` (for triple-click selection),
+/// skipping decorative left rails and spanning across any soft-wrapped (`↳ `) code continuations.
+pub fn select_transcript_line(
+    state: &AppState,
+    line_idx: usize,
+) -> Option<(SelectionPoint, SelectionPoint)> {
+    let width = state.transcript_render_width.get().max(16);
+    let theme_gen = super::theme_generation();
+    let mut cache = state.transcript_cache.borrow_mut();
+    let (segments, total_lines, _) = build_transcript_segments(state, &mut cache, width, theme_gen);
+    if line_idx >= total_lines {
+        return None;
+    }
+
+    // Walk backward if clicked on a soft-wrapped continuation (`  ↳ `).
+    let mut start_line = line_idx;
+    while start_line > 0 {
+        let Some(cur_plain) = transcript_line_plain_at(&segments, &cache, start_line) else {
+            break;
+        };
+        if matches!(decorative_gutter_cols(&cur_plain), Some((_, true))) {
+            start_line -= 1;
+        } else {
+            break;
+        }
+    }
+
+    // Walk forward across any immediately following soft-wrapped continuations (`  ↳ `).
+    let mut end_line = line_idx;
+    while end_line + 1 < total_lines {
+        let Some(next_plain) = transcript_line_plain_at(&segments, &cache, end_line + 1) else {
+            break;
+        };
+        if matches!(decorative_gutter_cols(&next_plain), Some((_, true))) {
+            end_line += 1;
+        } else {
+            break;
+        }
+    }
+
+    let first_plain = transcript_line_plain_at(&segments, &cache, start_line)?;
+    let last_plain = transcript_line_plain_at(&segments, &cache, end_line)?;
+    let start_col = match decorative_gutter_cols(&first_plain) {
+        Some((gutter_cols, _)) => gutter_cols,
+        None if first_plain.starts_with("  ") => 2,
+        None => 0,
+    };
+    let end_col = last_plain.width();
+    if start_line == end_line && start_col >= end_col {
+        return None;
+    }
+    Some((
+        SelectionPoint {
+            line: start_line,
+            col: start_col,
+        },
+        SelectionPoint {
+            line: end_line,
+            col: end_col,
+        },
+    ))
 }
 
 fn shorten_home_path(path: &std::path::Path) -> String {

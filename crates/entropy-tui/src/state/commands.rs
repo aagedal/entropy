@@ -1048,7 +1048,64 @@ impl AppState {
                 self.open_rewind_overlay();
                 CommandAction::None
             }
-            "copy" => CommandAction::CopyLastResponse,
+            "copy" => {
+                let arg = rest.trim().to_ascii_lowercase();
+                match arg.as_str() {
+                    "" => {
+                        self.open_copy_overlay(None);
+                        CommandAction::None
+                    }
+                    "last" | "response" | "reply" | "msg" => CommandAction::CopyLastResponse,
+                    "bash" | "sh" | "shell" | "cmd" | "cmds" | "commands" => {
+                        self.open_copy_overlay(Some(super::CopyFilterTab::Bash));
+                        CommandAction::None
+                    }
+                    "out" | "output" | "outputs" => {
+                        self.open_copy_overlay(Some(super::CopyFilterTab::Outputs));
+                        CommandAction::None
+                    }
+                    "code" | "blocks" | "snippets" => {
+                        self.open_copy_overlay(Some(super::CopyFilterTab::Code));
+                        CommandAction::None
+                    }
+                    "all" => {
+                        self.open_copy_overlay(Some(super::CopyFilterTab::All));
+                        CommandAction::None
+                    }
+                    other => {
+                        if let Ok(n) = other.parse::<usize>()
+                            && n >= 1
+                        {
+                            let items = self.collect_copy_items();
+                            let tab = super::default_copy_tab(&items);
+                            let visible = super::filtered_copy_items(&items, tab, "");
+                            if let Some(chosen) = visible.get(n - 1) {
+                                let label = chosen.kind.toast_label(&chosen.badge);
+                                CommandAction::CopyText {
+                                    label,
+                                    text: chosen.content.clone(),
+                                }
+                            } else {
+                                self.push_notice(
+                                    format!(
+                                        "No copy item #{n} in {} view ({} available).",
+                                        tab.label(),
+                                        visible.len()
+                                    ),
+                                    true,
+                                );
+                                CommandAction::None
+                            }
+                        } else {
+                            self.push_notice(
+                                "Usage: `/copy [bash | outputs | code | all | last | <number>]`.",
+                                true,
+                            );
+                            CommandAction::None
+                        }
+                    }
+                }
+            }
             "check" => {
                 if rest.is_empty() {
                     match &self.post_edit_check {

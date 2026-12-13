@@ -164,7 +164,8 @@ fn slash_commands_update_state_cleanly() {
         state.handle_slash_command("/diff --stat"),
         CommandAction::GitDiff { ref args } if args == &vec!["--stat".to_string()]
     ));
-    assert!(matches!(state.handle_slash_command("/copy"), CommandAction::CopyLastResponse));
+    assert!(matches!(state.handle_slash_command("/copy last"), CommandAction::CopyLastResponse));
+    assert!(matches!(state.handle_slash_command("/copy"), CommandAction::None));
     assert!(matches!(
         state.handle_slash_command("/check cargo check --message-format=short"),
         CommandAction::None
@@ -2119,6 +2120,115 @@ fn reload_global_config_reverts_removed_approvals_clears_auto_allow_and_syncs_wo
         state.workspace_trust
     );
     assert!(state.pending_trust.is_some());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn copy_extraction_picker_tabs_and_slash_variants_work_end_to_end() {
+    // 1. Fenced code block parser handles backticks, tildes, info strings, inline backticks, and unclosed fences.
+    let md = "\
+Here is a command:\n\
+```bash title=\"setup\"\n\
+cargo build --release\n\
+```\n\
+Inline ```not a block``` should be ignored.\n\
+~~~sh\n\
+git status -sb\n\
+~~~\n\
+```rust\n\
+fn main() {}\n\
+```\n\
+```zsh\n\
+echo streaming_cmd";
+    let blocks = extract_fenced_code_blocks(md);
+    assert_eq!(blocks.len(), 4, "got {blocks:?}");
+    assert_eq!(blocks[0], ("bash".into(), "cargo build --release".into()));
+    assert_eq!(blocks[1], ("sh".into(), "git status -sb".into()));
+    assert_eq!(blocks[2], ("rust".into(), "fn main() {}".into()));
+    assert_eq!(blocks[3], ("zsh".into(), "echo streaming_cmd".into()));
+
+    // 2. Empty session `/copy` shows a notice instead of opening an empty overlay.
+    let mut state = test_state();
+    assert!(matches!(state.handle_slash_command("/copy"), CommandAction::None));
+    assert!(state.overlay.is_none());
+    assert!(state.notices.last().is_some_and(|n| n.text.contains("Nothing to copy")));
+
+    // 3. Populate chat with assistant bash snippet, bash tool call + output, rust block, and duplicate command.
+    state.chat.messages.push(json!({
+        "role": "assistant",
+        "content": "Run this first:\n```bash\ncargo check --workspace\n```\nAnd look at this Rust:\n```rust\nlet x = 1;\n```",
+        "tool_calls": [
+            {
+                "id": "call_b1",
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": "{\"command\":\"cargo test -p entropy-tui\"}"
+                }
+            }
+        ]
+    }));
+    state.chat.messages.push(json!({
+        "role": "tool",
+        "tool_call_id": "call_b1",
+        "content": "test result: ok. 106 passed; 0 failed"
+    }));
+    state.chat.messages.push(json!({
+        "role": "assistant",
+        "content": "Final command:\n```sh\n./target/release/entropy --inline\n```\nDuplicate:\n```bash\ncargo check --workspace\n```"
+    }));
+
+    let items = state.collect_copy_items();
+    let bash_items = filtered_copy_items(&items, CopyFilterTab::Bash, "");
+    // Newest first, with exact duplicate `cargo check --workspace` deduplicated to newest position!
+    assert_eq!(bash_items.len(), 3, "got {bash_items:?}");
+    assert_eq!(bash_items[0].content, "cargo check --workspace");
+    assert_eq!(bash_items[1].content, "./target/release/entropy --inline");
+    assert_eq!(bash_items[2].content, "cargo test -p entropy-tui");
+    assert_eq!(bash_items[2].kind, CopyItemKind::BashCommand);
+
+    let out_items = filtered_copy_items(&items, CopyFilterTab::Outputs, "");
+    assert_eq!(out_items.len(), 1);
+    assert_eq!(out_items[0].content, "test result: ok. 106 passed; 0 failed");
+    assert_eq!(out_items[0].context.as_deref(), Some("cargo test -p entropy-tui"));
+
+    let code_items = filtered_copy_items(&items, CopyFilterTab::Code, "");
+    assert!(code_items.iter().any(|i| i.badge == "rust" && i.content == "let x = 1;"));
+
+    // Filter query narrows across badge, content, and context.
+    let filtered = filtered_copy_items(&items, CopyFilterTab::Bash, "inline");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].content, "./target/release/entropy --inline");
+
+    // 4. `/copy` opens Overlay::Copy on Bash tab by default; `/copy outputs` opens Outputs tab.
+    assert!(matches!(state.handle_slash_command("/copy"), CommandAction::None));
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Copy { tab: CopyFilterTab::Bash, .. })
+    ));
+    assert!(matches!(state.handle_slash_command("/copy outputs"), CommandAction::None));
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Copy { tab: CopyFilterTab::Outputs, .. })
+    ));
+
+    // 5. `/copy 2` directly copies the 2nd newest item in the default Bash view.
+    match state.handle_slash_command("/copy 2") {
+        CommandAction::CopyText { text, .. } => {
+            assert_eq!(text, "./target/release/entropy --inline");
+        }
+        other => panic!("expected CopyText, got {other:?}"),
+    }
+
+    // 6. `/copy ` slash autocomplete lists sub-options.
+    state.overlay = None;
+    state.composer.clear();
+    state.composer.insert_str("/copy ");
+    let suggs = state.slash_suggestions();
+    assert!(suggs.iter().any(|s| s.label == "/copy bash"));
+    assert!(suggs.iter().any(|s| s.label == "/copy outputs"));
+    assert!(suggs.iter().any(|s| s.label == "/copy last"));
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

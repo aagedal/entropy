@@ -2,13 +2,16 @@
 
 use std::collections::HashSet;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use entropy::{compact_chat_with_focus, git};
 use tokio::sync::mpsc;
 
 use crate::connect::{ConnectionSpec, resolve_connection_spec};
 use crate::state::{
-    AgentDetailView, AppState, CommandAction, Overlay, TuiEvent, filtered_models,
+    AgentDetailView, AppState, CommandAction, Overlay, ScreenSelection, SelectionMode,
+    SelectionPoint, TranscriptSelection, TuiEvent, filtered_copy_items, filtered_models,
     filtered_providers, filtered_sessions,
 };
 use crate::{
@@ -29,6 +32,14 @@ pub(crate) enum LoopEffect {
 }
 
 
+/// Effects returned by mouse handlers that need terminal/clipboard access.
+pub(crate) enum MouseEffect {
+    None,
+    Redraw,
+    CopyText { label: String, text: String },
+    CopyScreenSelection,
+}
+
 /// Cross-platform Alt/Option shortcuts, including macOS terminals that send composed Unicode
 /// characters (`π`, `µ`, `®`) or Emacs word-jump chords (`Alt+B` / `Alt+F`) instead of raw Alt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +47,7 @@ pub(crate) enum AltShortcut {
     Provider,
     Model,
     RawScrollback,
+    CopyPicker,
     WordLeft,
     WordRight,
     DeleteWordBack,
@@ -62,6 +74,7 @@ pub(crate) fn match_alt_shortcut_with(
             KeyCode::F(2) => return Some(AltShortcut::Provider),
             KeyCode::F(3) => return Some(AltShortcut::Model),
             KeyCode::F(4) => return Some(AltShortcut::RawScrollback),
+            KeyCode::F(5) => return Some(AltShortcut::CopyPicker),
             _ => {}
         }
     }
@@ -71,6 +84,7 @@ pub(crate) fn match_alt_shortcut_with(
             KeyCode::Char('p' | 'P') => return Some(AltShortcut::Provider),
             KeyCode::Char('m' | 'M') => return Some(AltShortcut::Model),
             KeyCode::Char('r' | 'R') => return Some(AltShortcut::RawScrollback),
+            KeyCode::Char('c' | 'C') => return Some(AltShortcut::CopyPicker),
             KeyCode::Left | KeyCode::Char('b' | 'B') => return Some(AltShortcut::WordLeft),
             KeyCode::Right | KeyCode::Char('f' | 'F') => return Some(AltShortcut::WordRight),
             KeyCode::Char('d' | 'D') => return Some(AltShortcut::DeleteWordForward),
@@ -146,6 +160,7 @@ pub(crate) fn handle_key_event(
             }
             state.overlay_scroll = 0;
             state.confirm_delete_session = None;
+            state.screen_selection = None;
             state.last_ctrl_c_at = None;
             return LoopEffect::None;
         }
@@ -162,6 +177,18 @@ pub(crate) fn handle_key_event(
         if state.busy {
             state.sessions.stop(&state.chat.id);
             state.push_notice("Stopping current turn…", false);
+            return LoopEffect::None;
+        }
+        if let Some(sel) = state.transcript_selection.take()
+            && !sel.is_empty()
+        {
+            state.last_ctrl_c_at = None;
+            if let Some(text) = crate::ui::extract_transcript_selection(state, sel) {
+                return LoopEffect::CopyText {
+                    label: "selection".into(),
+                    text,
+                };
+            }
             return LoopEffect::None;
         }
         if state.pending_approval.is_none() && !state.composer.text.is_empty() {
@@ -329,6 +356,10 @@ pub(crate) fn handle_key_event(
     if let Some(shortcut) = match_alt_shortcut_with(key, macos_opt_chars) {
         match shortcut {
             AltShortcut::RawScrollback => return LoopEffect::RawScrollback,
+            AltShortcut::CopyPicker => {
+                state.open_copy_overlay(None);
+                return LoopEffect::None;
+            }
             AltShortcut::Provider => {
                 state.open_providers_overlay();
                 return LoopEffect::None;
@@ -524,6 +555,12 @@ pub(crate) fn handle_key_event(
                 state.last_esc_at = None;
             } else if has_at_suggestions {
                 state.at_dismissed = true;
+                state.last_esc_at = None;
+            } else if state
+                .transcript_selection
+                .is_some_and(|sel| !sel.is_empty())
+            {
+                state.transcript_selection = None;
                 state.last_esc_at = None;
             } else if let Some(queued) = state.queued_prompt.take() {
                 if !queued.text.is_empty() {
@@ -799,6 +836,7 @@ fn handle_overlay_key(
             Overlay::Models { filter, selected, .. }
             | Overlay::Sessions { filter, selected, .. }
             | Overlay::Providers { filter, selected, .. }
+            | Overlay::Copy { filter, selected, .. }
                 if !filter.is_empty() =>
             {
                 filter.clear();
@@ -828,16 +866,19 @@ fn handle_overlay_key(
             }
             Overlay::TrustWorkspace => {
                 state.overlay_scroll = 0;
+                state.screen_selection = None;
                 state.decline_workspace_trust();
                 return LoopEffect::None;
             }
             Overlay::Themes { original_theme, .. } => {
                 let _ = crate::ui::set_theme_by_name(original_theme);
                 state.overlay_scroll = 0;
+                state.screen_selection = None;
                 return LoopEffect::None;
             }
             _ => {
                 state.overlay_scroll = 0;
+                state.screen_selection = None;
                 return LoopEffect::None;
             }
         }
@@ -1908,6 +1949,95 @@ fn handle_overlay_key(
                 let _ = crate::ui::set_theme_by_name(preset.name);
             }
         }
+        Overlay::Copy {
+            items,
+            tab,
+            filter,
+            selected,
+        } => {
+            if matches!(
+                match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()),
+                Some(AltShortcut::CopyPicker)
+            ) {
+                state.screen_selection = None;
+                return LoopEffect::None;
+            }
+            let filtered_len = filtered_copy_items(items, *tab, filter).len();
+            if is_ctrl_shortcut(key.modifiers) {
+                match key.code {
+                    KeyCode::Char('p') => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('n') if filtered_len > 0 => {
+                        *selected = (*selected + 1).min(filtered_len - 1);
+                    }
+                    KeyCode::Char('u') => {
+                        filter.clear();
+                        *selected = 0;
+                    }
+                    KeyCode::Char('w') => {
+                        pop_filter_word(filter);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Tab => {
+                        *tab = tab.next();
+                        *selected = 0;
+                    }
+                    KeyCode::BackTab => {
+                        *tab = tab.prev();
+                        *selected = 0;
+                    }
+                    KeyCode::Right if filter.is_empty() => {
+                        *tab = tab.next();
+                        *selected = 0;
+                    }
+                    KeyCode::Left if filter.is_empty() => {
+                        *tab = tab.prev();
+                        *selected = 0;
+                    }
+                    KeyCode::Up => {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down if filtered_len > 0 => {
+                        *selected = (*selected + 1).min(filtered_len - 1);
+                    }
+                    KeyCode::PageUp => {
+                        *selected = selected.saturating_sub(6);
+                    }
+                    KeyCode::PageDown if filtered_len > 0 => {
+                        *selected = (*selected + 6).min(filtered_len - 1);
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        *selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        let chosen = filtered_copy_items(items, *tab, filter)
+                            .get((*selected).min(filtered_len.saturating_sub(1)))
+                            .map(|item| {
+                                (
+                                    item.kind.toast_label(&item.badge),
+                                    item.content.clone(),
+                                )
+                            });
+                        state.screen_selection = None;
+                        if let Some((label, text)) = chosen {
+                            return LoopEffect::CopyText { label, text };
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                        filter.push(ch);
+                        *selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     state.overlay = Some(overlay);
@@ -2021,6 +2151,242 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 *selected = (*selected + 1).min(len - 1);
             }
         }
+        Overlay::Copy {
+            items,
+            tab,
+            filter,
+            selected,
+        } => {
+            let len = filtered_copy_items(items, *tab, filter).len();
+            if up {
+                *selected = selected.saturating_sub(1);
+            } else if len > 0 {
+                *selected = (*selected + 1).min(len - 1);
+            }
+        }
+    }
+}
+
+/// Converts a terminal screen coordinate `(col, row)` to a transcript `SelectionPoint`,
+/// clamping to the current rendered transcript viewport bounds.
+fn screen_to_transcript_point(state: &AppState, col: u16, row: u16) -> Option<SelectionPoint> {
+    let vp = state.transcript_viewport.get();
+    let total = state.transcript_total_lines.get();
+    if vp.width == 0 || vp.height == 0 || total == 0 {
+        return None;
+    }
+    let text_w = state.transcript_text_width.get().max(1);
+    let scroll_top = state.current_transcript_scroll_top();
+    let rel_row = row
+        .saturating_sub(vp.y)
+        .min(vp.height.saturating_sub(1)) as usize;
+    let abs_line = scroll_top.saturating_add(rel_row).min(total - 1);
+    let rel_col = if row < vp.y {
+        0
+    } else if row >= vp.y.saturating_add(vp.height) {
+        text_w as usize
+    } else {
+        col.saturating_sub(vp.x).min(text_w) as usize
+    };
+    Some(SelectionPoint {
+        line: abs_line,
+        col: rel_col,
+    })
+}
+
+/// Handles all terminal mouse events: scroll wheel, left-button drag selection in the transcript
+/// (with double-click word, triple-click logical line, and edge auto-scroll), and screen-buffer
+/// drag selection while a modal overlay is open.
+pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> MouseEffect {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            if state.overlay.is_some() {
+                handle_overlay_mouse_scroll(state, true);
+            } else {
+                state.scroll_up(3);
+                if let Some(mut sel) = state.transcript_selection
+                    && sel.dragging
+                    && let Some(pt) = screen_to_transcript_point(state, mouse.column, mouse.row)
+                {
+                    sel.head = pt;
+                    state.transcript_selection = Some(sel);
+                }
+            }
+            MouseEffect::Redraw
+        }
+        MouseEventKind::ScrollDown => {
+            if state.overlay.is_some() {
+                handle_overlay_mouse_scroll(state, false);
+            } else {
+                state.scroll_down(3);
+                if let Some(mut sel) = state.transcript_selection
+                    && sel.dragging
+                    && let Some(pt) = screen_to_transcript_point(state, mouse.column, mouse.row)
+                {
+                    sel.head = pt;
+                    state.transcript_selection = Some(sel);
+                }
+            }
+            MouseEffect::Redraw
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if state.overlay.is_some() {
+                state.transcript_selection = None;
+                state.screen_selection = Some(ScreenSelection {
+                    anchor: (mouse.column, mouse.row),
+                    head: (mouse.column, mouse.row),
+                    dragging: true,
+                });
+                return MouseEffect::Redraw;
+            }
+            state.screen_selection = None;
+            let vp = state.transcript_viewport.get();
+            let inside_transcript = mouse.column >= vp.x
+                && mouse.column < vp.x.saturating_add(state.transcript_text_width.get())
+                && mouse.row >= vp.y
+                && mouse.row < vp.y.saturating_add(vp.height);
+            if !inside_transcript {
+                if state.transcript_selection.take().is_some() {
+                    return MouseEffect::Redraw;
+                }
+                return MouseEffect::None;
+            }
+            let Some(pt) = screen_to_transcript_point(state, mouse.column, mouse.row) else {
+                state.transcript_selection = None;
+                return MouseEffect::None;
+            };
+            let clicks = state.register_mouse_click(mouse.column, mouse.row);
+            match clicks {
+                2 => {
+                    if let Some((start, end)) = crate::ui::select_transcript_word(state, pt) {
+                        state.transcript_selection = Some(TranscriptSelection {
+                            anchor: start,
+                            head: end,
+                            dragging: true,
+                            mode: SelectionMode::Word,
+                        });
+                    } else {
+                        state.transcript_selection = Some(TranscriptSelection {
+                            anchor: pt,
+                            head: pt,
+                            dragging: true,
+                            mode: SelectionMode::Char,
+                        });
+                    }
+                }
+                3 => {
+                    if let Some((start, end)) = crate::ui::select_transcript_line(state, pt.line) {
+                        state.transcript_selection = Some(TranscriptSelection {
+                            anchor: start,
+                            head: end,
+                            dragging: true,
+                            mode: SelectionMode::Line,
+                        });
+                    } else {
+                        state.transcript_selection = Some(TranscriptSelection {
+                            anchor: pt,
+                            head: pt,
+                            dragging: true,
+                            mode: SelectionMode::Char,
+                        });
+                    }
+                }
+                _ => {
+                    state.transcript_selection = Some(TranscriptSelection {
+                        anchor: pt,
+                        head: pt,
+                        dragging: true,
+                        mode: SelectionMode::Char,
+                    });
+                }
+            }
+            MouseEffect::Redraw
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if state.overlay.is_some() {
+                if let Some(sel) = state.screen_selection.as_mut()
+                    && sel.dragging
+                {
+                    sel.head = (mouse.column, mouse.row);
+                    return MouseEffect::Redraw;
+                }
+                return MouseEffect::None;
+            }
+            let Some(sel) = state.transcript_selection else {
+                return MouseEffect::None;
+            };
+            if !sel.dragging {
+                return MouseEffect::None;
+            }
+            let vp = state.transcript_viewport.get();
+            if vp.height > 0 {
+                if mouse.row < vp.y {
+                    state.scroll_up(1);
+                } else if mouse.row >= vp.y.saturating_add(vp.height) {
+                    state.scroll_down(1);
+                }
+            }
+            if let Some(pt) = screen_to_transcript_point(state, mouse.column, mouse.row) {
+                let mut next = sel;
+                match sel.mode {
+                    SelectionMode::Char => {
+                        next.head = pt;
+                    }
+                    SelectionMode::Word => {
+                        if let Some((ws, we)) = crate::ui::select_transcript_word(state, pt) {
+                            next.head = if pt < sel.anchor { ws } else { we };
+                        } else {
+                            next.head = pt;
+                        }
+                    }
+                    SelectionMode::Line => {
+                        if let Some((ls, le)) = crate::ui::select_transcript_line(state, pt.line) {
+                            next.head = if pt.line < sel.anchor.line { ls } else { le };
+                        } else {
+                            next.head = pt;
+                        }
+                    }
+                }
+                state.transcript_selection = Some(next);
+                return MouseEffect::Redraw;
+            }
+            MouseEffect::None
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            if state.overlay.is_some() {
+                if let Some(mut sel) = state.screen_selection
+                    && sel.dragging
+                {
+                    sel.dragging = false;
+                    if sel.is_empty() {
+                        state.screen_selection = None;
+                        return MouseEffect::Redraw;
+                    }
+                    state.screen_selection = Some(sel);
+                    return MouseEffect::CopyScreenSelection;
+                }
+                return MouseEffect::None;
+            }
+            if let Some(mut sel) = state.transcript_selection
+                && sel.dragging
+            {
+                sel.dragging = false;
+                if sel.is_empty() {
+                    state.transcript_selection = None;
+                    return MouseEffect::Redraw;
+                }
+                state.transcript_selection = Some(sel);
+                if let Some(text) = crate::ui::extract_transcript_selection(state, sel) {
+                    return MouseEffect::CopyText {
+                        label: "selection".into(),
+                        text,
+                    };
+                }
+                return MouseEffect::Redraw;
+            }
+            MouseEffect::None
+        }
+        _ => MouseEffect::None,
     }
 }
 
@@ -2050,7 +2416,8 @@ pub(crate) fn handle_overlay_paste(
     let handled = match &mut overlay {
         Overlay::Sessions { filter, selected, .. }
         | Overlay::Models { filter, selected, .. }
-        | Overlay::Providers { filter, selected, .. } => {
+        | Overlay::Providers { filter, selected, .. }
+        | Overlay::Copy { filter, selected, .. } => {
             filter.push_str(&single);
             *selected = 0;
             true
@@ -2087,6 +2454,7 @@ pub(crate) fn dispatch_action(
         CommandAction::None => {}
         CommandAction::Quit => state.should_quit = true,
         CommandAction::CopyLastResponse => return LoopEffect::CopyLastResponse,
+        CommandAction::CopyText { label, text } => return LoopEffect::CopyText { label, text },
         CommandAction::EditMemory => return LoopEffect::EditMemory,
         CommandAction::EditConfig => return LoopEffect::EditConfig,
         CommandAction::RefreshGit => spawn_git_probe(&state.workspace_root, tx),

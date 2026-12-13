@@ -134,6 +134,10 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
         Some(AltShortcut::RawScrollback)
     );
     assert_eq!(
+        match_alt_shortcut(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT)),
+        Some(AltShortcut::CopyPicker)
+    );
+    assert_eq!(
         match_alt_shortcut(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
         Some(AltShortcut::WordLeft)
     );
@@ -167,6 +171,10 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
         assert_eq!(
             match_alt_shortcut_with(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE), opt),
             Some(AltShortcut::RawScrollback)
+        );
+        assert_eq!(
+            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), opt),
+            Some(AltShortcut::CopyPicker)
         );
         assert_eq!(
             match_alt_shortcut_with(KeyEvent::new(KeyCode::F(2), KeyModifiers::CONTROL), opt),
@@ -208,6 +216,11 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
     );
     assert_eq!(
         match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::NONE), true),
+        None
+    );
+    // `ç` is legitimately typed in French/Portuguese/Turkish prose and must never trigger CopyPicker.
+    assert_eq!(
+        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('ç'), KeyModifiers::NONE), true),
         None
     );
 
@@ -1195,4 +1208,181 @@ fn resolve_and_split_editor_command_handles_quotes_spaces_and_windows_paths() {
     assert_eq!(resolve_editor_command(r#""""#), (default_ed.into(), Vec::new()));
     assert_eq!(resolve_editor_command("''"), (default_ed.into(), Vec::new()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn copy_overlay_shortcut_and_mouse_drag_selection_copy_text() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    let dir = std::env::temp_dir().join(format!("entropy-tui-copy-mouse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let conn = Connection::pending(&ConnectionSpec {
+        model: Some("test-model".into()),
+        context_window: Some(32_768),
+        ..Default::default()
+    });
+    let project_id = entropy::project_id_for_path(&dir);
+    let mut state = AppState::new(
+        dir,
+        store,
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new(&project_id),
+    );
+    state.chat.messages.push(json!({
+        "role": "assistant",
+        "content": "Try running:\n```bash\ncargo fmt --check\n```\nAnd then:\n```bash\ncargo clippy --workspace\n```",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": "{\"command\":\"git status\"}"
+                }
+            }
+        ]
+    }));
+    state.chat.messages.push(json!({
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": "On branch main"
+    }));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. `Alt+C` opens the Copy picker on `Bash` tab; `Down` + `Enter` copies the 2nd newest command.
+    let eff = handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
+        &tx,
+    );
+    assert!(matches!(eff, LoopEffect::None));
+    assert!(matches!(
+        state.overlay,
+        Some(crate::state::Overlay::Copy {
+            tab: crate::state::CopyFilterTab::Bash,
+            ..
+        })
+    ));
+
+    // Switch tab to Outputs with `Tab`, then back with `BackTab`.
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert!(matches!(
+        state.overlay,
+        Some(crate::state::Overlay::Copy {
+            tab: crate::state::CopyFilterTab::Outputs,
+            ..
+        })
+    ));
+    let _ = handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        &tx,
+    );
+    assert!(matches!(
+        state.overlay,
+        Some(crate::state::Overlay::Copy {
+            tab: crate::state::CopyFilterTab::Bash,
+            ..
+        })
+    ));
+
+    // Type filter `fmt` -> narrows to `cargo fmt --check`, then `Enter` copies and closes.
+    for ch in ['f', 'm', 't'] {
+        let _ = handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &tx,
+        );
+    }
+    match handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx) {
+        LoopEffect::CopyText { text, .. } => assert_eq!(text, "cargo fmt --check"),
+        _ => panic!("expected LoopEffect::CopyText from Copy overlay Enter"),
+    }
+    assert!(state.overlay.is_none());
+
+    // 2. Render transcript, then simulate mouse Down -> Drag -> Up over `cargo fmt --check`.
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| crate::ui::draw(f, &state)).unwrap();
+    let vp = state.transcript_viewport.get();
+    let buf = term.backend().buffer();
+    let mut target_pos = None;
+    for r in vp.y..(vp.y + vp.height) {
+        let mut row_s = String::new();
+        for c in vp.x..(vp.x + vp.width) {
+            row_s.push_str(buf.cell((c, r)).unwrap().symbol());
+        }
+        if let Some(byte_idx) = row_s.find("cargo fmt --check") {
+            let rel_c = unicode_width::UnicodeWidthStr::width(&row_s[..byte_idx]);
+            target_pos = Some((vp.x + rel_c as u16, r));
+            break;
+        }
+    }
+    let (start_x, row_y) = target_pos.expect("expected `cargo fmt --check` in transcript");
+
+    let mk_mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(matches!(
+        handle_mouse_event(
+            &mut state,
+            mk_mouse(MouseEventKind::Down(MouseButton::Left), start_x, row_y)
+        ),
+        MouseEffect::Redraw
+    ));
+    assert!(matches!(
+        handle_mouse_event(
+            &mut state,
+            mk_mouse(MouseEventKind::Drag(MouseButton::Left), start_x + 17, row_y)
+        ),
+        MouseEffect::Redraw
+    ));
+    match handle_mouse_event(
+        &mut state,
+        mk_mouse(MouseEventKind::Up(MouseButton::Left), start_x + 17, row_y),
+    ) {
+        MouseEffect::CopyText { text, .. } => assert_eq!(text, "cargo fmt --check"),
+        _ => panic!("expected MouseEffect::CopyText on mouse release"),
+    }
+
+    // 3. Pressing `Ctrl+C` while a selection is active re-copies & clears selection (doesn't arm quit).
+    assert!(state.transcript_selection.is_some());
+    match handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &tx,
+    ) {
+        LoopEffect::CopyText { text, .. } => assert_eq!(text, "cargo fmt --check"),
+        _ => panic!("expected Ctrl+C to copy active selection"),
+    }
+    assert!(state.transcript_selection.is_none());
+    assert!(state.last_ctrl_c_at.is_none());
+    assert!(!state.should_quit);
+
+    // 4. Pressing `Esc` clears an active selection without touching the composer.
+    state.composer.insert_str("keep draft");
+    state.transcript_selection = Some(crate::state::TranscriptSelection {
+        anchor: crate::state::SelectionPoint { line: 0, col: 0 },
+        head: crate::state::SelectionPoint { line: 0, col: 5 },
+        dragging: false,
+        mode: crate::state::SelectionMode::Char,
+    });
+    let _ = handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(state.transcript_selection.is_none());
+    assert_eq!(state.composer.text, "keep draft");
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

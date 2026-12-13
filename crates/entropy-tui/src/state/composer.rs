@@ -800,6 +800,11 @@ const MODEL_CMD_DESC: &str = "Pick or switch the active model (Opt+M)";
 #[cfg(not(target_os = "macos"))]
 const MODEL_CMD_DESC: &str = "Pick or switch the active model (Alt+M)";
 
+#[cfg(target_os = "macos")]
+const COPY_CMD_DESC: &str = "Pick & copy latest bash commands, outputs, code, or replies (Opt+C)";
+#[cfg(not(target_os = "macos"))]
+const COPY_CMD_DESC: &str = "Pick & copy latest bash commands, outputs, code, or replies (Alt+C)";
+
 const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("provider", "[name]", PROVIDER_CMD_DESC, false),
     ("model", "[id]", MODEL_CMD_DESC, false),
@@ -824,7 +829,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("new", "", "Start a fresh session", false),
     ("fork", "", "Branch the current chat into a new session", false),
     ("compact", "[focus]", "Compact earlier turns into a summary checkpoint (optional focus)", false),
-    ("copy", "", "Copy last assistant response to clipboard (Ctrl+O)", false),
+    ("copy", "[bash|outputs|code|last|#]", COPY_CMD_DESC, false),
     ("commit", "[message]", "Stage all & commit (auto-drafts message if omitted)", false),
     ("push", "", "Push current branch to remote (auto-sets upstream)", false),
     ("pr", "[--draft] [title]", "Push & open a GitHub PR via `gh` (or show open PR)", false),
@@ -930,6 +935,14 @@ const MEMORY_OPTIONS: &[(&str, &str, bool)] = &[
     ("add", "Append a compact note to .entropy/MEMORY.md", true),
     ("edit", "Open .entropy/MEMORY.md in $EDITOR", false),
     ("clear", "Delete .entropy/MEMORY.md (0 prompt tokens)", false),
+];
+
+const COPY_OPTIONS: &[(&str, &str)] = &[
+    ("bash", "Open picker filtered to bash code blocks & shell commands"),
+    ("outputs", "Open picker filtered to bash tool outputs"),
+    ("code", "Open picker filtered to all fenced code blocks"),
+    ("last", "Copy the last assistant response immediately (Ctrl+O)"),
+    ("all", "Open picker showing all snippets, commands, outputs & replies"),
 ];
 
 impl AppState {
@@ -1187,6 +1200,20 @@ impl AppState {
                             arg_hint: String::new(),
                             description: (*desc).to_string(),
                             badge: Some("Review".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "copy" => {
+                    return COPY_OPTIONS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/copy {opt}"),
+                            label: format!("/copy {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Copy".into()),
                             needs_more_input: false,
                         })
                         .collect();
