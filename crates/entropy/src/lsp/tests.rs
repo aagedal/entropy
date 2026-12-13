@@ -347,6 +347,9 @@ fn command_in_path_skips_relative_and_non_executable_entries_and_returns_absolut
 
     let nonexec_bin = nonexec_dir.join("rust-analyzer");
     std::fs::write(&nonexec_bin, "#!/bin/sh\n").unwrap();
+    #[cfg(windows)]
+    let exec_bin = exec_dir.join("rust-analyzer.cmd");
+    #[cfg(not(windows))]
     let exec_bin = exec_dir.join("rust-analyzer");
     std::fs::write(&exec_bin, "#!/bin/sh\n").unwrap();
 
@@ -357,7 +360,8 @@ fn command_in_path_skips_relative_and_non_executable_entries_and_returns_absolut
         std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    // Relative and empty entries must be ignored; non-executable file must be skipped on Unix.
+    // Relative and empty entries must be ignored; non-executable file (or extensionless POSIX shim
+    // on Windows) must be skipped.
     let path_var = std::env::join_paths([
         PathBuf::from(""),
         PathBuf::from("."),
@@ -367,9 +371,36 @@ fn command_in_path_skips_relative_and_non_executable_entries_and_returns_absolut
     ])
     .unwrap();
     let resolved = command_in_path_env("rust-analyzer", &path_var).unwrap();
-    #[cfg(unix)]
     assert_eq!(resolved, exec_bin);
     assert!(resolved.is_absolute());
+
+    // Verify Windows PATH lookup logic cross-platform: skip extensionless POSIX npm shims and
+    // resolve `.cmd` / `.exe` wrappers in priority order.
+    let npm_dir = dir.join("npm");
+    std::fs::create_dir_all(&npm_dir).unwrap();
+    let posix_shim = npm_dir.join("typescript-language-server");
+    let cmd_shim = npm_dir.join("typescript-language-server.cmd");
+    std::fs::write(&posix_shim, "#!/bin/sh\n").unwrap();
+    let npm_path = std::env::join_paths([npm_dir.clone()]).unwrap();
+    assert_eq!(
+        command_in_path_env_for_platform("typescript-language-server", &npm_path, true),
+        None
+    );
+    std::fs::write(&cmd_shim, "@echo off\r\n").unwrap();
+    assert_eq!(
+        command_in_path_env_for_platform("typescript-language-server", &npm_path, true),
+        Some(cmd_shim.clone())
+    );
+    let exe_shim = npm_dir.join("typescript-language-server.exe");
+    std::fs::write(&exe_shim, "MZ").unwrap();
+    assert_eq!(
+        command_in_path_env_for_platform("typescript-language-server", &npm_path, true),
+        Some(exe_shim)
+    );
+    assert_eq!(
+        command_in_path_env_for_platform("typescript-language-server.cmd", &npm_path, true),
+        Some(cmd_shim)
+    );
 
     // Relative-only PATH must never match anything.
     let rel_only = std::env::join_paths([PathBuf::from("."), PathBuf::from("")]).unwrap();

@@ -2410,24 +2410,45 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn command_in_path_env(bin: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+fn command_in_path_env_for_platform(
+    bin: &str,
+    path_var: &std::ffi::OsStr,
+    windows: bool,
+) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_var) {
         if !dir.is_absolute() {
             continue;
         }
-        let full = dir.join(bin);
-        if is_executable_file(&full) {
-            return Some(full);
-        }
-        #[cfg(windows)]
-        {
-            let exe = dir.join(format!("{bin}.exe"));
-            if is_executable_file(&exe) {
-                return Some(exe);
+        if windows {
+            // On Windows, `npm install -g` creates both an extensionless POSIX `#!/bin/sh` shim
+            // (e.g. `typescript-language-server`) and a `.cmd` wrapper. Prefer explicit extensions
+            // when `bin` has one; otherwise probe standard executable extensions so we never try
+            // to spawn a POSIX shell shim via Win32 `CreateProcess`.
+            if Path::new(bin).extension().is_some() {
+                let full = dir.join(bin);
+                if std::fs::metadata(&full).is_ok_and(|m| m.is_file()) {
+                    return Some(full);
+                }
+            } else {
+                for ext in ["exe", "cmd", "bat", "com"] {
+                    let cand = dir.join(format!("{bin}.{ext}"));
+                    if std::fs::metadata(&cand).is_ok_and(|m| m.is_file()) {
+                        return Some(cand);
+                    }
+                }
+            }
+        } else {
+            let full = dir.join(bin);
+            if is_executable_file(&full) {
+                return Some(full);
             }
         }
     }
     None
+}
+
+fn command_in_path_env(bin: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    command_in_path_env_for_platform(bin, path_var, cfg!(windows))
 }
 
 fn command_in_path(bin: &str) -> Option<PathBuf> {

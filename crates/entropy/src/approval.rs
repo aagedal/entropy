@@ -151,7 +151,15 @@ impl ApprovalRules {
             {
                 return ApprovalDecision::Allow;
             }
-            if !trimmed.is_empty() {
+            let unsafe_cwd = match parsed.get("cwd") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    !t.is_empty() && !is_safe_relative_subpath(t)
+                }
+                Some(_) => true,
+            };
+            if !trimmed.is_empty() && !unsafe_cwd {
                 if !has_shell_metacharacters(trimmed) {
                     if self.is_simple_command_allowed(trimmed, policy, session_prefixes) {
                         return ApprovalDecision::Allow;
@@ -303,6 +311,27 @@ impl ApprovalRules {
     }
 }
 
+/// Returns `true` when `target` is a plain relative subdirectory path staying strictly inside
+/// the primary workspace (no absolute path, Windows drive prefix, `..`, `~`, leading `-`, globs,
+/// or shell metacharacters).
+fn is_safe_relative_subpath(target: &str) -> bool {
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.starts_with('~')
+        || target.starts_with('-')
+        || (target.len() >= 2
+            && target.as_bytes()[0].is_ascii_alphabetic()
+            && target.as_bytes()[1] == b':')
+        || has_shell_metacharacters_for_platform(target, false)
+        || target
+            .bytes()
+            .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'\\' | b'\0' | b'\n' | b'\r'))
+    {
+        return false;
+    }
+    target.split('/').all(|comp| comp != "..")
+}
+
 /// Returns `true` when `seg` is a plain leading `cd <relative-subpath>` command staying strictly
 /// inside the current workspace directory (no absolute path, `..`, `~`, `-`, flags, or globs).
 fn is_safe_relative_cd_segment(seg: &str) -> bool {
@@ -314,18 +343,7 @@ fn is_safe_relative_cd_segment(seg: &str) -> bool {
     if tokens.len() != 2 || tokens[0] != "cd" {
         return false;
     }
-    let target = tokens[1].as_str();
-    if target.is_empty()
-        || target.starts_with('/')
-        || target.starts_with('~')
-        || target.starts_with('-')
-        || target
-            .bytes()
-            .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'\\' | b'\0' | b'\n' | b'\r'))
-    {
-        return false;
-    }
-    target.split('/').all(|comp| comp != "..")
+    is_safe_relative_subpath(tokens[1].as_str())
 }
 
 /// Returns `true` when `seg` is a purely stdin-only downstream pipeline filter (`head -n 20`,
@@ -5113,5 +5131,49 @@ mod tests {
         assert_eq!(suggest_command_prefix("command git status"), None);
         assert_eq!(suggest_command_prefix("time cargo test"), None);
         assert_eq!(suggest_command_prefix("builtin echo hi"), None);
+
+        // 9. `bash` with external/traversal/non-string `cwd` must require approval even for
+        //    otherwise auto-allowed safe or trusted-verify commands, while safe relative subdirs allow.
+        for unsafe_cwd_args in [
+            r#"{"command":"cargo test","cwd":"/tmp/other"}"#,
+            r#"{"command":"cargo test","cwd":"../readonly-repo"}"#,
+            r#"{"command":"git status","cwd":"~/repo"}"#,
+            r#"{"command":"cargo test","cwd":"C:/other"}"#,
+            r#"{"command":"git status","cwd":"sub/../other"}"#,
+            r#"{"command":"git status","cwd":123}"#,
+        ] {
+            assert_eq!(
+                rules.evaluate(
+                    "bash",
+                    unsafe_cwd_args,
+                    ApprovalPolicy::Commands,
+                    None,
+                    &["cargo test".into()],
+                    &[],
+                    false,
+                ),
+                ApprovalDecision::Ask,
+                "expected Ask for unsafe cwd args: {unsafe_cwd_args}"
+            );
+        }
+        for safe_cwd_args in [
+            r#"{"command":"cargo test","cwd":"crates/entropy"}"#,
+            r#"{"command":"git status","cwd":"."}"#,
+            r#"{"command":"git status","cwd":""}"#,
+        ] {
+            assert_eq!(
+                rules.evaluate(
+                    "bash",
+                    safe_cwd_args,
+                    ApprovalPolicy::Commands,
+                    None,
+                    &[],
+                    &[],
+                    false,
+                ),
+                ApprovalDecision::Allow,
+                "expected Allow for safe relative cwd args: {safe_cwd_args}"
+            );
+        }
     }
 }

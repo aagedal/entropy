@@ -3537,3 +3537,84 @@ async fn bash_checkpoint_records_changes_on_timeout_cancel_and_explicit_backgrou
     );
     std::fs::remove_dir_all(root3).ok();
 }
+
+#[tokio::test]
+async fn apply_lsp_workspace_edit_propagates_host_fs_read_error_and_cancellation() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailingHostFs {
+        write_called: Arc<AtomicBool>,
+    }
+    impl HostFileSystem for FailingHostFs {
+        fn read_text_file(
+            &self,
+            _path: &Path,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+            Box::pin(async { Err("host read cancelled".into()) })
+        }
+        fn write_text_file(
+            &self,
+            _path: &Path,
+            _content: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+            self.write_called.store(true, Ordering::SeqCst);
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    let (root, _) = workspace("lsp-host-fs-err");
+    let app = root.join("app");
+    let file = app.join("lib.rs");
+    std::fs::write(&file, "let old = 1;\n").unwrap();
+
+    let write_called = Arc::new(AtomicBool::new(false));
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: app.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap()
+    .with_host_fs(Arc::new(FailingHostFs {
+        write_called: Arc::clone(&write_called),
+    }));
+
+    let ws_edit = crate::lsp::LspWorkspaceEdit {
+        files: vec![(
+            file.clone(),
+            vec![crate::lsp::LspTextEdit {
+                start_line: 0,
+                start_char: 4,
+                end_line: 0,
+                end_char: 7,
+                new_text: "new".into(),
+            }],
+        )],
+    };
+    let (_tx, rx) = watch::channel(false);
+    let err = ws
+        .apply_lsp_workspace_edit("rename", &ws_edit, 4096, false, rx)
+        .await
+        .unwrap_err();
+    assert!(err.contains("host read cancelled"), "{err}");
+    assert!(!write_called.load(Ordering::SeqCst), "must not write after host_fs read failure");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "let old = 1;\n");
+
+    // Pre-cancelled workspace edit without host_fs must also abort before Phase 2 writes.
+    let ws_plain = Workspace::new(
+        &[WorkspaceFolder { path: app.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let (_ctx, crx) = watch::channel(true);
+    let err2 = ws_plain
+        .apply_lsp_workspace_edit("rename", &ws_edit, 4096, false, crx)
+        .await
+        .unwrap_err();
+    assert!(err2.contains("cancelled"), "{err2}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "let old = 1;\n");
+
+    std::fs::remove_dir_all(root).ok();
+}
