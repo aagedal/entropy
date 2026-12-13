@@ -18,12 +18,13 @@ use super::{
     ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_ENTER_LABEL, ALT_M_LABEL, ALT_P_LABEL, ALT_R_LABEL,
     SPINNER, c_accent, c_accent_alt, c_border_focus, c_border_subtle, c_branch,
     c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted, c_ok, c_sel_bg, c_surface_bg,
-    c_surface_fg, c_user_bg, c_user_fg, c_warn, context_meter_bar,
+    c_surface_fg, c_think_border, c_think_fg, c_tool_accent, c_tool_bg, c_tool_border,
+    c_user_bg, c_user_fg, c_warn, context_meter_bar,
 };
 use super::format::{
-    fmt_relative_age, fmt_tokens, sanitize_terminal_multiline, truncate_display, wrap_plain,
+    fmt_relative_age, fmt_tokens, sanitize_terminal_multiline, sanitize_terminal_text,
+    sanitize_terminal_text_cow, truncate_display, wrap_plain,
 };
-use super::format::sanitize_terminal_text;
 use super::transcript::{render_markdown_rows, wrap_with_continuation_prefix};
 
 /// Surface style for elevated modal overlays (always sets BOTH `fg` and `bg` so `/theme light`
@@ -784,10 +785,26 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     Line::from(code_line),
                     Line::from(vec![
                         Span::raw("  "),
-                        Span::styled("- let latency_ms = 420; ", Style::default().fg(c_err()).bg(c_diff_del_bg())),
+                        Span::styled("┊ ", Style::default().fg(c_think_border())),
+                        Span::styled(
+                            "✦ Thought",
+                            Style::default().fg(c_think_border()).add_modifier(Modifier::ITALIC),
+                        ),
+                        Span::styled(
+                            " · comparing layouts   ",
+                            Style::default().fg(c_think_fg()).add_modifier(Modifier::ITALIC),
+                        ),
+                        Span::styled("┃ ", Style::default().fg(c_tool_border()).bg(c_tool_bg())),
+                        Span::styled("✓ ", Style::default().fg(c_ok()).bg(c_tool_bg()).add_modifier(Modifier::BOLD)),
+                        Span::styled("edit", Style::default().fg(c_tool_accent()).bg(c_tool_bg()).add_modifier(Modifier::BOLD)),
+                        Span::styled(" ui.rs ", Style::default().fg(c_surface_fg()).bg(c_tool_bg())),
+                        Span::styled("+12", Style::default().fg(c_ok()).bg(c_tool_bg()).add_modifier(Modifier::BOLD)),
+                        Span::styled(" -4 ", Style::default().fg(c_err()).bg(c_tool_bg()).add_modifier(Modifier::BOLD)),
                     ]),
                     Line::from(vec![
                         Span::raw("  "),
+                        Span::styled("- let latency_ms = 420; ", Style::default().fg(c_err()).bg(c_diff_del_bg())),
+                        Span::raw(" "),
                         Span::styled("+ let latency_ms = 0;   ", Style::default().fg(c_ok()).bg(c_diff_add_bg())),
                     ]),
                 ];
@@ -1203,17 +1220,19 @@ fn render_wrapped_scrollable_lines(
         area.width
     };
     let wrap_w = (text_w.max(1)) as usize;
-    let total_rows: usize = lines
-        .iter()
-        .map(|line| {
-            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            if plain.is_empty() {
-                1
-            } else {
-                wrap_plain(&plain, wrap_w).len().max(1)
-            }
-        })
-        .sum();
+    let mut plain_buf = String::with_capacity(128);
+    let mut total_rows = 0usize;
+    for line in &lines {
+        plain_buf.clear();
+        for s in &line.spans {
+            plain_buf.push_str(s.content.as_ref());
+        }
+        if plain_buf.is_empty() || plain_buf.width() <= wrap_w {
+            total_rows += 1;
+        } else {
+            total_rows += wrap_plain(&plain_buf, wrap_w).len().max(1);
+        }
+    }
     let max_scroll = total_rows.saturating_sub(area.height as usize);
     state.overlay_max_scroll.set(max_scroll);
     let scroll_top = scroll.min(max_scroll);
@@ -1486,11 +1505,15 @@ fn draw_agent_detail_overlay(
             };
             let arrow = if expanded { "▾" } else { "▸" };
             let row_bg = if focused { c_user_bg() } else { c_surface_bg() };
-            let out_lines: Vec<&str> = step.output.lines().collect();
-            let count_hint = if step.output.is_empty() {
+            let out_line_count = if step.output.is_empty() {
+                0
+            } else {
+                step.output.lines().count()
+            };
+            let count_hint = if out_line_count == 0 {
                 String::new()
             } else {
-                format!(" ({} lines)", out_lines.len())
+                format!(" ({out_line_count} lines)")
             };
             lines.push(Line::from(vec![
                 Span::styled(format!("{arrow} "), Style::default().fg(c_accent()).bg(row_bg)),
@@ -1507,22 +1530,27 @@ fn draw_agent_detail_overlay(
             ]));
 
             if !step.output.is_empty() {
-                let clean = sanitize_terminal_multiline(step.output.trim_end());
-                let all: Vec<&str> = clean.lines().collect();
+                let trimmed_out = step.output.trim_end();
                 if expanded {
-                    for line in all.iter().take(200) {
+                    let mut shown = 0usize;
+                    let mut total_trimmed = 0usize;
+                    for raw_line in trimmed_out.lines() {
+                        total_trimmed += 1;
+                        if shown < 200 {
+                            lines.push(Line::from(Span::styled(
+                                format!("    {}", truncate_display(raw_line, width.saturating_sub(4))),
+                                Style::default().fg(c_muted()),
+                            )));
+                            shown += 1;
+                        }
+                    }
+                    if total_trimmed > 200 {
                         lines.push(Line::from(Span::styled(
-                            format!("    {}", truncate_display(line, width.saturating_sub(4))),
+                            format!("    … ({} more lines)", total_trimmed - 200),
                             Style::default().fg(c_muted()),
                         )));
                     }
-                    if all.len() > 200 {
-                        lines.push(Line::from(Span::styled(
-                            format!("    … ({} more lines)", all.len() - 200),
-                            Style::default().fg(c_muted()),
-                        )));
-                    }
-                } else if let Some(first) = all.first() {
+                } else if let Some(first) = trimmed_out.lines().next() {
                     lines.push(Line::from(Span::styled(
                         format!("    {}", truncate_display(first, width.saturating_sub(4))),
                         Style::default().fg(c_muted()),
@@ -1623,40 +1651,80 @@ fn draw_diff_overlay(
     frame.render_widget(block, popup);
 
     let width = inner.width.saturating_sub(2).max(16) as usize;
-    let mut wrapped_rendered: Vec<Line<'static>> = Vec::with_capacity(diff_lines.len());
-    for raw in diff_lines {
-        let style = if raw.starts_with("diff --git") {
-            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)
-        } else if raw.starts_with("+++") || raw.starts_with("---") {
-            Style::default().fg(c_accent_alt())
-        } else if raw.starts_with("@@") {
-            Style::default().fg(c_accent())
-        } else if raw.starts_with('+') {
-            Style::default().fg(c_ok()).bg(c_diff_add_bg())
-        } else if raw.starts_with('-') {
-            Style::default().fg(c_err()).bg(c_diff_del_bg())
-        } else {
-            Style::default().fg(c_surface_fg())
-        };
-        let sanitized = sanitize_terminal_text(raw);
-        for text in wrap_with_continuation_prefix(&sanitized, width, "↳ ") {
-            let clipped = truncate_display(&text, width);
-            let mut spans = vec![Span::styled(clipped.clone(), style)];
-            if style.bg.is_some() {
-                let w = clipped.width();
-                if w < width {
-                    spans.push(Span::styled(" ".repeat(width - w), style));
-                }
-            }
-            wrapped_rendered.push(Line::from(spans));
+    let theme_gen = super::theme_generation();
+    let fingerprint = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        diff_lines.len().hash(&mut h);
+        if let Some(first) = diff_lines.first() {
+            first.hash(&mut h);
         }
+        if let Some(mid) = diff_lines.get(diff_lines.len() / 2) {
+            mid.hash(&mut h);
+        }
+        if let Some(last) = diff_lines.last() {
+            last.hash(&mut h);
+        }
+        h.finish()
+    };
+
+    let mut diff_cache = state.diff_cache.borrow_mut();
+    if diff_cache.width != width
+        || diff_cache.theme_gen != theme_gen
+        || diff_cache.line_count != diff_lines.len()
+        || diff_cache.fingerprint != fingerprint
+        || diff_cache.title != title
+    {
+        let mut wrapped_rendered: Vec<Line<'static>> = Vec::with_capacity(diff_lines.len());
+        let style_hdr = Style::default().fg(c_accent()).add_modifier(Modifier::BOLD);
+        let style_meta = Style::default().fg(c_accent_alt());
+        let style_hunk = Style::default().fg(c_accent());
+        let style_add = Style::default().fg(c_ok()).bg(c_diff_add_bg());
+        let style_del = Style::default().fg(c_err()).bg(c_diff_del_bg());
+        let style_plain = Style::default().fg(c_surface_fg());
+        for raw in diff_lines {
+            let style = if raw.starts_with("diff --git") {
+                style_hdr
+            } else if raw.starts_with("+++") || raw.starts_with("---") {
+                style_meta
+            } else if raw.starts_with("@@") {
+                style_hunk
+            } else if raw.starts_with('+') {
+                style_add
+            } else if raw.starts_with('-') {
+                style_del
+            } else {
+                style_plain
+            };
+            let sanitized = sanitize_terminal_text_cow(raw);
+            for text in wrap_with_continuation_prefix(&sanitized, width, "↳ ") {
+                let clipped = truncate_display(&text, width);
+                let mut spans = vec![Span::styled(clipped.clone(), style)];
+                if style.bg.is_some() {
+                    let w = clipped.width();
+                    if w < width {
+                        spans.push(Span::styled(" ".repeat(width - w), style));
+                    }
+                }
+                wrapped_rendered.push(Line::from(spans));
+            }
+        }
+        diff_cache.title.clear();
+        diff_cache.title.push_str(title);
+        diff_cache.line_count = diff_lines.len();
+        diff_cache.fingerprint = fingerprint;
+        diff_cache.width = width;
+        diff_cache.theme_gen = theme_gen;
+        diff_cache.rendered = wrapped_rendered;
     }
 
-    let max_scroll = wrapped_rendered.len().saturating_sub(inner.height as usize);
+    let total_wrapped = diff_cache.rendered.len();
+    let max_scroll = total_wrapped.saturating_sub(inner.height as usize);
     state.overlay_max_scroll.set(max_scroll);
     let scroll_top = scroll.min(max_scroll);
-    let visible_end = (scroll_top + inner.height as usize).min(wrapped_rendered.len());
-    let rendered: Vec<Line<'static>> = wrapped_rendered[scroll_top..visible_end].to_vec();
+    let visible_end = (scroll_top + inner.height as usize).min(total_wrapped);
+    let rendered: Vec<Line<'static>> = diff_cache.rendered[scroll_top..visible_end].to_vec();
+    drop(diff_cache);
     let text_area = if max_scroll > 0 && inner.width > 2 {
         Rect {
             width: inner.width - 1,

@@ -1700,3 +1700,265 @@ fn status_view_shows_change_hints_quick_hotkeys_and_fixes_italic_and_css_comment
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn incremental_streaming_markdown_cache_matches_full_render_across_blocks() {
+    let sample = "# Summary\n\n\
+Here is **bold** and `code` in a paragraph.\n\n\
+```rust\n\
+/* multi-line\n\
+   comment */ let x = 42;\n\
+fn demo() -> usize { x }\n\
+```\n\n\
+| Tool | Status |\n\
+| --- | --- |\n\
+| read | ok |\n\
+| edit | done |\n\n\
+- First item\n\
+- Second item\n";
+
+    let viewport_w = 64usize;
+    let body_w = viewport_w.saturating_sub(3).max(16);
+    let theme_gen = super::theme_generation();
+    let mut cache = crate::state::StreamingRenderCache::default();
+
+    // Feed sample in uneven chunks simulating real SSE streaming tokens.
+    let mut pos = 0usize;
+    let mut saw_prefix_commit = false;
+    while pos < sample.len() {
+        let step = ((pos % 7) + 3).min(sample.len() - pos);
+        let mut next = pos + step;
+        while next < sample.len() && !sample.is_char_boundary(next) {
+            next += 1;
+        }
+        let partial = &sample[..next];
+        super::transcript::update_streaming_content_cache(&mut cache, partial, viewport_w, theme_gen);
+        if cache.prefix_bytes > 0 {
+            saw_prefix_commit = true;
+        }
+
+        // Compare incremental `prefix_lines + tail_lines` against full `render_markdown_rows`.
+        let inc_text: Vec<String> = cache
+            .prefix_lines
+            .iter()
+            .chain(cache.tail_lines.iter())
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+        let full_rows = super::transcript::render_markdown_rows(partial, body_w);
+        let full_text: Vec<String> = full_rows
+            .into_iter()
+            .map(|row| {
+                let mut s = String::from("  ");
+                for sp in row {
+                    s.push_str(sp.content.as_ref());
+                }
+                s
+            })
+            .collect();
+        assert_eq!(
+            inc_text, full_text,
+            "incremental streaming markdown diverged from full render at byte {next}"
+        );
+        pos = next;
+    }
+    assert!(saw_prefix_commit, "expected completed lines to commit into prefix_lines");
+}
+
+#[test]
+fn reasoning_and_tool_runs_have_distinct_stylistic_separation() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-sep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let mut chat = Chat::new("p_sep");
+    chat.messages.push(json!({ "role": "user", "content": "Inspect and patch lib.rs" }));
+    chat.messages.push(json!({
+        "role": "assistant",
+        "reasoning": "First I will inspect src/lib.rs and then apply the fix.",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "c_read",
+                "type": "function",
+                "function": { "name": "read", "arguments": "{\"path\":\"src/lib.rs\"}" }
+            },
+            {
+                "id": "c_edit",
+                "type": "function",
+                "function": { "name": "edit", "arguments": "{\"path\":\"src/lib.rs\"}" }
+            }
+        ]
+    }));
+    chat.messages.push(json!({
+        "role": "tool",
+        "tool_call_id": "c_read",
+        "content": "[src/lib.rs: lines 1-20 of 20]\nfn main() {}"
+    }));
+    chat.messages.push(json!({
+        "role": "tool",
+        "tool_call_id": "c_edit",
+        "content": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new"
+    }));
+    chat.messages.push(json!({
+        "role": "assistant",
+        "content": "Applied the patch cleanly."
+    }));
+
+    let conn = Connection::pending(&crate::connect::ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(65_536),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+
+    // Theme separates reasoning vs tool color tokens on truecolor dark theme.
+    let dark = theme::Theme::dark_truecolor();
+    assert_ne!(dark.think_border, dark.tool_border);
+    assert_ne!(dark.think_bg, dark.tool_bg);
+    assert_ne!(dark.think_fg, dark.tool_accent);
+
+    let mut term = Terminal::new(TestBackend::new(100, 38)).unwrap();
+
+    // 1. Collapsed reasoning uses quiet dotted violet rail (`┊ ✦ Thought`), compact read uses
+    //    solid tool track (`┃ ✓ read`), and edit uses framed tool card (`╭─ ✓  edit ` / `╰─`).
+    state.show_thinking = false;
+    term.draw(|f| draw(f, &state)).unwrap();
+    let collapsed_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        collapsed_screen.contains("┊ ✦ Thought"),
+        "expected collapsed dotted reasoning indicator:\n{collapsed_screen}"
+    );
+    assert!(
+        collapsed_screen.contains("┃ ✓ read"),
+        "expected solid rail for compact read tool:\n{collapsed_screen}"
+    );
+    assert!(
+        collapsed_screen.contains("╭─ ✓  edit ") && collapsed_screen.contains("╰─"),
+        "expected framed tool card for edit:\n{collapsed_screen}"
+    );
+
+    // 2. Expanded reasoning renders dotted frame (`╭┄ ✦ Thought` / `┊ ` / `╰┄`) clearly distinct
+    //    from solid tool cards.
+    state.show_thinking = true;
+    term.draw(|f| draw(f, &state)).unwrap();
+    let expanded_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        expanded_screen.contains("╭┄ ✦ Thought")
+            && expanded_screen.contains("┊ First I will inspect")
+            && expanded_screen.contains("╰┄"),
+        "expected dotted framed reasoning block when expanded:\n{expanded_screen}"
+    );
+
+    // 3. Live streaming reasoning & live streaming tool output both render cleanly and cache.
+    state.busy = true;
+    state.streaming_reasoning = "Step 1: analyze\nStep 2: verify".into();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let live_think_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        live_think_screen.contains("╭┄") && live_think_screen.contains("Thinking…"),
+        "expected live streaming reasoning frame:\n{live_think_screen}"
+    );
+    assert!(
+        !state.transcript_cache.borrow().streaming_thinking.prefix_lines.is_empty(),
+        "expected completed reasoning line to cache into prefix_lines"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn launch_screen_animates_across_ticks_and_caches_diff_and_cow_sanitizer() {
+    use std::borrow::Cow;
+
+    // 1. Zero-allocation sanitizer fast-path borrows clean strings and allocates only when dirty.
+    assert!(matches!(sanitize_terminal_text_cow("hello world 123"), Cow::Borrowed("hello world 123")));
+    assert!(matches!(sanitize_terminal_text_cow("\x1b[31mred\x1b[0m"), Cow::Owned(ref s) if s == "red"));
+
+    // 2. Launch screen animates smoothly across ticks while preserving canonical crest at tick 0.
+    let root = std::env::temp_dir().join(format!("entropy-tui-anim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p_anim");
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: Vec::new(),
+        source_label: "llama-server".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        first_step_effort: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+
+    let mut term = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    state.tick = 0;
+    term.draw(|f| draw(f, &state)).unwrap();
+    let frame0 = render_buf_text(term.backend().buffer());
+    assert!(frame0.contains("◢◈◆◈◣") && frame0.contains("◈"), "{frame0}");
+
+    state.tick = 7;
+    term.draw(|f| draw(f, &state)).unwrap();
+    let frame7 = render_buf_text(term.backend().buffer());
+    assert!(frame7.contains("◢◇❖◇◣"), "expected prism core to animate on tick 7:\n{frame7}");
+    assert_ne!(frame0, frame7, "launch screen should visibly animate across ticks");
+
+    // 3. Diff overlay populates and reuses `diff_cache` across scroll frames.
+    let diff_lines: Vec<String> = (0..120)
+        .map(|i| format!("+let line_{i} = {i};"))
+        .collect();
+    state.overlay = Some(Overlay::Diff {
+        title: "git diff".into(),
+        lines: diff_lines,
+        scroll: 0,
+        split_pane: false,
+        return_to: None,
+    });
+    term.draw(|f| draw(f, &state)).unwrap();
+    let cached_len = state.diff_cache.borrow().rendered.len();
+    assert_eq!(cached_len, 120);
+    if let Some(Overlay::Diff { scroll, .. }) = &mut state.overlay {
+        *scroll = 40;
+    }
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert_eq!(state.diff_cache.borrow().rendered.len(), 120);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

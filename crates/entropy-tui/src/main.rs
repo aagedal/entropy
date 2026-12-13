@@ -1187,6 +1187,9 @@ async fn tui_event_loop(
     }
 
     let mut dirty = true;
+    let mut urgent_draw = true;
+    const FRAME_BUDGET: Duration = Duration::from_millis(16);
+    let mut last_draw_at = Instant::now() - FRAME_BUDGET;
     let mut osc7577 = resume::Osc7577Resume::from_env();
     let mut idle_check = tokio::time::interval(Duration::from_secs(15));
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1221,19 +1224,33 @@ async fn tui_event_loop(
             handle.abort();
             state.cache_warm_in_flight = false;
         }
+        let mut pending_frame_wait: Option<Duration> = None;
         if dirty {
-            if state.inline_mode {
-                flush_inline_messages(terminal, &mut state)?;
+            let elapsed = last_draw_at.elapsed();
+            if urgent_draw || elapsed >= FRAME_BUDGET {
+                if state.inline_mode {
+                    flush_inline_messages(terminal, &mut state)?;
+                }
+                let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
+                let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|_| ());
+                let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+                draw_res?;
+                dirty = false;
+                urgent_draw = false;
+                last_draw_at = Instant::now();
+            } else {
+                pending_frame_wait = Some(FRAME_BUDGET.saturating_sub(elapsed));
             }
-            let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
-            let draw_res = terminal.draw(|f| ui::draw(f, &state)).map(|_| ());
-            let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
-            draw_res?;
-            dirty = false;
         }
 
+        let welcome_visible = state.chat.messages.is_empty()
+            && state.streaming_content.is_empty()
+            && state.streaming_reasoning.is_empty()
+            && state.overlay.is_none()
+            && state.pending_approval.is_none();
         let needs_animation = state.busy
             || state.connection.connecting
+            || welcome_visible
             || state.queued_prompt.is_some()
             || !state.queued_turn_items.is_empty()
             || state.active_subagents.values().any(|s| s.is_running());
@@ -1257,6 +1274,7 @@ async fn tui_event_loop(
                                 && is_repeatable_key(&key)) =>
                     {
                         dirty = true;
+                        urgent_draw = true;
                         match handle_key_event(&mut state, key, &tx) {
                             LoopEffect::None => {}
                             LoopEffect::OpenEditor => {
@@ -1316,6 +1334,7 @@ async fn tui_event_loop(
                                 state.scroll_up(3);
                             }
                             dirty = true;
+                            urgent_draw = true;
                         }
                         MouseEventKind::ScrollDown => {
                             if state.overlay.is_some() {
@@ -1324,6 +1343,7 @@ async fn tui_event_loop(
                                 state.scroll_down(3);
                             }
                             dirty = true;
+                            urgent_draw = true;
                         }
                         _ => {}
                     },
@@ -1331,6 +1351,7 @@ async fn tui_event_loop(
                         if state.overlay.is_some() {
                             if handle_overlay_paste(&mut state, &pasted, &tx) {
                                 dirty = true;
+                                urgent_draw = true;
                             }
                         } else if let Some(search) = state.transcript_search.as_mut() {
                             let clean = crate::ui::format::sanitize_terminal_text(&pasted);
@@ -1341,6 +1362,7 @@ async fn tui_event_loop(
                                 search.pending_jump.set(true);
                                 state.auto_follow = false;
                                 dirty = true;
+                                urgent_draw = true;
                             }
                         } else if let Some(draft) = state.approval_feedback.as_mut() {
                             let clean = crate::ui::format::sanitize_terminal_text(&pasted);
@@ -1348,6 +1370,7 @@ async fn tui_event_loop(
                             if !single.is_empty() {
                                 draft.push_str(&single);
                                 dirty = true;
+                                urgent_draw = true;
                             }
                         } else if state.pending_approval.is_none() {
                             if !try_attach_dropped_image(&mut state, &pasted) {
@@ -1355,16 +1378,31 @@ async fn tui_event_loop(
                                 state.on_composer_edited();
                             }
                             dirty = true;
+                            urgent_draw = true;
                         }
                     }
                     Event::Resize(_, _) => {
                         dirty = true;
+                        urgent_draw = true;
                     }
                     _ => {}
                 }
             }
             Some(ev) = rx.recv() => {
                 dirty = true;
+                let is_streaming_chunk = |e: &TuiEvent| {
+                    matches!(
+                        e,
+                        TuiEvent::Harness {
+                            event: entropy::HarnessEvent::Delta { .. }
+                                | entropy::HarnessEvent::ToolOutput { .. },
+                            ..
+                        } | TuiEvent::Subagent(entropy::SubagentEvent::LiveText { .. })
+                    )
+                };
+                if !is_streaming_chunk(&ev) {
+                    urgent_draw = true;
+                }
                 let mut refresh_git = matches!(
                     &ev,
                     TuiEvent::TurnFinished { .. }
@@ -1383,6 +1421,9 @@ async fn tui_event_loop(
                     && let Ok(next) = rx.try_recv()
                 {
                     drained += 1;
+                    if !is_streaming_chunk(&next) {
+                        urgent_draw = true;
+                    }
                     if matches!(
                         &next,
                         TuiEvent::TurnFinished { .. }
@@ -1412,17 +1453,22 @@ async fn tui_event_loop(
                     flush_queued_prompt(&mut state, &tx);
                 }
             }
+            _ = tokio::time::sleep(pending_frame_wait.unwrap_or(Duration::from_secs(3600))), if pending_frame_wait.is_some() => {
+                urgent_draw = true;
+            }
             _ = ticker.tick(), if needs_animation => {
                 if state.toast.is_some() && state.active_toast().is_none() {
                     state.toast = None;
                 }
                 state.tick = state.tick.wrapping_add(1);
                 dirty = true;
+                urgent_draw = true;
             }
             _ = tokio::time::sleep(toast_expiry.unwrap_or(Duration::from_secs(3600))), if toast_expiry.is_some() => {
                 if state.toast.is_some() && state.active_toast().is_none() {
                     state.toast = None;
                     dirty = true;
+                    urgent_draw = true;
                 }
             }
             _ = idle_check.tick() => {

@@ -67,13 +67,110 @@ pub struct TranscriptLayoutKey {
     pub theme_gen: u64,
 }
 
-/// Cached Markdown rows for live streaming assistant text (avoids re-parsing on 80ms spinner ticks).
+/// Incremental cache for live streaming assistant Markdown.
+///
+/// Finalized lines before the last `\n` (outside open GFM tables) are parsed and highlighted once
+/// into `prefix_lines` along with fence/comment parser state; subsequent token appends only parse
+/// the small active tail, and 80ms spinner ticks reuse both slices with zero re-parsing or cloning.
 #[derive(Debug, Default)]
 pub struct StreamingRenderCache {
     pub content: String,
     pub width: usize,
     pub theme_gen: u64,
-    pub rows: Vec<Vec<ratatui::text::Span<'static>>>,
+    /// Byte offset in `content` up to which `prefix_lines` is finalized.
+    pub prefix_bytes: usize,
+    pub prefix_fence: Option<(char, usize)>,
+    pub prefix_lang: crate::highlight::Lang,
+    pub prefix_in_block_comment: bool,
+    /// Pre-formatted assistant body lines for `content[..prefix_bytes]`.
+    pub prefix_lines: Vec<Line<'static>>,
+    /// Pre-formatted assistant body lines for `content[prefix_bytes..]`.
+    pub tail_lines: Vec<Line<'static>>,
+}
+
+impl StreamingRenderCache {
+    pub fn clear(&mut self) {
+        self.content.clear();
+        self.prefix_bytes = 0;
+        self.prefix_fence = None;
+        self.prefix_lang = crate::highlight::Lang::Generic;
+        self.prefix_in_block_comment = false;
+        self.prefix_lines.clear();
+        self.tail_lines.clear();
+    }
+}
+
+/// Incremental cache for live streaming reasoning tokens (`<think>`), avoiding O(N) re-wrapping on
+/// 80ms spinner ticks and O(N²) re-wrapping as long reasoning traces append.
+#[derive(Debug, Default)]
+pub struct StreamingThinkingCache {
+    pub reasoning: String,
+    pub width: usize,
+    pub show_thinking: bool,
+    pub theme_gen: u64,
+    pub char_count: usize,
+    /// Byte offset in `reasoning` up to which `prefix_lines` is finalized (on a `\n` boundary).
+    pub prefix_bytes: usize,
+    /// Pre-formatted expanded reasoning body lines for `reasoning[..prefix_bytes]`.
+    pub prefix_lines: Vec<Line<'static>>,
+    /// Pre-formatted expanded reasoning body lines for `reasoning[prefix_bytes..]`.
+    pub tail_lines: Vec<Line<'static>>,
+    /// Last non-empty sanitized line snippet for collapsed live display.
+    pub preview_snippet: Option<String>,
+}
+
+impl StreamingThinkingCache {
+    pub fn clear(&mut self) {
+        self.reasoning.clear();
+        self.char_count = 0;
+        self.prefix_bytes = 0;
+        self.prefix_lines.clear();
+        self.tail_lines.clear();
+        self.preview_snippet = None;
+    }
+}
+
+/// Cached in-transcript `Ctrl+F` match line indices so scrolling and match navigation are O(1).
+#[derive(Debug, Default)]
+pub struct TranscriptSearchCache {
+    pub query_lower: String,
+    pub total_lines: usize,
+    pub layout_key: Option<TranscriptLayoutKey>,
+    pub message_count: usize,
+    pub notice_count: usize,
+    pub streaming_content_len: usize,
+    pub streaming_reasoning_len: usize,
+    pub live_tool_bytes: usize,
+    pub match_lines: Vec<usize>,
+}
+
+impl TranscriptSearchCache {
+    pub fn clear(&mut self) {
+        self.query_lower.clear();
+        self.total_lines = 0;
+        self.layout_key = None;
+        self.match_lines.clear();
+    }
+}
+
+/// Cached wrapped & colorized lines for `Overlay::Diff` so scrolling large diffs is O(visible_height).
+#[derive(Debug, Default)]
+pub struct DiffOverlayCache {
+    pub title: String,
+    pub line_count: usize,
+    pub fingerprint: u64,
+    pub width: usize,
+    pub theme_gen: u64,
+    pub rendered: Vec<Line<'static>>,
+}
+
+/// Cached `@file` fuzzy-match suggestions so 80ms ticks don't rescan workspace files.
+#[derive(Debug, Default)]
+pub struct AtSuggestCache {
+    pub query: String,
+    pub files_len: usize,
+    pub files_fingerprint: u64,
+    pub items: Vec<String>,
 }
 
 /// Per-message finalized transcript line cache + incrementally maintained tool-call metadata.
@@ -89,8 +186,12 @@ pub struct TranscriptCache {
     pub completed_calls: HashSet<String>,
     /// Number of messages already reflected in `call_meta` and `completed_calls`.
     pub indexed_messages: usize,
-    /// Cached Markdown rows for the active streaming reply.
+    /// Incremental cached lines for the active streaming assistant reply.
     pub streaming: StreamingRenderCache,
+    /// Incremental cached lines for active streaming reasoning tokens.
+    pub streaming_thinking: StreamingThinkingCache,
+    /// Cached `Ctrl+F` transcript search line matches.
+    pub search: TranscriptSearchCache,
 }
 
 impl TranscriptCache {
@@ -100,8 +201,9 @@ impl TranscriptCache {
         self.call_meta.clear();
         self.completed_calls.clear();
         self.indexed_messages = 0;
-        self.streaming.content.clear();
-        self.streaming.rows.clear();
+        self.streaming.clear();
+        self.streaming_thinking.clear();
+        self.search.clear();
     }
 
     /// Incrementally reconciles the cache after reloading a persisted chat at turn completion:
@@ -125,8 +227,9 @@ impl TranscriptCache {
             self.rendered_messages.truncate(common);
             self.sync_metadata(new_messages);
         }
-        self.streaming.content.clear();
-        self.streaming.rows.clear();
+        self.streaming.clear();
+        self.streaming_thinking.clear();
+        self.search.clear();
     }
 
     /// Incrementally indexes newly appended chat messages (or resets if messages shrank).
@@ -911,6 +1014,8 @@ pub struct AppState {
     pub raw_mode: bool,
     pub emitted_message_count: usize,
     pub transcript_cache: RefCell<TranscriptCache>,
+    pub diff_cache: RefCell<DiffOverlayCache>,
+    pub at_suggest_cache: RefCell<AtSuggestCache>,
     pub search_seq: u64,
     pub connect_seq: u64,
     pub models_seq: u64,
@@ -1058,6 +1163,8 @@ impl AppState {
             raw_mode: false,
             emitted_message_count: 0,
             transcript_cache: RefCell::new(TranscriptCache::default()),
+            diff_cache: RefCell::new(DiffOverlayCache::default()),
+            at_suggest_cache: RefCell::new(AtSuggestCache::default()),
             search_seq: 0,
             connect_seq: 0,
             models_seq: 0,
@@ -2515,28 +2622,92 @@ pub fn approval_label(policy: ApprovalPolicy) -> &'static str {
 }
 
 pub fn truncate_inline(s: &str, max_cols: usize) -> String {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    use unicode_width::UnicodeWidthChar;
 
-    let clean = crate::ui::format::sanitize_terminal_text(s);
-    let single = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single.width() <= max_cols {
-        return single;
+    if max_cols == 0 {
+        return String::new();
     }
-    if max_cols <= 1 {
-        return "…".into();
-    }
-    let budget = max_cols - 1;
-    let mut out = String::new();
+    // Single streaming pass: strip ANSI escapes, collapse whitespace runs to a single space,
+    // and stop as soon as `max_cols` display columns are exceeded (O(max_cols) even on MB strings).
+    let limit = max_cols.saturating_sub(1);
+    let mut out = String::with_capacity(max_cols.min(s.len()).saturating_add(4));
     let mut used = 0usize;
-    for ch in single.chars() {
+    let mut limit_byte_len = 0usize;
+    let mut overflowed = false;
+    let mut pending_space = false;
+    let mut seen_non_ws = false;
+
+    let mut push_ch = |ch: char| -> bool {
         let cw = ch.width().unwrap_or(0);
-        if used + cw > budget {
-            break;
+        if used + cw > max_cols {
+            overflowed = true;
+            return false;
         }
         out.push(ch);
         used += cw;
+        if used <= limit {
+            limit_byte_len = out.len();
+        }
+        true
+    };
+
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            c if c.is_whitespace() => {
+                if seen_non_ws {
+                    pending_space = true;
+                }
+            }
+            c if c.is_control() => {}
+            c => {
+                if pending_space {
+                    pending_space = false;
+                    if !push_ch(' ') {
+                        break;
+                    }
+                }
+                seen_non_ws = true;
+                if !push_ch(c) {
+                    break;
+                }
+            }
+        }
     }
-    out.push('…');
+
+    if overflowed {
+        if max_cols <= 1 {
+            return "…".into();
+        }
+        out.truncate(limit_byte_len);
+        out.push('…');
+    }
     out
 }
 

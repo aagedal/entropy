@@ -9,7 +9,9 @@ mod transcript;
 #[cfg(test)]
 mod tests;
 
-pub use theme::{THEME_PRESETS, active_theme_name, set_theme_by_name, theme, theme_generation};
+pub use theme::{
+    THEME_PRESETS, active_theme_name, blend_color, set_theme_by_name, theme, theme_generation,
+};
 #[cfg(test)]
 pub use transcript::render_message_for_scrollback;
 pub use transcript::{format_plain_transcript, render_message_for_scrollback_with_completed};
@@ -98,6 +100,16 @@ pub(super) fn c_surface_bg() -> Color { theme().surface_bg }
 #[inline]
 pub(super) fn c_tool_border() -> Color { theme().tool_border }
 #[inline]
+pub(super) fn c_tool_bg() -> Color { theme().tool_bg }
+#[inline]
+pub(super) fn c_tool_accent() -> Color { theme().tool_accent }
+#[inline]
+pub(super) fn c_think_border() -> Color { theme().think_border }
+#[inline]
+pub(super) fn c_think_fg() -> Color { theme().think_fg }
+#[inline]
+pub(super) fn c_think_bg() -> Color { theme().think_bg }
+#[inline]
 pub(super) fn c_sel_bg() -> Color { theme().sel_bg }
 #[inline]
 pub(super) fn c_key_bg() -> Color { theme().key_bg }
@@ -123,9 +135,14 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let attach_height = if state.pending_images.is_empty() { 0 } else { 1 };
     let composer_inner_w = area.width.saturating_sub(2).max(1) as usize;
     state.composer_width.set(composer_inner_w);
-    let composer_layout = state.composer.wrapped_layout(composer_inner_w);
     let max_composer_lines = if area.height < 16 { 3 } else { 6 };
-    let composer_lines = composer_layout.0.len().clamp(1, max_composer_lines);
+    let (composer_layout, composer_lines) = if state.composer.text.is_empty() {
+        (None, 1)
+    } else {
+        let layout = state.composer.wrapped_layout(composer_inner_w);
+        let lines = layout.0.len().clamp(1, max_composer_lines);
+        (Some(layout), lines)
+    };
     let composer_height = (composer_lines as u16) + 2;
 
     // Reserve at least header(1) + min transcript(3) + composer + footer(1) + strips so
@@ -878,7 +895,7 @@ fn draw_composer(
     frame: &mut Frame,
     area: Rect,
     state: &AppState,
-    precomputed_layout: (Vec<String>, (usize, usize)),
+    precomputed_layout: Option<(Vec<String>, (usize, usize))>,
     precomputed_width: usize,
 ) {
     let (title, border_color) = if state.pending_approval.is_some() {
@@ -946,8 +963,10 @@ fn draw_composer(
 
     let inner_w = inner.width.max(1) as usize;
     let inner_h = inner.height.max(1) as usize;
-    let (wrapped_rows, (cursor_row, cursor_col)) = if inner_w == precomputed_width {
-        precomputed_layout
+    let (wrapped_rows, (cursor_row, cursor_col)) = if inner_w == precomputed_width
+        && let Some(layout) = precomputed_layout
+    {
+        layout
     } else {
         state.composer.wrapped_layout(inner_w)
     };
