@@ -26,6 +26,13 @@ use super::format::{
 use super::format::sanitize_terminal_text;
 use super::transcript::{render_markdown_rows, wrap_with_continuation_prefix};
 
+/// Surface style for elevated modal overlays (always sets BOTH `fg` and `bg` so `/theme light`
+/// on a dark terminal or `/theme dark` on a light terminal stays 100% readable).
+#[inline]
+fn surface_style() -> Style {
+    Style::default().fg(c_surface_fg()).bg(c_surface_bg())
+}
+
 /// Highlight style for selected rows in list overlays (uses `REVERSED` in `mono`/`NO_COLOR` mode
 /// so the active row always remains clearly visible even with no background color).
 fn list_highlight_style() -> Style {
@@ -100,15 +107,27 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
-                .style(Style::default().bg(c_surface_bg()));
+                .style(surface_style());
             let inner_w = popup.width.saturating_sub(4) as usize;
             let list_items: Vec<ListItem> = turns
                 .iter()
                 .map(|t| {
-                    let ckpt = if t.has_checkpoint { " [ckpt]" } else { "" };
-                    let prefix = format!("Turn #{:<2}{ckpt}  ", t.turn_number);
-                    let preview = truncate_inline(&t.prompt, inner_w.saturating_sub(prefix.len() + 2));
-                    ListItem::new(format!("{prefix}{preview}"))
+                    let turn_tag = format!("Turn #{:<2}", t.turn_number);
+                    let ckpt_w = if t.has_checkpoint { 7 } else { 0 };
+                    let preview = truncate_inline(
+                        &t.prompt,
+                        inner_w.saturating_sub(turn_tag.len() + ckpt_w + 4),
+                    );
+                    let mut spans = vec![Span::styled(
+                        turn_tag,
+                        Style::default().fg(c_accent_alt()).add_modifier(Modifier::BOLD),
+                    )];
+                    if t.has_checkpoint {
+                        spans.push(Span::styled(" [ckpt]", Style::default().fg(c_ok())));
+                    }
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(preview, Style::default().fg(c_surface_fg())));
+                    ListItem::new(Line::from(spans))
                 })
                 .collect();
             let list = List::new(list_items)
@@ -143,7 +162,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
-                .style(Style::default().bg(c_surface_bg()));
+                .style(surface_style());
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
             let chunks = Layout::default()
@@ -234,7 +253,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
-                .style(Style::default().bg(c_surface_bg()));
+                .style(surface_style());
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
             let chunks = Layout::default()
@@ -363,7 +382,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
-                .style(Style::default().bg(c_surface_bg()));
+                .style(surface_style());
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
             let chunks = Layout::default()
@@ -441,9 +460,14 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
-                .style(Style::default().bg(c_surface_bg()));
+                .style(surface_style());
             if *loading && items.is_empty() {
-                frame.render_widget(Paragraph::new("Loading `/v1/models`…").block(block), popup);
+                frame.render_widget(
+                    Paragraph::new("Loading `/v1/models`…")
+                        .style(Style::default().fg(c_muted()))
+                        .block(block),
+                    popup,
+                );
                 return;
             }
             if let Some(err) = error {
@@ -523,7 +547,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
-                .style(Style::default().bg(c_surface_bg()));
+                .style(surface_style());
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
             let chunks = Layout::default()
@@ -586,7 +610,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
-                .style(Style::default().bg(c_surface_bg()));
+                .style(surface_style());
             if items.is_empty() {
                 frame.render_widget(
                     Paragraph::new(
@@ -604,10 +628,18 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .iter()
                 .map(|s| {
                     let clean_name = sanitize_terminal_text(&s.name);
-                    let prefix = format!("/{:<18} [{}]  ", clean_name, s.scope.label());
-                    let desc_w = inner_w.saturating_sub(prefix.width()).max(8);
+                    let name_col = format!("/{:<18} ", clean_name);
+                    let scope_col = format!("[{}]  ", s.scope.label());
+                    let desc_w = inner_w.saturating_sub(name_col.width() + scope_col.width()).max(8);
                     let desc = truncate_display(&s.description, desc_w);
-                    ListItem::new(format!("{prefix}{desc}"))
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            name_col,
+                            Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(scope_col, Style::default().fg(c_accent_alt())),
+                        Span::styled(desc, Style::default().fg(c_surface_fg())),
+                    ]))
                 })
                 .collect();
             let list = List::new(list_items)
@@ -615,8 +647,71 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .highlight_style(list_highlight_style())
                 .highlight_symbol("▸ ");
             let mut list_state = ListState::default();
-            list_state.select(Some(*selected));
+            list_state.select(Some((*selected).min(items.len().saturating_sub(1))));
             frame.render_stateful_widget(list, popup, &mut list_state);
+        }
+        Overlay::Themes {
+            selected,
+            original_theme,
+        } => {
+            let presets = super::THEME_PRESETS;
+            let block = Block::default()
+                .title(Span::styled(
+                    " Themes · Live Preview ",
+                    Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(Span::styled(
+                    " ↑↓/j/k preview live · Enter save · Esc revert ",
+                    Style::default().fg(c_muted()),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(c_border_focus()))
+                .style(surface_style());
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+            let inner_w = inner.width.saturating_sub(4) as usize;
+            let list_items: Vec<ListItem> = presets
+                .iter()
+                .map(|preset| {
+                    let pal = (preset.palette)();
+                    let is_orig = preset.name == original_theme.as_str();
+                    let mark = if is_orig { "● " } else { "  " };
+                    let label_col = format!("{:<17} ", preset.label);
+                    // Swatch dots rendered in each theme's own colors (accent, alt, branch, ok, warn, err).
+                    let swatch_w = 12usize;
+                    let desc_budget = inner_w.saturating_sub(2 + label_col.width() + swatch_w + 2);
+                    let mut spans = vec![
+                        Span::styled(
+                            mark,
+                            Style::default().fg(if is_orig { c_ok() } else { c_muted() }),
+                        ),
+                        Span::styled(
+                            label_col,
+                            Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("● ", Style::default().fg(pal.accent)),
+                        Span::styled("● ", Style::default().fg(pal.accent_alt)),
+                        Span::styled("● ", Style::default().fg(pal.branch)),
+                        Span::styled("● ", Style::default().fg(pal.ok)),
+                        Span::styled("● ", Style::default().fg(pal.warn)),
+                        Span::styled("●  ", Style::default().fg(pal.err)),
+                    ];
+                    if desc_budget >= 8 {
+                        spans.push(Span::styled(
+                            truncate_display(preset.tagline, desc_budget),
+                            Style::default().fg(c_muted()),
+                        ));
+                    }
+                    ListItem::new(Line::from(spans))
+                })
+                .collect();
+            let list = List::new(list_items)
+                .highlight_style(list_highlight_style())
+                .highlight_symbol("▸ ");
+            let mut list_state = ListState::default();
+            list_state.select(Some((*selected).min(presets.len().saturating_sub(1))));
+            frame.render_stateful_widget(list, inner, &mut list_state);
         }
         Overlay::Mcp => {
             let mut lines: Vec<Line<'static>> = Vec::new();
@@ -662,7 +757,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                         Span::styled(format!("  {mark} "), Style::default().fg(col)),
                         Span::styled(
                             sanitize_terminal_text(&st.name),
-                            Style::default().add_modifier(Modifier::BOLD),
+                            Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
                             format!(" ({}) — {detail}", sanitize_terminal_text(&st.command)),
@@ -701,7 +796,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
-                .style(Style::default().bg(c_surface_bg()));
+                .style(surface_style());
             render_scrollable_modal_lines(frame, popup, state, block, lines);
         }
         Overlay::TrustWorkspace => {
@@ -752,11 +847,11 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 lines.push(Line::default());
                 lines.push(Line::from(vec![
                     Span::styled("[y]", Style::default().fg(c_ok()).add_modifier(Modifier::BOLD)),
-                    Span::raw(" Trust & remember   "),
+                    Span::styled(" Trust & remember   ", Style::default().fg(c_surface_fg())),
                     Span::styled("[o]", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)),
-                    Span::raw(" Trust this session   "),
+                    Span::styled(" Trust this session   ", Style::default().fg(c_surface_fg())),
                     Span::styled("[n]", Style::default().fg(c_err()).add_modifier(Modifier::BOLD)),
-                    Span::raw(" Keep untrusted"),
+                    Span::styled(" Keep untrusted", Style::default().fg(c_surface_fg())),
                 ]));
             } else {
                 lines.push(Line::from(Span::styled(
@@ -776,50 +871,59 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_warn()))
-                .style(Style::default().bg(c_surface_bg()));
+                .style(surface_style());
             render_scrollable_modal_lines(frame, popup, state, block, lines);
         }
         Overlay::Shortcuts { scroll } => {
             draw_shortcuts_overlay(frame, popup, state, *scroll);
         }
         Overlay::Help => {
+            let help_row = |cmd: &'static str, desc: &'static str| -> Line<'static> {
+                Line::from(vec![
+                    Span::styled(
+                        format!("  {cmd:<26} "),
+                        Style::default().fg(c_accent_alt()).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(desc, Style::default().fg(c_surface_fg())),
+                ])
+            };
             let lines = vec![
                 Line::from(Span::styled("Backend & Modes", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
-                Line::from("  /provider [name]     Switch local server, cloud API preset, or profile"),
-                Line::from("  /model [id]          Pick or filter active model"),
-                Line::from("  /connect [tgt] [key] Auto-detect local servers or connect to preset/URL"),
-                Line::from("  /plan · /build       Toggle read-only Plan mode vs Build mode"),
-                Line::from("  /status              Open tabbed live status panel (overview, cost, sandbox, tools)"),
-                Line::from("  /sandbox [mode]      OS shell sandbox: workspace | workspace-net | off"),
-                Line::from("  /approvals <mode>    Approval policy: commands | everything | never"),
-                Line::from("  /trust [status|revoke]  Review or manage trusted .entropy/config.toml settings"),
-                Line::from("  /config [save|edit|project|show]  Save defaults, edit TOML, or pin workspace"),
-                Line::from("  /theme [preset]      Switch TUI palette live: dark | light | ansi | mono | auto"),
+                help_row("/provider [name]", "Switch local server, cloud API preset, or profile"),
+                help_row("/model [id]", "Pick or filter active model"),
+                help_row("/connect [tgt] [key]", "Auto-detect local servers or connect to preset/URL"),
+                help_row("/plan · /build", "Toggle read-only Plan mode vs Build mode"),
+                help_row("/status", "Open tabbed live status panel (overview, cost, sandbox, tools)"),
+                help_row("/sandbox [mode]", "OS shell sandbox: workspace | workspace-net | off"),
+                help_row("/approvals <mode>", "Approval policy: commands | everything | never"),
+                help_row("/trust [status|revoke]", "Review or manage trusted .entropy/config.toml settings"),
+                help_row("/config [save|edit|project]", "Save defaults, edit TOML, or pin workspace"),
+                help_row("/theme [preset]", "Open live-preview theme picker (dark, tokyo, catppuccin, gruvbox, synthwave, light, ansi, mono)"),
                 Line::default(),
                 Line::from(Span::styled("Sessions, History & Context", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
-                Line::from("  /sessions            Browse & filter hierarchical session tree"),
-                Line::from("  /search [query]      Full-text search across saved project sessions"),
-                Line::from("  /continue            Resume an interrupted turn (replays safe read-only calls)"),
-                Line::from("  /tasks [clear]       Show or clear the active session task checklist"),
-                Line::from("  /memory [add|edit|clear] · /learn [focus]  Manage or distill .entropy/MEMORY.md"),
-                Line::from("  /new · /fork         Start a fresh session or branch current chat"),
-                Line::from("  /undo · /redo · /rewind  Revert/re-apply turn edits · rewind/fork any turn"),
-                Line::from("  /context · /compact  Inspect token budget · compact earlier turns"),
-                Line::from("  /agents              Inspect, navigate, or cancel sub-agents"),
+                help_row("/sessions", "Browse & filter hierarchical session tree"),
+                help_row("/search [query]", "Full-text search across saved project sessions"),
+                help_row("/continue", "Resume an interrupted turn (replays safe read-only calls)"),
+                help_row("/tasks [clear]", "Show or clear the active session task checklist"),
+                help_row("/memory · /learn [focus]", "Manage or distill .entropy/MEMORY.md"),
+                help_row("/new · /fork", "Start a fresh session or branch current chat"),
+                help_row("/undo · /redo · /rewind", "Revert/re-apply turn edits · rewind/fork any turn"),
+                help_row("/context · /compact", "Inspect token budget · compact earlier turns"),
+                help_row("/agents", "Inspect, navigate, or cancel sub-agents"),
                 Line::default(),
                 Line::from(Span::styled("Git, Tools & Utilities", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
-                Line::from("  /diff [args] · /git  Colored working-tree diff · status & open PR"),
-                Line::from("  /review [ref] [note] Isolated read-only code review (uncommitted/staged/ref)"),
-                Line::from("  /commit [--all|--staged] [msg]  Commit staged/all changes (previews AI draft)"),
-                Line::from("  /push · /pr [--draft] Push branch · open/view GitHub PR"),
-                Line::from("  /check [cmd|off]     Run post-edit checker (e.g. cargo check)"),
-                Line::from("  /web-search [on|off|status]  Enable, disable, or inspect opt-in web search"),
-                Line::from("  /copy · /attach      Copy last response · attach image (/detach, Ctrl+V)"),
-                Line::from("  /think [level]       Set reasoning budget: auto | off | low | medium | high"),
-                Line::from("  /tools · /thinking   Toggle expanded tool output · reasoning blocks"),
-                Line::from("  /mcp [auth <srv>] · /skills  Inspect/OAuth-login MCP servers · browse SKILL.md"),
-                Line::from("  /import [skills] [src]       Migrate MCP servers or skills (--apply / --adapt)"),
-                Line::from("  /keys · /quit        Open keyboard shortcuts viewer · exit Entropy"),
+                help_row("/diff [args] · /git", "Colored working-tree diff · status & open PR"),
+                help_row("/review [ref] [note]", "Isolated read-only code review (uncommitted/staged/ref)"),
+                help_row("/commit [--all|--staged]", "Commit staged/all changes (previews AI draft)"),
+                help_row("/push · /pr [--draft]", "Push branch · open/view GitHub PR"),
+                help_row("/check [cmd|off]", "Run post-edit checker (e.g. cargo check or lsp)"),
+                help_row("/web-search [on|off]", "Enable, disable, or inspect opt-in web search"),
+                help_row("/copy · /attach", "Copy last response · attach image (/detach, Ctrl+V)"),
+                help_row("/think [level]", "Set reasoning budget: auto | off | low | medium | high"),
+                help_row("/tools · /thinking", "Toggle expanded tool output · reasoning blocks"),
+                help_row("/mcp [auth] · /skills", "Inspect/OAuth-login MCP servers · browse SKILL.md"),
+                help_row("/import [skills] [src]", "Migrate MCP servers or skills (--apply / --adapt)"),
+                help_row("/keys · /quit", "Open keyboard shortcuts viewer · exit Entropy"),
             ];
             let block = Block::default()
                 .title(Span::styled(" Slash Commands ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
@@ -827,7 +931,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
-                .style(Style::default().bg(c_surface_bg()));
+                .style(surface_style());
             render_scrollable_modal_lines(frame, popup, state, block, lines);
         }
     }
@@ -846,20 +950,24 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(c_border_focus()))
-        .style(Style::default().bg(c_surface_bg()));
+        .style(surface_style());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
     let subagents_desc = format!("Inspect, cycle ({ALT_ARROWS_COMPACT}), cancel, or review/apply worktree patches");
+    let provider_keys = format!("{ALT_P_LABEL} / F2");
+    let model_keys = format!("{ALT_M_LABEL} / F3");
+    let raw_keys = format!("{ALT_R_LABEL} / F4");
     let sections: &[(&str, &[(&str, &str)])] = &[
         (
             "Frequent & Modes",
             &[
                 ("Shift+Tab", "Toggle Plan (read-only) ↔ Build mode"),
-                (ALT_P_LABEL, "Switch local server, cloud API provider, or profile"),
-                (ALT_M_LABEL, "Filter & switch active model"),
+                (provider_keys.as_str(), "Switch local server, cloud API provider, or profile"),
+                (model_keys.as_str(), "Filter & switch active model"),
                 ("Ctrl+S", "Open hierarchical sessions tree"),
                 ("? / F1", "Open this keyboard shortcuts viewer (when input empty / anytime)"),
+                ("Remote Mac Opt", "Set `macos_option_shortcuts = true` in config.toml (or use F2–F4)"),
                 ("Ctrl+Q", "Quit Entropy (or double-tap Ctrl+C)"),
             ],
         ),
@@ -883,7 +991,7 @@ fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &AppState, scro
                 ("Ctrl+T", "Collapse / expand model reasoning blocks"),
                 ("Ctrl+E", "Toggle compact vs. full tool output (when composer empty; else line end)"),
                 ("Ctrl+O", "Copy last assistant response to clipboard (OSC 52 + OS)"),
-                (ALT_R_LABEL, "Toggle borderless raw native scrollback for text selection"),
+                (raw_keys.as_str(), "Toggle borderless raw native scrollback for text selection"),
                 ("PgUp / PgDn", "Scroll transcript (also Shift+↑/↓, Ctrl+U/D, mouse wheel, Home/End)"),
             ],
         ),
@@ -1048,7 +1156,7 @@ fn draw_agents_list_overlay(frame: &mut Frame, popup: Rect, state: &AppState, se
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(c_accent()))
-        .style(Style::default().bg(c_surface_bg()));
+        .style(surface_style());
 
     if state.subagent_order.is_empty() {
         frame.render_widget(
@@ -1170,7 +1278,7 @@ fn draw_agent_detail_overlay(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if sub.is_running() { c_accent() } else { c_ok() }))
-        .style(Style::default().bg(c_surface_bg()));
+        .style(surface_style());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -1345,7 +1453,16 @@ fn draw_agent_detail_overlay(
             Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
         )));
         for row in render_markdown_rows(result, width) {
-            lines.push(Line::from(row));
+            let adapted: Vec<Span<'static>> = row
+                .into_iter()
+                .map(|mut sp| {
+                    if sp.style.fg.is_none() || sp.style.fg == Some(Color::Reset) {
+                        sp.style = sp.style.fg(c_surface_fg());
+                    }
+                    sp
+                })
+                .collect();
+            lines.push(Line::from(adapted));
         }
     }
 
@@ -1400,7 +1517,7 @@ fn draw_diff_overlay(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(c_accent()))
-        .style(Style::default().bg(c_surface_bg()));
+        .style(surface_style());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -1486,7 +1603,7 @@ fn draw_status_overlay(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(c_border_focus()))
-        .style(Style::default().bg(c_surface_bg()));
+        .style(surface_style());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
@@ -1539,7 +1656,14 @@ fn draw_status_overlay(
             )));
             lines.push(kv(
                 "Provider / Source",
-                sanitize_terminal_text(&state.connection.source_label),
+                if state.connection.auto_detected {
+                    format!(
+                        "{} (auto-detected)",
+                        sanitize_terminal_text(&state.connection.source_label)
+                    )
+                } else {
+                    sanitize_terminal_text(&state.connection.source_label)
+                },
                 c_surface_fg(),
             ));
             lines.push(kv(
@@ -1554,7 +1678,11 @@ fn draw_status_overlay(
             lines.push(kv("Wire protocol", state.connection.wire.label().into(), c_surface_fg()));
             lines.push(kv(
                 "Base URL",
-                sanitize_terminal_text(&state.connection.base_url),
+                if state.connection.base_url.is_empty() {
+                    "(none — auto-detect)".into()
+                } else {
+                    sanitize_terminal_text(&state.connection.base_url)
+                },
                 c_muted(),
             ));
             lines.push(kv(
@@ -1848,7 +1976,7 @@ fn draw_status_overlay(
                         Span::styled(format!("  {mark} "), Style::default().fg(col)),
                         Span::styled(
                             sanitize_terminal_text(&st.name),
-                            Style::default().add_modifier(Modifier::BOLD),
+                            Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(format!("{proto} — {detail}"), Style::default().fg(c_muted())),
                     ]));

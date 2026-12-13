@@ -413,20 +413,41 @@ pub(crate) fn apply_endpoint_request_overrides(
         "stream",
         "stream_options",
     ];
+    // Anthropic rejects `temperature != 1.0` and `top_p` when extended thinking is active;
+    // OpenAI reasoning models (o1/o3/o4/gpt-5+) reject `temperature`/`top_p` while reasoning is active.
+    let anthropic_thinking =
+        wire == WireProtocol::AnthropicMessages && body.get("thinking").is_some();
+    let openai_reasoning_active = matches!(
+        wire,
+        WireProtocol::OpenAiResponses | WireProtocol::OpenAiCompletions
+    ) && is_openai_reasoning_model(&endpoint.model)
+        && endpoint.reasoning_effort != ReasoningEffort::Off
+        && body
+            .pointer("/reasoning/effort")
+            .and_then(Value::as_str)
+            != Some("none");
+
     if let Some(temp) = ov.temperature.filter(|t| t.is_finite()) {
-        match wire {
-            WireProtocol::GoogleGenAi => {
-                if !body["generationConfig"].is_object() {
-                    body["generationConfig"] = json!({});
+        let allow_temp = !openai_reasoning_active
+            && (!anthropic_thinking || (temp - 1.0).abs() <= f64::EPSILON);
+        if allow_temp {
+            match wire {
+                WireProtocol::GoogleGenAi => {
+                    if !body["generationConfig"].is_object() {
+                        body["generationConfig"] = json!({});
+                    }
+                    body["generationConfig"]["temperature"] = json!(temp);
                 }
-                body["generationConfig"]["temperature"] = json!(temp);
-            }
-            _ => {
-                body["temperature"] = json!(temp);
+                _ => {
+                    body["temperature"] = json!(temp);
+                }
             }
         }
     }
-    if let Some(top_p) = ov.top_p.filter(|p| p.is_finite()) {
+    if let Some(top_p) = ov.top_p.filter(|p| p.is_finite())
+        && !anthropic_thinking
+        && !openai_reasoning_active
+    {
         match wire {
             WireProtocol::GoogleGenAi => {
                 if !body["generationConfig"].is_object() {

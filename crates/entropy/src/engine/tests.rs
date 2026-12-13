@@ -3261,3 +3261,29 @@ async fn first_step_effort_applies_only_to_initial_inference_request_of_turn() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tasks_tool_does_not_hang_when_existing_task_has_usize_max_id() {
+    let mut chat = Chat::new("p_tasks_max");
+    let sink = CollectingSink::new();
+    let max_id = usize::MAX.to_string();
+    let _ = run_tasks_tool(
+        &mut chat,
+        &serde_json::json!({
+            "items": [{ "id": max_id, "title": "extreme id", "status": "pending" }]
+        })
+        .to_string(),
+        &sink,
+    );
+    assert_eq!(chat.tasks.len(), 1);
+    let _ = run_tasks_tool(
+        &mut chat,
+        &serde_json::json!({
+            "update": [{ "title": "auto id after usize::MAX", "status": "in_progress" }]
+        })
+        .to_string(),
+        &sink,
+    );
+    assert_eq!(chat.tasks.len(), 2);
+    assert_eq!(chat.tasks[1].id, "1");
+}

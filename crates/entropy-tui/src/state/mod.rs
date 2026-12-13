@@ -51,6 +51,9 @@ pub enum ToastKind {
 pub struct TranscriptSearch {
     pub query: String,
     pub current: usize,
+    /// When `true`, the next draw pass snaps the transcript viewport directly onto `matches[current]`
+    /// so typing a search query immediately scrolls to the first hit without a 1-frame lag.
+    pub pending_jump: Cell<bool>,
 }
 
 /// Layout parameters that determine how finalized transcript messages render.
@@ -803,6 +806,10 @@ pub enum Overlay {
     Skills {
         items: Vec<Skill>,
         selected: usize,
+    },
+    Themes {
+        selected: usize,
+        original_theme: String,
     },
     Mcp,
     TrustWorkspace,
@@ -2291,15 +2298,27 @@ impl AppState {
         }
 
         // 2. Local auto-discovery shortcut.
+        let auto_active = self.connection.auto_detected && self.connection.profile.is_none();
+        let auto_status = if auto_active {
+            if self.connection.connecting {
+                "scanning…".into()
+            } else if self.connection.reachable {
+                format!("auto · {}", self.connection.source_label)
+            } else {
+                "auto · offline".into()
+            }
+        } else {
+            "auto".into()
+        };
         out.push(ProviderOption {
             target: "local".into(),
             kind: ProviderTarget::AutoLocal,
             label: "Auto-detect local servers".into(),
             category: "Local",
-            detail: "Agent Superviser, llama-server, LM Studio, Ollama, oMLX".into(),
-            status: "auto".into(),
+            detail: "Agent Superviser, llama-server, LM Studio, Ollama, oMLX, Unsloth".into(),
+            status: auto_status,
             key_ready: true,
-            is_active: false,
+            is_active: auto_active,
         });
 
         // 3. Built-in local & cloud presets.
@@ -2316,7 +2335,8 @@ impl AppState {
             } else {
                 "ready".into()
             };
-            let is_active = self.connection.profile.is_none()
+            let is_active = !auto_active
+                && self.connection.profile.is_none()
                 && self.connection.provider.as_deref() == Some(preset.id);
         let detail = preset
                 .default_model
@@ -2382,6 +2402,39 @@ impl AppState {
             items: self.skills.clone(),
             selected: 0,
         });
+    }
+
+    /// Opens the live-preview interactive `/theme` palette picker, remembering the active theme so
+    /// pressing `Esc` cleanly restores it.
+    pub fn open_themes_overlay(&mut self) {
+        let original = crate::ui::active_theme_name().to_string();
+        let selected = crate::ui::THEME_PRESETS
+            .iter()
+            .position(|p| p.name == original)
+            .unwrap_or(0);
+        self.overlay = Some(Overlay::Themes {
+            selected,
+            original_theme: original,
+        });
+    }
+
+    /// Applies and persists the chosen theme preset, showing a compact toast.
+    pub fn commit_theme_selection(&mut self, name: &str) -> Result<&'static str, String> {
+        let applied = crate::ui::set_theme_by_name(name)?;
+        let persisted_val = if name.trim().eq_ignore_ascii_case("auto") {
+            None
+        } else {
+            Some(applied.to_string())
+        };
+        self.config.theme = persisted_val.clone();
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+        {
+            let mut global = EntropyConfig::load_file(&path).unwrap_or_default();
+            global.theme = persisted_val;
+            let _ = global.save_file(&path);
+        }
+        Ok(applied)
     }
 
     pub fn switch_to_session(&mut self, id: &str) {

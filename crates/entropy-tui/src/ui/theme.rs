@@ -1,9 +1,71 @@
-//! Adaptive TUI color palette supporting dark truecolor, light truecolor, ANSI-16, and `NO_COLOR`.
+//! Adaptive TUI color palette supporting curated truecolor themes (`dark`, `tokyo`, `catppuccin`,
+//! `gruvbox`, `synthwave`, `light`), ANSI-16, and `NO_COLOR`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use ratatui::style::Color;
+
+/// Metadata for one selectable TUI theme preset (used by `/theme` picker and autosuggest).
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePresetInfo {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub tagline: &'static str,
+    pub palette: fn() -> Theme,
+}
+
+/// Ordered list of built-in selectable themes shown in the interactive `/theme` picker.
+pub const THEME_PRESETS: &[ThemePresetInfo] = &[
+    ThemePresetInfo {
+        name: "dark",
+        label: "Entropy Dark",
+        tagline: "Default slate & teal truecolor palette",
+        palette: Theme::dark_truecolor,
+    },
+    ThemePresetInfo {
+        name: "tokyo",
+        label: "Tokyo Night",
+        tagline: "Deep indigo night with electric cyan & lavender",
+        palette: Theme::tokyo_night,
+    },
+    ThemePresetInfo {
+        name: "catppuccin",
+        label: "Catppuccin Mocha",
+        tagline: "Warm velvety slate with mauve, sky & peach",
+        palette: Theme::catppuccin_mocha,
+    },
+    ThemePresetInfo {
+        name: "gruvbox",
+        label: "Gruvbox Dark",
+        tagline: "Retro warm charcoal with amber, aqua & terracotta",
+        palette: Theme::gruvbox_dark,
+    },
+    ThemePresetInfo {
+        name: "synthwave",
+        label: "Synthwave",
+        tagline: "Twilight violet with neon cyan & magenta flair",
+        palette: Theme::synthwave,
+    },
+    ThemePresetInfo {
+        name: "light",
+        label: "Entropy Light",
+        tagline: "Crisp daylight palette for light terminals",
+        palette: Theme::light_truecolor,
+    },
+    ThemePresetInfo {
+        name: "ansi",
+        label: "ANSI 16",
+        tagline: "Inherits your terminal's native 16-color scheme",
+        palette: Theme::ansi16,
+    },
+    ThemePresetInfo {
+        name: "mono",
+        label: "Monochrome",
+        tagline: "NO_COLOR-compatible high-clarity typography",
+        palette: Theme::no_color_palette,
+    },
+];
 
 /// Semantic palette used across all Entropy TUI views, overlays, and syntax highlighting.
 #[derive(Debug, Clone, Copy)]
@@ -80,6 +142,154 @@ impl Theme {
             syn_comment: Color::Rgb(110, 120, 136),
             syn_macro: Color::Rgb(122, 178, 255),
             syn_del: Color::Rgb(240, 113, 103),
+        }
+    }
+
+    pub const fn tokyo_night() -> Self {
+        Self {
+            accent: Color::Rgb(125, 207, 255),
+            accent_alt: Color::Rgb(122, 162, 247),
+            branch: Color::Rgb(187, 154, 247),
+            muted: Color::Rgb(120, 128, 162),
+            border_subtle: Color::Rgb(59, 66, 97),
+            border_focus: Color::Rgb(122, 162, 247),
+            ok: Color::Rgb(158, 206, 106),
+            warn: Color::Rgb(224, 175, 104),
+            err: Color::Rgb(247, 118, 142),
+            code_fg: Color::Rgb(255, 158, 100),
+            text_fg: Color::Reset,
+            surface_fg: Color::Rgb(192, 202, 245),
+            user_fg: Color::Rgb(215, 224, 255),
+            user_bg: Color::Rgb(30, 38, 62),
+            user_border: Color::Rgb(122, 162, 247),
+            surface_bg: Color::Rgb(26, 27, 38),
+            tool_border: Color::Rgb(65, 72, 104),
+            sel_bg: Color::Rgb(40, 52, 87),
+            key_bg: Color::Rgb(36, 40, 59),
+            code_bg: Color::Rgb(22, 22, 30),
+            diff_add_bg: Color::Rgb(28, 48, 36),
+            diff_del_bg: Color::Rgb(58, 26, 36),
+            err_bg: Color::Rgb(52, 24, 34),
+            badge_fg: Color::Rgb(22, 22, 30),
+            syn_plain: Color::Rgb(192, 202, 245),
+            syn_kw: Color::Rgb(187, 154, 247),
+            syn_type: Color::Rgb(42, 195, 222),
+            syn_str: Color::Rgb(158, 206, 106),
+            syn_num: Color::Rgb(255, 158, 100),
+            syn_comment: Color::Rgb(86, 95, 137),
+            syn_macro: Color::Rgb(122, 162, 247),
+            syn_del: Color::Rgb(247, 118, 142),
+        }
+    }
+
+    pub const fn catppuccin_mocha() -> Self {
+        Self {
+            accent: Color::Rgb(148, 226, 213),
+            accent_alt: Color::Rgb(137, 180, 250),
+            branch: Color::Rgb(203, 166, 247),
+            muted: Color::Rgb(147, 153, 178),
+            border_subtle: Color::Rgb(69, 71, 90),
+            border_focus: Color::Rgb(180, 190, 254),
+            ok: Color::Rgb(166, 227, 161),
+            warn: Color::Rgb(249, 226, 175),
+            err: Color::Rgb(243, 139, 168),
+            code_fg: Color::Rgb(250, 179, 135),
+            text_fg: Color::Reset,
+            surface_fg: Color::Rgb(205, 214, 244),
+            user_fg: Color::Rgb(220, 228, 250),
+            user_bg: Color::Rgb(38, 42, 60),
+            user_border: Color::Rgb(148, 226, 213),
+            surface_bg: Color::Rgb(30, 30, 46),
+            tool_border: Color::Rgb(88, 91, 112),
+            sel_bg: Color::Rgb(49, 50, 68),
+            key_bg: Color::Rgb(43, 44, 62),
+            code_bg: Color::Rgb(24, 24, 37),
+            diff_add_bg: Color::Rgb(30, 50, 40),
+            diff_del_bg: Color::Rgb(60, 30, 42),
+            err_bg: Color::Rgb(54, 27, 38),
+            badge_fg: Color::Rgb(17, 17, 27),
+            syn_plain: Color::Rgb(205, 214, 244),
+            syn_kw: Color::Rgb(203, 166, 247),
+            syn_type: Color::Rgb(137, 220, 235),
+            syn_str: Color::Rgb(166, 227, 161),
+            syn_num: Color::Rgb(250, 179, 135),
+            syn_comment: Color::Rgb(108, 112, 134),
+            syn_macro: Color::Rgb(137, 180, 250),
+            syn_del: Color::Rgb(243, 139, 168),
+        }
+    }
+
+    pub const fn gruvbox_dark() -> Self {
+        Self {
+            accent: Color::Rgb(142, 192, 124),
+            accent_alt: Color::Rgb(131, 165, 152),
+            branch: Color::Rgb(211, 134, 155),
+            muted: Color::Rgb(168, 153, 132),
+            border_subtle: Color::Rgb(80, 73, 69),
+            border_focus: Color::Rgb(250, 189, 47),
+            ok: Color::Rgb(184, 187, 38),
+            warn: Color::Rgb(250, 189, 47),
+            err: Color::Rgb(251, 73, 52),
+            code_fg: Color::Rgb(254, 128, 25),
+            text_fg: Color::Reset,
+            surface_fg: Color::Rgb(235, 219, 178),
+            user_fg: Color::Rgb(251, 241, 199),
+            user_bg: Color::Rgb(54, 48, 44),
+            user_border: Color::Rgb(215, 153, 33),
+            surface_bg: Color::Rgb(40, 40, 40),
+            tool_border: Color::Rgb(102, 92, 84),
+            sel_bg: Color::Rgb(60, 56, 54),
+            key_bg: Color::Rgb(50, 48, 47),
+            code_bg: Color::Rgb(29, 32, 33),
+            diff_add_bg: Color::Rgb(42, 52, 28),
+            diff_del_bg: Color::Rgb(64, 30, 28),
+            err_bg: Color::Rgb(58, 26, 24),
+            badge_fg: Color::Rgb(29, 32, 33),
+            syn_plain: Color::Rgb(235, 219, 178),
+            syn_kw: Color::Rgb(251, 73, 52),
+            syn_type: Color::Rgb(250, 189, 47),
+            syn_str: Color::Rgb(184, 187, 38),
+            syn_num: Color::Rgb(211, 134, 155),
+            syn_comment: Color::Rgb(146, 131, 116),
+            syn_macro: Color::Rgb(131, 165, 152),
+            syn_del: Color::Rgb(251, 73, 52),
+        }
+    }
+
+    pub const fn synthwave() -> Self {
+        Self {
+            accent: Color::Rgb(54, 249, 246),
+            accent_alt: Color::Rgb(255, 126, 219),
+            branch: Color::Rgb(191, 132, 255),
+            muted: Color::Rgb(146, 138, 178),
+            border_subtle: Color::Rgb(73, 58, 108),
+            border_focus: Color::Rgb(255, 126, 219),
+            ok: Color::Rgb(114, 241, 184),
+            warn: Color::Rgb(254, 222, 93),
+            err: Color::Rgb(254, 68, 80),
+            code_fg: Color::Rgb(255, 159, 90),
+            text_fg: Color::Reset,
+            surface_fg: Color::Rgb(236, 228, 255),
+            user_fg: Color::Rgb(245, 240, 255),
+            user_bg: Color::Rgb(46, 30, 74),
+            user_border: Color::Rgb(255, 126, 219),
+            surface_bg: Color::Rgb(36, 27, 56),
+            tool_border: Color::Rgb(88, 68, 128),
+            sel_bg: Color::Rgb(62, 42, 98),
+            key_bg: Color::Rgb(48, 36, 76),
+            code_bg: Color::Rgb(26, 20, 42),
+            diff_add_bg: Color::Rgb(22, 54, 48),
+            diff_del_bg: Color::Rgb(68, 24, 42),
+            err_bg: Color::Rgb(60, 20, 38),
+            badge_fg: Color::Rgb(22, 16, 36),
+            syn_plain: Color::Rgb(236, 228, 255),
+            syn_kw: Color::Rgb(255, 126, 219),
+            syn_type: Color::Rgb(54, 249, 246),
+            syn_str: Color::Rgb(255, 159, 90),
+            syn_num: Color::Rgb(254, 222, 93),
+            syn_comment: Color::Rgb(132, 120, 168),
+            syn_macro: Color::Rgb(114, 241, 184),
+            syn_del: Color::Rgb(254, 68, 80),
         }
     }
 
@@ -199,14 +409,10 @@ fn detect_theme_with_name() -> (&'static str, Theme) {
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
         return ("mono", Theme::no_color_palette());
     }
-    if let Ok(explicit) = std::env::var("ENTROPY_THEME") {
-        match explicit.trim().to_ascii_lowercase().as_str() {
-            "none" | "no-color" | "nocolor" | "mono" => return ("mono", Theme::no_color_palette()),
-            "ansi" | "16" | "basic" => return ("ansi", Theme::ansi16()),
-            "light" => return ("light", Theme::light_truecolor()),
-            "dark" => return ("dark", Theme::dark_truecolor()),
-            _ => {}
-        }
+    if let Ok(explicit) = std::env::var("ENTROPY_THEME")
+        && let Some(resolved) = resolve_named_theme(&explicit)
+    {
+        return resolved;
     }
     let truecolor = std::env::var("COLORTERM")
         .ok()
@@ -283,19 +489,35 @@ pub fn theme_generation() -> u64 {
     THEME_GEN.load(Ordering::Relaxed)
 }
 
-/// Switches the active TUI theme at runtime (`dark`, `light`, `ansi`, `mono`, or `auto`).
-pub fn set_theme_by_name(name: &str) -> Result<&'static str, String> {
-    let next = match name.trim().to_ascii_lowercase().as_str() {
-        "dark" => ("dark", Theme::dark_truecolor()),
-        "light" => ("light", Theme::light_truecolor()),
-        "ansi" | "16" | "basic" => ("ansi", Theme::ansi16()),
-        "mono" | "none" | "no-color" | "nocolor" => ("mono", Theme::no_color_palette()),
-        "auto" | "default" => detect_theme_with_name(),
-        other => {
-            return Err(format!(
-                "Unknown theme `{other}`. Use `dark`, `light`, `ansi`, `mono`, or `auto`."
-            ));
+fn resolve_named_theme(name: &str) -> Option<(&'static str, Theme)> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "dark" => Some(("dark", Theme::dark_truecolor())),
+        "tokyo" | "tokyo-night" | "tokyonight" => Some(("tokyo", Theme::tokyo_night())),
+        "catppuccin" | "mocha" | "catppuccin-mocha" => {
+            Some(("catppuccin", Theme::catppuccin_mocha()))
         }
+        "gruvbox" | "gruvbox-dark" => Some(("gruvbox", Theme::gruvbox_dark())),
+        "synthwave" | "neon" | "synth" => Some(("synthwave", Theme::synthwave())),
+        "light" => Some(("light", Theme::light_truecolor())),
+        "ansi" | "16" | "basic" => Some(("ansi", Theme::ansi16())),
+        "mono" | "none" | "no-color" | "nocolor" => Some(("mono", Theme::no_color_palette())),
+        _ => None,
+    }
+}
+
+/// Switches the active TUI theme at runtime (`dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`,
+/// `light`, `ansi`, `mono`, or `auto`).
+pub fn set_theme_by_name(name: &str) -> Result<&'static str, String> {
+    let normalized = name.trim().to_ascii_lowercase();
+    let next = if matches!(normalized.as_str(), "auto" | "default") {
+        detect_theme_with_name()
+    } else if let Some(found) = resolve_named_theme(&normalized) {
+        found
+    } else {
+        return Err(format!(
+            "Unknown theme `{}`. Use `dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `light`, `ansi`, `mono`, or `auto`.",
+            name.trim()
+        ));
     };
     let mut guard = theme_store().write().unwrap_or_else(|e| e.into_inner());
     *guard = next;

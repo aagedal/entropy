@@ -43,10 +43,29 @@ pub(crate) enum AltShortcut {
     FollowUpEnter,
 }
 
+#[cfg(test)]
 pub(crate) fn match_alt_shortcut(key: KeyEvent) -> Option<AltShortcut> {
+    match_alt_shortcut_with(key, cfg!(target_os = "macos"))
+}
+
+pub(crate) fn match_alt_shortcut_with(
+    key: KeyEvent,
+    macos_option_chars: bool,
+) -> Option<AltShortcut> {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return None;
     }
+
+    // Non-Alt function-key fallbacks that never collide with Unicode symbols or remote Mac Option keys.
+    if !key.modifiers.contains(KeyModifiers::ALT) {
+        match key.code {
+            KeyCode::F(2) => return Some(AltShortcut::Provider),
+            KeyCode::F(3) => return Some(AltShortcut::Model),
+            KeyCode::F(4) => return Some(AltShortcut::RawScrollback),
+            _ => {}
+        }
+    }
+
     if key.modifiers.contains(KeyModifiers::ALT) {
         match key.code {
             KeyCode::Char('p' | 'P') => return Some(AltShortcut::Provider),
@@ -62,14 +81,20 @@ pub(crate) fn match_alt_shortcut(key: KeyEvent) -> Option<AltShortcut> {
     }
 
     // Default macOS terminals (without "Use Option as Meta") translate Opt+P -> `π`,
-    // Opt+M -> `µ` (US/most layouts), and Opt+R -> `®` with no ALT modifier flag.
+    // Opt+M -> `µ`, Opt+R -> `®`, Opt+B -> `∫`, Opt+F -> `ƒ`, and Opt+D -> `∂` with no ALT flag.
+    // Enabled by default on macOS and opt-in (`macos_option_shortcuts = true`) elsewhere so
+    // Linux/Windows users can still type `µ`/`®` via AltGr unless they opt in for Mac remote sessions.
     // Note: do NOT match `’` (curly apostrophe), as users legitimately type/paste it in prose.
-    #[cfg(target_os = "macos")]
-    match key.code {
-        KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
-        KeyCode::Char('µ' | 'μ') => return Some(AltShortcut::Model),
-        KeyCode::Char('®') => return Some(AltShortcut::RawScrollback),
-        _ => {}
+    if macos_option_chars {
+        match key.code {
+            KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
+            KeyCode::Char('µ' | 'μ') => return Some(AltShortcut::Model),
+            KeyCode::Char('®') => return Some(AltShortcut::RawScrollback),
+            KeyCode::Char('∫') => return Some(AltShortcut::WordLeft),
+            KeyCode::Char('ƒ') => return Some(AltShortcut::WordRight),
+            KeyCode::Char('∂') => return Some(AltShortcut::DeleteWordForward),
+            _ => {}
+        }
     }
 
     None
@@ -109,8 +134,10 @@ pub(crate) fn handle_key_event(
     // Ctrl+C: close overlays/search/feedback first; stop running turn if busy; clear non-empty
     // composer draft if idle; otherwise require double-tap within ~1.6s to quit.
     if is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('c') {
-        if state.overlay.is_some() {
-            state.overlay = None;
+        if let Some(prev_overlay) = state.overlay.take() {
+            if let Overlay::Themes { original_theme, .. } = prev_overlay {
+                let _ = crate::ui::set_theme_by_name(&original_theme);
+            }
             state.overlay_scroll = 0;
             state.confirm_delete_session = None;
             state.last_ctrl_c_at = None;
@@ -264,24 +291,37 @@ pub(crate) fn handle_key_event(
                 if let Some(search) = state.transcript_search.as_mut() {
                     search.query.pop();
                     search.current = 0;
+                    search.pending_jump.set(true);
+                    if !search.query.trim().is_empty() {
+                        state.auto_follow = false;
+                    }
                 }
             }
             KeyCode::Char('u') if is_ctrl_shortcut(key.modifiers) => {
                 if let Some(search) = state.transcript_search.as_mut() {
                     search.query.clear();
                     search.current = 0;
+                    search.pending_jump.set(false);
                 }
             }
             KeyCode::Char('w') if is_ctrl_shortcut(key.modifiers) => {
                 if let Some(search) = state.transcript_search.as_mut() {
                     pop_filter_word(&mut search.query);
                     search.current = 0;
+                    search.pending_jump.set(true);
+                    if !search.query.trim().is_empty() {
+                        state.auto_follow = false;
+                    }
                 }
             }
             KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
                 if let Some(search) = state.transcript_search.as_mut() {
                     search.query.push(ch);
                     search.current = 0;
+                    search.pending_jump.set(true);
+                    if !search.query.trim().is_empty() {
+                        state.auto_follow = false;
+                    }
                 }
             }
             _ => {}
@@ -289,8 +329,9 @@ pub(crate) fn handle_key_event(
         return LoopEffect::None;
     }
 
-    // Alt / macOS Option shortcuts when composer is focused.
-    if let Some(shortcut) = match_alt_shortcut(key) {
+    // Alt / macOS Option / F2-F4 shortcuts when composer is focused.
+    let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
+    if let Some(shortcut) = match_alt_shortcut_with(key, macos_opt_chars) {
         match shortcut {
             AltShortcut::RawScrollback => return LoopEffect::RawScrollback,
             AltShortcut::Provider => {
@@ -792,6 +833,11 @@ fn handle_overlay_key(
                 state.decline_workspace_trust();
                 return;
             }
+            Overlay::Themes { original_theme, .. } => {
+                let _ = crate::ui::set_theme_by_name(original_theme);
+                state.overlay_scroll = 0;
+                return;
+            }
             _ => {
                 state.overlay_scroll = 0;
                 return;
@@ -928,8 +974,11 @@ fn handle_overlay_key(
                     .map_or(0, |s| s.steps.len());
 
                 // `Alt+←` / `Alt+→` (macOS `Opt+←` / `Opt+→`, or `[` / `]`) cycles between sibling sub-agents.
-                if matches!(match_alt_shortcut(key), Some(AltShortcut::WordLeft))
-                    || key.code == KeyCode::Char('[')
+                let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
+                if matches!(
+                    match_alt_shortcut_with(key, macos_opt_chars),
+                    Some(AltShortcut::WordLeft)
+                ) || key.code == KeyCode::Char('[')
                 {
                     if total > 1 {
                         view.index = if idx == 0 { total - 1 } else { idx - 1 };
@@ -937,8 +986,10 @@ fn handle_overlay_key(
                         view.focused_step = 0;
                         view.expanded_steps.clear();
                     }
-                } else if matches!(match_alt_shortcut(key), Some(AltShortcut::WordRight))
-                    || key.code == KeyCode::Char(']')
+                } else if matches!(
+                    match_alt_shortcut_with(key, macos_opt_chars),
+                    Some(AltShortcut::WordRight)
+                ) || key.code == KeyCode::Char(']')
                 {
                     if total > 1 {
                         view.index = (idx + 1) % total;
@@ -1262,6 +1313,12 @@ fn handle_overlay_key(
                 KeyCode::PageDown => {
                     *scroll = scroll.saturating_add(10).min(max_scroll);
                 }
+                KeyCode::Char('g') => {
+                    *scroll = 0;
+                }
+                KeyCode::Char('G') => {
+                    *scroll = max_scroll;
+                }
                 KeyCode::Char('q') | KeyCode::Enter => {
                     return;
                 }
@@ -1515,7 +1572,7 @@ fn handle_overlay_key(
             }
         }
         Overlay::Models { items, filter, selected, loading, error } => {
-            match match_alt_shortcut(key) {
+            match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
                 Some(AltShortcut::Provider) => {
                     state.open_providers_overlay();
                     return;
@@ -1582,7 +1639,7 @@ fn handle_overlay_key(
             }
         }
         Overlay::Providers { items, filter, selected } => {
-            match match_alt_shortcut(key) {
+            match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
                 Some(AltShortcut::Model) => {
                     let action = state.open_models_overlay();
                     let _ = dispatch_action(state, action, tx);
@@ -1695,6 +1752,7 @@ fn handle_overlay_key(
                 if let Some(skill) = items.get(*selected).cloned() {
                     state.composer.clear();
                     state.composer.insert_str(&format!("/{} ", skill.name));
+                    state.on_composer_edited();
                 }
                 return;
             }
@@ -1703,6 +1761,71 @@ fn handle_overlay_key(
             }
             _ => {}
         },
+        Overlay::Themes {
+            selected,
+            original_theme,
+        } => {
+            let presets = crate::ui::THEME_PRESETS;
+            let total = presets.len();
+            let no_ctrl_alt = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            let mut moved = false;
+            if is_ctrl_shortcut(key.modifiers) {
+                match key.code {
+                    KeyCode::Char('p') if total > 0 => {
+                        *selected = (*selected + total - 1) % total;
+                        moved = true;
+                    }
+                    KeyCode::Char('n') if total > 0 => {
+                        *selected = (*selected + 1) % total;
+                        moved = true;
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up if total > 0 => {
+                        *selected = (*selected + total - 1) % total;
+                        moved = true;
+                    }
+                    KeyCode::Char('k') if no_ctrl_alt && total > 0 => {
+                        *selected = (*selected + total - 1) % total;
+                        moved = true;
+                    }
+                    KeyCode::Down if total > 0 => {
+                        *selected = (*selected + 1) % total;
+                        moved = true;
+                    }
+                    KeyCode::Char('j') if no_ctrl_alt && total > 0 => {
+                        *selected = (*selected + 1) % total;
+                        moved = true;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(preset) = presets.get((*selected).min(total.saturating_sub(1))) {
+                            match state.commit_theme_selection(preset.name) {
+                                Ok(applied) => {
+                                    state.set_toast(format!(
+                                        "Theme switched to {} (`{applied}`).",
+                                        preset.label
+                                    ));
+                                }
+                                Err(err) => state.push_notice(err, true),
+                            }
+                        }
+                        return;
+                    }
+                    KeyCode::Char('q') if no_ctrl_alt => {
+                        let _ = crate::ui::set_theme_by_name(original_theme);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if moved && let Some(preset) = presets.get(*selected) {
+                let _ = crate::ui::set_theme_by_name(preset.name);
+            }
+        }
     }
 
     state.overlay = Some(overlay);
@@ -1760,6 +1883,20 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 *selected = selected.saturating_sub(1);
             } else if !items.is_empty() {
                 *selected = (*selected + 1).min(items.len() - 1);
+            }
+        }
+        Overlay::Themes { selected, .. } => {
+            let presets = crate::ui::THEME_PRESETS;
+            let total = presets.len();
+            if total > 0 {
+                if up {
+                    *selected = (*selected + total - 1) % total;
+                } else {
+                    *selected = (*selected + 1) % total;
+                }
+                if let Some(preset) = presets.get(*selected) {
+                    let _ = crate::ui::set_theme_by_name(preset.name);
+                }
             }
         }
         Overlay::Sessions { items, filter, selected } => {

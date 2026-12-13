@@ -213,18 +213,22 @@ impl HookRunner {
                     if *cancel.borrow() {
                         break;
                     }
-                    if !seen.insert(p.as_str()) {
+                    let trimmed = p.trim();
+                    if trimmed.is_empty() || !seen.insert(trimmed) {
                         continue;
                     }
                     if let Some(diag) = self
-                        .exec_diagnostic_hook(hook, Some(tool_name), Some(p.as_str()), None, cancel.clone())
+                        .exec_diagnostic_hook(hook, Some(tool_name), Some(trimmed), None, cancel.clone())
                         .await
                     {
                         notes.push(diag);
                     }
                 }
             } else {
-                let first = paths.first().map(String::as_str);
+                let first = paths
+                    .iter()
+                    .map(|p| p.trim())
+                    .find(|p| !p.is_empty());
                 if let Some(diag) = self
                     .exec_diagnostic_hook(hook, Some(tool_name), first, None, cancel.clone())
                     .await

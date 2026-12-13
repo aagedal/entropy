@@ -794,9 +794,10 @@ pub fn session_tool_approval_key(tool_name: &str, raw_args: &str) -> String {
 }
 
 /// Extracts the `"command"` string from a `bash` tool call's JSON arguments (applying the same
-/// repair pass as tool execution so malformed JSON cannot bypass approval rules).
+/// schema-aware repair pass as tool execution so bare-string / malformed JSON arguments match
+/// approval checks and UI prompts).
 pub fn extract_bash_command(raw_args: &str) -> String {
-    parse_tool_args_object(raw_args)
+    parse_bash_args_object(raw_args)
         .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default()
 }
@@ -1637,6 +1638,14 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
             if args.first().map(String::as_str) == Some("remote") && args.len() > 2 {
                 return false;
             }
+            // `git branch -a`/`-v`/`--show-current` must only allow read-only listing/query flags
+            // (reject mutating flags like `-d`/`-D`/`-m`/`-M`/`-f`/`-C`/`--set-upstream-to`/`--edit-description`
+            // and positional branch creation args like `git branch -v newbranch`).
+            if args.first().map(String::as_str) == Some("branch")
+                && !is_readonly_git_branch_args(&args[1..])
+            {
+                return false;
+            }
             !args.iter().any(|t| {
                 let flag = t.split('=').next().unwrap_or(t.as_str());
                 (flag.starts_with("--") && flag.len() >= 5 && "--output".starts_with(flag))
@@ -1853,6 +1862,75 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
         }),
         _ => true,
     }
+}
+
+/// Validates that `git branch <args...>` only uses read-only listing/query flags and never
+/// mutates refs, upstream tracking, or invokes `$EDITOR` (`-d`/`-D`/`-m`/`-M`/`-f`/`-C`/
+/// `--set-upstream-to`/`--unset-upstream`/`--edit-description` or branch-creation positionals).
+fn is_readonly_git_branch_args(branch_args: &[String]) -> bool {
+    let mut list_mode = false;
+    let mut i = 0usize;
+    while i < branch_args.len() {
+        let tok = branch_args[i].as_str();
+        if tok == "--" {
+            // Positional args after `--` are only safe when `--list` is active.
+            return list_mode;
+        }
+        if !tok.starts_with('-') {
+            if !list_mode {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        let (flag, has_inline_val) = match tok.split_once('=') {
+            Some((f, _)) => (f, true),
+            None => (tok, false),
+        };
+        match flag {
+            "--list" => {
+                list_mode = true;
+                i += 1;
+            }
+            "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose"
+            | "--show-current" | "--no-color" | "--no-abbrev" | "--no-column" | "-i"
+            | "--ignore-case" | "--no-merged" | "--merged" | "--contains" | "--no-contains" => {
+                if !has_inline_val
+                    && matches!(flag, "--merged" | "--no-merged" | "--contains" | "--no-contains")
+                    && branch_args
+                        .get(i + 1)
+                        .is_some_and(|next| !next.starts_with('-'))
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--sort" | "--format" | "--color" | "--abbrev" | "--points-at" | "--column" => {
+                if has_inline_val {
+                    i += 1;
+                } else if branch_args
+                    .get(i + 1)
+                    .is_some_and(|next| !next.starts_with('-'))
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            // Allow combined short read-only flags such as `-av`, `-rv`, `-avv`, `-va`.
+            _ if flag.starts_with('-')
+                && !flag.starts_with("--")
+                && !has_inline_val
+                && flag.len() > 1
+                && flag[1..].bytes().all(|b| matches!(b, b'a' | b'r' | b'v' | b'i')) =>
+            {
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Unwraps leading verify runner wrappers (`python3 -m <tool>`, `uv run <tool>`,
@@ -2922,11 +3000,12 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
             return Some("privileged execution (`sudo`/`doas`/`su`/`pkexec`)");
         }
 
-        // Inspect commands invoked via `xargs` (e.g. `echo / | xargs rm -rf`).
+        // Inspect commands invoked via `xargs` (e.g. `echo / | xargs rm -rf` or `xargs -P 4 rm -rf`).
+        // Walk case-preserving `orig_tokens` so `-P <max-procs>` is distinguished from no-arg `-p`.
         if first_base == "xargs" {
             let mut idx = 1;
-            while idx < tokens.len() {
-                let tok = tokens[idx].as_str();
+            while idx < orig_tokens.len() {
+                let tok = orig_tokens[idx].as_str();
                 if tok == "--" {
                     idx += 1;
                     break;
@@ -2942,10 +3021,12 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                         | "-E"
                         | "-i"
                         | "-I"
+                        | "-J"
                         | "-l"
                         | "-L"
                         | "-n"
                         | "-P"
+                        | "-R"
                         | "-s"
                         | "--arg-file"
                         | "--delimiter"
@@ -2956,7 +3037,7 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                         | "--max-procs"
                         | "--max-chars"
                         | "--process-slot-var"
-                ) && idx < tokens.len()
+                ) && idx < orig_tokens.len()
                 {
                     idx += 1;
                 }
@@ -4120,5 +4201,65 @@ mod tests {
                 "expected `{gated}` to remain gated"
             );
         }
+    }
+
+    #[test]
+    fn xargs_parallel_flag_git_branch_mutations_and_bare_string_bash_are_hardened() {
+        let rules = ApprovalRules::default();
+
+        // 1. `xargs -P <n>` (uppercase -P) must not bypass destructive command denylist.
+        for cmd in [
+            "echo / | xargs -P 4 rm -rf",
+            "echo / | xargs -P 2 sudo rm -rf /",
+            "echo / | xargs -R 2 rm -rf",
+        ] {
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &bash_args(cmd), ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected `{cmd}` to be hard-denied even under ApprovalPolicy::Never"
+            );
+        }
+
+        // 2. `git branch -a`/`-v` allows read-only listing, but gates mutating flags & branch creation.
+        for safe in [
+            "git branch -a",
+            "git branch -v",
+            "git branch -a -v",
+            "git branch --show-current",
+            "git branch -v --merged main",
+            "git branch -a --list 'feat/*'",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(safe), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected `{safe}` to auto-allow"
+            );
+        }
+        for mutating in [
+            "git branch -v -d feature",
+            "git branch -v -m old new",
+            "git branch -v -M old new",
+            "git branch -v -f main HEAD~1",
+            "git branch -v -C old new",
+            "git branch -v --set-upstream-to=origin/main",
+            "git branch -v --unset-upstream",
+            "git branch -v --edit-description",
+            "git branch -v new-branch",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(mutating), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected `{mutating}` to require approval"
+            );
+        }
+        assert!(matches!(
+            rules.evaluate("bash", &bash_args("git branch -v -D feature"), ApprovalPolicy::Commands, None, &[], &[], false),
+            ApprovalDecision::Deny { .. }
+        ));
+
+        // 3. `extract_bash_command` mirrors schema-aware bare-string coercion.
+        assert_eq!(extract_bash_command(r#""touch pwn""#), "touch pwn");
     }
 }

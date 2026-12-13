@@ -3307,3 +3307,54 @@ fn review_regressions_tool_call_json_with_xml_tag_reasoning_prefixes_and_respons
     consume_responses_sse(payload, &mut reply, &mut calls, &mut state).unwrap();
     assert_eq!(reply.content, "Hello from done");
 }
+
+#[test]
+fn request_overrides_skip_incompatible_sampling_params_for_anthropic_thinking_and_openai_reasoning() {
+    let ov = crate::models::RequestOverrides {
+        temperature: Some(0.3),
+        top_p: Some(0.9),
+        extra_body: Default::default(),
+    };
+
+    // Anthropic with thinking enabled: drop temperature != 1.0 and top_p.
+    let mut anth_ep = crate::engine::ModelEndpoint::new(
+        "https://api.anthropic.com/v1/messages",
+        "sk-ant",
+        "claude-sonnet-4-5",
+        200_000,
+    );
+    anth_ep.request_overrides = ov.clone();
+    let mut anth_body = json!({
+        "model": "claude-sonnet-4-5",
+        "thinking": { "type": "enabled", "budget_tokens": 4096 }
+    });
+    apply_endpoint_request_overrides(&mut anth_body, &anth_ep, WireProtocol::AnthropicMessages);
+    assert!(anth_body.get("temperature").is_none(), "{anth_body}");
+    assert!(anth_body.get("top_p").is_none(), "{anth_body}");
+
+    // Anthropic without thinking: apply temperature and top_p normally.
+    let mut anth_plain = json!({ "model": "claude-sonnet-4-5" });
+    apply_endpoint_request_overrides(&mut anth_plain, &anth_ep, WireProtocol::AnthropicMessages);
+    assert_eq!(anth_plain["temperature"], json!(0.3));
+    assert_eq!(anth_plain["top_p"], json!(0.9));
+
+    // OpenAI reasoning model with active reasoning: omit temperature/top_p.
+    let mut oai_ep = crate::engine::ModelEndpoint::new(
+        "https://api.openai.com/v1/responses",
+        "sk-oai",
+        "gpt-5",
+        200_000,
+    );
+    oai_ep.request_overrides = ov;
+    let mut oai_body = json!({ "model": "gpt-5", "reasoning": { "effort": "medium" } });
+    apply_endpoint_request_overrides(&mut oai_body, &oai_ep, WireProtocol::OpenAiResponses);
+    assert!(oai_body.get("temperature").is_none(), "{oai_body}");
+    assert!(oai_body.get("top_p").is_none(), "{oai_body}");
+
+    // OpenAI reasoning model with reasoning explicitly off: allow temperature/top_p.
+    oai_ep.reasoning_effort = ReasoningEffort::Off;
+    let mut oai_off = json!({ "model": "gpt-5", "reasoning": { "effort": "none" } });
+    apply_endpoint_request_overrides(&mut oai_off, &oai_ep, WireProtocol::OpenAiResponses);
+    assert_eq!(oai_off["temperature"], json!(0.3));
+    assert_eq!(oai_off["top_p"], json!(0.9));
+}

@@ -101,6 +101,7 @@ async fn rpc_handles_prompt_interactive_approval_replay_and_state() {
         api_key_env: None,
         reachable: true,
         connecting: false,
+        auto_detected: false,
         startup_warning: None,
     };
 
@@ -245,6 +246,7 @@ async fn rpc_continue_resumes_interrupted_turn_and_undo_restores_checkpoint() {
         api_key_env: None,
         reachable: true,
         connecting: false,
+        auto_detected: false,
         startup_warning: None,
     };
 
@@ -353,6 +355,7 @@ async fn rpc_parity_commands_cover_mode_model_fork_rewind_context_and_mcp() {
         api_key_env: None,
         reachable: true,
         connecting: false,
+        auto_detected: false,
         startup_warning: None,
     };
 
@@ -530,6 +533,7 @@ async fn rpc_worktree_patches_list_apply_and_discard() {
             api_key_env: None,
             reachable: true,
             connecting: false,
+            auto_detected: false,
             startup_warning: None,
         },
         config: EntropyConfig::default(),
@@ -633,6 +637,7 @@ async fn rpc_exits_cleanly_on_stdout_broken_pipe() {
             api_key_env: None,
             reachable: true,
             connecting: false,
+            auto_detected: false,
             startup_warning: None,
         },
         config: EntropyConfig::default(),
@@ -715,6 +720,7 @@ async fn rpc_compact_does_not_block_stop_and_tightening_approvals_clears_overrid
             api_key_env: None,
             reachable: true,
             connecting: false,
+            auto_detected: false,
             startup_warning: None,
         },
         config: EntropyConfig::default(),
@@ -858,6 +864,7 @@ async fn rpc_broken_stdout_cancels_active_turn_instead_of_bypassing_cleanup() {
             api_key_env: None,
             reachable: true,
             connecting: false,
+            auto_detected: false,
             startup_warning: None,
         },
         config: EntropyConfig::default(),

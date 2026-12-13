@@ -50,7 +50,7 @@ use crate::connect::{Connection, ConnectionSpec, resolve_connection_spec};
 use crate::headless::run_headless;
 use crate::input::{
     AltShortcut, LoopEffect, handle_key_event, handle_overlay_mouse_scroll, handle_overlay_paste,
-    match_alt_shortcut,
+    match_alt_shortcut_with,
 };
 use crate::state::{
     AppState, CliConfigOverrides, PendingWorkspaceTrust, QueuedPrompt, TuiEvent, TuiEventSink,
@@ -1338,6 +1338,8 @@ async fn tui_event_loop(
                             if !single.is_empty() {
                                 search.query.push_str(&single);
                                 search.current = 0;
+                                search.pending_jump.set(true);
+                                state.auto_follow = false;
                                 dirty = true;
                             }
                         } else if let Some(draft) = state.approval_feedback.as_mut() {
@@ -1622,17 +1624,21 @@ fn enter_raw_scrollback_view(
     }
     writeln!(
         out,
-        "--- Press Enter, Esc, q, or {} to return to Entropy ---",
+        "--- Press Enter, Esc, q, {}, or F4 to return to Entropy ---",
         ui::ALT_R_LABEL
     )?;
     out.flush()?;
 
+    let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
     enable_raw_mode()?;
     loop {
         match crossterm::event::read() {
             Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                 let exit = matches!(key.code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'))
-                    || matches!(match_alt_shortcut(key), Some(AltShortcut::RawScrollback))
+                    || matches!(
+                        match_alt_shortcut_with(key, macos_opt_chars),
+                        Some(AltShortcut::RawScrollback)
+                    )
                     || (key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c'));
                 if exit {
@@ -2171,6 +2177,16 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
     state.models_seq = state.models_seq.wrapping_add(1);
     let seq = state.models_seq;
     let base_url = state.connection.base_url.clone();
+    if base_url.trim().is_empty() {
+        let _ = tx.send(TuiEvent::ModelsLoaded {
+            seq,
+            result: Err(format!(
+                "No endpoint connected. Start a local server and run `/connect`, or press {} (`/provider`).",
+                crate::ui::ALT_P_LABEL
+            )),
+        });
+        return;
+    }
     let api_key = state.connection.api_key.clone();
     let tx = tx.clone();
     tokio::spawn(async move {
