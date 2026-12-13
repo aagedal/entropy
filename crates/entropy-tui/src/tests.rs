@@ -955,18 +955,7 @@ fn terminal_restore_emits_end_synchronized_update_first_and_does_not_short_circu
 
     let mut expected_end_sync = Vec::new();
     execute!(&mut expected_end_sync, EndSynchronizedUpdate).unwrap();
-    let mut expected_pop_kbd = Vec::new();
-    execute!(&mut expected_pop_kbd, PopKeyboardEnhancementFlags).unwrap();
-    let mut expected_leave_alt = Vec::new();
-    execute!(
-        &mut expected_leave_alt,
-        LeaveAlternateScreen,
-        DisableMouseCapture,
-        DisableBracketedPaste
-    )
-    .unwrap();
-    let mut expected_show = Vec::new();
-    execute!(&mut expected_show, crossterm::cursor::Show).unwrap();
+    assert!(!expected_end_sync.is_empty());
 
     // `EndSynchronizedUpdate` must be emitted first.
     assert!(
@@ -974,13 +963,50 @@ fn terminal_restore_emits_end_synchronized_update_first_and_does_not_short_circu
         "expected EndSynchronizedUpdate at start of restore sequence, got: {:?}",
         String::from_utf8_lossy(&buf)
     );
-    // Even though `disable_raw` failed, all subsequent restore escape sequences must still be emitted.
+
+    // Even though `disable_raw` failed, all subsequent restore escape sequences must still be
+    // emitted. On headless Windows runners without VT console support, `crossterm::execute!`
+    // routes several commands through legacy WinAPI (or returns `Unsupported` for
+    // `PopKeyboardEnhancementFlags`) instead of writing ANSI bytes to `Vec<u8>`.
     let contains = |haystack: &[u8], needle: &[u8]| {
         !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
     };
-    assert!(contains(&buf, &expected_pop_kbd), "missing PopKeyboardEnhancementFlags");
-    assert!(contains(&buf, &expected_leave_alt), "missing LeaveAlternateScreen/DisableMouseCapture/DisableBracketedPaste");
-    assert!(contains(&buf, &expected_show), "missing cursor::Show");
+
+    let mut expected_pop_kbd = Vec::new();
+    let pop_kbd_ok = execute!(&mut expected_pop_kbd, PopKeyboardEnhancementFlags).is_ok();
+    #[cfg(unix)]
+    assert!(pop_kbd_ok && !expected_pop_kbd.is_empty());
+    if pop_kbd_ok && !expected_pop_kbd.is_empty() {
+        assert!(
+            contains(&buf, &expected_pop_kbd),
+            "missing PopKeyboardEnhancementFlags"
+        );
+    }
+
+    let mut expected_leave_alt = Vec::new();
+    let leave_alt_ok = execute!(
+        &mut expected_leave_alt,
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    )
+    .is_ok();
+    #[cfg(unix)]
+    assert!(leave_alt_ok && !expected_leave_alt.is_empty());
+    if leave_alt_ok && !expected_leave_alt.is_empty() {
+        assert!(
+            contains(&buf, &expected_leave_alt),
+            "missing LeaveAlternateScreen/DisableMouseCapture/DisableBracketedPaste"
+        );
+    }
+
+    let mut expected_show = Vec::new();
+    let show_ok = execute!(&mut expected_show, crossterm::cursor::Show).is_ok();
+    #[cfg(unix)]
+    assert!(show_ok && !expected_show.is_empty());
+    if show_ok && !expected_show.is_empty() {
+        assert!(contains(&buf, &expected_show), "missing cursor::Show");
+    }
 }
 
 #[test]
