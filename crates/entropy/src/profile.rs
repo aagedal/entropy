@@ -86,11 +86,17 @@ pub struct RuntimeProfile {
 }
 
 impl RuntimeProfile {
-    /// Detects the active profile for `endpoint` using live (briefly cached) host memory stats.
+    /// Detects the active profile for `endpoint` using live (briefly cached) host memory stats
+    /// and any discovered local server KV-cache slot count (`total_slots`).
     pub fn detect(endpoint: &ModelEndpoint) -> Self {
         let local = is_local_url(&endpoint.completions_url);
         let mem = if local { probe_host_memory() } else { None };
-        Self::from_signals(local, endpoint.context_window, mem)
+        let local_slots = if local {
+            crate::wire::cached_local_total_slots(&endpoint.completions_url)
+        } else {
+            None
+        };
+        Self::from_signals_with_slots(local, endpoint.context_window, mem, local_slots)
     }
 
     /// Deterministic ruleset derivation from explicit signals (used in production and unit tests).
@@ -99,7 +105,20 @@ impl RuntimeProfile {
         context_window: u64,
         memory: Option<HostMemorySnapshot>,
     ) -> Self {
+        Self::from_signals_with_slots(local, context_window, memory, None)
+    }
+
+    /// Extended ruleset derivation that also accounts for a local server's reported KV-cache slot
+    /// count (`total_slots`, e.g. `llama-server -np N`) so single-slot servers never launch parallel
+    /// sub-agents that evict Slot 0 and thrash each other's prefixes.
+    pub fn from_signals_with_slots(
+        local: bool,
+        context_window: u64,
+        memory: Option<HostMemorySnapshot>,
+        local_total_slots: Option<usize>,
+    ) -> Self {
         let ctx = context_window.max(4_096);
+        let ultra_large = ctx >= 250_000;
         if !local {
             let large_cloud = ctx >= 128_000;
             return Self {
@@ -109,8 +128,12 @@ impl RuntimeProfile {
                 subagent_steps_readonly: if large_cloud { 14 } else { 12 },
                 subagent_steps_worktree: if large_cloud { 20 } else { 16 },
                 subagent_max_steps_ceiling: 24,
-                subagent_max_tokens: ctx.saturating_mul(3).clamp(48_000, 262_144),
-                subagent_duration_secs: 240,
+                subagent_max_tokens: if ultra_large {
+                    ctx.saturating_mul(2).clamp(262_144, 524_288)
+                } else {
+                    ctx.saturating_mul(3).clamp(48_000, 262_144)
+                },
+                subagent_duration_secs: if ultra_large { 300 } else { 240 },
                 subagent_max_concurrency: 4,
                 block_anchor_threshold: 0.75,
                 read_dedup_window: 4,
@@ -123,7 +146,7 @@ impl RuntimeProfile {
         let high_ram = avail.is_some_and(|b| b >= 16 * GIB);
         let very_high_ram = avail.is_some_and(|b| b >= 32 * GIB);
 
-        if low_ram || ctx <= 32_768 {
+        let mut profile = if low_ram || ctx <= 32_768 {
             let token_cap = if very_low_ram { 65_536 } else { 98_304 };
             Self {
                 tier: RuntimeTier::ConstrainedLocal,
@@ -146,8 +169,12 @@ impl RuntimeProfile {
                 subagent_steps_readonly: 12,
                 subagent_steps_worktree: 16,
                 subagent_max_steps_ceiling: 20,
-                subagent_max_tokens: ctx.saturating_mul(3).clamp(64_000, 196_608),
-                subagent_duration_secs: 180,
+                subagent_max_tokens: if ultra_large {
+                    ctx.saturating_mul(2).clamp(196_608, 393_216)
+                } else {
+                    ctx.saturating_mul(3).clamp(64_000, 196_608)
+                },
+                subagent_duration_secs: if ultra_large { 240 } else { 180 },
                 subagent_max_concurrency: if very_high_ram { 3 } else { 2 },
                 block_anchor_threshold: 0.70,
                 read_dedup_window: 4,
@@ -161,12 +188,23 @@ impl RuntimeProfile {
                 subagent_steps_worktree: 12,
                 subagent_max_steps_ceiling: 16,
                 subagent_max_tokens: ctx.saturating_mul(2).clamp(32_000, 131_072),
-                subagent_duration_secs: 150,
+                subagent_duration_secs: if ultra_large { 210 } else { 150 },
                 subagent_max_concurrency: 1,
                 block_anchor_threshold: 0.65,
                 read_dedup_window: 5,
             }
+        };
+
+        if let Some(slots) = local_total_slots {
+            // Reserve Slot 0 for the main conversation when >=2 slots exist; serialize on `-np 1`.
+            let max_from_slots = if slots <= 1 {
+                1
+            } else {
+                slots.saturating_sub(1).max(1)
+            };
+            profile.subagent_max_concurrency = profile.subagent_max_concurrency.min(max_from_slots);
         }
+        profile
     }
 
     /// Short human-readable summary for `/status` and `/context`.
@@ -392,5 +430,34 @@ Pages purgeable:                           25000.
         assert_eq!(cloud.subagent_max_concurrency, 4);
         assert_eq!(cloud.subagent_steps_worktree, 20);
         assert!(cloud.block_anchor_threshold > constrained.block_anchor_threshold);
+    }
+
+    #[test]
+    fn local_slot_clamping_and_ultra_large_subagent_budgets() {
+        let mem = Some(HostMemorySnapshot {
+            total_bytes: 64 * GIB,
+            available_bytes: 48 * GIB,
+        });
+        let single_slot = RuntimeProfile::from_signals_with_slots(true, 1_048_576, mem, Some(1));
+        assert_eq!(single_slot.tier, RuntimeTier::CapableLocal);
+        assert_eq!(single_slot.subagent_max_concurrency, 1);
+        assert_eq!(single_slot.subagent_max_tokens, 393_216);
+        assert_eq!(single_slot.subagent_duration_secs, 240);
+
+        let two_slots = RuntimeProfile::from_signals_with_slots(true, 262_144, mem, Some(2));
+        assert_eq!(two_slots.subagent_max_concurrency, 1);
+        assert_eq!(two_slots.subagent_max_tokens, 393_216);
+        assert_eq!(two_slots.subagent_duration_secs, 240);
+
+        let three_slots = RuntimeProfile::from_signals_with_slots(true, 262_144, mem, Some(3));
+        assert_eq!(three_slots.subagent_max_concurrency, 2);
+
+        let four_slots = RuntimeProfile::from_signals_with_slots(true, 262_144, mem, Some(4));
+        assert_eq!(four_slots.subagent_max_concurrency, 3);
+
+        let cloud_1m = RuntimeProfile::from_signals_with_slots(false, 1_048_576, None, Some(1));
+        assert_eq!(cloud_1m.subagent_max_concurrency, 4);
+        assert_eq!(cloud_1m.subagent_max_tokens, 524_288);
+        assert_eq!(cloud_1m.subagent_duration_secs, 300);
     }
 }

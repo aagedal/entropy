@@ -1328,3 +1328,34 @@ async fn subagent_synthesis_preserves_prior_reasoning_content_for_kv_cache() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn subagent_slot_selection_synthesis_timeout_and_endpoint_idle_timeout_scale() {
+    // Slot selection: protect Slot 0 when a single local sub-agent runs on multi-slot/unknown,
+    // omit `id_slot` on single-slot (`Some(1)`) or concurrent (`active > 1`) local sub-agents.
+    assert_eq!(resolve_local_subagent_slot(true, Some(1), 1), None);
+    assert_eq!(resolve_local_subagent_slot(true, Some(4), 2), None);
+    assert_eq!(
+        resolve_local_subagent_slot(true, Some(4), 1),
+        Some(crate::wire::SUBAGENT_CACHE_SLOT)
+    );
+    assert_eq!(
+        resolve_local_subagent_slot(true, None, 1),
+        Some(crate::wire::SUBAGENT_CACHE_SLOT)
+    );
+
+    // Synthesis timeout scales for 256k and 1M context windows.
+    assert_eq!(subagent_synthesis_timeout(65_536), Duration::from_secs(60));
+    assert_eq!(subagent_synthesis_timeout(262_144), Duration::from_secs(120));
+    assert_eq!(subagent_synthesis_timeout(1_048_576), Duration::from_secs(180));
+
+    // Endpoint idle timeout scales for local 256k / 1M windows while keeping cloud at default 300s.
+    let local_64k = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "qwen4", 65_536);
+    let local_256k = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "qwen4", 262_144);
+    let local_1m = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "qwen4", 1_048_576);
+    let cloud_1m = ModelEndpoint::new("https://api.anthropic.com/v1/messages", "k", "claude-sonnet-4-5", 1_048_576);
+    assert_eq!(local_64k.effective_idle_timeout(), Duration::from_secs(300));
+    assert_eq!(local_256k.effective_idle_timeout(), Duration::from_secs(600));
+    assert_eq!(local_1m.effective_idle_timeout(), Duration::from_secs(900));
+    assert_eq!(cloud_1m.effective_idle_timeout(), Duration::from_secs(300));
+}

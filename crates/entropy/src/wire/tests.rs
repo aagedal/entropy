@@ -3441,3 +3441,46 @@ async fn disable_tool_calls_skips_text_tool_call_extraction() {
     assert!(reply.content.contains("<tool_call>"), "prose must not be stripped: {}", reply.content);
     server.abort();
 }
+
+#[test]
+fn anthropic_uses_four_cache_breakpoints_and_local_slot_registry_caches() {
+    let tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "Read a file",
+            "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+        }
+    })];
+    let msgs = vec![
+        json!({"role": "user", "content": "turn 1"}),
+        json!({"role": "assistant", "content": "reply 1"}),
+        json!({"role": "user", "content": "turn 2"}),
+        json!({"role": "assistant", "content": "reply 2"}),
+        json!({"role": "user", "content": "turn 3"}),
+    ];
+    let body = build_stream_request(
+        WireProtocol::AnthropicMessages,
+        "claude-sonnet-4-5",
+        "system prompt",
+        &msgs,
+        &tools,
+    );
+    assert_eq!(body["system"][0]["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(body["tools"][0]["cache_control"], json!({"type": "ephemeral"}));
+
+    let anth_msgs = body["messages"].as_array().unwrap();
+    // User messages are at indices 0 ("turn 1"), 2 ("turn 2"), and 4 ("turn 3").
+    // The last two user messages (indices 2 and 4) receive ephemeral cache breakpoints.
+    assert!(anth_msgs[0]["content"][0].get("cache_control").is_none());
+    assert_eq!(anth_msgs[2]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(anth_msgs[4]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
+
+    // Local slot registry normalizes URL origin + path cleanly.
+    let url = "http://127.0.0.1:49199/v1/chat/completions";
+    assert_eq!(cached_local_total_slots(url), None);
+    record_local_total_slots(url, 1);
+    assert_eq!(cached_local_total_slots("http://127.0.0.1:49199/v1/models"), Some(1));
+    record_local_total_slots("http://127.0.0.1:49199/props", 4);
+    assert_eq!(cached_local_total_slots(url), Some(4));
+}

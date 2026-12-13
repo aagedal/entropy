@@ -20,6 +20,9 @@ use crate::models::WireProtocol;
 /// Context window threshold above which Entropy switches to large-window / cloud-cache-friendly
 /// ratios (avoiding premature mid-session Stage 1 prefix invalidation on 128k–200k+ models).
 const LARGE_WINDOW_THRESHOLD: u64 = 100_000;
+/// Context window threshold above which Entropy scales retained compaction tails, recent-tool
+/// protection, and Stage 1 pruning batch floors for 256k–1M context regimes.
+const ULTRA_LARGE_WINDOW_THRESHOLD: u64 = 250_000;
 /// Minimum headroom reserved before auto-compaction on large windows (matches Pi's 16k reserve).
 const LARGE_WINDOW_COMPACT_RESERVE: u64 = 16_384;
 /// Target post-compaction fraction of `compact_threshold()` (~72%), leaving ~28% headroom so
@@ -63,8 +66,26 @@ impl ContextBudget {
     ///   avoiding premature cloud prompt-cache invalidation on typical multi-step tasks.
     pub fn for_window(context_window: u64) -> Self {
         let window = context_window.max(4_096);
-        let keep_recent_tokens = (window / 4).clamp(2_000, 20_000);
-        if window >= LARGE_WINDOW_THRESHOLD {
+        let keep_recent_tokens = if window > 200_000 {
+            (window / 10).clamp(20_000, 64_000)
+        } else {
+            (window / 4).clamp(2_000, 20_000)
+        };
+        if window >= ULTRA_LARGE_WINDOW_THRESHOLD {
+            let reserve_ratio =
+                (window.saturating_sub(LARGE_WINDOW_COMPACT_RESERVE) as f64) / (window as f64);
+            let compact_ratio = 0.88f64.min(reserve_ratio) as f32;
+            Self {
+                context_window: window,
+                prune_ratio: 0.80f32.min((compact_ratio - 0.08).max(0.50)),
+                prune_target_ratio: 0.60f32.min((compact_ratio - 0.25).max(0.35)),
+                compact_ratio,
+                keep_recent_tools: 10,
+                keep_recent_reasoning: 4,
+                keep_recent_messages: 8,
+                keep_recent_tokens,
+            }
+        } else if window >= LARGE_WINDOW_THRESHOLD {
             let reserve_ratio =
                 (window.saturating_sub(LARGE_WINDOW_COMPACT_RESERVE) as f64) / (window as f64);
             let compact_ratio = 0.88f64.min(reserve_ratio) as f32;
@@ -178,7 +199,12 @@ impl ContextBudget {
         } else {
             half_band
         };
-        half_band.min(gap_cap).min(6_144)
+        let window_cap = if self.context_window >= ULTRA_LARGE_WINDOW_THRESHOLD {
+            (self.context_window / 16).clamp(6_144, 32_768)
+        } else {
+            6_144
+        };
+        half_band.min(gap_cap).min(window_cap)
     }
 
     pub fn compact_threshold(&self) -> u64 {
@@ -2247,9 +2273,13 @@ fn format_messages_for_compaction(
 }
 
 /// Scales the compaction summary `max_tokens` output cap to the model's context window
-/// (`1,024` on tight `<= 48k` local windows, up to `2,048` on `>= 100k` windows).
+/// (`1,024` on tight `<= 48k` local windows, `2,048` on `100k–200k`, up to `4,096` on `>= 256k` windows).
 pub fn compaction_summary_max_tokens(context_window: u64) -> u32 {
-    (context_window / 48).clamp(1_024, 2_048) as u32
+    if context_window > 200_000 {
+        (context_window / 96).clamp(2_048, 4_096) as u32
+    } else {
+        (context_window / 48).clamp(1_024, 2_048) as u32
+    }
 }
 
 /// Builds the OpenAI chat-completions messages for summarizing `chat.messages[..plan.split_index]`,
@@ -2339,7 +2369,7 @@ pub fn build_compaction_prompt_with_scale(
 
     // Scale compaction transcript budget to the model's context window (leaving room for system + output).
     let base_char_cap = ((context_window as usize).saturating_sub(1_500).saturating_mul(2))
-        .clamp(3_000, 96_000);
+        .clamp(3_000, 256_000);
     let char_cap = (base_char_cap * scale / 100).max(1_500);
     let split_turn_clause = if plan.is_split_turn {
         "\n- Current in-progress turn: exact user request and work already completed before this cut"
@@ -3889,5 +3919,44 @@ pub const ETA_VALUE: usize = 7007;
                 ("user", None),
             ]
         );
+    }
+
+    #[test]
+    fn ultra_large_context_budget_and_compaction_scale_for_256k_and_1m() {
+        let b200 = ContextBudget::for_window(200_000);
+        let b256 = ContextBudget::for_window(262_144);
+        let b1m = ContextBudget::for_window(1_048_576);
+
+        // Preserve existing 200k behavior while scaling >= 250k windows.
+        assert_eq!(b200.keep_recent_tokens, 20_000);
+        assert_eq!(compaction_summary_max_tokens(200_000), 2_048);
+
+        assert!(b256.keep_recent_tokens > b200.keep_recent_tokens);
+        assert_eq!(b256.keep_recent_tools, 10);
+        assert_eq!(b256.keep_recent_reasoning, 4);
+        assert_eq!(b256.keep_recent_messages, 8);
+        assert!(b256.prune_ratio >= 0.80);
+
+        assert_eq!(b1m.keep_recent_tokens, 64_000);
+        assert_eq!(compaction_summary_max_tokens(1_048_576), 4_096);
+        assert!(compaction_summary_max_tokens(262_144) > 2_048);
+
+        // Pruning epoch hysteresis invariant: min_prune_epoch_savings > single tool cap tokens
+        // and strictly < compact_gap.
+        for (window, budget) in [(262_144u64, &b256), (1_048_576u64, &b1m)] {
+            let cap_tokens = (crate::tools::inline_output_cap(window) / 4) as u64;
+            let min_save = budget.min_prune_epoch_savings();
+            let compact_gap = budget
+                .compact_threshold()
+                .saturating_sub(budget.prune_threshold());
+            assert!(
+                min_save > cap_tokens,
+                "window={window}: min_save={min_save} should exceed single cap_tokens={cap_tokens}"
+            );
+            assert!(
+                min_save < compact_gap,
+                "window={window}: min_save={min_save} must stay below compact_gap={compact_gap}"
+            );
+        }
     }
 }

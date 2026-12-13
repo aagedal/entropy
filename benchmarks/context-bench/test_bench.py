@@ -1115,6 +1115,30 @@ class ContextBenchTests(unittest.TestCase):
             ok, note = run_bench.verify_s6_workspace(ws, tmp_path / "s6-target")
             self.assertTrue(ok, note)
 
+    def test_long_context_suite_selection_sizes_and_unmodified_graders(self) -> None:
+        long_scens = run_bench.select_suite_scenarios("long")
+        self.assertEqual(long_scens, ["L1-256k-ledger-audit", "L2-1m-monorepo-migration"])
+        all_scens = run_bench.select_suite_scenarios("all")
+        for s in long_scens:
+            self.assertIn(s, all_scens)
+
+        for scen, min_bytes, expected_ctx in (
+            ("L1-256k-ledger-audit", 300_000, 262144),
+            ("L2-1m-monorepo-migration", 1_000_000, 1048576),
+        ):
+            self.assertEqual(run_bench.SCENARIOS[scen]["context_window_override"], expected_ctx)
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                ws = run_bench.prepare_long_context_workspace(scen, tmp_path)
+                total_bytes = sum(p.stat().st_size for p in ws.rglob("*") if p.is_file())
+                self.assertGreaterEqual(
+                    total_bytes,
+                    min_bytes,
+                    f"{scen} corpus too small: {total_bytes} bytes < {min_bytes}",
+                )
+                ok, note = run_bench.verify_long_context_workspace(scen, ws, tmp_path / "target")
+                self.assertFalse(ok, f"{scen} should fail unmodified: {note}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -687,6 +687,9 @@ pub async fn fetch_models_with_timeout(
     if !is_models_list_payload(&body) {
         bail!("GET {url} returned JSON without a `data` or `models` model list");
     }
+    if is_local_url(&url) && crate::wire::cached_local_total_slots(base_url).is_none() {
+        let _ = crate::wire::probe_local_total_slots(base_url, key).await;
+    }
     Ok(parse_models_response(&body))
 }
 

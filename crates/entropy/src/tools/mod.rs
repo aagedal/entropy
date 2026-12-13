@@ -162,7 +162,7 @@ pub trait HostFileSystem: Send + Sync {
 }
 
 /// Dynamic inline tool-output character cap scaled to the model's context window:
-/// ~5 KB at 16k, ~10 KB at 32k, ~16 KB at 64k, up to 28 KB at 128k+.
+/// ~5 KB at 16k, ~10 KB at 32k, ~16 KB at 64k, ~28 KB at 128k, ~48 KB at 256k, up to 84 KB at 1M+.
 pub fn inline_output_cap(context_window: u64) -> usize {
     if context_window <= 16_384 {
         5_000
@@ -172,17 +172,44 @@ pub fn inline_output_cap(context_window: u64) -> usize {
     } else if context_window <= 65_536 {
         let t = (context_window - 32_768) as f64 / 32_768.0;
         (10_000.0 + t * 6_000.0).round() as usize
-    } else {
-        let t = ((context_window - 65_536) as f64 / 65_536.0).min(1.0);
+    } else if context_window <= 131_072 {
+        let t = (context_window - 65_536) as f64 / 65_536.0;
         (16_000.0 + t * 12_000.0).round() as usize
+    } else if context_window <= 262_144 {
+        let t = (context_window - 131_072) as f64 / 131_072.0;
+        (28_000.0 + t * 20_000.0).round() as usize
+    } else {
+        let t = ((context_window - 262_144) as f64 / 786_432.0).min(1.0);
+        (48_000.0 + t * 36_000.0).round() as usize
     }
 }
 
 /// Tighter inline output cap for isolated sub-agents (`read_only` / `verify`) so parallel file
-/// reads stay crisp (~10.6 KB on 64k local windows, paired with automatic remaining-file outlines)
-/// instead of inflating sub-agent peak context to 40k+ tokens.
+/// reads stay crisp (~10.6 KB on 64k local windows, scaling up to 32 KB on 256k–1M windows,
+/// paired with automatic remaining-file outlines) without inflating sub-agent peak context.
 pub fn subagent_inline_output_cap(context_window: u64) -> usize {
-    (inline_output_cap(context_window).saturating_mul(2) / 3).clamp(4_000, 12_000)
+    let scaled = inline_output_cap(context_window).saturating_mul(2) / 3;
+    if context_window <= 65_536 {
+        scaled.clamp(4_000, 12_000)
+    } else {
+        scaled.clamp(12_000, 32_000)
+    }
+}
+
+/// Upper bound for inline `bash` / `grep` / `glob` output even on 256k–1M context windows.
+/// Deliberate `read` calls keep the full window-scaled [`inline_output_cap`] (48–84 KB) to avoid
+/// pagination round-trips on large specs/source files, whereas verbose shell/search dumps offload
+/// cleanly to disk beyond 28 KB instead of inflating every subsequent turn's prompt.
+pub const MAX_NON_READ_INLINE_CAP: usize = 28_000;
+
+/// Returns the effective inline character cap for `tool_name` given the session's window-scaled
+/// `max_inline_chars`.
+pub fn effective_tool_inline_cap(tool_name: &str, max_inline_chars: usize) -> usize {
+    if matches!(tool_name, "bash" | "grep" | "glob") {
+        max_inline_chars.min(MAX_NON_READ_INLINE_CAP)
+    } else {
+        max_inline_chars
+    }
 }
 
 const MAX_OFFLOADED_REGISTRY_ENTRIES: usize = 256;
