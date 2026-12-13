@@ -1896,19 +1896,16 @@ fn open_config_editor(
     }
     let (editor, status) = run_external_editor_on_path(terminal, state.inline_mode, &path)?;
     match status {
-        Ok(st) if st.success() => match EntropyConfig::load_file(&path) {
-            Ok(_) => state.push_notice(
-                format!(
-                    "Updated {} (valid TOML; restart Entropy or `/provider` to reload new profiles).",
-                    path.display()
+        Ok(st) if st.success() => {
+            let trust_path = WorkspaceTrustStore::default_path();
+            match state.reload_global_config_from(&path, trust_path.as_deref()) {
+                Ok(msg) => state.push_notice(msg, false),
+                Err(e) => state.push_notice(
+                    format!("Saved {}, but TOML parse failed: {e}", path.display()),
+                    true,
                 ),
-                false,
-            ),
-            Err(e) => state.push_notice(
-                format!("Saved {}, but TOML parse failed: {e:#}", path.display()),
-                true,
-            ),
-        },
+            }
+        }
         Ok(st) => state.push_notice(format!("Editor `{editor}` exited with {st}."), true),
         Err(e) => state.push_notice(format!("Couldn't launch `{editor}`: {e}"), true),
     }

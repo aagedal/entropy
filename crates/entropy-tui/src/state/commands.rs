@@ -126,6 +126,135 @@ impl AppState {
         }
     }
 
+    /// Hot-reloads `~/.config/entropy/config.toml` (e.g. after `/config edit` or `[e]` in `/status`),
+    /// re-merging with any already-trusted project config while preserving active CLI overrides.
+    pub fn reload_global_config_from(
+        &mut self,
+        path: &Path,
+        trust_store_path: Option<&Path>,
+    ) -> Result<String, String> {
+        // Validate the edited global config strictly first so syntax errors never silently drop settings.
+        EntropyConfig::load_file(path).map_err(|e| format!("{e:#}"))?;
+
+        let keep_session_trust = self.cli_trust_workspace
+            || match &self.workspace_trust {
+                WorkspaceTrustStatus::Trusted {
+                    config_path,
+                    config_sha256,
+                } => std::fs::read(config_path)
+                    .ok()
+                    .map(|b| config_sha256_hex(&b))
+                    .is_some_and(|sha| sha == *config_sha256),
+                _ => false,
+            };
+
+        let loaded = EntropyConfig::load_from_paths(
+            Some(path),
+            Some(&self.workspace_root),
+            trust_store_path,
+            keep_session_trust,
+        );
+        let mut merged = loaded.config;
+        if let Some(check) = &self.cli_overrides.check {
+            merged.post_edit_check = Some(check.clone());
+        }
+        if self.cli_overrides.web_fetch {
+            merged.web_fetch = Some(true);
+        }
+        if self.cli_overrides.web_search {
+            merged.web_search.enabled = Some(true);
+        }
+        if self.cli_overrides.persistent_shell {
+            merged.persistent_shell = Some(true);
+        }
+
+        let prev_sandbox_paths = self.config.sandbox_writable_paths.clone();
+        let next_approvals = self
+            .cli_overrides
+            .approvals
+            .or_else(|| merged.approval_policy())
+            .unwrap_or(self.approvals);
+        let next_sandbox = self
+            .cli_overrides
+            .sandbox
+            .or_else(|| merged.sandbox_mode())
+            .unwrap_or(self.sandbox);
+        let sandbox_applied = if next_sandbox.is_enabled()
+            && SandboxedShellRunner::check_available_for_mode(next_sandbox).is_err()
+        {
+            self.sandbox
+        } else {
+            next_sandbox
+        };
+        if self.cli_overrides.sandbox.is_some() || sandbox_applied.is_enabled() {
+            merged.sandbox = Some(sandbox_applied.config_value().to_string());
+        }
+
+        if let Some(show) = merged.show_thinking {
+            self.show_thinking = show;
+        }
+        if let Some(expand) = merged.expand_tools {
+            self.expand_tools = expand;
+        }
+        if !cfg!(test)
+            && std::env::var_os("ENTROPY_THEME").is_none()
+            && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+            && let Some(theme_name) = merged.theme.as_deref()
+        {
+            let _ = crate::ui::set_theme_by_name(theme_name);
+        }
+
+        let next_post_edit = merged
+            .post_edit_check
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        let lsp_auto = entropy::is_lsp_post_edit_mode(next_post_edit.as_deref());
+        self.lsp_manager = if lsp_auto || !merged.lsp.is_empty() {
+            let mgr = LspManager::new(&self.workspace_root, merged.lsp.clone(), lsp_auto);
+            mgr.is_active().then(|| Arc::new(mgr))
+        } else {
+            None
+        };
+        self.post_edit_check = next_post_edit;
+
+        let cli_profile = self
+            .connection
+            .profile
+            .as_deref()
+            .filter(|p| merged.profile.as_deref() != Some(*p));
+        let resolved = merged.resolve_endpoint(cli_profile, None);
+        self.connection.cache_warming = resolved.cache_warming.unwrap_or_default();
+        self.connection.stream_idle_timeout_secs = resolved.stream_idle_timeout_secs;
+        self.connection.first_step_effort = resolved.first_step_effort;
+        if let Some(rs) = resolved.reasoning_summary {
+            self.connection.reasoning_summary = rs;
+        }
+        if self.cli_overrides.think.is_none()
+            && let Some(re) = resolved.reasoning_effort
+        {
+            self.connection.reasoning_effort = re;
+        }
+        self.connection.request_overrides = resolved.request_overrides;
+
+        self.approvals = next_approvals;
+        let sandbox_changed = self.sandbox != sandbox_applied
+            || prev_sandbox_paths != merged.sandbox_writable_paths;
+        self.sandbox = sandbox_applied;
+        self.persistent_shell = merged.persistent_shell.unwrap_or(false);
+        if sandbox_changed {
+            self.persistent_runner = None;
+        }
+        self.config = merged;
+        if let Some(pending) = self.pending_trust.as_mut() {
+            pending.global_config = loaded.global;
+        }
+
+        Ok(format!(
+            "Reloaded {} (changes active immediately; run `/provider` or `/mcp reconnect` if you changed endpoints or MCP servers).",
+            path.display()
+        ))
+    }
+
     /// Saves the active provider/profile/model choice to `<workspace>/.entropy/config.toml`
     /// without ever writing raw API keys to disk.
     pub fn save_project_config(&mut self) {

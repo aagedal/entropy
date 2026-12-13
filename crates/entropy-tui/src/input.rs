@@ -178,18 +178,7 @@ pub(crate) fn handle_key_event(
 
     // Overlay navigation takes precedence.
     if state.overlay.is_some() {
-        if key.code == KeyCode::Char('c')
-            && !key.modifiers.contains(KeyModifiers::CONTROL)
-            && !key.modifiers.contains(KeyModifiers::ALT)
-            && let Some(Overlay::Diff { title, lines, .. }) = &state.overlay
-        {
-            return LoopEffect::CopyText {
-                label: title.clone(),
-                text: lines.join("\n"),
-            };
-        }
-        handle_overlay_key(state, key, tx);
-        return LoopEffect::None;
+        return handle_overlay_key(state, key, tx);
     }
 
     // Pending approval prompt takes precedence over typing, but ignore modified chords
@@ -776,9 +765,9 @@ fn handle_overlay_key(
     state: &mut AppState,
     key: KeyEvent,
     tx: &mpsc::UnboundedSender<TuiEvent>,
-) {
+) -> LoopEffect {
     let Some(mut overlay) = state.overlay.take() else {
-        return;
+        return LoopEffect::None;
     };
 
     // Handle `Esc` carefully: inside Diff opened from Agents return to Agents; inside AgentDetailView
@@ -789,14 +778,14 @@ fn handle_overlay_key(
                 if let Some(prev) = return_to.take() {
                     state.overlay = Some(*prev);
                 }
-                return;
+                return LoopEffect::None;
             }
             Overlay::Agents { selected, detail } if detail.is_some() => {
                 if let Some(view) = detail.take() {
                     *selected = view.index.min(state.subagent_order.len().saturating_sub(1));
                 }
                 state.overlay = Some(overlay);
-                return;
+                return LoopEffect::None;
             }
             Overlay::Models { filter, selected, .. }
             | Overlay::Sessions { filter, selected, .. }
@@ -806,7 +795,7 @@ fn handle_overlay_key(
                 filter.clear();
                 *selected = 0;
                 state.overlay = Some(overlay);
-                return;
+                return LoopEffect::None;
             }
             Overlay::Search {
                 query,
@@ -820,39 +809,49 @@ fn handle_overlay_key(
                 *searching = false;
                 state.search_seq = state.search_seq.wrapping_add(1);
                 state.overlay = Some(overlay);
-                return;
+                return LoopEffect::None;
             }
             Overlay::HistorySearch { query, selected } if !query.is_empty() => {
                 query.clear();
                 *selected = 0;
                 state.overlay = Some(overlay);
-                return;
+                return LoopEffect::None;
             }
             Overlay::TrustWorkspace => {
                 state.overlay_scroll = 0;
                 state.decline_workspace_trust();
-                return;
+                return LoopEffect::None;
             }
             Overlay::Themes { original_theme, .. } => {
                 let _ = crate::ui::set_theme_by_name(original_theme);
                 state.overlay_scroll = 0;
-                return;
+                return LoopEffect::None;
             }
             _ => {
                 state.overlay_scroll = 0;
-                return;
+                return LoopEffect::None;
             }
         }
     }
+
+    let no_ctrl_alt = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
 
     match &mut overlay {
         Overlay::Help => {
             let max_scroll = state.overlay_max_scroll.get();
             match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Char('k') if no_ctrl_alt => {
+                    state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    state.overlay_scroll = state.overlay_scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::Char('j') if no_ctrl_alt => {
                     state.overlay_scroll = state.overlay_scroll.saturating_add(1).min(max_scroll);
                 }
                 KeyCode::PageUp => {
@@ -861,16 +860,25 @@ fn handle_overlay_key(
                 KeyCode::PageDown => {
                     state.overlay_scroll = state.overlay_scroll.saturating_add(10).min(max_scroll);
                 }
-                KeyCode::Char('g') => state.overlay_scroll = 0,
-                KeyCode::Char('G') => state.overlay_scroll = max_scroll,
-                KeyCode::Enter | KeyCode::Char('q') => {
+                KeyCode::Char('g') if no_ctrl_alt => state.overlay_scroll = 0,
+                KeyCode::Char('G') if no_ctrl_alt => state.overlay_scroll = max_scroll,
+                KeyCode::Enter => {
                     state.overlay_scroll = 0;
-                    return;
+                    return LoopEffect::None;
                 }
-                KeyCode::Char('?') | KeyCode::F(1) => {
+                KeyCode::Char('q') if no_ctrl_alt => {
+                    state.overlay_scroll = 0;
+                    return LoopEffect::None;
+                }
+                KeyCode::F(1) => {
                     state.overlay_scroll = 0;
                     state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
-                    return;
+                    return LoopEffect::None;
+                }
+                KeyCode::Char('?') if no_ctrl_alt => {
+                    state.overlay_scroll = 0;
+                    state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+                    return LoopEffect::None;
                 }
                 _ => {}
             }
@@ -878,10 +886,16 @@ fn handle_overlay_key(
         Overlay::Mcp => {
             let max_scroll = state.overlay_max_scroll.get();
             match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Char('k') if no_ctrl_alt => {
+                    state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    state.overlay_scroll = state.overlay_scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::Char('j') if no_ctrl_alt => {
                     state.overlay_scroll = state.overlay_scroll.saturating_add(1).min(max_scroll);
                 }
                 KeyCode::PageUp => {
@@ -890,18 +904,22 @@ fn handle_overlay_key(
                 KeyCode::PageDown => {
                     state.overlay_scroll = state.overlay_scroll.saturating_add(10).min(max_scroll);
                 }
-                KeyCode::Char('g') => state.overlay_scroll = 0,
-                KeyCode::Char('G') => state.overlay_scroll = max_scroll,
-                KeyCode::Enter | KeyCode::Char('q') => {
+                KeyCode::Char('g') if no_ctrl_alt => state.overlay_scroll = 0,
+                KeyCode::Char('G') if no_ctrl_alt => state.overlay_scroll = max_scroll,
+                KeyCode::Enter => {
                     state.overlay_scroll = 0;
-                    return;
+                    return LoopEffect::None;
+                }
+                KeyCode::Char('q') if no_ctrl_alt => {
+                    state.overlay_scroll = 0;
+                    return LoopEffect::None;
                 }
                 _ => {}
             }
         }
         Overlay::TrustWorkspace => {
             let max_scroll = state.overlay_max_scroll.get();
-            if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            if no_ctrl_alt {
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => {
                         state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
@@ -918,19 +936,17 @@ fn handle_overlay_key(
                     KeyCode::Char('y') | KeyCode::Char('Y') => {
                         state.overlay_scroll = 0;
                         let action = state.approve_workspace_trust(true);
-                        let _ = dispatch_action(state, action, tx);
-                        return;
+                        return dispatch_action(state, action, tx);
                     }
                     KeyCode::Char('o') | KeyCode::Char('O') => {
                         state.overlay_scroll = 0;
                         let action = state.approve_workspace_trust(false);
-                        let _ = dispatch_action(state, action, tx);
-                        return;
+                        return dispatch_action(state, action, tx);
                     }
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
                         state.overlay_scroll = 0;
                         state.decline_workspace_trust();
-                        return;
+                        return LoopEffect::None;
                     }
                     _ => {}
                 }
@@ -939,10 +955,16 @@ fn handle_overlay_key(
         Overlay::Shortcuts { scroll } => {
             let max_scroll = state.overlay_max_scroll.get();
             match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     *scroll = (*scroll).min(max_scroll).saturating_sub(1);
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Char('k') if no_ctrl_alt => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::Char('j') if no_ctrl_alt => {
                     *scroll = scroll.saturating_add(1).min(max_scroll);
                 }
                 KeyCode::PageUp => {
@@ -951,14 +973,17 @@ fn handle_overlay_key(
                 KeyCode::PageDown => {
                     *scroll = scroll.saturating_add(10).min(max_scroll);
                 }
-                KeyCode::Char('g') => {
+                KeyCode::Char('g') if no_ctrl_alt => {
                     *scroll = 0;
                 }
-                KeyCode::Char('G') => {
+                KeyCode::Char('G') if no_ctrl_alt => {
                     *scroll = max_scroll;
                 }
-                KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') | KeyCode::F(1) => {
-                    return;
+                KeyCode::Enter | KeyCode::F(1) => {
+                    return LoopEffect::None;
+                }
+                KeyCode::Char('q' | '?') if no_ctrl_alt => {
+                    return LoopEffect::None;
                 }
                 _ => {}
             }
@@ -1094,7 +1119,7 @@ fn handle_overlay_key(
                                             split_pane: false,
                                             return_to: Some(Box::new(overlay)),
                                         });
-                                        return;
+                                        return LoopEffect::None;
                                     }
                                     Ok(_) => {
                                         state.push_notice("Worktree patch file is empty.", true);
@@ -1188,7 +1213,7 @@ fn handle_overlay_key(
                             }
                         }
                         KeyCode::Char('q') if no_ctrl_alt => {
-                            return;
+                            return LoopEffect::None;
                         }
                         _ => {}
                     }
@@ -1234,19 +1259,25 @@ fn handle_overlay_key(
                         }
                     }
                     KeyCode::Char('q') if no_ctrl_alt => {
-                        return;
+                        return LoopEffect::None;
                     }
                     _ => {}
                 }
             }
         }
-        Overlay::Diff { scroll, split_pane, return_to, .. } => {
+        Overlay::Diff { title, lines, scroll, split_pane, return_to } => {
             let max_scroll = state.overlay_max_scroll.get();
             match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     *scroll = (*scroll).min(max_scroll).saturating_sub(1);
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Char('k') if no_ctrl_alt => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::Char('j') if no_ctrl_alt => {
                     *scroll = scroll.saturating_add(1).min(max_scroll);
                 }
                 KeyCode::PageUp => {
@@ -1255,20 +1286,28 @@ fn handle_overlay_key(
                 KeyCode::PageDown => {
                     *scroll = scroll.saturating_add(15).min(max_scroll);
                 }
-                KeyCode::Char('g') => {
+                KeyCode::Char('g') if no_ctrl_alt => {
                     *scroll = 0;
                 }
-                KeyCode::Char('G') => {
+                KeyCode::Char('G') if no_ctrl_alt => {
                     *scroll = max_scroll;
                 }
-                KeyCode::Char('s') => {
+                KeyCode::Char('s') if no_ctrl_alt => {
                     *split_pane = !*split_pane;
                 }
-                KeyCode::Char('q') => {
+                KeyCode::Char('c') if no_ctrl_alt => {
+                    let effect = LoopEffect::CopyText {
+                        label: title.clone(),
+                        text: lines.join("\n"),
+                    };
+                    state.overlay = Some(overlay);
+                    return effect;
+                }
+                KeyCode::Char('q') if no_ctrl_alt => {
                     if let Some(prev) = return_to.take() {
                         state.overlay = Some(*prev);
                     }
-                    return;
+                    return LoopEffect::None;
                 }
                 _ => {}
             }
@@ -1277,34 +1316,48 @@ fn handle_overlay_key(
             const STATUS_TABS: usize = 4;
             let max_scroll = state.overlay_max_scroll.get();
             match key.code {
-                KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                KeyCode::Tab | KeyCode::Right => {
                     *tab = (*tab + 1) % STATUS_TABS;
                     *scroll = 0;
                 }
-                KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                KeyCode::Char('l') if no_ctrl_alt => {
+                    *tab = (*tab + 1) % STATUS_TABS;
+                    *scroll = 0;
+                }
+                KeyCode::BackTab | KeyCode::Left => {
                     *tab = (*tab + STATUS_TABS - 1) % STATUS_TABS;
                     *scroll = 0;
                 }
-                KeyCode::Char('1') => {
+                KeyCode::Char('h') if no_ctrl_alt => {
+                    *tab = (*tab + STATUS_TABS - 1) % STATUS_TABS;
+                    *scroll = 0;
+                }
+                KeyCode::Char('1') if no_ctrl_alt => {
                     *tab = 0;
                     *scroll = 0;
                 }
-                KeyCode::Char('2') => {
+                KeyCode::Char('2') if no_ctrl_alt => {
                     *tab = 1;
                     *scroll = 0;
                 }
-                KeyCode::Char('3') => {
+                KeyCode::Char('3') if no_ctrl_alt => {
                     *tab = 2;
                     *scroll = 0;
                 }
-                KeyCode::Char('4') => {
+                KeyCode::Char('4') if no_ctrl_alt => {
                     *tab = 3;
                     *scroll = 0;
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     *scroll = (*scroll).min(max_scroll).saturating_sub(1);
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Char('k') if no_ctrl_alt => {
+                    *scroll = (*scroll).min(max_scroll).saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    *scroll = scroll.saturating_add(1).min(max_scroll);
+                }
+                KeyCode::Char('j') if no_ctrl_alt => {
                     *scroll = scroll.saturating_add(1).min(max_scroll);
                 }
                 KeyCode::PageUp => {
@@ -1313,22 +1366,38 @@ fn handle_overlay_key(
                 KeyCode::PageDown => {
                     *scroll = scroll.saturating_add(10).min(max_scroll);
                 }
-                KeyCode::Char('g') => {
+                KeyCode::Char('g') if no_ctrl_alt => {
                     *scroll = 0;
                 }
-                KeyCode::Char('G') => {
+                KeyCode::Char('G') if no_ctrl_alt => {
                     *scroll = max_scroll;
                 }
-                KeyCode::Char('q') | KeyCode::Enter => {
-                    return;
+                // Direct quick-jump actions from `/status` so users can change common settings in one keystroke.
+                KeyCode::Char('p') if no_ctrl_alt => {
+                    state.open_providers_overlay();
+                    return LoopEffect::None;
+                }
+                KeyCode::Char('m') if no_ctrl_alt => {
+                    let action = state.open_models_overlay();
+                    return dispatch_action(state, action, tx);
+                }
+                KeyCode::Char('t') if no_ctrl_alt => {
+                    state.open_themes_overlay();
+                    return LoopEffect::None;
+                }
+                KeyCode::Char('e') if no_ctrl_alt => {
+                    return LoopEffect::EditConfig;
+                }
+                KeyCode::Enter => {
+                    return LoopEffect::None;
+                }
+                KeyCode::Char('q') if no_ctrl_alt => {
+                    return LoopEffect::None;
                 }
                 _ => {}
             }
         }
         Overlay::Rewind { turns, selected } => {
-            let no_ctrl_alt = !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
             match key.code {
                 KeyCode::Up => {
                     *selected = selected.saturating_sub(1);
@@ -1350,23 +1419,23 @@ fn handle_overlay_key(
                     if let Some(turn) = turns.get(*selected).cloned() {
                         state.rewind_to_turn(turn.message_index, false, true);
                     }
-                    return;
+                    return LoopEffect::None;
                 }
                 KeyCode::Char('r') if no_ctrl_alt => {
                     if let Some(turn) = turns.get(*selected).cloned() {
                         state.rewind_to_turn(turn.message_index, true, true);
                         spawn_git_probe(&state.workspace_root, tx);
                     }
-                    return;
+                    return LoopEffect::None;
                 }
                 KeyCode::Char('f') if no_ctrl_alt => {
                     if let Some(turn) = turns.get(*selected).cloned() {
                         state.rewind_to_turn(turn.message_index, false, false);
                     }
-                    return;
+                    return LoopEffect::None;
                 }
                 KeyCode::Char('q') if no_ctrl_alt => {
-                    return;
+                    return LoopEffect::None;
                 }
                 _ => {}
             }
@@ -1378,7 +1447,7 @@ fn handle_overlay_key(
                     KeyCode::Char('n') => {
                         state.confirm_delete_session = None;
                         state.start_new_chat();
-                        return;
+                        return LoopEffect::None;
                     }
                     KeyCode::Char('d') => {
                         let chosen = filtered_sessions(items, filter)
@@ -1443,7 +1512,7 @@ fn handle_overlay_key(
                         if let Some(id) = chosen {
                             state.switch_to_session(&id);
                         }
-                        return;
+                        return LoopEffect::None;
                     }
                     KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
                         filter.push(ch);
@@ -1504,7 +1573,7 @@ fn handle_overlay_key(
                         if let Some(hit) = hits.get((*selected).min(hits.len().saturating_sub(1))) {
                             let id = hit.chat_id.clone();
                             state.switch_to_session(&id);
-                            return;
+                            return LoopEffect::None;
                         }
                     }
                     KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
@@ -1561,7 +1630,7 @@ fn handle_overlay_key(
                             state.composer.insert_str(chosen);
                             state.on_composer_edited();
                         }
-                        return;
+                        return LoopEffect::None;
                     }
                     KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
                         query.push(ch);
@@ -1575,11 +1644,11 @@ fn handle_overlay_key(
             match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
                 Some(AltShortcut::Provider) => {
                     state.open_providers_overlay();
-                    return;
+                    return LoopEffect::None;
                 }
                 Some(AltShortcut::Model) => {
                     state.overlay = None;
-                    return;
+                    return LoopEffect::None;
                 }
                 _ => {}
             }
@@ -1628,7 +1697,7 @@ fn handle_overlay_key(
                         if let Some(model) = chosen {
                             state.select_model(model);
                         }
-                        return;
+                        return LoopEffect::None;
                     }
                     KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
                         filter.push(ch);
@@ -1642,12 +1711,11 @@ fn handle_overlay_key(
             match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
                 Some(AltShortcut::Model) => {
                     let action = state.open_models_overlay();
-                    let _ = dispatch_action(state, action, tx);
-                    return;
+                    return dispatch_action(state, action, tx);
                 }
                 Some(AltShortcut::Provider) => {
                     state.overlay = None;
-                    return;
+                    return LoopEffect::None;
                 }
                 _ => {}
             }
@@ -1678,7 +1746,7 @@ fn handle_overlay_key(
                                     "Auto-detect local servers cannot be pinned directly — pick a specific server preset or connect first and run `/config project`.",
                                     true,
                                 );
-                                return;
+                                return LoopEffect::None;
                             }
                             if state.pending_trust.is_some()
                                 || state.workspace_trust.is_untrusted()
@@ -1687,7 +1755,7 @@ fn handle_overlay_key(
                                     "Workspace has untrusted settings in `.entropy/config.toml`; run `/trust` to review and approve before pinning project config.",
                                     true,
                                 );
-                                return;
+                                return LoopEffect::None;
                             }
                             let spec =
                                 ConnectionSpec::from_provider_target(&state.config, &opt.kind);
@@ -1697,9 +1765,9 @@ fn handle_overlay_key(
                                 format!("Switching to {} and pinning project config…", opt.label),
                                 false,
                             );
-                            let _ = dispatch_action(state, CommandAction::Connect(spec), tx);
+                            return dispatch_action(state, CommandAction::Connect(spec), tx);
                         }
-                        return;
+                        return LoopEffect::None;
                     }
                     _ => {}
                 }
@@ -1727,9 +1795,9 @@ fn handle_overlay_key(
                             state.connection.connecting = true;
                             state.pin_after_connect = false;
                             state.push_notice(format!("Switching to {}…", opt.label), false);
-                            let _ = dispatch_action(state, CommandAction::Connect(spec), tx);
+                            return dispatch_action(state, CommandAction::Connect(spec), tx);
                         }
-                        return;
+                        return LoopEffect::None;
                     }
                     KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
                         filter.push(ch);
@@ -1740,10 +1808,18 @@ fn handle_overlay_key(
             }
         }
         Overlay::Skills { items, selected } => match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up => {
                 *selected = selected.saturating_sub(1);
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Char('k') if no_ctrl_alt => {
+                *selected = selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if !items.is_empty() {
+                    *selected = (*selected + 1).min(items.len() - 1);
+                }
+            }
+            KeyCode::Char('j') if no_ctrl_alt => {
                 if !items.is_empty() {
                     *selected = (*selected + 1).min(items.len() - 1);
                 }
@@ -1754,10 +1830,10 @@ fn handle_overlay_key(
                     state.composer.insert_str(&format!("/{} ", skill.name));
                     state.on_composer_edited();
                 }
-                return;
+                return LoopEffect::None;
             }
-            KeyCode::Char('q') if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                return;
+            KeyCode::Char('q') if no_ctrl_alt => {
+                return LoopEffect::None;
             }
             _ => {}
         },
@@ -1767,9 +1843,6 @@ fn handle_overlay_key(
         } => {
             let presets = crate::ui::THEME_PRESETS;
             let total = presets.len();
-            let no_ctrl_alt = !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
             let mut moved = false;
             if is_ctrl_shortcut(key.modifiers) {
                 match key.code {
@@ -1813,11 +1886,11 @@ fn handle_overlay_key(
                                 Err(err) => state.push_notice(err, true),
                             }
                         }
-                        return;
+                        return LoopEffect::None;
                     }
                     KeyCode::Char('q') if no_ctrl_alt => {
                         let _ = crate::ui::set_theme_by_name(original_theme);
-                        return;
+                        return LoopEffect::None;
                     }
                     _ => {}
                 }
@@ -1829,6 +1902,7 @@ fn handle_overlay_key(
     }
 
     state.overlay = Some(overlay);
+    LoopEffect::None
 }
 
 /// Routes mouse-wheel scrolling to the active modal overlay instead of the background transcript.

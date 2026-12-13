@@ -1585,3 +1585,118 @@ fn welcome_crest_fractional_context_gauge_live_flair_and_steer_order() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn status_view_shows_change_hints_quick_hotkeys_and_fixes_italic_and_css_comments() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::style::Modifier;
+    use tokio::sync::mpsc;
+
+    // 1. `_snake_case` identifiers never leak italics across the rest of the line.
+    let rows = super::transcript::render_markdown_rows("check _my_var and keep plain text", 80);
+    let rendered: String = rows[0].iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(rendered, "check _my_var and keep plain text");
+    assert!(
+        rows[0].iter().all(|s| !s.style.add_modifier.contains(Modifier::ITALIC)),
+        "snake_case identifier must not trigger italics: {:?}",
+        rows[0]
+    );
+    let ok_italic = super::transcript::render_markdown_rows("real _italic_ text", 80);
+    let italic_span = ok_italic[0].iter().find(|s| s.content.contains("italic")).unwrap();
+    assert!(italic_span.style.add_modifier.contains(Modifier::ITALIC));
+
+    // 2. Multi-line CSS `/* ... */` block comments preserve comment state across lines.
+    let mut in_blk = false;
+    let css1 = crate::highlight::highlight_line_stateful(
+        crate::highlight::Lang::HtmlCss,
+        "/* start css comment",
+        &mut in_blk,
+    );
+    assert!(in_blk);
+    assert!(css1[0].style.add_modifier.contains(Modifier::ITALIC));
+    let css2 = crate::highlight::highlight_line_stateful(
+        crate::highlight::Lang::HtmlCss,
+        "end comment */ color: #fff;",
+        &mut in_blk,
+    );
+    assert!(!in_blk);
+    assert!(css2[0].style.add_modifier.contains(Modifier::ITALIC));
+    assert!(css2.iter().any(|s| s.content.contains("color")));
+
+    // 3. Status overlay renders "how to change" hints on every tab and supports p/m/t/e hotkeys.
+    let root = std::env::temp_dir().join(format!("entropy-tui-status-hints-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store = ChatStore::at(root.join("chats"));
+    let chat = Chat::new("p_status");
+    let conn = Connection::pending(&crate::connect::ConnectionSpec {
+        model: Some("qwen3-coder".into()),
+        context_window: Some(65_536),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        chat,
+    );
+    // Enable auto-LSP so Tab 4 shows "active (auto-detect)" instead of "active (0 configured)".
+    let _ = state.handle_slash_command("/check lsp");
+
+    let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+    let tab_expectations = [
+        (0usize, &["/provider", "/model", "/think", "/theme", "/config edit"][..]),
+        (1, &["/compact", "[compaction]", "--context"][..]),
+        (2, &["/approvals", "/sandbox", "sandbox_writable_paths", "[permissions]"][..]),
+        (3, &["/web-search", "--web-fetch", "active (auto-detect)", "/check", "[[tools]]"][..]),
+    ];
+    for (tab, expected) in tab_expectations {
+        state.overlay = Some(Overlay::Status { tab, scroll: 0 });
+        term.draw(|f| draw(f, &state)).unwrap();
+        let screen = render_buf_text(term.backend().buffer());
+        for needle in expected {
+            assert!(
+                screen.contains(needle),
+                "Status tab {tab} missing change hint `{needle}`:\n{screen}"
+            );
+        }
+    }
+
+    // Quick-jump hotkeys inside Status: `t` -> Themes (with Live Sample preview), `p` -> Providers, `e` -> EditConfig.
+    let (tx, _rx) = mpsc::unbounded_channel();
+    state.overlay = Some(Overlay::Status { tab: 0, scroll: 0 });
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Themes { .. })));
+    term.draw(|f| draw(f, &state)).unwrap();
+    let theme_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        theme_screen.contains("Live Sample")
+            && theme_screen.contains("Nord Frost")
+            && theme_screen.contains("Rosé Pine"),
+        "theme picker missing live sample or new presets:\n{theme_screen}"
+    );
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+
+    state.overlay = Some(Overlay::Status { tab: 0, scroll: 0 });
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Providers { .. })));
+
+    state.overlay = Some(Overlay::Status { tab: 0, scroll: 0 });
+    let eff = crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+    assert!(matches!(eff, crate::input::LoopEffect::EditConfig));
+    assert!(state.overlay.is_none());
+
+    // Modified Ctrl/Alt chords inside Status must not trigger single-letter shortcuts.
+    state.overlay = Some(Overlay::Status { tab: 0, scroll: 0 });
+    crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Status { tab: 0, .. })));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

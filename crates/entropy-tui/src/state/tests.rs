@@ -1843,3 +1843,58 @@ fn auto_detected_connection_stays_active_in_provider_list_and_unpinned_on_config
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn mutate_global_config_refuses_corrupt_toml_and_reload_applies_settings() {
+    let mut state = test_state();
+    let cfg_path = state.workspace_root.join("edited-global.toml");
+
+    // 1. `mutate_global_config_file` must refuse to overwrite an existing malformed config.toml.
+    let broken = "provider = \"openai\"\nthis is not valid toml ===\n";
+    std::fs::write(&cfg_path, broken).unwrap();
+    let err = super::mutate_global_config_file(&cfg_path, |cfg| {
+        cfg.theme = Some("nord".into());
+    })
+    .unwrap_err();
+    assert!(err.contains("couldn't be parsed"), "{err}");
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), broken);
+
+    // 2. Valid global config mutates cleanly and hot-reloads into `AppState` while honoring CLI overrides.
+    std::fs::write(
+        &cfg_path,
+        "approvals = \"never\"\n\
+         show_thinking = true\n\
+         expand_tools = true\n\
+         persistent_shell = true\n\
+         stream_idle_timeout_secs = 240\n\
+         cache_warming = \"idle\"\n\
+         post_edit_check = \"lsp\"\n\
+         [compaction]\n\
+         buffer = \"15%\"\n\
+         background = false\n",
+    )
+    .unwrap();
+    super::mutate_global_config_file(&cfg_path, |cfg| {
+        cfg.theme = Some("rose-pine".into());
+    })
+    .unwrap();
+    state.cli_overrides.approvals = Some(ApprovalPolicy::Everything);
+    state.approvals = ApprovalPolicy::Everything;
+
+    let msg = state.reload_global_config_from(&cfg_path, None).unwrap();
+    assert!(msg.contains("Reloaded"), "{msg}");
+    // CLI `--approvals everything` override is preserved over `approvals = "never"` in file.
+    assert_eq!(state.approvals, ApprovalPolicy::Everything);
+    assert!(state.show_thinking);
+    assert!(state.expand_tools);
+    assert!(state.persistent_shell);
+    assert_eq!(state.connection.stream_idle_timeout_secs, Some(240));
+    assert_eq!(state.connection.cache_warming, entropy::CacheWarmingMode::Idle);
+    assert_eq!(state.post_edit_check.as_deref(), Some("lsp"));
+    assert!(state.lsp_manager.is_some());
+    assert_eq!(state.config.compaction.buffer.as_deref(), Some("15%"));
+    assert_eq!(state.config.compaction.background, Some(false));
+    assert_eq!(state.config.theme.as_deref(), Some("rose-pine"));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

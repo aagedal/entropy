@@ -356,42 +356,36 @@ impl PendingApproval {
     }
 }
 
-/// Computes a bounded unified-diff preview for pending `edit` or `write` tool approvals.
-pub fn compute_approval_diff_preview(
-    workspace_root: &std::path::Path,
+/// Safely computes a bounded unified diff for a pending `edit` or `write` tool call, failing
+/// closed if the target path escapes the canonical workspace root or exceeds 2 MiB.
+fn compute_edit_or_write_diff(
+    workspace_root: &Path,
     name: &str,
     arguments: &str,
-) -> Vec<String> {
-    const MAX_PREVIEW_LINES: usize = 12;
+    context_lines: usize,
+    fallback_context_lines: usize,
+    max_diff_lines: usize,
+) -> Option<(String, String)> {
     const MAX_PREVIEW_FILE_BYTES: u64 = 2 * 1024 * 1024;
     if name != "edit" && name != "write" {
-        return Vec::new();
+        return None;
     }
-    let Ok(val) = serde_json::from_str::<Value>(arguments) else {
-        return Vec::new();
-    };
-    let Some(rel_path) = val["path"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Vec::new();
-    };
-    let candidate = std::path::Path::new(rel_path);
+    let val = serde_json::from_str::<Value>(arguments).ok()?;
+    let rel_path = val["path"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    let candidate = Path::new(rel_path);
     let full = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
         workspace_root.join(candidate)
     };
-    // Fail closed: only inspect files provably inside the canonical workspace root.
-    let Ok(ws_canon) = std::fs::canonicalize(workspace_root) else {
-        return Vec::new();
-    };
+    let ws_canon = std::fs::canonicalize(workspace_root).ok()?;
     let existing = if let Ok(target_canon) = std::fs::canonicalize(&full) {
         if !target_canon.starts_with(&ws_canon) {
-            return Vec::new();
+            return None;
         }
-        let Ok(meta) = std::fs::metadata(&target_canon) else {
-            return Vec::new();
-        };
+        let meta = std::fs::metadata(&target_canon).ok()?;
         if !meta.is_file() || meta.len() > MAX_PREVIEW_FILE_BYTES {
-            return Vec::new();
+            return None;
         }
         std::fs::read_to_string(&target_canon).unwrap_or_default()
     } else {
@@ -404,66 +398,77 @@ pub fn compute_approval_diff_preview(
                 .next_back()
                 .is_some_and(|c| matches!(c, std::path::Component::ParentDir))
             {
-                return Vec::new();
+                return None;
             }
             if !ancestor.pop() {
-                return Vec::new();
+                return None;
             }
         }
         if !std::fs::canonicalize(&ancestor).is_ok_and(|c| c.starts_with(&ws_canon)) {
-            return Vec::new();
+            return None;
         }
         String::new()
     };
+
     let diff = if name == "write" {
-        let Some(new_content) = val["content"].as_str() else {
-            return Vec::new();
-        };
+        let new_content = val["content"].as_str()?;
         let append = val.get("append").and_then(Value::as_bool).unwrap_or(false);
         let target_content = if append {
             format!("{existing}{new_content}")
         } else {
             new_content.to_string()
         };
-        entropy::unified_diff(rel_path, &existing, &target_content, 2, 40)
+        entropy::unified_diff(rel_path, &existing, &target_content, context_lines, max_diff_lines)
     } else if let Some(edits_arr) = val.get("edits").and_then(Value::as_array) {
         let specs: Vec<entropy::EditSpec> = edits_arr
             .iter()
             .filter_map(|item| {
-                let old_string = item["old_string"].as_str()?.to_string();
-                let new_string = item["new_string"].as_str()?.to_string();
-                let replace_all = item["replace_all"].as_bool().unwrap_or(false);
                 Some(entropy::EditSpec {
-                    old_string,
-                    new_string,
-                    replace_all,
+                    old_string: item["old_string"].as_str()?.to_string(),
+                    new_string: item["new_string"].as_str()?.to_string(),
+                    replace_all: item["replace_all"].as_bool().unwrap_or(false),
                 })
             })
             .collect();
         if specs.is_empty() {
-            return Vec::new();
+            return None;
         }
         match entropy::apply_multi_edit(rel_path, &existing, &specs) {
             Ok(outcome) => outcome.diff,
-            Err(_) => {
-                // Fallback preview using raw old/new snippet from first hunk.
-                entropy::unified_diff(rel_path, &specs[0].old_string, &specs[0].new_string, 1, 40)
-            }
+            Err(_) => entropy::unified_diff(
+                rel_path,
+                &specs[0].old_string,
+                &specs[0].new_string,
+                fallback_context_lines,
+                max_diff_lines,
+            ),
         }
     } else {
-        let Some(old) = val["old_string"].as_str() else {
-            return Vec::new();
-        };
-        let Some(new) = val["new_string"].as_str() else {
-            return Vec::new();
-        };
+        let old = val["old_string"].as_str()?;
+        let new = val["new_string"].as_str()?;
         let replace_all = val["replace_all"].as_bool().unwrap_or(false);
         match entropy::apply_edit(rel_path, &existing, old, new, replace_all) {
             Ok(outcome) => outcome.diff,
-            Err(_) => entropy::unified_diff(rel_path, old, new, 1, 40),
+            Err(_) => {
+                entropy::unified_diff(rel_path, old, new, fallback_context_lines, max_diff_lines)
+            }
         }
     };
 
+    Some((rel_path.to_string(), diff))
+}
+
+/// Computes a bounded unified-diff preview for pending `edit` or `write` tool approvals.
+pub fn compute_approval_diff_preview(
+    workspace_root: &std::path::Path,
+    name: &str,
+    arguments: &str,
+) -> Vec<String> {
+    const MAX_PREVIEW_LINES: usize = 12;
+    let Some((_, diff)) = compute_edit_or_write_diff(workspace_root, name, arguments, 2, 1, 40)
+    else {
+        return Vec::new();
+    };
     let mut lines: Vec<String> = diff
         .lines()
         .filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ "))
@@ -484,7 +489,6 @@ pub fn compute_approval_full_preview(
     arguments: &str,
 ) -> (String, Vec<String>) {
     const MAX_FULL_DIFF_LINES: usize = 800;
-    const MAX_PREVIEW_FILE_BYTES: u64 = 2 * 1024 * 1024;
     if name == "bash" {
         let cmd = entropy::extract_bash_command(arguments);
         let mut lines = Vec::new();
@@ -509,103 +513,14 @@ pub fn compute_approval_full_preview(
         }
         return ("Approval preview: bash".into(), lines);
     }
-    if (name == "edit" || name == "write")
-        && let Ok(val) = serde_json::from_str::<Value>(arguments)
-        && let Some(rel_path) = val["path"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    if let Some((rel_path, diff)) =
+        compute_edit_or_write_diff(workspace_root, name, arguments, 3, 3, MAX_FULL_DIFF_LINES)
+        && !diff.trim().is_empty()
     {
-        let candidate = std::path::Path::new(rel_path);
-        let full = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            workspace_root.join(candidate)
-        };
-        if let Ok(ws_canon) = std::fs::canonicalize(workspace_root) {
-            let existing = if let Ok(target_canon) = std::fs::canonicalize(&full) {
-                if target_canon.starts_with(&ws_canon)
-                    && std::fs::metadata(&target_canon)
-                        .is_ok_and(|m| m.is_file() && m.len() <= MAX_PREVIEW_FILE_BYTES)
-                {
-                    Some(std::fs::read_to_string(&target_canon).unwrap_or_default())
-                } else {
-                    None
-                }
-            } else {
-                let mut ancestor = full.clone();
-                let mut ok = true;
-                while !ancestor.exists() {
-                    if ancestor
-                        .components()
-                        .next_back()
-                        .is_some_and(|c| matches!(c, std::path::Component::ParentDir))
-                        || !ancestor.pop()
-                    {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok && std::fs::canonicalize(&ancestor).is_ok_and(|c| c.starts_with(&ws_canon)) {
-                    Some(String::new())
-                } else {
-                    None
-                }
-            };
-            if let Some(existing) = existing {
-                let diff = if name == "write" {
-                    val["content"].as_str().map(|new_content| {
-                        let append = val.get("append").and_then(Value::as_bool).unwrap_or(false);
-                        let target_content = if append {
-                            format!("{existing}{new_content}")
-                        } else {
-                            new_content.to_string()
-                        };
-                        entropy::unified_diff(rel_path, &existing, &target_content, 3, MAX_FULL_DIFF_LINES)
-                    })
-                } else if let Some(edits_arr) = val.get("edits").and_then(Value::as_array) {
-                    let specs: Vec<entropy::EditSpec> = edits_arr
-                        .iter()
-                        .filter_map(|item| {
-                            Some(entropy::EditSpec {
-                                old_string: item["old_string"].as_str()?.to_string(),
-                                new_string: item["new_string"].as_str()?.to_string(),
-                                replace_all: item["replace_all"].as_bool().unwrap_or(false),
-                            })
-                        })
-                        .collect();
-                    if specs.is_empty() {
-                        None
-                    } else {
-                        Some(match entropy::apply_multi_edit(rel_path, &existing, &specs) {
-                            Ok(outcome) => outcome.diff,
-                            Err(_) => entropy::unified_diff(
-                                rel_path,
-                                &specs[0].old_string,
-                                &specs[0].new_string,
-                                3,
-                                MAX_FULL_DIFF_LINES,
-                            ),
-                        })
-                    }
-                } else if let (Some(old), Some(new)) =
-                    (val["old_string"].as_str(), val["new_string"].as_str())
-                {
-                    let replace_all = val["replace_all"].as_bool().unwrap_or(false);
-                    Some(match entropy::apply_edit(rel_path, &existing, old, new, replace_all) {
-                        Ok(outcome) => outcome.diff,
-                        Err(_) => entropy::unified_diff(rel_path, old, new, 3, MAX_FULL_DIFF_LINES),
-                    })
-                } else {
-                    None
-                };
-                if let Some(diff) = diff
-                    && !diff.trim().is_empty()
-                {
-                    return (
-                        format!("Approval diff: {name} {rel_path}"),
-                        diff.lines().map(str::to_string).collect(),
-                    );
-                }
-            }
-        }
+        return (
+            format!("Approval diff: {name} {rel_path}"),
+            diff.lines().map(str::to_string).collect(),
+        );
     }
     let formatted = serde_json::from_str::<Value>(arguments)
         .ok()
@@ -2418,7 +2333,7 @@ impl AppState {
         });
     }
 
-    /// Applies and persists the chosen theme preset, showing a compact toast.
+    /// Applies and persists the chosen theme preset, refusing to overwrite a malformed config.toml.
     pub fn commit_theme_selection(&mut self, name: &str) -> Result<&'static str, String> {
         let applied = crate::ui::set_theme_by_name(name)?;
         let persisted_val = if name.trim().eq_ignore_ascii_case("auto") {
@@ -2429,10 +2344,14 @@ impl AppState {
         self.config.theme = persisted_val.clone();
         if !cfg!(test)
             && let Some(path) = EntropyConfig::global_path()
+            && let Err(err) = mutate_global_config_file(&path, |global| {
+                global.theme = persisted_val;
+            })
         {
-            let mut global = EntropyConfig::load_file(&path).unwrap_or_default();
-            global.theme = persisted_val;
-            let _ = global.save_file(&path);
+            self.push_notice(
+                format!("Theme applied for this session, but couldn't persist to {}: {err}", path.display()),
+                true,
+            );
         }
         Ok(applied)
     }
@@ -2571,6 +2490,21 @@ fn extract_subagent_steps_from_chat(child: &Chat) -> (String, Vec<SubagentStep>,
     (prompt, steps, result)
 }
 
+
+/// Safely loads an existing `config.toml` (refusing to clobber malformed TOML), applies `mutate`,
+/// and saves it atomically back to `path`.
+pub(crate) fn mutate_global_config_file(
+    path: &Path,
+    mutate: impl FnOnce(&mut EntropyConfig),
+) -> Result<(), String> {
+    let mut cfg = if path.exists() {
+        EntropyConfig::load_file(path).map_err(|e| format!("existing config couldn't be parsed ({e:#})"))?
+    } else {
+        EntropyConfig::default()
+    };
+    mutate(&mut cfg);
+    cfg.save_file(path).map_err(|e| format!("{e:#}"))
+}
 
 pub fn approval_label(policy: ApprovalPolicy) -> &'static str {
     match policy {

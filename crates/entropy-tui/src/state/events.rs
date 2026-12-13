@@ -131,6 +131,7 @@ impl AppState {
                         self.streaming_content.clear();
                         self.streaming_reasoning.clear();
                         self.pending_approval = None;
+                        self.approval_feedback = None;
                     }
                     if let Some(err) = error {
                         self.push_notice(err, true);
@@ -825,27 +826,28 @@ impl AppState {
         {
             self.config.permissions.allow_commands.push(target.clone());
         }
-        let persist_note = match entropy::EntropyConfig::global_path() {
-            Some(path) => {
-                let mut to_save = if path.exists() {
-                    entropy::EntropyConfig::load_file(&path).unwrap_or_default()
-                } else {
-                    entropy::EntropyConfig::default()
-                };
-                if !to_save
-                    .permissions
-                    .allow_commands
-                    .iter()
-                    .any(|p| p == &target)
-                {
-                    to_save.permissions.allow_commands.push(target.clone());
+        let persist_note = if cfg!(test) {
+            "active for session".into()
+        } else {
+            match entropy::EntropyConfig::global_path() {
+                Some(path) => {
+                    let target_for_save = target.clone();
+                    match super::mutate_global_config_file(&path, |to_save| {
+                        if !to_save
+                            .permissions
+                            .allow_commands
+                            .iter()
+                            .any(|p| p == &target_for_save)
+                        {
+                            to_save.permissions.allow_commands.push(target_for_save);
+                        }
+                    }) {
+                        Ok(()) => format!("saved to {}", path.display()),
+                        Err(e) => format!("active for session, but couldn't save config: {e}"),
+                    }
                 }
-                match to_save.save_file(&path) {
-                    Ok(()) => format!("saved to {}", path.display()),
-                    Err(e) => format!("active for session, but couldn't save config: {e:#}"),
-                }
+                None => "active for session (couldn't resolve config path)".into(),
             }
-            None => "active for session (couldn't resolve config path)".into(),
         };
         if self.sessions.answer_checked_with_overrides(
             &pending.chat,

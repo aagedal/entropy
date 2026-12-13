@@ -143,15 +143,7 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     let approval_height = match &state.pending_approval {
         Some(p) => {
             let inner_w = area.width.saturating_sub(2).max(20) as usize;
-            // Action bar is ~95 cols when prefix-allow is shown, ~52 cols otherwise; size
-            // dynamically so `[n] Deny [f] Feedback` never clips on narrow 70-80 col splits.
-            let action_rows = if state.approval_feedback.is_some() {
-                2usize
-            } else if p.suggested_prefix().is_some() {
-                96usize.div_ceil(inner_w).max(1)
-            } else {
-                54usize.div_ceil(inner_w).max(1)
-            };
+            let action_rows = approval_action_rows(p, state.approval_feedback.is_some(), inner_w);
             let base = (4 + action_rows) as u16;
             let wanted = if !p.diff_preview.is_empty() {
                 let max_diff = area.height.saturating_sub(12).min(10) as usize;
@@ -747,7 +739,7 @@ fn draw_header(frame: &mut Frame, area: Rect, state: &AppState) {
 
 /// Renders a high-resolution fractional block gauge (`▏▎▍▌▋▊▉█` on `░`) giving 8× the visual
 /// granularity of whole-cell meters in the exact same column budget.
-fn context_meter_bar(pct: u64, slots: usize) -> String {
+pub(super) fn context_meter_bar(pct: u64, slots: usize) -> String {
     const PARTIALS: [char; 8] = ['░', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
     let clamped = pct.min(100) as usize;
     let total_eighths = if clamped == 0 {
@@ -770,6 +762,17 @@ fn context_meter_bar(pct: u64, slots: usize) -> String {
     s
 }
 
+
+fn approval_action_rows(pending: &PendingApproval, has_feedback: bool, inner_w: usize) -> usize {
+    if has_feedback {
+        2
+    } else if pending.suggested_prefix().is_some() {
+        let est_cols: usize = if pending.name == "bash" { 96 } else { 84 };
+        est_cols.div_ceil(inner_w.max(20)).max(1)
+    } else {
+        54usize.div_ceil(inner_w.max(20)).max(1)
+    }
+}
 
 fn draw_approval_bar(
     frame: &mut Frame,
@@ -843,13 +846,7 @@ fn draw_approval_bar(
 
     // Show colored unified-diff preview lines before approving `edit` / `write` calls.
     let inner_w_for_actions = area.width.saturating_sub(2).max(20) as usize;
-    let action_rows = if feedback_draft.is_some() {
-        2usize
-    } else if pending.suggested_prefix().is_some() {
-        96usize.div_ceil(inner_w_for_actions).max(1)
-    } else {
-        54usize.div_ceil(inner_w_for_actions).max(1)
-    };
+    let action_rows = approval_action_rows(pending, feedback_draft.is_some(), inner_w_for_actions);
     let diff_budget = (area.height.saturating_sub(2) as usize).saturating_sub(1 + action_rows);
     if diff_budget > 0 && !pending.diff_preview.is_empty() {
         let max_cols = inner_w.saturating_sub(2).max(12);
@@ -1130,7 +1127,13 @@ fn draw_slash_popup(
         .enumerate()
         .map(|(offset, item)| {
             let is_sel = window_start + offset == sel;
+            let sel_uses_reverse = is_sel && c_user_bg() == Color::Reset;
             let row_bg = if is_sel { c_user_bg() } else { c_surface_bg() };
+            let row_mod = if sel_uses_reverse {
+                Modifier::REVERSED
+            } else {
+                Modifier::empty()
+            };
             let prefix = if is_sel { "▸ " } else { "  " };
 
             let clean_label = format::sanitize_terminal_text(&item.label);
@@ -1139,14 +1142,15 @@ fn draw_slash_popup(
                     prefix,
                     Style::default()
                         .fg(if is_sel { c_accent() } else { c_muted() })
-                        .bg(row_bg),
+                        .bg(row_bg)
+                        .add_modifier(row_mod),
                 ),
                 Span::styled(
                     clean_label.clone(),
                     Style::default()
                         .fg(if is_sel { c_user_fg() } else { c_accent() })
                         .bg(row_bg)
-                        .add_modifier(Modifier::BOLD),
+                        .add_modifier(Modifier::BOLD | row_mod),
                 ),
             ];
             let mut used = prefix.width() + clean_label.width();
@@ -1154,12 +1158,18 @@ fn draw_slash_popup(
             if !item.arg_hint.is_empty() {
                 let hint = format!(" {}", item.arg_hint);
                 used += hint.width();
-                spans.push(Span::styled(hint, Style::default().fg(c_muted()).bg(row_bg)));
+                spans.push(Span::styled(
+                    hint,
+                    Style::default().fg(c_muted()).bg(row_bg).add_modifier(row_mod),
+                ));
             }
 
             let col_target = 24usize.min(inner_w / 2);
             let gap = col_target.saturating_sub(used).max(2);
-            spans.push(Span::styled(" ".repeat(gap), Style::default().bg(row_bg)));
+            spans.push(Span::styled(
+                " ".repeat(gap),
+                Style::default().bg(row_bg).add_modifier(row_mod),
+            ));
             used += gap;
 
             let badge_text = item.badge.as_ref().map(|b| format!(" [{b}]"));
@@ -1172,7 +1182,8 @@ fn draw_slash_popup(
                     desc,
                     Style::default()
                         .fg(if is_sel { c_user_fg() } else { c_muted() })
-                        .bg(row_bg),
+                        .bg(row_bg)
+                        .add_modifier(row_mod),
                 ));
             }
             if let Some(badge) = badge_text
@@ -1181,13 +1192,13 @@ fn draw_slash_popup(
                 used += badge_w;
                 spans.push(Span::styled(
                     badge,
-                    Style::default().fg(c_accent_alt()).bg(row_bg),
+                    Style::default().fg(c_accent_alt()).bg(row_bg).add_modifier(row_mod),
                 ));
             }
             if used < inner_w {
                 spans.push(Span::styled(
                     " ".repeat(inner_w - used),
-                    Style::default().bg(row_bg),
+                    Style::default().bg(row_bg).add_modifier(row_mod),
                 ));
             }
             ListItem::new(Line::from(spans))
@@ -1275,7 +1286,13 @@ fn draw_at_popup(
         .enumerate()
         .map(|(offset, path)| {
             let is_sel = window_start + offset == sel;
+            let sel_uses_reverse = is_sel && c_user_bg() == Color::Reset;
             let row_bg = if is_sel { c_user_bg() } else { c_surface_bg() };
+            let row_mod = if sel_uses_reverse {
+                Modifier::REVERSED
+            } else {
+                Modifier::empty()
+            };
             let prefix = if is_sel { "▸ @" } else { "  @" };
             let shown = truncate_display(path, inner_w.saturating_sub(prefix.width() + 1));
             let used = prefix.width() + shown.width();
@@ -1284,17 +1301,22 @@ fn draw_at_popup(
                     prefix,
                     Style::default()
                         .fg(if is_sel { c_accent() } else { c_muted() })
-                        .bg(row_bg),
+                        .bg(row_bg)
+                        .add_modifier(row_mod),
                 ),
                 Span::styled(
                     shown,
                     Style::default()
                         .fg(if is_sel { c_user_fg() } else { c_surface_fg() })
-                        .bg(row_bg),
+                        .bg(row_bg)
+                        .add_modifier(row_mod),
                 ),
             ];
             if used < inner_w {
-                spans.push(Span::styled(" ".repeat(inner_w - used), Style::default().bg(row_bg)));
+                spans.push(Span::styled(
+                    " ".repeat(inner_w - used),
+                    Style::default().bg(row_bg).add_modifier(row_mod),
+                ));
             }
             ListItem::new(Line::from(spans))
         })
@@ -1389,6 +1411,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState) {
     let tok_rate = |last: &entropy::TurnMetrics| -> Option<String> {
         if last.completion_tokens > 0 && last.llm_ms >= 200 {
             let tps = (last.completion_tokens as f64) / (last.llm_ms as f64 / 1000.0);
+            if tps >= 45.0 {
+                return Some(format!("⚡{tps:.0} tok/s"));
+            }
             if tps >= 0.5 {
                 return Some(format!("{tps:.0} tok/s"));
             }
