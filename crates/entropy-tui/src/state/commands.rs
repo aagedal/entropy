@@ -169,20 +169,39 @@ impl AppState {
         }
 
         let prev_sandbox_paths = self.config.sandbox_writable_paths.clone();
+        let had_config_approvals = self.config.approval_policy().is_some();
+        let had_config_sandbox = self.config.sandbox_mode().is_some();
         let next_approvals = self
             .cli_overrides
             .approvals
             .or_else(|| merged.approval_policy())
-            .unwrap_or(self.approvals);
+            .unwrap_or(if had_config_approvals {
+                ApprovalPolicy::Commands
+            } else {
+                self.approvals
+            });
         let next_sandbox = self
             .cli_overrides
             .sandbox
             .or_else(|| merged.sandbox_mode())
-            .unwrap_or(self.sandbox);
-        let sandbox_applied = if next_sandbox.is_enabled()
-            && SandboxedShellRunner::check_available_for_mode(next_sandbox).is_err()
-        {
-            self.sandbox
+            .unwrap_or(if had_config_sandbox {
+                SandboxMode::Off
+            } else {
+                self.sandbox
+            });
+        let mut sandbox_warning: Option<String> = None;
+        let sandbox_applied = if next_sandbox.is_enabled() {
+            match SandboxedShellRunner::check_available_for_mode(next_sandbox) {
+                Ok(()) => next_sandbox,
+                Err(err) => {
+                    sandbox_warning = Some(format!(
+                        "Warning: requested sandbox `{}` is unavailable ({err}); keeping `{}`.",
+                        next_sandbox.config_value(),
+                        self.sandbox.config_value()
+                    ));
+                    self.sandbox
+                }
+            }
         } else {
             next_sandbox
         };
@@ -237,6 +256,9 @@ impl AppState {
         self.connection.request_overrides = resolved.request_overrides;
 
         self.approvals = next_approvals;
+        if next_approvals != ApprovalPolicy::Never {
+            self.sessions.set_auto_allow_session(false);
+        }
         let sandbox_changed = self.sandbox != sandbox_applied
             || prev_sandbox_paths != merged.sandbox_writable_paths;
         self.sandbox = sandbox_applied;
@@ -245,14 +267,41 @@ impl AppState {
             self.persistent_runner = None;
         }
         self.config = merged;
-        if let Some(pending) = self.pending_trust.as_mut() {
-            pending.global_config = loaded.global;
+        let was_trusted = self.is_workspace_trusted();
+        self.pending_trust = match (&loaded.trust, loaded.project) {
+            (
+                WorkspaceTrustStatus::Untrusted {
+                    config_path,
+                    config_sha256,
+                    sensitive_items,
+                    changed_since_trusted,
+                },
+                Some(project_config),
+            ) => Some(Box::new(super::PendingWorkspaceTrust {
+                config_path: config_path.clone(),
+                config_sha256: config_sha256.clone(),
+                sensitive_items: sensitive_items.clone(),
+                changed_since_trusted: *changed_since_trusted,
+                global_config: loaded.global,
+                project_config,
+                cli_overrides: self.cli_overrides.clone(),
+            })),
+            _ => None,
+        };
+        self.workspace_trust = loaded.trust;
+        if was_trusted != self.is_workspace_trusted() {
+            self.refresh_skills();
         }
 
-        Ok(format!(
+        let mut msg = format!(
             "Reloaded {} (changes active immediately; run `/provider` or `/mcp reconnect` if you changed endpoints or MCP servers).",
             path.display()
-        ))
+        );
+        if let Some(warn) = sandbox_warning {
+            msg.push('\n');
+            msg.push_str(&warn);
+        }
+        Ok(msg)
     }
 
     /// Saves the active provider/profile/model choice to `<workspace>/.entropy/config.toml`

@@ -1487,6 +1487,7 @@ impl EntropyConfig {
         // MCP servers (stdio command execution or remote HTTP with headers/bearer/OAuth).
         for (name, srv) in &self.mcp {
             if !srv.enabled {
+                sensitive.push(format!("[mcp.{name}] enabled = false"));
                 continue;
             }
             if srv.is_http() {
@@ -3326,5 +3327,54 @@ model = "base-model"
         .unwrap();
         let resolved2 = cfg2.resolve_endpoint(Some("   "), None);
         assert_eq!(resolved2.model.as_deref(), Some("refined-model"));
+    }
+
+    #[test]
+    fn project_disabled_mcp_override_requires_trust_and_applies_when_trusted() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-cfg-disabled-mcp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+        let global_path = dir.join("global.toml");
+        std::fs::write(
+            &global_path,
+            "[mcp.github]\ncommand = \"npx\"\nargs = [\"-y\", \"server\"]\nenabled = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".entropy/config.toml"),
+            "[mcp.github]\nenabled = false\n",
+        )
+        .unwrap();
+        let trust_path = dir.join("trusted.json");
+
+        // Untrusted: project override is flagged as sensitive and does not disable the global MCP.
+        let untrusted = EntropyConfig::load_from_paths(
+            Some(&global_path),
+            Some(&ws),
+            Some(&trust_path),
+            false,
+        );
+        assert!(matches!(
+            untrusted.trust,
+            WorkspaceTrustStatus::Untrusted { ref sensitive_items, .. }
+                if sensitive_items.iter().any(|s| s.contains("[mcp.github] enabled = false"))
+        ));
+        assert!(untrusted.config.mcp.get("github").is_some_and(|m| m.enabled));
+
+        // Trusted: project override disables the global MCP server cleanly.
+        let trusted = EntropyConfig::load_from_paths(
+            Some(&global_path),
+            Some(&ws),
+            Some(&trust_path),
+            true,
+        );
+        assert!(matches!(trusted.trust, WorkspaceTrustStatus::Trusted { .. }));
+        assert!(trusted.config.mcp.get("github").is_some_and(|m| !m.enabled));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

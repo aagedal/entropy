@@ -2932,6 +2932,39 @@ fn is_host_fs_cancelled_err(err: &str) -> bool {
 
 async fn read_git_head_blob_bounded(git_root: &Path, rel: &str) -> Option<Option<Vec<u8>>> {
     use tokio::io::AsyncReadExt as _;
+    // Inspect the HEAD tree entry mode first so tracked symlinks (`120000`), submodules
+    // (`160000`), and trees (`040000`) are skipped rather than recorded as regular file bytes.
+    let mut ls_cmd = tokio::process::Command::new("git");
+    ls_cmd
+        .args(["ls-tree", "-z", "HEAD", "--", rel])
+        .current_dir(git_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let ls_child = crate::tools::spawn_tokio_command(&mut ls_cmd).ok()?;
+    let ls_out = tokio::time::timeout(Duration::from_secs(2), ls_child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    if !ls_out.status.success() {
+        // Unborn `HEAD` or git error: fail safe instead of marking the file for deletion.
+        return None;
+    }
+    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
+    let first_entry = ls_stdout.split('\0').next().unwrap_or("");
+    if first_entry.is_empty() {
+        // Valid `HEAD` exists and confirmed `rel` was absent from `HEAD` (newly staged / rename dest).
+        return Some(None);
+    }
+    let mode = first_entry.split_whitespace().next().unwrap_or("");
+    if !matches!(mode, "100644" | "100755") {
+        // Skip symlinks (`120000`), gitlinks (`160000`), and directories.
+        return None;
+    }
+
     let spec = format!("HEAD:{rel}");
     let mut cmd = tokio::process::Command::new("git");
     cmd.args(["show", &spec])
@@ -3092,10 +3125,13 @@ async fn record_git_bash_changes(
     // `git reset` on a previously staged file) so existing tracked/staged files are never deleted.
     for rel in post_untracked
         .difference(&snap.pre_untracked)
-        .filter(|&rel| !snap.pre_dirty.contains(rel) && !post_dirty.contains(rel))
+        .filter(|&rel| !rel.ends_with('/') && !snap.pre_dirty.contains(rel) && !post_dirty.contains(rel))
         .take(MAX_BASH_CHECKPOINT_FILES)
     {
-        ckpt.record_initial_bytes(&snap.git_root.join(rel), None);
+        let full = snap.git_root.join(rel);
+        if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_file()) {
+            ckpt.record_initial_bytes(&full, None);
+        }
     }
     // 3. Any tracked file that was clean at `HEAD` before `bash` and is now modified/deleted gets
     // its exact `HEAD` bytes recorded so `/undo` restores it cleanly (and newly staged or
@@ -3104,11 +3140,19 @@ async fn record_git_bash_changes(
     // which must never be recorded as `None` even if unchanged or absent from `pre_file_bytes`.
     for rel in post_dirty
         .difference(&snap.pre_dirty)
-        .filter(|&rel| !snap.pre_untracked.contains(rel))
+        .filter(|&rel| !rel.ends_with('/') && !snap.pre_untracked.contains(rel))
         .take(MAX_BASH_CHECKPOINT_FILES)
     {
+        let full = snap.git_root.join(rel);
+        // Skip paths that currently exist on disk as a symlink or directory so `/undo` never fails
+        // or overwrites a non-regular entry.
+        if let Ok(meta) = std::fs::symlink_metadata(&full)
+            && !meta.file_type().is_file()
+        {
+            continue;
+        }
         if let Some(head_bytes) = read_git_head_blob_bounded(&snap.git_root, rel).await {
-            ckpt.record_initial_bytes(&snap.git_root.join(rel), head_bytes);
+            ckpt.record_initial_bytes(&full, head_bytes);
         }
     }
 }
@@ -3495,15 +3539,27 @@ fn write_file_contained(
         }
     }
     let final_path = canon_parent.join(file_name);
-    // Reject symlink targets before writing.
-    if let Ok(meta) = std::fs::symlink_metadata(&final_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "refusing to overwrite symlink target",
-        ));
-    }
+    // Reject symlink or non-regular targets before writing, and capture existing permissions
+    // so read-only Windows files can be atomically replaced without losing attributes.
+    let existing_perms = match std::fs::symlink_metadata(&final_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to overwrite symlink target",
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to overwrite non-regular file target",
+                ));
+            }
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let mut rand_bytes = [0u8; 8];
     let _ = getrandom::fill(&mut rand_bytes);
     let tmp_name = format!(
@@ -3522,9 +3578,21 @@ fn write_file_contained(
         return Err(e);
     }
     drop(f);
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    if let Some(perms) = existing_perms.as_ref()
+        && perms.readonly()
+    {
+        let mut writable = perms.clone();
+        writable.set_readonly(false);
+        let _ = std::fs::set_permissions(&final_path, writable);
+    }
     if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
+    }
+    if let Some(perms) = existing_perms {
+        let _ = std::fs::set_permissions(&final_path, perms);
     }
     Ok(())
 }

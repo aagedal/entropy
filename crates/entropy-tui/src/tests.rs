@@ -1190,5 +1190,9 @@ fn resolve_and_split_editor_command_handles_quotes_spaces_and_windows_paths() {
     let (prog, args) = resolve_editor_command(&fake_bin.to_string_lossy());
     assert_eq!(prog, fake_bin.to_string_lossy());
     assert!(args.is_empty());
+    // 6. Empty-quoted values fall back to default editor instead of returning "".
+    let default_ed = if cfg!(windows) { "notepad" } else { "vi" };
+    assert_eq!(resolve_editor_command(r#""""#), (default_ed.into(), Vec::new()));
+    assert_eq!(resolve_editor_command("''"), (default_ed.into(), Vec::new()));
     let _ = std::fs::remove_dir_all(&dir);
 }

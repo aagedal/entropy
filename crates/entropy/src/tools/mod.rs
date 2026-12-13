@@ -113,12 +113,7 @@ pub fn replay_policy_for_args(name: &str, raw_args: &str) -> ReplayPolicy {
         if raw_args.trim().is_empty() {
             return ReplayPolicy::Unsafe;
         }
-        let parsed = serde_json::from_str::<serde_json::Value>(raw_args)
-            .ok()
-            .or_else(|| {
-                let repaired = crate::wire::repair_tool_arguments(raw_args);
-                serde_json::from_str::<serde_json::Value>(&repaired).ok()
-            });
+        let parsed = crate::wire::parse_tool_args_object(raw_args);
         let Some(obj) = parsed.as_ref().and_then(serde_json::Value::as_object) else {
             // Fail closed on unparseable or non-object arguments so potentially mutating
             // calls are never silently replayed on crash recovery.

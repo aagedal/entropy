@@ -1162,3 +1162,31 @@ fn parse_workspace_edit_rejects_caps_before_parsing_edits() {
         "expected file-count cap before parsing in changes, got: {changes_files_err}"
     );
 }
+
+#[test]
+fn lsp_args_classifiers_handle_double_encoded_json_strings() {
+    let double_rename =
+        r#""{\"op\":\"rename\",\"path\":\"src/lib.rs\",\"symbol\":\"foo\",\"new_name\":\"bar\"}""#;
+    assert_eq!(lsp_op_from_args(double_rename).as_deref(), Some("rename"));
+    assert!(is_lsp_mutating_args(double_rename));
+    assert_eq!(
+        crate::tools::kind_for_args("lsp", double_rename),
+        crate::tools::Kind::Changes
+    );
+    assert_eq!(
+        crate::tools::replay_policy_for_args("lsp", double_rename),
+        crate::tools::ReplayPolicy::Unsafe
+    );
+
+    let double_fix = r#""{\"op\":\"code_action\",\"path\":\"src/lib.rs\",\"apply\":true}""#;
+    assert_eq!(lsp_op_from_args(double_fix).as_deref(), Some("code_action"));
+    assert!(is_lsp_mutating_args(double_fix));
+
+    let double_read = r#""{\"op\":\"diagnostics\",\"path\":\"src/lib.rs\"}""#;
+    assert_eq!(lsp_op_from_args(double_read).as_deref(), Some("diagnostics"));
+    assert!(!is_lsp_mutating_args(double_read));
+    assert_eq!(
+        crate::tools::kind_for_args("lsp", double_read),
+        crate::tools::Kind::Reads
+    );
+}

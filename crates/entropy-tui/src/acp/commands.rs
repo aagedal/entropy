@@ -459,9 +459,42 @@ pub(super) async fn try_handle_acp_slash_command(
                     req_id: Some(req_id.clone()),
                     registered_sub_id: None,
                 };
-                let (review_diff, focus) = match git::collect_review_diff(&root, &args).await {
-                    Ok(pair) => pair,
-                    Err(e) => {
+                let mut diff_cancel = parent_cancel.clone();
+                let diff_res = tokio::select! {
+                    r = git::collect_review_diff(&root, &args) => Some(r),
+                    _ = async {
+                        while !*diff_cancel.borrow() {
+                            if diff_cancel.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                    } => None,
+                };
+                let (review_diff, focus) = match diff_res {
+                    None => {
+                        let req_id = panic_guard.req_id.take().unwrap_or(req_id);
+                        let _ = internal_tx.send(InternalEvent::PromptFinished {
+                            session_id: sid,
+                            request_id: req_id,
+                            stop_reason: "cancelled",
+                            error: None,
+                            updated_chat: None,
+                        });
+                        return;
+                    }
+                    Some(_) if cancelled.load(Ordering::SeqCst) => {
+                        let req_id = panic_guard.req_id.take().unwrap_or(req_id);
+                        let _ = internal_tx.send(InternalEvent::PromptFinished {
+                            session_id: sid,
+                            request_id: req_id,
+                            stop_reason: "cancelled",
+                            error: None,
+                            updated_chat: None,
+                        });
+                        return;
+                    }
+                    Some(Ok(pair)) => pair,
+                    Some(Err(e)) => {
                         let req_id = panic_guard.req_id.take().unwrap_or(req_id);
                         let _ = internal_tx.send(InternalEvent::PromptFinished {
                             session_id: sid,

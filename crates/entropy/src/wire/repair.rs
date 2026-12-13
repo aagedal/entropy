@@ -39,6 +39,25 @@ pub fn repair_tool_arguments(raw: &str) -> String {
     repair_tool_arguments_with_schema(raw, None)
 }
 
+/// Parses raw tool-call JSON arguments into a JSON object, applying [`repair_tool_arguments`]
+/// whenever the raw input is malformed or a non-object JSON value (such as a double-encoded JSON
+/// string like `"{\"op\":\"rename\"}"`).
+pub fn parse_tool_args_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .filter(Value::is_object)
+        .or_else(|| {
+            let repaired = repair_tool_arguments(trimmed);
+            serde_json::from_str::<Value>(&repaired)
+                .ok()
+                .filter(Value::is_object)
+        })
+}
+
 /// Schema-aware variant of [`repair_tool_arguments`].
 ///
 /// In addition to structural JSON repair, when `schema` is provided:

@@ -2922,14 +2922,7 @@ fn format_mcp_resource_contents(result: &Value) -> String {
 }
 
 fn extract_mcp_call_target_name(arguments: &str) -> Option<String> {
-    let trimmed = arguments.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parsed = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
-        let repaired = crate::wire::repair_tool_arguments(trimmed);
-        serde_json::from_str::<Value>(&repaired).ok()
-    })?;
+    let parsed = crate::wire::parse_tool_args_object(arguments)?;
     parsed
         .get("name")
         .and_then(Value::as_str)

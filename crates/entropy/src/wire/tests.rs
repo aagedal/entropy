@@ -4068,3 +4068,75 @@ fn clamp_reply_limit_preserves_explicit_zero_gemini_thinking_budget() {
     ));
     assert!(active_thinking["generationConfig"].get("thinkingConfig").is_none());
 }
+
+#[tokio::test]
+async fn strip_think_blocks_preserves_prose_gemini_url_trims_slash_and_complete_text_surfaces_http200_errors() {
+    // 1. Leading `<think>` blocks are stripped, while `<think>` / `<thought>` mentioned inside
+    //    prose (e.g. compaction summaries) must never be truncated or stripped.
+    let leading = json!({"choices":[{"message":{"content":"<think>scratch</think>\nFinal summary"}}]});
+    assert_eq!(
+        extract_text_response(WireProtocol::OpenAiCompletions, &leading),
+        "Final summary"
+    );
+    let prose = json!({
+        "choices": [{
+            "message": {
+                "content": "- Goal: Fix `<think>` parsing in sse.rs\n- Next: Run cargo test"
+            }
+        }]
+    });
+    assert_eq!(
+        extract_text_response(WireProtocol::OpenAiCompletions, &prose),
+        "- Goal: Fix `<think>` parsing in sse.rs\n- Next: Run cargo test"
+    );
+
+    // 2. Gemini URL resolution strips trailing `/` before `?query`.
+    let ep_base = ModelEndpoint::new(
+        "https://generativelanguage.googleapis.com/v1beta/?key=AIzaTEST",
+        "",
+        "gemini-2.5-pro",
+        1_048_576,
+    );
+    assert_eq!(
+        resolve_request_url(&ep_base, WireProtocol::GoogleGenAi, true),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?key=AIzaTEST&alt=sse"
+    );
+
+    // 3. `complete_text` surfaces HTTP 200 JSON error bodies (both object and Gemini array forms)
+    //    as Err instead of returning Ok("").
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for error_body in [
+        r#"{"error":{"message":"context length exceeded","code":400}}"#,
+        r#"[{"error":{"message":"backend overloaded","code":503}}]"#,
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_owned = error_body.to_string();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_owned.len(),
+                body_owned
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let ep = ModelEndpoint::new(
+            format!("http://{addr}/v1/chat/completions"),
+            "",
+            "test-model",
+            32_768,
+        );
+        let client = reqwest::Client::new();
+        let err = complete_text(&client, &ep, "sys", "hi", 128, None)
+            .await
+            .expect_err("HTTP 200 JSON error body must fail complete_text");
+        assert!(
+            err.to_string().contains("the model server said:"),
+            "unexpected error: {err}"
+        );
+        let _ = srv.await;
+    }
+}

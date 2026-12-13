@@ -896,7 +896,17 @@ pub fn normalize_and_validate_git_url(raw: &str) -> anyhow::Result<String> {
                 if is_https { "HTTPS" } else { "SSH" }
             );
         };
-        let host_part = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        if is_https && authority.contains('@') {
+            bail!("Invalid HTTPS Git repository URL `{trimmed}`: embedded credentials are not allowed.");
+        }
+        let host_part = if let Some((user, host)) = authority.rsplit_once('@') {
+            if user.is_empty() || user.starts_with('-') || user.contains(':') {
+                bail!("Invalid SSH Git repository URL `{trimmed}`.");
+            }
+            host
+        } else {
+            authority
+        };
         if host_part.is_empty() || host_part.starts_with('-') || path.is_empty() {
             bail!(
                 "Invalid {} Git repository URL `{trimmed}`.",
@@ -905,7 +915,8 @@ pub fn normalize_and_validate_git_url(raw: &str) -> anyhow::Result<String> {
         }
         return Ok(trimmed.to_string());
     }
-    if let Some(rest) = trimmed.strip_prefix("git@") {
+    if lower.starts_with("git@") {
+        let rest = &trimmed["git@".len()..];
         if let Some((host, path)) = rest.split_once(':')
             && !host.is_empty()
             && !path.is_empty()
@@ -3466,5 +3477,10 @@ mod tests {
         let ssh_scheme_args = git_clone_args(&ssh_scheme);
         assert!(ssh_scheme_args.contains(&"protocol.allow=never"));
         assert!(ssh_scheme_args.contains(&"protocol.ssh.allow=always"));
+
+        // Reject SSH userinfo option injection and HTTPS embedded credentials; accept `GIT@` case-insensitively.
+        assert!(normalize_and_validate_git_url("ssh://-oProxyCommand=id@github.com/owner/repo.git").is_err());
+        assert!(normalize_and_validate_git_url("https://user:secret@github.com/owner/repo.git").is_err());
+        assert!(normalize_and_validate_git_url("GIT@github.com:owner/repo.git").is_ok());
     }
 }

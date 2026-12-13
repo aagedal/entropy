@@ -1476,7 +1476,12 @@ impl AppState {
             }
         }
         self.config = merged;
+        let approvals_specified = pending.cli_overrides.approvals.is_some()
+            || pending.project_config.approval_policy().is_some();
         self.approvals = approvals;
+        if approvals_specified && approvals != ApprovalPolicy::Never {
+            self.sessions.set_auto_allow_session(false);
+        }
         self.sandbox = sandbox;
         self.persistent_shell = next_persistent_shell;
         // Rebuild persistent runner on next turn so updated sandbox_writable_paths/mode apply.
