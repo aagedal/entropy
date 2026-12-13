@@ -341,11 +341,14 @@ class RecordingProxyState:
         self.upstream_api_key = upstream_api_key or None
         self.upstream_timeout = max(30, int(upstream_timeout))
         self._lock = threading.Lock()
+        self._closed = False
         self.step = 0
         self.records: list[dict[str, Any]] = []
 
     def record(self, entry: dict[str, Any]) -> None:
         with self._lock:
+            if self._closed:
+                return
             self.step += 1
             entry["step"] = self.step
             entry["harness"] = self.harness
@@ -355,6 +358,12 @@ class RecordingProxyState:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
                 with self.log_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    def close_and_snapshot(self) -> list[dict[str, Any]]:
+        """Prevents late in-flight handler threads from mutating records/log_path and returns a snapshot."""
+        with self._lock:
+            self._closed = True
+            return list(self.records)
 
 
 def _read_chunked_body(rfile: Any) -> bytes:

@@ -254,7 +254,16 @@ def verify_s4_workspace(workspace: Path, cargo_target_dir: Path) -> tuple[bool, 
 
     try:
         res_new = subprocess.run(
-            ["cargo", "test", "-p", "entropy", "--lib", "token_calibrator_ignores_tiny_estimates"],
+            [
+                "cargo",
+                "test",
+                "-p",
+                "entropy",
+                "--lib",
+                "context::tests::token_calibrator_ignores_tiny_estimates",
+                "--",
+                "--exact",
+            ],
             cwd=str(workspace),
             env=env,
             capture_output=True,
@@ -263,7 +272,11 @@ def verify_s4_workspace(workspace: Path, cargo_target_dir: Path) -> tuple[bool, 
         )
     except subprocess.TimeoutExpired:
         return False, "cargo test verification timed out"
-    if res_new.returncode != 0 or "1 passed" not in res_new.stdout:
+    if (
+        res_new.returncode != 0
+        or not re.search(r"\b1 passed\b", res_new.stdout)
+        or "0 failed" not in res_new.stdout
+    ):
         return False, "missing/failing token_calibrator_ignores_tiny_estimates"
 
     return True, "pass (all context::tests + new test)"
@@ -901,13 +914,17 @@ def compare_against_baseline(
     challenger_keys = {
         (str(r.get("harness", "")), str(r.get("scenario", "")))
         for r in challenger_rows
+        if not row_is_skipped(r)
     }
     matched_baseline = [
         r
         for r in baseline_rows
         if (str(r.get("harness", "")), str(r.get("scenario", ""))) in challenger_keys
     ]
-    effective_baseline = matched_baseline if matched_baseline else baseline_rows
+    if not challenger_keys:
+        effective_baseline = []
+    else:
+        effective_baseline = matched_baseline if matched_baseline else baseline_rows
     base = compute_blended_score(effective_baseline, token_cost_weight=token_cost_weight)
     chal = compute_blended_score(challenger_rows, token_cost_weight=token_cost_weight)
     delta = round(chal["blended_score"] - base["blended_score"], 4)
@@ -1492,8 +1509,12 @@ def run_one(
 ) -> dict[str, Any]:
     suffix = f"__t{trial}" if trial is not None else ""
     log_path = out_dir / "traces" / f"{harness}__{scenario}{suffix}.jsonl"
-    if log_path.exists():
-        log_path.unlink()
+    out_txt_dir = out_dir / "outputs"
+    out_file = out_txt_dir / f"{harness}__{scenario}{suffix}.txt"
+    stderr_file = out_txt_dir / f"{harness}__{scenario}{suffix}.stderr.txt"
+    for stale in (log_path, out_file, stderr_file):
+        if stale.exists():
+            stale.unlink()
 
     scen_meta = SCENARIOS[scenario]
     min_timeout_s = scen_meta.get("min_timeout_s")
@@ -1584,15 +1605,11 @@ def run_one(
                 elapsed_s = time.monotonic() - t0
                 exit_code = proc.returncode
                 stdout_text = proc.stdout or ""
-                out_txt_dir = out_dir / "outputs"
                 out_txt_dir.mkdir(parents=True, exist_ok=True)
-                out_file = out_txt_dir / f"{harness}__{scenario}{suffix}.txt"
                 out_file.write_text(stdout_text, encoding="utf-8")
                 stderr_text = proc.stderr or ""
                 if stderr_text.strip():
-                    (out_txt_dir / f"{harness}__{scenario}{suffix}.stderr.txt").write_text(
-                        stderr_text, encoding="utf-8"
-                    )
+                    stderr_file.write_text(stderr_text, encoding="utf-8")
                 if proc.returncode != 0:
                     sys.stderr.write(
                         f"[warn] {harness}/{scenario}{suffix} exited {proc.returncode}: {stderr_text[:400]}\n"
@@ -1603,16 +1620,12 @@ def run_one(
                 verify_note = f"timeout ({effective_timeout_s}s)"
                 if scenario in ("S4-multi-turn-fix", "S5-compaction-retention", "S6-lsp-refactor") or is_capability_scenario(scenario) or is_long_context_scenario(scenario):
                     verified = False
-                out_txt_dir = out_dir / "outputs"
                 out_txt_dir.mkdir(parents=True, exist_ok=True)
                 partial_out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")
-                out_file = out_txt_dir / f"{harness}__{scenario}{suffix}.txt"
                 out_file.write_text(partial_out, encoding="utf-8")
                 partial_err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", errors="replace")
                 if partial_err.strip():
-                    (out_txt_dir / f"{harness}__{scenario}{suffix}.stderr.txt").write_text(
-                        partial_err, encoding="utf-8"
-                    )
+                    stderr_file.write_text(partial_err, encoding="utf-8")
                 sys.stderr.write(f"[warn] {harness}/{scenario}{suffix} timed out after {elapsed_s:.1f}s\n")
             except FileNotFoundError:
                 elapsed_s = time.monotonic() - t0
@@ -1634,9 +1647,10 @@ def run_one(
     finally:
         server.shutdown()
         server.server_close()
+        records = state.close_and_snapshot()
 
     return summarize_trace(
-        state.records,
+        records,
         harness=harness,
         scenario=scenario,
         model_fallback=model,
@@ -1647,7 +1661,7 @@ def run_one(
         exit_code=exit_code,
         trial=trial,
         trace_path=str(log_path.relative_to(out_dir)) if log_path.exists() else None,
-        output_path=f"outputs/{harness}__{scenario}{suffix}.txt",
+        output_path=str(out_file.relative_to(out_dir)) if out_file.exists() else None,
     )
 
 

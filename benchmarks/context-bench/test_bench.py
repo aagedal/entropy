@@ -1299,6 +1299,64 @@ class ContextBenchTests(unittest.TestCase):
                 self.assertFalse(ok_zero)
                 self.assertIn("Ran 0 tests", note_zero)
 
+    def test_proxy_close_and_snapshot_compare_skips_and_s4_exact_verify(self) -> None:
+        import subprocess
+
+        # 1. RecordingProxyState.close_and_snapshot prevents late writes to records and log_path.
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "trace.jsonl"
+            state = proxy.RecordingProxyState(
+                upstream_url="http://127.0.0.1:8080/v1",
+                log_path=log_path,
+                harness="entropy",
+                scenario="S1-cold-question",
+            )
+            state.record({"prompt_tokens": 100})
+            snap = state.close_and_snapshot()
+            state.record({"prompt_tokens": 999})
+            self.assertEqual(len(snap), 1)
+            self.assertEqual(len(state.records), 1)
+            lines = log_path.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 1)
+
+        # 2. compare_against_baseline excludes skipped challenger rows from challenger_keys.
+        baseline = [
+            {"harness": "entropy", "scenario": "C1-rust-bug-hunt", "steps": 4, "exit_code": 0, "verified": True, "cumulative_prompt_tokens": 10000, "cumulative_completion_tokens": 500},
+            {"harness": "entropy", "scenario": "C5-swift-swiftui", "steps": 4, "exit_code": 0, "verified": False, "cumulative_prompt_tokens": 50000, "cumulative_completion_tokens": 1000},
+        ]
+        challenger = [
+            {"harness": "entropy", "scenario": "C1-rust-bug-hunt", "steps": 4, "exit_code": 0, "verified": True, "cumulative_prompt_tokens": 10000, "cumulative_completion_tokens": 500},
+            {"harness": "entropy", "scenario": "C5-swift-swiftui", "steps": 0, "exit_code": 0, "verified": None, "verify_note": "skipped (no swift)", "cumulative_prompt_tokens": 0, "cumulative_completion_tokens": 0},
+        ]
+        cmp = run_bench.compare_against_baseline(challenger, baseline)
+        self.assertEqual(cmp["baseline"]["trials"], 1)
+        self.assertEqual(cmp["challenger"]["trials"], 1)
+        self.assertEqual(cmp["blended_delta"], 0.0)
+
+        # All-skipped challenger must not compare against full non-skipped baseline.
+        cmp_all_skip = run_bench.compare_against_baseline([challenger[1]], baseline)
+        self.assertEqual(cmp_all_skip["baseline"]["trials"], 0)
+        self.assertEqual(cmp_all_skip["challenger"]["trials"], 0)
+
+        # 3. verify_s4_workspace invokes cargo test with --exact on the fully qualified test name.
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+                stderr="",
+            )
+
+        with patch.object(run_bench.subprocess, "run", side_effect=fake_run):
+            ok, _note = run_bench.verify_s4_workspace(Path("."), Path("."))
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("context::tests::token_calibrator_ignores_tiny_estimates", calls[1])
+        self.assertIn("--exact", calls[1])
+
 
 if __name__ == "__main__":
     unittest.main()
