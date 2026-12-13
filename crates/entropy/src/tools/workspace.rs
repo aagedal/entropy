@@ -998,6 +998,7 @@ impl Workspace {
                 }
                 let head_pct = if name == "bash" { 20 } else { 60 };
                 if let Some(cap) = max_inline_chars {
+                    let cap = super::effective_tool_inline_cap(name, cap);
                     if !call_id.is_empty() {
                         if !crate::attachments::is_encoded_tool_image(&text) {
                             if let Some(masker) = secret_masker {

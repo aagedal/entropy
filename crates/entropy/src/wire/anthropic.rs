@@ -65,17 +65,24 @@ pub fn build_anthropic_request_for_window(
 ) -> Value {
     let mut anthropic_messages = translate_messages_to_anthropic(messages);
 
-    // Attach an ephemeral prompt-cache breakpoint on the last user message block so multi-step
-    // agent turns enjoy ~90% cache hits on Anthropic.
-    if let Some(last_user) = anthropic_messages
-        .iter_mut()
-        .rev()
-        .find(|m| m["role"].as_str() == Some("user"))
-        && let Some(blocks) = last_user["content"].as_array_mut()
-        && let Some(last_block) = blocks.last_mut()
-        && let Some(obj) = last_block.as_object_mut()
-    {
-        obj.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+    // Attach ephemeral prompt-cache breakpoints on the last two user message blocks (using
+    // breakpoints 3 & 4 alongside `system` and `tools`) so multi-step agent turns enjoy ~90%+
+    // cache hits even across long (>20-block) tool turns or retried trailing steps.
+    let mut marked_users = 0usize;
+    for msg in anthropic_messages.iter_mut().rev() {
+        if msg["role"].as_str() != Some("user") {
+            continue;
+        }
+        if let Some(blocks) = msg["content"].as_array_mut()
+            && let Some(last_block) = blocks.last_mut()
+            && let Some(obj) = last_block.as_object_mut()
+        {
+            obj.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+            marked_users += 1;
+            if marked_users >= 2 {
+                break;
+            }
+        }
     }
 
     let desired_budget: Option<u32> = match reasoning_effort {

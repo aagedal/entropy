@@ -2938,3 +2938,26 @@ async fn auto_backgrounded_bash_records_git_checkpoint_on_wait() {
     );
     std::fs::remove_dir_all(root).ok();
 }
+
+#[test]
+fn long_context_inline_caps_scale_smoothly_above_128k() {
+    assert_eq!(inline_output_cap(65_536), 16_000);
+    assert_eq!(inline_output_cap(131_072), 28_000);
+    assert_eq!(inline_output_cap(262_144), 48_000);
+    assert_eq!(inline_output_cap(1_048_576), 84_000);
+    assert!(inline_output_cap(524_288) > inline_output_cap(262_144));
+    assert!(inline_output_cap(524_288) < inline_output_cap(1_048_576));
+
+    // Sub-agent caps stay unchanged <= 64k and scale strictly below main inline_output_cap above 64k.
+    assert_eq!(subagent_inline_output_cap(65_536), 10_666);
+    assert!(subagent_inline_output_cap(262_144) > 12_000);
+    assert!(subagent_inline_output_cap(262_144) < inline_output_cap(262_144));
+    assert_eq!(subagent_inline_output_cap(1_048_576), 32_000);
+    assert!(subagent_inline_output_cap(1_048_576) < inline_output_cap(1_048_576));
+
+    // Shell/search tools stay bounded at 28 KB even on 256k–1M windows while `read` keeps full cap.
+    assert_eq!(effective_tool_inline_cap("read", 84_000), 84_000);
+    assert_eq!(effective_tool_inline_cap("bash", 84_000), MAX_NON_READ_INLINE_CAP);
+    assert_eq!(effective_tool_inline_cap("grep", 48_000), MAX_NON_READ_INLINE_CAP);
+    assert_eq!(effective_tool_inline_cap("bash", 16_000), 16_000);
+}

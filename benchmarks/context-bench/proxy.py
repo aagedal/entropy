@@ -281,6 +281,7 @@ class RecordingProxyState:
         mock: bool = False,
         force_include_usage: bool = True,
         upstream_api_key: str | None = None,
+        upstream_timeout: int = 300,
     ) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.parsed = urlparse(self.upstream_url)
@@ -290,6 +291,7 @@ class RecordingProxyState:
         self.mock = mock
         self.force_include_usage = force_include_usage
         self.upstream_api_key = upstream_api_key or None
+        self.upstream_timeout = max(30, int(upstream_timeout))
         self._lock = threading.Lock()
         self.step = 0
         self.records: list[dict[str, Any]] = []
@@ -543,10 +545,10 @@ def make_handler(state: RecordingProxyState) -> type[BaseHTTPRequestHandler]:
             conn: http.client.HTTPConnection
             if state.parsed.scheme == "https":
                 conn = http.client.HTTPSConnection(
-                    host, port, timeout=300, context=ssl.create_default_context()
+                    host, port, timeout=state.upstream_timeout, context=ssl.create_default_context()
                 )
             else:
-                conn = http.client.HTTPConnection(host, port, timeout=300)
+                conn = http.client.HTTPConnection(host, port, timeout=state.upstream_timeout)
 
             skip_headers = {"host", "content-length", "connection", "accept-encoding", "transfer-encoding"}
             if state.upstream_api_key:
@@ -693,6 +695,7 @@ def start_proxy_in_thread(
     port: int = 0,
     mock: bool = False,
     upstream_api_key: str | None = None,
+    upstream_timeout: int = 300,
 ) -> tuple[ThreadingHTTPServer, RecordingProxyState, int]:
     state = RecordingProxyState(
         upstream_url=upstream_url,
@@ -701,6 +704,7 @@ def start_proxy_in_thread(
         scenario=scenario,
         mock=mock,
         upstream_api_key=upstream_api_key,
+        upstream_timeout=upstream_timeout,
     )
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state))
     actual_port = server.server_address[1]

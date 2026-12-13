@@ -554,11 +554,23 @@ impl ModelEndpoint {
     }
 
     /// Returns the effective SSE idle timeout for this endpoint.
+    ///
+    /// Scales automatically for large-context local endpoints (`>= 250k` -> 600s, `>= 500k` -> 900s)
+    /// where long RAM-offloaded prefills can take several minutes before emitting the first token.
     pub fn effective_idle_timeout(&self) -> Duration {
         if let Some(secs) = self.stream_idle_timeout_secs {
             return Duration::from_secs(secs.max(10));
         }
-        crate::models::default_stream_idle_timeout(&self.completions_url, &self.model)
+        let base = crate::models::default_stream_idle_timeout(&self.completions_url, &self.model);
+        if crate::models::is_local_url(&self.completions_url) {
+            if self.context_window >= 500_000 {
+                return base.max(Duration::from_secs(900));
+            }
+            if self.context_window >= 250_000 {
+                return base.max(Duration::from_secs(600));
+            }
+        }
+        base
     }
 }
 

@@ -92,7 +92,7 @@ pub(super) async fn run_compaction_summary_with_plan(
         let est_tokens = calibrator
             .adjust(raw_est)
             .saturating_add(u64::from(max_tokens));
-        let safe_ceiling = ((endpoint.context_window as f64) * 0.90) as u64;
+        let safe_ceiling = ((endpoint.context_window as f64) * 0.95) as u64;
         if cached_msgs.len() > 1 && est_tokens < safe_ceiling {
             let hint = crate::wire::CacheHint::main(ctx.chat_id);
             match crate::wire::complete_cached_prefix_text(

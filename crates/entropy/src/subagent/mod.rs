@@ -8,6 +8,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
@@ -40,6 +41,64 @@ pub const DEFAULT_LOCAL_SUBAGENT_DURATION_SECS: u64 = 120;
 pub const DEFAULT_CLOUD_SUBAGENT_DURATION_SECS: u64 = 240;
 
 const NOT_RUN: &str = "Not run: the user stopped the agent.";
+
+/// Tracks active local sub-agents so a single sub-agent on `CapableLocal` still pins
+/// `SUBAGENT_CACHE_SLOT` (protecting the parent's Slot 0 KV cache), while concurrent local
+/// sub-agents omit `id_slot` so multi-slot servers distribute them across free slots.
+static ACTIVE_LOCAL_SUBAGENTS: AtomicUsize = AtomicUsize::new(0);
+
+struct LocalSubagentGuard(bool);
+
+impl LocalSubagentGuard {
+    fn acquire(local: bool) -> Self {
+        if local {
+            ACTIVE_LOCAL_SUBAGENTS.fetch_add(1, Ordering::AcqRel);
+        }
+        Self(local)
+    }
+}
+
+impl Drop for LocalSubagentGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            ACTIVE_LOCAL_SUBAGENTS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Timeout for the final synthesis pass after a sub-agent hits a budget/step limit.
+/// Scales with `context_window` so large contexts (256k / 1M) don't abort mid-prefill.
+pub(crate) fn subagent_synthesis_timeout(context_window: u64) -> Duration {
+    if context_window > 262_144 {
+        Duration::from_secs(180)
+    } else if context_window > 65_536 {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(60)
+    }
+}
+
+/// Selects the `llama-server` KV-cache slot hint for a sub-agent request.
+///
+/// - On a known single-slot server (`total_slots == Some(1)`), returns `None` to avoid an
+///   extra HTTP 400 retry from `id_slot: 1`.
+/// - When multiple local sub-agents run concurrently (`active_local_subagents > 1`), returns
+///   `None` so `llama-server` assigns free slots instead of thrashing all workers on Slot 1.
+/// - Otherwise pins `SUBAGENT_CACHE_SLOT` (Slot 1) to protect the parent agent's Slot 0 KV cache.
+pub(crate) fn resolve_local_subagent_slot(
+    local: bool,
+    total_slots: Option<usize>,
+    active_local_subagents: usize,
+) -> Option<i32> {
+    if !local {
+        return Some(crate::wire::SUBAGENT_CACHE_SLOT);
+    }
+    if total_slots == Some(1) || active_local_subagents > 1 {
+        None
+    } else {
+        Some(crate::wire::SUBAGENT_CACHE_SLOT)
+    }
+}
 
 /// Resource guardrails controlling when an isolated sub-agent wraps up and synthesizes findings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -669,6 +728,7 @@ pub async fn run_subagent_loop_with_capabilities(
         &direct_keys,
     );
     let mut worktree: Option<EphemeralWorktree> = None;
+    let _local_subagent_guard = LocalSubagentGuard::acquire(is_local_url(&endpoint.completions_url));
     let outcome: anyhow::Result<SubagentOutcome> = async {
         let mut resume_patch_warning: Option<String> = None;
         let (mut workspace, mut system_text) = match req.mode {
@@ -1559,8 +1619,8 @@ pub async fn run_subagent_loop_with_capabilities(
             Some(&calibrator),
             last_reported_prompt_tokens,
         );
-        const SYNTHESIS_TIMEOUT: Duration = Duration::from_secs(60);
-        let synth_deadline = tokio::time::Instant::now() + SYNTHESIS_TIMEOUT;
+        let synthesis_timeout = subagent_synthesis_timeout(endpoint.context_window);
+        let synth_deadline = tokio::time::Instant::now() + synthesis_timeout;
         let mut synth_tools: &[Value] = &tools;
         let mut disable_tool_calls = false;
         let synth_reply = {
@@ -1572,7 +1632,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                     _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                     _ = tokio::time::sleep_until(synth_deadline) => {
-                        Err(anyhow::anyhow!("sub-agent synthesis timed out after {}s", SYNTHESIS_TIMEOUT.as_secs()))
+                        Err(anyhow::anyhow!("sub-agent synthesis timed out after {}s", synthesis_timeout.as_secs()))
                     }
                 };
                 match synth_res {
@@ -2714,15 +2774,12 @@ async fn stream_subagent_reply_with_options(
             });
         }
     };
-    // When `CapableLocal` runs multiple local sub-agents concurrently, omit `id_slot` so
-    // `llama-server` assigns free slots instead of thrashing all workers on `SUBAGENT_CACHE_SLOT`.
-    let local_slot = if is_local_url(&endpoint.completions_url)
-        && crate::profile::RuntimeProfile::detect(endpoint).subagent_max_concurrency > 1
-    {
-        None
-    } else {
-        Some(crate::wire::SUBAGENT_CACHE_SLOT)
-    };
+    let local = is_local_url(&endpoint.completions_url);
+    let local_slot = resolve_local_subagent_slot(
+        local,
+        crate::wire::cached_local_total_slots(&endpoint.completions_url),
+        ACTIVE_LOCAL_SUBAGENTS.load(Ordering::Relaxed),
+    );
     let cache_hint = crate::wire::CacheHint::subagent_with_slot(sub_id, local_slot);
     crate::wire::stream_chat_with_cache_and_tool_choice(
         client,

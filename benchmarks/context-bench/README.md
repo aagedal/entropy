@@ -35,6 +35,13 @@ Contamination-free, zero-dependency multi-language coding capability benchmarks 
 10. **`C10-python-http-router`** (Python 3, 6 files): Zero-dep HTTP router & middleware stack (`routekit`) requiring static > param > wildcard priority, `HEAD` fallback & sorted `405 Allow`, middleware onion order wrapping errors/404s, scoped route groups, and case-insensitive headers + query parsing. Graded by 5 hidden `unittest` cases.
 11. **`C11-ts-crdt-merge`** (TypeScript / Node native `.ts`, 10 files, tight `24k` context override): Replicated LWW-Map + vector-clock delta-CRDT engine (`crdt_sync`) requiring deterministic `nodeId` tie-breaking, tombstones without resurrection, minimal `diffSince`/`applyDelta` sync, causal tombstone GC, and JSON round-trip. Graded by 5 hidden `node --test` cases.
 
+## Long-Context Suite (`--suite long`, 256k & 1M Context Regimes)
+
+Contamination-free, zero-dependency Python 3 multi-module workspaces specifically sized to exercise large-window harnesses (`256k` and `1M` context windows) with hidden post-run grading suites:
+
+1. **`L1-256k-ledger-audit`** (Python 3, 46 files, ~622 KB / ~155k tokens, `256k` context override): Multi-region settlement platform (`ledgerflow`) with a ~35 KB specification (`docs/SETTLEMENT_SPEC_V2.md`, exceeding small-window single-read caps), 36 regional policy modules (`policies/`), and a ~216 KB production incident log (`logs/settlement_incident.log`). Requires fixing 3 interacting spec violations (banker's rounding + zero-decimal `JPY`/`KRW`/`ISK` minor units, tenant-scoped idempotency + single-reversal guard, 15 bps FX slippage tolerance + `EXTERNAL_ONLY` reporting) and implementing `generate_audit_summary()` from Section 11 of the spec. Graded by 6 hidden `unittest` cases.
+2. **`L2-1m-monorepo-migration`** (Python 3, 74 files, ~2.05 MB / ~513k tokens, `1M` context override): 64-service RPC mesh monorepo (`meshkit`) with a ~72 KB migration spec (`docs/MIGRATION_V3.md`), ~95 KB service catalog (`docs/SERVICE_CATALOG.md`), ~500 KB canary replay capture (`logs/canary_replay.jsonl`), and 64 service handlers (~1.34 MB). Requires upgrading `mesh/` (including the `upgrade_v2_envelope` shim and error taxonomy), migrating 10 legacy v2 services without breaking 54 v3 services, and finding/fixing 4 canary-flagged runtime regressions (2 inside already-v3 services). Graded by 6 hidden `unittest` cases.
+
 Multi-trial runs (`--trials 3`) emit explicit **Min / Avg / Max** tables, Unicode range-whisker bars in `REPORT.md`, and vector bar+whisker graphs in **`REPORT.svg`** and **`REPORT.html`**.
 
 ```sh

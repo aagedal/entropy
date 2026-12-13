@@ -37,6 +37,12 @@ from cap_tasks import (
     prepare_capability_workspace,
     verify_capability_workspace,
 )
+from long_tasks import (
+    LONG_CONTEXT_SCENARIOS,
+    is_long_context_scenario,
+    prepare_long_context_workspace,
+    verify_long_context_workspace,
+)
 from charts import (
     render_ascii_range_charts,
     render_html_report,
@@ -118,10 +124,11 @@ SCENARIOS: dict[str, dict[str, Any]] = {
 
 CORE_SCENARIOS: list[str] = list(SCENARIOS.keys())
 SCENARIOS.update(CAPABILITY_SCENARIOS)
+SCENARIOS.update(LONG_CONTEXT_SCENARIOS)
 
 
 def select_suite_scenarios(suite: str, scenarios_arg: str | None = None) -> list[str]:
-    """Resolves scenario IDs from `--scenarios` or `--suite` (`core` | `capability` | `all`)."""
+    """Resolves scenario IDs from `--scenarios` or `--suite` (`core` | `capability` | `long` | `all`)."""
     if scenarios_arg:
         return [s.strip() for s in scenarios_arg.split(",") if s.strip()]
     cap_runnable = [
@@ -131,8 +138,10 @@ def select_suite_scenarios(suite: str, scenarios_arg: str | None = None) -> list
     ]
     if suite == "capability":
         return cap_runnable
+    if suite == "long":
+        return list(LONG_CONTEXT_SCENARIOS.keys())
     if suite == "all":
-        return list(CORE_SCENARIOS) + cap_runnable
+        return list(CORE_SCENARIOS) + cap_runnable + list(LONG_CONTEXT_SCENARIOS.keys())
     return list(CORE_SCENARIOS)
 
 S5_EXPECTED_FACTS: list[tuple[str, str]] = [
@@ -1467,6 +1476,10 @@ def run_one(
     if log_path.exists():
         log_path.unlink()
 
+    scen_meta = SCENARIOS[scenario]
+    min_timeout_s = scen_meta.get("min_timeout_s")
+    effective_timeout_s = max(timeout_s, int(min_timeout_s)) if min_timeout_s else timeout_s
+
     server, state, port = start_proxy_in_thread(
         upstream_url=upstream,
         log_path=log_path,
@@ -1475,9 +1488,9 @@ def run_one(
         port=0,
         mock=mock,
         upstream_api_key=upstream_api_key,
+        upstream_timeout=max(300, effective_timeout_s),
     )
     proxy_url = f"http://127.0.0.1:{port}"
-    scen_meta = SCENARIOS[scenario]
     prompt = str(scen_meta["prompt"])
     writable = bool(scen_meta.get("writable", False))
     enable_lsp = bool(scen_meta.get("enable_lsp", False))
@@ -1510,6 +1523,8 @@ def run_one(
                 work_repo = prepare_s6_workspace(tmp_path)
             elif is_capability_scenario(scenario):
                 work_repo = prepare_capability_workspace(scenario, tmp_path)
+            elif is_long_context_scenario(scenario):
+                work_repo = prepare_long_context_workspace(scenario, tmp_path)
             else:
                 work_repo = repo
             s6_target_dir = (tmp_path / "s6-target").resolve()
@@ -1545,7 +1560,7 @@ def run_one(
                     env=env,
                     capture_output=True,
                     text=True,
-                    timeout=timeout_s,
+                    timeout=effective_timeout_s,
                 )
                 elapsed_s = time.monotonic() - t0
                 exit_code = proc.returncode
@@ -1566,8 +1581,8 @@ def run_one(
             except subprocess.TimeoutExpired as exc:
                 elapsed_s = time.monotonic() - t0
                 exit_code = 124
-                verify_note = f"timeout ({timeout_s}s)"
-                if scenario in ("S4-multi-turn-fix", "S5-compaction-retention", "S6-lsp-refactor") or is_capability_scenario(scenario):
+                verify_note = f"timeout ({effective_timeout_s}s)"
+                if scenario in ("S4-multi-turn-fix", "S5-compaction-retention", "S6-lsp-refactor") or is_capability_scenario(scenario) or is_long_context_scenario(scenario):
                     verified = False
                 out_txt_dir = out_dir / "outputs"
                 out_txt_dir.mkdir(parents=True, exist_ok=True)
@@ -1584,7 +1599,7 @@ def run_one(
                 elapsed_s = time.monotonic() - t0
                 exit_code = 127
                 verify_note = f"binary not found: {cmd[0]}"
-                if scenario in ("S4-multi-turn-fix", "S5-compaction-retention", "S6-lsp-refactor") or is_capability_scenario(scenario):
+                if scenario in ("S4-multi-turn-fix", "S5-compaction-retention", "S6-lsp-refactor") or is_capability_scenario(scenario) or is_long_context_scenario(scenario):
                     verified = False
                 sys.stderr.write(f"[warn] {harness}/{scenario}{suffix}: {verify_note}\n")
             if scenario == "S4-multi-turn-fix" and not mock and exit_code not in (124, 127):
@@ -1595,6 +1610,8 @@ def run_one(
                 verified, verify_note = verify_s6_workspace(work_repo, s6_target_dir)
             elif is_capability_scenario(scenario) and not mock and exit_code not in (124, 127):
                 verified, verify_note = verify_capability_workspace(scenario, work_repo, cap_target_dir)
+            elif is_long_context_scenario(scenario) and not mock and exit_code not in (124, 127):
+                verified, verify_note = verify_long_context_workspace(scenario, work_repo, cap_target_dir)
     finally:
         server.shutdown()
         server.server_close()
@@ -1667,9 +1684,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--suite",
-        choices=["core", "capability", "all"],
+        choices=["core", "capability", "long", "all"],
         default="core",
-        help="Scenario suite to run when --scenarios is omitted (core=S1-S6, capability=10 Linux tasks C1-C4,C6-C11 + optional C5 Swift, all=both)",
+        help="Scenario suite to run when --scenarios is omitted (core=S1-S6, capability=10 Linux tasks C1-C4,C6-C11 + optional C5 Swift, long=L1-L2 long-context 256k/1M tasks, all=all suites)",
     )
     parser.add_argument(
         "--scenarios",

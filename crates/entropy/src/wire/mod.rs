@@ -197,6 +197,87 @@ fn set_local_cache_support(url: &str, support: LocalCacheSupport) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(url.to_string(), support);
+    if support == LocalCacheSupport::PromptOnly {
+        record_local_total_slots(url, 1);
+    }
+}
+
+fn local_slots_table() -> &'static Mutex<HashMap<String, usize>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn local_origin_key(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url.trim())
+        .or_else(|_| reqwest::Url::parse(&format!("http://{}", url.trim())))
+        .ok()?;
+    let host = parsed.host_str()?;
+    let scheme = parsed.scheme();
+    let origin = match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    };
+    Some(origin.to_ascii_lowercase())
+}
+
+/// Returns the cached KV-cache slot count (`total_slots`) discovered for a local inference server
+/// (e.g. `llama-server` `/props`), if known.
+pub fn cached_local_total_slots(url: &str) -> Option<usize> {
+    if !is_local_url(url) {
+        return None;
+    }
+    let key = local_origin_key(url)?;
+    local_slots_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+}
+
+/// Records the known KV-cache slot count (`total_slots`) for a local inference server origin.
+pub fn record_local_total_slots(url: &str, total_slots: usize) {
+    if !is_local_url(url) || total_slots == 0 {
+        return;
+    }
+    if let Some(key) = local_origin_key(url) {
+        local_slots_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, total_slots);
+    }
+}
+
+/// Best-effort probe of `GET <origin>/props` on a local `llama-server`-compatible endpoint to learn
+/// its configured `total_slots` (`-np N`) without stalling startup or turns. Results are cached per
+/// local server origin.
+pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> {
+    if !is_local_url(url) {
+        return None;
+    }
+    if let Some(cached) = cached_local_total_slots(url) {
+        return Some(cached);
+    }
+    let origin = local_origin_key(url)?;
+    let props_url = format!("{origin}/props");
+    let mut req = http_client()
+        .get(&props_url)
+        .timeout(Duration::from_millis(350));
+    let key = api_key.trim();
+    if !key.is_empty() {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    let slots = body
+        .get("total_slots")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)?;
+    record_local_total_slots(url, slots);
+    Some(slots)
 }
 
 fn text_only_endpoints() -> &'static Mutex<std::collections::HashSet<String>> {
