@@ -794,6 +794,51 @@ class ContextBenchTests(unittest.TestCase):
             self.assertEqual(bench["baseUrl"], "http://127.0.0.1:9999/v1")
             self.assertEqual(bench["models"][0]["contextWindow"], 65536)
 
+    def test_build_vibe_harness_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cmd, env = run_bench.build_harness_command(
+                harness="vibe",
+                prompt="Fix bug",
+                proxy_url="http://127.0.0.1:9999",
+                upstream="http://127.0.0.1:8080/v1",
+                model="qwen4-35b-a3b",
+                repo=tmp_path,
+                entropy_bin="entropy",
+                max_steps=25,
+                temp_dir=tmp_path,
+                writable=True,
+                context_window=65536,
+            )
+            self.assertIn("--trust", cmd)
+            self.assertIn("auto-approve", cmd)
+            self.assertIn("qwen4-35b-a3b", cmd)
+            self.assertIn("-p", cmd)
+            vibe_home = Path(env["VIBE_HOME"])
+            cfg = (vibe_home / "config.toml").read_text(encoding="utf-8")
+            self.assertIn('api_base = "http://127.0.0.1:9999/v1"', cfg)
+            self.assertIn("max_context_length = 65536", cfg)
+            self.assertNotIn("[tools.edit]", cfg)
+            self.assertEqual(env["BENCH_API_KEY"], "bench-proxy")
+
+            ro_tmp = tmp_path / "ro"
+            ro_tmp.mkdir()
+            _, ro_env = run_bench.build_harness_command(
+                harness="vibe",
+                prompt="Explain code",
+                proxy_url="http://127.0.0.1:9999",
+                upstream="http://127.0.0.1:8080/v1",
+                model="qwen4-35b-a3b",
+                repo=tmp_path,
+                entropy_bin="entropy",
+                max_steps=25,
+                temp_dir=ro_tmp,
+                writable=False,
+            )
+            ro_cfg = (Path(ro_env["VIBE_HOME"]) / "config.toml").read_text(encoding="utf-8")
+            self.assertIn("[tools.edit]", ro_cfg)
+            self.assertIn("[tools.write_file]", ro_cfg)
+
     def test_summarize_trace_skips_zero_tool_warmup_probes_and_baseline_filters_scenarios(self) -> None:
         records = [
             {"model": "qwen4-35b-a3b", "prompt_tokens": 39, "completion_tokens": 12, "cached_tokens": 0, "tool_count": 0, "tools_chars": 0, "system_chars": 0, "latency_ms": 120},

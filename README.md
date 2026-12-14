@@ -114,7 +114,19 @@ profile = "claude"
 
 ## Context-Use Benchmark
 
-Entropy ships a reproducible recording-proxy benchmark in [`benchmarks/context-bench/`](benchmarks/context-bench/README.md) (`S1`–`S5`) that measures real server-reported `prompt_tokens`, tool-schema overhead, cumulative context growth, KV/prompt cache hit rates, slot affinity, verified multi-turn fix correctness, and tight-window compaction retention across all 5 harnesses (**Entropy**, **Pi**, **Codex CLI**, **OpenCode**, and **Claude Code**).
+Entropy ships a reproducible recording-proxy benchmark in [`benchmarks/context-bench/`](benchmarks/context-bench/README.md) (`S1`–`S6`, Capability `C1`–`C11`, Long-Context `L1`–`L2`) that measures real server-reported `prompt_tokens`, tool-schema overhead, cumulative context growth, KV/prompt cache hit rates, slot affinity, verified multi-turn fix correctness, and tight-window compaction retention across **Entropy**, **Pi**, **Mistral Vibe**, **OMP**, **Codex CLI**, **OpenCode**, and **Claude Code**.
+
+### Full-Suite 3-Trial Head-to-Head on Local Qwen 4 35B-A3B (`18 scenarios × 3 trials = 162 runs`)
+
+Measured live via `benchmarks/context-bench/run_bench.py --suite all --trials 3` on **`Qwen4-35B-A3B-UD-IQ4_XS`** (`IQ4_XS` 4.25 bpw, `llama-server` `1.1.1-dev` CUDA on RTX 4090 24 GiB + Ryzen 7 9800X3D, `--fit on -c 262144 -np 2 -kvu -fa on -ctk q8_0 -ctv q8_0 --jinja`):
+
+| Harness | Overall (18 scens) | Tight Window (`16k`/`24k`) | Standard/Large (15 scens) | Avg Step-0 Tok | Avg Cum. Prompt Tok | Avg Elapsed | Collapses | Blended Score |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Entropy** `v0.11.1` | **52/54 (96.3%)** | **9/9 (100%)** | **43/45 (95.6%)** | **1,513** | 180,975 | 65.6s | **0** | **0.9620** |
+| **Pi** `v1.8.0` | 50/54 (92.6%) | 7/9 (77.8%) | **43/45 (95.6%)** | 1,699 | **176,000** | **64.9s** | 1 | 0.9250 |
+| **Mistral Vibe** `v3.2.3` | 43/54 (79.6%) | 0/9 (0.0%) | **43/45 (95.6%)** | 10,299 | 469,417 | 140.0s | 9 | 0.7939 |
+
+- All three harnesses tied at **43/45 (95.6%)** on the 15 ample-context scenarios (including 6/6 on `L1` and `L2`), where Vibe's ~10.3k Step-0 overhead (`11` tools / `15.9 KB` + `24.7 KB` system prompt) still cost **2.4× more cumulative prompt tokens** and **1.5× longer runtime**. Under tight windows (`S5` `16k`, `C4`/`C11` `24k`), Entropy scored **9/9** while Vibe failed `S5` on startup and compaction-thrashed to timeout on `C4`/`C11`. See [COMPARISON.md](COMPARISON.md) for the full 18-scenario table and runtime breakdown.
 
 ### Live 5-Harness Head-to-Head on Local 12B & 27B Models (`64k` ctx, Agent Superviser / `llama.cpp`)
 
@@ -153,7 +165,7 @@ Measured live on this repository via `benchmarks/context-bench/proxy.py` on **Ge
 | | **Claude Code** `v2.1.326` | 12 | 11,498 | 26,527 | 246,366 | 90.6% | 330.7s | **PASS** |
 | | **OpenCode** `v2.4.1` | 2 | 10,427 | 29,925 | 40,352 | 26.3% | 360.1s | **FAIL** (timeout) |
 
-See [COMPARISON.md](COMPARISON.md) for the complete 40-run breakdown (including `S2` on Qwen 3.8 27B, `S4` on Gemma 4 12B, cold-start exact payload sizes, and protocol notes).
+See [COMPARISON.md](COMPARISON.md) for the complete 40-run 12B/27B breakdown and the 162-run Qwen 4 35B-A3B full-suite comparison (including Mistral Vibe, cold-start exact payload sizes, and protocol notes).
 
 Reproduce locally against Agent Superviser (`:8787`), `llama-server` (`:8080`), or any cloud API:
 

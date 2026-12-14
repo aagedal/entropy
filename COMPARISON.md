@@ -63,6 +63,7 @@ A common developer workflow is using a **fast, private local model** for everyda
 | **Pi** `v1.7.0` | Read-only (`--tools read,grep,find,ls`) | 4 / 3.0 KB | 5.3 KB | ~1,325 |
 | **Pi** `v1.7.0` | Build (default 4 tools) | 4 / 2.9 KB | 6.2 KB | ~1,422 |
 | **OpenCode** `v2.4.1` | Plan | 14 / 18.0 KB | 40.8 KB | ~10,453 (+2.2 KB title call) |
+| **Mistral Vibe** `v3.2.3` | Unified (`auto-approve`, isolated) | 11 / 15.9 KB | 41.4 KB | ~10,090 *(24.7 KB system prompt)* |
 | **Claude Code** `v2.1.326` | Plan (isolated) | 12 / 29.6–45.2 KB | 55.9–94.7 KB | ~12.8k–24.2k |
 | **Codex CLI** `v0.172.0` | Read-only | 19 / 158.6 KB | 177.0–181.2 KB | ~45.3k *(~7.4k on `llama-server`)* |
 
@@ -124,6 +125,68 @@ Measured live on the identical repository & endpoint (`n_ctx = 65,536`):
 - **Real 12B impact (`Gemma 4 12B`)**: On `S1`–`S3`, **Entropy** had the lowest Step-0 overhead (`617–623` tok), finished `S1` **3.4× faster with 7× fewer cumulative tokens than Pi**, and automatically delegated broad exploration (`S2`, `S3`) to its isolated `subagent` — cutting `S2` peak context by **47%** (`26.7k` vs `50.5k`, `2.4k` in main chat) and finishing `S3` in **61.3s** (`5,969` cum tok) while Pi and Claude Code timed out at `360s`.
 - **Verified multi-turn edit/debug (`S4` on `Qwen 3.8 27B`)**: **Entropy**, **Pi**, **Codex CLI**, and **Claude Code** all passed automated test verification (`cargo test -p entropy --lib context::tests` + new regression unit test); **OpenCode** timed out. Entropy maintained **99.98% step-to-step KV-cache prefix reuse** (`80.3%` cumulative cache hit across 8 steps) while exposing all 7 tools at just **1,372** Step-0 tokens.
 - **Local-server wire notes**: `llama-server`'s `/v1/responses` endpoint tokenizes Codex CLI's 19-tool (`158.6 KB`) payload at ~`7.4k` tokens because non-function built-in tool descriptors are filtered by the local shim (native OpenAI Responses tokenizes ~`45k`). For Claude Code v2.1 on local Qwen/Gemma Jinja templates, `proxy.py` folds mid-conversation `role: "system"` entries into the top-level `system` string after recording exact untouched payload sizes so local Jinja templates don't reject the request with HTTP 500.
+
+#### D. Full-Suite 3-Trial Head-to-Head on Local **Qwen 4 35B-A3B** (`qwen4-35b-a3b`, 18 scenarios × 3 trials = 162 runs)
+
+Measured across the complete Linux benchmark suite (`--suite all --trials 3`: Core `S1–S6`, Capability `C1–C4, C6–C11` with hidden post-run grading, and Long-Context `L1–L2`) comparing **Entropy `v0.11.1`**, **Pi `v1.8.0`**, and **Mistral Vibe `v3.2.3`** (`mistralai-vibe-harness 0.1.40`):
+
+- **Model**: `Qwen4-35B-A3B-UD-IQ4_XS` (2-shard GGUF, `IQ4_XS` 4.25 bpw, 32.0 GB on disk, 248,320 vocab, 1M native `n_ctx_train`).
+- **Runtime & Hardware**: `llama-server` `1.1.1-dev` (build `13045`, commit `330e9e899`, CUDA) on **NVIDIA GeForce RTX 4090** (24 GiB VRAM, 23,118 MiB allocated via `--fit on`) + **AMD Ryzen 7 9800X3D** (8C/16T) + 60 GiB RAM.
+- **Server Flags**: `--fit on -c 262144 -np 2 -kvu -fa on -ctk q8_0 -ctv q8_0 --jinja` (`256k` unified KV pool shared across 2 slots; `S5` overrides context to `16k`, `C4`/`C11` to `24k`, `L1`/`L2` capped at server `256k`).
+- **Runner Settings**: `480s` per-trial timeout (`900s` on `L1`, `1800s` on `L2`), isolated per-run harness configs (no user MCP/skills/telemetry/title calls), total wall-clock **4h 4m 48s**.
+
+**Overall & Context-Regime Rollup (3 trials per scenario):**
+
+| Subset | Harness | Pass | Avg Step-0 Tok | Avg Peak Tok | Avg Cum. Tok | Avg Cache Hit % | Avg Elapsed | Collapses | Blended Score |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Overall (18 scenarios)** | **Entropy** `v0.11.1` | **52/54 (96.3%)** | **1,513** | **18,633** | 180,975 | 84.6% | 65.6s | **0** | **0.9620** |
+| | **Pi** `v1.8.0` | 50/54 (92.6%) | 1,699 | 20,026 | **176,000** | 87.8% | **64.9s** | 1 | 0.9250 |
+| | **Mistral Vibe** `v3.2.3` | 43/54 (79.6%) | 10,299 | 32,002 | 469,417 | 92.3% | 140.0s | 9 | 0.7939 |
+| **Core (`S1–S6`)** | **Entropy** | **18/18 (100.0%)** | **1,075** | **14,114** | **69,188** | — | 32.4s | **0** | — |
+| | **Pi** | 17/18 (94.4%) | 1,428 | 18,723 | 91,290 | — | **22.1s** | 0 | — |
+| | **Mistral Vibe** | 15/18 (83.3%) | 10,070 | 24,125 | 188,396 | — | 37.9s | 3 | — |
+| **Capability (`C1–C4, C6–C11`)** | **Entropy** | **28/30 (93.3%)** | **1,778** | **16,068** | 179,670 | — | **84.0s** | **0** | — |
+| | **Pi** | 27/30 (90.0%) | 1,874 | 16,276 | **169,796** | — | 90.5s | 1 | — |
+| | **Mistral Vibe** | 22/30 (73.3%) | 10,433 | 29,957 | 536,693 | — | 209.5s | 6 | — |
+| **Long-Context (`L1–L2`)** | **Entropy** | **6/6 (100.0%)** | **1,503** | 45,014 | 522,862 | — | 73.3s | **0** | — |
+| | **Pi** | **6/6 (100.0%)** | 1,642 | **42,684** | **461,146** | — | **65.5s** | 0 | — |
+| | **Mistral Vibe** | **6/6 (100.0%)** | 10,202 | 65,858 | 976,098 | — | 99.3s | 0 | — |
+| **Tight-Window (`S5` 16k, `C4`/`C11` 24k)** | **Entropy** | **9/9 (100.0%)** | **1,501** | **10,737** | 135,585 | — | 55.6s | **0** | — |
+| | **Pi** | 7/9 (77.8%) | 1,766 | 16,973 | **93,518** | — | **43.3s** | 0 | — |
+| | **Mistral Vibe** | 0/9 (0.0%) | 10,462 | 9,218 | 523,142 | — | 320.6s | 9 | — |
+| **Standard / Large Window (15 scenarios)** | **Entropy** | **43/45 (95.6%)** | **1,516** | **20,213** | **190,053** | — | **67.6s** | **0** | — |
+| | **Pi** | **43/45 (95.6%)** | 1,686 | 20,637 | 192,496 | — | 69.2s | 1 | — |
+| | **Mistral Vibe** | **43/45 (95.6%)** | 10,277 | 36,559 | 458,672 | — | 103.9s | 0 | — |
+
+**Per-Scenario Breakdown (Pass Rate · Avg Cumulative Prompt Tokens · Avg Elapsed across 3 trials):**
+
+| Scenario | Window | Entropy | Pi `v1.8.0` | Mistral Vibe `v3.2.3` |
+| :--- | :--- | :--- | :--- | :--- |
+| `S1-cold-question` | 256k | **3/3** · 33.3k tok · 13.9s | **3/3** · 33.6k tok · **7.8s** | **3/3** · 109.0k tok · 16.8s |
+| `S2-multi-read-explore` | 256k | **3/3** · **247.8k** tok · 70.4s | **3/3** · 293.4k tok · **38.6s** | **3/3** · 491.8k tok · 65.1s |
+| `S3-long-context-pressure` | 256k | **3/3** · **47.1k** tok · 52.6s | **3/3** · 78.9k tok · **30.8s** | **3/3** · 192.2k tok · 54.5s |
+| `S4-multi-turn-fix` | 256k | **3/3** · **60.8k** tok · 38.0s | **3/3** · 92.9k tok · **32.8s** | **3/3** · 222.3k tok · 66.7s |
+| `S5-compaction-retention` | **16k** | **3/3** · **5.6k** tok · **5.6s** | 2/3 · 27.0k tok · 9.4s | 0/3 *(compaction-threshold error)* |
+| `S6-lsp-refactor` | 256k | **3/3** · **20.6k** tok · 13.9s | **3/3** · 22.0k tok · **13.0s** | **3/3** · 115.1k tok · 22.6s |
+| `C1-rust-bug-hunt` | 256k | **3/3** · 110.7k tok · 92.5s | **3/3** · **86.4k** tok · **74.0s** | **3/3** · 379.9k tok · 177.4s |
+| `C2-python-dag-feature` | 256k | 2/3 · 207.0k tok · 100.5s | **3/3** · **193.0k** tok · **96.1s** | 2/3 · 421.3k tok · 119.2s |
+| `C3-ts-api-refactor` | 256k | **3/3** · 60.8k tok · 42.8s | **3/3** · **51.9k** tok · **39.9s** | **3/3** · 220.0k tok · 84.5s |
+| `C4-rust-wal-compaction` | **24k** | **3/3** · 302.7k tok · 110.8s | 2/3 · **159.8k** tok · **76.6s** | 0/3 *(3/3 timeout, 767k tok)* |
+| `C6-python-sqlite-migrations` | 256k | 2/3 · **139.4k** tok · **69.5s** | **3/3** · 199.4k tok · 82.7s | **3/3** · 325.8k tok · 92.5s |
+| `C7-ts-async-rate-limiter` | 256k | **3/3** · **145.2k** tok · **65.2s** | **3/3** · 151.9k tok · 69.2s | **3/3** · 356.0k tok · 120.4s |
+| `C8-c-ringbuf-protocol` | 256k | **3/3** · 508.3k tok · **165.0s** | 2/3 *(1 timeout)* · 470.5k tok · 278.7s | **3/3** · 1.14M tok · 243.7s |
+| `C9-rust-expr-interpreter` | 256k | **3/3** · **106.2k** tok · **68.2s** | **3/3** · 216.3k tok · 75.8s | **3/3** · 671.9k tok · 214.8s |
+| `C10-python-http-router` | 256k | **3/3** · 117.9k tok · 74.6s | 2/3 · **75.0k** tok · **68.0s** | 2/3 · 279.0k tok · 81.9s |
+| `C11-ts-crdt-merge` | **24k** | **3/3** · 98.4k tok · 50.4s | **3/3** · **93.8k** tok · **43.8s** | 0/3 *(3/3 timeout, 802k tok)* |
+| `L1-256k-ledger-audit` | 256k | **3/3** · **198.0k** tok · **36.7s** | **3/3** · 266.2k tok · 47.2s | **3/3** · 909.3k tok · 70.2s |
+| `L2-1m-monorepo-migration` | 256k | **3/3** · 847.7k tok · 109.8s | **3/3** · **656.1k** tok · **83.9s** | **3/3** · 1.04M tok · 128.3s |
+
+**Key takeaways from the 162-run Qwen 4 35B-A3B benchmark:**
+- **Ample-window parity, 2.4× token tax:** On the 15 scenarios with a full 256k window, **Entropy**, **Pi**, and **Mistral Vibe** all tied at **43/45 (95.6%)** — including 6/6 on the large-codebase `L1` and `L2` migrations. Even there, Vibe's ~10.3k-token Step-0 overhead (`41.4 KB`: 11 tools / `15.9 KB` + `24.7 KB` system prompt) drove **2.4× higher cumulative prompt tokens** (`458.7k` vs `190.1k` Entropy / `192.5k` Pi), **1.8× higher peak context** (`36.6k` vs `20.2k` / `20.6k`), and **1.5× longer runtime** (`103.9s` vs `67.6s` / `69.2s`).
+- **Tight-window cliff (`16k`–`24k`):** The entire pass-rate gap came from memory-constrained context windows (`S5`, `C4`, `C11`), where **Entropy** scored **9/9 (100%)**, **Pi** scored **7/9 (77.8%)**, and **Mistral Vibe** scored **0/9 (0%)**:
+  - At `16k` (`S5`), Vibe refuses to start (*"The model's compaction threshold is too small to hold Vibe's system prompt, tools and compaction prompt"*).
+  - At `24k` (`C4`, `C11`), Vibe starts at ~`10.4k` tokens, hits auto-compaction by step 4 (~`12.4k` tokens), and enters a compaction-thrash loop every 2 steps for 60–73 steps until the 480s timeout.
+- **Zero-collapse consistency:** Across all 54 trials, **Entropy** had **0 timeouts and 0 errors** (blended score **0.9620** vs Pi's **0.9250** with 1 timeout on `C8`, and Vibe's **0.7939** with 6 timeouts + 3 window errors).
 
 ### 5. TUI UX & Interaction Ergonomics
 All four harnesses have converged on a core set of high-leverage terminal ergonomics, with distinct twists:

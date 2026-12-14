@@ -15,6 +15,7 @@ HARNESS_COLORS: dict[str, str] = {
     "opencode": "#7c3aed",
     "pi": "#dc2626",
     "omp": "#0891b2",
+    "vibe": "#ea580c",
 }
 FALLBACK_PALETTE: list[str] = [
     "#2563eb",
