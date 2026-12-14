@@ -510,6 +510,9 @@ pub struct Workspace {
     /// Additional custom secret environment variable names to mask in tool outputs.
     secret_env_vars: Vec<String>,
     edits: bool,
+    /// When `true`, exposes only the `bash` tool (minimal context mode) and refuses other
+    /// built-in workspace tools even if invoked directly.
+    bash_only: bool,
     /// Lazily cached tool schemas so every tool call can reuse parameter schemas without
     /// rebuilding the full OpenAI tool definitions JSON array.
     cached_defs: OnceLock<Vec<Value>>,
@@ -558,8 +561,22 @@ impl Workspace {
             block_anchor_threshold: edit::DEFAULT_BLOCK_ANCHOR_THRESHOLD,
             secret_env_vars: Vec::new(),
             edits,
+            bash_only: false,
             cached_defs: OnceLock::new(),
         })
+    }
+
+    /// Enables minimal context (bash-only) mode: exposes only the `bash` tool schema and refuses
+    /// structured file tools (`read`, `glob`, `grep`, `write`, `edit`, `lsp`).
+    pub fn with_bash_only(mut self, bash_only: bool) -> Self {
+        self.bash_only = bash_only;
+        self.cached_defs = OnceLock::new();
+        self
+    }
+
+    /// Returns `true` when this workspace is restricted to the `bash` tool only.
+    pub fn is_bash_only(&self) -> bool {
+        self.bash_only
     }
 
     /// Configures the `BlockAnchor` fuzzy similarity threshold used by `edit`
@@ -747,12 +764,39 @@ impl Workspace {
                 }
             })
         };
+        if self.bash_only {
+            let mut tools = Vec::new();
+            if let Some(runner) = &self.runner {
+                let desc = if runner.is_sandboxed() {
+                    format!(
+                        "Run a sandboxed {} command from the main folder.",
+                        runner.shell_description()
+                    )
+                } else {
+                    format!(
+                        "Run a {} command in the main folder.",
+                        runner.shell_description()
+                    )
+                };
+                tools.push(tool(
+                    "bash",
+                    &desc,
+                    json!({
+                        "command": { "type": "string" },
+                        "timeout": { "type": "integer", "description": "Secs (1..600)" }
+                    }),
+                    &["command"],
+                ));
+            }
+            return tools;
+        }
         let mut tools = vec![
             tool(
                 "read",
-                "Read file (text/image), dir, or symbol outline (`outline: true`).",
+                "Read file (text/image), batch (`paths`), dir, or symbol outline (`outline: true`).",
                 json!({
                     "path": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Batch multiple files" },
                     "offset": { "type": "integer", "description": "1-based line" },
                     "limit": { "type": "integer" },
                     "outline": { "type": "boolean" },
@@ -760,7 +804,7 @@ impl Workspace {
                     "full_lines": { "type": "boolean", "description": "No line clip" },
                     "force": { "type": "boolean", "description": "Skip dedup" }
                 }),
-                &["path"],
+                &[],
             ),
             tool(
                 "glob",
@@ -967,6 +1011,11 @@ impl Workspace {
             Ok(Value::Object(map)) => Value::Object(map),
             _ => return format!("Error: the arguments aren't a JSON object: {}", clip(arguments, 200)),
         };
+        if self.bash_only && name != "bash" {
+            return format!(
+                "Error: minimal context mode only exposes the `bash` tool (`{name}` is disabled)."
+            );
+        }
         let read_budget = max_inline_chars.unwrap_or(MAX_RESULT);
         let result = match name {
             "read" => self.read(&args, read_budget, cancel.clone()).await,
@@ -1118,46 +1167,75 @@ impl Workspace {
     }
 
     async fn collect_lazy_subdir_instructions(&self, args: &Value) -> Option<String> {
-        let raw_path = args
+        let mut raw_paths: Vec<String> = Vec::new();
+        if let Some(p) = args
             .get("path")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_string();
+            .filter(|s| !s.is_empty())
+        {
+            raw_paths.push(p.to_string());
+        }
+        if let Some(arr) = args.get("paths").and_then(Value::as_array) {
+            for item in arr {
+                if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && !raw_paths.iter().any(|existing| existing == p)
+                {
+                    raw_paths.push(p.to_string());
+                }
+            }
+        }
+        if raw_paths.is_empty() {
+            return None;
+        }
         let resolver = Arc::clone(&self.resolver);
         let main_root = self.main().to_path_buf();
         let tracker = Arc::clone(&self.read_tracker);
         tokio::task::spawn_blocking(move || {
-            let resolved = resolver.resolve(&raw_path, Access::Read).ok()?;
-            if !resolved.starts_with(&main_root) || resolved == main_root {
-                return None;
+            let mut notes = Vec::new();
+            for raw_path in raw_paths {
+                let Ok(resolved) = resolver.resolve(&raw_path, Access::Read) else {
+                    continue;
+                };
+                if !resolved.starts_with(&main_root) || resolved == main_root {
+                    continue;
+                }
+                let leaf_dir = if resolved.is_dir() {
+                    resolved.as_path()
+                } else {
+                    let Some(parent) = resolved.parent() else {
+                        continue;
+                    };
+                    parent
+                };
+                if leaf_dir == main_root {
+                    continue;
+                }
+                let Some((canon_root, canon_target, chain)) =
+                    crate::prompt::collect_subdirectory_instruction_chain(&main_root, &resolved)
+                else {
+                    continue;
+                };
+                let unseen: Vec<PathBuf> = {
+                    let mut guard = tracker
+                        .loaded_instruction_dirs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    chain
+                        .into_iter()
+                        .filter(|dir| guard.insert(dir.clone()))
+                        .collect()
+                };
+                // Mutex is dropped before any disk reads occur.
+                if let Some(note) = crate::prompt::read_subdirectory_instructions_in_dirs(
+                    &canon_root,
+                    &canon_target,
+                    &unseen,
+                ) {
+                    notes.push(note);
+                }
             }
-            let leaf_dir = if resolved.is_dir() {
-                resolved.as_path()
-            } else {
-                resolved.parent()?
-            };
-            if leaf_dir == main_root {
-                return None;
-            }
-            let (canon_root, canon_target, chain) =
-                crate::prompt::collect_subdirectory_instruction_chain(&main_root, &resolved)?;
-            let unseen: Vec<PathBuf> = {
-                let mut guard = tracker
-                    .loaded_instruction_dirs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                chain
-                    .into_iter()
-                    .filter(|dir| guard.insert(dir.clone()))
-                    .collect()
-            };
-            // Mutex is dropped before any disk reads occur.
-            crate::prompt::read_subdirectory_instructions_in_dirs(
-                &canon_root,
-                &canon_target,
-                &unseen,
-            )
+            (!notes.is_empty()).then(|| notes.join(""))
         })
         .await
         .ok()
@@ -1182,7 +1260,75 @@ impl Workspace {
         byte_budget: usize,
         cancel: watch::Receiver<bool>,
     ) -> Result<String, String> {
-        let raw_path = str_arg(args, "path")?.to_string();
+        const MAX_BATCH_READ_PATHS: usize = 24;
+        let mut batch_paths: Vec<String> = Vec::new();
+        if let Some(p) = args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            batch_paths.push(p.to_string());
+        }
+        if let Some(arr) = args.get("paths").and_then(Value::as_array) {
+            for item in arr {
+                let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if !batch_paths.iter().any(|existing| existing == s) {
+                    batch_paths.push(s.to_string());
+                }
+            }
+        }
+        if batch_paths.is_empty() {
+            return Err("read requires `path` or a non-empty `paths` array".into());
+        }
+        if batch_paths.len() == 1 {
+            return self
+                .read_single(&batch_paths[0], args, byte_budget, cancel, true)
+                .await;
+        }
+        let truncated_count = batch_paths.len().saturating_sub(MAX_BATCH_READ_PATHS);
+        batch_paths.truncate(MAX_BATCH_READ_PATHS);
+
+        let total_files = batch_paths.len();
+        let mut out = String::new();
+        for (idx, raw_path) in batch_paths.iter().enumerate() {
+            if *cancel.borrow() {
+                out.push_str("\n[batch read cancelled]\n");
+                break;
+            }
+            let remaining_files = total_files - idx;
+            let remaining_budget = byte_budget.saturating_sub(out.len());
+            let per_file_budget = (remaining_budget / remaining_files).max(512);
+            if idx > 0 && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            match self
+                .read_single(raw_path, args, per_file_budget, cancel.clone(), false)
+                .await
+            {
+                Ok(section) => out.push_str(&section),
+                Err(err) => out.push_str(&format!("[{raw_path} — error: {err}]\n")),
+            }
+        }
+        if truncated_count > 0 {
+            out.push_str(&format!(
+                "\n[batch read capped at {MAX_BATCH_READ_PATHS} files; {truncated_count} additional path(s) omitted — call read(paths=...) again for the rest]\n"
+            ));
+        }
+        Ok(out)
+    }
+
+    async fn read_single(
+        &self,
+        raw_path: &str,
+        args: &Value,
+        byte_budget: usize,
+        cancel: watch::Receiver<bool>,
+        allow_inline_image: bool,
+    ) -> Result<String, String> {
+        let raw_path = raw_path.to_string();
         let outline_flag = args.get("outline").and_then(Value::as_bool).unwrap_or(false);
         let dir_offset = args
             .get("offset")
@@ -1241,6 +1387,12 @@ impl Workspace {
                 .map_err(|e| format!("read task failed: {e}"))??
         };
         if let Some(mime) = crate::attachments::detect_mime(&bytes) {
+            if !allow_inline_image {
+                return Ok(format!(
+                    "[{shown} — image ({mime}, {} bytes); call read(path={shown:?}) individually to inspect image]\n",
+                    bytes.len()
+                ));
+            }
             if bytes.len() > crate::attachments::MAX_IMAGE_BYTES {
                 return Err(format!(
                     "{shown} is an image ({mime}) too large to inline ({} bytes; max {} MiB)",

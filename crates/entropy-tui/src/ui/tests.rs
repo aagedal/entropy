@@ -808,11 +808,15 @@ fn renders_status_overlay_split_diff_and_router_model_badges() {
                 id: "gemma-4-12b".into(),
                 context_window: Some(65_536),
                 load_status: Some(entropy::ModelLoadStatus::Loaded),
+                label: None,
+                rank: None,
             },
             ModelInfo {
                 id: "qwen3-32b".into(),
                 context_window: Some(65_536),
                 load_status: Some(entropy::ModelLoadStatus::Unloaded),
+                label: None,
+                rank: None,
             },
         ],
         source_label: "llama-server".into(),
@@ -1559,8 +1563,11 @@ fn welcome_crest_fractional_context_gauge_live_flair_and_steer_order() {
     wide.draw(|f| draw(f, &state)).unwrap();
     let welcome_screen = render_buf_text(wide.backend().buffer());
     assert!(
-        welcome_screen.contains("◢◈◆◈◣") && welcome_screen.contains("feat/tui") && welcome_screen.contains("/theme"),
-        "expected welcome crest, branch, and /theme chip:\n{welcome_screen}"
+        welcome_screen.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+            && welcome_screen.contains("ENTROPY")
+            && welcome_screen.contains("feat/tui")
+            && welcome_screen.contains("/theme"),
+        "expected 3D Braille welcome card, branch, and /theme chip:\n{welcome_screen}"
     );
 
     // Narrow split collapses crest cleanly without panics.
@@ -1936,13 +1943,22 @@ fn launch_screen_animates_across_ticks_and_caches_diff_and_cow_sanitizer() {
     state.tick = 0;
     term.draw(|f| draw(f, &state)).unwrap();
     let frame0 = render_buf_text(term.backend().buffer());
-    assert!(frame0.contains("◢◈◆◈◣") && frame0.contains("◈"), "{frame0}");
+    assert!(
+        frame0.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+            && frame0.contains("order")
+            && frame0.contains("◈"),
+        "{frame0}"
+    );
 
-    state.tick = 7;
+    state.tick = 76;
     term.draw(|f| draw(f, &state)).unwrap();
-    let frame7 = render_buf_text(term.backend().buffer());
-    assert!(frame7.contains("◢◇❖◇◣"), "expected prism core to animate on tick 7:\n{frame7}");
-    assert_ne!(frame0, frame7, "launch screen should visibly animate across ticks");
+    let frame76 = render_buf_text(term.backend().buffer());
+    assert!(
+        frame76.chars().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+            && frame76.contains("dispersion"),
+        "expected 3D Braille animation to transition into dispersion phase on tick 76:\n{frame76}"
+    );
+    assert_ne!(frame0, frame76, "launch screen should visibly animate across ticks");
 
     // 3. Diff overlay populates and reuses `diff_cache` across scroll frames.
     let diff_lines: Vec<String> = (0..120)
@@ -2851,6 +2867,144 @@ fn context_overlay_renders_stacked_bar_breakdown_and_goal_header_badge() {
             "expected `{needle}` in rendered /context overlay:\n{screen}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn slash_popup_and_list_overlays_center_selection_with_context_above_and_below() {
+    // 1. Unit checks for centered_scroll_window across edges and mid-list.
+    assert_eq!(centered_scroll_window(0, 0, 9), (0, 0));
+    assert_eq!(centered_scroll_window(47, 0, 9), (0, 9));
+    assert_eq!(centered_scroll_window(47, 3, 9), (0, 9));
+    assert_eq!(centered_scroll_window(47, 4, 9), (0, 9));
+    assert_eq!(centered_scroll_window(47, 5, 9), (1, 10));
+    assert_eq!(centered_scroll_window(47, 32, 9), (28, 37)); // 4 above (28..32), 4 below (33..37)
+    assert_eq!(centered_scroll_window(47, 46, 9), (38, 47)); // clamped cleanly at bottom
+    assert_eq!(centered_scroll_window(5, 3, 9), (0, 5));     // shorter than window
+
+    // 2. End-to-end render of `/` popup at mid-list selection shows items both above and below.
+    let tmp = std::env::temp_dir().join(format!("entropy-tui-slash-center-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = ChatStore::at(tmp.join("chats"));
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: Vec::new(),
+        source_label: "llama-server".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        first_step_effort: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        tmp.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        entropy::Chat::new("slash-center"),
+    );
+    state.composer.text = "/".into();
+    state.composer.cursor = 1;
+    let suggestions = state.slash_suggestions();
+    assert!(suggestions.len() > 20, "expected plenty of slash commands");
+    let mid = suggestions.len() / 2;
+    state.slash_selected = mid;
+
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    let rows: Vec<&str> = screen.lines().collect();
+    let sel_row = rows
+        .iter()
+        .position(|line| line.contains("▸ ") && line.contains(&suggestions[mid].label))
+        .unwrap_or_else(|| panic!("selected slash command not rendered:\n{screen}"));
+    let prev_row = rows
+        .iter()
+        .position(|line| line.contains(&suggestions[mid - 1].label))
+        .unwrap_or_else(|| panic!("command above selection not rendered:\n{screen}"));
+    let next_row = rows
+        .iter()
+        .position(|line| line.contains(&suggestions[mid + 1].label))
+        .unwrap_or_else(|| panic!("command below selection not rendered:\n{screen}"));
+    let next3_row = rows
+        .iter()
+        .position(|line| line.contains(&suggestions[mid + 3].label))
+        .unwrap_or_else(|| panic!("command 3 rows below selection not rendered:\n{screen}"));
+    assert!(prev_row < sel_row && sel_row < next_row && next_row < next3_row);
+
+    // 3. Scrollable list overlay (`Overlay::Models`) also keeps items visible below selection.
+    let models: Vec<entropy::ModelInfo> = (0..30)
+        .map(|i| entropy::ModelInfo::new(format!("model-{i:02}"), Some(32_768)))
+        .collect();
+    state.overlay = Some(Overlay::Models {
+        items: models,
+        filter: String::new(),
+        selected: 15,
+        loading: false,
+        error: None,
+    });
+    term.draw(|f| draw(f, &state)).unwrap();
+    let modal_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        modal_screen
+            .lines()
+            .any(|line| line.contains("▸") && line.contains("model-15")),
+        "{modal_screen}"
+    );
+    assert!(modal_screen.contains("model-13"), "expected models above selection:\n{modal_screen}");
+    assert!(modal_screen.contains("model-17"), "expected models below selection:\n{modal_screen}");
+
+    // 4. `/width` caps and centers conversation column width on wide terminals.
+    state.overlay = None;
+    let _ = state.handle_slash_command("/width 80");
+    assert_eq!(state.config.max_conversation_width, Some(80));
+    let mut wide_term = Terminal::new(TestBackend::new(160, 30)).unwrap();
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    assert_eq!(state.composer_width.get(), 78); // 80 - 2 borders
+    let _ = state.handle_slash_command("/width off");
+    assert_eq!(state.config.max_conversation_width, None);
+
+    // 5. System prompt includes the active model identifier.
+    let mut pcfg = entropy::PromptConfig::local("demo", tmp.clone(), "bash");
+    pcfg.model = Some("qwen4-35b-a3b".into());
+    assert!(entropy::prompt::build(&pcfg).contains("Model: qwen4-35b-a3b"));
+
+    // 6. Minimal context confirmation modal and active header/composer badges render cleanly.
+    let _ = state.handle_slash_command("/minimal on");
+    assert!(matches!(state.overlay, Some(Overlay::MinimalConfirm)));
+    let mut modal_term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    modal_term.draw(|f| draw(f, &state)).unwrap();
+    let warn_screen = render_buf_text(modal_term.backend().buffer());
+    assert!(warn_screen.contains("Minimal Context Mode"), "{warn_screen}");
+    assert!(warn_screen.contains("Security Warning"), "{warn_screen}");
+    assert!(warn_screen.contains("Enable + OS sandbox"), "{warn_screen}");
+
+    state.overlay = None;
+    state.enable_minimal_context(false);
+    modal_term.draw(|f| draw(f, &state)).unwrap();
+    let active_screen = render_buf_text(modal_term.backend().buffer());
+    assert!(active_screen.contains("MINIMAL"), "{active_screen}");
+    assert!(active_screen.contains("Minimal (bash-only"), "{active_screen}");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

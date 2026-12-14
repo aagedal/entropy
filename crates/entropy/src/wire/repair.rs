@@ -161,12 +161,14 @@ fn coerce_bare_string_to_object(bare: String, schema: &Value) -> Option<Value> {
     if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
         return None;
     }
-    let required = schema.get("required")?.as_array()?;
-    if required.len() != 1 {
-        return None;
-    }
-    let param_name = required[0].as_str()?;
-    let prop_schema = schema.get("properties")?.get(param_name)?;
+    let required = schema.get("required").and_then(Value::as_array);
+    let props = schema.get("properties")?.as_object()?;
+    let param_name = match required.map(Vec::as_slice) {
+        Some([only]) => only.as_str()?,
+        Some([]) | None if props.contains_key("path") && props.contains_key("paths") => "path",
+        _ => return None,
+    };
+    let prop_schema = props.get(param_name)?;
     if !schema_accepts_type(prop_schema, "string") || schema_accepts_non_string(prop_schema) {
         return None;
     }

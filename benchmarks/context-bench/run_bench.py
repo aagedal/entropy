@@ -7,7 +7,7 @@ peak context usage, and KV/prompt cache hit rates across coding agent harnesses 
 coding scenarios (not just "hi").
 
 Supports:
-  - Recording-proxy harnesses: entropy, claude (via ANTHROPIC_BASE_URL), pi, omp, opencode, codex, vibe
+  - Recording-proxy harnesses: entropy, claude (via ANTHROPIC_BASE_URL), pi, omp, opencode, codex, vibe, a0lite
   - Native telemetry imports (--import-telemetry): e.g. Antigravity or any closed-source harness
     whose traffic cannot be routed through a plain localhost HTTP proxy.
 """
@@ -183,6 +183,20 @@ def extract_final_text_for_verify(harness: str, raw_stdout: str) -> str:
                 continue
             if ev.get("type") == "result" and isinstance(ev.get("result"), str) and ev["result"].strip():
                 last_msg = ev["result"]
+        if last_msg:
+            return last_msg
+    elif harness == "a0lite":
+        last_msg = ""
+        for line in raw_stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(ev.get("assistant"), str) and ev["assistant"].strip():
+                last_msg = ev["assistant"]
         if last_msg:
             return last_msg
     return raw_stdout
@@ -692,7 +706,7 @@ def summarize_trace(
     }
 
 
-VALID_HARNESSES: tuple[str, ...] = ("entropy", "claude", "codex", "opencode", "pi", "omp", "vibe")
+VALID_HARNESSES: tuple[str, ...] = ("entropy", "claude", "codex", "opencode", "pi", "omp", "vibe", "a0lite")
 DEFAULT_TOKEN_COST_WEIGHT = 0.005
 
 
@@ -1201,6 +1215,23 @@ def resolve_vibe_bin() -> str:
     return "vibe"
 
 
+def resolve_a0lite_bin() -> str:
+    for name in ("a0lite", "a0"):
+        found = shutil.which(name)
+        if found:
+            return found
+        local_bin = Path.home() / ".local" / "bin" / name
+        if local_bin.is_file():
+            return str(local_bin)
+    return "a0lite"
+
+
+def build_harness_stdin(harness: str, prompt: str) -> str | None:
+    if harness == "a0lite":
+        return json.dumps({"message": prompt}, ensure_ascii=False) + "\n"
+    return None
+
+
 def build_harness_command(
     harness: str,
     prompt: str,
@@ -1583,7 +1614,49 @@ def build_harness_command(
         ]
         return cmd, env
 
-    raise ValueError(f"Unknown harness `{harness}` (expected: entropy, claude, codex, opencode, pi, omp, vibe)")
+    if harness == "a0lite":
+        a0_bin = resolve_a0lite_bin()
+        a0_home = (temp_dir or Path(tempfile.mkdtemp(prefix="entropy-bench-a0lite-"))) / "a0lite-home"
+        cfg_dir = a0_home / "config" / ".a0lite"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        real_home = Path.home()
+        env.setdefault("CARGO_HOME", str(real_home / ".cargo"))
+        env.setdefault("RUSTUP_HOME", str(real_home / ".rustup"))
+        env["HOME"] = str(a0_home)
+        env["A0LITE_HOME"] = str(a0_home)
+        up_lower = upstream.lower()
+        if "api.openai.com" in up_lower and env.get("OPENAI_API_KEY"):
+            api_key = "$OPENAI_API_KEY"
+        elif "anthropic.com" in up_lower and env.get("ANTHROPIC_API_KEY"):
+            api_key = "$ANTHROPIC_API_KEY"
+        else:
+            api_key = "bench-proxy"
+        settings: dict[str, Any] = {
+            "provider": "bench",
+            "model": model,
+            "update": "off",
+            "plugins": {"a0lite/update": False},
+            "providers": {
+                "bench": {
+                    "title": "BenchProxy",
+                    "url": f"{proxy_url}/v1",
+                    "key": api_key,
+                }
+            },
+        }
+        if context_window:
+            settings["context"] = {
+                "compact": max(1024, int(context_window * 0.75)),
+                "limit": int(context_window),
+            }
+        (cfg_dir / "config.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+        # Mark repo and ancestor paths as untrusted in isolated bench mode so project overrides do not load or warn.
+        trust_map = {str(p): False for p in (repo, *repo.parents)}
+        (a0_home / "trust.json").write_text(json.dumps(trust_map, indent=2) + "\n", encoding="utf-8")
+        cmd = [a0_bin, "--isolated", "pipe"]
+        return cmd, env
+
+    raise ValueError(f"Unknown harness `{harness}` (expected: entropy, claude, codex, opencode, pi, omp, vibe, a0lite)")
 
 
 def run_one(
@@ -1687,11 +1760,13 @@ def run_one(
                 cargo_target_dir=effective_target_dir,
                 enable_lsp=enable_lsp,
             )
+            stdin_text = build_harness_stdin(harness, prompt)
             try:
                 proc = subprocess.run(
                     cmd,
                     cwd=str(work_repo),
                     env=env,
+                    input=stdin_text,
                     capture_output=True,
                     text=True,
                     timeout=effective_timeout_s,
@@ -1807,7 +1882,7 @@ def main() -> int:
     parser.add_argument(
         "--harnesses",
         default="entropy",
-        help="Comma-separated harnesses to run: entropy,claude,codex,opencode,pi,omp,vibe",
+        help="Comma-separated harnesses to run: entropy,claude,codex,opencode,pi,omp,vibe,a0lite",
     )
     parser.add_argument(
         "--suite",

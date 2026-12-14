@@ -74,7 +74,10 @@ pub fn build_responses_request_with_options(
         body["max_output_tokens"] = json!(max);
     }
     match reasoning_effort {
-        ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
+        ReasoningEffort::Low
+        | ReasoningEffort::Medium
+        | ReasoningEffort::High
+        | ReasoningEffort::XHigh => {
             let mut reasoning_obj = serde_json::Map::new();
             reasoning_obj.insert("effort".into(), json!(reasoning_effort.config_value()));
             if reasoning_summary != ReasoningSummary::None {

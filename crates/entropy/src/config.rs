@@ -759,6 +759,11 @@ pub struct EntropyConfig {
     /// Opt-in session-scoped `cwd` and exported env persistence across `bash` tool calls (`false` by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_shell: Option<bool>,
+    /// Opt-in minimal context (bash-only) mode (`false` by default): exposes only `bash` and
+    /// defaults approvals to `never` (with catastrophic + recursive `rm` guards still active).
+    /// Security-sensitive in project `.entropy/config.toml` (requires workspace trust).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimal_context: Option<bool>,
     /// Context compaction settings (`[compaction]`: `buffer` and `background`).
     #[serde(default, skip_serializing_if = "CompactionConfig::is_empty")]
     pub compaction: CompactionConfig,
@@ -781,6 +786,10 @@ pub struct EntropyConfig {
     /// Persisted TUI theme preset (`dark` | `tokyo` | `catppuccin` | `gruvbox` | `synthwave` | `light` | `ansi` | `mono`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Optional maximum column width for the conversation transcript and composer on wide
+    /// terminals (clamped to `>= 40` columns; unset uses the full terminal width).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_conversation_width: Option<u16>,
     /// Map macOS Option-composed characters (`π`, `µ`, `®`, `∫`, `ƒ`, `∂`) to Alt shortcuts.
     /// Defaults to `true` on macOS and `false` elsewhere; set `true` on Linux/Windows when driving
     /// Entropy remotely from a Mac terminal without Option-as-Meta, or `false` on macOS to type
@@ -898,6 +907,7 @@ impl std::fmt::Debug for EntropyConfig {
             temperature,
             top_p,
             persistent_shell,
+            minimal_context,
             compaction,
             approvals,
             permissions,
@@ -906,6 +916,7 @@ impl std::fmt::Debug for EntropyConfig {
             show_thinking,
             expand_tools,
             theme,
+            max_conversation_width,
             macos_option_shortcuts,
             post_edit_check,
             post_edit_check_timeout_secs,
@@ -936,6 +947,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("temperature", temperature)
             .field("top_p", top_p)
             .field("persistent_shell", persistent_shell)
+            .field("minimal_context", minimal_context)
             .field("compaction", compaction)
             .field("approvals", approvals)
             .field("permissions", permissions)
@@ -944,6 +956,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("show_thinking", show_thinking)
             .field("expand_tools", expand_tools)
             .field("theme", theme)
+            .field("max_conversation_width", max_conversation_width)
             .field("macos_option_shortcuts", macos_option_shortcuts)
             .field("post_edit_check", post_edit_check)
             .field("post_edit_check_timeout_secs", post_edit_check_timeout_secs)
@@ -1373,6 +1386,7 @@ impl EntropyConfig {
         safe.show_thinking = self.show_thinking;
         safe.expand_tools = self.expand_tools;
         safe.theme = self.theme.clone();
+        safe.max_conversation_width = self.max_conversation_width;
         safe.macos_option_shortcuts = self.macos_option_shortcuts;
 
         // Disabling background compaction is safe; enabling it or altering the compaction buffer
@@ -1447,6 +1461,15 @@ impl EntropyConfig {
                 sensitive.push("persistent_shell = true (persists shell cwd/env across calls)".into());
             }
             Some(false) => safe.persistent_shell = Some(false),
+            None => {}
+        }
+        match self.minimal_context {
+            Some(true) => {
+                sensitive.push(
+                    "minimal_context = true (bash-only mode with automatic tool approvals)".into(),
+                );
+            }
+            Some(false) => safe.minimal_context = Some(false),
             None => {}
         }
 
@@ -2054,6 +2077,9 @@ impl EntropyConfig {
         if other.persistent_shell.is_some() {
             self.persistent_shell = other.persistent_shell;
         }
+        if other.minimal_context.is_some() {
+            self.minimal_context = other.minimal_context;
+        }
         self.compaction.merge(other.compaction);
         if other_approvals.is_some() {
             self.approvals = other_approvals;
@@ -2075,6 +2101,9 @@ impl EntropyConfig {
         }
         if other.theme.is_some() {
             self.theme = other.theme;
+        }
+        if other.max_conversation_width.is_some() {
+            self.max_conversation_width = other.max_conversation_width;
         }
         if other.macos_option_shortcuts.is_some() {
             self.macos_option_shortcuts = other.macos_option_shortcuts;

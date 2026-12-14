@@ -2584,3 +2584,36 @@ done
     drop(mgr);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn pending_mcp_provider_exposes_connecting_namespaces_and_waits_for_manager() {
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let provider = PendingMcpProvider::new(vec!["github".into(), "linear".into()], rx);
+    let defs = provider.definitions();
+    assert_eq!(defs.len(), 2);
+    assert!(
+        defs[0]["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("github, linear")
+    );
+    assert!(provider.handles("mcp_discover"));
+    assert!(!provider.needs_approval("mcp_discover", ApprovalPolicy::Commands));
+    assert!(provider.needs_approval("mcp_call", ApprovalPolicy::Commands));
+
+    // Deliver a ready McpManager asynchronously while `mcp_discover` is awaiting it.
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let waiter = tokio::spawn(async move {
+        provider
+            .run("mcp_discover", "{}", cancel_rx, None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let empty_mgr = McpManager::connect_all(&BTreeMap::new(), Path::new(".")).await;
+    let _ = tx.send(Some(Arc::new(empty_mgr)));
+    let output = waiter.await.unwrap();
+    assert!(
+        !output.contains("Error: timed out") && !output.contains("Cancelled"),
+        "expected mcp_discover to resume once manager arrived: {output}"
+    );
+}

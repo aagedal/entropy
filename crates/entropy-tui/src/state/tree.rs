@@ -15,9 +15,16 @@ pub fn filtered_models<'a>(items: &'a [ModelInfo], filter: &str) -> Vec<&'a Mode
     let mut contains = Vec::new();
     for m in items {
         let lower = m.id.to_ascii_lowercase();
+        let label_match = m
+            .label
+            .as_deref()
+            .is_some_and(|l| l.to_ascii_lowercase().contains(&q));
+        let status_match = m
+            .load_status
+            .is_some_and(|s| s.label().contains(&q));
         if lower.starts_with(&q) {
             prefix.push(m);
-        } else if lower.contains(&q) {
+        } else if lower.contains(&q) || label_match || status_match {
             contains.push(m);
         }
     }

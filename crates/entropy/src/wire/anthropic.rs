@@ -89,7 +89,7 @@ pub fn build_anthropic_request_for_window(
         ReasoningEffort::Auto | ReasoningEffort::Off => None,
         ReasoningEffort::Low => Some(2_048),
         ReasoningEffort::Medium => Some(8_192),
-        ReasoningEffort::High => Some(16_384),
+        ReasoningEffort::High | ReasoningEffort::XHigh => Some(16_384),
     };
     let (effective_max_tokens, thinking_budget) = match desired_budget {
         Some(desired) => {

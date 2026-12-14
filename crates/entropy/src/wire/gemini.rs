@@ -269,7 +269,10 @@ pub fn build_gemini_request_for_window(
         ReasoningEffort::Off => {
             gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingBudget": 0 }));
         }
-        ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High => {
+        ReasoningEffort::Low
+        | ReasoningEffort::Medium
+        | ReasoningEffort::High
+        | ReasoningEffort::XHigh => {
             let budget = if max_output_tokens.is_some() || remaining_window.is_some() {
                 let output_cap = max_output_tokens.unwrap_or(32_768);
                 super::compute_thinking_budget(
@@ -283,7 +286,7 @@ pub fn build_gemini_request_for_window(
                 Some(match reasoning_effort {
                     ReasoningEffort::Low => 2_048,
                     ReasoningEffort::Medium => 8_192,
-                    ReasoningEffort::High => 24_576,
+                    ReasoningEffort::High | ReasoningEffort::XHigh => 24_576,
                     _ => unreachable!(),
                 })
             };

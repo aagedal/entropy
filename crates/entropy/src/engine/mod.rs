@@ -600,6 +600,9 @@ pub struct TurnConfig {
     pub hooks: Option<HookRunner>,
     /// Context compaction buffer and background pre-compaction settings.
     pub compaction: CompactionConfig,
+    /// Minimal context (bash-only) mode: suppresses `tasks`, `subagent`, and extra tools so only
+    /// `workspace.definitions()` (`bash`) is exposed, and enforces destructive + recursive `rm` guards.
+    pub minimal_context: bool,
     pub max_steps: usize,
 }
 
@@ -625,6 +628,7 @@ impl TurnConfig {
             extra_tools: Vec::new(),
             hooks: None,
             compaction: CompactionConfig::default(),
+            minimal_context: false,
             max_steps: MAX_STEPS,
         }
     }
@@ -669,6 +673,11 @@ impl TurnConfig {
         self
     }
 
+    pub fn with_minimal_context(mut self, minimal_context: bool) -> Self {
+        self.minimal_context = minimal_context;
+        self
+    }
+
     pub fn with_max_steps(mut self, max_steps: usize) -> Self {
         self.max_steps = max_steps.max(1);
         self
@@ -676,10 +685,15 @@ impl TurnConfig {
 
     /// Builds the exact OpenAI tool schema list offered to the model for this turn.
     ///
-    /// Includes the interactive `tasks` checklist tool in both Build and Plan modes, while omitting
-    /// it in headless (`non_interactive`) runs so scripts don't burn steps on an invisible checklist.
+    /// In `minimal_context` (bash-only) mode, only `workspace.definitions()` is returned.
+    /// Otherwise includes the interactive `tasks` checklist tool in both Build and Plan modes,
+    /// while omitting it in headless (`non_interactive`) runs so scripts don't burn steps on an
+    /// invisible checklist.
     pub fn tool_definitions(&self) -> Vec<Value> {
         let mut tools = self.workspace.definitions();
+        if self.minimal_context {
+            return tools;
+        }
         if !self.non_interactive {
             tools.push(tasks_tool_definition());
         }

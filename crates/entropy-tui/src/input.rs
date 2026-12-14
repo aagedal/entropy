@@ -1018,6 +1018,41 @@ fn handle_overlay_key(
                 }
             }
         }
+        Overlay::MinimalConfirm => {
+            let max_scroll = state.overlay_max_scroll.get();
+            if no_ctrl_alt {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        state.overlay_scroll = state.overlay_scroll.saturating_add(1).min(max_scroll);
+                    }
+                    KeyCode::PageUp => {
+                        state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(10);
+                    }
+                    KeyCode::PageDown => {
+                        state.overlay_scroll = state.overlay_scroll.saturating_add(10).min(max_scroll);
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        state.overlay_scroll = 0;
+                        state.enable_minimal_context(false);
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                        state.overlay_scroll = 0;
+                        state.enable_minimal_context(true);
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                        state.overlay_scroll = 0;
+                        state.push_notice("Cancelled — staying in standard mode.", false);
+                        return LoopEffect::None;
+                    }
+                    _ => {}
+                }
+            }
+        }
         Overlay::Shortcuts { scroll } => {
             let max_scroll = state.overlay_max_scroll.get();
             match key.code {
@@ -2124,7 +2159,7 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
     };
     let step = 3usize;
     match overlay {
-        Overlay::Help | Overlay::Mcp | Overlay::TrustWorkspace => {
+        Overlay::Help | Overlay::Mcp | Overlay::TrustWorkspace | Overlay::MinimalConfirm => {
             if up {
                 state.overlay_scroll = state.overlay_scroll.min(max_scroll).saturating_sub(step);
             } else {

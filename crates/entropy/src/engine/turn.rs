@@ -54,7 +54,10 @@ pub(crate) fn recovery_effort_override(
     match wire {
         crate::WireProtocol::OpenAiResponses => {
             if crate::wire::is_openai_reasoning_model(model)
-                || matches!(current_effort, ReasoningEffort::Medium | ReasoningEffort::High)
+                || matches!(
+                    current_effort,
+                    ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::XHigh
+                )
             {
                 Some(ReasoningEffort::Low)
             } else {
@@ -63,7 +66,10 @@ pub(crate) fn recovery_effort_override(
         }
         crate::WireProtocol::GoogleGenAi => {
             if crate::wire::is_gemini_thinking_model(model)
-                || matches!(current_effort, ReasoningEffort::Medium | ReasoningEffort::High)
+                || matches!(
+                    current_effort,
+                    ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::XHigh
+                )
             {
                 Some(ReasoningEffort::Low)
             } else {
@@ -74,7 +80,10 @@ pub(crate) fn recovery_effort_override(
             if saw_reasoning_or_cut_thought
                 || matches!(
                     current_effort,
-                    ReasoningEffort::Low | ReasoningEffort::Medium | ReasoningEffort::High
+                    ReasoningEffort::Low
+                        | ReasoningEffort::Medium
+                        | ReasoningEffort::High
+                        | ReasoningEffort::XHigh
                 )
             {
                 Some(ReasoningEffort::Off)
@@ -557,6 +566,12 @@ async fn run_turn_inner(
     mut steer_rx: mpsc::UnboundedReceiver<Value>,
     mut follow_up_rx: mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
+    if cfg.minimal_context {
+        cfg.approval_rules.default_deny_dangerous = true;
+        cfg.approval_rules.ask_on_recursive_rm = true;
+        cfg.subagents = None;
+        cfg.extra_tools.clear();
+    }
     let tools = cfg.tool_definitions();
     let system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
@@ -2362,7 +2377,7 @@ async fn run_turn_inner(
                 }
             {
                 hook_short_circuit
-            } else if call.name == "tasks" {
+            } else if call.name == "tasks" && !cfg.minimal_context {
                 executed = true;
                 super::run_tasks_tool(chat, &call.arguments, sink.as_ref())
             } else if call.name == "subagent"

@@ -468,6 +468,7 @@ impl AppState {
                 let connected = self.mcp_statuses.iter().filter(|s| s.connected).count();
                 let tool_count = mgr.tool_count();
                 self.mcp_manager = Some(mgr);
+                self.mcp_pending = None;
                 if connected > 0 {
                     self.push_notice(
                         format!("MCP ready: {connected} server(s), {tool_count} tool(s). Run `/mcp` to inspect."),

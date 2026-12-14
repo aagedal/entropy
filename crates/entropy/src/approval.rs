@@ -47,6 +47,11 @@ pub struct ApprovalRules {
     /// `ApprovalPolicy::Commands`. Only enabled when the workspace is trusted or OS sandboxing is active.
     #[serde(skip)]
     pub allow_trusted_verify: bool,
+    /// Runtime-only flag (used by Minimal Context bash-only mode): even under
+    /// `ApprovalPolicy::Never`, require interactive approval (`Ask`) for recursive `rm -r`/`rm -rf`
+    /// commands targeting non-`/tmp` paths (catastrophic `rm -rf` targets remain hard-denied).
+    #[serde(skip)]
+    pub ask_on_recursive_rm: bool,
 }
 
 fn default_true() -> bool {
@@ -61,6 +66,7 @@ impl Default for ApprovalRules {
             default_allow_safe: true,
             default_deny_dangerous: true,
             allow_trusted_verify: false,
+            ask_on_recursive_rm: false,
         }
     }
 }
@@ -125,6 +131,22 @@ impl ApprovalRules {
         } else {
             None
         };
+
+        // In Minimal Context mode (`ask_on_recursive_rm`), even under `ApprovalPolicy::Never`,
+        // still pause to confirm non-`/tmp` recursive `rm -r`/`rm -rf` commands (unless the user
+        // explicitly chose `[a]` auto-allow for the rest of the session).
+        if !session_auto_allow
+            && self.ask_on_recursive_rm
+            && let Some(parsed) = bash_parsed.as_ref()
+        {
+            let cmd = parsed
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if contains_non_tmp_recursive_rm(cmd) {
+                return ApprovalDecision::Ask;
+            }
+        }
 
         // If the user explicitly pressed `[a]` ("Auto-allow session") or set policy = Never.
         if session_auto_allow || policy == ApprovalPolicy::Never {
@@ -3873,7 +3895,121 @@ fn is_dangerous_rm_segment(tokens: &[String]) -> bool {
     if !recursive {
         return false;
     }
-    targets.into_iter().any(is_critical_system_target)
+    targets
+        .into_iter()
+        .any(|t| is_critical_system_target(t) || is_workspace_wiping_rm_target(t))
+}
+
+/// Targets that wipe the entire current working directory or its git repository (`rm -rf .`,
+/// `rm -rf *`, `rm -rf ./*`, `rm -rf .git`).
+fn is_workspace_wiping_rm_target(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches('/');
+    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    matches!(trimmed, "." | "*" | "./*" | ".git" | "./.git")
+        || matches!(stripped, "" | "." | "*" | ".git")
+        || stripped.ends_with("/.git")
+}
+
+/// Returns `true` when `raw` is a clean temporary-directory target (under `/tmp/...` or
+/// `$TMPDIR/...`) without parent-directory traversal (`..`) or top-level wildcards.
+fn is_safe_tmp_rm_target(raw: &str) -> bool {
+    if raw.contains("/../") || raw.ends_with("/..") || raw.starts_with("../") || raw == ".." {
+        return false;
+    }
+    let after_prefix = raw
+        .strip_prefix("/tmp/")
+        .or_else(|| raw.strip_prefix("/private/tmp/"))
+        .or_else(|| raw.strip_prefix("$tmpdir/"))
+        .or_else(|| raw.strip_prefix("${tmpdir}/"));
+    match after_prefix {
+        Some(rest) => {
+            let trimmed = rest.trim_matches('/');
+            !trimmed.is_empty() && !trimmed.starts_with(['*', '?', '[']) && trimmed != "."
+        }
+        None => false,
+    }
+}
+
+/// Returns `true` when a `rm` segment invokes recursive deletion (`-r` / `-R` / `--recursive`)
+/// against any target outside `/tmp` / `$TMPDIR` (or with no explicit targets).
+fn is_non_tmp_recursive_rm_segment(tokens: &[String]) -> bool {
+    let Some(first) = tokens.first().map(String::as_str) else {
+        return false;
+    };
+    if first != "rm" && !first.ends_with("/rm") {
+        return false;
+    }
+    let mut recursive = false;
+    let mut end_of_flags = false;
+    let mut targets: Vec<&str> = Vec::new();
+    for tok in &tokens[1..] {
+        let t = tok.as_str();
+        if !end_of_flags && t == "--" {
+            end_of_flags = true;
+            continue;
+        }
+        if !end_of_flags && t.starts_with("--") {
+            if t.len() >= 3 && "--recursive".starts_with(t) {
+                recursive = true;
+            }
+            continue;
+        }
+        if !end_of_flags && t.starts_with('-') && t.len() > 1 {
+            if t[1..].contains('r') {
+                recursive = true;
+            }
+            continue;
+        }
+        targets.push(t);
+    }
+    if !recursive {
+        return false;
+    }
+    targets.is_empty() || targets.into_iter().any(|t| !is_safe_tmp_rm_target(t))
+}
+
+/// Recursively inspects shell segments, subshells, wrappers, and `-c` payloads for any recursive
+/// `rm -r`/`rm -rf` targeting non-`/tmp` paths.
+pub(crate) fn contains_non_tmp_recursive_rm(raw: &str) -> bool {
+    contains_non_tmp_recursive_rm_depth(raw, 0)
+}
+
+fn contains_non_tmp_recursive_rm_depth(raw: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return true;
+    }
+    let (segments, seg_depth_exceeded) = split_shell_segments_checked(raw);
+    if seg_depth_exceeded {
+        return true;
+    }
+    for seg in &segments {
+        let (raw_tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(seg);
+        let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
+        let orig_tokens = &raw_tokens[stripped_start..];
+        let tokens: Vec<String> = orig_tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+        if is_non_tmp_recursive_rm_segment(&tokens) {
+            return true;
+        }
+        for embedded in extract_embedded_shell_commands(orig_tokens, &herestrings) {
+            if contains_non_tmp_recursive_rm_depth(&embedded, depth + 1) {
+                return true;
+            }
+        }
+        if let Some(idx) = xargs_command_start(orig_tokens) {
+            let inner = reconstruct_shell_command(&orig_tokens[idx..]);
+            if contains_non_tmp_recursive_rm_depth(&inner, depth + 1) {
+                return true;
+            }
+        }
+        if tokens.first().map(String::as_str).is_some_and(|f| f == "find" || f.ends_with("/find")) {
+            for inner in find_exec_commands(orig_tokens, &tokens) {
+                if contains_non_tmp_recursive_rm_depth(&inner, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_critical_system_target(raw: &str) -> bool {
@@ -6407,6 +6543,70 @@ mod tests {
                     ApprovalDecision::Deny { .. }
                 ),
                 "expected `{cmd}` to be denied"
+            );
+        }
+    }
+
+    #[test]
+    fn minimal_mode_guards_catastrophic_and_non_tmp_recursive_rm() {
+        let rules = ApprovalRules {
+            ask_on_recursive_rm: true,
+            ..Default::default()
+        };
+
+        // 1. Workspace-wiping and system-wiping `rm -rf` are hard-denied even under Never.
+        for denied in [
+            "rm -rf /",
+            "rm -rf ~",
+            "rm -rf .",
+            "rm -rf ./",
+            "rm -rf *",
+            "rm -rf ./*",
+            "rm -rf .git",
+            "rm -rf ./sub/.git",
+            "rm -rf ..",
+            "rm -rf /tmp/../etc",
+            "sudo rm -rf target",
+            "git push --force origin main",
+        ] {
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &bash_args(denied), ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for `{denied}`"
+            );
+        }
+
+        // 2. Non-`/tmp` recursive `rm` (or wildcard `/tmp/*`) asks for confirmation in minimal mode even under Never.
+        for asked in [
+            "rm -rf src",
+            "rm -r build/",
+            "rm --recursive target",
+            "echo ok && rm -rf old_module",
+            "bash -c 'rm -rf foo'",
+            "rm -rf /tmp/*",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(asked), ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask for `{asked}` under ask_on_recursive_rm"
+            );
+        }
+
+        // 3. Regular shell commands and clean `/tmp/...` recursive cleanup run free without prompts.
+        for allowed in [
+            "ls -la",
+            "rg 'fn main' crates/",
+            "cargo test --workspace",
+            "rm single_temp_file.txt",
+            "rm -rf /tmp/entropy-scratch-test",
+            "python3 -c 'print(123)'",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(allowed), ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected Allow for `{allowed}` in minimal mode"
             );
         }
     }

@@ -3736,3 +3736,135 @@ async fn bash_git_checkpoint_skips_untracked_and_tracked_symlinks_so_undo_succee
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn read_batches_multiple_paths_with_dedup_and_preserves_error_entries() {
+    let dir = std::env::temp_dir().join(format!("entropy-batch-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let long_a: String = (0..30)
+        .map(|i| format!("pub fn alpha_{i}() -> u32 {{ {i} }} // padding for dedup threshold\n"))
+        .collect();
+    std::fs::write(dir.join("a.rs"), &long_a).unwrap();
+    std::fs::write(dir.join("b.rs"), "pub fn beta() -> u32 { 2 }\n").unwrap();
+
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: false,
+        }],
+        None,
+        false,
+    )
+    .unwrap();
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+
+    // 1. Batch read returns both files in one call and surfaces missing file inline without aborting.
+    let res = ws
+        .run_streaming_for_call(
+            "batch-1",
+            "read",
+            r#"{"paths":["a.rs","b.rs","missing.rs"]}"#,
+            None,
+            cancel.clone(),
+            None,
+        )
+        .await;
+    assert!(res.contains("pub fn alpha_0()"), "{res}");
+    assert!(res.contains("pub fn beta()"), "{res}");
+    assert!(res.contains("missing.rs") && res.contains("error:"), "{res}");
+
+    // 2. Subsequent read of an unchanged file from the batch hits the read deduplication cache.
+    let res2 = ws
+        .run_streaming_for_call(
+            "batch-2",
+            "read",
+            r#"{"path":"a.rs"}"#,
+            None,
+            cancel,
+            None,
+        )
+        .await;
+    assert!(res2.contains("unchanged since earlier read"), "{res2}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn workspace_bash_only_mode_exposes_only_bash_and_blocks_other_tools() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-bash-only-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hello.txt"), "hello minimal\n").unwrap();
+
+    let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&dir));
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+    .with_bash_only(true);
+
+    let defs = ws.definitions();
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0]["function"]["name"], "bash");
+    assert_eq!(defs[0]["function"]["parameters"]["required"], json!(["command"]));
+
+    let (_tx, cancel) = tokio::sync::watch::channel(false);
+    let read_blocked = ws
+        .run("read", r#"{"path":"hello.txt"}"#, cancel.clone())
+        .await;
+    assert!(read_blocked.contains("minimal context mode"), "{read_blocked}");
+
+    let bash_out = ws
+        .run("bash", r#"{"command":"echo hello minimal"}"#, cancel)
+        .await;
+    assert!(bash_out.contains("hello minimal"), "{bash_out}");
+
+    // `TurnConfig::with_minimal_context(true)` suppresses `tasks` and extra tools too.
+    let store = crate::chat::ChatStore::at(dir.join("chats"));
+    let ep = crate::engine::ModelEndpoint {
+        completions_url: "http://127.0.0.1:8080/v1/chat/completions".into(),
+        api_key: String::new(),
+        model: "test-model".into(),
+        context_window: 32_768,
+        wire: None,
+        reasoning_effort: crate::models::ReasoningEffort::Auto,
+        first_step_effort: None,
+        reasoning_summary: crate::models::ReasoningSummary::Auto,
+        stream_idle_timeout_secs: None,
+        request_overrides: crate::models::RequestOverrides::default(),
+    };
+    let turn_cfg = crate::engine::TurnConfig::new(store, ep, "sys", ws).with_minimal_context(true);
+    let turn_defs = turn_cfg.tool_definitions();
+    assert_eq!(turn_defs.len(), 1);
+    assert_eq!(turn_defs[0]["function"]["name"], "bash");
+
+    // Project `.entropy/config.toml` setting `minimal_context = true` must require workspace trust.
+    let proj = crate::config::EntropyConfig {
+        minimal_context: Some(true),
+        ..Default::default()
+    };
+    let split = proj.split_safe_and_sensitive();
+    assert_eq!(split.safe.minimal_context, None);
+    assert!(
+        split
+            .sensitive_items
+            .iter()
+            .any(|s| s.contains("minimal_context = true")),
+        "{:?}",
+        split.sensitive_items
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
