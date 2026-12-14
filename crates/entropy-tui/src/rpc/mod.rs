@@ -219,7 +219,7 @@ pub struct RpcConfig {
 pub async fn run_rpc_stdio(cfg: RpcConfig) -> anyhow::Result<()> {
     let reader = BufReader::new(tokio::io::stdin());
     let writer: Box<dyn Write + Send> = Box::new(std::io::stdout());
-    run_rpc_io(cfg, reader, writer).await
+    Box::pin(run_rpc_io(cfg, reader, writer)).await
 }
 
 /// Runs bidirectional JSONL RPC over arbitrary async reader + writer (used by both CLI and tests).

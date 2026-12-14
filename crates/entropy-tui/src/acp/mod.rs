@@ -205,7 +205,7 @@ fn cancel_pending_client_requests(pending: &PendingClientRequests, session_id: &
 pub async fn run_acp_stdio(cfg: AcpConfig) -> anyhow::Result<()> {
     let reader = BufReader::new(tokio::io::stdin());
     let writer: Box<dyn Write + Send> = Box::new(std::io::stdout());
-    run_acp_io(cfg, reader, writer).await
+    Box::pin(run_acp_io(cfg, reader, writer)).await
 }
 
 /// Runs the ACP v1 JSON-RPC 2.0 server over arbitrary async reader + writer (used by CLI & tests).
@@ -402,7 +402,7 @@ where
                         let id = msg.get("id").cloned();
                         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-                        handle_client_message(
+                        Box::pin(handle_client_message(
                             method,
                             id,
                             params,
@@ -414,7 +414,7 @@ where
                             &next_client_req_id,
                             &transport_closed_rx,
                             &internal_tx,
-                        )
+                        ))
                         .await;
                     }
                 }

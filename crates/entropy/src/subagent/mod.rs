@@ -618,8 +618,44 @@ pub async fn run_subagent_loop_with_budget(
 
 /// Full-featured sub-agent runner supporting [`SubagentMode::ReadOnly`], [`SubagentMode::Verify`]
 /// (shell verification), and [`SubagentMode::Worktree`] (isolated ephemeral git worktree edits).
+///
+/// Heap-pins the inner sub-agent state machine so callers do not embed a ~20 KiB future inline.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_subagent_loop_with_capabilities(
+    project_name: &str,
+    parent_chat_id: &str,
+    folders: &[WorkspaceFolder],
+    endpoint: &ModelEndpoint,
+    model_label: &str,
+    req: &SubagentRequest,
+    parent_cancel: watch::Receiver<bool>,
+    subagent_cancel: watch::Receiver<bool>,
+    observer: Option<&dyn SubagentObserver>,
+    persistence: Option<&SubagentPersistence>,
+    sub_budget: SubagentBudget,
+    lsp: Option<Arc<LspManager>>,
+    caps: SubagentCapabilities,
+) -> String {
+    Box::pin(run_subagent_loop_with_capabilities_inner(
+        project_name,
+        parent_chat_id,
+        folders,
+        endpoint,
+        model_label,
+        req,
+        parent_cancel,
+        subagent_cancel,
+        observer,
+        persistence,
+        sub_budget,
+        lsp,
+        caps,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_subagent_loop_with_capabilities_inner(
     project_name: &str,
     parent_chat_id: &str,
     folders: &[WorkspaceFolder],
@@ -948,7 +984,7 @@ pub async fn run_subagent_loop_with_capabilities(
     }));
 
     let _local_subagent_guard = LocalSubagentGuard::acquire(is_local_url(&endpoint.completions_url));
-    let outcome: anyhow::Result<SubagentOutcome> = async {
+    let outcome: anyhow::Result<SubagentOutcome> = Box::pin(async {
         if let Some(lsp_mgr) = lsp
             && req.mode != SubagentMode::Worktree
         {
@@ -1821,7 +1857,7 @@ pub async fn run_subagent_loop_with_capabilities(
         saved_patch_path = patch;
         worktree_diff_clean = clean_diff;
         Ok(SubagentOutcome::Completed(final_text))
-    }
+    })
     .await;
 
     drop(_cancel_fwd_guard);

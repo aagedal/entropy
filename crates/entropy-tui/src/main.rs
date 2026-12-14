@@ -1232,6 +1232,8 @@ async fn tui_event_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut term_signals = TermSignals::install();
     let mut last_screen_buffer: Option<ratatui::buffer::Buffer> = None;
+    let mut ws_refresh_in_flight = false;
+    let mut ws_refresh_dirty = false;
 
     if state.config.web_search.is_enabled() {
         if !state.sandbox.allows_network() {
@@ -1552,6 +1554,13 @@ async fn tui_event_loop(
                         | TuiEvent::ShellFinished { .. }
                         | TuiEvent::PatchApplied { .. }
                 );
+                if matches!(ev, TuiEvent::FilesIndexed(_)) {
+                    ws_refresh_in_flight = false;
+                    if ws_refresh_dirty {
+                        ws_refresh_dirty = false;
+                        refresh_git = true;
+                    }
+                }
                 let mut check_queued = matches!(
                     &ev,
                     TuiEvent::Connected { seq, .. } if *seq == state.connect_seq
@@ -1575,6 +1584,13 @@ async fn tui_event_loop(
                     ) {
                         refresh_git = true;
                     }
+                    if matches!(next, TuiEvent::FilesIndexed(_)) {
+                        ws_refresh_in_flight = false;
+                        if ws_refresh_dirty {
+                            ws_refresh_dirty = false;
+                            refresh_git = true;
+                        }
+                    }
                     if matches!(
                         &next,
                         TuiEvent::Connected { seq, .. } if *seq == state.connect_seq
@@ -1584,13 +1600,18 @@ async fn tui_event_loop(
                     state.apply_event(next);
                 }
                 if refresh_git {
-                    spawn_git_probe(&state.workspace_root, &tx);
-                    let root = state.workspace_root.clone();
-                    let tx_idx = tx.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let indexed = files::index_workspace_files(&root);
-                        let _ = tx_idx.send(TuiEvent::FilesIndexed(indexed));
-                    });
+                    if ws_refresh_in_flight {
+                        ws_refresh_dirty = true;
+                    } else {
+                        ws_refresh_in_flight = true;
+                        spawn_git_probe(&state.workspace_root, &tx);
+                        let root = state.workspace_root.clone();
+                        let tx_idx = tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let indexed = files::index_workspace_files(&root);
+                            let _ = tx_idx.send(TuiEvent::FilesIndexed(indexed));
+                        });
+                    }
                 }
                 if check_queued {
                     flush_queued_prompt(&mut state, &tx);
@@ -2961,6 +2982,7 @@ fn launch_turn_task(
                         turn_id: self.turn_id,
                         error: Some("internal error: turn task panicked".into()),
                         checkpoint: None,
+                        chat: None,
                     });
                 }
             }
@@ -2981,6 +3003,7 @@ fn launch_turn_task(
                 turn_id,
                 error: Some(format!("Couldn't save chat: {e:#}")),
                 checkpoint: None,
+                chat: None,
             });
             return;
         }
@@ -3006,6 +3029,7 @@ fn launch_turn_task(
             turn_id,
             error: res.err().map(|e| format!("{e:#}")),
             checkpoint: checkpoint.finish(),
+            chat: Some(Box::new(chat_clone)),
         });
     });
     true

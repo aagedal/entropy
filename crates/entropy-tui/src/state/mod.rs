@@ -775,6 +775,9 @@ pub enum TuiEvent {
         turn_id: u64,
         error: Option<String>,
         checkpoint: Option<TurnCheckpoint>,
+        /// Updated in-memory `Chat` returned by the turn task so the TUI event loop does not need
+        /// to synchronously re-read and deserialize the full chat JSON from disk on turn completion.
+        chat: Option<Box<Chat>>,
     },
 }
 

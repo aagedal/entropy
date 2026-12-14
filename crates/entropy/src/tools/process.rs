@@ -1083,12 +1083,13 @@ impl PersistentShellRunner {
     async fn create_state_file_async(&self) -> Option<StateFileGuard> {
         let private_temp_dir = self.private_temp_dir.clone();
         let root_cwd = self.root_cwd.clone();
-        let sandboxed = self.inner.is_sandboxed();
-        let writable_temp = self.inner.writable_temp_dir();
+        let inner = Arc::clone(&self.inner);
         let state = Arc::clone(&self.state);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         tokio::task::spawn_blocking(move || {
             let _ = detect_env_nul_cmd();
+            let sandboxed = inner.is_sandboxed();
+            let writable_temp = inner.writable_temp_dir();
             create_state_file_blocking(
                 private_temp_dir,
                 root_cwd,

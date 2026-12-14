@@ -2262,7 +2262,7 @@ fn render_pending_tool_call_line(
     let sum_text = if summary.is_empty() || sum_budget < 4 {
         String::new()
     } else {
-        format!(" {}", truncate_display(&summary, sum_budget))
+        format!(" {}", truncate_display(summary, sum_budget))
     };
     let name_pill = format!(" {clean_name} ");
     let used = 2 + name_pill.width() + sum_text.width();
@@ -3260,7 +3260,7 @@ fn build_live_tool_header_line(
                 format!(
                     " {}",
                     truncate_display(
-                        &summary,
+                        summary,
                         inner_max.saturating_sub(clean_name.width() + running_tag.width() + 7),
                     )
                 )
@@ -3554,7 +3554,7 @@ fn render_tool_card(
             ),
         ];
         if !summary.is_empty() && budget >= 4 {
-            let shown_sum = format!(" {}", truncate_display(&summary, budget));
+            let shown_sum = format!(" {}", truncate_display(summary, budget));
             used += shown_sum.width();
             line.push(Span::styled(shown_sum, apply_bg(Style::default().fg(summary_fg))));
         }
@@ -3611,7 +3611,7 @@ fn render_tool_card(
             format!(
                 " {}",
                 truncate_display(
-                    &summary,
+                    summary,
                     inner_max.saturating_sub(clean_name.width() + stats_w + dur_w + 9),
                 )
             ),

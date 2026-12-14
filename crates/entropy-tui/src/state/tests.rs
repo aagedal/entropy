@@ -958,6 +958,7 @@ fn async_event_generation_guards_checkpoint_cap_and_subagent_output_cap() {
             turn_id: 0,
             error: None,
             checkpoint: Some(ckpt),
+            chat: None,
         });
     }
     assert_eq!(state.checkpoints.len(), MAX_PERSISTED_CHECKPOINTS);
@@ -1719,6 +1720,7 @@ fn review_regressions_metrics_preserves_disk_compaction_history_redacts_provider
         turn_id: 1,
         error: None,
         checkpoint: None,
+        chat: None,
     });
     let reloaded = state.store.load(&state.project_id, &state.chat.id).unwrap();
     assert_eq!(

@@ -1779,8 +1779,15 @@ async fn receive_loopback_callback(
                 bail!("OAuth callback listener channel closed unexpectedly");
             }
             accept_res = tokio::time::timeout(remaining, listener.accept()) => {
-                let (stream, _) = accept_res
-                    .map_err(|_| anyhow::anyhow!("timed out waiting for OAuth callback in browser"))??;
+                let stream = match accept_res {
+                    Ok(Ok((stream, _))) => stream,
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "transient OAuth loopback accept error; continuing");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    Err(_) => bail!("timed out waiting for OAuth callback in browser"),
+                };
                 let Ok(permit) = semaphore.clone().try_acquire_owned() else {
                     drop(stream);
                     continue;

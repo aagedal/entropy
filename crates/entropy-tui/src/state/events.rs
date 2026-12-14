@@ -737,6 +737,7 @@ impl AppState {
                 turn_id,
                 error,
                 checkpoint,
+                chat: finished_chat,
             } => {
                 if chat_id == self.chat.id && (turn_id == 0 || turn_id == self.active_turn_id) {
                     self.busy = false;
@@ -763,7 +764,10 @@ impl AppState {
                             &self.checkpoints,
                         );
                     }
-                    if let Ok(mut reloaded) = self.store.load(&self.project_id, &chat_id) {
+                    let reloaded_opt = finished_chat
+                        .map(|boxed| *boxed)
+                        .or_else(|| self.store.load(&self.project_id, &chat_id).ok());
+                    if let Some(mut reloaded) = reloaded_opt {
                         let cost = self
                             .total_session_cost_usd()
                             .unwrap_or(reloaded.session_cost_usd);

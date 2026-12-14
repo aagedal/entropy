@@ -501,7 +501,31 @@ fn spawn_bg_compaction(
 /// Runs one full agent turn (streaming replies, concurrent read-only tool batches, mid-batch
 /// steering, separate follow-up queue, KV-cache-friendly pruning epochs, doom-loop detection,
 /// temp-file output offloading, and auto-compacting when approaching the context limit).
+///
+/// Heap-pins the inner turn state machine via `Box::pin` so callers (`headless`, `acp`, `rpc`,
+/// `tui`) do not embed a ~20 KiB future inline on their async stack frames.
 pub async fn run_turn(
+    sessions: &SessionManager,
+    sink: Arc<dyn EventSink>,
+    cfg: TurnConfig,
+    chat: &mut Chat,
+    stopped: watch::Receiver<bool>,
+    steer_rx: mpsc::UnboundedReceiver<Value>,
+    follow_up_rx: mpsc::UnboundedReceiver<Value>,
+) -> anyhow::Result<()> {
+    Box::pin(run_turn_inner(
+        sessions,
+        sink,
+        cfg,
+        chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    ))
+    .await
+}
+
+async fn run_turn_inner(
     sessions: &SessionManager,
     sink: Arc<dyn EventSink>,
     mut cfg: TurnConfig,

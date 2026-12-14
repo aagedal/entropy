@@ -283,9 +283,10 @@ impl StdioProcess {
         });
         let mut line = serde_json::to_string(&payload)?;
         line.push('\n');
+        let deadline = tokio::time::Instant::now() + MCP_REQUEST_TIMEOUT;
         let (ack_tx, ack_rx) = oneshot::channel();
-        tokio::time::timeout(
-            MCP_REQUEST_TIMEOUT,
+        tokio::time::timeout_at(
+            deadline,
             self.writer_tx.send(StdioWriteItem {
                 line,
                 ack: Some(ack_tx),
@@ -294,7 +295,7 @@ impl StdioProcess {
         .await
         .with_context(|| format!("MCP notify `{method}` timed out"))?
         .map_err(|_| anyhow::anyhow!("MCP server `{}` writer closed", self.shared.server_name))?;
-        tokio::time::timeout(MCP_REQUEST_TIMEOUT, ack_rx)
+        tokio::time::timeout_at(deadline, ack_rx)
             .await
             .with_context(|| format!("MCP notify `{method}` timed out"))?
             .map_err(|_| {
@@ -360,9 +361,10 @@ impl StdioProcess {
             send_cancel_on_drop: false,
         };
 
+        let deadline = tokio::time::Instant::now() + MCP_REQUEST_TIMEOUT;
         let (ack_tx, ack_rx) = oneshot::channel();
-        let enqueue_res = tokio::time::timeout(
-            MCP_REQUEST_TIMEOUT,
+        let enqueue_res = tokio::time::timeout_at(
+            deadline,
             self.writer_tx.send(StdioWriteItem {
                 line,
                 ack: Some(ack_tx),
@@ -387,7 +389,7 @@ impl StdioProcess {
             }
         }
 
-        match tokio::time::timeout(MCP_REQUEST_TIMEOUT, ack_rx).await {
+        match tokio::time::timeout_at(deadline, ack_rx).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(err))) => {
                 guard.send_cancel_on_drop = false;
@@ -407,7 +409,7 @@ impl StdioProcess {
             }
         }
 
-        match tokio::time::timeout(MCP_REQUEST_TIMEOUT, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(res)) => {
                 guard.send_cancel_on_drop = false;
                 res
