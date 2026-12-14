@@ -1202,6 +1202,117 @@ impl SubagentStep {
     }
 }
 
+/// High-level activity of the **main** Entropy agent while a turn is running, used to distinguish
+/// whether the main agent is actively working, running a tool, awaiting approval, or simply
+/// waiting on one or more delegated sub-agents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainAgentActivity {
+    /// Explicit harness busy label (e.g. `"compacting…"`).
+    Custom(String),
+    /// Main agent is paused waiting for the user to approve `tool_name`.
+    WaitingApproval(String),
+    /// Main agent is streaming visible assistant text.
+    Writing,
+    /// Main agent is streaming reasoning / thinking tokens.
+    Thinking,
+    /// Main agent is executing one or more non-subagent tools (`bash`, `edit`, `read`, etc.).
+    RunningTool {
+        label: String,
+        running_subagents: usize,
+    },
+    /// Main agent is awaiting completion of delegated sub-agent(s).
+    WaitingOnSubagents {
+        count: usize,
+        single_role: Option<String>,
+    },
+    /// Main agent is waiting on the LLM (prompt processing / first token).
+    Working { running_subagents: usize },
+}
+
+impl MainAgentActivity {
+    /// Short single-line status label suitable for the top header bar.
+    pub fn header_label(&self) -> Option<String> {
+        match self {
+            Self::Custom(s) => Some(s.clone()),
+            Self::WaitingApproval(tool) => Some(format!("awaiting approval ({tool})")),
+            Self::Writing => Some("writing".into()),
+            Self::Thinking => Some("thinking".into()),
+            Self::RunningTool {
+                label,
+                running_subagents,
+            } => {
+                if *running_subagents > 0 {
+                    Some(format!(
+                        "{label} · {running_subagents} sub-agent{}",
+                        if *running_subagents == 1 { "" } else { "s" }
+                    ))
+                } else {
+                    Some(label.clone())
+                }
+            }
+            Self::WaitingOnSubagents { count, .. } => Some(format!(
+                "waiting on {count} sub-agent{}",
+                if *count == 1 { "" } else { "s" }
+            )),
+            Self::Working { running_subagents } => {
+                if *running_subagents > 0 {
+                    Some(format!(
+                        "working · {running_subagents} sub-agent{}",
+                        if *running_subagents == 1 { "" } else { "s" }
+                    ))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Descriptive status line for the live main-agent block in the transcript.
+    pub fn transcript_label(&self) -> Option<String> {
+        match self {
+            Self::Custom(s) => Some(s.clone()),
+            Self::WaitingApproval(tool) => Some(format!("waiting for your approval ({tool})…")),
+            Self::Writing | Self::Thinking => None,
+            Self::RunningTool {
+                label,
+                running_subagents,
+            } => {
+                if *running_subagents > 0 {
+                    Some(format!(
+                        "{label} ({running_subagents} sub-agent{} also running)…",
+                        if *running_subagents == 1 { "" } else { "s" }
+                    ))
+                } else {
+                    Some(format!("{label}…"))
+                }
+            }
+            Self::WaitingOnSubagents { count, single_role } => {
+                if *count == 1
+                    && let Some(role) = single_role.as_deref()
+                    && !role.is_empty()
+                {
+                    Some(format!("waiting on sub-agent ({role})…"))
+                } else {
+                    Some(format!(
+                        "waiting on {count} sub-agent{}…",
+                        if *count == 1 { "" } else { "s" }
+                    ))
+                }
+            }
+            Self::Working { running_subagents } => {
+                if *running_subagents > 0 {
+                    Some(format!(
+                        "working ({running_subagents} sub-agent{} running)…",
+                        if *running_subagents == 1 { "" } else { "s" }
+                    ))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// Live or persisted state of a read-only sub-agent associated with the current chat.
 #[derive(Debug, Clone)]
 pub struct ActiveSubagent {
@@ -1609,6 +1720,12 @@ pub struct AppState {
     pub composer_width: Cell<usize>,
     /// Last rendered inner transcript viewport rect (excluding top border), used for mouse hit-testing.
     pub transcript_viewport: Cell<Rect>,
+    /// Last rendered docked right-hand Sub-agents sidebar rect (empty when hidden/narrow).
+    pub subagent_sidebar_rect: Cell<Rect>,
+    /// Row hit regions `(y_start, y_end_exclusive, subagent_order_idx)` inside `subagent_sidebar_rect`.
+    pub subagent_sidebar_rows: RefCell<Vec<(u16, u16, usize)>>,
+    /// Last rendered narrow-screen compact sub-agent pill rect (empty when docked sidebar or none).
+    pub subagent_pill_rect: Cell<Rect>,
     /// Usable display columns inside `transcript_viewport` (excluding right scrollbar column if active).
     pub transcript_text_width: Cell<u16>,
     /// Layout width passed to `TranscriptLayoutKey` on the last transcript draw.
@@ -1783,6 +1900,9 @@ impl AppState {
             overlay_scroll: 0,
             composer_width: Cell::new(0),
             transcript_viewport: Cell::new(Rect::default()),
+            subagent_sidebar_rect: Cell::new(Rect::default()),
+            subagent_sidebar_rows: RefCell::new(Vec::new()),
+            subagent_pill_rect: Cell::new(Rect::default()),
             transcript_text_width: Cell::new(0),
             transcript_render_width: Cell::new(0),
             transcript_scroll_top: Cell::new(0),
@@ -2699,6 +2819,127 @@ impl AppState {
             selected,
             detail: None,
         });
+    }
+
+    /// Opens the `/agents` detail inspector directly on the sub-agent at `index` in `subagent_order`.
+    pub fn open_agent_detail(&mut self, index: usize) {
+        if self.subagent_order.is_empty() {
+            self.open_agents_overlay();
+            return;
+        }
+        let idx = index.min(self.subagent_order.len() - 1);
+        self.overlay = Some(Overlay::Agents {
+            selected: idx,
+            detail: Some(AgentDetailView {
+                index: idx,
+                scroll: 0,
+                expanded_steps: std::collections::HashSet::new(),
+                focused_step: 0,
+                expand_all: false,
+            }),
+        });
+    }
+
+    /// Returns the number of currently running sub-agents.
+    pub fn running_subagent_count(&self) -> usize {
+        self.active_subagents
+            .values()
+            .filter(|s| s.is_running())
+            .count()
+    }
+
+    /// Classifies what the **main** Entropy agent is currently doing while `self.busy` is true.
+    pub fn main_agent_activity(&self) -> Option<MainAgentActivity> {
+        if !self.busy {
+            return None;
+        }
+        if let Some(label) = &self.busy_label {
+            return Some(MainAgentActivity::Custom(label.clone()));
+        }
+        if let Some(pending) = &self.pending_approval {
+            return Some(MainAgentActivity::WaitingApproval(pending.name.clone()));
+        }
+        if !self.streaming_content.is_empty() {
+            return Some(MainAgentActivity::Writing);
+        }
+        if !self.streaming_reasoning.is_empty() {
+            return Some(MainAgentActivity::Thinking);
+        }
+
+        let mut running_subagents = 0usize;
+        let mut single_role: Option<String> = None;
+        for id in &self.subagent_order {
+            if let Some(sub) = self.active_subagents.get(id)
+                && sub.is_running()
+            {
+                running_subagents += 1;
+                if running_subagents == 1 {
+                    single_role = Some(sub.role.clone());
+                } else {
+                    single_role = None;
+                }
+            }
+        }
+
+        // Inspect uncompleted tool calls in the most recent assistant turn (if it hasn't settled).
+        let mut completed_in_tail: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut other_tools: Vec<&str> = Vec::new();
+        let mut pending_subagent_calls = 0usize;
+        for msg in self.chat.messages.iter().rev() {
+            match msg["role"].as_str() {
+                Some("tool") => {
+                    if let Some(id) = msg["tool_call_id"].as_str() {
+                        completed_in_tail.insert(id);
+                    }
+                }
+                Some("assistant") => {
+                    if let Some(calls) = msg["tool_calls"].as_array() {
+                        for call in calls {
+                            let id = call["id"].as_str().unwrap_or("");
+                            if !id.is_empty() && completed_in_tail.contains(id) {
+                                continue;
+                            }
+                            let name = call["function"]["name"].as_str().unwrap_or("tool");
+                            if name == "subagent" {
+                                pending_subagent_calls += 1;
+                            } else {
+                                other_tools.push(name);
+                            }
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        if !other_tools.is_empty() {
+            let label = if other_tools.contains(&"bash") {
+                "running command".to_string()
+            } else if other_tools.iter().any(|&t| matches!(t, "edit" | "write")) {
+                "editing files".to_string()
+            } else if other_tools
+                .iter()
+                .all(|&t| matches!(t, "read" | "glob" | "grep" | "lsp"))
+            {
+                "reading workspace".to_string()
+            } else if other_tools.len() == 1 {
+                format!("running {}", other_tools[0])
+            } else {
+                format!("running {} tools", other_tools.len())
+            };
+            return Some(MainAgentActivity::RunningTool {
+                label,
+                running_subagents,
+            });
+        }
+
+        if running_subagents > 0 || pending_subagent_calls > 0 {
+            let count = running_subagents.max(pending_subagent_calls);
+            return Some(MainAgentActivity::WaitingOnSubagents { count, single_role });
+        }
+
+        Some(MainAgentActivity::Working { running_subagents })
     }
 
     pub fn open_rewind_overlay(&mut self) {

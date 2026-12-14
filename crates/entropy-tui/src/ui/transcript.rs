@@ -585,10 +585,25 @@ fn build_transcript_segments(
             }
         } else if state.streaming_reasoning.is_empty() && state.pending_approval.is_none() {
             let mut live_lines = Vec::new();
-            let phase_text = state
-                .busy_label
-                .as_deref()
-                .unwrap_or_else(|| busy_phase_label(state));
+            let activity = state.main_agent_activity();
+            let (phase_text, phase_color) = match activity
+                .as_ref()
+                .and_then(crate::state::MainAgentActivity::transcript_label)
+            {
+                Some(label) => {
+                    let color = match activity {
+                        Some(crate::state::MainAgentActivity::WaitingOnSubagents { .. }) => {
+                            c_branch()
+                        }
+                        Some(crate::state::MainAgentActivity::RunningTool { .. }) => {
+                            c_tool_accent()
+                        }
+                        _ => c_muted(),
+                    };
+                    (label, color)
+                }
+                None => (busy_phase_label(state).to_string(), c_muted()),
+            };
             render_assistant_block(
                 &mut live_lines,
                 vec![Span::styled(
@@ -596,8 +611,8 @@ fn build_transcript_segments(
                     Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
                 )],
                 vec![vec![Span::styled(
-                    phase_text.to_string(),
-                    Style::default().fg(c_muted()).add_modifier(Modifier::ITALIC),
+                    phase_text,
+                    Style::default().fg(phase_color).add_modifier(Modifier::ITALIC),
                 )]],
                 width,
             );
@@ -2251,7 +2266,15 @@ fn render_pending_tool_call_line(
     } else {
         "⚙ ".to_string()
     };
-    let icon_color = if busy { c_accent() } else { c_warn() };
+    let icon_color = if busy {
+        if name == "subagent" {
+            c_branch()
+        } else {
+            c_accent()
+        }
+    } else {
+        c_warn()
+    };
     let row_bg = (c_tool_bg() != Color::Reset).then(c_tool_bg);
     let apply_bg = |st: Style| match row_bg {
         Some(bg) => st.bg(bg),

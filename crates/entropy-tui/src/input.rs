@@ -2306,6 +2306,43 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 return MouseEffect::Redraw;
             }
             state.screen_selection = None;
+            // Clicking inside the docked right-hand Sub-agents sidebar opens the clicked
+            // sub-agent's detail inspector (or the `/agents` list on empty sidebar space).
+            let sb = state.subagent_sidebar_rect.get();
+            if sb.width > 0
+                && sb.height > 0
+                && mouse.column >= sb.x
+                && mouse.column < sb.x.saturating_add(sb.width)
+                && mouse.row >= sb.y
+                && mouse.row < sb.y.saturating_add(sb.height)
+            {
+                state.transcript_selection = None;
+                let clicked_idx = state
+                    .subagent_sidebar_rows
+                    .borrow()
+                    .iter()
+                    .find(|&&(y0, y1, _)| mouse.row >= y0 && mouse.row < y1)
+                    .map(|&(_, _, idx)| idx);
+                if let Some(idx) = clicked_idx {
+                    state.open_agent_detail(idx);
+                } else {
+                    state.open_agents_overlay();
+                }
+                return MouseEffect::Redraw;
+            }
+            // Clicking the narrow-screen compact sub-agent status pill opens `/agents`.
+            let pill = state.subagent_pill_rect.get();
+            if pill.width > 0
+                && pill.height > 0
+                && mouse.column >= pill.x
+                && mouse.column < pill.x.saturating_add(pill.width)
+                && mouse.row >= pill.y
+                && mouse.row < pill.y.saturating_add(pill.height)
+            {
+                state.transcript_selection = None;
+                state.open_agents_overlay();
+                return MouseEffect::Redraw;
+            }
             let vp = state.transcript_viewport.get();
             let inside_transcript = mouse.column >= vp.x
                 && mouse.column < vp.x.saturating_add(state.transcript_text_width.get())

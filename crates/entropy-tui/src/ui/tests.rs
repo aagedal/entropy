@@ -132,7 +132,7 @@ fn renders_chat_window_bubbles_with_user_right_and_entropy_left() {
     assert!(screen.contains("qwen3-coder"), "header missing model:\n{screen}");
     assert!(screen.contains("Tool Approval Required"), "approval bar missing:\n{screen}");
     assert!(screen.contains("cargo test"), "approval command missing:\n{screen}");
-    assert!(screen.contains("1 agent") && screen.contains("Ctrl+A /agents"), "compact subagent pill missing:\n{screen}");
+    assert!(screen.contains("1 sub-agent") && screen.contains("Ctrl+A /agents"), "compact subagent pill missing:\n{screen}");
 
     // Verify footer telemetry chip renders cleanly when idle on a wide terminal.
     state.busy = false;
@@ -2566,4 +2566,196 @@ fn grapheme_truncate_and_exact_small_width_wrap() {
     // `wrap_plain_exact` honors widths < 8 (matching Paragraph::wrap on narrow modals).
     let wrapped = super::format::wrap_plain_exact("abcdefgh", 4);
     assert_eq!(wrapped, vec!["abcd", "efgh"]);
+}
+
+#[test]
+fn subagent_sidebar_on_wide_screen_narrow_pill_distinct_color_and_main_agent_activity() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let tmp = std::env::temp_dir().join(format!("entropy-tui-sub-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = entropy::ChatStore::at(&tmp);
+    let mut chat = Chat::new("proj");
+    chat.messages.push(json!({
+        "role": "user",
+        "content": "Build a small html game with sub-agents."
+    }));
+    chat.messages.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "call_sub_1",
+            "type": "function",
+            "function": {
+                "name": "subagent",
+                "arguments": r#"{"role":"game_engine_developer","prompt":"Implement game loop"}"#
+            }
+        }]
+    }));
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        api_key: String::new(),
+        model: "gemma-4".into(),
+        context_window: 32_768,
+        available_models: vec![ModelInfo::new("gemma-4", Some(32_768))],
+        source_label: "local".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        first_step_effort: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+    };
+    let mut state = AppState::new(
+        tmp.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat,
+    );
+    state.busy = true;
+    state.turn_started_at = Some(std::time::Instant::now());
+    state.subagent_order.push("sub_1".into());
+    state.active_subagents.insert(
+        "sub_1".into(),
+        ActiveSubagent {
+            id: "sub_1".into(),
+            child_chat_id: None,
+            role: "Game Engine Developer".into(),
+            title: "Implement core game loop".into(),
+            prompt: "Implement game loop".into(),
+            model: "gemma-4".into(),
+            status: "running".into(),
+            started_at: Some(std::time::Instant::now()),
+            elapsed_ms: 0,
+            tokens: 1_200,
+            last_usage: entropy::TokenUsage::default(),
+            steps: vec![crate::state::SubagentStep {
+                step_id: "step_1".into(),
+                verb: "Write".into(),
+                subject: "game.js".into(),
+                status: "running".into(),
+                output: String::new(),
+            }],
+            live_text: None,
+            result: None,
+            patch_path: None,
+            patch_exists: false,
+            patch_status: None,
+        },
+    );
+
+    // 1. Wide terminal (>= 110 cols): docks Sub-agents sidebar on the right and hides bottom pill.
+    let mut wide_term = Terminal::new(TestBackend::new(130, 30)).unwrap();
+    wide_term.draw(|f| draw(f, &state)).unwrap();
+    let wide_buf = wide_term.backend().buffer().clone();
+    let wide_screen: String = (0..wide_buf.area.height)
+        .map(|y| (0..wide_buf.area.width).map(|x| wide_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        wide_screen.contains("Sub-agents (1/1 active)"),
+        "expected docked Sub-agents sidebar on wide terminal:\n{wide_screen}"
+    );
+    assert!(
+        wide_screen.contains("Game Engine Developer") && wide_screen.contains("Write game.js"),
+        "expected sub-agent card and active step in sidebar:\n{wide_screen}"
+    );
+    assert!(
+        wide_screen.contains("waiting on 1 sub-agent"),
+        "expected main-agent waiting indicator in header:\n{wide_screen}"
+    );
+    assert!(
+        wide_screen.contains("waiting on sub-agent (Game Engine Developer)"),
+        "expected main-agent waiting indicator in transcript:\n{wide_screen}"
+    );
+    assert!(
+        wide_screen.contains("Steer Entropy (main)"),
+        "expected explicit main-agent composer label:\n{wide_screen}"
+    );
+    assert_eq!(state.subagent_pill_rect.get().width, 0, "bottom pill should be hidden when sidebar is docked");
+    assert!(state.subagent_sidebar_rect.get().width >= 32, "sidebar rect should be populated");
+
+    // Clicking a sub-agent row in the docked sidebar opens its detail inspector directly.
+    let (y0, _, idx) = state.subagent_sidebar_rows.borrow()[0];
+    assert_eq!(idx, 0);
+    let sb = state.subagent_sidebar_rect.get();
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: sb.x + 2,
+        row: y0,
+        modifiers: KeyModifiers::NONE,
+    };
+    let eff = crate::input::handle_mouse_event(&mut state, click);
+    assert!(matches!(eff, crate::input::MouseEffect::Redraw));
+    assert!(matches!(
+        state.overlay,
+        Some(Overlay::Agents { selected: 0, detail: Some(_) })
+    ));
+    state.overlay = None;
+
+    // 2. Narrow terminal (< 110 cols): shows compact sub-agent pill in purple (`c_branch`) distinct
+    //    from the teal (`c_accent`) composer, and clearly marks composer for main Entropy agent.
+    let mut narrow_term = Terminal::new(TestBackend::new(96, 30)).unwrap();
+    narrow_term.draw(|f| draw(f, &state)).unwrap();
+    let narrow_buf = narrow_term.backend().buffer().clone();
+    let narrow_screen: String = (0..narrow_buf.area.height)
+        .map(|y| (0..narrow_buf.area.width).map(|x| narrow_buf[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        narrow_screen.contains("1 sub-agent") && narrow_screen.contains("Ctrl+A /agents"),
+        "expected compact sub-agent pill on narrow terminal:\n{narrow_screen}"
+    );
+    assert!(
+        narrow_screen.contains("Steer Entropy (main)"),
+        "expected explicit main-agent composer title on narrow terminal:\n{narrow_screen}"
+    );
+    assert_eq!(state.subagent_sidebar_rect.get().width, 0);
+    let pill = state.subagent_pill_rect.get();
+    assert!(pill.width > 0 && pill.height == 1);
+    // Verify the sub-agent badge uses a distinct color from the composer border directly below it
+    // (comparing within the same rendered buffer so parallel theme tests cannot race).
+    let badge_bg = narrow_buf[(pill.x + 2, pill.y)].bg;
+    let composer_border_fg = narrow_buf[(pill.x, pill.y + 1)].fg;
+    assert_ne!(
+        badge_bg, composer_border_fg,
+        "sub-agent badge color should differ from the composer border color"
+    );
+
+    // 3. When the main agent is also executing a bash command alongside a running sub-agent,
+    //    `main_agent_activity()` reports running a command rather than just waiting.
+    state.chat.messages.last_mut().unwrap()["tool_calls"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "call_bash_2",
+            "type": "function",
+            "function": { "name": "bash", "arguments": r#"{"command":"ls"}"# }
+        }));
+    let act = state.main_agent_activity().unwrap();
+    assert_eq!(
+        act,
+        crate::state::MainAgentActivity::RunningTool {
+            label: "running command".into(),
+            running_subagents: 1,
+        }
+    );
+    assert_eq!(
+        act.header_label().as_deref(),
+        Some("running command · 1 sub-agent")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
