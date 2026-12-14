@@ -12,7 +12,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
@@ -191,6 +191,10 @@ enum InternalEvent {
         req_id: Option<Value>,
         updated_chat: Option<Box<Chat>>,
         result: Result<Option<String>, String>,
+    },
+    McpReady {
+        generation: u64,
+        manager: Arc<McpManager>,
     },
     AsyncOpDone,
 }
@@ -415,6 +419,7 @@ where
 
     const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalEvent>();
+    let mcp_sync_gen = Arc::new(AtomicU64::new(0));
     let mut line_reader = crate::acp::LimitedLineReader::new(reader, MAX_RPC_LINE_BYTES);
     let mut stdin_closed = false;
     let mut active_turn = false;
@@ -486,6 +491,11 @@ where
                             }
                         }
                     }
+                    InternalEvent::McpReady { generation, manager } => {
+                        if mcp_sync_gen.load(Ordering::Acquire) == generation {
+                            mcp_manager = Some(manager);
+                        }
+                    }
                     InternalEvent::AsyncOpDone => {
                         pending_async_ops = pending_async_ops.saturating_sub(1);
                     }
@@ -507,6 +517,15 @@ where
                             "type": "response",
                             "ok": false,
                             "error": "RPC line exceeded maximum size limit"
+                        }))
+                        .await;
+                        continue;
+                    }
+                    Err(crate::acp::ReadLineError::InvalidUtf8) => {
+                        write_json_line(&writer, &json!({
+                            "type": "response",
+                            "ok": false,
+                            "error": "invalid UTF-8 in RPC command"
                         }))
                         .await;
                         continue;
@@ -1226,8 +1245,9 @@ where
                                     &cfg,
                                     &mut mcp_active_configs,
                                     &mut mcp_manager,
-                                )
-                                .await;
+                                    &mcp_sync_gen,
+                                    &internal_tx,
+                                );
                                 write_ok(
                                     &writer,
                                     req_id,
@@ -1255,8 +1275,9 @@ where
                                     &cfg,
                                     &mut mcp_active_configs,
                                     &mut mcp_manager,
-                                )
-                                .await;
+                                    &mcp_sync_gen,
+                                    &internal_tx,
+                                );
                                 write_ok(
                                     &writer,
                                     req_id,
@@ -1364,7 +1385,13 @@ where
                             continue;
                         }
                         cfg.sandbox = parsed;
-                        sync_rpc_mcp_manager(&cfg, &mut mcp_active_configs, &mut mcp_manager).await;
+                        sync_rpc_mcp_manager(
+                            &cfg,
+                            &mut mcp_active_configs,
+                            &mut mcp_manager,
+                            &mcp_sync_gen,
+                            &internal_tx,
+                        );
                         write_ok(
                             &writer,
                             req_id,
@@ -1648,7 +1675,7 @@ async fn emit_rpc_event(
     if matches!(ev.event, HarnessEvent::Delta { .. }) && !deltas_flag.load(Ordering::Relaxed) {
         return true;
     }
-    write_json_line(writer, ev).await
+    write_json_line(writer, ev).await || !writer.is_closed()
 }
 
 fn resolve_rpc_patch<'a>(
@@ -1802,25 +1829,38 @@ fn spawn_rpc_turn(
     Ok(())
 }
 
-async fn sync_rpc_mcp_manager(
+fn sync_rpc_mcp_manager(
     cfg: &RpcConfig,
     active_configs: &mut std::collections::BTreeMap<String, entropy::McpServerConfig>,
     mcp_manager: &mut Option<Arc<McpManager>>,
+    mcp_sync_gen: &Arc<AtomicU64>,
+    internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
     let next = crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox);
     if next == *active_configs {
         return;
     }
+    let generation = mcp_sync_gen.fetch_add(1, Ordering::AcqRel) + 1;
     *mcp_manager = None;
     *active_configs = next.clone();
-    if !next.is_empty()
-        && let Ok(mgr) = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            McpManager::connect_all(&next, &cfg.workspace_root),
-        )
-        .await
-    {
-        *mcp_manager = Some(Arc::new(mgr));
+    if !next.is_empty() {
+        let workspace_root = cfg.workspace_root.clone();
+        let sync_gen = mcp_sync_gen.clone();
+        let tx = internal_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(mgr) = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                McpManager::connect_all(&next, &workspace_root),
+            )
+            .await
+                && sync_gen.load(Ordering::Acquire) == generation
+            {
+                let _ = tx.send(InternalEvent::McpReady {
+                    generation,
+                    manager: Arc::new(mgr),
+                });
+            }
+        });
     }
 }
 
@@ -1901,11 +1941,13 @@ async fn write_ok(writer: &AsyncFrameWriter, id: Option<Value>, mut payload: Val
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("type".into(), json!("response"));
         obj.insert("ok".into(), json!(true));
-        if let Some(id) = id {
-            obj.insert("id".into(), id);
+        if let Some(ref id_val) = id {
+            obj.insert("id".into(), id_val.clone());
         }
     }
-    write_json_line(writer, &payload).await;
+    if !write_json_line(writer, &payload).await && !writer.is_closed() {
+        write_err(writer, id, "internal error: failed to serialize response").await;
+    }
 }
 
 async fn write_err(writer: &AsyncFrameWriter, id: Option<Value>, error: impl Into<String>) {

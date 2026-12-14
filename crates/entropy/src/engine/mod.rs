@@ -1324,6 +1324,7 @@ pub fn contains_unparsed_tool_call(content: &str, tool_names: &[&str]) -> bool {
 
     // 1. Check explicit tool-call markup/control tokens on non-fenced, non-inline-backticked lines.
     let lower = trimmed.to_ascii_lowercase();
+    let mut lower_tool_names: Option<Vec<String>> = None;
     let mut in_code_fence = false;
     let mut fence_char = '`';
     let mut fence_len = 0usize;
@@ -1382,19 +1383,45 @@ pub fn contains_unparsed_tool_call(content: &str, tool_names: &[&str]) -> bool {
             }
         }
         // `<function=tool_name>` or `<invoke name="tool_name">` matching an offered tool.
-        for name in tool_names {
-            let name_lower = name.to_ascii_lowercase();
-            let fn_tag = format!("<function={name_lower}");
-            if let Some(idx) = l.find(&fn_tag) {
-                let after = &l[idx + fn_tag.len()..];
-                if after.is_empty() || after.starts_with('>') || after.starts_with(' ') {
-                    return true;
+        // Fast-path skip when neither marker appears on the line to avoid per-line tool scans.
+        let has_fn = l.contains("<function=");
+        let has_invoke = l.contains("<invoke ");
+        if has_fn || has_invoke {
+            let names = lower_tool_names
+                .get_or_insert_with(|| tool_names.iter().map(|n| n.to_ascii_lowercase()).collect());
+            if has_fn {
+                let mut search_from = 0usize;
+                while let Some(rel) = l[search_from..].find("<function=") {
+                    let after_eq = &l[search_from + rel + "<function=".len()..];
+                    for name in names.iter() {
+                        if let Some(after) = after_eq.strip_prefix(name.as_str())
+                            && (after.is_empty() || after.starts_with('>') || after.starts_with(' '))
+                        {
+                            return true;
+                        }
+                    }
+                    search_from += rel + "<function=".len();
                 }
             }
-            let invoke_dq = format!("<invoke name=\"{name_lower}\"");
-            let invoke_sq = format!("<invoke name='{name_lower}'");
-            if l.contains(&invoke_dq) || l.contains(&invoke_sq) {
-                return true;
+            if has_invoke {
+                let mut search_from = 0usize;
+                while let Some(rel) = l[search_from..].find("<invoke name=") {
+                    let after_eq = &l[search_from + rel + "<invoke name=".len()..];
+                    if let Some(&quote) = after_eq.as_bytes().first()
+                        && (quote == b'"' || quote == b'\'')
+                    {
+                        let rest = &after_eq[1..];
+                        let q = quote as char;
+                        for name in names.iter() {
+                            if let Some(after) = rest.strip_prefix(name.as_str())
+                                && after.starts_with(q)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    search_from += rel + "<invoke name=".len();
+                }
             }
         }
     }
@@ -1418,26 +1445,54 @@ pub fn contains_unparsed_tool_call(content: &str, tool_names: &[&str]) -> bool {
     false
 }
 
-/// Removes inline single-backtick code spans (e.g. `` `<tool_call>` ``) from a single line
-/// so prose discussing tag names does not trigger leaked-markup detection.
-fn strip_inline_backticks(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut in_tick = false;
-    for ch in line.chars() {
-        if ch == '`' {
-            in_tick = !in_tick;
+/// Removes CommonMark inline backtick code spans (single and multi-backtick, e.g.
+/// `` `<tool_call>` `` or `` `` `<tool_call>` `` ``) from a single line so prose discussing
+/// tag names does not trigger leaked-markup detection.
+fn strip_inline_backticks(line: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = line.as_bytes();
+    if !bytes.contains(&b'`') {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut text_start = 0usize;
+
+    while i < len {
+        if bytes[i] != b'`' {
+            i += 1;
             continue;
         }
-        if !in_tick {
-            out.push(ch);
+        let open_start = i;
+        while i < len && bytes[i] == b'`' {
+            i += 1;
         }
+        let tick_count = i - open_start;
+        let mut scan = i;
+        let mut closed = None;
+        while scan < len {
+            if bytes[scan] == b'`' {
+                let close_start = scan;
+                while scan < len && bytes[scan] == b'`' {
+                    scan += 1;
+                }
+                if scan - close_start == tick_count {
+                    closed = Some(scan);
+                    break;
+                }
+            } else {
+                scan += 1;
+            }
+        }
+        if let Some(close_end) = closed {
+            out.push_str(&line[text_start..open_start]);
+            i = close_end;
+            text_start = close_end;
+        }
+        // Unmatched backtick run: leave it in `line[text_start..]` as literal text.
     }
-    // If an odd/unclosed backtick appeared, return the original line untouched.
-    if in_tick {
-        line.to_string()
-    } else {
-        out
-    }
+    out.push_str(&line[text_start..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Splits a reply into `(non_code_prose_char_count, json_block_candidates)`.
@@ -1606,5 +1661,57 @@ fn looks_like_tool_call_json(raw: &str, tool_names: &[&str]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod unparsed_tool_call_tests {
+    use super::*;
+
+    #[test]
+    fn strip_inline_backticks_handles_commonmark_multi_backtick_spans() {
+        let tools = &["read", "edit", "bash"];
+
+        // Multi-backtick inline spans wrapping tags or inner single backticks must not false-positive.
+        assert!(!contains_unparsed_tool_call(
+            "Avoid emitting `` `<tool_call>` `` or ``<tool_call>`` in prose.",
+            tools
+        ));
+        assert!(!contains_unparsed_tool_call(
+            "Wrap `` `<tool_call> `` or ```<function=read>``` in backticks when documenting.",
+            tools
+        ));
+        // An unrelated unmatched trailing backtick must not undo an earlier valid inline span.
+        assert!(!contains_unparsed_tool_call(
+            "Never emit `<tool_call>` when discussing `unclosed backticks.",
+            tools
+        ));
+
+        // Real unquoted tool calls are still caught, including mixed-case and multiple markers.
+        assert!(contains_unparsed_tool_call(
+            "<function=read>\n<parameter=path>Cargo.toml</parameter>",
+            tools
+        ));
+        assert!(contains_unparsed_tool_call(
+            "<FUNCTION=Read>",
+            tools
+        ));
+        assert!(contains_unparsed_tool_call(
+            "<function=unknown> <function=bash>",
+            tools
+        ));
+        assert!(contains_unparsed_tool_call(
+            "<invoke name=\"read\"><parameter name=\"path\">src/lib.rs</parameter></invoke>",
+            tools
+        ));
+        assert!(contains_unparsed_tool_call(
+            "<invoke name='bash'><parameter name='command'>ls</parameter></invoke>",
+            tools
+        ));
+        // An unmatched backtick before a real tool call must not hide the tool call.
+        assert!(contains_unparsed_tool_call(
+            "stray ` before <function=read>",
+            tools
+        ));
+    }
 }
 

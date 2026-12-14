@@ -450,7 +450,8 @@ fn lexical_normalize_and_cached_uri_keys_avoid_redundant_canonicalize() {
         alive: AtomicBool::new(true),
         killed: AtomicBool::new(true),
         spawned_at: std::time::Instant::now(),
-        active_progress: std::sync::Mutex::new(HashSet::new()),
+        active_progress: std::sync::Mutex::new(HashMap::new()),
+        position_encoding: AtomicU8::new(PositionEncoding::Utf16.to_u8()),
         child: std::sync::Mutex::new(None),
         #[cfg(unix)]
         child_pid: None,
@@ -1189,4 +1190,538 @@ fn lsp_args_classifiers_handle_double_encoded_json_strings() {
         crate::tools::kind_for_args("lsp", double_read),
         crate::tools::Kind::Reads
     );
+}
+
+#[test]
+fn parse_workspace_edit_falls_through_to_changes_when_document_changes_is_empty() {
+    let uri = path_to_file_uri(Path::new("/tmp/empty_doc_changes.rs"));
+    let ws_edit = parse_workspace_edit(&json!({
+        "documentChanges": [],
+        "changes": {
+            &uri: [{
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } },
+                "newText": "qux"
+            }]
+        }
+    }))
+    .unwrap();
+    assert_eq!(ws_edit.files.len(), 1);
+    assert_eq!(ws_edit.files[0].1.len(), 1);
+    assert_eq!(ws_edit.files[0].1[0].new_text, "qux");
+
+    // Empty `documentChanges` with no `changes` still returns an empty edit cleanly.
+    let empty_edit = parse_workspace_edit(&json!({ "documentChanges": [] })).unwrap();
+    assert!(empty_edit.is_empty());
+}
+
+#[test]
+fn active_progress_tokens_expire_cap_and_only_notify_when_empty() {
+    let t0 = std::time::Instant::now();
+    let mut active: HashMap<String, std::time::Instant> = HashMap::new();
+
+    // Two concurrent tokens: ending only the first must NOT signal idle.
+    assert!(!update_active_progress(&mut active, "tok-a".into(), "begin", t0));
+    assert!(!update_active_progress(&mut active, "tok-b".into(), "begin", t0));
+    assert!(prune_and_has_active_progress(&mut active, t0 + Duration::from_secs(10)));
+    assert!(!update_active_progress(
+        &mut active,
+        "tok-a".into(),
+        "end",
+        t0 + Duration::from_secs(10)
+    ));
+    assert!(prune_and_has_active_progress(&mut active, t0 + Duration::from_secs(10)));
+
+    // Refreshing `tok-b` via "report" keeps it alive past t0 + TTL.
+    assert!(!update_active_progress(
+        &mut active,
+        "tok-b".into(),
+        "report",
+        t0 + Duration::from_secs(40)
+    ));
+    assert!(prune_and_has_active_progress(&mut active, t0 + Duration::from_secs(70)));
+
+    // Once ACTIVE_PROGRESS_TTL elapses without "end" or "report", the leaked token expires.
+    let after_ttl = t0 + Duration::from_secs(40) + ACTIVE_PROGRESS_TTL + Duration::from_secs(1);
+    assert!(!prune_and_has_active_progress(&mut active, after_ttl));
+    assert!(active.is_empty());
+
+    // Ending the sole active token signals idle (`true`).
+    assert!(!update_active_progress(&mut active, "solo".into(), "begin", after_ttl));
+    assert!(update_active_progress(&mut active, "solo".into(), "end", after_ttl));
+
+    // Cap at MAX_ACTIVE_PROGRESS_TOKENS by evicting oldest tokens.
+    for i in 0..(MAX_ACTIVE_PROGRESS_TOKENS + 20) {
+        update_active_progress(
+            &mut active,
+            format!("t-{i}"),
+            "begin",
+            after_ttl + Duration::from_millis(i as u64),
+        );
+    }
+    assert_eq!(active.len(), MAX_ACTIVE_PROGRESS_TOKENS);
+}
+
+#[test]
+fn position_encoding_parsing_and_text_edit_application_support_utf8_utf16_utf32() {
+    assert_eq!(
+        PositionEncoding::from_initialize_result(&json!({})),
+        PositionEncoding::Utf16
+    );
+    assert_eq!(
+        PositionEncoding::from_initialize_result(&json!({ "capabilities": { "positionEncoding": "utf-16" } })),
+        PositionEncoding::Utf16
+    );
+    assert_eq!(
+        PositionEncoding::from_initialize_result(&json!({ "capabilities": { "positionEncoding": "utf-8" } })),
+        PositionEncoding::Utf8
+    );
+    assert_eq!(
+        PositionEncoding::from_initialize_result(&json!({ "capabilities": { "positionEncoding": "utf-32" } })),
+        PositionEncoding::Utf32
+    );
+
+    // "a🚀b": '🚀' is 4 UTF-8 bytes, 2 UTF-16 code units, 1 UTF-32 code point.
+    let src = "a🚀b\n";
+    assert_eq!(utf16_col_to_encoding("a🚀b", 3, PositionEncoding::Utf8), 5);
+    assert_eq!(utf16_col_to_encoding("a🚀b", 3, PositionEncoding::Utf32), 2);
+    assert_eq!(encoding_col_to_utf16("a🚀b", 5, PositionEncoding::Utf8), 3);
+    assert_eq!(encoding_col_to_utf16("a🚀b", 2, PositionEncoding::Utf32), 3);
+
+    let utf8_res = apply_lsp_text_edits_with_encoding(
+        src,
+        &[LspTextEdit {
+            start_line: 0,
+            start_char: 5,
+            end_line: 0,
+            end_char: 6,
+            new_text: "Z".into(),
+        }],
+        PositionEncoding::Utf8,
+    )
+    .unwrap();
+    assert_eq!(utf8_res, "a🚀Z\n");
+
+    let utf32_res = apply_lsp_text_edits_with_encoding(
+        src,
+        &[LspTextEdit {
+            start_line: 0,
+            start_char: 2,
+            end_line: 0,
+            end_char: 3,
+            new_text: "Z".into(),
+        }],
+        PositionEncoding::Utf32,
+    )
+    .unwrap();
+    assert_eq!(utf32_res, "a🚀Z\n");
+}
+
+#[test]
+fn diagnostics_and_uri_key_cache_are_cleanly_bounded() {
+    let many_diags: Vec<Value> = (0..(MAX_CACHED_DIAGNOSTIC_ITEMS + 50))
+        .map(|i| {
+            json!({
+                "range": { "start": { "line": i, "character": 0 } },
+                "severity": 1,
+                "message": format!("err {i}")
+            })
+        })
+        .collect();
+    let parsed = parse_lsp_diagnostics(&Value::Array(many_diags));
+    assert_eq!(parsed.len(), MAX_CACHED_DIAGNOSTIC_ITEMS);
+
+    let shared = LspShared {
+        pending: std::sync::Mutex::new(HashMap::new()),
+        diagnostics: std::sync::Mutex::new(HashMap::new()),
+        diag_notify: Notify::new(),
+        progress_notify: Notify::new(),
+        dead_notify: Notify::new(),
+        alive: AtomicBool::new(true),
+        killed: AtomicBool::new(true),
+        spawned_at: std::time::Instant::now(),
+        active_progress: std::sync::Mutex::new(HashMap::new()),
+        position_encoding: AtomicU8::new(PositionEncoding::Utf16.to_u8()),
+        child: std::sync::Mutex::new(None),
+        #[cfg(unix)]
+        child_pid: None,
+        canon_workspace_root: PathBuf::from("/tmp/ws"),
+        raw_workspace_root: None,
+        uri_key_cache: std::sync::Mutex::new(HashMap::new()),
+        stderr_tail: std::sync::Mutex::new(String::new()),
+    };
+    for i in 0..=MAX_URI_KEY_CACHE_ENTRIES {
+        let uri = format!("file:///tmp/ws/f{i}.rs");
+        let _ = normalize_uri_key_cached(&shared, &uri);
+    }
+    let len = shared.uri_key_cache.lock().unwrap().len();
+    assert!(
+        len > 1 && len <= MAX_URI_KEY_CACHE_ENTRIES,
+        "expected half-eviction rather than full clear, got len={len}"
+    );
+}
+
+#[tokio::test]
+async fn lsp_sends_cancel_request_on_timeout_and_cancellation() {
+    if command_in_path("python3").is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("entropy-lsp-cancel-req-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("demo.rs");
+    std::fs::write(&file, "fn main() {}\n").unwrap();
+    let log_file = dir.join("cancelled_ids.log");
+
+    let mock_script = format!(
+        r#"
+import json, sys
+
+LOG_PATH = {log_path:?}
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('utf-8', 'replace').strip()
+        if not s:
+            if length is not None:
+                break
+            continue
+        if s.lower().startswith('content-length:'):
+            length = int(s.split(':', 1)[1].strip())
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {{len(data)}}\r\n\r\n".encode('ascii') + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": {{"capabilities": {{"textDocumentSync": 1, "hoverProvider": True}}}}}})
+    elif method == "$/cancelRequest":
+        with open(LOG_PATH, "a") as f:
+            f.write(str(msg["params"]["id"]) + "\n")
+            f.flush()
+    elif method == "textDocument/hover":
+        # Intentionally never reply to trigger timeout / cancellation.
+        pass
+    elif method == "textDocument/definition":
+        send_msg({{"jsonrpc": "2.0", "id": msg["id"], "result": []}})
+"#,
+        log_path = log_file.to_string_lossy()
+    );
+    let script_path = dir.join("mock_cancel.py");
+    std::fs::write(&script_path, mock_script).unwrap();
+
+    let cfg = LspServerConfig {
+        command: "python3".into(),
+        args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
+        extensions: vec!["rs".into()],
+        env: BTreeMap::new(),
+        disabled: false,
+    };
+    let client = LspClient::spawn(&cfg, &dir, None).await.unwrap();
+
+    // 1. Timeout path must send `$/cancelRequest`.
+    let err = client
+        .request(
+            "textDocument/hover",
+            json!({ "textDocument": { "uri": path_to_file_uri(&file) }, "position": { "line": 0, "character": 0 } }),
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("timed out"), "{err}");
+
+    // 2. Dropped/cancelled future path must also send `$/cancelRequest`.
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let cancel_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = cancel_tx.send(true);
+    });
+    let cancelled = tokio::select! {
+        _ = client.request(
+            "textDocument/hover",
+            json!({ "textDocument": { "uri": path_to_file_uri(&file) }, "position": { "line": 0, "character": 0 } }),
+            Duration::from_secs(5),
+        ) => false,
+        _ = wait_cancelled(&mut cancel_rx) => true,
+    };
+    cancel_task.await.unwrap();
+    assert!(cancelled);
+
+    // Send a synchronous round-trip request so the server processes both preceding `$/cancelRequest`
+    // notifications before we inspect the log.
+    let _ = client
+        .request(
+            "textDocument/definition",
+            json!({ "textDocument": { "uri": path_to_file_uri(&file) }, "position": { "line": 0, "character": 0 } }),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+    let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
+    let ids: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        ids.len(),
+        2,
+        "expected 2 $/cancelRequest notifications (timeout + cancel), got: {ids:?}"
+    );
+
+    drop(client);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lsp_code_actions_clamps_inverted_same_line_range_and_advertises_utf16_encoding() {
+    if command_in_path("python3").is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("entropy-lsp-proto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("demo.rs");
+    std::fs::write(&file, "let a = \"🚀foo\";\n").unwrap();
+
+    let mock_script = r#"
+import json, sys
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('utf-8', 'replace').strip()
+        if not s:
+            if length is not None:
+                break
+            continue
+        if s.lower().startswith('content-length:'):
+            length = int(s.split(':', 1)[1].strip())
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode('ascii') + data)
+    sys.stdout.buffer.flush()
+
+advertised_encodings = None
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        advertised_encodings = msg.get("params", {}).get("capabilities", {}).get("general", {}).get("positionEncodings")
+        # Deliberately negotiate utf-8 so we also verify position/edit translation.
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {
+                "capabilities": {
+                    "positionEncoding": "utf-8",
+                    "textDocumentSync": 1,
+                    "codeActionProvider": True,
+                    "renameProvider": True,
+                }
+            }
+        })
+    elif method == "textDocument/codeAction":
+        rng = msg["params"]["range"]
+        title = f"enc={advertised_encodings} range={rng['start']['line']}:{rng['start']['character']}..{rng['end']['line']}:{rng['end']['character']}"
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": [{"title": title, "kind": "quickfix"}]})
+    elif method == "textDocument/rename":
+        uri = msg["params"]["textDocument"]["uri"]
+        pos = msg["params"]["position"]
+        # Expect UTF-8 byte offset 13 for `foo` in `let a = "🚀foo";` (UTF-16 col 12 -> 0-based 11 -> UTF-8 byte 13).
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {
+                "changes": {
+                    uri: [{
+                        "range": {
+                            "start": {"line": 0, "character": pos["character"]},
+                            "end": {"line": 0, "character": pos["character"] + 3}
+                        },
+                        "newText": msg["params"]["newName"]
+                    }]
+                }
+            }
+        })
+"#;
+    let script_path = dir.join("mock_proto.py");
+    std::fs::write(&script_path, mock_script).unwrap();
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "mock-proto".into(),
+        LspServerConfig {
+            command: "python3".into(),
+            args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
+            extensions: vec!["rs".into()],
+            env: BTreeMap::new(),
+            disabled: false,
+        },
+    );
+    let mgr = LspManager::new(&dir, servers, false).with_wait(Duration::ZERO);
+    let (_tx, cancel) = watch::channel(false);
+
+    // Inverted same-line range: start=(1, 12), end=(1, 3) -> end_char clamped to start_char (11 in UTF-16 -> 13 in UTF-8).
+    let actions = mgr
+        .code_actions(&file, 1, 12, 1, 3, None, cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(actions.len(), 1);
+    assert!(
+        actions[0].title.contains("enc=['utf-16']"),
+        "initialize must advertise utf-16: {}",
+        actions[0].title
+    );
+    assert!(
+        actions[0].title.contains("range=0:13..0:13"),
+        "inverted same-line range must clamp and translate to utf-8: {}",
+        actions[0].title
+    );
+
+    // Rename on UTF-8 server must translate outgoing UTF-16 col 12 -> UTF-8 byte 13, and translate
+    // returned UTF-8 edit (13..16) back to UTF-16 (11..14) so `apply_lsp_text_edits` works!
+    let ws_edit = mgr
+        .rename(&file, 1, 12, "bar", cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let updated = apply_lsp_text_edits("let a = \"🚀foo\";\n", &ws_edit.files[0].1).unwrap();
+    assert_eq!(updated, "let a = \"🚀bar\";\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lsp_rename_backoff_does_not_spin_on_publish_diagnostics() {
+    if command_in_path("python3").is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("entropy-lsp-rename-backoff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("demo.rs");
+    std::fs::write(&file, "pub fn old_name() {}\n").unwrap();
+
+    // Mock server floods `publishDiagnostics` every 20ms while returning transient cold-start
+    // error on attempt 1 and succeeding on attempt 2. If `wait_for_progress_or_delay` woke up on
+    // `publishDiagnostics`, attempt 2 would fire in ~20ms; with proper backoff it must wait ~250ms.
+    let mock_script = r#"
+import json, sys, threading, time
+
+lock = threading.Lock()
+
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        s = line.decode('utf-8', 'replace').strip()
+        if not s:
+            if length is not None:
+                break
+            continue
+        if s.lower().startswith('content-length:'):
+            length = int(s.split(':', 1)[1].strip())
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode('utf-8'))
+
+def send_msg(obj):
+    data = json.dumps(obj).encode('utf-8')
+    with lock:
+        sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode('ascii') + data)
+        sys.stdout.buffer.flush()
+
+stop_flood = threading.Event()
+
+def flood_diags(uri):
+    while not stop_flood.is_set():
+        send_msg({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": []}})
+        time.sleep(0.02)
+
+attempts = 0
+flood_thread = None
+while True:
+    msg = read_msg()
+    if msg is None:
+        stop_flood.set()
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"textDocumentSync": 1, "renameProvider": True}}})
+    elif method == "textDocument/rename":
+        attempts += 1
+        uri = msg["params"]["textDocument"]["uri"]
+        if attempts == 1:
+            send_msg({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "idx", "value": {"kind": "begin", "title": "Indexing"}}})
+            flood_thread = threading.Thread(target=flood_diags, args=(uri,), daemon=True)
+            flood_thread.start()
+            send_msg({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": "Still indexing"}})
+        else:
+            stop_flood.set()
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "changes": {
+                        uri: [{
+                            "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}},
+                            "newText": "new_name",
+                        }]
+                    }
+                }
+            })
+"#;
+    let script_path = dir.join("mock_backoff.py");
+    std::fs::write(&script_path, mock_script).unwrap();
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "mock-backoff".into(),
+        LspServerConfig {
+            command: "python3".into(),
+            args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
+            extensions: vec!["rs".into()],
+            env: BTreeMap::new(),
+            disabled: false,
+        },
+    );
+    let mgr = LspManager::new(&dir, servers, false).with_wait(Duration::ZERO);
+    let (_tx, cancel) = watch::channel(false);
+
+    // Warm up client first so spawn time doesn't skew elapsed time measurement.
+    let _ = mgr.diagnostics_for_path_checked(&file, cancel.clone()).await;
+
+    let started = std::time::Instant::now();
+    let edit = mgr
+        .rename(&file, 1, 8, "new_name", cancel)
+        .await
+        .expect("rename retry must succeed")
+        .expect("workspace edit expected");
+    let elapsed = started.elapsed();
+    assert_eq!(edit.files[0].1[0].new_text, "new_name");
+    assert!(
+        elapsed >= Duration::from_millis(200),
+        "rename must wait for backoff (~250ms) and not wake up on publishDiagnostics flood (elapsed: {elapsed:?})"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

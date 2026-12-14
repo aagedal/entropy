@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail};
@@ -36,6 +36,25 @@ pub const DEFAULT_LSP_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_LSP_EDIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum number of raw LSP diagnostic objects cached per URI for `textDocument/codeAction`.
 const MAX_CACHED_RAW_DIAGNOSTICS: usize = 256;
+/// Maximum number of parsed [`LspDiagnostic`] items stored per URI.
+const MAX_CACHED_DIAGNOSTIC_ITEMS: usize = MAX_CACHED_RAW_DIAGNOSTICS;
+/// Maximum number of distinct URIs tracked in the diagnostic cache per LSP client.
+const MAX_TRACKED_DIAGNOSTIC_URIS: usize = 2048;
+/// Maximum number of active `$/progress` tokens tracked per LSP client.
+const MAX_ACTIVE_PROGRESS_TOKENS: usize = 256;
+/// Expiration TTL for `$/progress` tokens that never send `"end"`, preventing leaked tokens from
+/// pinning `has_active_progress()` true indefinitely.
+const ACTIVE_PROGRESS_TTL: Duration = Duration::from_secs(60);
+/// Maximum number of `textDocument/rename` attempts during cold-start indexing retries.
+const RENAME_MAX_ATTEMPTS: u32 = 6;
+/// Initial exponential backoff delay between `textDocument/rename` cold-start retries.
+const RENAME_INITIAL_BACKOFF_MS: u64 = 250;
+/// Maximum exponential backoff delay between `textDocument/rename` cold-start retries.
+const RENAME_MAX_BACKOFF_MS: u64 = 1_000;
+/// Cold-start window after server spawn during which transient `Ok(null)` rename results may retry.
+const RENAME_COLD_START_WINDOW: Duration = Duration::from_secs(12);
+/// Overall retry budget for transient cold-start `textDocument/rename` retries.
+const RENAME_RETRY_DEADLINE: Duration = Duration::from_secs(8);
 /// Maximum number of distinct files accepted in a single LSP `WorkspaceEdit`.
 const MAX_LSP_WORKSPACE_EDIT_FILES: usize = 200;
 /// Maximum total number of `TextEdit` operations accepted in a single LSP `WorkspaceEdit`.
@@ -175,6 +194,44 @@ pub struct LspCodeAction {
     raw: Value,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PositionEncoding {
+    #[default]
+    Utf16,
+    Utf8,
+    Utf32,
+}
+
+impl PositionEncoding {
+    fn from_initialize_result(val: &Value) -> Self {
+        match val
+            .pointer("/capabilities/positionEncoding")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some(s) if s.eq_ignore_ascii_case("utf-8") => Self::Utf8,
+            Some(s) if s.eq_ignore_ascii_case("utf-32") => Self::Utf32,
+            _ => Self::Utf16,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Utf16 => 0,
+            Self::Utf8 => 1,
+            Self::Utf32 => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Utf8,
+            2 => Self::Utf32,
+            _ => Self::Utf16,
+        }
+    }
+}
+
 struct DiagnosticEntry {
     revision: u64,
     items: Vec<LspDiagnostic>,
@@ -190,7 +247,8 @@ struct LspShared {
     alive: AtomicBool,
     killed: AtomicBool,
     spawned_at: std::time::Instant,
-    active_progress: std::sync::Mutex<HashSet<String>>,
+    active_progress: std::sync::Mutex<HashMap<String, std::time::Instant>>,
+    position_encoding: AtomicU8,
     child: std::sync::Mutex<Option<Child>>,
     #[cfg(unix)]
     child_pid: Option<u32>,
@@ -272,7 +330,7 @@ struct LspClient {
     writer_tx: mpsc::Sender<Vec<u8>>,
     next_id: AtomicU64,
     shared: Arc<LspShared>,
-    doc_versions: Mutex<HashMap<String, SyncedDocState>>,
+    doc_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<Option<SyncedDocState>>>>>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -338,6 +396,10 @@ impl LspClient {
         self.shared.alive.load(Ordering::Acquire)
     }
 
+    fn position_encoding(&self) -> PositionEncoding {
+        PositionEncoding::from_u8(self.shared.position_encoding.load(Ordering::Acquire))
+    }
+
     async fn spawn(
         cfg: &LspServerConfig,
         workspace_root: &Path,
@@ -372,7 +434,8 @@ impl LspClient {
             alive: AtomicBool::new(true),
             killed: AtomicBool::new(false),
             spawned_at: std::time::Instant::now(),
-            active_progress: std::sync::Mutex::new(HashSet::new()),
+            active_progress: std::sync::Mutex::new(HashMap::new()),
+            position_encoding: AtomicU8::new(PositionEncoding::Utf16.to_u8()),
             child: std::sync::Mutex::new(Some(child)),
             #[cfg(unix)]
             child_pid,
@@ -586,6 +649,28 @@ impl LspClient {
                             .diagnostics
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
+                        if !guard.contains_key(&key) && guard.len() >= MAX_TRACKED_DIAGNOSTIC_URIS {
+                            let target_remove = guard.len() / 2;
+                            let mut removed = 0usize;
+                            guard.retain(|_, entry| {
+                                if removed < target_remove && entry.items.is_empty() {
+                                    removed += 1;
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            if removed < target_remove {
+                                guard.retain(|_, _| {
+                                    if removed < target_remove {
+                                        removed += 1;
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                            }
+                        }
                         let next_rev = guard.get(&key).map_or(1, |e| e.revision.saturating_add(1));
                         guard.insert(
                             key,
@@ -605,20 +690,16 @@ impl LspClient {
                         .map(|t| t.as_str().map(str::to_string).unwrap_or_else(|| t.to_string()));
                     let kind = params.pointer("/value/kind").and_then(Value::as_str);
                     if let (Some(key), Some(kind)) = (token_key, kind) {
-                        let mut active = reader_shared
-                            .active_progress
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        match kind {
-                            "begin" => {
-                                active.insert(key);
-                            }
-                            "end" => {
-                                active.remove(&key);
-                                drop(active);
-                                reader_shared.progress_notify.notify_waiters();
-                            }
-                            _ => {}
+                        let now = std::time::Instant::now();
+                        let became_empty = {
+                            let mut active = reader_shared
+                                .active_progress
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            update_active_progress(&mut active, key, kind, now)
+                        };
+                        if became_empty {
+                            reader_shared.progress_notify.notify_waiters();
                         }
                     }
                 } else if msg["method"].as_str() == Some("experimental/serverStatus")
@@ -633,7 +714,7 @@ impl LspClient {
             writer_tx,
             next_id: AtomicU64::new(1),
             shared,
-            doc_versions: Mutex::new(HashMap::new()),
+            doc_locks: std::sync::Mutex::new(HashMap::new()),
             reader_task,
             writer_task,
             stderr_task,
@@ -654,6 +735,9 @@ impl LspClient {
             "rootUri": root_uri,
             "workspaceFolders": [{ "uri": root_uri, "name": name }],
             "capabilities": {
+                "general": {
+                    "positionEncodings": ["utf-16"]
+                },
                 "window": {
                     "workDoneProgress": true
                 },
@@ -712,7 +796,17 @@ impl LspClient {
                 }
             }
         });
-        let _ = self.request("initialize", params, LSP_INIT_TIMEOUT).await?;
+        let init_result = self.request("initialize", params, LSP_INIT_TIMEOUT).await?;
+        let encoding = PositionEncoding::from_initialize_result(&init_result);
+        self.shared
+            .position_encoding
+            .store(encoding.to_u8(), Ordering::Release);
+        if encoding != PositionEncoding::Utf16 {
+            tracing::warn!(
+                position_encoding = ?encoding,
+                "LSP server negotiated non-UTF-16 positionEncoding; translating coordinates"
+            );
+        }
         self.notify("initialized", json!({})).await?;
         Ok(())
     }
@@ -720,7 +814,10 @@ impl LspClient {
     async fn request(&self, method: &str, params: Value, timeout: Duration) -> anyhow::Result<Value> {
         struct PendingGuard<'a> {
             shared: &'a LspShared,
+            writer_tx: &'a mpsc::Sender<Vec<u8>>,
             id: u64,
+            sent: bool,
+            completed: bool,
         }
         impl Drop for PendingGuard<'_> {
             fn drop(&mut self) {
@@ -729,6 +826,19 @@ impl LspClient {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&self.id);
+                if self.sent
+                    && !self.completed
+                    && self.shared.alive.load(Ordering::Acquire)
+                {
+                    let cancel_msg = json!({
+                        "jsonrpc": "2.0",
+                        "method": "$/cancelRequest",
+                        "params": { "id": self.id },
+                    });
+                    if let Ok(frame) = encode_lsp_frame(&cancel_msg) {
+                        let _ = self.writer_tx.try_send(frame);
+                    }
+                }
             }
         }
 
@@ -745,9 +855,12 @@ impl LspClient {
             }
             pending.insert(id, tx);
         }
-        let _guard = PendingGuard {
+        let mut guard = PendingGuard {
             shared: &self.shared,
+            writer_tx: &self.writer_tx,
             id,
+            sent: false,
+            completed: false,
         };
         let msg = json!({
             "jsonrpc": "2.0",
@@ -756,10 +869,20 @@ impl LspClient {
             "params": params,
         });
         send_lsp_message(&self.writer_tx, &msg).await?;
+        guard.sent = true;
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(val))) => Ok(val),
-            Ok(Ok(Err(err))) => bail!("LSP `{method}` error: {err}"),
-            Ok(Err(_)) => bail!("LSP `{method}` channel closed"),
+            Ok(Ok(Ok(val))) => {
+                guard.completed = true;
+                Ok(val)
+            }
+            Ok(Ok(Err(err))) => {
+                guard.completed = true;
+                bail!("LSP `{method}` error: {err}")
+            }
+            Ok(Err(_)) => {
+                guard.completed = true;
+                bail!("LSP `{method}` channel closed")
+            }
             Err(_) => bail!("LSP `{method}` timed out after {}ms", timeout.as_millis()),
         }
     }
@@ -835,32 +958,46 @@ impl LspClient {
             .unwrap_or_else(|_| path.to_path_buf());
         let uri = path_to_file_uri(&canonical);
 
-        // Hold `doc_versions` across metadata/open/read/notify so concurrent callers never
-        // overwrite newer V2 content with a stale V1 snapshot or block on FIFOs.
-        let mut versions = self.doc_versions.lock().await;
+        // Prime `uri_key_cache` when the caller passed a symlinked or unnormalized path so
+        // `reader_task` hits the cache without blocking syscalls.
+        let norm_input = lexical_normalize_path(path);
+        if norm_input != canonical {
+            let raw_uri = path_to_file_uri(&norm_input);
+            cache_uri_key(
+                &self.shared,
+                &raw_uri,
+                canonical.to_string_lossy().into_owned(),
+            );
+        }
+
+        // Acquire only a per-URI lock across metadata/open/read/notify so concurrent callers on
+        // the same file never race V1/V2 snapshots, while unrelated files never serialize on each
+        // other's disk reads or LSP writes.
+        let doc_lock = {
+            let mut locks = self.doc_locks.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                locks
+                    .entry(uri.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(None))),
+            )
+        };
+        let mut doc_state = doc_lock.lock().await;
         let prev_rev = self.revision_of(&uri);
 
         let read_path = canonical.clone();
         let (meta_stat, raw_bytes_opt) = {
-            let existing = versions.get(&uri).copied();
+            let existing = *doc_state;
             tokio::task::spawn_blocking(
                 move || -> anyhow::Result<(FileStatFingerprint, Option<Vec<u8>>)> {
                     use std::io::Read as _;
-                    let mut opts = std::fs::OpenOptions::new();
-                    opts.read(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt as _;
-                        opts.custom_flags(libc::O_NONBLOCK);
-                    }
-                    let file = opts.open(&read_path)?;
+                    let file = crate::fs_util::open_regular_file_nonblocking(&read_path, false)
+                        .with_context(|| {
+                            format!(
+                                "refusing to sync non-regular or unreadable file to LSP: {}",
+                                read_path.display()
+                            )
+                        })?;
                     let meta = file.metadata()?;
-                    if !meta.is_file() {
-                        bail!(
-                            "refusing to sync non-regular file to LSP: {}",
-                            read_path.display()
-                        );
-                    }
                     let meta_len = meta.len();
                     if meta_len > MAX_LSP_SYNC_FILE_BYTES {
                         bail!(
@@ -874,20 +1011,6 @@ impl LspClient {
                         && stat.can_skip_read(&ex.stat, SystemTime::now())
                     {
                         return Ok((stat, None));
-                    }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::io::AsRawFd as _;
-                        let fd = file.as_raw_fd();
-                        // SAFETY: `fd` is owned by `file`.
-                        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-                        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
-                            // SAFETY: clearing `O_NONBLOCK` after confirming regular file.
-                            unsafe {
-                                let _ =
-                                    libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-                            }
-                        }
                     }
                     let mut raw_bytes = Vec::with_capacity((meta_len as usize).min(64 * 1024));
                     file.take(MAX_LSP_SYNC_FILE_BYTES + 1)
@@ -915,7 +1038,7 @@ impl LspClient {
         let mut cur_stat = meta_stat;
         cur_stat.len = cur_len;
 
-        if let Some(existing) = versions.get_mut(&uri) {
+        if let Some(existing) = doc_state.as_mut() {
             if !notify_save && existing.stat.len == cur_len && existing.content_hash == cur_hash {
                 existing.stat = cur_stat;
                 return Ok((uri, prev_rev, false));
@@ -948,14 +1071,11 @@ impl LspClient {
                 }),
             )
             .await?;
-            versions.insert(
-                uri.clone(),
-                SyncedDocState {
-                    version: 1,
-                    stat: cur_stat,
-                    content_hash: cur_hash,
-                },
-            );
+            *doc_state = Some(SyncedDocState {
+                version: 1,
+                stat: cur_stat,
+                content_hash: cur_hash,
+            });
         }
         if notify_save {
             // `didOpen`/`didChange` already transmitted the full document text; omit redundant
@@ -1003,12 +1123,12 @@ impl LspClient {
     }
 
     fn has_active_progress(&self) -> bool {
-        !self
+        let mut active = self
             .shared
             .active_progress
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+            .unwrap_or_else(|e| e.into_inner());
+        prune_and_has_active_progress(&mut active, std::time::Instant::now())
     }
 
     async fn wait_for_progress_or_delay(
@@ -1017,20 +1137,68 @@ impl LspClient {
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<(), String> {
         let prog = self.shared.progress_notify.notified();
-        let diag = self.shared.diag_notify.notified();
         tokio::pin!(prog);
-        tokio::pin!(diag);
         prog.as_mut().enable();
-        diag.as_mut().enable();
         if *cancel.borrow() {
             return Err("cancelled".into());
         }
         tokio::select! {
             _ = &mut prog => Ok(()),
-            _ = &mut diag => Ok(()),
             _ = tokio::time::sleep(delay) => Ok(()),
             _ = wait_cancelled(cancel) => Err("cancelled".into()),
         }
+    }
+}
+
+fn prune_expired_progress(
+    active: &mut HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+) {
+    active.retain(|_, ts| now.saturating_duration_since(*ts) < ACTIVE_PROGRESS_TTL);
+}
+
+fn prune_and_has_active_progress(
+    active: &mut HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    prune_expired_progress(active, now);
+    !active.is_empty()
+}
+
+/// Updates the active `$/progress` token table and returns `true` when an `"end"` event leaves
+/// zero active progress tokens (signaling waiters on `progress_notify`).
+fn update_active_progress(
+    active: &mut HashMap<String, std::time::Instant>,
+    key: String,
+    kind: &str,
+    now: std::time::Instant,
+) -> bool {
+    prune_expired_progress(active, now);
+    match kind {
+        "begin" => {
+            if !active.contains_key(&key)
+                && active.len() >= MAX_ACTIVE_PROGRESS_TOKENS
+                && let Some(oldest_key) = active
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+            {
+                active.remove(&oldest_key);
+            }
+            active.insert(key, now);
+            false
+        }
+        "report" => {
+            if let Some(ts) = active.get_mut(&key) {
+                *ts = now;
+            }
+            false
+        }
+        "end" => {
+            active.remove(&key);
+            active.is_empty()
+        }
+        _ => false,
     }
 }
 
@@ -1064,6 +1232,15 @@ pub struct LspManager {
     spawn_history: Mutex<HashMap<String, (tokio::time::Instant, u32)>>,
     path_lookup_cache: std::sync::Mutex<HashMap<String, Option<PathBuf>>>,
 }
+
+const BUILTIN_LSP_BINS: &[(&str, &str)] = &[
+    ("rust-analyzer", "rust-analyzer"),
+    ("typescript-language-server", "typescript-language-server"),
+    ("pyright", "pyright-langserver"),
+    ("ruff", "ruff"),
+    ("gopls", "gopls"),
+    ("clangd", "clangd"),
+];
 
 impl LspManager {
     /// Creates an [`LspManager`] for `workspace_root`.
@@ -1112,18 +1289,65 @@ impl LspManager {
         if !self.auto_detect {
             return false;
         }
-        const BUILTIN_BINS: &[(&str, &str)] = &[
-            ("rust-analyzer", "rust-analyzer"),
-            ("typescript-language-server", "typescript-language-server"),
-            ("pyright", "pyright-langserver"),
-            ("ruff", "ruff"),
-            ("gopls", "gopls"),
-            ("clangd", "clangd"),
-        ];
-        BUILTIN_BINS.iter().any(|(name, bin)| {
+        BUILTIN_LSP_BINS.iter().any(|(name, bin)| {
             !self.configured.get(*name).is_some_and(|c| c.disabled)
                 && self.resolve_command_in_path(bin).is_some()
         })
+    }
+
+    async fn is_active_async(&self) -> bool {
+        if self.configured.values().any(|s| !s.disabled) {
+            return true;
+        }
+        if !self.auto_detect {
+            return false;
+        }
+        let mut uncached: Vec<&'static str> = Vec::new();
+        {
+            let cache = self
+                .path_lookup_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &(name, bin) in BUILTIN_LSP_BINS {
+                if self.configured.get(name).is_some_and(|c| c.disabled) {
+                    continue;
+                }
+                match cache.get(bin) {
+                    Some(Some(_)) => return true,
+                    Some(None) => {}
+                    None => uncached.push(bin),
+                }
+            }
+        }
+        if uncached.is_empty() {
+            return false;
+        }
+        let resolved = tokio::task::spawn_blocking(move || {
+            let mut results = Vec::with_capacity(uncached.len());
+            for bin in uncached {
+                let found = command_in_path(bin);
+                let is_some = found.is_some();
+                results.push((bin, found));
+                if is_some {
+                    break;
+                }
+            }
+            results
+        })
+        .await
+        .unwrap_or_default();
+        let mut found_any = false;
+        let mut cache = self
+            .path_lookup_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (bin, path) in resolved {
+            if path.is_some() {
+                found_any = true;
+            }
+            cache.insert(bin.to_string(), path);
+        }
+        found_any
     }
 
     fn resolve_command_in_path(&self, bin: &str) -> Option<PathBuf> {
@@ -1144,7 +1368,28 @@ impl LspManager {
         found
     }
 
-    fn resolve_server_for_ext(&self, ext: &str) -> Option<(String, LspServerConfig)> {
+    async fn resolve_command_in_path_async(&self, bin: &str) -> Option<PathBuf> {
+        if let Some(cached) = self
+            .path_lookup_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(bin)
+            .cloned()
+        {
+            return cached;
+        }
+        let bin_owned = bin.to_string();
+        let found = tokio::task::spawn_blocking(move || command_in_path(&bin_owned))
+            .await
+            .unwrap_or(None);
+        self.path_lookup_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bin.to_string(), found.clone());
+        found
+    }
+
+    async fn resolve_server_for_ext_async(&self, ext: &str) -> Option<(String, LspServerConfig)> {
         let ext_lower = ext.trim_start_matches('.').to_ascii_lowercase();
         if ext_lower.is_empty() {
             return None;
@@ -1166,11 +1411,24 @@ impl LspManager {
         if had_disabled_configured || !self.auto_detect {
             return None;
         }
-        builtin_lsp_for_extension_filtered(
-            &ext_lower,
-            |bin| self.resolve_command_in_path(bin),
-            |name| self.configured.get(name).is_some_and(|c| c.disabled),
-        )
+        for &(name, bin, args, exts) in builtin_candidates_for_ext(&ext_lower) {
+            if self.configured.get(name).is_some_and(|c| c.disabled) {
+                continue;
+            }
+            if let Some(resolved) = self.resolve_command_in_path_async(bin).await {
+                return Some((
+                    name.to_string(),
+                    LspServerConfig {
+                        command: resolved.to_string_lossy().into_owned(),
+                        args: args.iter().map(|s| (*s).to_string()).collect(),
+                        extensions: exts.iter().map(|s| (*s).to_string()).collect(),
+                        env: BTreeMap::new(),
+                        disabled: false,
+                    },
+                ));
+            }
+        }
+        None
     }
 
     async fn get_or_spawn(
@@ -1293,79 +1551,91 @@ impl LspManager {
         edited_paths: &[PathBuf],
         cancel: watch::Receiver<bool>,
     ) -> Option<String> {
-        if edited_paths.is_empty() || !self.is_active() || *cancel.borrow() {
+        if edited_paths.is_empty() || *cancel.borrow() || !self.is_active_async().await {
             return None;
         }
 
         // Deduplicate canonical paths and group edited files by matching language server.
         let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-        let mut by_server: BTreeMap<String, (LspServerConfig, Vec<PathBuf>)> = BTreeMap::new();
+        let mut by_server: BTreeMap<String, (LspServerConfig, Vec<(PathBuf, PathBuf)>)> =
+            BTreeMap::new();
         for path in edited_paths {
             let canon = tokio::fs::canonicalize(path)
                 .await
                 .unwrap_or_else(|_| path.clone());
-            if !seen_paths.insert(canon) {
+            if !seen_paths.insert(canon.clone()) {
                 continue;
             }
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
-            if let Some((name, cfg)) = self.resolve_server_for_ext(ext) {
+            if let Some((name, cfg)) = self.resolve_server_for_ext_async(ext).await {
                 by_server
                     .entry(name)
                     .or_insert_with(|| (cfg, Vec::new()))
                     .1
-                    .push(path.clone());
+                    .push((path.clone(), canon));
             }
         }
         if by_server.is_empty() {
             return None;
         }
 
-        let mut collected: Vec<(String, LspDiagnostic)> = Vec::new();
-        for (server_name, (cfg, paths)) in by_server {
-            if *cancel.borrow() {
-                break;
-            }
-            let mut cancel_spawn = cancel.clone();
-            let client = tokio::select! {
-                c = self.get_or_spawn(&server_name, &cfg) => c,
-                _ = wait_cancelled(&mut cancel_spawn) => break,
-            };
-            let Some(client) = client else {
-                continue;
-            };
-            let mut synced: Vec<(String, String, u64)> = Vec::new();
-            for path in paths {
-                match client.sync_file(&path, true).await {
-                    Ok((uri, prev_rev, _)) => {
-                        let rel = display_rel_path_cached(&self.canonical_workspace_root, &path);
-                        synced.push((rel, uri, prev_rev));
-                    }
-                    Err(err) => {
-                        tracing::debug!(path = %path.display(), error = %err, "LSP file sync failed");
+        let server_futs = by_server.into_iter().map(|(server_name, (cfg, paths))| {
+            let cancel = cancel.clone();
+            async move {
+                let mut server_collected: Vec<(String, LspDiagnostic)> = Vec::new();
+                if *cancel.borrow() {
+                    return server_collected;
+                }
+                let mut cancel_spawn = cancel.clone();
+                let client = tokio::select! {
+                    c = self.get_or_spawn(&server_name, &cfg) => c,
+                    _ = wait_cancelled(&mut cancel_spawn) => return server_collected,
+                };
+                let Some(client) = client else {
+                    return server_collected;
+                };
+                let mut synced: Vec<(String, String, u64)> = Vec::new();
+                for (path, canon) in paths {
+                    match client.sync_file(&path, true).await {
+                        Ok((uri, prev_rev, _)) => {
+                            let rel = display_rel_path_cached(
+                                &self.canonical_workspace_root,
+                                self.raw_workspace_root.as_deref(),
+                                &canon,
+                            );
+                            synced.push((rel, uri, prev_rev));
+                        }
+                        Err(err) => {
+                            tracing::debug!(path = %path.display(), error = %err, "LSP file sync failed");
+                        }
                     }
                 }
-            }
-            if synced.is_empty() {
-                continue;
-            }
-            let tracked: Vec<(String, u64)> = synced
-                .iter()
-                .map(|(_, uri, prev)| (uri.clone(), *prev))
-                .collect();
-            client
-                .wait_for_updates(&tracked, self.wait, cancel.clone())
-                .await;
-            for (rel, uri, _) in synced {
-                for diag in client.diagnostics_of(&uri) {
-                    // Only report Errors (1) and Warnings (2); omit noisy Info/Hint items.
-                    if diag.severity <= 2 {
-                        collected.push((rel.clone(), diag));
+                if synced.is_empty() {
+                    return server_collected;
+                }
+                let tracked: Vec<(String, u64)> = synced
+                    .iter()
+                    .map(|(_, uri, prev)| (uri.clone(), *prev))
+                    .collect();
+                client.wait_for_updates(&tracked, self.wait, cancel).await;
+                for (rel, uri, _) in synced {
+                    for diag in client.diagnostics_of(&uri) {
+                        // Only report Errors (1) and Warnings (2); omit noisy Info/Hint items.
+                        if diag.severity <= 2 {
+                            server_collected.push((rel.clone(), diag));
+                        }
                     }
                 }
+                server_collected
             }
-        }
+        });
+        let mut collected: Vec<(String, LspDiagnostic)> = futures_util::future::join_all(server_futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
 
         format_lsp_diagnostics(&mut collected)
     }
@@ -1375,18 +1645,19 @@ impl LspManager {
         path: &Path,
         cancel: &watch::Receiver<bool>,
     ) -> Result<(Arc<LspClient>, String, u64, bool), String> {
-        if !self.is_active() {
-            return Err("no active LSP server configured".into());
-        }
         if *cancel.borrow() {
             return Err("cancelled".into());
+        }
+        if !self.is_active_async().await {
+            return Err("no active LSP server configured".into());
         }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .ok_or_else(|| "file has no extension for LSP server resolution".to_string())?;
         let (server_name, cfg) = self
-            .resolve_server_for_ext(ext)
+            .resolve_server_for_ext_async(ext)
+            .await
             .ok_or_else(|| format!("no LSP server available for `.{ext}` files"))?;
         let mut cancel_rx = cancel.clone();
         let client = tokio::select! {
@@ -1417,7 +1688,12 @@ impl LspManager {
                 .wait_for_updates(&tracked, self.wait, cancel.clone())
                 .await;
         }
-        let rel = display_rel_path_cached(&self.canonical_workspace_root, path);
+        let canon_path = file_uri_to_path(&uri);
+        let rel = display_rel_path_cached(
+            &self.canonical_workspace_root,
+            self.raw_workspace_root.as_deref(),
+            canon_path.as_deref().unwrap_or(path),
+        );
         let mut collected: Vec<(String, LspDiagnostic)> = client
             .diagnostics_of(&uri)
             .into_iter()
@@ -1465,11 +1741,19 @@ impl LspManager {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Option<Vec<LspLocation>>, String> {
         let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _, _)| (c, u))?;
+        let line_0 = line.saturating_sub(1);
+        let char_0 = convert_outgoing_position(
+            path,
+            line_0,
+            col.saturating_sub(1),
+            client.position_encoding(),
+        )
+        .await;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": {
-                "line": line.saturating_sub(1),
-                "character": col.saturating_sub(1),
+                "line": line_0,
+                "character": char_0,
             }
         });
         let resp = tokio::select! {
@@ -1478,7 +1762,11 @@ impl LspManager {
             }
             _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
         };
-        let locs = parse_lsp_locations(&resp, &self.canonical_workspace_root);
+        let locs = parse_lsp_locations(
+            &resp,
+            &self.canonical_workspace_root,
+            self.raw_workspace_root.as_deref(),
+        );
         Ok((!locs.is_empty()).then_some(locs))
     }
 
@@ -1503,11 +1791,19 @@ impl LspManager {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Option<Vec<LspLocation>>, String> {
         let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _, _)| (c, u))?;
+        let line_0 = line.saturating_sub(1);
+        let char_0 = convert_outgoing_position(
+            path,
+            line_0,
+            col.saturating_sub(1),
+            client.position_encoding(),
+        )
+        .await;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": {
-                "line": line.saturating_sub(1),
-                "character": col.saturating_sub(1),
+                "line": line_0,
+                "character": char_0,
             },
             "context": {
                 "includeDeclaration": include_declaration
@@ -1519,7 +1815,11 @@ impl LspManager {
             }
             _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
         };
-        let locs = parse_lsp_locations(&resp, &self.canonical_workspace_root);
+        let locs = parse_lsp_locations(
+            &resp,
+            &self.canonical_workspace_root,
+            self.raw_workspace_root.as_deref(),
+        );
         Ok((!locs.is_empty()).then_some(locs))
     }
 
@@ -1547,11 +1847,19 @@ impl LspManager {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Option<String>, String> {
         let (client, uri) = self.client_and_synced_uri_with_rev(path, &cancel).await.map(|(c, u, _, _)| (c, u))?;
+        let line_0 = line.saturating_sub(1);
+        let char_0 = convert_outgoing_position(
+            path,
+            line_0,
+            col.saturating_sub(1),
+            client.position_encoding(),
+        )
+        .await;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": {
-                "line": line.saturating_sub(1),
-                "character": col.saturating_sub(1),
+                "line": line_0,
+                "character": char_0,
             }
         });
         let resp = tokio::select! {
@@ -1580,13 +1888,13 @@ impl LspManager {
         &self,
         query: &str,
         hint_path: Option<&Path>,
-        mut cancel: watch::Receiver<bool>,
+        cancel: watch::Receiver<bool>,
     ) -> Result<Option<Vec<LspWorkspaceSymbol>>, String> {
-        if !self.is_active() {
-            return Err("no active LSP server available".into());
-        }
         if *cancel.borrow() {
             return Err("cancelled".into());
+        }
+        if !self.is_active_async().await {
+            return Err("no active LSP server available".into());
         }
         let mut clients: Vec<Arc<LspClient>> = Vec::new();
         if let Some(p) = hint_path {
@@ -1609,7 +1917,7 @@ impl LspManager {
                     }
                 }
                 if candidates.is_empty() && self.auto_detect {
-                    let marker_exts = [
+                    const MARKER_EXTS: &[(&str, &str)] = &[
                         ("Cargo.toml", "rs"),
                         ("tsconfig.json", "ts"),
                         ("package.json", "ts"),
@@ -1619,26 +1927,39 @@ impl LspManager {
                         ("compile_commands.json", "c"),
                         ("CMakeLists.txt", "c"),
                     ];
+                    let root = self.canonical_workspace_root.clone();
+                    let matched_exts: Vec<&'static str> = tokio::task::spawn_blocking(move || {
+                        MARKER_EXTS
+                            .iter()
+                            .filter(|(marker, _)| root.join(marker).exists())
+                            .map(|&(_, ext)| ext)
+                            .collect()
+                    })
+                    .await
+                    .unwrap_or_default();
                     let mut seen_names: HashSet<String> = HashSet::new();
-                    for (marker, ext) in marker_exts {
-                        if self.canonical_workspace_root.join(marker).exists()
-                            && let Some((name, cfg)) = self.resolve_server_for_ext(ext)
+                    for ext in matched_exts {
+                        if let Some((name, cfg)) = self.resolve_server_for_ext_async(ext).await
                             && seen_names.insert(name.clone())
                         {
                             candidates.push((name, cfg));
                         }
                     }
                 }
-                for (name, cfg) in candidates.into_iter().take(2) {
-                    if *cancel.borrow() {
-                        return Err("cancelled".into());
-                    }
+                let spawn_futs = candidates.into_iter().take(2).map(|(name, cfg)| {
                     let mut cancel_spawn = cancel.clone();
-                    let client = tokio::select! {
-                        c = self.get_or_spawn(&name, &cfg) => c,
-                        _ = wait_cancelled(&mut cancel_spawn) => return Err("cancelled".into()),
-                    };
-                    if let Some(c) = client {
+                    async move {
+                        if *cancel_spawn.borrow() {
+                            return Err("cancelled".to_string());
+                        }
+                        tokio::select! {
+                            c = self.get_or_spawn(&name, &cfg) => Ok(c),
+                            _ = wait_cancelled(&mut cancel_spawn) => Err("cancelled".to_string()),
+                        }
+                    }
+                });
+                for spawned in futures_util::future::join_all(spawn_futs).await {
+                    if let Some(c) = spawned? {
                         clients.push(c);
                     }
                 }
@@ -1647,27 +1968,48 @@ impl LspManager {
         if clients.is_empty() {
             return Err("no LSP server running or detected for this workspace (use `grep` instead)".into());
         }
+        let query_futs = clients.into_iter().map(|client| {
+            let mut cancel_rx = cancel.clone();
+            async move {
+                if *cancel_rx.borrow() {
+                    return Err("cancelled".to_string());
+                }
+                let params = json!({ "query": query });
+                let resp = tokio::select! {
+                    r = client.request("workspace/symbol", params, DEFAULT_LSP_QUERY_TIMEOUT) => {
+                        r.map_err(|e| e.to_string())
+                    }
+                    _ = wait_cancelled(&mut cancel_rx) => Err("cancelled".to_string()),
+                };
+                resp.map(|val| {
+                    parse_workspace_symbols_with_raw(
+                        &val,
+                        &self.canonical_workspace_root,
+                        self.raw_workspace_root.as_deref(),
+                    )
+                })
+            }
+        });
+        let results = futures_util::future::join_all(query_futs).await;
+        if *cancel.borrow() {
+            return Err("cancelled".into());
+        }
         let mut out: Vec<LspWorkspaceSymbol> = Vec::new();
         let mut last_err: Option<String> = None;
         let mut any_ok = false;
-        for client in clients {
-            if *cancel.borrow() {
-                return Err("cancelled".into());
-            }
-            let params = json!({ "query": query });
-            let resp = tokio::select! {
-                r = client.request("workspace/symbol", params, DEFAULT_LSP_QUERY_TIMEOUT) => r,
-                _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
-            };
-            match resp {
-                Ok(val) => {
+        for res in results {
+            match res {
+                Ok(syms) => {
                     any_ok = true;
-                    out.extend(parse_workspace_symbols(&val, &self.canonical_workspace_root));
+                    out.extend(syms);
                 }
-                Err(e) => last_err = Some(e.to_string()),
+                Err(e) => last_err = Some(e),
             }
         }
         if !any_ok && let Some(err) = last_err {
+            if err == "cancelled" {
+                return Err(err);
+            }
             return Err(format!("LSP `workspace/symbol` failed: {err}"));
         }
         Ok((!out.is_empty()).then_some(out))
@@ -1707,42 +2049,52 @@ impl LspManager {
             return Err("`new_name` must not be empty".into());
         }
         let (client, uri, _, _) = self.client_and_synced_uri_with_rev(path, &cancel).await?;
+        let encoding = client.position_encoding();
+        let line_0 = line.saturating_sub(1);
+        let char_0 =
+            convert_outgoing_position(path, line_0, col.saturating_sub(1), encoding).await;
         let params = json!({
             "textDocument": { "uri": uri },
             "position": {
-                "line": line.saturating_sub(1),
-                "character": col.saturating_sub(1),
+                "line": line_0,
+                "character": char_0,
             },
             "newName": new_name,
         });
 
-        let retry_deadline = std::time::Instant::now() + Duration::from_secs(8);
-        let cold_start_window = Duration::from_secs(12);
+        let retry_deadline = std::time::Instant::now() + RENAME_RETRY_DEADLINE;
+        let mut attempt: u32 = 0;
 
         loop {
+            attempt += 1;
             let res = tokio::select! {
                 r = client.request("textDocument/rename", params.clone(), DEFAULT_LSP_EDIT_TIMEOUT) => r,
                 _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
             };
-            let in_cold_start = client.shared.spawned_at.elapsed() < cold_start_window
-                || client.has_active_progress();
+            let within_cold_start_window =
+                client.shared.spawned_at.elapsed() < RENAME_COLD_START_WINDOW;
+            let can_retry = attempt < RENAME_MAX_ATTEMPTS
+                && std::time::Instant::now() < retry_deadline
+                && client.is_alive();
+            let backoff = Duration::from_millis(
+                (RENAME_INITIAL_BACKOFF_MS << (attempt - 1).min(4)).min(RENAME_MAX_BACKOFF_MS),
+            );
             match res {
                 Ok(resp) => {
                     if !resp.is_null() {
                         let edit = parse_workspace_edit(&resp)?;
                         if !edit.is_empty() {
+                            let edit = normalize_workspace_edit_to_utf16(edit, encoding).await;
                             return Ok(Some(edit));
                         }
                     }
                     // On cold start while indexing is still active, a `null`/empty rename can occur
                     // transiently before the server finishes loading the workspace graph.
-                    if in_cold_start
-                        && client.has_active_progress()
-                        && std::time::Instant::now() < retry_deadline
-                        && client.is_alive()
-                    {
+                    // Gate strictly on `within_cold_start_window` so background tasks (e.g.
+                    // `flycheck`) hours later never retry legitimate `null` rename results.
+                    if within_cold_start_window && client.has_active_progress() && can_retry {
                         client
-                            .wait_for_progress_or_delay(Duration::from_millis(350), &mut cancel)
+                            .wait_for_progress_or_delay(backoff, &mut cancel)
                             .await?;
                         continue;
                     }
@@ -1750,13 +2102,10 @@ impl LspManager {
                 }
                 Err(err) => {
                     let msg = err.to_string();
-                    if in_cold_start
-                        && is_cold_start_retryable_rename_err(&msg)
-                        && std::time::Instant::now() < retry_deadline
-                        && client.is_alive()
-                    {
+                    let in_cold_start = within_cold_start_window || client.has_active_progress();
+                    if in_cold_start && is_cold_start_retryable_rename_err(&msg) && can_retry {
                         client
-                            .wait_for_progress_or_delay(Duration::from_millis(350), &mut cancel)
+                            .wait_for_progress_or_delay(backoff, &mut cancel)
                             .await?;
                         continue;
                     }
@@ -1794,7 +2143,21 @@ impl LspManager {
         let start_line_0 = start_line.saturating_sub(1);
         let end_line_0 = end_line.max(start_line).saturating_sub(1);
         let start_char_0 = start_col.saturating_sub(1);
-        let end_char_0 = end_col.saturating_sub(1);
+        let end_char_0 = if end_line_0 == start_line_0 {
+            end_col.saturating_sub(1).max(start_char_0)
+        } else {
+            end_col.saturating_sub(1)
+        };
+        let encoding = client.position_encoding();
+        let (start_char_enc, end_char_enc) = convert_outgoing_range_positions(
+            path,
+            start_line_0,
+            start_char_0,
+            end_line_0,
+            end_char_0,
+            encoding,
+        )
+        .await;
         let raw_diags = client.raw_diagnostics_in_range(&uri, start_line_0, end_line_0);
         let mut context = json!({ "diagnostics": raw_diags });
         if let Some(kind) = only_kind.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1803,8 +2166,8 @@ impl LspManager {
         let params = json!({
             "textDocument": { "uri": uri },
             "range": {
-                "start": { "line": start_line_0, "character": start_char_0 },
-                "end": { "line": end_line_0, "character": end_char_0 },
+                "start": { "line": start_line_0, "character": start_char_enc },
+                "end": { "line": end_line_0, "character": end_char_enc },
             },
             "context": context,
         });
@@ -1814,7 +2177,15 @@ impl LspManager {
             }
             _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
         };
-        parse_code_actions(&resp)
+        let mut actions = parse_code_actions(&resp)?;
+        if encoding != PositionEncoding::Utf16 {
+            for action in &mut actions {
+                if let Some(edit) = action.edit.take() {
+                    action.edit = Some(normalize_workspace_edit_to_utf16(edit, encoding).await);
+                }
+            }
+        }
+        Ok(actions)
     }
 
     /// Resolves a [`LspCodeAction`]'s [`LspWorkspaceEdit`], invoking `codeAction/resolve` lazily
@@ -1847,6 +2218,7 @@ impl LspManager {
         };
         if let Some(edit_val) = resp.get("edit").filter(|v| !v.is_null()) {
             let edit = parse_workspace_edit(edit_val)?;
+            let edit = normalize_workspace_edit_to_utf16(edit, client.position_encoding()).await;
             Ok((!edit.is_empty()).then_some(edit))
         } else {
             Ok(None)
@@ -1937,6 +2309,26 @@ fn is_foreign_unc_path(path: &Path, workspace_root: &Path) -> bool {
     unc_server_share(workspace_root).as_ref() != Some(&path_unc)
 }
 
+fn cache_uri_key(shared: &LspShared, uri: &str, key: String) {
+    let mut cache = shared
+        .uri_key_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !cache.contains_key(uri) && cache.len() >= MAX_URI_KEY_CACHE_ENTRIES {
+        let target_remove = cache.len() / 2;
+        let mut removed = 0usize;
+        cache.retain(|_, _| {
+            if removed < target_remove {
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    cache.insert(uri.to_string(), key);
+}
+
 fn normalize_uri_key_cached(shared: &LspShared, uri: &str) -> String {
     if let Some(cached) = shared
         .uri_key_cache
@@ -1947,16 +2339,14 @@ fn normalize_uri_key_cached(shared: &LspShared, uri: &str) -> String {
     {
         return cached;
     }
+    // Pure lexical normalization — never blocks `reader_task` or Tokio workers on
+    // `std::fs::canonicalize`. Symlinked paths synced via `sync_file` are already primed in
+    // `uri_key_cache` using async `tokio::fs::canonicalize`.
     let key = if let Some(p) = file_uri_to_path(uri) {
         let normalized = lexical_normalize_path(&p);
         let stripped_norm = strip_windows_verbatim_prefix(&normalized);
         let stripped_canon = strip_windows_verbatim_prefix(&shared.canon_workspace_root);
-        let foreign_unc = is_foreign_unc_path(&normalized, &shared.canon_workspace_root);
-        // Resolve symlinks for existing non-foreign paths (cached per URI) so symlinked
-        // subdirectories inside the workspace map to the exact same canonical key as `sync_file`.
-        if !foreign_unc && let Ok(canon) = std::fs::canonicalize(&normalized) {
-            canon.to_string_lossy().into_owned()
-        } else if normalized.starts_with(&shared.canon_workspace_root) {
+        if normalized.starts_with(&shared.canon_workspace_root) {
             normalized.to_string_lossy().into_owned()
         } else if let Ok(rel) = stripped_norm.strip_prefix(&stripped_canon) {
             shared
@@ -1978,14 +2368,7 @@ fn normalize_uri_key_cached(shared: &LspShared, uri: &str) -> String {
     } else {
         uri.to_string()
     };
-    let mut cache = shared
-        .uri_key_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= MAX_URI_KEY_CACHE_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(uri.to_string(), key.clone());
+    cache_uri_key(shared, uri, key.clone());
     key
 }
 
@@ -2354,12 +2737,10 @@ fn builtin_lsp_for_extension_with(
     builtin_lsp_for_extension_filtered(ext, resolve_cmd, |_| false)
 }
 
-fn builtin_lsp_for_extension_filtered(
-    ext: &str,
-    mut resolve_cmd: impl FnMut(&str) -> Option<PathBuf>,
-    mut is_disabled: impl FnMut(&str) -> bool,
-) -> Option<(String, LspServerConfig)> {
-    let candidates: &[(&str, &str, &[&str], &[&str])] = match ext {
+type BuiltinLspCandidate = (&'static str, &'static str, &'static [&'static str], &'static [&'static str]);
+
+fn builtin_candidates_for_ext(ext: &str) -> &'static [BuiltinLspCandidate] {
+    match ext {
         "rs" => &[("rust-analyzer", "rust-analyzer", &[], &["rs"])],
         "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs" => &[(
             "typescript-language-server",
@@ -2372,10 +2753,22 @@ fn builtin_lsp_for_extension_filtered(
             ("ruff", "ruff", &["server"], &["py", "pyi"]),
         ],
         "go" => &[("gopls", "gopls", &[], &["go"])],
-        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => &[("clangd", "clangd", &[], &["c", "cc", "cpp", "cxx", "h", "hpp"])],
-        _ => return None,
-    };
-    for (name, bin, args, exts) in candidates {
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" => &[(
+            "clangd",
+            "clangd",
+            &[],
+            &["c", "cc", "cpp", "cxx", "h", "hpp"],
+        )],
+        _ => &[],
+    }
+}
+
+fn builtin_lsp_for_extension_filtered(
+    ext: &str,
+    mut resolve_cmd: impl FnMut(&str) -> Option<PathBuf>,
+    mut is_disabled: impl FnMut(&str) -> bool,
+) -> Option<(String, LspServerConfig)> {
+    for (name, bin, args, exts) in builtin_candidates_for_ext(ext) {
         if is_disabled(name) {
             continue;
         }
@@ -2612,10 +3005,23 @@ fn lsp_symbol_kind_label(kind: u64) -> &'static str {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_workspace_symbols(val: &Value, workspace_root: &Path) -> Vec<LspWorkspaceSymbol> {
+    parse_workspace_symbols_with_raw(val, workspace_root, None)
+}
+
+fn parse_workspace_symbols_with_raw(
+    val: &Value,
+    workspace_root: &Path,
+    raw_workspace_root: Option<&Path>,
+) -> Vec<LspWorkspaceSymbol> {
     let Some(arr) = val.as_array() else {
         return Vec::new();
     };
+    let norm_root = lexical_normalize_path(workspace_root);
+    let stripped_root = strip_windows_verbatim_prefix(&norm_root);
+    let stripped_raw = raw_workspace_root.map(strip_windows_verbatim_prefix);
+    let mut uri_memo: HashMap<String, Option<PathBuf>> = HashMap::new();
     let mut out = Vec::new();
     for item in arr.iter().take(200) {
         let Some(name) = item.get("name").and_then(Value::as_str).map(str::trim) else {
@@ -2630,20 +3036,42 @@ fn parse_workspace_symbols(val: &Value, workspace_root: &Path) -> Vec<LspWorkspa
         let Some(uri) = loc.get("uri").and_then(Value::as_str) else {
             continue;
         };
-        let Some(path) = file_uri_to_path(uri) else {
+        let canon_opt = if let Some(cached) = uri_memo.get(uri) {
+            cached.clone()
+        } else {
+            let resolved = file_uri_to_path(uri).and_then(|path| {
+                if is_foreign_unc_path(&path, &norm_root) {
+                    return None;
+                }
+                let normalized = lexical_normalize_path(&path);
+                if normalized
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return None;
+                }
+                let mapped = if normalized.starts_with(&norm_root) {
+                    normalized
+                } else {
+                    let stripped_norm = strip_windows_verbatim_prefix(&normalized);
+                    if let Ok(rel) = stripped_norm.strip_prefix(&stripped_root) {
+                        norm_root.join(rel)
+                    } else if let Some(ref raw) = stripped_raw
+                        && let Ok(rel) = stripped_norm.strip_prefix(raw)
+                    {
+                        norm_root.join(rel)
+                    } else {
+                        return None;
+                    }
+                };
+                mapped.starts_with(&norm_root).then_some(mapped)
+            });
+            uri_memo.insert(uri.to_string(), resolved.clone());
+            resolved
+        };
+        let Some(canon) = canon_opt else {
             continue;
         };
-        if is_foreign_unc_path(&path, workspace_root) {
-            continue;
-        }
-        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| lexical_normalize_path(&path));
-        if canon
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-            || !canon.starts_with(workspace_root)
-        {
-            continue;
-        }
         let start = loc.get("range").and_then(|r| r.get("start"));
         let line = start
             .and_then(|s| s.get("line"))
@@ -2725,8 +3153,17 @@ fn parse_document_symbols(val: &Value) -> Vec<LspSymbol> {
     arr.iter().filter_map(parse_one).collect()
 }
 
-fn parse_lsp_locations(val: &Value, canonical_workspace_root: &Path) -> Vec<LspLocation> {
-    fn parse_one(item: &Value, canonical_workspace_root: &Path) -> Option<LspLocation> {
+fn parse_lsp_locations(
+    val: &Value,
+    canonical_workspace_root: &Path,
+    raw_workspace_root: Option<&Path>,
+) -> Vec<LspLocation> {
+    fn parse_one(
+        item: &Value,
+        canonical_workspace_root: &Path,
+        raw_workspace_root: Option<&Path>,
+        uri_memo: &mut HashMap<String, String>,
+    ) -> Option<LspLocation> {
         // Supports both `Location` (`uri` + `range`) and `LocationLink` (`targetUri` + `targetSelectionRange`/`targetRange`).
         let uri = item["uri"]
             .as_str()
@@ -2742,18 +3179,39 @@ fn parse_lsp_locations(val: &Value, canonical_workspace_root: &Path) -> Vec<LspL
         let col = u32::try_from(start["character"].as_u64().unwrap_or(0))
             .unwrap_or(u32::MAX)
             .saturating_add(1);
-        let path = file_uri_to_path(uri)
-            .map(|p| display_rel_path_cached(canonical_workspace_root, &p))
-            .unwrap_or_else(|| uri.to_string());
+        let path = if let Some(cached) = uri_memo.get(uri) {
+            cached.clone()
+        } else {
+            let computed = file_uri_to_path(uri)
+                .map(|p| display_rel_path_cached(canonical_workspace_root, raw_workspace_root, &p))
+                .unwrap_or_else(|| uri.to_string());
+            uri_memo.insert(uri.to_string(), computed.clone());
+            computed
+        };
         Some(LspLocation { path, line, col })
     }
 
+    let mut uri_memo: HashMap<String, String> = HashMap::new();
     if let Some(arr) = val.as_array() {
         arr.iter()
-            .filter_map(|item| parse_one(item, canonical_workspace_root))
+            .filter_map(|item| {
+                parse_one(
+                    item,
+                    canonical_workspace_root,
+                    raw_workspace_root,
+                    &mut uri_memo,
+                )
+            })
             .collect()
     } else if val.is_object() {
-        parse_one(val, canonical_workspace_root).into_iter().collect()
+        parse_one(
+            val,
+            canonical_workspace_root,
+            raw_workspace_root,
+            &mut uri_memo,
+        )
+        .into_iter()
+        .collect()
     } else {
         Vec::new()
     }
@@ -2796,13 +3254,26 @@ fn normalize_display_path(path: &Path) -> String {
     stripped.replace('\\', "/")
 }
 
-fn display_rel_path_cached(canon_root: &Path, path: &Path) -> String {
-    let canon_path = if is_foreign_unc_path(path, canon_root) {
-        path.to_path_buf()
-    } else {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    };
-    normalize_display_path(canon_path.strip_prefix(canon_root).unwrap_or(&canon_path))
+fn display_rel_path_cached(canon_root: &Path, raw_root: Option<&Path>, path: &Path) -> String {
+    let normalized = lexical_normalize_path(path);
+    if let Ok(rel) = normalized.strip_prefix(canon_root) {
+        return normalize_display_path(rel);
+    }
+    let stripped_norm = strip_windows_verbatim_prefix(&normalized);
+    let stripped_canon = strip_windows_verbatim_prefix(canon_root);
+    if let Ok(rel) = stripped_norm.strip_prefix(&stripped_canon) {
+        return normalize_display_path(rel);
+    }
+    if let Some(raw) = raw_root {
+        if let Ok(rel) = normalized.strip_prefix(raw) {
+            return normalize_display_path(rel);
+        }
+        let stripped_raw = strip_windows_verbatim_prefix(raw);
+        if let Ok(rel) = stripped_norm.strip_prefix(&stripped_raw) {
+            return normalize_display_path(rel);
+        }
+    }
+    normalize_display_path(&normalized)
 }
 
 fn parse_lsp_diagnostics(val: &Value) -> Vec<LspDiagnostic> {
@@ -2811,6 +3282,7 @@ fn parse_lsp_diagnostics(val: &Value) -> Vec<LspDiagnostic> {
     };
     items
         .iter()
+        .take(MAX_CACHED_DIAGNOSTIC_ITEMS * 4)
         .filter_map(|item| {
             let message = item["message"].as_str()?.trim();
             if message.is_empty() {
@@ -2844,6 +3316,7 @@ fn parse_lsp_diagnostics(val: &Value) -> Vec<LspDiagnostic> {
                 message: first_line,
             })
         })
+        .take(MAX_CACHED_DIAGNOSTIC_ITEMS)
         .collect()
 }
 
@@ -3039,7 +3512,11 @@ pub fn parse_workspace_edit(val: &Value) -> Result<LspWorkspaceEdit, String> {
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
     let mut total_edits: usize = 0;
 
-    if let Some(doc_changes) = obj.get("documentChanges").and_then(Value::as_array) {
+    if let Some(doc_changes) = obj
+        .get("documentChanges")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
         for item in doc_changes {
             if let Some(kind) = item.get("kind").and_then(Value::as_str) {
                 return Err(format!(
@@ -3210,11 +3687,158 @@ fn parse_code_actions(val: &Value) -> Result<Vec<LspCodeAction>, String> {
     Ok(actions)
 }
 
+fn line_str_at(text: &str, line_0: u32) -> Option<&str> {
+    text.split('\n')
+        .nth(line_0 as usize)
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+}
+
+fn utf16_col_to_encoding(line: &str, utf16_col: u32, encoding: PositionEncoding) -> u32 {
+    match encoding {
+        PositionEncoding::Utf16 => utf16_col,
+        PositionEncoding::Utf8 => {
+            let mut u16_acc = 0u32;
+            for (byte_idx, ch) in line.char_indices() {
+                if u16_acc >= utf16_col {
+                    return u32::try_from(byte_idx).unwrap_or(u32::MAX);
+                }
+                u16_acc = u16_acc.saturating_add(ch.len_utf16() as u32);
+            }
+            u32::try_from(line.len()).unwrap_or(u32::MAX)
+        }
+        PositionEncoding::Utf32 => {
+            let mut u16_acc = 0u32;
+            let mut u32_acc = 0u32;
+            for ch in line.chars() {
+                if u16_acc >= utf16_col {
+                    return u32_acc;
+                }
+                u16_acc = u16_acc.saturating_add(ch.len_utf16() as u32);
+                u32_acc = u32_acc.saturating_add(1);
+            }
+            u32_acc
+        }
+    }
+}
+
+fn encoding_col_to_utf16(line: &str, col: u32, encoding: PositionEncoding) -> u32 {
+    match encoding {
+        PositionEncoding::Utf16 => col,
+        PositionEncoding::Utf8 => {
+            let target = col as usize;
+            let mut u16_acc = 0u32;
+            for (byte_idx, ch) in line.char_indices() {
+                if byte_idx >= target {
+                    return u16_acc;
+                }
+                u16_acc = u16_acc.saturating_add(ch.len_utf16() as u32);
+            }
+            u16_acc
+        }
+        PositionEncoding::Utf32 => {
+            let mut u16_acc = 0u32;
+            for ch in line.chars().take(col as usize) {
+                u16_acc = u16_acc.saturating_add(ch.len_utf16() as u32);
+            }
+            u16_acc
+        }
+    }
+}
+
+async fn read_file_utf8_for_encoding(path: &Path) -> Option<String> {
+    let path_owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::fs_util::read_bounded_utf8(&path_owned, MAX_LSP_SYNC_FILE_BYTES as usize, false).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn convert_outgoing_position(
+    path: &Path,
+    line_0: u32,
+    utf16_char_0: u32,
+    encoding: PositionEncoding,
+) -> u32 {
+    if encoding == PositionEncoding::Utf16 {
+        return utf16_char_0;
+    }
+    let Some(text) = read_file_utf8_for_encoding(path).await else {
+        return utf16_char_0;
+    };
+    line_str_at(&text, line_0)
+        .map(|l| utf16_col_to_encoding(l, utf16_char_0, encoding))
+        .unwrap_or(utf16_char_0)
+}
+
+async fn convert_outgoing_range_positions(
+    path: &Path,
+    start_line_0: u32,
+    start_utf16_0: u32,
+    end_line_0: u32,
+    end_utf16_0: u32,
+    encoding: PositionEncoding,
+) -> (u32, u32) {
+    if encoding == PositionEncoding::Utf16 {
+        return (start_utf16_0, end_utf16_0);
+    }
+    let Some(text) = read_file_utf8_for_encoding(path).await else {
+        return (start_utf16_0, end_utf16_0);
+    };
+    let start_enc = line_str_at(&text, start_line_0)
+        .map(|l| utf16_col_to_encoding(l, start_utf16_0, encoding))
+        .unwrap_or(start_utf16_0);
+    let end_enc = line_str_at(&text, end_line_0)
+        .map(|l| utf16_col_to_encoding(l, end_utf16_0, encoding))
+        .unwrap_or(end_utf16_0);
+    (start_enc, end_enc)
+}
+
+async fn normalize_workspace_edit_to_utf16(
+    mut edit: LspWorkspaceEdit,
+    encoding: PositionEncoding,
+) -> LspWorkspaceEdit {
+    if encoding == PositionEncoding::Utf16 || edit.files.is_empty() {
+        return edit;
+    }
+    let mut text_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+    for (path, edits) in &mut edit.files {
+        let text_opt = if let Some(cached) = text_cache.get(path) {
+            cached.as_deref()
+        } else {
+            let loaded = read_file_utf8_for_encoding(path).await;
+            text_cache.insert(path.clone(), loaded);
+            text_cache.get(path).and_then(Option::as_deref)
+        };
+        let Some(text) = text_opt else {
+            continue;
+        };
+        for te in edits {
+            if let Some(start_line) = line_str_at(text, te.start_line) {
+                te.start_char = encoding_col_to_utf16(start_line, te.start_char, encoding);
+            }
+            if let Some(end_line) = line_str_at(text, te.end_line) {
+                te.end_char = encoding_col_to_utf16(end_line, te.end_char, encoding);
+            }
+        }
+    }
+    edit
+}
+
 /// Applies a simultaneous batch of LSP [`LspTextEdit`]s (0-based UTF-16 positions) to `text`.
 ///
 /// Rejects out-of-range lines, inverted ranges, and overlapping edits; preserves exact `\r\n`/`\n`
 /// line endings and preserves server order for co-located zero-width insertions.
 pub fn apply_lsp_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String, String> {
+    apply_lsp_text_edits_with_encoding(text, edits, PositionEncoding::Utf16)
+}
+
+fn apply_lsp_text_edits_with_encoding(
+    text: &str,
+    edits: &[LspTextEdit],
+    encoding: PositionEncoding,
+) -> Result<String, String> {
     if edits.is_empty() {
         return Ok(text.to_string());
     }
@@ -3236,7 +3860,7 @@ pub fn apply_lsp_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String,
     }
     line_spans.push((start, bytes.len()));
 
-    let pos_to_byte = |line: u32, utf16_col: u32| -> Result<usize, String> {
+    let pos_to_byte = |line: u32, col: u32| -> Result<usize, String> {
         let line_idx = line as usize;
         if line_idx == line_spans.len() {
             return Ok(text.len());
@@ -3249,14 +3873,37 @@ pub fn apply_lsp_text_edits(text: &str, edits: &[LspTextEdit]) -> Result<String,
             ));
         };
         let line_str = &text[line_start..line_end];
-        let mut utf16_acc = 0u32;
-        for (byte_rel, ch) in line_str.char_indices() {
-            if utf16_acc >= utf16_col {
-                return Ok(line_start + byte_rel);
+        match encoding {
+            PositionEncoding::Utf16 => {
+                let mut utf16_acc = 0u32;
+                for (byte_rel, ch) in line_str.char_indices() {
+                    if utf16_acc >= col {
+                        return Ok(line_start + byte_rel);
+                    }
+                    utf16_acc = utf16_acc.saturating_add(ch.len_utf16() as u32);
+                }
+                Ok(line_end)
             }
-            utf16_acc = utf16_acc.saturating_add(ch.len_utf16() as u32);
+            PositionEncoding::Utf8 => {
+                let target = col as usize;
+                for (byte_rel, _) in line_str.char_indices() {
+                    if byte_rel >= target {
+                        return Ok(line_start + byte_rel);
+                    }
+                }
+                Ok(line_end)
+            }
+            PositionEncoding::Utf32 => {
+                let mut utf32_acc = 0u32;
+                for (byte_rel, _) in line_str.char_indices() {
+                    if utf32_acc >= col {
+                        return Ok(line_start + byte_rel);
+                    }
+                    utf32_acc = utf32_acc.saturating_add(1);
+                }
+                Ok(line_end)
+            }
         }
-        Ok(line_end)
     };
 
     let mut resolved: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(edits.len());

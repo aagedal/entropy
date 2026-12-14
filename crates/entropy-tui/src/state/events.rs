@@ -23,13 +23,7 @@ impl AppState {
                 }
                 match he {
                 HarnessEvent::Message { chat, message } if chat == self.chat.id => {
-                    self.streaming_content.clear();
-                    self.streaming_reasoning.clear();
-                    {
-                        let mut cache = self.transcript_cache.borrow_mut();
-                        cache.streaming.clear();
-                        cache.streaming_thinking.clear();
-                    }
+                    self.clear_streaming();
                     self.step_started_at = None;
                     let role = message["role"].as_str().unwrap_or("");
                     if role == "assistant"
@@ -67,8 +61,7 @@ impl AppState {
                     {
                         self.step_started_at = Some(Instant::now());
                     }
-                    self.streaming_content = content;
-                    self.streaming_reasoning = reasoning;
+                    self.set_streaming_delta(content, reasoning);
                     if self.auto_follow {
                         self.scroll_from_bottom = 0;
                         self.scroll_top_anchor.set(None);
@@ -136,13 +129,7 @@ impl AppState {
                 HarnessEvent::State { chat, busy, error } if chat == self.chat.id => {
                     self.busy = busy;
                     if !busy {
-                        self.streaming_content.clear();
-                        self.streaming_reasoning.clear();
-                        {
-                            let mut cache = self.transcript_cache.borrow_mut();
-                            cache.streaming.clear();
-                            cache.streaming_thinking.clear();
-                        }
+                        self.clear_streaming();
                         self.pending_approval = None;
                         self.approval_feedback = None;
                     }
@@ -671,6 +658,70 @@ impl AppState {
                     self.set_error_toast(msg);
                 }
             },
+            TuiEvent::DroppedImageLoaded { pasted, image } => match image {
+                Some(img) => {
+                    if self.pending_images.len() >= entropy::MAX_IMAGES_PER_MESSAGE {
+                        self.set_warn_toast(format!(
+                            "Maximum {} image attachments per message reached.",
+                            entropy::MAX_IMAGES_PER_MESSAGE
+                        ));
+                    } else {
+                        let label = img.name.clone();
+                        self.pending_images.push(img);
+                        self.push_notice(format!("Attached dropped image `{label}`."), false);
+                    }
+                }
+                None => {
+                    self.composer.insert_paste(&pasted);
+                    self.on_composer_edited();
+                }
+            },
+            TuiEvent::DeltaAvailable {
+                coalescer,
+                barrier_gen,
+            } => {
+                if let Some((turn_id, chat, content, reasoning)) = coalescer.take(barrier_gen) {
+                    self.apply_event(TuiEvent::Harness {
+                        turn_id,
+                        event: HarnessEvent::Delta {
+                            chat,
+                            content,
+                            reasoning,
+                        },
+                    });
+                }
+            }
+            TuiEvent::ApprovalPending {
+                turn_id,
+                chat,
+                call,
+                name,
+                arguments,
+            } => {
+                if (turn_id == 0 || turn_id == self.active_turn_id) && chat == self.chat.id {
+                    self.pending_approval = Some(PendingApproval {
+                        chat,
+                        call,
+                        name,
+                        arguments,
+                        diff_preview: Vec::new(),
+                    });
+                }
+            }
+            TuiEvent::ApprovalDiffReady {
+                turn_id,
+                chat,
+                call,
+                diff_preview,
+            } => {
+                if (turn_id == 0 || turn_id == self.active_turn_id)
+                    && chat == self.chat.id
+                    && let Some(pending) = self.pending_approval.as_mut()
+                    && pending.call == call
+                {
+                    pending.diff_preview = diff_preview;
+                }
+            }
             TuiEvent::TurnFinished {
                 chat_id,
                 turn_id,
@@ -682,8 +733,7 @@ impl AppState {
                     self.busy_label = None;
                     self.turn_started_at = None;
                     self.step_started_at = None;
-                    self.streaming_content.clear();
-                    self.streaming_reasoning.clear();
+                    self.clear_streaming();
                     self.live_tool_outputs.clear();
                     self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
                     self.tool_started_at.clear();

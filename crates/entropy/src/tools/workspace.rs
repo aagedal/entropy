@@ -12,6 +12,7 @@ use tokio::sync::watch;
 
 use crate::checkpoint::CheckpointRecorder;
 use crate::edit::{self, EditSpec};
+use crate::fs_util::open_regular_file_nonblocking;
 use super::process::{
     BackgroundProcessManager, CommandRunner, DEFAULT_IDLE_BACKGROUND_SECS, DEFAULT_TIMEOUT,
     ForegroundOutcome, MAX_TIMEOUT, OutputCallback, interpolate_shell_template,
@@ -27,6 +28,7 @@ const POST_EDIT_TAIL_CHARS: usize = 2_000;
 const MAX_READ_LINES: usize = 2000;
 const MAX_LINE: usize = 2000;
 const MAX_MATCHES: usize = 200;
+const MAX_GLOB_SCAN: usize = 20_000;
 const DEFAULT_GREP_MATCHES: usize = 60;
 const MAX_LISTED: usize = 500;
 const MAX_READ_FILE: u64 = 16 << 20;
@@ -226,14 +228,13 @@ impl FileReadTracker {
     fn record_read_range(
         &self,
         canonical_path: &Path,
-        bytes: &[u8],
+        stamp: FileStamp,
         start_line: usize,
         end_line: usize,
         delivered_bytes: usize,
         budget_truncated: bool,
         byte_budget: usize,
     ) {
-        let stamp = FileStamp::of(bytes);
         let seq = self.read_seq.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let range = ReadRange {
             start_line,
@@ -279,7 +280,7 @@ impl FileReadTracker {
     fn check_duplicate_read(
         &self,
         canonical_path: &Path,
-        bytes: &[u8],
+        stamp: FileStamp,
         req_start: usize,
         req_end: usize,
         req_budget: usize,
@@ -289,7 +290,6 @@ impl FileReadTracker {
             return None;
         }
         let current_seq = self.read_seq.load(Ordering::Relaxed);
-        let stamp = FileStamp::of(bytes);
         let mut guard = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.get_mut(canonical_path)?;
         if entry.stamp != stamp {
@@ -499,7 +499,9 @@ pub struct Workspace {
     background_processes: Arc<BackgroundProcessManager>,
     /// Pre-bash Git working-tree snapshots held for auto-backgrounded commands so `/undo` records
     /// their filesystem changes once the background command finishes or is stopped.
-    bg_git_snapshots: Mutex<HashMap<String, (GitBashSnapshot, Arc<CheckpointRecorder>)>>,
+    bg_git_snapshots: Mutex<HashMap<String, BgGitSnapshotEntry>>,
+    /// Monotonic insertion sequence counter so `register_bg_git_snapshot` evicts the true oldest entry.
+    bg_git_snapshot_seq: AtomicU64,
     /// Silent-output threshold before a foreground `bash` command without an explicit `timeout`
     /// is promoted to `background_processes` (`None` disables idle auto-backgrounding).
     idle_background_timeout: Option<Duration>,
@@ -551,6 +553,7 @@ impl Workspace {
             read_tracker: Arc::new(FileReadTracker::new()),
             background_processes: Arc::new(BackgroundProcessManager::new()),
             bg_git_snapshots: Mutex::new(HashMap::new()),
+            bg_git_snapshot_seq: AtomicU64::new(0),
             idle_background_timeout: Some(Duration::from_secs(DEFAULT_IDLE_BACKGROUND_SECS)),
             block_anchor_threshold: edit::DEFAULT_BLOCK_ANCHOR_THRESHOLD,
             secret_env_vars: Vec::new(),
@@ -967,7 +970,7 @@ impl Workspace {
         let read_budget = max_inline_chars.unwrap_or(MAX_RESULT);
         let result = match name {
             "read" => self.read(&args, read_budget, cancel.clone()).await,
-            "glob" => self.glob(&args).await,
+            "glob" => self.glob(&args, cancel.clone()).await,
             "grep" => self.grep(&args, cancel.clone()).await,
             "lsp" if self.lsp.is_some() => {
                 self.lsp_query(&args, read_budget, defer_post_edit, cancel.clone())
@@ -1187,25 +1190,29 @@ impl Workspace {
             .map_or(1, |v| usize::try_from(v).unwrap_or(usize::MAX).max(1));
         let resolver = Arc::clone(&self.resolver);
         let eager_local_read = self.host_fs.is_none();
-        let (path, shown, dir_listing, eager_bytes) = tokio::task::spawn_blocking(move || {
-            let path = resolver.resolve(&raw_path, Access::Read)?;
-            let shown = resolver.show(&path);
-            if path.is_dir() {
-                let listing = if outline_flag {
-                    outline_dir(&resolver, &path, dir_offset, byte_budget)?
+        let cancel_for_dir = cancel.clone();
+        let (path, shown, dir_listing, eager_bytes, is_offloaded) =
+            tokio::task::spawn_blocking(move || {
+                let path = resolver.resolve(&raw_path, Access::Read)?;
+                let shown = resolver.show(&path);
+                if path.is_dir() {
+                    let listing = if outline_flag {
+                        outline_dir(&resolver, &path, dir_offset, byte_budget, &cancel_for_dir)?
+                    } else {
+                        list_dir(&resolver, &path, byte_budget)?
+                    };
+                    Ok::<_, String>((path, shown, Some(listing), None, false))
+                } else if eager_local_read {
+                    let bytes = read_bounded_file_bytes(&path, &shown)?;
+                    Ok((path, shown, None, Some(bytes), false))
                 } else {
-                    list_dir(&resolver, &path, byte_budget)?
-                };
-                Ok::<_, String>((path, shown, Some(listing), None))
-            } else if eager_local_read {
-                let bytes = read_bounded_file_bytes(&path, &shown)?;
-                Ok((path, shown, None, Some(bytes)))
-            } else {
-                Ok((path, shown, None, None))
-            }
-        })
-        .await
-        .map_err(|e| format!("read task failed: {e}"))??;
+                    let is_offloaded =
+                        is_offloaded_output_file_for_workspace(&path, resolver.main());
+                    Ok((path, shown, None, None, is_offloaded))
+                }
+            })
+            .await
+            .map_err(|e| format!("read task failed: {e}"))??;
         if let Some(listing) = dir_listing {
             return Ok(listing);
         }
@@ -1213,7 +1220,7 @@ impl Workspace {
             bytes
         } else if let Some(host_fs) = &self.host_fs
             && !is_likely_image_path(&path)
-            && !is_offloaded_output_file_for_workspace(&path, self.main())
+            && !is_offloaded
             && let Some(text) = host_fs
                 .read_text_file(&path)
                 .await
@@ -1241,12 +1248,17 @@ impl Workspace {
                     crate::attachments::MAX_IMAGE_BYTES / (1024 * 1024)
                 ));
             }
-            use base64::Engine as _;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let byte_len = bytes.len();
+            let b64 = tokio::task::spawn_blocking(move || {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            })
+            .await
+            .map_err(|e| format!("image encode task failed: {e}"))?;
             return Ok(crate::attachments::encode_tool_image_result(
                 &shown,
                 mime,
-                bytes.len(),
+                byte_len,
                 &b64,
             ));
         }
@@ -1254,16 +1266,15 @@ impl Workspace {
             return Ok(format!("{shown} is a binary file ({} bytes).", bytes.len()));
         }
         let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<&str> = text.lines().collect();
-        if lines.is_empty() {
-            if !args.get("outline").and_then(Value::as_bool).unwrap_or(false) {
+        let total = text.lines().count();
+        if total == 0 {
+            if !outline_flag {
                 self.read_tracker.record(&path, &bytes);
             }
             return Ok(format!("[{shown} — 0 lines (empty file)]\n"));
         }
-        let total = lines.len();
 
-        if args.get("outline").and_then(Value::as_bool).unwrap_or(false) {
+        if outline_flag {
             if let Some(lsp) = &self.lsp
                 && let Some(symbols) = lsp.document_symbols(&path, cancel).await
             {
@@ -1304,10 +1315,11 @@ impl Workspace {
         let force = args.get("force").and_then(Value::as_bool).unwrap_or(false)
             || line_numbers
             || full_lines;
+        let stamp = FileStamp::of(&bytes);
         if !force
             && let Some((covered_start, covered_end)) =
                 self.read_tracker
-                    .check_duplicate_read(&path, &bytes, offset, max_end, byte_budget)
+                    .check_duplicate_read(&path, stamp, offset, max_end, byte_budget)
         {
             if covered_end < total {
                 let next = covered_end + 1;
@@ -1320,10 +1332,15 @@ impl Workspace {
             ));
         }
 
+        // Collect only the requested line slice (at most `MAX_READ_LINES`) instead of every line in
+        // the file so reading a window of a large file stays O(limit) in memory.
+        let slice_len = max_end.saturating_sub(offset - 1);
+        let slice_lines: Vec<&str> = text.lines().skip(offset - 1).take(slice_len).collect();
+
         // Reserve headroom for the compact header line (and an optional remaining-file symbol
         // outline when the requested slice will actually hit the byte budget).
         let header_reserve = shown.len() + 96;
-        let est_formatted_bytes: usize = lines[offset - 1..max_end]
+        let est_formatted_bytes: usize = slice_lines
             .iter()
             .map(|l| {
                 let len = if full_lines { l.len() } else { l.len().min(MAX_LINE + 48) };
@@ -1342,14 +1359,15 @@ impl Workspace {
             .saturating_sub(header_reserve.saturating_add(outline_reserve))
             .max(512);
 
-        let mut body = String::new();
+        use std::fmt::Write as _;
+        let mut body = String::with_capacity(est_formatted_bytes.min(body_budget).saturating_add(64));
         let mut end = offset - 1;
         let mut truncated_by_budget = false;
         let mut any_line_clipped = false;
 
-        for (i, line) in lines[offset - 1..max_end].iter().enumerate() {
+        for (i, line) in slice_lines.iter().enumerate() {
             let line_no = offset + i;
-            let content = if full_lines {
+            let content = if full_lines || line.len() <= MAX_LINE {
                 std::borrow::Cow::Borrowed(*line)
             } else {
                 let clipped = clip_inline(line, MAX_LINE);
@@ -1358,16 +1376,24 @@ impl Workspace {
                 }
                 std::borrow::Cow::Owned(clipped)
             };
-            let formatted = if line_numbers {
-                format!("{line_no}: {content}\n")
+            let prefix_len = if line_numbers {
+                line_no.checked_ilog10().map_or(1, |d| d as usize + 1) + 2
             } else {
-                format!("{content}\n")
+                0
             };
-            if body.is_empty() && formatted.len() > body_budget {
+            let formatted_len = prefix_len + content.len() + 1;
+            if body.is_empty() && formatted_len > body_budget {
                 let orig_bytes = line.len();
                 let suffix = format!(
                     " … [line {line_no} truncated at byte budget ({orig_bytes} bytes total)]\n"
                 );
+                let mut formatted = String::with_capacity(formatted_len);
+                if line_numbers {
+                    let _ = writeln!(formatted, "{line_no}: {content}");
+                } else {
+                    formatted.push_str(&content);
+                    formatted.push('\n');
+                }
                 let mut cut = body_budget.saturating_sub(suffix.len()).min(formatted.len());
                 while cut > 0 && !formatted.is_char_boundary(cut) {
                     cut -= 1;
@@ -1378,17 +1404,22 @@ impl Workspace {
                 truncated_by_budget = true;
                 break;
             }
-            if !body.is_empty() && body.len() + formatted.len() > body_budget {
+            if !body.is_empty() && body.len() + formatted_len > body_budget {
                 truncated_by_budget = true;
                 break;
             }
-            body.push_str(&formatted);
+            if line_numbers {
+                let _ = writeln!(body, "{line_no}: {content}");
+            } else {
+                body.push_str(&content);
+                body.push('\n');
+            }
             end = line_no;
         }
 
         self.read_tracker.record_read_range(
             &path,
-            &bytes,
+            stamp,
             offset,
             end,
             body.len(),
@@ -1443,7 +1474,7 @@ impl Workspace {
         Ok(out)
     }
 
-    async fn glob(&self, args: &Value) -> Result<String, String> {
+    async fn glob(&self, args: &Value, cancel: watch::Receiver<bool>) -> Result<String, String> {
         let pattern = str_arg(args, "pattern")?.to_string();
         let raw_path = args
             .get("path")
@@ -1452,12 +1483,30 @@ impl Workspace {
             .to_string();
         let resolver = Arc::clone(&self.resolver);
         tokio::task::spawn_blocking(move || {
+            if *cancel.borrow() {
+                return Err("glob cancelled".into());
+            }
             let root = resolver.resolve(&raw_path, Access::Read)?;
-            let allowed_roots: Vec<PathBuf> = resolver.folders.iter().map(|f| f.path.clone()).collect();
-            let mut found: Vec<String> =
-                walk_files_in_workspace(&root, Some(&pattern), None, &allowed_roots)?
-                    .map(|p| resolver.show(&p))
-                    .collect();
+            let allowed_roots: Vec<PathBuf> =
+                resolver.folders.iter().map(|f| f.path.clone()).collect();
+            let mut found: Vec<String> = Vec::new();
+            let mut scan_capped = false;
+            for p in walk_files_in_workspace(
+                &root,
+                Some(&pattern),
+                None,
+                &allowed_roots,
+                Some(cancel.clone()),
+            )? {
+                if found.len() >= MAX_GLOB_SCAN {
+                    scan_capped = true;
+                    break;
+                }
+                found.push(resolver.show(&p));
+            }
+            if *cancel.borrow() {
+                return Err("glob cancelled".into());
+            }
             found.sort();
             if found.is_empty() {
                 return Ok(format!("No files match {pattern}."));
@@ -1465,7 +1514,12 @@ impl Workspace {
             let total = found.len();
             found.truncate(MAX_MATCHES);
             let mut out = found.join("\n") + "\n";
-            if total > MAX_MATCHES {
+            if scan_capped {
+                out.push_str(&format!(
+                    "(at least {} more; narrow the pattern)\n",
+                    total - MAX_MATCHES
+                ));
+            } else if total > MAX_MATCHES {
                 out.push_str(&format!("({} more; narrow the pattern)\n", total - MAX_MATCHES));
             }
             Ok(out)
@@ -1542,6 +1596,7 @@ impl Workspace {
                     include.as_deref(),
                     exclude.as_deref(),
                     &allowed_roots,
+                    Some(cancel.clone()),
                 )?
                 .collect()
             };
@@ -1831,13 +1886,14 @@ impl Workspace {
         );
         let raw_path = str_arg(args, "path")?.to_string();
         let resolver = Arc::clone(&self.resolver);
+        let eager_local_read = needs_text && self.host_fs.is_none();
         let (path, shown, text_opt) = tokio::task::spawn_blocking(move || {
             let path = resolver.resolve(&raw_path, Access::Read)?;
             let shown = resolver.show(&path);
             if path.is_dir() {
                 return Err(format!("{shown} is a directory; pass a source file path"));
             }
-            let text_opt = if needs_text {
+            let text_opt = if eager_local_read {
                 let bytes = read_bounded_file_bytes(&path, &shown)?;
                 Some(String::from_utf8(bytes).map_err(|e| format!("{shown}: {e}"))?)
             } else {
@@ -1852,7 +1908,9 @@ impl Workspace {
         // Propagate host read errors (e.g. cancellation or failed dirty-buffer fetch) instead of
         // silently falling back to potentially stale disk contents.
         let text_opt = if needs_text {
-            if let Some(host_fs) = &self.host_fs
+            if let Some(text) = text_opt {
+                Some(text)
+            } else if let Some(host_fs) = &self.host_fs
                 && let Some(host_text) = host_fs
                     .read_text_file(&path)
                     .await
@@ -1860,10 +1918,18 @@ impl Workspace {
             {
                 Some(host_text)
             } else {
-                text_opt
+                let read_path = path.clone();
+                let read_shown = shown.clone();
+                let disk_text = tokio::task::spawn_blocking(move || {
+                    let bytes = read_bounded_file_bytes(&read_path, &read_shown)?;
+                    String::from_utf8(bytes).map_err(|e| format!("{read_shown}: {e}"))
+                })
+                .await
+                .map_err(|e| format!("lsp read task failed: {e}"))??;
+                Some(disk_text)
             }
         } else {
-            text_opt
+            None
         };
 
         if matches!(op.as_str(), "diagnostics" | "diag") {
@@ -2150,37 +2216,100 @@ impl Workspace {
 
         // Phase 2: checkpoint every touched file before writing, write via HostFileSystem or
         // contained atomic write, and update FileReadTracker so subsequent `edit` calls stay fresh.
+        // If writing file N fails after files 0..N-1 succeeded, best-effort roll back previously
+        // written files in reverse order so multi-file edits don't leave torn state behind.
         let mut touched_shown: Vec<String> = Vec::with_capacity(changed.len());
+        let mut written_indices: Vec<usize> = Vec::with_capacity(changed.len());
         let mut total_edits = 0usize;
-        for file in &changed {
+        for (idx, file) in changed.iter().enumerate() {
             if let Some(ckpt) = &self.checkpoint {
                 let ckpt = Arc::clone(ckpt);
                 let ckpt_path = file.path.clone();
                 let _ = tokio::task::spawn_blocking(move || ckpt.record_before_write(&ckpt_path))
                     .await;
             }
-            let wrote_via_host = if let Some(host_fs) = &self.host_fs {
-                host_fs
-                    .write_text_file(&file.path, &file.after)
+            let write_res: Result<(), String> = async {
+                let wrote_via_host = if let Some(host_fs) = &self.host_fs {
+                    host_fs
+                        .write_text_file(&file.path, &file.after)
+                        .await
+                        .map_err(|e| format!("{}: {e}", file.shown))?
+                } else {
+                    false
+                };
+                if !wrote_via_host {
+                    let root = file.root.clone();
+                    let path = file.path.clone();
+                    let shown = file.shown.clone();
+                    let bytes = file.after.as_bytes().to_vec();
+                    tokio::task::spawn_blocking(move || {
+                        write_file_contained(&root, &path, &bytes, true)
+                            .map_err(|e| format!("{shown}: {e}"))
+                    })
                     .await
-                    .map_err(|e| format!("{}: {e}", file.shown))?
-            } else {
-                false
-            };
-            if !wrote_via_host {
-                let root = file.root.clone();
-                let path = file.path.clone();
-                let shown = file.shown.clone();
-                let bytes = file.after.as_bytes().to_vec();
-                tokio::task::spawn_blocking(move || {
-                    write_file_contained(&root, &path, &bytes, true)
-                        .map_err(|e| format!("{shown}: {e}"))
-                })
-                .await
-                .map_err(|e| format!("LSP edit write task failed: {e}"))??;
+                    .map_err(|e| format!("LSP edit write task failed: {e}"))??;
+                }
+                Ok(())
             }
+            .await;
+
+            if let Err(err) = write_res {
+                let mut rollback_errors: Vec<String> = Vec::new();
+                for &prev_idx in written_indices.iter().rev() {
+                    let prev = &changed[prev_idx];
+                    let rb_res: Result<(), String> = async {
+                        let restored_via_host = if let Some(host_fs) = &self.host_fs {
+                            host_fs
+                                .write_text_file(&prev.path, &prev.before)
+                                .await
+                                .map_err(|e| format!("{}: {e}", prev.shown))?
+                        } else {
+                            false
+                        };
+                        if !restored_via_host {
+                            let root = prev.root.clone();
+                            let path = prev.path.clone();
+                            let shown = prev.shown.clone();
+                            let bytes = prev.before.as_bytes().to_vec();
+                            tokio::task::spawn_blocking(move || {
+                                write_file_contained(&root, &path, &bytes, true)
+                                    .map_err(|e| format!("{shown}: {e}"))
+                            })
+                            .await
+                            .map_err(|e| format!("rollback task failed: {e}"))??;
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    match rb_res {
+                        Ok(()) => {
+                            self.read_tracker.record(&prev.path, prev.before.as_bytes());
+                        }
+                        Err(rb_err) => {
+                            self.read_tracker.invalidate_read_ranges(&prev.path);
+                            rollback_errors.push(rb_err);
+                        }
+                    }
+                }
+                if !rollback_errors.is_empty() {
+                    return Err(format!(
+                        "{err} (rollback errors: {})",
+                        rollback_errors.join("; ")
+                    ));
+                }
+                if !written_indices.is_empty() {
+                    return Err(format!(
+                        "{err} (rolled back {} previously written file{})",
+                        written_indices.len(),
+                        if written_indices.len() == 1 { "" } else { "s" }
+                    ));
+                }
+                return Err(err);
+            }
+
             self.read_tracker
                 .record(&file.path, file.after.as_bytes());
+            written_indices.push(idx);
             touched_shown.push(file.shown.clone());
             total_edits = total_edits.saturating_add(file.edit_count);
         }
@@ -2192,31 +2321,38 @@ impl Workspace {
             if total_edits == 1 { "" } else { "s" },
             if file_count == 1 { "" } else { "s" },
         );
-        let mut display = format!(
+        let display_header = format!(
             "{label} ({total_edits} edit{} across {file_count} file{}).",
             if total_edits == 1 { "" } else { "s" },
             if file_count == 1 { "" } else { "s" },
         );
-        let diff_budget = byte_budget.saturating_sub(256).max(display.len() + 512);
-        let per_file_lines = if file_count <= 2 { 60 } else { 24 };
-        let mut diffs_written = 0usize;
-        for (idx, file) in changed.iter().enumerate() {
-            let diff = edit::unified_diff(&file.shown, &file.before, &file.after, 2, per_file_lines);
-            if diff.is_empty() {
-                continue;
+        let (display, diffs_written) = tokio::task::spawn_blocking(move || {
+            let mut display = display_header;
+            let diff_budget = byte_budget.saturating_sub(256).max(display.len() + 512);
+            let per_file_lines = if file_count <= 2 { 60 } else { 24 };
+            let mut diffs_written = 0usize;
+            for (idx, file) in changed.iter().enumerate() {
+                let diff =
+                    edit::unified_diff(&file.shown, &file.before, &file.after, 2, per_file_lines);
+                if diff.is_empty() {
+                    continue;
+                }
+                let addition = format!("\n\n{diff}");
+                if diffs_written > 0 && display.len() + addition.len() > diff_budget {
+                    let remaining = file_count.saturating_sub(idx);
+                    display.push_str(&format!(
+                        "\n\n… ({remaining} more modified file diff{} omitted)",
+                        if remaining == 1 { "" } else { "s" }
+                    ));
+                    break;
+                }
+                display.push_str(&addition);
+                diffs_written += 1;
             }
-            let addition = format!("\n\n{diff}");
-            if diffs_written > 0 && display.len() + addition.len() > diff_budget {
-                let remaining = file_count.saturating_sub(idx);
-                display.push_str(&format!(
-                    "\n\n… ({remaining} more modified file diff{} omitted)",
-                    if remaining == 1 { "" } else { "s" }
-                ));
-                break;
-            }
-            display.push_str(&addition);
-            diffs_written += 1;
-        }
+            (display, diffs_written)
+        })
+        .await
+        .map_err(|e| format!("LSP edit diff task failed: {e}"))?;
 
         let mut out = if diffs_written > 0 {
             crate::attachments::encode_tool_with_display(&llm_summary, &display)
@@ -2486,7 +2622,13 @@ impl Workspace {
                     "{shown} changed on disk since you last read it (modified externally or by a shell command). Call the `read` tool (not `bash`) on {shown} first to refresh it before editing."
                 ));
             }
-            let outcome = match apply_op(&shown, &text, &edit_op) {
+            let edit_shown = shown.clone();
+            let outcome = match tokio::task::spawn_blocking(move || {
+                apply_op(&edit_shown, &text, &edit_op)
+            })
+            .await
+            .map_err(|e| format!("edit apply task failed: {e}"))?
+            {
                 Ok(out) => out,
                 Err(err) => {
                     self.read_tracker.invalidate_read_ranges(&path);
@@ -2729,7 +2871,7 @@ impl Workspace {
             match outcome {
                 Ok(ForegroundOutcome::Completed(mut output)) => {
                     if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
-                        record_git_bash_changes(self.main(), &snap, ckpt).await;
+                        record_git_bash_changes(self.main(), snap, ckpt).await;
                     }
                     output.output = super::compact_command_output(&output.output);
                     return Ok(output.format());
@@ -2767,7 +2909,7 @@ impl Workspace {
                 }
                 Err(err) => {
                     if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
-                        record_git_bash_changes(self.main(), &snap, ckpt).await;
+                        record_git_bash_changes(self.main(), snap, ckpt).await;
                     }
                     return Err(err);
                 }
@@ -2777,7 +2919,7 @@ impl Workspace {
             .run_streaming(&effective_command, timeout_dur, cancel, on_output)
             .await;
         if let (Some(snap), Some(ckpt)) = (bash_git_snap, &self.checkpoint) {
-            record_git_bash_changes(self.main(), &snap, ckpt).await;
+            record_git_bash_changes(self.main(), snap, ckpt).await;
         }
         let mut output = res?;
         output.output = super::compact_command_output(&output.output);
@@ -2790,16 +2932,21 @@ impl Workspace {
         snap: GitBashSnapshot,
         ckpt: Arc<CheckpointRecorder>,
     ) {
+        let seq = self.bg_git_snapshot_seq.fetch_add(1, Ordering::Relaxed);
         let mut map = self
             .bg_git_snapshots
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if map.len() >= 16
-            && let Some(oldest) = map.keys().next().cloned()
+        if !map.contains_key(&bg_id)
+            && map.len() >= 16
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(id, _)| id.clone())
         {
             map.remove(&oldest);
         }
-        map.insert(bg_id, (snap, ckpt));
+        map.insert(bg_id, BgGitSnapshotEntry { seq, snap, ckpt });
     }
 
     async fn flush_bg_git_snapshot(&self, id: &str) {
@@ -2808,13 +2955,13 @@ impl Workspace {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
-        if let Some((snap, ckpt)) = entry {
-            record_git_bash_changes(self.main(), &snap, &ckpt).await;
+        if let Some(BgGitSnapshotEntry { snap, ckpt, .. }) = entry {
+            record_git_bash_changes(self.main(), snap, &ckpt).await;
         }
     }
 
     async fn flush_finished_bg_git_snapshots(&self) {
-        let ready: Vec<(GitBashSnapshot, Arc<CheckpointRecorder>)> = {
+        let ready: Vec<BgGitSnapshotEntry> = {
             let mut map = self
                 .bg_git_snapshots
                 .lock()
@@ -2829,10 +2976,16 @@ impl Workspace {
                 .filter_map(|id| map.remove(&id))
                 .collect()
         };
-        for (snap, ckpt) in ready {
-            record_git_bash_changes(self.main(), &snap, &ckpt).await;
+        for BgGitSnapshotEntry { snap, ckpt, .. } in ready {
+            record_git_bash_changes(self.main(), snap, &ckpt).await;
         }
     }
+}
+
+struct BgGitSnapshotEntry {
+    seq: u64,
+    snap: GitBashSnapshot,
+    ckpt: Arc<CheckpointRecorder>,
 }
 
 /// Maximum number of pre-dirty, pre-untracked, or post-changed paths captured per `bash` call.
@@ -2930,96 +3083,177 @@ fn is_host_fs_cancelled_err(err: &str) -> bool {
     lower.contains("cancelled") || lower.contains("canceled")
 }
 
-async fn read_git_head_blob_bounded(git_root: &Path, rel: &str) -> Option<Option<Vec<u8>>> {
-    use tokio::io::AsyncReadExt as _;
-    // Inspect the HEAD tree entry mode first so tracked symlinks (`120000`), submodules
-    // (`160000`), and trees (`040000`) are skipped rather than recorded as regular file bytes.
-    let mut ls_cmd = tokio::process::Command::new("git");
-    ls_cmd
-        .args(["ls-tree", "-z", "HEAD", "--", rel])
-        .current_dir(git_root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let ls_child = crate::tools::spawn_tokio_command(&mut ls_cmd).ok()?;
-    let ls_out = tokio::time::timeout(Duration::from_secs(2), ls_child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
-    if !ls_out.status.success() {
-        // Unborn `HEAD` or git error: fail safe instead of marking the file for deletion.
-        return None;
-    }
-    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
-    let first_entry = ls_stdout.split('\0').next().unwrap_or("");
-    if first_entry.is_empty() {
-        // Valid `HEAD` exists and confirmed `rel` was absent from `HEAD` (newly staged / rename dest).
-        return Some(None);
-    }
-    let mode = first_entry.split_whitespace().next().unwrap_or("");
-    if !matches!(mode, "100644" | "100755") {
-        // Skip symlinks (`120000`), gitlinks (`160000`), and directories.
-        return None;
+/// Batched lookup of `HEAD` blob contents for `rel_paths`:
+/// 1. Runs a single `git --literal-pathspecs ls-tree -z -l HEAD -- <paths...>` to get
+///    `(mode, oid, size, path)` for all queried paths.
+///    - On unborn `HEAD` or git error, returns an empty `Vec` (fail safe — never marks files for
+///      deletion on `/undo`).
+///    - Paths absent from valid `HEAD` map to `None` (newly staged / rename destination -> delete on
+///      `/undo`).
+///    - Non-regular entries (symlinks `120000`, gitlinks `160000`, trees `040000`) and blobs
+///      exceeding `MAX_CHECKPOINT_FILE_BYTES` are skipped.
+/// 2. Runs a single `git cat-file --batch` piping `<oid>\n` for all eligible regular-file blobs.
+async fn read_git_head_blobs_bounded_batch(
+    git_root: &Path,
+    rel_paths: &[String],
+) -> Vec<(String, Option<Vec<u8>>)> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+    if rel_paths.is_empty() {
+        return Vec::new();
     }
 
-    let spec = format!("HEAD:{rel}");
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.args(["show", &spec])
+    let mut ls_cmd = tokio::process::Command::new("git");
+    ls_cmd
+        .args(["--literal-pathspecs", "ls-tree", "-z", "-l", "HEAD", "--"])
+        .args(rel_paths)
         .current_dir(git_root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let mut child = crate::tools::spawn_tokio_command(&mut cmd).ok()?;
-    let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
-    let limit = crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES + 1;
-    let fut = async move {
-        let read_out = async {
-            let mut buf = Vec::new();
-            let mut limited = stdout.take(limit);
-            let _ = limited.read_to_end(&mut buf).await;
-            buf
-        };
-        let read_err = async {
-            let mut buf = Vec::new();
-            let mut limited = stderr.take(4096);
-            let _ = limited.read_to_end(&mut buf).await;
-            buf
-        };
-        let (buf, err_buf) = tokio::join!(read_out, read_err);
-        if buf.len() as u64 > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return None;
+    let Ok(ls_child) = crate::tools::spawn_tokio_command(&mut ls_cmd) else {
+        return Vec::new();
+    };
+    let Ok(Ok(ls_out)) =
+        tokio::time::timeout(Duration::from_secs(5), ls_child.wait_with_output()).await
+    else {
+        return Vec::new();
+    };
+    if !ls_out.status.success() {
+        // Unborn `HEAD` or git error: fail safe instead of marking files for deletion.
+        return Vec::new();
+    }
+
+    // Parse `<mode> <type> <oid> <size>\t<path>\0` entries from `git ls-tree -z -l`.
+    let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
+    let mut ls_entries: HashMap<&str, (&str, &str, &str)> = HashMap::with_capacity(rel_paths.len());
+    for rec in ls_stdout.split('\0') {
+        if rec.is_empty() {
+            continue;
         }
-        let status = child.wait().await.ok()?;
-        if status.success() {
-            Some(Some(buf))
-        } else {
-            let stderr_str = String::from_utf8_lossy(&err_buf);
-            if stderr_str.contains("exists on disk, but not in 'HEAD'")
-                || stderr_str.contains("does not exist in 'HEAD'")
-            {
+        let Some((meta, path)) = rec.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split_whitespace();
+        let (Some(mode), Some(_obj_type), Some(oid), Some(size_str)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        ls_entries.insert(path, (mode, oid, size_str));
+    }
+
+    let mut results: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(rel_paths.len());
+    let mut regular_blobs: Vec<(String, String)> = Vec::new();
+    for rel in rel_paths {
+        match ls_entries.get(rel.as_str()) {
+            None => {
                 // Valid `HEAD` exists and confirmed `rel` was absent from `HEAD`
                 // (newly staged or rename destination).
-                Some(None)
-            } else {
-                // Unborn `HEAD` or transient git error: fail safe instead of marking
-                // the file for deletion on `/undo`.
-                None
+                results.push((rel.clone(), None));
+            }
+            Some(&(mode, oid, size_str)) => {
+                if !matches!(mode, "100644" | "100755") {
+                    // Skip symlinks (`120000`), gitlinks (`160000`), and trees (`040000`).
+                    continue;
+                }
+                let Ok(size) = size_str.parse::<u64>() else {
+                    continue;
+                };
+                if size > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
+                    continue;
+                }
+                regular_blobs.push((rel.clone(), oid.to_string()));
             }
         }
+    }
+
+    if regular_blobs.is_empty() {
+        return results;
+    }
+
+    let mut cat_cmd = tokio::process::Command::new("git");
+    cat_cmd
+        .args(["cat-file", "--batch"])
+        .current_dir(git_root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let Ok(mut child) = crate::tools::spawn_tokio_command(&mut cat_cmd) else {
+        return results;
     };
-    tokio::time::timeout(Duration::from_secs(2), fut)
-        .await
-        .ok()
-        .flatten()
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        return results;
+    };
+
+    let mut stdin_payload = String::with_capacity(regular_blobs.len() * 41);
+    for (_, oid) in &regular_blobs {
+        stdin_payload.push_str(oid);
+        stdin_payload.push('\n');
+    }
+
+    let batch_fut = async move {
+        let write_fut = async move {
+            let _ = stdin.write_all(stdin_payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+        };
+        let read_fut = async {
+            let mut reader = tokio::io::BufReader::new(stdout);
+            let mut fetched = Vec::with_capacity(regular_blobs.len());
+            let mut header = String::new();
+            for (rel, expected_oid) in &regular_blobs {
+                header.clear();
+                let Ok(n) = reader.read_line(&mut header).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let trimmed = header.trim_end_matches(['\r', '\n']);
+                let mut parts = trimmed.split(' ');
+                let (Some(oid), Some(obj_type)) = (parts.next(), parts.next()) else {
+                    break;
+                };
+                if obj_type == "missing" || oid != expected_oid.as_str() {
+                    continue;
+                }
+                let Some(size_str) = parts.next() else {
+                    break;
+                };
+                let Ok(size) = size_str.parse::<u64>() else {
+                    break;
+                };
+                if size > crate::checkpoint::MAX_CHECKPOINT_FILE_BYTES {
+                    break;
+                }
+                let mut buf = vec![0u8; size as usize];
+                if reader.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                let mut lf = [0u8; 1];
+                if reader.read_exact(&mut lf).await.is_err() {
+                    break;
+                }
+                fetched.push((rel.clone(), Some(buf)));
+            }
+            fetched
+        };
+        let ((), fetched) = tokio::join!(write_fut, read_fut);
+        let _ = child.wait().await;
+        fetched
+    };
+
+    if let Ok(fetched) = tokio::time::timeout(Duration::from_secs(5), batch_fut).await {
+        results.extend(fetched);
+    }
+    results
 }
 
 fn read_regular_checkpoint_bytes(path: &Path) -> Option<Vec<u8>> {
@@ -3079,7 +3313,7 @@ async fn capture_git_bash_snapshot(root: &Path) -> Option<GitBashSnapshot> {
 
 async fn record_git_bash_changes(
     _root: &Path,
-    snap: &GitBashSnapshot,
+    snap: GitBashSnapshot,
     ckpt: &CheckpointRecorder,
 ) {
     let Some((post_dirty, post_untracked)) =
@@ -3087,19 +3321,38 @@ async fn record_git_bash_changes(
     else {
         return;
     };
-    // 1. Commit pre-existing dirty/untracked snapshots FIRST (and ONLY when `bash` actually
-    // modified or deleted them) so later difference loops can never record `None` ahead of them.
-    if !snap.pre_file_bytes.is_empty() {
-        let git_root = snap.git_root.clone();
-        let pre_entries: Vec<(String, Vec<u8>)> = snap
-            .pre_file_bytes
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let changed = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
-            for (rel, before) in pre_entries {
-                let path = git_root.join(&rel);
+    let GitBashSnapshot {
+        git_root,
+        canon_workspace: _,
+        pre_dirty,
+        pre_untracked,
+        pre_file_bytes,
+    } = snap;
+
+    let untracked_candidates: Vec<String> = post_untracked
+        .difference(&pre_untracked)
+        .filter(|&rel| {
+            !rel.ends_with('/') && !pre_dirty.contains(rel) && !post_dirty.contains(rel)
+        })
+        .take(MAX_BASH_CHECKPOINT_FILES)
+        .cloned()
+        .collect();
+    let dirty_candidates: Vec<String> = post_dirty
+        .difference(&pre_dirty)
+        .filter(|&rel| !rel.ends_with('/') && !pre_untracked.contains(rel))
+        .take(MAX_BASH_CHECKPOINT_FILES)
+        .cloned()
+        .collect();
+
+    // Perform all synchronous filesystem metadata/content checks in one blocking task so
+    // Tokio worker threads never block on up to 512+ `symlink_metadata` / read calls, and
+    // move `pre_file_bytes` directly without deep-cloning every dirty file's contents.
+    let git_root_for_fs = git_root.clone();
+    let (changed_pre, new_untracked_files, dirty_regular_or_missing) =
+        tokio::task::spawn_blocking(move || {
+            let mut changed_pre = Vec::new();
+            for (rel, before) in pre_file_bytes {
+                let path = git_root_for_fs.join(&rel);
                 let modified = match std::fs::symlink_metadata(&path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
                     Err(_) => false,
@@ -3109,92 +3362,56 @@ async fn record_git_bash_changes(
                         .is_none_or(|after| after != before),
                 };
                 if modified {
-                    out.push((path, before));
+                    changed_pre.push((path, before));
                 }
             }
-            out
+
+            let mut new_untracked_files = Vec::new();
+            for rel in untracked_candidates {
+                let full = git_root_for_fs.join(&rel);
+                if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_file()) {
+                    new_untracked_files.push(full);
+                }
+            }
+
+            let mut dirty_regular_or_missing = Vec::new();
+            for rel in dirty_candidates {
+                let full = git_root_for_fs.join(&rel);
+                // Skip paths that currently exist on disk as a symlink or directory so `/undo`
+                // never fails or overwrites a non-regular entry.
+                if let Ok(meta) = std::fs::symlink_metadata(&full)
+                    && !meta.file_type().is_file()
+                {
+                    continue;
+                }
+                dirty_regular_or_missing.push(rel);
+            }
+
+            (changed_pre, new_untracked_files, dirty_regular_or_missing)
         })
         .await
         .unwrap_or_default();
-        for (path, before) in changed {
-            ckpt.record_initial_bytes(&path, Some(before));
-        }
+
+    // 1. Commit pre-existing dirty/untracked snapshots FIRST (and ONLY when `bash` actually
+    // modified or deleted them) so later difference loops can never record `None` ahead of them.
+    for (path, before) in changed_pre {
+        ckpt.record_initial_bytes(&path, Some(before));
     }
     // 2. Any newly untracked file created by `bash` gets recorded as `None` (delete on `/undo`).
-    // Skip paths present in `pre_dirty` or `post_dirty` (e.g. `git rm --cached <tracked file>` or
-    // `git reset` on a previously staged file) so existing tracked/staged files are never deleted.
-    for rel in post_untracked
-        .difference(&snap.pre_untracked)
-        .filter(|&rel| !rel.ends_with('/') && !snap.pre_dirty.contains(rel) && !post_dirty.contains(rel))
-        .take(MAX_BASH_CHECKPOINT_FILES)
-    {
-        let full = snap.git_root.join(rel);
-        if std::fs::symlink_metadata(&full).is_ok_and(|m| m.file_type().is_file()) {
-            ckpt.record_initial_bytes(&full, None);
-        }
+    for full in new_untracked_files {
+        ckpt.record_initial_bytes(&full, None);
     }
     // 3. Any tracked file that was clean at `HEAD` before `bash` and is now modified/deleted gets
-    // its exact `HEAD` bytes recorded so `/undo` restores it cleanly (and newly staged or
-    // rename-destination files absent from `HEAD` are recorded as `None` to delete on `/undo`).
-    // Skip any path that already existed in `pre_untracked` (e.g. `git add <pre-existing file>`),
-    // which must never be recorded as `None` even if unchanged or absent from `pre_file_bytes`.
-    for rel in post_dirty
-        .difference(&snap.pre_dirty)
-        .filter(|&rel| !rel.ends_with('/') && !snap.pre_untracked.contains(rel))
-        .take(MAX_BASH_CHECKPOINT_FILES)
-    {
-        let full = snap.git_root.join(rel);
-        // Skip paths that currently exist on disk as a symlink or directory so `/undo` never fails
-        // or overwrites a non-regular entry.
-        if let Ok(meta) = std::fs::symlink_metadata(&full)
-            && !meta.file_type().is_file()
-        {
-            continue;
-        }
-        if let Some(head_bytes) = read_git_head_blob_bounded(&snap.git_root, rel).await {
-            ckpt.record_initial_bytes(&full, head_bytes);
+    // its exact `HEAD` bytes recorded via batched `git ls-tree` + `git cat-file --batch` so
+    // `/undo` restores it cleanly (and newly staged or rename-destination files absent from `HEAD`
+    // are recorded as `None` to delete on `/undo`).
+    if !dirty_regular_or_missing.is_empty() {
+        let head_blobs =
+            read_git_head_blobs_bounded_batch(&git_root, &dirty_regular_or_missing).await;
+        for (rel, head_bytes) in head_blobs {
+            ckpt.record_initial_bytes(&git_root.join(&rel), head_bytes);
         }
     }
-}
-
-/// Opens `path` for reading without blocking on FIFOs (`O_NONBLOCK` on Unix), verifies via
-/// `fstat` that the opened descriptor is a regular file, and clears `O_NONBLOCK`.
-fn open_regular_file_nonblocking(path: &Path, nofollow: bool) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut flags = libc::O_NONBLOCK;
-        if nofollow {
-            flags |= libc::O_NOFOLLOW;
-        }
-        opts.custom_flags(flags);
-    }
-    #[cfg(not(unix))]
-    let _ = nofollow;
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd as _;
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is an open descriptor owned by `file`.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
-            // SAFETY: clearing `O_NONBLOCK` after confirming `file` is a regular file.
-            unsafe {
-                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-            }
-        }
-    }
-    Ok(file)
 }
 
 fn read_bounded_from_file(file: std::fs::File, shown: &str) -> Result<Vec<u8>, String> {
@@ -3380,7 +3597,13 @@ fn write_file_contained(
         if ftype == libc::S_IFDIR {
             return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
         }
-        Some(st.st_mode & 0o7777)
+        if ftype != libc::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Some(st.st_mode & 0o777)
     } else {
         let err = std::io::Error::last_os_error();
         if err.kind() != std::io::ErrorKind::NotFound {
@@ -3430,17 +3653,20 @@ fn write_file_contained(
         })?
     };
 
-    if let Err(err) = tmp_file.write_all(bytes) {
+    let write_res = tmp_file.write_all(bytes).and_then(|()| {
+        if let Some(mode) = existing_mode {
+            // SAFETY: `tmp_file` holds a valid open file descriptor.
+            let _ = unsafe { libc::fchmod(tmp_file.as_raw_fd(), mode) };
+        }
+        tmp_file.sync_all()
+    });
+    if let Err(err) = write_res {
         drop(tmp_file);
         // SAFETY: best-effort cleanup of temp file in `dir_fd`.
         unsafe {
             libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0);
         }
         return Err(err);
-    }
-    if let Some(mode) = existing_mode {
-        // SAFETY: `tmp_file` holds a valid open file descriptor.
-        let _ = unsafe { libc::fchmod(tmp_file.as_raw_fd(), mode) };
     }
     drop(tmp_file);
 
@@ -3671,11 +3897,20 @@ fn outline_dir(
     dir: &Path,
     offset: usize,
     byte_budget: usize,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<String, String> {
+    if *cancel.borrow() {
+        return Err("outline cancelled".into());
+    }
     let allowed_roots: Vec<PathBuf> = resolver.folders.iter().map(|f| f.path.clone()).collect();
-    let mut files: Vec<PathBuf> = walk_files_in_workspace(dir, None, None, &allowed_roots)?
-        .filter(|p| super::outline::supports_outline(p))
-        .collect();
+    let mut files: Vec<PathBuf> =
+        walk_files_in_workspace(dir, None, None, &allowed_roots, Some(cancel.clone()))?
+            .filter(|p| super::outline::supports_outline(p))
+            .take(MAX_GLOB_SCAN)
+            .collect();
+    if *cancel.borrow() {
+        return Err("outline cancelled".into());
+    }
     files.sort();
     let total = files.len();
     let dir_shown = resolver.show(dir);
@@ -3701,6 +3936,9 @@ fn outline_dir(
     };
     let mut shown_files = 0usize;
     for (idx, file) in files.iter().enumerate().skip(start_idx) {
+        if *cancel.borrow() {
+            return Err("outline cancelled".into());
+        }
         let shown = resolver.show(file);
         let Some(bytes) = read_bounded_contained_file(file, &allowed_roots, MAX_READ_FILE) else {
             continue;
@@ -3760,6 +3998,7 @@ fn walk_files_in_workspace(
     include: Option<&str>,
     exclude: Option<&str>,
     allowed_roots: &[PathBuf],
+    cancel: Option<watch::Receiver<bool>>,
 ) -> Result<impl Iterator<Item = PathBuf>, String> {
     let mut builder = ignore::WalkBuilder::new(root);
     builder
@@ -3812,9 +4051,20 @@ fn walk_files_in_workspace(
     };
     let root_owned = root.to_path_buf();
     let allowed = allowed_roots.to_vec();
+    let mut visited = 0usize;
     Ok(builder
         .build()
         .flatten()
+        .take_while(move |_| {
+            visited += 1;
+            if visited.is_multiple_of(256)
+                && let Some(rx) = &cancel
+                && *rx.borrow()
+            {
+                return false;
+            }
+            true
+        })
         .filter_map(move |e| {
             let ft = e.file_type()?;
             if ft.is_file() {
@@ -3981,6 +4231,223 @@ fn real_path(path: &Path) -> Option<PathBuf> {
             }
         }
         return (!resolved.as_os_str().is_empty()).then_some(resolved);
+    }
+}
+
+#[cfg(test)]
+mod workspace_unit_tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_contained_rejects_fifo_and_masks_special_mode_bits() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-wfc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let canon_dir = std::fs::canonicalize(&dir).unwrap();
+
+        // 1. FIFO target must be rejected with InvalidInput ("not a regular file").
+        let fifo = canon_dir.join("pipe.fifo");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path and mode for mkfifo.
+        let rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let err = write_file_contained(&canon_dir, &fifo, b"nope", false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Preserved permissions keep 0o777 bits (e.g. 0o755) while stripping special bits
+        //    (setuid/setgid/sticky) so 0o1755 or 0o4755 never copies special bits to the replacement.
+        let target = canon_dir.join("script.sh");
+        std::fs::write(&target, b"#!/bin/sh\necho old\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o1755)).unwrap();
+        write_file_contained(&canon_dir, &target, b"#!/bin/sh\necho new\n", false).unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755, "expected 0o755 without sticky/setuid/setgid, got {mode:#o}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"#!/bin/sh\necho new\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn apply_lsp_workspace_edit_rolls_back_earlier_files_on_write_failure() {
+        struct FailSecondWriteHostFs {
+            fail_path: PathBuf,
+            written: Mutex<HashMap<PathBuf, String>>,
+        }
+
+        impl HostFileSystem for FailSecondWriteHostFs {
+            fn read_text_file(
+                &self,
+                _path: &Path,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + '_>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn write_text_file(
+                &self,
+                path: &Path,
+                content: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>> {
+                let path = path.to_path_buf();
+                let content = content.to_string();
+                Box::pin(async move {
+                    if path == self.fail_path {
+                        return Err("simulated disk full".into());
+                    }
+                    std::fs::write(&path, &content).map_err(|e| e.to_string())?;
+                    self.written
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(path, content);
+                    Ok(true)
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-lsp-rb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let canon_dir = std::fs::canonicalize(&dir).unwrap();
+
+        let file_a = canon_dir.join("a.rs");
+        let file_b = canon_dir.join("b.rs");
+        std::fs::write(&file_a, "fn foo() {}\n").unwrap();
+        std::fs::write(&file_b, "fn call() { foo(); }\n").unwrap();
+
+        let host_fs = Arc::new(FailSecondWriteHostFs {
+            fail_path: file_b.clone(),
+            written: Mutex::new(HashMap::new()),
+        });
+        let tracker = Arc::new(FileReadTracker::new());
+        tracker.record(&file_a, b"fn foo() {}\n");
+
+        let ws = Workspace::new(
+            &[WorkspaceFolder {
+                path: canon_dir.clone(),
+                writable: true,
+            }],
+            None,
+            true,
+        )
+        .unwrap()
+        .with_host_fs(host_fs)
+        .with_read_tracker(Arc::clone(&tracker));
+
+        let ws_edit = crate::lsp::LspWorkspaceEdit {
+            files: vec![
+                (
+                    file_a.clone(),
+                    vec![crate::lsp::LspTextEdit {
+                        start_line: 0,
+                        start_char: 3,
+                        end_line: 0,
+                        end_char: 6,
+                        new_text: "bar".into(),
+                    }],
+                ),
+                (
+                    file_b.clone(),
+                    vec![crate::lsp::LspTextEdit {
+                        start_line: 0,
+                        start_char: 12,
+                        end_line: 0,
+                        end_char: 15,
+                        new_text: "bar".into(),
+                    }],
+                ),
+            ],
+        };
+
+        let (_tx, rx) = watch::channel(false);
+        let err = ws
+            .apply_lsp_workspace_edit("rename", &ws_edit, 4096, true, rx)
+            .await
+            .unwrap_err();
+        assert!(err.contains("simulated disk full"), "{err}");
+        assert!(err.contains("rolled back 1 previously written file"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&file_a).unwrap(),
+            "fn foo() {}\n",
+            "first file must be rolled back to its original content"
+        );
+        assert!(
+            tracker.is_fresh(&file_a, b"fn foo() {}\n"),
+            "read_tracker stamp must be restored to pre-edit content after rollback"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_bg_git_snapshot_evicts_true_oldest_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-bg-evict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ws = Workspace::new(
+            &[WorkspaceFolder {
+                path: dir.clone(),
+                writable: true,
+            }],
+            None,
+            true,
+        )
+        .unwrap();
+
+        let mk_snap = || GitBashSnapshot {
+            git_root: dir.clone(),
+            canon_workspace: dir.clone(),
+            pre_dirty: HashSet::new(),
+            pre_untracked: HashSet::new(),
+            pre_file_bytes: HashMap::new(),
+        };
+
+        for i in 0..18 {
+            let ckpt = Arc::new(CheckpointRecorder::new(i, "bg"));
+            ws.register_bg_git_snapshot(format!("bg-{i}"), mk_snap(), ckpt);
+        }
+
+        let map = ws.bg_git_snapshots.lock().unwrap();
+        assert_eq!(map.len(), 16);
+        assert!(!map.contains_key("bg-0"), "oldest entry bg-0 must be evicted");
+        assert!(!map.contains_key("bg-1"), "second-oldest entry bg-1 must be evicted");
+        for i in 2..18 {
+            assert!(map.contains_key(&format!("bg-{i}")), "bg-{i} should remain");
+        }
+        drop(map);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

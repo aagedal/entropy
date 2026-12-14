@@ -7,6 +7,8 @@ use crate::engine::ToolCall;
 
 /// Maximum nested unclosed `{`/`[` delimiters repaired automatically when unambiguous.
 const MAX_UNCLOSED_DELIMITERS: usize = 4;
+/// Maximum JSON Schema traversal depth for coercion and type inspection.
+const MAX_SCHEMA_DEPTH: usize = 24;
 
 /// Finds the JSON Schema object describing `tool_name`'s parameters inside an OpenAI/Anthropic/flat
 /// tool definition list.
@@ -186,6 +188,13 @@ enum ExpectedPrimitive {
 }
 
 fn coerce_value_to_schema(value: &mut Value, schema: &Value) -> bool {
+    coerce_value_to_schema_inner(value, schema, 0)
+}
+
+fn coerce_value_to_schema_inner(value: &mut Value, schema: &Value, depth: usize) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return false;
+    }
     match value {
         Value::Object(map) => {
             let Some(props) = schema.get("properties").and_then(Value::as_object) else {
@@ -194,7 +203,7 @@ fn coerce_value_to_schema(value: &mut Value, schema: &Value) -> bool {
             let mut changed = false;
             for (key, val) in map.iter_mut() {
                 if let Some(prop_schema) = props.get(key)
-                    && coerce_value_to_schema(val, prop_schema)
+                    && coerce_value_to_schema_inner(val, prop_schema, depth + 1)
                 {
                     changed = true;
                 }
@@ -207,7 +216,7 @@ fn coerce_value_to_schema(value: &mut Value, schema: &Value) -> bool {
             };
             let mut changed = false;
             for item in items.iter_mut() {
-                if coerce_value_to_schema(item, item_schema) {
+                if coerce_value_to_schema_inner(item, item_schema, depth + 1) {
                     changed = true;
                 }
             }
@@ -242,7 +251,7 @@ fn coerce_value_to_schema(value: &mut Value, schema: &Value) -> bool {
                         serde_json::from_str::<Value>(&cleaned).ok()
                     });
                     if let Some(mut arr @ Value::Array(_)) = parsed {
-                        coerce_value_to_schema(&mut arr, schema);
+                        coerce_value_to_schema_inner(&mut arr, schema, depth + 1);
                         *value = arr;
                         return true;
                     }
@@ -252,7 +261,7 @@ fn coerce_value_to_schema(value: &mut Value, schema: &Value) -> bool {
                     && let Some(mut obj @ Value::Object(_)) =
                         repair_json_object_value(trimmed, Some(schema))
                 {
-                    coerce_value_to_schema(&mut obj, schema);
+                    coerce_value_to_schema_inner(&mut obj, schema, depth + 1);
                     *value = obj;
                     return true;
                 }
@@ -344,6 +353,13 @@ fn expected_primitive_type(schema: &Value) -> Option<ExpectedPrimitive> {
 }
 
 fn schema_accepts_type(schema: &Value, target: &str) -> bool {
+    schema_accepts_type_inner(schema, target, 0)
+}
+
+fn schema_accepts_type_inner(schema: &Value, target: &str, depth: usize) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return false;
+    }
     match schema.get("type") {
         Some(Value::String(t)) if t == target => return true,
         Some(Value::Array(arr)) if arr.iter().any(|v| v.as_str() == Some(target)) => return true,
@@ -351,7 +367,9 @@ fn schema_accepts_type(schema: &Value, target: &str) -> bool {
     }
     for combiner in ["anyOf", "oneOf"] {
         if let Some(variants) = schema.get(combiner).and_then(Value::as_array)
-            && variants.iter().any(|v| schema_accepts_type(v, target))
+            && variants
+                .iter()
+                .any(|v| schema_accepts_type_inner(v, target, depth + 1))
         {
             return true;
         }
@@ -413,44 +431,44 @@ fn escape_control_chars_in_json_strings(s: &str) -> String {
 }
 
 fn strip_trailing_commas(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
+    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
+    let mut last_copy = 0usize;
     let mut in_string = false;
     let mut escaped = false;
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if in_string {
-            out.push(ch);
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-            } else if ch == '"' {
+            } else if b == b'"' {
                 in_string = false;
             }
             i += 1;
             continue;
         }
-        if ch == '"' {
+        if b == b'"' {
             in_string = true;
-            out.push(ch);
             i += 1;
             continue;
         }
-        if ch == ',' {
+        if b == b',' {
             let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j < chars.len() && matches!(chars[j], '}' | ']') {
-                i += 1;
-                continue;
+            if j < bytes.len() && matches!(bytes[j], b'}' | b']') {
+                // `bytes[i] == b','` is a single-byte ASCII char, so `i` and `i + 1` are valid UTF-8 boundaries.
+                out.push_str(&s[last_copy..i]);
+                last_copy = i + 1;
             }
         }
-        out.push(ch);
         i += 1;
     }
+    out.push_str(&s[last_copy..]);
     out
 }
 
@@ -804,7 +822,10 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
 /// Finds byte ranges `[start, end)` of CommonMark inline backtick code spans (single and
 /// multi-backtick) outside of `fenced_ranges` so inline examples like
 /// `` `<tool_call>{...}</tool_call>` `` are never parsed as live tool invocations.
-fn find_inline_code_span_ranges(content: &str, fenced_ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+pub(crate) fn find_inline_code_span_ranges(
+    content: &str,
+    fenced_ranges: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
     let bytes = content.as_bytes();
     let len = bytes.len();
     let mut ranges = Vec::new();

@@ -17,7 +17,6 @@ pub use skills::{
 };
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -25,7 +24,7 @@ use serde_json::Value;
 use crate::config::{EntropyConfig, McpServerConfig};
 
 /// Maximum config file size read during `/import` (4 MiB) to guard against huge/unbounded files.
-const MAX_IMPORT_FILE_BYTES: u64 = 4 << 20;
+const MAX_IMPORT_FILE_BYTES: usize = 4 << 20;
 
 /// Supported source harnesses for `/import`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,61 +268,12 @@ fn validate_workspace_import_path(ws: &Path, path: &Path, warnings: &mut Vec<Str
     true
 }
 
-fn read_import_file(path: &Path, warnings: &mut Vec<String>) -> Option<String> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(_) => return None,
-    };
-    let meta = match file.metadata() {
-        Ok(m) => m,
-        Err(e) => {
-            warnings.push(format!("failed to stat {}: {e}", path.display()));
-            return None;
-        }
-    };
-    if !meta.is_file() {
-        warnings.push(format!("skipped {} (not a regular file)", path.display()));
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is a valid open file descriptor; clearing `O_NONBLOCK` after confirming regular file.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags >= 0 {
-            unsafe {
-                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-            }
-        }
-    }
-    let mut buf = Vec::new();
-    if let Err(e) = file
-        .take(MAX_IMPORT_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-    {
-        warnings.push(format!("failed to read {}: {e}", path.display()));
-        return None;
-    }
-    if buf.len() as u64 > MAX_IMPORT_FILE_BYTES {
-        warnings.push(format!(
-            "skipped {} (exceeds {} MiB import size limit)",
-            path.display(),
-            MAX_IMPORT_FILE_BYTES >> 20
-        ));
-        return None;
-    }
-    match String::from_utf8(buf) {
+fn read_import_file(path: &Path, nofollow: bool, warnings: &mut Vec<String>) -> Option<String> {
+    match crate::fs_util::read_bounded_utf8(path, MAX_IMPORT_FILE_BYTES, nofollow) {
         Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
-            warnings.push(format!("{} is not valid UTF-8: {e}", path.display()));
+            warnings.push(format!("skipped {} ({e})", path.display()));
             None
         }
     }
@@ -357,7 +307,7 @@ fn parse_claude_json(
     workspace_root: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Vec<ImportedMcpServer> {
-    let Some(raw) = read_import_file(path, warnings) else {
+    let Some(raw) = read_import_file(path, false, warnings) else {
         return Vec::new();
     };
     let val: Value = match serde_json::from_str(&raw) {
@@ -410,7 +360,7 @@ fn parse_mcp_json(
     workspace_scoped: bool,
     warnings: &mut Vec<String>,
 ) -> Vec<ImportedMcpServer> {
-    let Some(raw) = read_import_file(path, warnings) else {
+    let Some(raw) = read_import_file(path, workspace_scoped, warnings) else {
         return Vec::new();
     };
     let val: Value = match serde_json::from_str(&raw) {
@@ -523,7 +473,7 @@ fn parse_codex_toml(
     workspace_scoped: bool,
     warnings: &mut Vec<String>,
 ) -> Vec<ImportedMcpServer> {
-    let Some(raw) = read_import_file(path, warnings) else {
+    let Some(raw) = read_import_file(path, workspace_scoped, warnings) else {
         return Vec::new();
     };
     let table: toml::Value = match toml::from_str(&raw) {
@@ -646,7 +596,7 @@ fn parse_opencode_json(
     workspace_scoped: bool,
     warnings: &mut Vec<String>,
 ) -> Vec<ImportedMcpServer> {
-    let Some(raw) = read_import_file(path, warnings) else {
+    let Some(raw) = read_import_file(path, workspace_scoped, warnings) else {
         return Vec::new();
     };
     let val: Value = match serde_json::from_str(&raw) {

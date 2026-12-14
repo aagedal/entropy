@@ -1,6 +1,6 @@
 //! OpenAI Responses API (`/v1/responses`) request translation and SSE stream parsing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::bail;
 use serde_json::{Value, json};
@@ -409,6 +409,12 @@ fn translate_messages_to_responses_input(messages: &[Value]) -> Vec<Value> {
 pub struct ResponsesStreamState {
     /// Maps Responses `output_index` -> index inside `calls` for `function_call` items.
     output_to_call: HashMap<usize, usize>,
+    /// Tracks `(output_index, content_index)` parts that already received text via
+    /// `response.output_text.delta` or `response.output_text.done`.
+    received_text_parts: HashSet<(u64, u64)>,
+    /// Tracks `(output_index, content_index)` parts that already received refusal text via
+    /// `response.refusal.delta` or `response.refusal.done`.
+    received_refusal_parts: HashSet<(u64, u64)>,
 }
 
 pub fn consume_responses_sse(
@@ -450,32 +456,51 @@ pub fn consume_responses_sse(
                 }
             }
             "response.output_text.delta" => {
-                if let Some(d) = value["delta"].as_str() {
+                let out_idx = value["output_index"].as_u64().unwrap_or(0);
+                let content_idx = value["content_index"].as_u64().unwrap_or(0);
+                if let Some(d) = value["delta"].as_str()
+                    && !d.is_empty()
+                {
                     reply.content.push_str(d);
+                    state.received_text_parts.insert((out_idx, content_idx));
                 }
             }
             "response.output_text.done" => {
-                if reply.content.is_empty()
+                let out_idx = value["output_index"].as_u64().unwrap_or(0);
+                let content_idx = value["content_index"].as_u64().unwrap_or(0);
+                if !state.received_text_parts.contains(&(out_idx, content_idx))
                     && let Some(t) = value["text"].as_str()
                     && !t.is_empty()
                 {
                     reply.content.push_str(t);
+                    state.received_text_parts.insert((out_idx, content_idx));
                 }
             }
             "response.refusal.delta" => {
-                if let Some(d) = value["delta"].as_str() {
+                let out_idx = value["output_index"].as_u64().unwrap_or(0);
+                let content_idx = value["content_index"].as_u64().unwrap_or(0);
+                if let Some(d) = value["delta"].as_str()
+                    && !d.is_empty()
+                {
                     reply.refusal.push_str(d);
+                    state.received_refusal_parts.insert((out_idx, content_idx));
                     if !d.trim().is_empty() {
                         reply.stop_reason = Some(StopReason::Other("refusal".into()));
                     }
                 }
             }
             "response.refusal.done" => {
-                if reply.refusal.is_empty()
+                let out_idx = value["output_index"].as_u64().unwrap_or(0);
+                let content_idx = value["content_index"].as_u64().unwrap_or(0);
+                if !state.received_refusal_parts.contains(&(out_idx, content_idx))
                     && let Some(r) = value["refusal"].as_str()
                     && !r.trim().is_empty()
                 {
+                    if !reply.refusal.is_empty() {
+                        reply.refusal.push('\n');
+                    }
                     reply.refusal.push_str(r);
+                    state.received_refusal_parts.insert((out_idx, content_idx));
                     reply.stop_reason = Some(StopReason::Other("refusal".into()));
                 }
             }
@@ -560,17 +585,18 @@ pub fn consume_responses_sse(
                 } else if item["type"].as_str() == Some("message")
                     && let Some(parts) = item["content"].as_array()
                 {
-                    let fill_text = reply.content.is_empty();
-                    let fill_refusal = reply.refusal.is_empty();
-                    for part in parts {
-                        if fill_text
-                            && part["type"].as_str() == Some("output_text")
+                    let out_idx_u64 = value["output_index"].as_u64().unwrap_or(0);
+                    for (content_idx, part) in parts.iter().enumerate() {
+                        let part_key = (out_idx_u64, content_idx as u64);
+                        if part["type"].as_str() == Some("output_text")
+                            && !state.received_text_parts.contains(&part_key)
                             && let Some(t) = part["text"].as_str()
                             && !t.is_empty()
                         {
                             reply.content.push_str(t);
-                        } else if fill_refusal
-                            && part["type"].as_str() == Some("refusal")
+                            state.received_text_parts.insert(part_key);
+                        } else if part["type"].as_str() == Some("refusal")
+                            && !state.received_refusal_parts.contains(&part_key)
                             && let Some(r) = part["refusal"].as_str()
                             && !r.trim().is_empty()
                         {
@@ -578,6 +604,7 @@ pub fn consume_responses_sse(
                                 reply.refusal.push('\n');
                             }
                             reply.refusal.push_str(r);
+                            state.received_refusal_parts.insert(part_key);
                             reply.stop_reason = Some(StopReason::Other("refusal".into()));
                         }
                     }

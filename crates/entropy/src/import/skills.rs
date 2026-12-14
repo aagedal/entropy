@@ -20,8 +20,7 @@
 //!   directory
 //! - **Git repository URL**: `https://...`, `ssh://...`, `git@...`, or `github:owner/repo`
 
-use std::collections::BTreeMap;
-use std::io::Read as _;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,8 +30,8 @@ use serde_json::Value;
 
 use crate::engine::ModelEndpoint;
 use crate::skills::{
-    SkillScope, extract_json_object, is_reserved_skill_slug, render_skill_md, slugify,
-    validate_skill_base_dir,
+    SkillScope, extract_json_object, is_reserved_skill_slug, parse_yaml_frontmatter,
+    render_skill_md, slugify, validate_skill_base_dir,
 };
 
 /// Maximum `SKILL.md` / `.md` / `.mdc` file size read during skill import (256 KiB).
@@ -608,8 +607,18 @@ pub async fn execute_skill_import(
             report.skills.len(),
             opts.source.label(),
         )];
-        for skill in &report.skills {
-            let exists = if dest_dir.join(&skill.slug).exists() {
+        let dest_for_check = dest_dir.clone();
+        let slugs_for_check: Vec<String> = report.skills.iter().map(|s| s.slug.clone()).collect();
+        let installed: Vec<bool> = tokio::task::spawn_blocking(move || {
+            slugs_for_check
+                .iter()
+                .map(|slug| dest_for_check.join(slug).exists())
+                .collect()
+        })
+        .await
+        .unwrap_or_else(|_| vec![false; report.skills.len()]);
+        for (skill, already_installed) in report.skills.iter().zip(installed) {
+            let exists = if already_installed {
                 " [already installed]"
             } else {
                 ""
@@ -663,9 +672,24 @@ pub async fn execute_skill_import(
                 changed: false,
             };
         };
+        let existing_slugs: HashSet<String> = if !opts.overwrite {
+            let dest_for_check = dest_dir.clone();
+            let slugs_for_check: Vec<String> =
+                report.skills.iter().map(|s| s.slug.clone()).collect();
+            tokio::task::spawn_blocking(move || {
+                slugs_for_check
+                    .into_iter()
+                    .filter(|slug| dest_for_check.join(slug).exists())
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         for mut skill in report.skills {
             let would_skip = is_reserved_skill_slug(&skill.slug)
-                || (!opts.overwrite && dest_dir.join(&skill.slug).exists());
+                || (!opts.overwrite && existing_slugs.contains(&skill.slug));
             if would_skip {
                 skills_to_write.push(skill);
                 continue;
@@ -686,11 +710,24 @@ pub async fn execute_skill_import(
         skills_to_write = report.skills;
     }
 
-    let apply_res = match apply_skill_imports(&dest_dir, scope, &skills_to_write, opts.overwrite) {
-        Ok(res) => res,
-        Err(err) => {
+    let dest_for_apply = dest_dir.clone();
+    let overwrite = opts.overwrite;
+    let apply_res = match tokio::task::spawn_blocking(move || {
+        apply_skill_imports(&dest_for_apply, scope, &skills_to_write, overwrite)
+    })
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
             return SkillImportRunOutcome {
                 message: format!("Failed importing skills into {}: {err:#}", dest_dir.display()),
+                is_error: true,
+                changed: false,
+            };
+        }
+        Err(err) => {
+            return SkillImportRunOutcome {
+                message: format!("Failed importing skills into {}: {err}", dest_dir.display()),
                 is_error: true,
                 changed: false,
             };
@@ -834,7 +871,17 @@ impl TempGitClone {
 
 impl Drop for TempGitClone {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let dir = std::mem::take(&mut self.dir);
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+        } else {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -1280,7 +1327,10 @@ pub async fn discover_skill_imports_from_git(
 ) -> anyhow::Result<(SkillImportReport, TempGitClone)> {
     const MAX_GIT_CLONE_STDERR_BYTES: u64 = 64 * 1024;
     let url = normalize_and_validate_git_url(raw_url)?;
-    let clone_dir = create_private_temp_dir("entropy-skill-import")?;
+    let clone_dir =
+        tokio::task::spawn_blocking(|| create_private_temp_dir("entropy-skill-import"))
+            .await
+            .context("temp dir creation task panicked")??;
     let guard = TempGitClone {
         dir: clone_dir.clone(),
     };
@@ -1314,33 +1364,44 @@ pub async fn discover_skill_imports_from_git(
     let mut pg_guard = ProcessGroupKillGuard(child.id());
     let stderr = child.stderr.take().expect("piped");
 
-    let run = async {
+    let output = match tokio::time::timeout(GIT_CLONE_TIMEOUT, async {
         use tokio::io::AsyncReadExt as _;
-        let read_err = async {
+        // Drain stderr to EOF *before* calling `child.wait()` so the child PID is never
+        // reaped (and eligible for OS PID recycling) while `pg_guard` is still armed.
+        let err_res = async {
             let mut buf = Vec::new();
             let mut limited = stderr.take(MAX_GIT_CLONE_STDERR_BYTES);
             limited.read_to_end(&mut buf).await?;
             let mut rest = limited.into_inner();
             let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
             Ok::<Vec<u8>, std::io::Error>(buf)
-        };
-        let (err_res, status_res) = tokio::join!(read_err, child.wait());
-        let status = status_res?;
+        }
+        .await;
+        let status = child.wait().await?;
+        pg_guard.0 = None;
         Ok::<std::process::Output, std::io::Error>(std::process::Output {
             status,
             stdout: Vec::new(),
             stderr: err_res.unwrap_or_default(),
         })
-    };
-
-    let output = match tokio::time::timeout(GIT_CLONE_TIMEOUT, run).await {
-        Ok(res) => {
-            pg_guard.0 = None;
-            res.with_context(|| format!("failed to run `git clone` for {url}"))?
-        }
+    })
+    .await
+    {
+        Ok(res) => res.with_context(|| format!("failed to run `git clone` for {url}"))?,
         Err(_) => {
-            crate::tools::kill_process_group(pg_guard.0.take());
-            let _ = child.wait().await;
+            let pid = pg_guard.0.take();
+            #[cfg(windows)]
+            {
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::tools::kill_process_group(pid);
+                })
+                .await;
+            }
+            #[cfg(not(windows))]
+            {
+                crate::tools::kill_process_group(pid);
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
             bail!(
                 "`git clone` timed out after {}s for {url}",
                 GIT_CLONE_TIMEOUT.as_secs()
@@ -1697,7 +1758,8 @@ pub fn apply_skill_imports(
         }
 
         let target_dir = dest_base_dir.join(&slug);
-        if let Ok(meta) = std::fs::symlink_metadata(&target_dir)
+        let existing_meta = std::fs::symlink_metadata(&target_dir);
+        if let Ok(meta) = &existing_meta
             && meta.file_type().is_symlink()
         {
             bail!(
@@ -1706,24 +1768,45 @@ pub fn apply_skill_imports(
             );
         }
         let target_skill_md = target_dir.join("SKILL.md");
-        let already_exists = target_skill_md.exists() || target_dir.exists();
+        let already_exists = existing_meta.is_ok();
         if already_exists && !overwrite {
             res.skipped.push(slug);
             continue;
         }
+        if already_exists {
+            let canon_target_dir = std::fs::canonicalize(&target_dir)
+                .with_context(|| format!("resolving {}", target_dir.display()))?;
+            if !canon_target_dir.starts_with(&canon_base) {
+                bail!(
+                    "Skill folder `{}` escapes skills directory.",
+                    target_dir.display()
+                );
+            }
+        }
 
-        std::fs::create_dir_all(&target_dir)
-            .with_context(|| format!("creating {}", target_dir.display()))?;
-        let canon_target_dir = std::fs::canonicalize(&target_dir)
-            .with_context(|| format!("resolving {}", target_dir.display()))?;
-        if !canon_target_dir.starts_with(&canon_base) {
+        struct StageDirGuard(Option<PathBuf>);
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+
+        // Stage the entire skill (`SKILL.md` + siblings) into a sibling temporary directory first
+        // so failed copies never leave partial state and overwrites cleanly drop stale siblings.
+        let stage_dir = create_staging_dir(dest_base_dir)?;
+        let mut stage_guard = StageDirGuard(Some(stage_dir.clone()));
+        let canon_stage_dir = std::fs::canonicalize(&stage_dir)
+            .with_context(|| format!("resolving {}", stage_dir.display()))?;
+        if !canon_stage_dir.starts_with(&canon_base) {
             bail!(
-                "Skill folder `{}` escapes skills directory.",
-                target_dir.display()
+                "Staging folder `{}` escapes skills directory.",
+                stage_dir.display()
             );
         }
 
-        // Copy sibling support files when importing a folder-based skill.
+        // Copy sibling support files into `stage_dir` when importing a folder-based skill.
         let mut copied_files = 0usize;
         if let Some(src_dir) = &skill.source_dir
             && !skill.support_files.is_empty()
@@ -1765,6 +1848,15 @@ pub fn apply_skill_imports(
                     ));
                     continue;
                 };
+                #[cfg(unix)]
+                let is_executable = std::fs::symlink_metadata(&canon_src_file)
+                    .map(|m| {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        (m.permissions().mode() & 0o111) != 0
+                    })
+                    .unwrap_or(false);
+                #[cfg(not(unix))]
+                let is_executable = false;
                 total_bytes = total_bytes.saturating_add(bytes.len() as u64);
                 if total_bytes > MAX_SKILL_TOTAL_BYTES {
                     res.warnings.push(format!(
@@ -1774,43 +1866,59 @@ pub fn apply_skill_imports(
                     break;
                 }
 
-                let dst_file = target_dir.join(rel);
+                let dst_file = stage_dir.join(rel);
                 if let Some(parent) = dst_file.parent() {
-                    if let Err(reason) = verify_existing_dest_ancestors(&target_dir, rel) {
+                    if let Err(reason) = verify_existing_dest_ancestors(&stage_dir, rel) {
                         bail!("Refusing to write `{}`: {reason}", dst_file.display());
                     }
                     std::fs::create_dir_all(parent)
                         .with_context(|| format!("creating {}", parent.display()))?;
                     let canon_parent = std::fs::canonicalize(parent)
                         .with_context(|| format!("resolving {}", parent.display()))?;
-                    if !canon_parent.starts_with(&canon_target_dir) {
+                    if !canon_parent.starts_with(&canon_stage_dir) {
                         bail!("Destination folder `{}` escapes skill directory.", parent.display());
                     }
                 }
-                if let Ok(meta) = std::fs::symlink_metadata(&dst_file)
-                    && meta.file_type().is_symlink()
-                {
-                    bail!(
-                        "Refusing to overwrite symlinked file `{}`.",
-                        dst_file.display()
-                    );
-                }
-                write_file_atomic(&dst_file, &bytes)?;
+                write_file_atomic(&dst_file, &bytes, is_executable)?;
                 copied_files += 1;
             }
         }
 
-        if let Ok(meta) = std::fs::symlink_metadata(&target_skill_md)
-            && meta.file_type().is_symlink()
-        {
-            bail!(
-                "Refusing to overwrite symlinked skill file `{}`.",
-                target_skill_md.display()
-            );
-        }
+        let stage_skill_md = stage_dir.join("SKILL.md");
         let desc = fallback_description(&skill.description, body);
         let rendered = render_skill_md(&slug, &desc, body);
-        write_file_atomic(&target_skill_md, rendered.as_bytes())?;
+        write_file_atomic(&stage_skill_md, rendered.as_bytes(), false)?;
+
+        if already_exists {
+            let backup_dir = allocate_backup_path(dest_base_dir)?;
+            match std::fs::rename(&target_dir, &backup_dir) {
+                Ok(()) => {
+                    if let Err(err) = std::fs::rename(&stage_dir, &target_dir) {
+                        // Restore the original skill directory if swapping the staged dir fails.
+                        let _ = std::fs::rename(&backup_dir, &target_dir);
+                        return Err(err)
+                            .with_context(|| format!("replacing {}", target_dir.display()));
+                    }
+                    stage_guard.0 = None;
+                    if std::fs::remove_dir_all(&backup_dir).is_err() {
+                        let _ = std::fs::remove_file(&backup_dir);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::rename(&stage_dir, &target_dir)
+                        .with_context(|| format!("installing {}", target_dir.display()))?;
+                    stage_guard.0 = None;
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("backing up existing {}", target_dir.display()));
+                }
+            }
+        } else {
+            std::fs::rename(&stage_dir, &target_dir)
+                .with_context(|| format!("installing {}", target_dir.display()))?;
+            stage_guard.0 = None;
+        }
 
         let outcome = ImportedSkillOutcome {
             slug,
@@ -1828,29 +1936,93 @@ pub fn apply_skill_imports(
     Ok(res)
 }
 
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+fn create_staging_dir(parent: &Path) -> anyhow::Result<PathBuf> {
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".entropy-stage-{pid}-{seq}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("creating staging dir {}", candidate.display()));
+            }
+        }
+    }
+    bail!(
+        "failed to allocate unique staging directory in {}",
+        parent.display()
+    )
+}
+
+fn allocate_backup_path(parent: &Path) -> anyhow::Result<PathBuf> {
+    static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".entropy-backup-{pid}-{seq}"));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "failed to allocate unique backup path in {}",
+        parent.display()
+    )
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8], executable: bool) -> anyhow::Result<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing parent dir for {}", path.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".entropy-tmp-{pid}-{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(if executable { 0o755 } else { 0o644 });
+        }
+        match opts.open(&tmp) {
+            Ok(f) => {
+                opened = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating temp file {}", tmp.display()));
+            }
+        }
+    }
+    let (tmp, mut f) = opened.ok_or_else(|| {
+        anyhow::anyhow!(
+            "failed to allocate unique temp file in {}",
+            parent.display()
+        )
+    })?;
     {
         use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .with_context(|| format!("creating temp file {}", tmp.display()))?;
         if let Err(err) = f.write_all(bytes).and_then(|_| f.sync_all()) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err).with_context(|| format!("writing {}", path.display()));
         }
     }
+    drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if executable { 0o755 } else { 0o644 };
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("writing {}", path.display()));
@@ -2472,96 +2644,30 @@ fn parse_frontmatter_and_body(
     fallback_name: &str,
     format: ImportedSkillFormat,
 ) -> Option<ParsedSkillDoc> {
+    let parsed = parse_yaml_frontmatter(raw);
     let mut name = slugify(fallback_name);
-    let mut description = String::new();
-    let mut globs = String::new();
-    let mut raw_fm = String::new();
-    let mut body;
-
-    let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw).replace("\r\n", "\n");
-    if let Some(after_open) = normalized.strip_prefix("---\n") {
-        let mut fm_end = None;
-        let mut rest_start = 0usize;
-        let mut offset = 0usize;
-        for line in after_open.split_inclusive('\n') {
-            if line.trim() == "---" {
-                fm_end = Some(offset);
-                rest_start = offset + line.len();
-                break;
-            }
-            offset += line.len();
+    if let Some(raw_name) = parsed.name {
+        let s = slugify(&raw_name);
+        if !s.is_empty() {
+            name = s;
         }
-        if let Some(end) = fm_end {
-            raw_fm = after_open[..end].to_string();
-            let fm_lines: Vec<&str> = raw_fm.lines().collect();
-            let mut i = 0;
-            while i < fm_lines.len() {
-                let line = fm_lines[i];
-                // Ignore indented lines belonging to nested mappings so e.g. `author:\n  name:`
-                // never overwrites the top-level `name` or `description`.
-                if line.starts_with([' ', '\t']) {
-                    i += 1;
-                    continue;
-                }
-                if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim();
-                    let raw_val = v.trim();
-                    // Handle simple YAML block scalars (`description: >` or `description: |`).
-                    let val = if matches!(raw_val, "|" | ">" | "|-" | ">-") {
-                        let mut block_parts = Vec::new();
-                        let mut j = i + 1;
-                        while j < fm_lines.len() {
-                            let next = fm_lines[j];
-                            if next.starts_with(' ') || next.starts_with('\t') {
-                                block_parts.push(next.trim());
-                                j += 1;
-                            } else if next.trim().is_empty() {
-                                j += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        i = j.saturating_sub(1);
-                        block_parts.join(" ")
-                    } else {
-                        unquote_yaml_value(raw_val)
-                    };
-                    match key {
-                        "name" if !val.is_empty() => {
-                            let s = slugify(&val);
-                            if !s.is_empty() {
-                                name = s;
-                            }
-                        }
-                        "description" if !val.is_empty() => description = val,
-                        "globs" if !val.is_empty() => globs = val,
-                        _ => {}
-                    }
-                }
-                i += 1;
-            }
-            body = after_open[rest_start..].trim().to_string();
-        } else {
-            body = normalized.trim().to_string();
-        }
-    } else {
-        body = normalized.trim().to_string();
     }
-
+    let mut body = parsed.body;
     if name.is_empty() || body.is_empty() {
         return None;
     }
 
     // Preserve Cursor `.mdc` glob scope at the top of the normalized body if not already noted.
     if format == ImportedSkillFormat::CursorRuleMdc
+        && let Some(globs) = parsed.globs.as_deref()
         && !globs.is_empty()
-        && !body.contains(&globs)
+        && !body.contains(globs)
     {
         body = format!("> Scope: `{globs}`\n\n{body}");
     }
 
-    let description = fallback_description(&description, &body);
-    let adaptation_hints = detect_adaptation_hints(&raw_fm, &body, format);
+    let description = fallback_description(parsed.description.as_deref().unwrap_or(""), &body);
+    let adaptation_hints = detect_adaptation_hints(&parsed.raw_frontmatter, &body, format);
 
     Some(ParsedSkillDoc {
         slug: name,
@@ -2586,36 +2692,6 @@ fn fallback_description(description: &str, body: &str) -> String {
         .chars()
         .take(120)
         .collect()
-}
-
-fn unquote_yaml_value(v: &str) -> String {
-    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        let inner = &v[1..v.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\'
-                && let Some(next) = chars.next()
-            {
-                match next {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push(' '),
-                    other => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    } else if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
-        v[1..v.len() - 1].replace("''", "'")
-    } else {
-        v.to_string()
-    }
 }
 
 fn collect_support_files(skill_dir: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
@@ -2814,41 +2890,11 @@ fn verify_existing_dest_ancestors(target_dir: &Path, rel: &Path) -> Result<(), &
 }
 
 fn read_bounded_bytes(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > limit {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd as _;
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is owned by `file`.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
-            // SAFETY: clearing `O_NONBLOCK` after confirming `file` is a regular file.
-            unsafe {
-                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-            }
-        }
-    }
-    let mut buf = Vec::new();
-    file.take(limit + 1).read_to_end(&mut buf).ok()?;
-    if (buf.len() as u64) > limit {
-        return None;
-    }
-    Some(buf)
+    crate::fs_util::read_bounded_bytes(path, limit as usize, true).ok()
 }
 
 fn read_bounded_utf8(path: &Path, limit: u64) -> Option<String> {
-    String::from_utf8(read_bounded_bytes(path, limit)?).ok()
+    crate::fs_util::read_bounded_utf8(path, limit as usize, true).ok()
 }
 
 #[cfg(test)]
@@ -3482,5 +3528,110 @@ mod tests {
         assert!(normalize_and_validate_git_url("ssh://-oProxyCommand=id@github.com/owner/repo.git").is_err());
         assert!(normalize_and_validate_git_url("https://user:secret@github.com/owner/repo.git").is_err());
         assert!(normalize_and_validate_git_url("GIT@github.com:owner/repo.git").is_ok());
+    }
+
+    #[test]
+    fn staged_overwrite_removes_stale_siblings_and_preserves_exec_mode() {
+        let dir = unique_test_dir("staged-overwrite");
+        let v1_src = dir.join("v1/deploy");
+        let v2_src = dir.join("v2/deploy");
+        let dest = dir.join("dest/skills");
+        std::fs::create_dir_all(v1_src.join("scripts")).unwrap();
+        std::fs::create_dir_all(v2_src.join("scripts")).unwrap();
+
+        std::fs::write(
+            v1_src.join("SKILL.md"),
+            "---\nname: deploy\ndescription: Deploy v1\n---\nRun v1.\n",
+        )
+        .unwrap();
+        std::fs::write(v1_src.join("scripts/old.sh"), "#!/bin/sh\necho old\n").unwrap();
+        std::fs::write(v1_src.join("stale.txt"), "stale data\n").unwrap();
+
+        std::fs::write(
+            v2_src.join("SKILL.md"),
+            "---\nname: deploy\ndescription: Deploy v2\n---\nRun v2.\n",
+        )
+        .unwrap();
+        let new_script = v2_src.join("scripts/run.sh");
+        let new_notes = v2_src.join("notes.txt");
+        std::fs::write(&new_script, "#!/bin/sh\necho v2\n").unwrap();
+        std::fs::write(&new_notes, "plain text\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&new_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&new_notes, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let r1 = discover_skill_imports(None, None, &SkillImportSource::Path(v1_src));
+        let applied1 = apply_skill_imports(&dest, SkillScope::Global, &r1.skills, false).unwrap();
+        assert_eq!(applied1.added.len(), 1);
+        assert!(dest.join("deploy/stale.txt").is_file());
+        assert!(dest.join("deploy/scripts/old.sh").is_file());
+
+        let r2 = discover_skill_imports(None, None, &SkillImportSource::Path(v2_src));
+        let applied2 = apply_skill_imports(&dest, SkillScope::Global, &r2.skills, true).unwrap();
+        assert_eq!(applied2.updated.len(), 1);
+        assert!(!dest.join("deploy/stale.txt").exists(), "stale sibling must be removed");
+        assert!(
+            !dest.join("deploy/scripts/old.sh").exists(),
+            "stale nested script must be removed"
+        );
+        let dst_script = dest.join("deploy/scripts/run.sh");
+        let dst_notes = dest.join("deploy/notes.txt");
+        assert!(dst_script.is_file());
+        assert!(dst_notes.is_file());
+        let skill_md = std::fs::read_to_string(dest.join("deploy/SKILL.md")).unwrap();
+        assert!(skill_md.contains("Deploy v2"), "{skill_md}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script_mode = std::fs::metadata(&dst_script).unwrap().permissions().mode() & 0o777;
+            let notes_mode = std::fs::metadata(&dst_notes).unwrap().permissions().mode() & 0o777;
+            assert_eq!(script_mode, 0o755, "executable sibling must preserve +x");
+            assert_eq!(notes_mode, 0o644, "non-executable sibling must stay 0o644");
+        }
+
+        // Verify no leftover staging or backup directories remain in `dest`.
+        let leftover: Vec<String> = std::fs::read_dir(&dest)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with(".entropy-"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp dirs: {leftover:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_atomic_handles_long_filenames_with_short_temp_prefix() {
+        let dir = unique_test_dir("long-filename");
+        // 245-byte filename: old `.{name}.tmp.{pid}.{seq}` would exceed 255-byte NAME_MAX.
+        let long_name = format!("{}.txt", "a".repeat(241));
+        assert_eq!(long_name.len(), 245);
+        let target = dir.join(&long_name);
+        write_file_atomic(&target, b"hello long filename", false).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello long filename");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frontmatter_parser_unquotes_escaped_newlines_consistently() {
+        let raw = "---\nname: multi\ndescription: \"First\\nSecond\"\n---\nRun steps.\n";
+        let imported = parse_frontmatter_and_body(raw, "fallback", ImportedSkillFormat::SkillDir)
+            .expect("import parser should parse frontmatter");
+        let direct = crate::skills::parse_skill_md(
+            raw,
+            "fallback",
+            SkillScope::Project,
+            PathBuf::from("/tmp/multi/SKILL.md"),
+        )
+        .expect("skills parser should parse frontmatter");
+        assert_eq!(imported.slug, direct.name);
+        assert_eq!(imported.description, "First Second");
+        assert_eq!(direct.description, "First Second");
     }
 }

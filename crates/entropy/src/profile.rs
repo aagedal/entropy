@@ -236,16 +236,17 @@ pub fn probe_host_memory() -> Option<HostMemorySnapshot> {
     type CachedMem = Option<(Instant, Option<HostMemorySnapshot>)>;
     static CACHE: std::sync::OnceLock<Mutex<CachedMem>> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock()
-        && let Some((ts, snap)) = *guard
-        && ts.elapsed() < MEMORY_CACHE_TTL
     {
-        return snap;
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, snap)) = *guard
+            && ts.elapsed() < MEMORY_CACHE_TTL
+        {
+            return snap;
+        }
     }
     let fresh = probe_host_memory_uncached();
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), fresh));
-    }
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((Instant::now(), fresh));
     fresh
 }
 
@@ -256,18 +257,77 @@ fn probe_host_memory_uncached() -> Option<HostMemorySnapshot> {
 }
 
 #[cfg(target_os = "macos")]
+fn macos_total_memory_bytes() -> Option<u64> {
+    static TOTAL_RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TOTAL_RAM.get_or_init(|| {
+        let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+        let mut memsize: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: `mib` holds two valid `CTL_HW`/`HW_MEMSIZE` selectors, `memsize` is a valid
+        // writable `u64`, and `len` matches its exact byte size.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                (&mut memsize as *mut u64).cast::<libc::c_void>(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && len == std::mem::size_of::<u64>() && memsize > 0).then_some(memsize)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_page_size_bytes() -> Option<u64> {
+    static PAGE_SIZE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and has no pointer arguments.
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        (ps > 0).then_some(ps as u64)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_available_memory_bytes() -> Option<u64> {
+    static HOST_PORT: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    let host = *HOST_PORT.get_or_init(|| {
+        // SAFETY: `mach_host_self()` returns the Mach host name port for the current host; caching
+        // it avoids leaking extra send rights on repeated probes.
+        #[allow(deprecated)]
+        unsafe {
+            libc::mach_host_self()
+        }
+    });
+    let page_size = macos_page_size_bytes()?;
+
+    let mut vm_stats: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count: libc::mach_msg_type_number_t = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: `vm_stats` is properly aligned and sized for `HOST_VM_INFO64_COUNT` integers.
+    let kr = unsafe {
+        libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            (&mut vm_stats as *mut libc::vm_statistics64).cast::<libc::integer_t>(),
+            &mut count,
+        )
+    };
+    if kr != libc::KERN_SUCCESS {
+        return None;
+    }
+    // `free_count + inactive_count + speculative_count` captures free + reclaimable pages without
+    // double-counting `purgeable_count` (which overlaps `inactive_count`).
+    let avail_pages = u64::from(vm_stats.free_count)
+        .saturating_add(u64::from(vm_stats.inactive_count))
+        .saturating_add(u64::from(vm_stats.speculative_count));
+    (avail_pages > 0).then(|| avail_pages.saturating_mul(page_size))
+}
+
+#[cfg(target_os = "macos")]
 fn probe_host_memory_uncached() -> Option<HostMemorySnapshot> {
-    let total_out = std::process::Command::new("/usr/sbin/sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .ok()?;
-    let total_bytes: u64 = String::from_utf8_lossy(&total_out.stdout)
-        .trim()
-        .parse()
-        .ok()?;
-    let vm_out = std::process::Command::new("/usr/bin/vm_stat").output().ok()?;
-    let vm_text = String::from_utf8_lossy(&vm_out.stdout);
-    let available_bytes = parse_macos_vm_stat(&vm_text)?;
+    let total_bytes = macos_total_memory_bytes()?;
+    let available_bytes = macos_available_memory_bytes()?;
     Some(HostMemorySnapshot {
         total_bytes,
         available_bytes: available_bytes.min(total_bytes),
@@ -320,12 +380,12 @@ pub(crate) fn parse_linux_meminfo(raw: &str) -> Option<HostMemorySnapshot> {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[allow(dead_code)]
 pub(crate) fn parse_macos_vm_stat(raw: &str) -> Option<u64> {
     let mut page_size: u64 = 4096;
     let mut free_pages: u64 = 0;
     let mut inactive_pages: u64 = 0;
     let mut speculative_pages: u64 = 0;
-    let mut purgeable_pages: u64 = 0;
 
     for line in raw.lines() {
         if let Some(idx) = line.find("page size of ") {
@@ -347,14 +407,14 @@ pub(crate) fn parse_macos_vm_stat(raw: &str) -> Option<u64> {
             "Pages free" => free_pages = pages,
             "Pages inactive" => inactive_pages = pages,
             "Pages speculative" => speculative_pages = pages,
-            "Pages purgeable" => purgeable_pages = pages,
             _ => {}
         }
     }
+    // Do not add `Pages purgeable` on top of `Pages inactive`: purgeable volatile pages already
+    // overlap inactive/active counts, so summing both double-counts available RAM.
     let avail_pages = free_pages
         .saturating_add(inactive_pages)
-        .saturating_add(speculative_pages)
-        .saturating_add(purgeable_pages);
+        .saturating_add(speculative_pages);
     (avail_pages > 0).then(|| avail_pages.saturating_mul(page_size))
 }
 
@@ -382,7 +442,8 @@ Pages inactive:                           200000.
 Pages speculative:                         50000.
 Pages purgeable:                           25000.
 ";
-        assert_eq!(parse_macos_vm_stat(vm), Some(375_000 * 16384));
+        // `Pages purgeable` overlaps `Pages inactive` and must not be double-counted.
+        assert_eq!(parse_macos_vm_stat(vm), Some(350_000 * 16384));
     }
 
     #[test]
@@ -459,5 +520,43 @@ Pages purgeable:                           25000.
         assert_eq!(cloud_1m.subagent_max_concurrency, 4);
         assert_eq!(cloud_1m.subagent_max_tokens, 524_288);
         assert_eq!(cloud_1m.subagent_duration_secs, 300);
+    }
+
+    #[test]
+    fn parse_macos_vm_stat_does_not_double_count_purgeable() {
+        let vm_no_purge = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               100000.
+Pages inactive:                           200000.
+Pages speculative:                         50000.
+Pages purgeable:                               0.
+";
+        let vm_high_purge = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               100000.
+Pages inactive:                           200000.
+Pages speculative:                         50000.
+Pages purgeable:                          150000.
+";
+        assert_eq!(parse_macos_vm_stat(vm_no_purge), parse_macos_vm_stat(vm_high_purge));
+        assert_eq!(parse_macos_vm_stat(vm_high_purge), Some(350_000 * 16384));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_libc_host_memory_probe_returns_valid_snapshot() {
+        let uncached = probe_host_memory_uncached().expect("macOS libc probe should succeed");
+        assert!(uncached.total_bytes >= 512 * 1024 * 1024, "total: {}", uncached.total_bytes);
+        assert!(uncached.available_bytes > 0, "available must be > 0");
+        assert!(
+            uncached.available_bytes <= uncached.total_bytes,
+            "available {} exceeded total {}",
+            uncached.available_bytes,
+            uncached.total_bytes
+        );
+
+        let cached = probe_host_memory().expect("cached probe should succeed");
+        assert_eq!(cached.total_bytes, uncached.total_bytes);
+        assert!(cached.available_bytes > 0 && cached.available_bytes <= cached.total_bytes);
     }
 }

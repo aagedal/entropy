@@ -60,8 +60,55 @@ pub async fn compact_chat_with_focus(
         plan.read_files,
         plan.modified_files,
     );
-    store.save(chat)?;
+    store.save_async(chat).await?;
     Ok(Some(summary))
+}
+
+/// Computes the actual `max_tokens` budget that [`crate::wire::build_cached_prefix_text_request`]
+/// will send for cached-prefix compaction, including the `+ 1_024` thinking-headroom bump on
+/// Anthropic, OpenAI reasoning, local thinking, and Gemini 2.5+/3 models.
+fn effective_cached_compaction_max_tokens(
+    endpoint: &ModelEndpoint,
+    wire: crate::WireProtocol,
+    max_tokens: u32,
+) -> u32 {
+    use crate::WireProtocol;
+    use crate::models::ReasoningEffort;
+    let bumped = max_tokens.saturating_add(1_024);
+    match wire {
+        WireProtocol::AnthropicMessages => {
+            if endpoint.reasoning_effort != ReasoningEffort::Off {
+                bumped.max(1_536)
+            } else {
+                max_tokens
+            }
+        }
+        WireProtocol::OpenAiCompletions => {
+            if crate::wire::is_openai_reasoning_model(&endpoint.model)
+                || (crate::models::is_local_url(&endpoint.completions_url)
+                    && endpoint.reasoning_effort != ReasoningEffort::Off)
+            {
+                bumped
+            } else {
+                max_tokens
+            }
+        }
+        WireProtocol::OpenAiResponses => {
+            if crate::wire::is_openai_reasoning_model(&endpoint.model) {
+                bumped
+            } else {
+                max_tokens
+            }
+        }
+        WireProtocol::GoogleGenAi => {
+            let lower = endpoint.model.to_ascii_lowercase();
+            if lower.contains("2.5") || lower.contains("gemini-3") {
+                bumped
+            } else {
+                max_tokens
+            }
+        }
+    }
 }
 
 pub(super) async fn run_compaction_summary_with_plan(
@@ -89,9 +136,11 @@ pub(super) async fn run_compaction_summary_with_plan(
         let calibrator =
             context::load_cached_calibrator(&endpoint.completions_url, &endpoint.model);
         let raw_est = context::estimate_request_tokens(&sys_val, &cached_msgs, ctx.tools);
+        let effective_max_tokens =
+            effective_cached_compaction_max_tokens(endpoint, wire, max_tokens);
         let est_tokens = calibrator
             .adjust(raw_est)
-            .saturating_add(u64::from(max_tokens));
+            .saturating_add(u64::from(effective_max_tokens));
         let safe_ceiling = ((endpoint.context_window as f64) * 0.95) as u64;
         if cached_msgs.len() > 1 && est_tokens < safe_ceiling {
             let hint = crate::wire::CacheHint::main(ctx.chat_id);
@@ -178,5 +227,89 @@ pub(super) async fn run_compaction_summary_with_plan(
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("empty compaction summary")))
         .context("compaction summary request failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WireProtocol;
+    use crate::models::ReasoningEffort;
+
+    fn endpoint_for(url: &str, model: &str, effort: ReasoningEffort) -> ModelEndpoint {
+        ModelEndpoint::new(url, "", model, 128_000).with_reasoning_effort(effort)
+    }
+
+    #[test]
+    fn effective_cached_compaction_max_tokens_accounts_for_thinking_headroom() {
+        let anthropic_auto = endpoint_for(
+            "https://api.anthropic.com/v1/messages",
+            "claude-sonnet-4-5",
+            ReasoningEffort::Auto,
+        );
+        assert_eq!(
+            effective_cached_compaction_max_tokens(
+                &anthropic_auto,
+                WireProtocol::AnthropicMessages,
+                1_024
+            ),
+            2_048
+        );
+        assert_eq!(
+            effective_cached_compaction_max_tokens(
+                &anthropic_auto,
+                WireProtocol::AnthropicMessages,
+                256
+            ),
+            1_536
+        );
+
+        let anthropic_off = endpoint_for(
+            "https://api.anthropic.com/v1/messages",
+            "claude-sonnet-4-5",
+            ReasoningEffort::Off,
+        );
+        assert_eq!(
+            effective_cached_compaction_max_tokens(
+                &anthropic_off,
+                WireProtocol::AnthropicMessages,
+                1_024
+            ),
+            1_024
+        );
+
+        let o3 = endpoint_for(
+            "https://api.openai.com/v1/responses",
+            "o3-mini",
+            ReasoningEffort::Auto,
+        );
+        assert_eq!(
+            effective_cached_compaction_max_tokens(&o3, WireProtocol::OpenAiResponses, 1_024),
+            2_048
+        );
+
+        let gpt4o = endpoint_for(
+            "https://api.openai.com/v1/responses",
+            "gpt-4o",
+            ReasoningEffort::Auto,
+        );
+        assert_eq!(
+            effective_cached_compaction_max_tokens(&gpt4o, WireProtocol::OpenAiResponses, 1_024),
+            1_024
+        );
+
+        let gemini25 = endpoint_for(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent",
+            "gemini-2.5-pro",
+            ReasoningEffort::Auto,
+        );
+        assert_eq!(
+            effective_cached_compaction_max_tokens(
+                &gemini25,
+                WireProtocol::GoogleGenAi,
+                1_024
+            ),
+            2_048
+        );
+    }
 }
 

@@ -1,9 +1,11 @@
 //! Multi-line text composer and live `/` + `@file` autosuggest logic.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 use entropy::files;
 use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr as _;
 
 use super::{AppState, SlashSuggestion};
 
@@ -32,11 +34,23 @@ struct ComposerSnapshot {
     pasted_blocks: Vec<(String, String)>,
 }
 
+#[derive(Debug, Default)]
+struct ComposerLayoutCache {
+    valid: bool,
+    text_gen: u64,
+    text_ptr: usize,
+    text_len: usize,
+    cursor: usize,
+    width: usize,
+    rows: Vec<String>,
+    cursor_pos: (usize, usize),
+}
+
 /// Multi-line text composer with cursor, undo/redo stack, large-paste chips & prompt history.
 #[derive(Debug, Default)]
 pub struct Composer {
     pub text: String,
-    /// Byte offset into `text` (always on a UTF-8 char boundary).
+    /// Byte offset into `text` (always on a UTF-8 grapheme boundary).
     pub cursor: usize,
     pub history: Vec<String>,
     pub history_idx: Option<usize>,
@@ -46,9 +60,17 @@ pub struct Composer {
     /// Collapsed large-paste chips (`[Pasted #1 · 42 lines]` -> full text), expanded on submit or `$EDITOR`.
     pasted_blocks: Vec<(String, String)>,
     next_paste_id: usize,
+    text_gen: u64,
+    layout_cache: RefCell<ComposerLayoutCache>,
 }
 
 impl Composer {
+    /// Marks `self.text` as mutated when callers modify `composer.text` directly.
+    #[inline]
+    pub fn bump_text_gen(&mut self) {
+        self.text_gen = self.text_gen.wrapping_add(1);
+    }
+
     pub fn push_undo_snapshot(&mut self) {
         if self
             .undo_stack
@@ -85,6 +107,7 @@ impl Composer {
         self.cursor = prev.cursor.min(self.text.len());
         self.pasted_blocks = prev.pasted_blocks;
         self.history_idx = None;
+        self.bump_text_gen();
         true
     }
 
@@ -105,6 +128,7 @@ impl Composer {
         self.cursor = next.cursor.min(self.text.len());
         self.pasted_blocks = next.pasted_blocks;
         self.history_idx = None;
+        self.bump_text_gen();
         true
     }
 
@@ -120,6 +144,7 @@ impl Composer {
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
         self.history_idx = None;
+        self.bump_text_gen();
     }
 
     pub fn insert_str(&mut self, s: &str) {
@@ -138,6 +163,7 @@ impl Composer {
         self.text.insert_str(self.cursor, &normalized);
         self.cursor += normalized.len();
         self.history_idx = None;
+        self.bump_text_gen();
     }
 
     /// Inserts bracketed-paste text, collapsing large pastes (`>= 6` lines or `>= 500` chars) into
@@ -166,6 +192,7 @@ impl Composer {
             self.text.insert_str(self.cursor, &chip);
             self.cursor += chip.len();
             self.history_idx = None;
+            self.bump_text_gen();
         } else {
             self.insert_str(&normalized);
         }
@@ -247,6 +274,7 @@ impl Composer {
             self.text.drain(start..end);
             self.cursor = start;
             self.history_idx = None;
+            self.bump_text_gen();
             return;
         }
         if self
@@ -260,6 +288,7 @@ impl Composer {
         self.text.drain(prev..self.cursor);
         self.cursor = prev;
         self.history_idx = None;
+        self.bump_text_gen();
     }
 
     pub fn delete(&mut self) {
@@ -271,6 +300,7 @@ impl Composer {
             self.text.drain(start..end);
             self.cursor = start;
             self.history_idx = None;
+            self.bump_text_gen();
             return;
         }
         if self
@@ -283,6 +313,7 @@ impl Composer {
         let next = next_char_boundary(&self.text, self.cursor);
         self.text.drain(self.cursor..next);
         self.history_idx = None;
+        self.bump_text_gen();
     }
 
     pub fn move_left(&mut self) {
@@ -394,6 +425,7 @@ impl Composer {
         };
         self.text.drain(self.cursor..end);
         self.history_idx = None;
+        self.bump_text_gen();
     }
 
     /// Kills from the start of the current line (or preceding newline if at column 0) to the cursor (`Ctrl+U`).
@@ -411,6 +443,7 @@ impl Composer {
         self.text.drain(start..self.cursor);
         self.cursor = start;
         self.history_idx = None;
+        self.bump_text_gen();
     }
 
     pub fn delete_word_back(&mut self) {
@@ -436,6 +469,7 @@ impl Composer {
         self.text.drain(idx..self.cursor);
         self.cursor = idx;
         self.history_idx = None;
+        self.bump_text_gen();
     }
 
     pub fn delete_word_forward(&mut self) {
@@ -460,6 +494,7 @@ impl Composer {
         }
         self.text.drain(self.cursor..idx);
         self.history_idx = None;
+        self.bump_text_gen();
     }
 
     pub fn clear(&mut self) {
@@ -470,6 +505,7 @@ impl Composer {
         self.cursor = 0;
         self.history_idx = None;
         self.pasted_blocks.clear();
+        self.bump_text_gen();
     }
 
     /// Loads persisted single/multiline prompt history from `~/.config/entropy/history.txt`.
@@ -593,6 +629,7 @@ impl Composer {
         self.history_idx = Some(next_idx);
         self.text = self.history[next_idx].clone();
         self.cursor = self.text.len();
+        self.bump_text_gen();
     }
 
     pub fn history_next(&mut self) {
@@ -607,6 +644,7 @@ impl Composer {
             self.text = std::mem::take(&mut self.draft_before_history);
         }
         self.cursor = self.text.len();
+        self.bump_text_gen();
     }
 
     pub fn is_multiline(&self) -> bool {
@@ -623,39 +661,84 @@ impl Composer {
         (line, col)
     }
 
-    /// Computes visually wrapped rows and the `(row, col)` cursor position for a composer box of `width` columns.
-    pub fn wrapped_layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
+    /// Populates `self.layout_cache` for `(text_gen, cursor, width)` using grapheme-aware wrapping.
+    fn ensure_wrapped_layout_cached(&self, width: usize) {
         let max_w = width.max(1);
+        let text_ptr = self.text.as_ptr() as usize;
+        let text_len = self.text.len();
+        {
+            let cache = self.layout_cache.borrow();
+            if cache.valid
+                && cache.text_gen == self.text_gen
+                && cache.text_ptr == text_ptr
+                && cache.text_len == text_len
+                && cache.cursor == self.cursor
+                && cache.width == max_w
+            {
+                return;
+            }
+        }
+
         let mut rows: Vec<String> = Vec::new();
         let mut cur_row = String::new();
         let mut cur_w = 0usize;
         let mut cursor_pos: Option<(usize, usize)> = None;
 
-        for (byte_idx, ch) in self.text.char_indices() {
-            if byte_idx == self.cursor {
+        for (byte_idx, g) in self.text.grapheme_indices(true) {
+            let end_idx = byte_idx + g.len();
+            let cursor_here = self.cursor >= byte_idx && self.cursor < end_idx;
+            if cursor_here {
                 cursor_pos = Some((rows.len(), cur_w));
             }
-            if ch == '\n' {
+            if g == "\n" || g == "\r\n" {
                 rows.push(std::mem::take(&mut cur_row));
                 cur_w = 0;
                 continue;
             }
-            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if cur_w + cw > max_w && !cur_row.is_empty() {
+            let gw = g.width();
+            if cur_w + gw > max_w && !cur_row.is_empty() {
                 rows.push(std::mem::take(&mut cur_row));
                 cur_w = 0;
-                if byte_idx == self.cursor {
+                if cursor_here {
                     cursor_pos = Some((rows.len(), 0));
                 }
             }
-            cur_row.push(ch);
-            cur_w += cw;
+            cur_row.push_str(g);
+            cur_w += gw;
         }
         if cursor_pos.is_none() {
             cursor_pos = Some((rows.len(), cur_w));
         }
         rows.push(cur_row);
-        (rows, cursor_pos.unwrap_or((0, 0)))
+
+        let mut cache = self.layout_cache.borrow_mut();
+        cache.valid = true;
+        cache.text_gen = self.text_gen;
+        cache.text_ptr = text_ptr;
+        cache.text_len = text_len;
+        cache.cursor = self.cursor;
+        cache.width = max_w;
+        cache.rows = rows;
+        cache.cursor_pos = cursor_pos.unwrap_or((0, 0));
+    }
+
+    /// Borrows the cached grapheme-wrapped rows and `(row, col)` cursor without cloning.
+    pub fn with_wrapped_layout<R>(
+        &self,
+        width: usize,
+        f: impl FnOnce(&[String], (usize, usize)) -> R,
+    ) -> R {
+        self.ensure_wrapped_layout_cached(width);
+        let cache = self.layout_cache.borrow();
+        f(&cache.rows, cache.cursor_pos)
+    }
+
+    /// Computes visually wrapped rows and the `(row, col)` cursor position for a composer box of `width` columns.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn wrapped_layout(&self, width: usize) -> (Vec<String>, (usize, usize)) {
+        self.ensure_wrapped_layout_cached(width);
+        let cache = self.layout_cache.borrow();
+        (cache.rows.clone(), cache.cursor_pos)
     }
 
     /// Computes `(start_byte, end_byte, soft_wrapped_next)` for each visual row at `width` columns,
@@ -668,23 +751,25 @@ impl Composer {
         let mut has_chars = false;
         let mut cursor_pos: Option<(usize, usize)> = None;
 
-        for (byte_idx, ch) in self.text.char_indices() {
-            if byte_idx == self.cursor {
+        for (byte_idx, g) in self.text.grapheme_indices(true) {
+            let end_idx = byte_idx + g.len();
+            let cursor_here = self.cursor >= byte_idx && self.cursor < end_idx;
+            if cursor_here {
                 cursor_pos = Some((rows.len(), cur_w));
             }
-            if ch == '\n' {
+            if g == "\n" || g == "\r\n" {
                 rows.push(WrappedRowRange {
                     start: row_start,
                     end: byte_idx,
                     soft_wrapped: false,
                 });
-                row_start = byte_idx + 1;
+                row_start = end_idx;
                 cur_w = 0;
                 has_chars = false;
                 continue;
             }
-            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if cur_w + cw > max_w && has_chars {
+            let gw = g.width();
+            if cur_w + gw > max_w && has_chars {
                 rows.push(WrappedRowRange {
                     start: row_start,
                     end: byte_idx,
@@ -692,11 +777,11 @@ impl Composer {
                 });
                 row_start = byte_idx;
                 cur_w = 0;
-                if byte_idx == self.cursor {
+                if cursor_here {
                     cursor_pos = Some((rows.len(), 0));
                 }
             }
-            cur_w += cw;
+            cur_w += gw;
             has_chars = true;
         }
         if cursor_pos.is_none() {
@@ -758,12 +843,12 @@ struct WrappedRowRange {
 
 fn byte_offset_for_col(line: &str, target_col: usize) -> usize {
     let mut col = 0usize;
-    for (idx, ch) in line.char_indices() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if col + cw > target_col {
+    for (idx, g) in line.grapheme_indices(true) {
+        let gw = g.width();
+        if col + gw > target_col {
             return idx;
         }
-        col += cw;
+        col += gw;
     }
     line.len()
 }
@@ -1008,20 +1093,119 @@ impl AppState {
         self.composer.push_undo_snapshot();
         self.composer.text.replace_range(start..end, &replacement);
         self.composer.cursor = start + replacement.len();
+        self.composer.bump_text_gen();
         self.at_selected = 0;
         self.at_dismissed = false;
         true
     }
 
-    /// Returns matching slash-command / argument / skill suggestions for the current composer text.
+    /// Returns cached indices into `self.composer.history` (newest first) matching `query` for
+    /// `Overlay::HistorySearch`, avoiding re-allocating and lowercasing on every 80ms frame.
+    pub fn cached_history_search_indices(&self, query: &str) -> Vec<usize> {
+        let hist_len = self.composer.history.len();
+        let hist_last = self.composer.history.last().map(String::as_str).unwrap_or("");
+        {
+            let cache = self.history_search_cache.borrow();
+            if cache.valid
+                && cache.history_len == hist_len
+                && cache.history_last == hist_last
+                && cache.query == query
+            {
+                return cache.match_indices.clone();
+            }
+        }
+        let needles: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        let match_indices: Vec<usize> = self
+            .composer
+            .history
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(idx, entry)| {
+                if needles.is_empty() {
+                    return Some(idx);
+                }
+                let lower = entry.to_ascii_lowercase();
+                needles.iter().all(|n| lower.contains(n.as_str())).then_some(idx)
+            })
+            .collect();
+        let mut cache = self.history_search_cache.borrow_mut();
+        cache.valid = true;
+        cache.history_len = hist_len;
+        cache.history_last.clear();
+        cache.history_last.push_str(hist_last);
+        cache.query.clear();
+        cache.query.push_str(query);
+        cache.match_indices = match_indices.clone();
+        match_indices
+    }
+
+    /// Returns matching slash-command / argument / skill suggestions for the current composer text
+    /// (cached across frames so 80ms ticks don't re-scan commands or query env vars).
     pub fn slash_suggestions(&self) -> Vec<SlashSuggestion> {
         if self.slash_dismissed
             || self.overlay.is_some()
             || self.pending_approval.is_some()
             || self.composer.is_multiline()
+            || !self.composer.text.starts_with('/')
         {
             return Vec::new();
         }
+        let skills_len = self.skills.len();
+        let skills_first = self.skills.first().map(|s| s.name.as_str()).unwrap_or("");
+        let models_len = self.connection.available_models.len();
+        let models_first = self
+            .connection
+            .available_models
+            .first()
+            .map(|m| m.id.as_str())
+            .unwrap_or("");
+        let theme_gen = crate::ui::theme_generation();
+        let profiles_len = self.config.profiles.len();
+        {
+            let cache = self.slash_suggest_cache.borrow();
+            if cache.valid
+                && cache.composer_text == self.composer.text
+                && cache.skills_len == skills_len
+                && cache.skills_first_name == skills_first
+                && cache.models_len == models_len
+                && cache.models_first_id == models_first
+                && cache.active_model == self.connection.model
+                && cache.active_source == self.connection.source_label
+                && cache.reasoning_effort == Some(self.connection.reasoning_effort)
+                && cache.theme_gen == theme_gen
+                && cache.profiles_len == profiles_len
+            {
+                return cache.items.clone();
+            }
+        }
+
+        let items = self.compute_slash_suggestions();
+        let mut cache = self.slash_suggest_cache.borrow_mut();
+        cache.valid = true;
+        cache.composer_text.clear();
+        cache.composer_text.push_str(&self.composer.text);
+        cache.skills_len = skills_len;
+        cache.skills_first_name.clear();
+        cache.skills_first_name.push_str(skills_first);
+        cache.models_len = models_len;
+        cache.models_first_id.clear();
+        cache.models_first_id.push_str(models_first);
+        cache.active_model.clear();
+        cache.active_model.push_str(&self.connection.model);
+        cache.active_source.clear();
+        cache.active_source.push_str(&self.connection.source_label);
+        cache.reasoning_effort = Some(self.connection.reasoning_effort);
+        cache.theme_gen = theme_gen;
+        cache.profiles_len = profiles_len;
+        cache.items = items.clone();
+        items
+    }
+
+    fn compute_slash_suggestions(&self) -> Vec<SlashSuggestion> {
         let Some(after_slash) = self.composer.text.strip_prefix('/') else {
             return Vec::new();
         };
@@ -1359,6 +1543,7 @@ impl AppState {
         self.composer.text = chosen.insert.clone();
         self.composer.cursor = self.composer.text.len();
         self.composer.history_idx = None;
+        self.composer.bump_text_gen();
         self.slash_selected = 0;
         self.slash_dismissed = false;
         Some(chosen)

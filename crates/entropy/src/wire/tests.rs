@@ -334,6 +334,7 @@ async fn retries_transient_503_and_enforces_stream_idle_timeout() {
         max_retries: 2,
         base_backoff: Duration::from_millis(10),
         idle_timeout: Duration::from_secs(5),
+        ..StreamOptions::default()
     };
     let mut retries = Vec::new();
     let mut on_retry = |attempt: usize, _max: usize, _delay: Duration, reason: &str| {
@@ -386,6 +387,7 @@ async fn retries_transient_503_and_enforces_stream_idle_timeout() {
             max_retries: 0,
             base_backoff: Duration::from_millis(10),
             idle_timeout: Duration::from_millis(80),
+            ..StreamOptions::default()
         },
         None,
         None,
@@ -1074,6 +1076,7 @@ async fn surfaces_http_200_non_sse_json_error_ending_with_double_newline() {
             max_retries: 0,
             base_backoff: Duration::from_millis(10),
             idle_timeout: Duration::from_secs(5),
+            ..StreamOptions::default()
         },
         None,
         None,
@@ -1294,6 +1297,7 @@ async fn stream_chat_aborts_degenerate_loop_early_and_drops_partial_tool_calls()
             max_retries: 0,
             base_backoff: Duration::from_millis(10),
             idle_timeout: Duration::from_secs(5),
+            ..StreamOptions::default()
         },
         None,
         None,
@@ -2266,6 +2270,7 @@ async fn send_request_with_retry_enforces_idle_timeout_before_headers() {
         max_retries: 0,
         base_backoff: Duration::from_millis(10),
         idle_timeout: Duration::from_millis(80),
+        ..StreamOptions::default()
     };
     let err = send_request_with_retry(
         &client,
@@ -2407,6 +2412,7 @@ async fn retries_mid_stream_disconnect_and_resets_deltas() {
         max_retries: 2,
         base_backoff: Duration::from_millis(10),
         idle_timeout: Duration::from_secs(5),
+        ..StreamOptions::default()
     };
     let mut deltas = Vec::new();
     let mut retries = Vec::new();
@@ -2485,6 +2491,7 @@ async fn retries_transient_http_200_json_and_sse_errors_but_not_auth_errors() {
         max_retries: 2,
         base_backoff: Duration::from_millis(10),
         idle_timeout: Duration::from_secs(5),
+        ..StreamOptions::default()
     };
     let reply = stream_chat_with_options(
         &http_client(),
@@ -4139,4 +4146,405 @@ async fn strip_think_blocks_preserves_prose_gemini_url_trims_slash_and_complete_
         );
         let _ = srv.await;
     }
+}
+
+#[test]
+fn emit_delta_if_changed_skips_unchanged_content_and_reasoning() {
+    let mut emitted: Vec<(String, String)> = Vec::new();
+    let mut cb = |c: &str, r: &str| emitted.push((c.to_string(), r.to_string()));
+    let mut opt: Option<DeltaCallback<'_>> = Some(&mut cb);
+    let mut last_c = 0usize;
+    let mut last_r = 0usize;
+
+    // Unchanged empty buffers do not emit.
+    assert!(!emit_delta_if_changed(&mut opt, "", "", &mut last_c, &mut last_r));
+
+    // First reasoning chunk emits once; repeated ticks with same buffers (e.g. tool-call args streaming) skip.
+    assert!(emit_delta_if_changed(&mut opt, "", "plan", &mut last_c, &mut last_r));
+    assert!(!emit_delta_if_changed(&mut opt, "", "plan", &mut last_c, &mut last_r));
+    assert!(!emit_delta_if_changed(&mut opt, "", "plan", &mut last_c, &mut last_r));
+
+    // Content change emits once; unchanged skips again.
+    assert!(emit_delta_if_changed(&mut opt, "hello", "plan", &mut last_c, &mut last_r));
+    assert!(!emit_delta_if_changed(&mut opt, "hello", "plan", &mut last_c, &mut last_r));
+
+    // Truncation (shorter length) also triggers an update.
+    assert!(emit_delta_if_changed(&mut opt, "hi", "plan", &mut last_c, &mut last_r));
+    assert_eq!(last_c, 2);
+    assert_eq!(last_r, 4);
+    assert_eq!(
+        emitted,
+        vec![
+            ("".to_string(), "plan".to_string()),
+            ("hello".to_string(), "plan".to_string()),
+            ("hi".to_string(), "plan".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn max_tokens_clamping_supports_multiple_halving_steps() {
+    let mut body = json!({
+        "model": "claude-3-haiku",
+        "max_tokens": 16_384,
+        "messages": [{ "role": "user", "content": "hi" }]
+    });
+    let err_msg = "max_tokens is too large for this model";
+    assert!(is_max_tokens_window_error(err_msg));
+
+    // Step 1: 16384 -> 8192
+    assert!(clamp_reply_limit_in_body(WireProtocol::AnthropicMessages, &mut body, err_msg));
+    assert_eq!(body["max_tokens"], 8_192);
+    // Step 2: 8192 -> 4096
+    assert!(clamp_reply_limit_in_body(WireProtocol::AnthropicMessages, &mut body, err_msg));
+    assert_eq!(body["max_tokens"], 4_096);
+    // Step 3: 4096 -> 2048
+    assert!(clamp_reply_limit_in_body(WireProtocol::AnthropicMessages, &mut body, err_msg));
+    assert_eq!(body["max_tokens"], 2_048);
+    // Step 4: 2048 -> 1024
+    assert!(clamp_reply_limit_in_body(WireProtocol::AnthropicMessages, &mut body, err_msg));
+    assert_eq!(body["max_tokens"], 1_024);
+    // Floor reached: cannot clamp further.
+    assert!(!clamp_reply_limit_in_body(WireProtocol::AnthropicMessages, &mut body, err_msg));
+    assert_eq!(body["max_tokens"], 1_024);
+}
+
+#[test]
+fn likely_slot_or_field_error_rejects_unrelated_invalid_errors() {
+    for msg in [
+        "invalid slot id",
+        "bad parameter: id_slot",
+        "unknown field `cache_prompt`",
+        "extra_forbidden: extra inputs are not permitted",
+        "unrecognized request argument",
+        "unexpected keyword argument 'cache_prompt'",
+        "additional properties are not allowed",
+        "extra inputs are not permitted: id_slot",
+    ] {
+        assert!(
+            is_likely_slot_or_field_error(msg),
+            "expected slot/field error match for: {msg}"
+        );
+    }
+
+    for msg in [
+        "invalid model",
+        "invalid json in request body",
+        "invalid api key",
+        "invalid_request_error: temperature must be between 0 and 2",
+        "invalid role sequence",
+    ] {
+        assert!(
+            !is_likely_slot_or_field_error(msg),
+            "must NOT match unrelated error as slot/field error: {msg}"
+        );
+    }
+}
+
+#[test]
+fn capability_caches_enforce_ttl_cap_and_clear_endpoint_helper() {
+    // 1. Generic TTL and bounded cap behavior.
+    let mut map: HashMap<String, (usize, Instant)> = HashMap::new();
+    let t0 = Instant::now();
+    let ttl = Duration::from_secs(600);
+    insert_cached_ttl(&mut map, "a".into(), 1, t0, 2, ttl);
+    insert_cached_ttl(&mut map, "b".into(), 2, t0 + Duration::from_secs(1), 2, ttl);
+    assert_eq!(get_cached_ttl(&mut map, "a", t0 + Duration::from_secs(599), ttl), Some(1));
+    // Inserting a 3rd entry evicts oldest ("a") to stay within max_entries = 2.
+    insert_cached_ttl(&mut map, "c".into(), 3, t0 + Duration::from_secs(2), 2, ttl);
+    assert_eq!(map.len(), 2);
+    assert_eq!(get_cached_ttl(&mut map, "a", t0 + Duration::from_secs(2), ttl), None);
+    assert_eq!(get_cached_ttl(&mut map, "b", t0 + Duration::from_secs(2), ttl), Some(2));
+    assert_eq!(get_cached_ttl(&mut map, "c", t0 + Duration::from_secs(2), ttl), Some(3));
+    // Expired entries return None and are pruned on lookup.
+    assert_eq!(get_cached_ttl(&mut map, "b", t0 + Duration::from_secs(601), ttl), None);
+    assert_eq!(map.len(), 1);
+
+    // 2. `clear_endpoint_capability_caches` clears all 3 tables for a local origin without
+    //    touching other endpoints.
+    let url_a = "http://127.0.0.1:49321/v1/chat/completions";
+    let origin_a = "http://127.0.0.1:49321";
+    let url_b = "http://127.0.0.1:49322/v1/chat/completions";
+    set_local_cache_support(url_a, LocalCacheSupport::None);
+    set_local_cache_support(url_b, LocalCacheSupport::PromptOnly);
+    record_local_total_slots(url_a, 1);
+    record_local_total_slots(url_b, 4);
+    mark_endpoint_text_only(url_a, "qwen3");
+    mark_endpoint_text_only(url_b, "qwen3");
+
+    assert_eq!(local_cache_support(url_a), LocalCacheSupport::None);
+    assert_eq!(cached_local_total_slots(url_a), Some(1));
+    assert!(is_endpoint_text_only(url_a, "qwen3"));
+
+    clear_endpoint_capability_caches(origin_a);
+
+    assert_eq!(local_cache_support(url_a), LocalCacheSupport::Full);
+    assert_eq!(cached_local_total_slots(url_a), None);
+    assert!(!is_endpoint_text_only(url_a, "qwen3"));
+    // Unrelated local port remains intact.
+    assert_eq!(local_cache_support(url_b), LocalCacheSupport::PromptOnly);
+    assert_eq!(cached_local_total_slots(url_b), Some(4));
+    assert!(is_endpoint_text_only(url_b, "qwen3"));
+    clear_endpoint_capability_caches(url_b);
+}
+
+#[test]
+fn unified_retry_budget_enforces_total_cap() {
+    let mut remaining = 3usize;
+    // Simulates mixed HTTP send retries and outer stream retries sharing one budget.
+    assert_eq!(consume_retry_budget(&mut remaining, 3), Some(1));
+    assert_eq!(remaining, 2);
+    assert_eq!(consume_retry_budget(&mut remaining, 3), Some(2));
+    assert_eq!(remaining, 1);
+    assert_eq!(consume_retry_budget(&mut remaining, 3), Some(3));
+    assert_eq!(remaining, 0);
+    assert_eq!(consume_retry_budget(&mut remaining, 3), None);
+    assert_eq!(remaining, 0);
+
+    let mut zero = 0usize;
+    assert_eq!(consume_retry_budget(&mut zero, 0), None);
+}
+
+#[test]
+fn precomputed_prompt_tokens_overrides_reestimation() {
+    let ep = ModelEndpoint::new(
+        "https://api.anthropic.com/v1/messages",
+        "sk-ant",
+        "claude-sonnet-4-5",
+        32_000,
+    );
+    let default_opts = StreamOptions::for_endpoint(&ep);
+    assert_eq!(default_opts.precomputed_prompt_tokens, None);
+    let precomputed_opts = default_opts.with_precomputed_prompt_tokens(12_000);
+    assert_eq!(precomputed_opts.precomputed_prompt_tokens, Some(12_000));
+
+    let msgs = vec![json!({ "role": "user", "content": "hi" })];
+    // Precomputed value takes precedence over re-estimating tiny `msgs`.
+    assert_eq!(
+        compute_remaining_window(&ep, "sys", &msgs, &[], Some(12_000)),
+        Some(20_000)
+    );
+    // Saturates at 0 if precomputed estimate exceeds context window.
+    assert_eq!(
+        compute_remaining_window(&ep, "sys", &msgs, &[], Some(50_000)),
+        Some(0)
+    );
+    // Falls back to live estimation when `None`.
+    let live = compute_remaining_window(&ep, "sys", &msgs, &[], None).unwrap();
+    assert!(live > 30_000 && live < 32_000, "unexpected live estimate: {live}");
+
+    // Zero context window returns None even when precomputed_prompt_tokens is set.
+    let zero_ep = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "m", 0);
+    assert_eq!(
+        compute_remaining_window(&zero_ep, "sys", &msgs, &[], Some(100)),
+        None
+    );
+}
+
+#[test]
+fn extract_sse_json_values_handles_single_empty_and_multiline_events() {
+    // Fast path: single `data:` line.
+    let single = extract_sse_json_values(b"data: {\"ok\":1}\r\n");
+    assert_eq!(single, vec![json!({"ok": 1})]);
+
+    // Empty / comment / `[DONE]` only.
+    assert!(extract_sse_json_values(b": keepalive\n").is_empty());
+    assert!(extract_sse_json_values(b"data: [DONE]\n").is_empty());
+
+    // Multi-line JSON split across two `data:` lines.
+    let split = extract_sse_json_values(b"data: {\"a\":\ndata: 2}\n");
+    assert_eq!(split, vec![json!({"a": 2})]);
+
+    // Multiple independent JSON objects packed on consecutive `data:` lines (with bare `\r`).
+    let packed = extract_sse_json_values(b"data: {\"x\":1}\rdata: {\"y\":2}");
+    assert_eq!(packed, vec![json!({"x": 1}), json!({"y": 2})]);
+}
+
+#[tokio::test]
+async fn write_wire_diagnostic_dump_async_offloads_to_blocking_pool() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-wire-dump-async-{}",
+        next_synthetic_call_id("test")
+    ));
+    let dumped = write_wire_diagnostic_dump_async(
+        dir.clone(),
+        "http-400".to_string(),
+        WireProtocol::OpenAiCompletions,
+        "test-model".to_string(),
+        "https://user:secret@api.example.com/v1/chat/completions?api_key=leak".to_string(),
+        Some(400),
+        Some("bad request".to_string()),
+        None,
+        None,
+        json!({ "model": "test-model", "messages": [] }),
+    )
+    .await
+    .expect("async dump should write diagnostic file");
+    let raw = std::fs::read_to_string(&dumped).unwrap();
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(parsed["status"], 400);
+    assert_eq!(parsed["url"], "https://api.example.com/v1/chat/completions");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn responses_sse_appends_second_message_item_from_done_events_without_duplicating_first() {
+    let mut reply = StreamReply::default();
+    let mut calls = Vec::new();
+    let mut state = ResponsesStreamState::default();
+
+    let events = [
+        // Item 0 streams via delta, then also emits output_text.done and output_item.done.
+        r#"data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"First."}"#,
+        r#"data: {"type":"response.output_text.done","output_index":0,"content_index":0,"text":"First."}"#,
+        r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","content":[{"type":"output_text","text":"First."}]}}"#,
+        // Item 1 skips delta and emits only output_text.done + output_item.done.
+        r#"data: {"type":"response.output_text.done","output_index":1,"content_index":0,"text":" Second."}"#,
+        r#"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"type":"output_text","text":" Second."}]}}"#,
+        // Item 2 skips both delta and output_text.done, emitting only output_item.done with two content parts.
+        r#"data: {"type":"response.output_item.done","output_index":2,"item":{"type":"message","content":[{"type":"output_text","text":" Third."},{"type":"output_text","text":" Fourth."}]}}"#,
+        // Item 3 mixes refusal delta on part 0 and refusal-only item.done on part 1.
+        r#"data: {"type":"response.refusal.delta","output_index":3,"content_index":0,"delta":"Refusal A"}"#,
+        r#"data: {"type":"response.output_item.done","output_index":3,"item":{"type":"message","content":[{"type":"refusal","refusal":"Refusal A"},{"type":"refusal","refusal":"Refusal B"}]}}"#,
+    ];
+    for ev in events {
+        consume_responses_sse(ev.as_bytes(), &mut reply, &mut calls, &mut state).unwrap();
+    }
+    assert_eq!(reply.content, "First. Second. Third. Fourth.");
+    assert_eq!(reply.refusal, "Refusal A\nRefusal B");
+    assert_eq!(reply.stop_reason, Some(StopReason::Other("refusal".into())));
+}
+
+#[test]
+fn schema_recursion_depth_caps_prevent_overflow_in_gemini_and_repair() {
+    // Build a 60-level deeply nested object schema + value, plus cyclic `$ref` and deep `anyOf`.
+    let mut deep_schema = json!({ "type": "integer" });
+    let mut deep_value = json!("42");
+    for _ in 0..60 {
+        deep_schema = json!({
+            "type": "object",
+            "properties": {
+                "nested": deep_schema
+            }
+        });
+        deep_value = json!({ "nested": deep_value });
+    }
+
+    let mut deep_anyof = json!({ "type": "boolean" });
+    for _ in 0..60 {
+        deep_anyof = json!({ "anyOf": [deep_anyof] });
+    }
+
+    let cyclic_gemini_tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "deep_tool",
+                "description": "Deep nested schema",
+                "parameters": deep_schema,
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "cyclic_tool",
+                "description": "Cyclic $ref schema",
+                "parameters": {
+                    "type": "object",
+                    "$defs": {
+                        "Node": {
+                            "type": "object",
+                            "properties": {
+                                "child": { "$ref": "#/$defs/Node" }
+                            }
+                        }
+                    },
+                    "properties": {
+                        "root": { "$ref": "#/$defs/Node" }
+                    }
+                }
+            }
+        }),
+    ];
+
+    // Must complete cleanly without stack overflow in `sanitize_gemini_schema` or `has_empty_object_schema`.
+    let gemini_req = build_gemini_request(
+        "sys",
+        &[json!({ "role": "user", "content": "hi" })],
+        &cyclic_gemini_tools,
+        None,
+        None,
+    );
+    assert_eq!(
+        gemini_req["tools"][0]["functionDeclarations"].as_array().unwrap().len(),
+        2
+    );
+
+    // `repair_tool_arguments_with_schema` must handle deep schemas and deep `anyOf` cleanly.
+    let raw_args = deep_value.to_string();
+    let repaired = repair_tool_arguments_with_schema(&raw_args, Some(&deep_schema));
+    assert!(serde_json::from_str::<Value>(&repaired).is_ok());
+
+    let deep_anyof_schema = json!({
+        "type": "object",
+        "properties": { "flag": deep_anyof }
+    });
+    let repaired_anyof =
+        repair_tool_arguments_with_schema(r#"{"flag":"true"}"#, Some(&deep_anyof_schema));
+    let parsed_anyof: Value = serde_json::from_str(&repaired_anyof).unwrap();
+    // Beyond MAX_SCHEMA_DEPTH (24), `schema_accepts_type` stops safely instead of overflowing.
+    assert_eq!(parsed_anyof["flag"], "true");
+}
+
+#[test]
+fn strip_trailing_commas_byte_fast_path_preserves_utf8_and_escapes() {
+    let raw = "{\n  \"greeting\": \"café, } 日本語, ]\",\n  \"escaped\": \"a\\\",}\",\n  \"slash\": \"a\\\\\",\n  \"items\": [1, 2, \t\n ],\n}";
+    let repaired = repair_tool_arguments(raw);
+    let parsed: Value = serde_json::from_str(&repaired).unwrap();
+    assert_eq!(parsed["greeting"], "café, } 日本語, ]");
+    assert_eq!(parsed["escaped"], "a\",}");
+    assert_eq!(parsed["slash"], "a\\");
+    assert_eq!(parsed["items"], json!([1, 2]));
+}
+
+#[test]
+fn find_inline_code_span_ranges_is_pub_crate_and_matches_single_and_multi_backticks() {
+    let text = "Use `read` or ``<tool_call>{}</tool_call>`` outside fences.";
+    let ranges = find_inline_code_span_ranges(text, &[]);
+    assert_eq!(ranges.len(), 2);
+    assert_eq!(&text[ranges[0].0..ranges[0].1], "`read`");
+    assert_eq!(
+        &text[ranges[1].0..ranges[1].1],
+        "``<tool_call>{}</tool_call>``"
+    );
+}
+
+#[test]
+fn repetition_detector_handles_shifted_utf8_tail_and_window_eviction() {
+    // 1. Sliding window with trailing unique glitch (masks shift=0, caught by shift=30 or shift=60) + multi-byte UTF-8.
+    let mut det = RepetitionDetector::new(RepetitionChannel::Content);
+    let phrase = "Проверка цикла повторения — café résumé 日本語テスト alpha beta gamma! ";
+    let mut text = phrase.repeat(12);
+    text.push_str("trailing-unique-glitch-12345");
+    let hit = det.check(&text).expect("shifted probe should catch UTF-8 loop");
+    assert_eq!(hit.kind, RepetitionKind::SlidingWindow);
+    assert!(text.is_char_boundary(hit.truncate_at_byte));
+
+    // 2. Line-level detector with window eviction (> 36 unique lines) followed by repeated A/B cycle.
+    let mut line_det = RepetitionDetector::new(RepetitionChannel::Content);
+    let mut lines = String::new();
+    for i in 0..40 {
+        lines.push_str(&format!(
+            "Distinct unique progress line number {i:03} with enough content\n"
+        ));
+    }
+    assert!(line_det.check(&lines).is_none());
+    for _ in 0..10 {
+        lines.push_str("Cycle alpha repeated status message with sufficient length\n");
+        lines.push_str("Cycle beta repeated status message with sufficient length\n");
+    }
+    let hit = line_det
+        .check(&lines)
+        .expect("A/B cycle after eviction should trigger");
+    assert_eq!(hit.kind, RepetitionKind::RepeatedLines);
 }

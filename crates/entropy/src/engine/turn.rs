@@ -1,6 +1,7 @@
 //! Streaming turn execution loop, concurrent read-only tool batches, approvals, hooks, and pruning/compaction.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
@@ -29,6 +30,12 @@ use super::{
 
 fn parse_tool_args_repaired(raw_args: &str) -> Option<Value> {
     crate::wire::parse_tool_args_object(raw_args)
+}
+
+/// Awaits `stopped` becoming `true` and immediately drops the non-`Send` `watch::Ref` guard
+/// before returning so `tokio::select!` arms can `.await` while keeping `run_turn` `Send`.
+async fn wait_stopped(stopped: &mut watch::Receiver<bool>) {
+    let _ = stopped.wait_for(|s| *s).await;
 }
 
 /// Computes an optional single-step reasoning-effort override for recovery turns (after a
@@ -326,13 +333,169 @@ impl Drop for PendingBackgroundCompaction {
     }
 }
 
+/// Process-scoped cache of `(project, chat_id)` pairs whose orphaned sub-agents have already been
+/// reconciled on their first turn after process start/resume, avoiding repeated full-directory
+/// scans on every subsequent turn.
+static RECONCILED_SUBAGENT_CHATS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+const MAX_RECONCILED_SUBAGENT_CHATS: usize = 1_024;
+
+fn needs_subagent_reconcile(project: &str, chat_id: &str) -> bool {
+    let set = RECONCILED_SUBAGENT_CHATS.get_or_init(|| Mutex::new(HashSet::new()));
+    let guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    !guard.contains(&(project.to_string(), chat_id.to_string()))
+}
+
+fn mark_subagent_reconciled(project: &str, chat_id: &str) {
+    let set = RECONCILED_SUBAGENT_CHATS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_RECONCILED_SUBAGENT_CHATS {
+        guard.clear();
+    }
+    guard.insert((project.to_string(), chat_id.to_string()));
+}
+
+/// Recovery counters and per-prompt state reset whenever new user input (steering / follow-up)
+/// arrives mid-turn.
+struct TurnRecoveryState {
+    last_reported_prompt_tokens: Option<u64>,
+    truncation_recovered: bool,
+    repetition_recovered: bool,
+    intent_nudges: usize,
+    malformed_tool_nudges: usize,
+    stop_hook_retries: usize,
+    is_first_request_of_prompt: bool,
+}
+
+impl TurnRecoveryState {
+    fn new() -> Self {
+        Self {
+            last_reported_prompt_tokens: None,
+            truncation_recovered: false,
+            repetition_recovered: false,
+            intent_nudges: 0,
+            malformed_tool_nudges: 0,
+            stop_hook_retries: 0,
+            is_first_request_of_prompt: true,
+        }
+    }
+
+    fn reset_on_user_input(
+        &mut self,
+        wire: crate::WireProtocol,
+        doom_guard: &mut DoomLoopGuard,
+    ) {
+        if wire == crate::WireProtocol::OpenAiCompletions {
+            // A new user boundary strips prior turns' interleaved `reasoning_content` on
+            // OpenAI-compatible endpoints, so invalidate any stale pre-boundary prompt count.
+            self.last_reported_prompt_tokens = None;
+        }
+        self.truncation_recovered = false;
+        self.repetition_recovered = false;
+        self.intent_nudges = 0;
+        self.malformed_tool_nudges = 0;
+        self.stop_hook_retries = 0;
+        self.is_first_request_of_prompt = true;
+        doom_guard.reset_nudges();
+    }
+}
+
+/// Builds a trimmed [`Chat`] and rebased [`context::CompactionPlan`] containing ONLY the messages
+/// needed for background compaction (`start..split_index`, or `start..` for
+/// [`crate::WireProtocol::AnthropicMessages`] to match
+/// [`context::build_cached_compaction_messages`]), avoiding cloning already-compacted history.
+///
+/// The caller retains the original [`context::CompactionPlan`] (with the un-rebased
+/// `plan.split_index`, `read_files`, and `modified_files`) when committing the resulting summary
+/// back onto the real `chat`.
+pub(super) fn build_bg_compaction_chat(
+    chat: &Chat,
+    plan: &context::CompactionPlan,
+    wire: crate::WireProtocol,
+) -> (Chat, context::CompactionPlan) {
+    let start = chat
+        .compaction
+        .as_ref()
+        .map_or(0, |c| c.before_index)
+        .min(chat.messages.len());
+    let end = if wire == crate::WireProtocol::AnthropicMessages {
+        chat.messages.len()
+    } else {
+        plan.split_index.min(chat.messages.len()).max(start)
+    };
+    let mut bg_compaction = chat.compaction.clone();
+    if let Some(c) = bg_compaction.as_mut() {
+        c.before_index = 0;
+    }
+    let bg_chat = Chat {
+        id: chat.id.clone(),
+        project: chat.project.clone(),
+        title: chat.title.clone(),
+        created: chat.created,
+        updated: chat.updated,
+        parent_id: None,
+        forked_at: None,
+        subagent: None,
+        tasks: Vec::new(),
+        session_cost_usd: 0.0,
+        session_prompt_tokens: 0,
+        session_completion_tokens: 0,
+        messages: chat.messages[start..end].to_vec(),
+        compaction: bg_compaction,
+        prune_state: chat.prune_state.clone(),
+    };
+    let bg_plan = context::CompactionPlan {
+        split_index: plan.split_index.saturating_sub(start),
+        is_split_turn: plan.is_split_turn,
+        turn_user_index: plan.turn_user_index.and_then(|idx| idx.checked_sub(start)),
+        read_files: Vec::new(),
+        modified_files: Vec::new(),
+    };
+    (bg_chat, bg_plan)
+}
+
+fn spawn_bg_compaction(
+    client: &reqwest::Client,
+    endpoint: &super::ModelEndpoint,
+    chat: &Chat,
+    plan: context::CompactionPlan,
+    system_prompt: &str,
+    tools: &[Value],
+    budget: ContextBudget,
+) -> PendingBackgroundCompaction {
+    let wire = endpoint.wire_protocol();
+    let bg_client = client.clone();
+    let bg_endpoint = endpoint.clone();
+    let (bg_chat, bg_plan) = build_bg_compaction_chat(chat, &plan, wire);
+    let bg_system = system_prompt.to_string();
+    let bg_tools = tools.to_vec();
+    let bg_chat_id = chat.id.clone();
+    let handle = tokio::spawn(async move {
+        let cache_ctx = CompactionCacheContext {
+            system_prompt: &bg_system,
+            tools: &bg_tools,
+            chat_id: &bg_chat_id,
+            budget,
+        };
+        run_compaction_summary_with_plan(
+            &bg_client,
+            &bg_endpoint,
+            &bg_chat,
+            &bg_plan,
+            None,
+            Some(&cache_ctx),
+        )
+        .await
+    });
+    PendingBackgroundCompaction::new(plan, handle)
+}
+
 /// Runs one full agent turn (streaming replies, concurrent read-only tool batches, mid-batch
 /// steering, separate follow-up queue, KV-cache-friendly pruning epochs, doom-loop detection,
 /// temp-file output offloading, and auto-compacting when approaching the context limit).
 pub async fn run_turn(
     sessions: &SessionManager,
     sink: Arc<dyn EventSink>,
-    cfg: TurnConfig,
+    mut cfg: TurnConfig,
     chat: &mut Chat,
     mut stopped: watch::Receiver<bool>,
     mut steer_rx: mpsc::UnboundedReceiver<Value>,
@@ -357,24 +520,18 @@ pub async fn run_turn(
     let mut bg_compact: Option<PendingBackgroundCompaction> = None;
     let mut bg_compact_backoff_until_step: usize = 0;
     let inline_cap = inline_output_cap(cfg.endpoint.context_window);
-    let mut last_reported_prompt_tokens: Option<u64> = None;
     let mut calibrator = context::load_cached_calibrator(
         &cfg.endpoint.completions_url,
         &cfg.endpoint.model,
     );
     let mut doom_guard = DoomLoopGuard::default();
-    let mut truncation_recovered = false;
-    let mut repetition_recovered = false;
+    let mut recovery = TurnRecoveryState::new();
     const MAX_INTENT_NUDGES: usize = 1;
-    let mut intent_nudges: usize = 0;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
-    let mut malformed_tool_nudges: usize = 0;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
-    let mut stop_hook_retries: usize = 0;
     let mut soft_step_nudged = false;
     let mut final_step_nudged = false;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
-    let mut is_first_request_of_prompt = true;
     struct TurnMetricsGuard {
         chat_id: String,
         model: String,
@@ -466,10 +623,16 @@ pub async fn run_turn(
     //   calls receive explicit interrupted receipts (never blindly replayed).
     // - If dangling calls precede a newer user message, all missing receipts are inserted
     //   in-place right after the interrupted assistant turn so every wire adapter stays valid.
-    let orphaned_subagents = cfg
-        .store
-        .reconcile_orphaned_subagents_async(&chat.project, &chat.id)
-        .await;
+    let orphaned_subagents = if needs_subagent_reconcile(&chat.project, &chat.id) {
+        let count = cfg
+            .store
+            .reconcile_orphaned_subagents_async(&chat.project, &chat.id)
+            .await;
+        mark_subagent_reconciled(&chat.project, &chat.id);
+        count
+    } else {
+        0
+    };
     let dangling = chat.dangling_tool_calls();
     if !dangling.is_empty() {
         let all_at_tail = dangling.iter().all(|d| d.at_tail);
@@ -503,7 +666,7 @@ pub async fn run_turn(
                     } else {
                         replayed += 1;
                         let t0 = Instant::now();
-                        let out = execute_readonly_call(
+                        let (_, out) = execute_readonly_call(
                             &cfg,
                             sink.clone(),
                             &chat.id,
@@ -532,7 +695,8 @@ pub async fn run_turn(
                     &cfg.store,
                     chat,
                     tool_msg,
-                )?;
+                )
+                .await?;
             }
             let mut parts = Vec::new();
             if replayed > 0 {
@@ -566,7 +730,7 @@ pub async fn run_turn(
             let report = chat.reconcile_interrupted_with_call(|call| replay_policy_for_tool_call(call, &cfg));
             if report.repaired_calls > 0 {
                 if !sessions.is_deleted(&chat.id) {
-                    cfg.store.save(chat)?;
+                    cfg.store.save_async(chat).await?;
                 }
                 tracing::info!(
                     chat = %chat.id,
@@ -604,24 +768,14 @@ pub async fn run_turn(
                 chat,
                 &mut steer_rx,
                 &mut follow_up_rx,
-            );
+            )
+            .await;
             return Ok(());
         }
 
         // Drain any Pi-style mid-turn steering messages queued before this step.
-        if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
-            if wire == crate::WireProtocol::OpenAiCompletions {
-                // A new user boundary strips prior turns' interleaved `reasoning_content` on
-                // OpenAI-compatible endpoints, so invalidate any stale pre-boundary prompt count.
-                last_reported_prompt_tokens = None;
-            }
-            truncation_recovered = false;
-            repetition_recovered = false;
-            intent_nudges = 0;
-            malformed_tool_nudges = 0;
-            stop_hook_retries = 0;
-            is_first_request_of_prompt = true;
-            doom_guard.reset_nudges();
+        if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx).await? > 0 {
+            recovery.reset_on_user_input(wire, &mut doom_guard);
         }
 
         // Build active request history and apply Stage 1 KV-cache-friendly pruning epochs FIRST
@@ -634,16 +788,16 @@ pub async fn run_turn(
             &budget,
             &mut chat.prune_state,
             Some(&calibrator),
-            last_reported_prompt_tokens,
+            recovery.last_reported_prompt_tokens,
         );
         if prune_report.epoch_triggered {
             // A fresh pruning epoch shrank the outgoing prompt; discard the stale pre-prune server total
             // and invalidate cached read-dedup ranges so pruned files can always be re-read in full.
             // Subdirectory `AGENTS.md` instructions remain in context until Stage 2 compaction.
-            last_reported_prompt_tokens = None;
+            recovery.last_reported_prompt_tokens = None;
             cfg.workspace.clear_read_cache();
             if !sessions.is_deleted(&chat.id)
-                && let Err(err) = cfg.store.save(chat)
+                && let Err(err) = cfg.store.save_async(chat).await
             {
                 tracing::warn!(chat = %chat.id, error = %err, "failed saving chat after pruning");
             }
@@ -693,7 +847,9 @@ pub async fn run_turn(
             }
         }
         let mut est_now = calibrator.adjust(raw_sent_est);
-        let mut effective_used = last_reported_prompt_tokens.map_or(est_now, |r| r.max(est_now));
+        let mut effective_used = recovery
+            .last_reported_prompt_tokens
+            .map_or(est_now, |r| r.max(est_now));
 
         // Only splice a finished background compaction once context actually crosses the hard
         // `compact_threshold()` so cloud prompt caches are not invalidated prematurely.
@@ -740,7 +896,7 @@ pub async fn run_turn(
                                 None
                             }
                         },
-                        _ = stopped.wait_for(|s| *s) => {
+                        _ = wait_stopped(&mut stopped) => {
                             handle.abort();
                             drain_and_close_pending(
                                 sessions,
@@ -749,7 +905,8 @@ pub async fn run_turn(
                                 chat,
                                 &mut steer_rx,
                                 &mut follow_up_rx,
-                            );
+                            )
+                            .await;
                             return Ok(());
                         }
                     },
@@ -766,17 +923,14 @@ pub async fn run_turn(
                     cfg.workspace.clear_read_cache();
                     cfg.workspace.clear_loaded_instructions();
                     if !sessions.is_deleted(&chat.id) {
-                        cfg.store.save(chat)?;
+                        cfg.store.save_async(chat).await?;
                     }
                     // Drain any steering message that arrived while waiting on background compaction.
-                    if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
-                        truncation_recovered = false;
-                        repetition_recovered = false;
-                        intent_nudges = 0;
-                        malformed_tool_nudges = 0;
-                        stop_hook_retries = 0;
-                        is_first_request_of_prompt = true;
-                        doom_guard.reset_nudges();
+                    if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)
+                        .await?
+                        > 0
+                    {
+                        recovery.reset_on_user_input(wire, &mut doom_guard);
                     }
                     active = context::active_messages_for_wire(chat, wire);
                     let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
@@ -825,7 +979,7 @@ pub async fn run_turn(
                         None,
                         Some(&cache_ctx),
                     ) => r,
-                    _ = stopped.wait_for(|s| *s) => {
+                    _ = wait_stopped(&mut stopped) => {
                         drain_and_close_pending(
                             sessions,
                             sink.as_ref(),
@@ -833,7 +987,8 @@ pub async fn run_turn(
                             chat,
                             &mut steer_rx,
                             &mut follow_up_rx,
-                        );
+                        )
+                        .await;
                         return Ok(());
                     }
                 };
@@ -858,18 +1013,14 @@ pub async fn run_turn(
                 cfg.workspace.clear_read_cache();
                 cfg.workspace.clear_loaded_instructions();
                 if !sessions.is_deleted(&chat.id) {
-                    cfg.store.save(chat)?;
+                    cfg.store.save_async(chat).await?;
                 }
                 // Drain any steering message that arrived during synchronous Stage 2 compaction so
                 // the very next inference call reflects the user's updated direction immediately.
-                if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
-                    truncation_recovered = false;
-                    repetition_recovered = false;
-                    intent_nudges = 0;
-                    malformed_tool_nudges = 0;
-                    stop_hook_retries = 0;
-                    is_first_request_of_prompt = true;
-                    doom_guard.reset_nudges();
+                if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx).await?
+                    > 0
+                {
+                    recovery.reset_on_user_input(wire, &mut doom_guard);
                 }
                 active = context::active_messages_for_wire(chat, wire);
                 let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
@@ -908,31 +1059,15 @@ pub async fn run_turn(
         {
             // Cloud endpoint crossing soft watermark: pre-compute compaction summary asynchronously
             // while the current step streams & executes tools so the next turn never stalls.
-            let bg_client = client.clone();
-            let bg_endpoint = cfg.endpoint.clone();
-            let bg_chat = chat.clone();
-            let bg_plan = plan.clone();
-            let bg_system = cfg.system_prompt.clone();
-            let bg_tools = tools.clone();
-            let bg_chat_id = chat.id.clone();
-            let handle = tokio::spawn(async move {
-                let cache_ctx = CompactionCacheContext {
-                    system_prompt: &bg_system,
-                    tools: &bg_tools,
-                    chat_id: &bg_chat_id,
-                    budget,
-                };
-                run_compaction_summary_with_plan(
-                    &bg_client,
-                    &bg_endpoint,
-                    &bg_chat,
-                    &bg_plan,
-                    None,
-                    Some(&cache_ctx),
-                )
-                .await
-            });
-            bg_compact = Some(PendingBackgroundCompaction::new(plan, handle));
+            bg_compact = Some(spawn_bg_compaction(
+                &client,
+                &cfg.endpoint,
+                chat,
+                plan,
+                &cfg.system_prompt,
+                &tools,
+                budget,
+            ));
         }
 
         sink.emit(HarnessEvent::Usage {
@@ -946,10 +1081,13 @@ pub async fn run_turn(
             estimated: true,
         });
 
-        let effective_step_effort = next_step_effort_override
-            .take()
-            .or_else(|| is_first_request_of_prompt.then_some(cfg.endpoint.first_step_effort).flatten());
-        is_first_request_of_prompt = false;
+        let effective_step_effort = next_step_effort_override.take().or_else(|| {
+            recovery
+                .is_first_request_of_prompt
+                .then_some(cfg.endpoint.first_step_effort)
+                .flatten()
+        });
+        recovery.is_first_request_of_prompt = false;
         let step_endpoint = match effective_step_effort {
             Some(effort) if effort != cfg.endpoint.reasoning_effort => {
                 let mut ep = cfg.endpoint.clone();
@@ -985,6 +1123,7 @@ pub async fn run_turn(
                     });
                 };
                 let cache_hint = crate::wire::CacheHint::main(&chat.id);
+                let precomputed_prompt_tokens = calibrator.adjust(raw_sent_est);
                 let result = tokio::select! {
                     r = crate::wire::stream_chat_with_cache(
                         &client,
@@ -993,12 +1132,13 @@ pub async fn run_turn(
                         &active,
                         &tools,
                         DELTA_EVERY,
-                        crate::wire::StreamOptions::for_endpoint(step_endpoint.as_ref()),
+                        crate::wire::StreamOptions::for_endpoint(step_endpoint.as_ref())
+                            .with_precomputed_prompt_tokens(precomputed_prompt_tokens),
                         Some(&cache_hint),
                         Some(&mut emit_delta),
                         Some(&mut emit_retry),
                     ) => r,
-                    _ = stopped.wait_for(|s| *s) => {
+                    _ = wait_stopped(&mut stopped) => {
                         drain_and_close_pending(
                             sessions,
                             sink.as_ref(),
@@ -1006,7 +1146,8 @@ pub async fn run_turn(
                             chat,
                             &mut steer_rx,
                             &mut follow_up_rx,
-                        );
+                        )
+                        .await;
                         return Ok(());
                     }
                 };
@@ -1028,7 +1169,7 @@ pub async fn run_turn(
                                 cfg.workspace.clear_read_cache();
                                 cfg.workspace.clear_loaded_instructions();
                                 if !sessions.is_deleted(&chat.id) {
-                                    let _ = cfg.store.save(chat);
+                                    let _ = cfg.store.save_async(chat).await;
                                 }
                                 raw_sent_est =
                                     context::estimate_request_tokens(&system, &active, &tools);
@@ -1076,7 +1217,7 @@ pub async fn run_turn(
                                         Ok(s) => s,
                                         Err(_) => context::fallback_extractive_summary(chat, plan.split_index),
                                     },
-                                    _ = stopped.wait_for(|s| *s) => {
+                                    _ = wait_stopped(&mut stopped) => {
                                         drain_and_close_pending(
                                             sessions,
                                             sink.as_ref(),
@@ -1084,7 +1225,8 @@ pub async fn run_turn(
                                             chat,
                                             &mut steer_rx,
                                             &mut follow_up_rx,
-                                        );
+                                        )
+                                        .await;
                                         return Ok(());
                                     }
                                 };
@@ -1098,7 +1240,7 @@ pub async fn run_turn(
                                 cfg.workspace.clear_read_cache();
                                 cfg.workspace.clear_loaded_instructions();
                                 if !sessions.is_deleted(&chat.id) {
-                                    let _ = cfg.store.save(chat);
+                                    let _ = cfg.store.save_async(chat).await;
                                 }
                                 // Drain any steering message that arrived during overflow compaction.
                                 if drain_messages(
@@ -1107,15 +1249,11 @@ pub async fn run_turn(
                                     &cfg.store,
                                     chat,
                                     &mut steer_rx,
-                                )? > 0
+                                )
+                                .await?
+                                    > 0
                                 {
-                                    truncation_recovered = false;
-                                    repetition_recovered = false;
-                                    intent_nudges = 0;
-                                    malformed_tool_nudges = 0;
-                                    stop_hook_retries = 0;
-                                    is_first_request_of_prompt = true;
-                                    doom_guard.reset_nudges();
+                                    recovery.reset_on_user_input(wire, &mut doom_guard);
                                 }
                                 active = context::active_messages_for_wire(chat, wire);
                                 // Re-apply any retained prune stubs (and allow one emergency prune pass
@@ -1159,7 +1297,8 @@ pub async fn run_turn(
                             chat,
                             &mut steer_rx,
                             &mut follow_up_rx,
-                        );
+                        )
+                        .await;
                         return Err(err);
                     }
                     Err(err) => {
@@ -1170,7 +1309,8 @@ pub async fn run_turn(
                             chat,
                             &mut steer_rx,
                             &mut follow_up_rx,
-                        );
+                        )
+                        .await;
                         return Err(err);
                     }
                 }
@@ -1235,7 +1375,8 @@ pub async fn run_turn(
                 (reply.reasoning.len() as u64).div_ceil(4)
             };
             let carried_completion = usage.completion_tokens.saturating_sub(stripped_reasoning_est);
-            last_reported_prompt_tokens = Some(usage.prompt_tokens.saturating_add(carried_completion));
+            recovery.last_reported_prompt_tokens =
+                Some(usage.prompt_tokens.saturating_add(carried_completion));
             metrics_guard.prompt_tokens = metrics_guard.prompt_tokens.saturating_add(usage.prompt_tokens);
             metrics_guard.completion_tokens = metrics_guard.completion_tokens.saturating_add(usage.completion_tokens);
             metrics_guard.cached_tokens = metrics_guard.cached_tokens.saturating_add(usage.cached_tokens);
@@ -1251,7 +1392,7 @@ pub async fn run_turn(
                 estimated: false,
             });
         } else {
-            last_reported_prompt_tokens = None;
+            recovery.last_reported_prompt_tokens = None;
         }
 
         if reply.content.trim().is_empty() && !reply.refusal.trim().is_empty() {
@@ -1299,7 +1440,7 @@ pub async fn run_turn(
                     .collect::<Vec<_>>()
             );
         }
-        append_and_save(sessions, sink.as_ref(), &cfg.store, chat, message)?;
+        append_and_save(sessions, sink.as_ref(), &cfg.store, chat, message).await?;
 
         if let Some(abort) = &reply.repetition_abort {
             tracing::warn!(
@@ -1331,17 +1472,9 @@ pub async fn run_turn(
         if reply.calls.is_empty() {
             // Drain any steering message first, then handle single-shot mid-text/cut-thought
             // truncation recovery, short-intent-without-action nudge, then queued follow-ups.
-            if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx)? > 0 {
-                if wire == crate::WireProtocol::OpenAiCompletions {
-                    last_reported_prompt_tokens = None;
-                }
-                truncation_recovered = false;
-                repetition_recovered = false;
-                intent_nudges = 0;
-                malformed_tool_nudges = 0;
-                stop_hook_retries = 0;
-                is_first_request_of_prompt = true;
-                doom_guard.reset_nudges();
+            if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx).await? > 0
+            {
+                recovery.reset_on_user_input(wire, &mut doom_guard);
                 if next_step >= effective_max_steps
                     && follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
@@ -1361,11 +1494,11 @@ pub async fn run_turn(
                     crate::wire::RepetitionChannel::Reasoning
                         | crate::wire::RepetitionChannel::ToolArgs
                 )
-                && !repetition_recovered
+                && !recovery.repetition_recovered
                 && step + 1 < effective_max_steps
                 && !*stopped.borrow()
             {
-                repetition_recovered = true;
+                recovery.repetition_recovered = true;
                 next_step_effort_override = recovery_effort_override(
                     wire,
                     &cfg.endpoint.model,
@@ -1384,16 +1517,17 @@ pub async fn run_turn(
                     &cfg.store,
                     chat,
                     json!({ "role": "user", "content": nudge }),
-                )?;
+                )
+                .await?;
                 if wire == crate::WireProtocol::OpenAiCompletions {
-                    last_reported_prompt_tokens = None;
+                    recovery.last_reported_prompt_tokens = None;
                 }
                 continue;
             }
             let cut_thought = reply.is_cut_mid_thought();
             if (reply.is_truncated() || cut_thought) && !*stopped.borrow() {
-                if !truncation_recovered && step + 1 < effective_max_steps {
-                    truncation_recovered = true;
+                if !recovery.truncation_recovered && step + 1 < effective_max_steps {
+                    recovery.truncation_recovered = true;
                     let mut post_active = context::active_messages_for_wire(chat, wire);
                     // Re-apply already-pruned tool stubs before estimating post-step tokens so
                     // truncation recovery doesn't double-count raw outputs and over-prune.
@@ -1407,7 +1541,9 @@ pub async fn run_turn(
                         &post_active,
                         &tools,
                     ));
-                    let used_after = last_reported_prompt_tokens.map_or(post_est, |r| r.max(post_est));
+                    let used_after = recovery
+                        .last_reported_prompt_tokens
+                        .map_or(post_est, |r| r.max(post_est));
                     let mut freed_note: Option<String> = None;
 
                     if used_after >= budget.compact_threshold() {
@@ -1416,11 +1552,11 @@ pub async fn run_turn(
                             &mut chat.prune_state,
                         );
                         if pruned > 0 {
-                            last_reported_prompt_tokens = None;
+                            recovery.last_reported_prompt_tokens = None;
                             cfg.workspace.clear_read_cache();
                             cfg.workspace.clear_loaded_instructions();
                             if !sessions.is_deleted(&chat.id) {
-                                let _ = cfg.store.save(chat);
+                                let _ = cfg.store.save_async(chat).await;
                             }
                             post_est = calibrator.adjust(context::estimate_request_tokens(
                                 &system,
@@ -1455,7 +1591,7 @@ pub async fn run_turn(
                                             context::fallback_extractive_summary(chat, plan.split_index)
                                         }
                                     },
-                                    _ = stopped.wait_for(|s| *s) => {
+                                    _ = wait_stopped(&mut stopped) => {
                                         drain_and_close_pending(
                                             sessions,
                                             sink.as_ref(),
@@ -1463,7 +1599,8 @@ pub async fn run_turn(
                                             chat,
                                             &mut steer_rx,
                                             &mut follow_up_rx,
-                                        );
+                                        )
+                                        .await;
                                         return Ok(());
                                     }
                                 };
@@ -1476,9 +1613,9 @@ pub async fn run_turn(
                                 );
                                 cfg.workspace.clear_read_cache();
                                 cfg.workspace.clear_loaded_instructions();
-                                last_reported_prompt_tokens = None;
+                                recovery.last_reported_prompt_tokens = None;
                                 if !sessions.is_deleted(&chat.id) {
-                                    let _ = cfg.store.save(chat);
+                                    let _ = cfg.store.save_async(chat).await;
                                 }
                                 freed_note = Some("compacted earlier turns".to_string());
                             }
@@ -1525,9 +1662,10 @@ pub async fn run_turn(
                         &cfg.store,
                         chat,
                         json!({ "role": "user", "content": prompt }),
-                    )?;
+                    )
+                    .await?;
                     if wire == crate::WireProtocol::OpenAiCompletions {
-                        last_reported_prompt_tokens = None;
+                        recovery.last_reported_prompt_tokens = None;
                     }
                     continue;
                 } else {
@@ -1539,7 +1677,7 @@ pub async fn run_turn(
                 }
             }
             let tool_names = offered_tool_names(&tools);
-            if malformed_tool_nudges < MAX_MALFORMED_TOOL_NUDGES
+            if recovery.malformed_tool_nudges < MAX_MALFORMED_TOOL_NUDGES
                 && !tool_names.is_empty()
                 && !*stopped.borrow()
                 && !reply.is_truncated()
@@ -1549,7 +1687,7 @@ pub async fn run_turn(
                 && step + 2 < effective_max_steps
                 && contains_unparsed_tool_call(&reply.content, &tool_names)
             {
-                malformed_tool_nudges += 1;
+                recovery.malformed_tool_nudges += 1;
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
                     text: "Model emitted an unparsed/malformed tool call as plain text; nudging it to invoke the tool properly…"
@@ -1561,13 +1699,14 @@ pub async fn run_turn(
                     &cfg.store,
                     chat,
                     json!({ "role": "user", "content": MALFORMED_TOOL_CALL_NUDGE }),
-                )?;
+                )
+                .await?;
                 if wire == crate::WireProtocol::OpenAiCompletions {
-                    last_reported_prompt_tokens = None;
+                    recovery.last_reported_prompt_tokens = None;
                 }
                 continue;
             }
-            if intent_nudges < MAX_INTENT_NUDGES
+            if recovery.intent_nudges < MAX_INTENT_NUDGES
                 && !tools.is_empty()
                 && cfg.workspace.allows_actions()
                 && !*stopped.borrow()
@@ -1578,7 +1717,7 @@ pub async fn run_turn(
                 && step + 2 < effective_max_steps
                 && is_short_intent_without_action(&reply.content)
             {
-                intent_nudges += 1;
+                recovery.intent_nudges += 1;
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
                     text: "Model narrated intent without calling a tool; nudging it to act…"
@@ -1590,27 +1729,21 @@ pub async fn run_turn(
                     &cfg.store,
                     chat,
                     json!({ "role": "user", "content": INTENT_WITHOUT_ACTION_NUDGE }),
-                )?;
+                )
+                .await?;
                 if wire == crate::WireProtocol::OpenAiCompletions {
-                    last_reported_prompt_tokens = None;
+                    recovery.last_reported_prompt_tokens = None;
                 }
                 continue;
             }
             let can_continue_for_queued = next_step < effective_max_steps
                 || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS;
             if can_continue_for_queued
-                && drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)? > 0
+                && drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)
+                    .await?
+                    > 0
             {
-                if wire == crate::WireProtocol::OpenAiCompletions {
-                    last_reported_prompt_tokens = None;
-                }
-                truncation_recovered = false;
-                repetition_recovered = false;
-                intent_nudges = 0;
-                malformed_tool_nudges = 0;
-                stop_hook_retries = 0;
-                is_first_request_of_prompt = true;
-                doom_guard.reset_nudges();
+                recovery.reset_on_user_input(wire, &mut doom_guard);
                 if next_step >= effective_max_steps {
                     effective_max_steps = effective_max_steps.saturating_add(1);
                     follow_up_extensions += 1;
@@ -1626,12 +1759,15 @@ pub async fn run_turn(
                 && let StopHookOutcome::Block { reason } = hooks.run_stop(stopped.clone()).await
             {
                 let reason = secret_masker.mask(&reason);
-                if stop_hook_retries < MAX_STOP_HOOK_RETRIES && step + 2 < effective_max_steps {
-                    stop_hook_retries += 1;
+                if recovery.stop_hook_retries < MAX_STOP_HOOK_RETRIES
+                    && step + 2 < effective_max_steps
+                {
+                    recovery.stop_hook_retries += 1;
                     sink.emit(HarnessEvent::Notice {
                         chat: chat.id.clone(),
                         text: format!(
-                            "Stop hook blocked completion ({stop_hook_retries}/{MAX_STOP_HOOK_RETRIES}); asking agent to fix…"
+                            "Stop hook blocked completion ({}/{MAX_STOP_HOOK_RETRIES}); asking agent to fix…",
+                            recovery.stop_hook_retries
                         ),
                     });
                     append_and_save(
@@ -1645,17 +1781,19 @@ pub async fn run_turn(
                                 "A project `stop` verification hook failed before finishing:\n{reason}\n\nFix the issue and verify before finishing."
                             )
                         }),
-                    )?;
+                    )
+                    .await?;
                     if wire == crate::WireProtocol::OpenAiCompletions {
-                        last_reported_prompt_tokens = None;
+                        recovery.last_reported_prompt_tokens = None;
                     }
                     continue;
                 }
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
                     text: format!(
-                        "Stop hook still failing after {stop_hook_retries} retr{}; finishing turn:\n{reason}",
-                        if stop_hook_retries == 1 { "y" } else { "ies" }
+                        "Stop hook still failing after {} retr{}; finishing turn:\n{reason}",
+                        recovery.stop_hook_retries,
+                        if recovery.stop_hook_retries == 1 { "y" } else { "ies" }
                     ),
                 });
             }
@@ -1676,20 +1814,12 @@ pub async fn run_turn(
             // concurrent `steer()` / `follow_up()` can return `true` and be silently dropped.
             let late_messages = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
             if !late_messages.is_empty() {
-                append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)?;
-                if wire == crate::WireProtocol::OpenAiCompletions {
-                    last_reported_prompt_tokens = None;
-                }
+                append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)
+                    .await?;
                 if next_step < effective_max_steps
                     || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS
                 {
-                    truncation_recovered = false;
-                    repetition_recovered = false;
-                    intent_nudges = 0;
-                    malformed_tool_nudges = 0;
-                    stop_hook_retries = 0;
-                    is_first_request_of_prompt = true;
-                    doom_guard.reset_nudges();
+                    recovery.reset_on_user_input(wire, &mut doom_guard);
                     if next_step >= effective_max_steps {
                         effective_max_steps = effective_max_steps.saturating_add(1);
                         follow_up_extensions += 1;
@@ -1704,7 +1834,7 @@ pub async fn run_turn(
                     if more.is_empty() {
                         break;
                     }
-                    append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, more)?;
+                    append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, more).await?;
                 }
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
@@ -1721,7 +1851,7 @@ pub async fn run_turn(
         // Proactively spawn background compaction while tools execute on cloud endpoints if
         // context has crossed the soft background watermark. Local single-slot servers are skipped
         // so fast read/glob/grep batches don't collide with an in-flight background generation.
-        let post_reply_used = last_reported_prompt_tokens.unwrap_or(est_now);
+        let post_reply_used = recovery.last_reported_prompt_tokens.unwrap_or(est_now);
         if bg_compact_enabled
             && bg_compact.is_none()
             && step >= bg_compact_backoff_until_step
@@ -1736,31 +1866,15 @@ pub async fn run_turn(
                 2,
             )
         {
-            let bg_client = client.clone();
-            let bg_endpoint = cfg.endpoint.clone();
-            let bg_chat = chat.clone();
-            let bg_plan = plan.clone();
-            let bg_system = cfg.system_prompt.clone();
-            let bg_tools = tools.clone();
-            let bg_chat_id = chat.id.clone();
-            let handle = tokio::spawn(async move {
-                let cache_ctx = CompactionCacheContext {
-                    system_prompt: &bg_system,
-                    tools: &bg_tools,
-                    chat_id: &bg_chat_id,
-                    budget,
-                };
-                run_compaction_summary_with_plan(
-                    &bg_client,
-                    &bg_endpoint,
-                    &bg_chat,
-                    &bg_plan,
-                    None,
-                    Some(&cache_ctx),
-                )
-                .await
-            });
-            bg_compact = Some(PendingBackgroundCompaction::new(plan, handle));
+            bg_compact = Some(spawn_bg_compaction(
+                &client,
+                &cfg.endpoint,
+                chat,
+                plan,
+                &cfg.system_prompt,
+                &tools,
+                budget,
+            ));
         }
 
         // Execute tool calls: contiguous runs of purely read-only calls execute concurrently via
@@ -1808,7 +1922,8 @@ pub async fn run_turn(
                 for msg in &mut skipped_msgs {
                     secret_masker.mask_tool_message(msg);
                 }
-                append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, skipped_msgs)?;
+                append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, skipped_msgs)
+                    .await?;
                 sink.emit(HarnessEvent::Notice {
                     chat: chat.id.clone(),
                     text: format!(
@@ -1867,13 +1982,16 @@ pub async fn run_turn(
                     });
                     let results = join_all(futs).await;
                     let mut batch_msgs = Vec::with_capacity(slice.len());
-                    for (offset, (call, mut result)) in slice.iter().zip(results).enumerate() {
+                    for (offset, (call, (executed, mut result))) in
+                        slice.iter().zip(results).enumerate()
+                    {
                         attach_tool_result_nudges(
                             &mut doom_guard,
                             sink.as_ref(),
                             &chat.id,
                             call,
                             &mut result,
+                            executed,
                             run_end == total_calls
                                 && offset + 1 == slice.len()
                                 && !*stopped.borrow()
@@ -1887,7 +2005,8 @@ pub async fn run_turn(
                         secret_masker.mask_tool_message(&mut tool_msg);
                         batch_msgs.push(tool_msg);
                     }
-                    append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, batch_msgs)?;
+                    append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, batch_msgs)
+                        .await?;
                     idx = run_end;
                     continue;
                 }
@@ -1965,32 +2084,36 @@ pub async fn run_turn(
                                 Ok(()) => {
                                     let _permit = sem.acquire_owned().await.ok();
                                     if *stopped.borrow() {
-                                        NOT_RUN.to_string()
+                                        (false, NOT_RUN.to_string())
                                     } else {
                                         let raw = sub.run(chat_id, call.clone(), stopped).await;
-                                        mask_and_offload_tool_output(
+                                        let out = mask_and_offload_tool_output(
                                             raw,
                                             call.id.clone(),
                                             inline_cap,
                                             ws_main,
                                             &masker,
                                         )
-                                        .await
+                                        .await;
+                                        (true, out)
                                     }
                                 }
-                                Err(msg) => msg,
+                                Err(msg) => (false, msg),
                             }
                         }
                     });
                     let results = join_all(futs).await;
                     let mut batch_msgs = Vec::with_capacity(slice.len());
-                    for (offset, (call, mut result)) in slice.iter().zip(results).enumerate() {
+                    for (offset, (call, (executed, mut result))) in
+                        slice.iter().zip(results).enumerate()
+                    {
                         attach_tool_result_nudges(
                             &mut doom_guard,
                             sink.as_ref(),
                             &chat.id,
                             call,
                             &mut result,
+                            executed,
                             run_end == total_calls
                                 && offset + 1 == slice.len()
                                 && !*stopped.borrow()
@@ -2004,7 +2127,8 @@ pub async fn run_turn(
                         secret_masker.mask_tool_message(&mut tool_msg);
                         batch_msgs.push(tool_msg);
                     }
-                    append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, batch_msgs)?;
+                    append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, batch_msgs)
+                        .await?;
                     idx = run_end;
                     continue;
                 }
@@ -2083,8 +2207,11 @@ pub async fn run_turn(
                     {
                         Ok(()) => {
                             executed = true;
-                            apply_subagent_worktree_patch(&cfg, chat, &raw_patch, stopped.clone())
-                                .await
+                            let (returned_cfg, out) =
+                                apply_subagent_worktree_patch(cfg, chat, &raw_patch, stopped.clone())
+                                    .await?;
+                            cfg = returned_cfg;
+                            out
                         }
                         Err(msg) => msg,
                     }
@@ -2262,6 +2389,7 @@ pub async fn run_turn(
                 &chat.id,
                 call,
                 &mut result,
+                executed,
                 idx + 1 == total_calls && !*stopped.borrow() && pending_steers.is_empty(),
                 step,
                 effective_max_steps,
@@ -2277,26 +2405,17 @@ pub async fn run_turn(
                 &cfg.store,
                 chat,
                 tool_msg,
-            )?;
+            )
+            .await?;
             idx += 1;
         }
 
         // Persist any mid-batch steering messages immediately after the tool results.
         let had_steers = !pending_steers.is_empty();
         if had_steers {
-            if wire == crate::WireProtocol::OpenAiCompletions {
-                last_reported_prompt_tokens = None;
-            }
-            truncation_recovered = false;
-            repetition_recovered = false;
-            intent_nudges = 0;
-            malformed_tool_nudges = 0;
-            stop_hook_retries = 0;
-            is_first_request_of_prompt = true;
-            doom_guard.reset_nudges();
-        }
-        for steer_msg in pending_steers {
-            append_and_save(sessions, sink.as_ref(), &cfg.store, chat, steer_msg)?;
+            recovery.reset_on_user_input(wire, &mut doom_guard);
+            append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, pending_steers)
+                .await?;
         }
         let batch_ms = tool_batch_started.elapsed().as_millis() as u64;
         metrics_guard.tool_ms += batch_ms;
@@ -2331,7 +2450,8 @@ pub async fn run_turn(
                     "role": "assistant",
                     "content": format!("Stopped automatically after repeated tool-call loops ({} nudges). Please provide guidance or clarify the next step.", doom_guard.total_nudges())
                 }),
-            )?;
+            )
+            .await?;
             drain_and_close_pending(
                 sessions,
                 sink.as_ref(),
@@ -2339,7 +2459,8 @@ pub async fn run_turn(
                 chat,
                 &mut steer_rx,
                 &mut follow_up_rx,
-            );
+            )
+            .await;
             metrics_guard.emit_now(true);
             return Ok(());
         }
@@ -2355,7 +2476,8 @@ pub async fn run_turn(
             chat,
             &mut steer_rx,
             &mut follow_up_rx,
-        );
+        )
+        .await;
         metrics_guard.emit_now(false);
         return Ok(());
     }
@@ -2369,7 +2491,7 @@ pub async fn run_turn(
             break;
         }
         saved_queued += more.len();
-        append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, more)?;
+        append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, more).await?;
     }
 
     metrics_guard.emit_now(false);
@@ -2441,8 +2563,8 @@ pub(super) fn main_step_budget_note(
     None
 }
 
-/// Applies doom-loop detection and (on the final tool call of a step) step-budget wrap-up nudges
-/// to a completed tool result, emitting corresponding UI notices.
+/// Applies doom-loop detection (when `executed` is true) and (on the final tool call of a step)
+/// step-budget wrap-up nudges to a completed tool result, emitting corresponding UI notices.
 #[allow(clippy::too_many_arguments)]
 fn attach_tool_result_nudges(
     doom_guard: &mut DoomLoopGuard,
@@ -2450,13 +2572,16 @@ fn attach_tool_result_nudges(
     chat_id: &str,
     call: &ToolCall,
     result: &mut String,
+    executed: bool,
     is_final_call_of_step: bool,
     step: usize,
     effective_max_steps: usize,
     soft_step_nudged: &mut bool,
     final_step_nudged: &mut bool,
 ) {
-    if let Some(nudge) = doom_guard.record(&call.name, &call.arguments, result) {
+    if executed
+        && let Some(nudge) = doom_guard.record(&call.name, &call.arguments, result)
+    {
         crate::attachments::append_tool_result_note(result, &format!("\n\n{nudge}"));
         sink.emit(HarnessEvent::Notice {
             chat: chat_id.to_string(),
@@ -2631,15 +2756,15 @@ async fn execute_readonly_call(
     inline_cap: usize,
     stopped: watch::Receiver<bool>,
     secret_masker: Arc<crate::secrets::SecretMasker>,
-) -> String {
+) -> (bool, String) {
     if *stopped.borrow() {
-        return NOT_RUN.to_string();
+        return (false, NOT_RUN.to_string());
     }
     if call.name == "subagent"
         && let Some(sub) = &cfg.subagents
     {
         let raw = sub.run(chat_id.to_string(), call.clone(), stopped).await;
-        return mask_and_offload_tool_output(
+        let out = mask_and_offload_tool_output(
             raw,
             call.id.clone(),
             inline_cap,
@@ -2647,6 +2772,7 @@ async fn execute_readonly_call(
             &secret_masker,
         )
         .await;
+        return (true, out);
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
         let emitter = StreamingOutputEmitter::new(
@@ -2659,7 +2785,7 @@ async fn execute_readonly_call(
             .run(&call.name, &call.arguments, stopped, Some(emitter.callback()))
             .await;
         drop(emitter);
-        return mask_and_offload_tool_output(
+        let out = mask_and_offload_tool_output(
             raw,
             call.id.clone(),
             inline_cap,
@@ -2667,8 +2793,10 @@ async fn execute_readonly_call(
             &secret_masker,
         )
         .await;
+        return (true, out);
     }
-    cfg.workspace
+    let out = cfg
+        .workspace
         .run_streaming_for_call_masked(
             &call.id,
             &call.name,
@@ -2679,11 +2807,12 @@ async fn execute_readonly_call(
             None,
             Some(&secret_masker),
         )
-        .await
+        .await;
+    (true, out)
 }
 
 
-fn drain_messages(
+async fn drain_messages(
     sessions: &SessionManager,
     sink: &dyn EventSink,
     store: &ChatStore,
@@ -2696,46 +2825,66 @@ fn drain_messages(
     }
     let count = batch.len();
     if count > 0 {
-        append_batch_and_save(sessions, sink, store, chat, batch)?;
+        append_batch_and_save(sessions, sink, store, chat, batch).await?;
     }
     Ok(count)
 }
 
 async fn apply_subagent_worktree_patch(
-    cfg: &TurnConfig,
+    mut cfg: TurnConfig,
     chat: &Chat,
     raw_patch: &str,
     cancel: watch::Receiver<bool>,
-) -> String {
+) -> anyhow::Result<(TurnConfig, String)> {
     let candidate = std::path::PathBuf::from(raw_patch);
-    let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-    let is_session_patch = crate::subagent::is_worktree_patch_file(&canon)
-        && (crate::tools::is_offloaded_output_file_for_workspace(&canon, cfg.workspace.main())
-            || crate::subagent::list_worktree_patches(&cfg.store, &chat.project, &chat.id)
-                .iter()
-                .any(|p| {
-                    std::fs::canonicalize(&p.patch_path).unwrap_or_else(|_| p.patch_path.clone())
-                        == canon
-                }));
+    let ws_main = cfg.workspace.main().to_path_buf();
+    let store = cfg.store.clone();
+    let project = chat.project.clone();
+    let chat_id = chat.id.clone();
+    let (canon, is_session_patch) = tokio::task::spawn_blocking(move || {
+        let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        let is_session_patch = crate::subagent::is_worktree_patch_file(&canon)
+            && (crate::tools::is_offloaded_output_file_for_workspace(&canon, &ws_main)
+                || crate::subagent::list_worktree_patches(&store, &project, &chat_id)
+                    .iter()
+                    .any(|p| {
+                        std::fs::canonicalize(&p.patch_path)
+                            .unwrap_or_else(|_| p.patch_path.clone())
+                            == canon
+                    }));
+        (canon, is_session_patch)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("worktree patch verification task failed: {e}"))?;
     if !is_session_patch {
-        return format!(
-            "Error: `{raw_patch}` is not a verified worktree patch from this session."
-        );
+        return Ok((
+            cfg,
+            format!("Error: `{raw_patch}` is not a verified worktree patch from this session."),
+        ));
     }
     let patch_text = match tokio::fs::read_to_string(&canon).await {
         Ok(s) => s,
-        Err(e) => return format!("Error: couldn't read patch `{raw_patch}`: {e}"),
+        Err(e) => {
+            return Ok((
+                cfg,
+                format!("Error: couldn't read patch `{raw_patch}`: {e}"),
+            ));
+        }
     };
     if crate::git::patch_contains_symlink_entries(&patch_text) {
-        return format!(
-            "Error: refusing to apply worktree patch `{raw_patch}` because it creates or modifies symlink entries (mode 120000); use `bash` if a symlink change is intended."
-        );
+        return Ok((
+            cfg,
+            format!(
+                "Error: refusing to apply worktree patch `{raw_patch}` because it creates or modifies symlink entries (mode 120000); use `bash` if a symlink change is intended."
+            ),
+        ));
     }
     let raw_touched = crate::subagent::extract_patch_touched_files(&patch_text);
     // Diff paths from `EphemeralWorktree::collect_changes` are relative to the Git repo toplevel.
     // Convert them to workspace-relative paths when Entropy is opened in a repo subdirectory so
     // `/undo` checkpoints, `FileReadTracker` refresh, and post-edit checks target the right files.
-    let ws_canon = std::fs::canonicalize(cfg.workspace.main())
+    let ws_canon = tokio::fs::canonicalize(cfg.workspace.main())
+        .await
         .unwrap_or_else(|_| cfg.workspace.main().to_path_buf());
     let ws_prefix = crate::git::repo_root_for(cfg.workspace.main())
         .await
@@ -2764,15 +2913,28 @@ async fn apply_subagent_worktree_patch(
         }
     }
     if !escaped.is_empty() {
-        return format!(
-            "Error: refusing to apply worktree patch `{raw_patch}` because it modifies path(s) outside the current workspace: {}.",
-            escaped.join(", ")
-        );
+        return Ok((
+            cfg,
+            format!(
+                "Error: refusing to apply worktree patch `{raw_patch}` because it modifies path(s) outside the current workspace: {}.",
+                escaped.join(", ")
+            ),
+        ));
     }
-    for rel in &touched {
-        cfg.workspace.record_checkpoint_before_write(rel);
+    if !touched.is_empty() {
+        let touched_for_ckpt = touched.clone();
+        cfg = tokio::task::spawn_blocking(move || {
+            for rel in &touched_for_ckpt {
+                cfg.workspace.record_checkpoint_before_write(rel);
+            }
+            cfg
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("checkpoint recording task failed: {e}"))?;
     }
-    match crate::git::apply_patch_file_with_options(cfg.workspace.main(), &canon, true).await {
+    let out = match crate::git::apply_patch_file_with_options(cfg.workspace.main(), &canon, true)
+        .await
+    {
         Ok(msg) => {
             let mut out = format!("Applied worktree patch `{}` ({msg}).", canon.display());
             if !touched.is_empty() {
@@ -2799,10 +2961,11 @@ async fn apply_subagent_worktree_patch(
             out
         }
         Err(e) => format!("Error applying worktree patch `{}`: {e:#}", canon.display()),
-    }
+    };
+    Ok((cfg, out))
 }
 
-fn append_and_save(
+async fn append_and_save(
     sessions: &SessionManager,
     sink: &dyn EventSink,
     store: &ChatStore,
@@ -2817,10 +2980,10 @@ fn append_and_save(
         message: message.clone(),
     });
     chat.messages.push(message);
-    store.save(chat)
+    store.save_async(chat).await
 }
 
-fn drain_and_close_pending(
+async fn drain_and_close_pending(
     sessions: &SessionManager,
     sink: &dyn EventSink,
     store: &ChatStore,
@@ -2833,7 +2996,7 @@ fn drain_and_close_pending(
         if more.is_empty() {
             break;
         }
-        if let Err(err) = append_batch_and_save(sessions, sink, store, chat, more) {
+        if let Err(err) = append_batch_and_save(sessions, sink, store, chat, more).await {
             tracing::warn!(
                 chat = %chat.id,
                 error = %err,
@@ -2843,7 +3006,7 @@ fn drain_and_close_pending(
     }
 }
 
-fn append_batch_and_save(
+async fn append_batch_and_save(
     sessions: &SessionManager,
     sink: &dyn EventSink,
     store: &ChatStore,
@@ -2860,6 +3023,255 @@ fn append_batch_and_save(
         });
         chat.messages.push(message);
     }
-    store.save(chat)
+    store.save_async(chat).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::WireProtocol;
+
+    struct NoopSink;
+    impl EventSink for NoopSink {
+        fn emit(&self, _event: HarnessEvent) {}
+    }
+
+    #[test]
+    fn attach_tool_result_nudges_skips_doom_guard_when_not_executed() {
+        let sink = NoopSink;
+        let mut guard = DoomLoopGuard::default();
+        let mut soft = false;
+        let mut final_nudge = false;
+
+        // Prime `guard` with 3 identical `read` calls -> `total_nudges == 1`.
+        let read_call = ToolCall {
+            id: "r1".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"src/lib.rs"}"#.into(),
+        };
+        for _ in 0..DoomLoopGuard::THRESHOLD {
+            let mut out = "fn main() {}".to_string();
+            attach_tool_result_nudges(
+                &mut guard,
+                &sink,
+                "chat-1",
+                &read_call,
+                &mut out,
+                true,
+                false,
+                0,
+                20,
+                &mut soft,
+                &mut final_nudge,
+            );
+        }
+        assert_eq!(guard.total_nudges(), 1);
+
+        // Prime `edit_fail_streaks["src/lib.rs"] == 2` (one failure away from triggering).
+        for idx in 1..=2 {
+            let edit_call = ToolCall {
+                id: format!("e{idx}"),
+                name: "edit".into(),
+                arguments: format!(r#"{{"path":"src/lib.rs","old_string":"a{idx}","new_string":"b{idx}"}}"#),
+            };
+            let mut err = "Error: old_string not found".to_string();
+            attach_tool_result_nudges(
+                &mut guard,
+                &sink,
+                "chat-1",
+                &edit_call,
+                &mut err,
+                true,
+                false,
+                0,
+                20,
+                &mut soft,
+                &mut final_nudge,
+            );
+        }
+        assert_eq!(guard.total_nudges(), 1);
+
+        // Non-executed synthetic receipts (DECLINED, NOT_RUN, SKIPPED_STEERED) must NEVER
+        // decay `total_nudges` or clear `edit_fail_streaks`.
+        let synthetic_cases = [
+            ("edit", r#"{"path":"src/lib.rs","old_string":"x","new_string":"y"}"#, DECLINED),
+            ("write", r#"{"path":"src/lib.rs","content":"hi"}"#, SKIPPED_STEERED),
+            ("bash", r#"{"command":"cargo test"}"#, NOT_RUN),
+            ("bash", r#"{"command":"cargo test"}"#, HEADLESS_DECLINED),
+        ];
+        for (idx, (tool, args, receipt)) in synthetic_cases.into_iter().enumerate() {
+            let call = ToolCall {
+                id: format!("s{idx}"),
+                name: tool.into(),
+                arguments: args.into(),
+            };
+            let mut result = receipt.to_string();
+            attach_tool_result_nudges(
+                &mut guard,
+                &sink,
+                "chat-1",
+                &call,
+                &mut result,
+                false,
+                false,
+                0,
+                20,
+                &mut soft,
+                &mut final_nudge,
+            );
+            assert_eq!(result, receipt);
+            assert_eq!(
+                guard.total_nudges(),
+                1,
+                "non-executed {tool} receipt must not decay total_nudges"
+            );
+        }
+
+        // The 3rd executed failed `edit` on `src/lib.rs` must immediately trigger the streak nudge,
+        // proving `edit_fail_streaks` was preserved across all non-executed receipts.
+        let third_edit = ToolCall {
+            id: "e3".into(),
+            name: "edit".into(),
+            arguments: r#"{"path":"src/lib.rs","old_string":"a3","new_string":"b3"}"#.into(),
+        };
+        let mut third_err = "Error: old_string not found".to_string();
+        attach_tool_result_nudges(
+            &mut guard,
+            &sink,
+            "chat-1",
+            &third_edit,
+            &mut third_err,
+            true,
+            false,
+            0,
+            20,
+            &mut soft,
+            &mut final_nudge,
+        );
+        assert!(
+            third_err.contains("`edit` failed 3× on `src/lib.rs`"),
+            "expected preserved edit_fail_streaks to trigger on 3rd failure, got: {third_err}"
+        );
+        assert_eq!(guard.total_nudges(), 2);
+    }
+
+    #[test]
+    fn build_bg_compaction_chat_excludes_compacted_history_and_preserves_before_index() {
+        let mut chat = Chat::new("proj-1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "old-0"}),
+            json!({"role": "assistant", "content": "old-1"}),
+            json!({"role": "user", "content": "old-2"}),
+            json!({"role": "assistant", "content": "old-3"}),
+            json!({"role": "user", "content": "active-4"}),
+            json!({"role": "user", "content": "split-turn-user-5"}),
+            json!({"role": "assistant", "content": "split-turn-assistant-6"}),
+            json!({"role": "user", "content": "tail-7"}),
+            json!({"role": "assistant", "content": "tail-8"}),
+            json!({"role": "user", "content": "tail-9"}),
+        ];
+        chat.set_compaction_with_files(
+            4,
+            "earlier summary".into(),
+            vec!["a.rs".into()],
+            vec!["b.rs".into()],
+        );
+
+        let plan = context::CompactionPlan {
+            split_index: 7,
+            is_split_turn: true,
+            turn_user_index: Some(5),
+            read_files: vec!["a.rs".into(), "c.rs".into()],
+            modified_files: vec!["b.rs".into()],
+        };
+        let budget = ContextBudget::for_window_and_wire(32_000, WireProtocol::OpenAiCompletions);
+
+        // Non-Anthropic wire: slices strictly `start..split_index` (4..7) and rebases indices.
+        let (openai_chat, openai_plan) =
+            build_bg_compaction_chat(&chat, &plan, WireProtocol::OpenAiCompletions);
+        assert_eq!(openai_chat.messages.len(), 3);
+        assert_eq!(openai_chat.messages[0]["content"], "active-4");
+        assert_eq!(openai_chat.messages[2]["content"], "split-turn-assistant-6");
+        assert_eq!(openai_chat.compaction.as_ref().unwrap().before_index, 0);
+        assert_eq!(openai_plan.split_index, 3);
+        assert_eq!(openai_plan.turn_user_index, Some(1));
+        assert_eq!(
+            context::build_compaction_prompt_with_scale(&openai_chat, &openai_plan, 32_000, None, 100),
+            context::build_compaction_prompt_with_scale(&chat, &plan, 32_000, None, 100),
+        );
+
+        // Anthropic wire: excludes compacted `0..4` while retaining active tail `4..10` for cache hits.
+        let anthropic_budget =
+            ContextBudget::for_window_and_wire(32_000, WireProtocol::AnthropicMessages);
+        let (anth_chat, anth_plan) =
+            build_bg_compaction_chat(&chat, &plan, WireProtocol::AnthropicMessages);
+        assert_eq!(anth_chat.messages.len(), 6);
+        assert_eq!(anth_chat.messages[0]["content"], "active-4");
+        assert_eq!(anth_chat.messages[5]["content"], "tail-9");
+        assert_eq!(anth_chat.compaction.as_ref().unwrap().before_index, 0);
+        assert_eq!(anth_plan.split_index, 3);
+        assert_eq!(anth_plan.turn_user_index, Some(1));
+        assert_eq!(
+            context::build_cached_compaction_messages(
+                &anth_chat,
+                &anth_plan,
+                WireProtocol::AnthropicMessages,
+                &anthropic_budget,
+                None,
+            ),
+            context::build_cached_compaction_messages(
+                &chat,
+                &plan,
+                WireProtocol::AnthropicMessages,
+                &anthropic_budget,
+                None,
+            ),
+        );
+        assert_eq!(
+            context::build_compaction_prompt_with_scale(&anth_chat, &anth_plan, 32_000, None, 100),
+            context::build_compaction_prompt_with_scale(&chat, &plan, 32_000, None, 100),
+        );
+
+        // Applying the finished background summary with the ORIGINAL plan keeps `before_index == 7`.
+        let _ = budget;
+        chat.set_compaction_with_files(
+            plan.split_index,
+            "new summary".into(),
+            plan.read_files.clone(),
+            plan.modified_files.clone(),
+        );
+        assert_eq!(chat.compaction.as_ref().unwrap().before_index, 7);
+    }
+
+    #[test]
+    fn turn_recovery_state_reset_clears_flags_and_openai_prompt_tokens() {
+        let mut guard = DoomLoopGuard::default();
+        for _ in 0..DoomLoopGuard::THRESHOLD {
+            guard.record("read", r#"{"path":"a"}"#, "ok");
+        }
+        assert_eq!(guard.total_nudges(), 1);
+
+        let mut recovery = TurnRecoveryState {
+            last_reported_prompt_tokens: Some(42_000),
+            truncation_recovered: true,
+            repetition_recovered: true,
+            intent_nudges: 1,
+            malformed_tool_nudges: 2,
+            stop_hook_retries: 2,
+            is_first_request_of_prompt: false,
+        };
+        recovery.reset_on_user_input(WireProtocol::AnthropicMessages, &mut guard);
+        assert_eq!(recovery.last_reported_prompt_tokens, Some(42_000));
+        assert!(!recovery.truncation_recovered);
+        assert!(!recovery.repetition_recovered);
+        assert_eq!(recovery.intent_nudges, 0);
+        assert_eq!(recovery.malformed_tool_nudges, 0);
+        assert_eq!(recovery.stop_hook_retries, 0);
+        assert!(recovery.is_first_request_of_prompt);
+        assert_eq!(guard.total_nudges(), 0);
+
+        recovery.reset_on_user_input(WireProtocol::OpenAiCompletions, &mut guard);
+        assert_eq!(recovery.last_reported_prompt_tokens, None);
+    }
 }
 

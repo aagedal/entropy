@@ -41,6 +41,9 @@ pub const DEFAULT_LOCAL_SUBAGENT_DURATION_SECS: u64 = 120;
 pub const DEFAULT_CLOUD_SUBAGENT_DURATION_SECS: u64 = 240;
 
 const NOT_RUN: &str = "Not run: the user stopped the agent.";
+/// Bounded grace period given to an in-flight tool future to observe `tool_cancel_rx` and run
+/// cooperative teardown (killing child processes or sending remote stop RPCs) before force-drop.
+const TOOL_CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 /// Tracks active local sub-agents so a single sub-agent on `CapableLocal` still pins
 /// `SUBAGENT_CACHE_SLOT` (protecting the parent's Slot 0 KV cache), while concurrent local
@@ -185,6 +188,65 @@ enum BudgetStopReason {
     TokenBudget,
     TimeBudget,
     DoomLoop,
+}
+
+impl BudgetStopReason {
+    fn synthesis_limit_label(self) -> &'static str {
+        match self {
+            Self::StepLimit => "research step limit",
+            Self::TokenBudget => "research token budget",
+            Self::TimeBudget => "research time budget",
+            Self::DoomLoop => "repeated tool-call loop limit",
+        }
+    }
+
+    fn fallback_label(self) -> &'static str {
+        match self {
+            Self::StepLimit => "step limit",
+            Self::TokenBudget => "token budget",
+            Self::TimeBudget => "wall-clock budget",
+            Self::DoomLoop => "doom-loop guard",
+        }
+    }
+
+    fn empty_synthesis_message(self) -> String {
+        format!(
+            "Sub-agent reached its {} without a final summary.",
+            self.fallback_label()
+        )
+    }
+}
+
+fn budget_exhausted_reason(
+    sub_budget: SubagentBudget,
+    est_cumulative_tokens: u64,
+    elapsed: Duration,
+) -> Option<BudgetStopReason> {
+    if sub_budget
+        .max_tokens
+        .is_some_and(|cap| est_cumulative_tokens >= cap)
+    {
+        return Some(BudgetStopReason::TokenBudget);
+    }
+    if sub_budget.max_duration.is_some_and(|cap| elapsed >= cap) {
+        return Some(BudgetStopReason::TimeBudget);
+    }
+    None
+}
+
+fn can_retry_step_within_budget(
+    step: usize,
+    max_steps: usize,
+    sub_budget: SubagentBudget,
+    est_cumulative_tokens: u64,
+    elapsed: Duration,
+    parent_cancelled: bool,
+    subagent_cancelled: bool,
+) -> bool {
+    step + 1 < max_steps
+        && !parent_cancelled
+        && !subagent_cancelled
+        && budget_exhausted_reason(sub_budget, est_cumulative_tokens, elapsed).is_none()
 }
 
 /// Execution mode for an isolated sub-agent.
@@ -591,7 +653,15 @@ pub async fn run_subagent_loop_with_capabilities(
         let Some(p) = persistence else {
             return "Sub-agent error: `resume` requires sub-agent transcript persistence.".into();
         };
-        match p.store.load(&p.project_id, resume_id) {
+        let store = p.store.clone();
+        let project_id = p.project_id.clone();
+        let resume_id_owned = resume_id.to_string();
+        let load_res =
+            tokio::task::spawn_blocking(move || store.load(&project_id, &resume_id_owned))
+                .await
+                .map_err(|e| anyhow::anyhow!("chat load task failed: {e}"))
+                .and_then(|r| r);
+        match load_res {
             Ok(loaded) => {
                 let belongs_to_parent = loaded
                     .subagent
@@ -617,14 +687,17 @@ pub async fn run_subagent_loop_with_capabilities(
     // Validate mode capabilities and set up the workspace / ephemeral worktree BEFORE mutating or
     // persisting `child_chat` or emitting `SubagentEvent::Started`, so pre-flight failures leave
     // any resumed child transcript untouched and avoid orphan failed chats on disk.
-    let prior_patch_path: Option<std::path::PathBuf> = loaded_resume_chat
+    let prior_patch_candidate: Option<std::path::PathBuf> = loaded_resume_chat
         .as_ref()
         .and_then(|c| c.subagent.as_ref())
         .and_then(|m| m.patch_path.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_file());
+        .map(std::path::PathBuf::from);
+    let prior_patch_path: Option<std::path::PathBuf> = match prior_patch_candidate {
+        Some(path) if tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) => Some(path),
+        _ => None,
+    };
     let mut worktree: Option<EphemeralWorktree> = None;
     let mut resume_patch_warning: Option<String> = None;
     let preflight: anyhow::Result<Result<(Workspace, String), String>> = async {
@@ -669,13 +742,14 @@ pub async fn run_subagent_loop_with_capabilities(
                     .map(|f| f.path.as_path())
                     .ok_or_else(|| anyhow::anyhow!("workspace has no root folder"))?;
                 let wt = tokio::select! {
-                    res = EphemeralWorktree::create(main_folder, &req.id) => res?,
+                    biased;
                     _ = wait_cancelled(&mut parent_cancel) => {
                         return Ok(Err(NOT_RUN.to_string()));
                     }
                     _ = wait_cancelled(&mut subagent_cancel) => {
                         return Ok(Err("Stopped by user.".to_string()));
                     }
+                    res = EphemeralWorktree::create(main_folder, &req.id) => res?,
                 };
                 // When resuming a previous `worktree` sub-agent, re-apply its saved patch into the
                 // fresh worktree so prior edits remain present on disk.
@@ -774,27 +848,27 @@ pub async fn run_subagent_loop_with_capabilities(
         loaded
             .messages
             .push(json!({ "role": "user", "content": req.prompt }));
-        let _ = p.store.save(&mut loaded);
+        let _ = p.store.save_async(&mut loaded).await;
         prior_messages = loaded.messages.clone();
         Some(loaded)
+    } else if let Some(p) = persistence {
+        let mut chat = Chat::new_subagent(
+            &p.project_id,
+            parent_chat_id,
+            &req.id,
+            &req.role,
+            &req.title,
+            model_label,
+        );
+        if let Some(meta) = chat.subagent.as_mut() {
+            meta.mode = Some(req.mode.label().to_string());
+        }
+        chat.messages
+            .push(json!({ "role": "user", "content": req.prompt }));
+        let _ = p.store.save_async(&mut chat).await;
+        Some(chat)
     } else {
-        persistence.map(|p| {
-            let mut chat = Chat::new_subagent(
-                &p.project_id,
-                parent_chat_id,
-                &req.id,
-                &req.role,
-                &req.title,
-                model_label,
-            );
-            if let Some(meta) = chat.subagent.as_mut() {
-                meta.mode = Some(req.mode.label().to_string());
-            }
-            chat.messages
-                .push(json!({ "role": "user", "content": req.prompt }));
-            let _ = p.store.save(&mut chat);
-            chat
-        })
+        None
     };
     let child_chat_id = child_chat.as_ref().map(|c| c.id.clone());
     if _resume_lock.is_none()
@@ -843,6 +917,7 @@ pub async fn run_subagent_loop_with_capabilities(
         tokio::select! {
             _ = wait_cancelled(&mut p_fwd) => { let _ = fwd_tx.send(true); }
             _ = wait_cancelled(&mut s_fwd) => { let _ = fwd_tx.send(true); }
+            _ = wait_deadline(deadline) => { let _ = fwd_tx.send(true); }
         }
     }));
 
@@ -864,29 +939,39 @@ pub async fn run_subagent_loop_with_capabilities(
         }
         let main_ws_root = folders.first().map(|f| f.path.as_path());
         if let Some(root) = main_ws_root {
-            for name in ["AGENTS.md", "CLAUDE.md"] {
-                let p = root.join(name);
-                if let Ok(canon_root) = std::fs::canonicalize(root)
-                    && let Ok(canon_p) = std::fs::canonicalize(&p)
-                    && canon_p.starts_with(&canon_root)
-                    && std::fs::metadata(&canon_p).is_ok_and(|m| m.is_file())
-                    && let Ok(raw) = std::fs::read_to_string(&canon_p)
-                {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty() {
-                        system_text.push_str(&format!(
-                            "\n\nProject instructions ({name}):\n{}",
-                            crate::tools::clip(trimmed, 2_000)
-                        ));
-                        break;
+            let root_buf = root.to_path_buf();
+            if let Ok(extra_sections) = tokio::task::spawn_blocking(move || {
+                let mut sections = String::new();
+                if let Ok(canon_root) = std::fs::canonicalize(&root_buf) {
+                    for name in ["AGENTS.md", "CLAUDE.md"] {
+                        let p = root_buf.join(name);
+                        if let Ok(canon_p) = std::fs::canonicalize(&p)
+                            && canon_p.starts_with(&canon_root)
+                            && std::fs::metadata(&canon_p).is_ok_and(|m| m.is_file())
+                            && let Ok(raw) = std::fs::read_to_string(&canon_p)
+                        {
+                            let trimmed = raw.trim();
+                            if !trimmed.is_empty() {
+                                sections.push_str(&format!(
+                                    "\n\nProject instructions ({name}):\n{}",
+                                    crate::tools::clip(trimmed, 2_000)
+                                ));
+                                break;
+                            }
+                        }
                     }
                 }
-            }
-            if let Some(mem) = crate::prompt::load_project_memory(root) {
-                system_text.push_str(&format!(
-                    "\n\nProject memory (.entropy/MEMORY.md):\n{}",
-                    crate::tools::clip(&mem, 1_500)
-                ));
+                if let Some(mem) = crate::prompt::load_project_memory(&root_buf) {
+                    sections.push_str(&format!(
+                        "\n\nProject memory (.entropy/MEMORY.md):\n{}",
+                        crate::tools::clip(&mem, 1_500)
+                    ));
+                }
+                sections
+            })
+            .await
+            {
+                system_text.push_str(&extra_sections);
             }
         }
         let tools = workspace.definitions();
@@ -932,8 +1017,11 @@ pub async fn run_subagent_loop_with_capabilities(
         let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
 
         for step in 0..max_steps {
-            if *parent_cancel.borrow() || *subagent_cancel.borrow() {
+            if *parent_cancel.borrow() {
                 return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
+            }
+            if *subagent_cancel.borrow() {
+                return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
             }
             let mut active = context::active_messages_for_wire_slice(&messages, wire);
             let (prune_report, mut step_est_prompt) = context::apply_pruning_epoch_with_observed(
@@ -948,9 +1036,7 @@ pub async fn run_subagent_loop_with_capabilities(
             if prune_report.epoch_triggered {
                 last_reported_prompt_tokens = None;
                 workspace.clear_read_cache();
-                if let Some(chat) = child_chat.as_mut() {
-                    chat.prune_state = prune_state.clone();
-                }
+                sync_prune_state(&mut child_chat, &prune_state);
             }
 
             let step_endpoint_override = next_step_effort_override.take().map(|eff| {
@@ -964,13 +1050,14 @@ pub async fn run_subagent_loop_with_capabilities(
                 let mut overflow_retried = false;
                 loop {
                     let step_res = tokio::select! {
-                        r = stream_subagent_reply(&req.id, &client, active_endpoint, &system_text, &active, &tools, observer) => r,
+                        biased;
                         _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                         _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                         _ = wait_deadline(deadline) => {
                             stop_reason = BudgetStopReason::TimeBudget;
                             break None;
                         }
+                        r = stream_subagent_reply(&req.id, &client, active_endpoint, &system_text, &active, &tools, observer) => r,
                     };
                     match step_res {
                         Ok(r) => break Some(r),
@@ -982,6 +1069,7 @@ pub async fn run_subagent_loop_with_capabilities(
                             {
                                 last_reported_prompt_tokens = None;
                                 workspace.clear_read_cache();
+                                sync_prune_state(&mut child_chat, &prune_state);
                                 step_est_prompt =
                                     context::estimate_request_tokens(&system, &active, &tools);
                                 continue;
@@ -1078,17 +1166,29 @@ pub async fn run_subagent_loop_with_capabilities(
             crate::engine::ensure_unique_call_ids_in_messages(&messages, &mut reply.calls);
             let msg = build_assistant_message(&reply, wire, true);
             messages.push(msg.clone());
+            let mut persisted_msg = msg;
+            mask_assistant_message(&mut persisted_msg, &secret_masker);
             save_child_message(
                 persistence,
                 &mut child_chat,
-                msg,
+                persisted_msg,
                 "running",
                 has_usage.then_some(cumulative_usage),
                 started_at,
-            );
+            )
+            .await;
 
             if reply.calls.is_empty() {
                 let trimmed = reply.content.trim();
+                let can_retry = can_retry_step_within_budget(
+                    step,
+                    max_steps,
+                    sub_budget,
+                    est_cumulative_tokens,
+                    started_at.elapsed(),
+                    *parent_cancel.borrow(),
+                    *subagent_cancel.borrow(),
+                );
                 if let Some(abort) = &reply.repetition_abort {
                     let base = if trimmed.is_empty() {
                         format!(
@@ -1108,11 +1208,7 @@ pub async fn run_subagent_loop_with_capabilities(
                     return Ok(SubagentOutcome::Completed(final_text));
                 }
                 if (reply.is_truncated() || reply.is_cut_mid_thought()) && trimmed.is_empty() {
-                    if !truncation_retried
-                        && step + 1 < max_steps
-                        && !*parent_cancel.borrow()
-                        && !*subagent_cancel.borrow()
-                    {
+                    if !truncation_retried && can_retry {
                         truncation_retried = true;
                         if reply.is_cut_mid_thought() {
                             next_step_effort_override = Some(match wire {
@@ -1138,7 +1234,8 @@ pub async fn run_subagent_loop_with_capabilities(
                             "running",
                             has_usage.then_some(cumulative_usage),
                             started_at,
-                        );
+                        )
+                        .await;
                         continue;
                     }
                     let base = "Sub-agent response was truncated at the token limit before producing a final summary.".to_string();
@@ -1150,13 +1247,11 @@ pub async fn run_subagent_loop_with_capabilities(
                 }
                 let sub_tool_names = crate::engine::offered_tool_names(&tools);
                 if !malformed_tool_retried
+                    && can_retry
                     && !sub_tool_names.is_empty()
                     && !reply.is_truncated()
                     && !reply.is_cut_mid_thought()
                     && !reply.is_refusal()
-                    && step + 1 < max_steps
-                    && !*parent_cancel.borrow()
-                    && !*subagent_cancel.borrow()
                     && crate::engine::contains_unparsed_tool_call(&reply.content, &sub_tool_names)
                 {
                     malformed_tool_retried = true;
@@ -1175,17 +1270,16 @@ pub async fn run_subagent_loop_with_capabilities(
                         "running",
                         has_usage.then_some(cumulative_usage),
                         started_at,
-                    );
+                    )
+                    .await;
                     continue;
                 }
                 if !intent_nudged
+                    && can_retry
                     && !sub_tool_names.is_empty()
                     && !reply.is_truncated()
                     && !reply.is_cut_mid_thought()
                     && !reply.is_refusal()
-                    && step + 1 < max_steps
-                    && !*parent_cancel.borrow()
-                    && !*subagent_cancel.borrow()
                     && crate::engine::is_short_intent_without_action(trimmed)
                 {
                     intent_nudged = true;
@@ -1204,7 +1298,8 @@ pub async fn run_subagent_loop_with_capabilities(
                         "running",
                         has_usage.then_some(cumulative_usage),
                         started_at,
-                    );
+                    )
+                    .await;
                     continue;
                 }
                 let base = if reply.is_truncated() {
@@ -1227,12 +1322,9 @@ pub async fn run_subagent_loop_with_capabilities(
                     &reply.calls,
                     &[],
                     NOT_RUN,
-                    false,
+                    0..0,
                     observer,
-                    persistence,
                     &mut child_chat,
-                    has_usage.then_some(cumulative_usage),
-                    started_at,
                     &secret_masker,
                 );
                 return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
@@ -1244,27 +1336,12 @@ pub async fn run_subagent_loop_with_capabilities(
                     &reply.calls,
                     &[],
                     reason,
-                    false,
+                    0..0,
                     observer,
-                    persistence,
                     &mut child_chat,
-                    has_usage.then_some(cumulative_usage),
-                    started_at,
                     &secret_masker,
                 );
                 return Ok(SubagentOutcome::Cancelled(reason.to_string()));
-            }
-
-            for sub_call in &reply.calls {
-                let (verb, subject) = summarize_subagent_call(sub_call);
-                if let Some(obs) = observer {
-                    obs.on_event(SubagentEvent::StepStarted {
-                        id: req.id.clone(),
-                        step_id: sub_call.id.clone(),
-                        verb,
-                        subject,
-                    });
-                }
             }
 
             let all_readonly = reply.calls.iter().all(|c| {
@@ -1272,6 +1349,9 @@ pub async fn run_subagent_loop_with_capabilities(
                     || (c.name == "lsp" && !crate::lsp::is_lsp_mutating_args(&c.arguments))
             });
             let outputs: Vec<String> = if all_readonly {
+                for sub_call in &reply.calls {
+                    emit_step_started(observer, &req.id, sub_call);
+                }
                 let reply_ref = &reply;
                 let futs = reply.calls.iter().map(|sub_call| {
                     let ws_ref = &workspace;
@@ -1295,67 +1375,67 @@ pub async fn run_subagent_loop_with_capabilities(
                             .await
                     }
                 });
-                tokio::select! {
-                    res = join_all(futs) => res,
-                    _ = wait_cancelled(&mut parent_cancel) => {
+                match run_tool_future_with_grace(
+                    join_all(futs),
+                    &mut parent_cancel,
+                    &mut subagent_cancel,
+                    deadline,
+                    &tool_cancel_tx,
+                    TOOL_CANCEL_GRACE,
+                )
+                .await
+                {
+                    ToolWaitOutcome::Completed(res) => res,
+                    ToolWaitOutcome::ParentCancelled => {
                         record_cancelled_tool_batch(
                             &req.id,
                             &reply.calls,
                             &[],
                             NOT_RUN,
-                            true,
+                            0..reply.calls.len(),
                             observer,
-                            persistence,
                             &mut child_chat,
-                            has_usage.then_some(cumulative_usage),
-                            started_at,
                             &secret_masker,
                         );
                         return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
                     }
-                    _ = wait_cancelled(&mut subagent_cancel) => {
+                    ToolWaitOutcome::SubagentCancelled => {
                         let reason = "Stopped by user.";
                         record_cancelled_tool_batch(
                             &req.id,
                             &reply.calls,
                             &[],
                             reason,
-                            true,
+                            0..reply.calls.len(),
                             observer,
-                            persistence,
                             &mut child_chat,
-                            has_usage.then_some(cumulative_usage),
-                            started_at,
                             &secret_masker,
                         );
                         return Ok(SubagentOutcome::Cancelled(reason.to_string()));
                     }
-                    _ = wait_deadline(deadline) => {
-                        let _ = tool_cancel_tx.send(true);
+                    ToolWaitOutcome::DeadlineExceeded => {
                         stop_reason = BudgetStopReason::TimeBudget;
-                        reply.calls.iter().map(|_| "Error: Sub-agent wall-clock budget reached.".to_string()).collect()
+                        reply
+                            .calls
+                            .iter()
+                            .map(|_| "Error: Sub-agent wall-clock budget reached.".to_string())
+                            .collect()
                     }
                 }
             } else {
-                // Mutating or shell calls run sequentially with destructive-command denylist enforcement.
+                // Mutating or shell calls run sequentially with destructive-command denylist enforcement,
+                // emitting StepStarted right before each call and StepFinished right after it completes.
                 let mut seq_out = Vec::with_capacity(reply.calls.len());
-                for sub_call in &reply.calls {
-                    if stop_reason == BudgetStopReason::TimeBudget {
-                        seq_out.push("Error: Sub-agent wall-clock budget reached.".to_string());
-                        continue;
-                    }
+                for (call_idx, sub_call) in reply.calls.iter().enumerate() {
                     if *parent_cancel.borrow() {
                         record_cancelled_tool_batch(
                             &req.id,
                             &reply.calls,
                             &seq_out,
                             NOT_RUN,
-                            true,
+                            0..0,
                             observer,
-                            persistence,
                             &mut child_chat,
-                            has_usage.then_some(cumulative_usage),
-                            started_at,
                             &secret_masker,
                         );
                         return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
@@ -1367,144 +1447,94 @@ pub async fn run_subagent_loop_with_capabilities(
                             &reply.calls,
                             &seq_out,
                             reason,
-                            true,
+                            0..0,
                             observer,
-                            persistence,
                             &mut child_chat,
-                            has_usage.then_some(cumulative_usage),
-                            started_at,
                             &secret_masker,
                         );
                         return Ok(SubagentOutcome::Cancelled(reason.to_string()));
                     }
-                    if crate::engine::sse::is_truncated_tool_call(&reply, sub_call) {
-                        seq_out.push(truncated_tool_call_error(&sub_call.name));
-                        continue;
-                    }
-                    let mut effective_args = sub_call.arguments.clone();
-                    if sub_call.name == "bash" {
-                        // Repair bash arguments against the schema BEFORE evaluating policy gates
-                        // so stringified booleans (`"background": "true"`) or trailing-comma JSON
-                        // cannot bypass `Verify` mode's background-daemon prohibition.
-                        let bash_schema = crate::wire::find_tool_parameters_schema(&tools, "bash");
-                        effective_args = crate::wire::repair_tool_arguments_with_schema(
-                            if effective_args.trim().is_empty() {
-                                "{}"
-                            } else {
-                                &effective_args
-                            },
-                            bash_schema,
-                        );
-                        let cmd = extract_bash_command(&effective_args);
-                        if let Some(reason) = caps.rules.check_denied_command(&cmd) {
-                            seq_out.push(format!("Error: Blocked by safety rule ({reason})."));
-                            continue;
-                        }
-                        // In `Verify` mode, enforce the read-only/verification contract: allow only
-                        // safe verification commands (built-in safe commands + user `allow_commands`,
-                        // without shell metacharacters) and disallow background daemons.
-                        if req.mode == SubagentMode::Verify {
-                            let parsed_obj = serde_json::from_str::<Value>(&effective_args)
-                                .ok()
-                                .filter(Value::is_object);
-                            let Some(obj) = parsed_obj else {
-                                seq_out.push(
-                                    "Error: `bash` arguments must be a valid JSON object in `verify` mode."
-                                        .to_string(),
+                    emit_step_started(observer, &req.id, sub_call);
+
+                    let res = if stop_reason == BudgetStopReason::TimeBudget {
+                        "Error: Sub-agent wall-clock budget reached.".to_string()
+                    } else if crate::engine::sse::is_truncated_tool_call(&reply, sub_call) {
+                        truncated_tool_call_error(&sub_call.name)
+                    } else {
+                        match prepare_subagent_tool_args(sub_call, &tools, req.mode, &caps.rules) {
+                            Err(err_msg) => err_msg,
+                            Ok(effective_args) => {
+                                let tool_fut = workspace.run_streaming_for_call_masked(
+                                    &sub_call.id,
+                                    &sub_call.name,
+                                    &effective_args,
+                                    Some(inline_cap),
+                                    false,
+                                    tool_cancel_rx.clone(),
+                                    None,
+                                    Some(&secret_masker),
                                 );
-                                continue;
-                            };
-                            let is_bg = match obj.get("background") {
-                                Some(Value::Bool(b)) => *b,
-                                Some(Value::String(s)) => {
-                                    !s.trim().is_empty() && !s.eq_ignore_ascii_case("false")
-                                }
-                                Some(Value::Null) | None => false,
-                                Some(_) => true,
-                            };
-                            if is_bg {
-                                seq_out.push(
-                                    "Error: `verify` sub-agent cannot launch background processes."
-                                        .to_string(),
-                                );
-                                continue;
-                            }
-                            match caps.rules.evaluate(
-                                "bash",
-                                &effective_args,
-                                crate::engine::ApprovalPolicy::Commands,
-                                None,
-                                &[],
-                                &[],
-                                false,
-                            ) {
-                                crate::approval::ApprovalDecision::Allow => {}
-                                crate::approval::ApprovalDecision::Deny { reason } => {
-                                    seq_out.push(format!(
-                                        "Error: Blocked by safety rule ({reason})."
-                                    ));
-                                    continue;
-                                }
-                                crate::approval::ApprovalDecision::Ask => {
-                                    seq_out.push(
-                                        "Error: Blocked in `verify` mode — only safe read-only/verification commands (e.g. tests, linters, builds without shell chaining) are permitted without approval."
-                                            .to_string(),
-                                    );
-                                    continue;
+                                match run_tool_future_with_grace(
+                                    tool_fut,
+                                    &mut parent_cancel,
+                                    &mut subagent_cancel,
+                                    deadline,
+                                    &tool_cancel_tx,
+                                    TOOL_CANCEL_GRACE,
+                                )
+                                .await
+                                {
+                                    ToolWaitOutcome::Completed(r) => r,
+                                    ToolWaitOutcome::ParentCancelled => {
+                                        record_cancelled_tool_batch(
+                                            &req.id,
+                                            &reply.calls,
+                                            &seq_out,
+                                            NOT_RUN,
+                                            call_idx..(call_idx + 1),
+                                            observer,
+                                            &mut child_chat,
+                                            &secret_masker,
+                                        );
+                                        return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
+                                    }
+                                    ToolWaitOutcome::SubagentCancelled => {
+                                        let reason = "Stopped by user.";
+                                        record_cancelled_tool_batch(
+                                            &req.id,
+                                            &reply.calls,
+                                            &seq_out,
+                                            reason,
+                                            call_idx..(call_idx + 1),
+                                            observer,
+                                            &mut child_chat,
+                                            &secret_masker,
+                                        );
+                                        return Ok(SubagentOutcome::Cancelled(reason.to_string()));
+                                    }
+                                    ToolWaitOutcome::DeadlineExceeded => {
+                                        stop_reason = BudgetStopReason::TimeBudget;
+                                        "Error: Sub-agent wall-clock budget reached.".to_string()
+                                    }
                                 }
                             }
-                        }
-                    }
-                    let res = tokio::select! {
-                        r = workspace.run_streaming_for_call_masked(
-                            &sub_call.id,
-                            &sub_call.name,
-                            &effective_args,
-                            Some(inline_cap),
-                            false,
-                            tool_cancel_rx.clone(),
-                            None,
-                            Some(&secret_masker),
-                        ) => r,
-                        _ = wait_cancelled(&mut parent_cancel) => {
-                            record_cancelled_tool_batch(
-                                &req.id,
-                                &reply.calls,
-                                &seq_out,
-                                NOT_RUN,
-                                true,
-                                observer,
-                                persistence,
-                                &mut child_chat,
-                                has_usage.then_some(cumulative_usage),
-                                started_at,
-                                &secret_masker,
-                            );
-                            return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string()));
-                        }
-                        _ = wait_cancelled(&mut subagent_cancel) => {
-                            let reason = "Stopped by user.";
-                            record_cancelled_tool_batch(
-                                &req.id,
-                                &reply.calls,
-                                &seq_out,
-                                reason,
-                                true,
-                                observer,
-                                persistence,
-                                &mut child_chat,
-                                has_usage.then_some(cumulative_usage),
-                                started_at,
-                                &secret_masker,
-                            );
-                            return Ok(SubagentOutcome::Cancelled(reason.to_string()));
-                        }
-                        _ = wait_deadline(deadline) => {
-                            let _ = tool_cancel_tx.send(true);
-                            stop_reason = BudgetStopReason::TimeBudget;
-                            "Error: Sub-agent wall-clock budget reached.".to_string()
                         }
                     };
+                    if observer.is_some() {
+                        let failed = tool_output_failed(&sub_call.name, &res);
+                        let mut preview_msg =
+                            crate::attachments::build_tool_message(&sub_call.id, &res);
+                        secret_masker.mask_tool_message(&mut preview_msg);
+                        emit_step_finished_from_msg(
+                            observer,
+                            &req.id,
+                            sub_call,
+                            &preview_msg,
+                            &res,
+                            failed,
+                            &secret_masker,
+                        );
+                    }
                     seq_out.push(res);
                 }
                 seq_out
@@ -1536,8 +1566,7 @@ pub async fn run_subagent_loop_with_capabilities(
 
             for (call_idx, (sub_call, mut tool_out)) in reply.calls.iter().zip(outputs).enumerate()
             {
-                let failed = tool_out.starts_with("Error:")
-                    || (sub_call.name == "bash" && has_nonzero_exit_code(&tool_out));
+                let failed = tool_output_failed(&sub_call.name, &tool_out);
                 if let Some(nudge) = doom_guard.record(&sub_call.name, &sub_call.arguments, &tool_out)
                 {
                     crate::attachments::append_tool_result_note(&mut tool_out, &format!("\n\n{nudge}"));
@@ -1557,27 +1586,30 @@ pub async fn run_subagent_loop_with_capabilities(
                 }
                 let mut tool_msg = crate::attachments::build_tool_message(&sub_call.id, &tool_out);
                 secret_masker.mask_tool_message(&mut tool_msg);
-                if let Some(obs) = observer {
-                    let display_out =
-                        subagent_step_display_text(&tool_msg, &tool_out, &secret_masker);
-                    obs.on_event(SubagentEvent::StepFinished {
-                        id: req.id.clone(),
-                        step_id: sub_call.id.clone(),
+                if all_readonly {
+                    emit_step_finished_from_msg(
+                        observer,
+                        &req.id,
+                        sub_call,
+                        &tool_msg,
+                        &tool_out,
                         failed,
-                        preview: display_out.chars().take(600).collect(),
-                        full_output: display_out.into_owned(),
-                    });
+                        &secret_masker,
+                    );
                 }
                 messages.push(tool_msg.clone());
-                save_child_message(
-                    persistence,
-                    &mut child_chat,
-                    tool_msg,
-                    "running",
-                    has_usage.then_some(cumulative_usage),
-                    started_at,
-                );
+                if let Some(chat) = child_chat.as_mut() {
+                    chat.messages.push(tool_msg);
+                }
             }
+            finalize_child_meta(
+                persistence,
+                &mut child_chat,
+                "running",
+                has_usage.then_some(cumulative_usage),
+                started_at,
+            )
+            .await;
 
             if doom_guard.total_nudges() >= 3 {
                 stop_reason = BudgetStopReason::DoomLoop;
@@ -1604,12 +1636,7 @@ pub async fn run_subagent_loop_with_capabilities(
         if *subagent_cancel.borrow() {
             return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
         }
-        let limit_label = match stop_reason {
-            BudgetStopReason::StepLimit => "research step limit",
-            BudgetStopReason::TokenBudget => "research token budget",
-            BudgetStopReason::TimeBudget => "research time budget",
-            BudgetStopReason::DoomLoop => "repeated tool-call loop limit",
-        };
+        let limit_label = stop_reason.synthesis_limit_label();
         let synthesis_prompt = json!({
             "role": "user",
             "content": format!("You reached your {limit_label}. Do not call any more tools. Synthesize all findings gathered so far (exact file paths, symbols, line numbers, and direct answers) into a concise final summary.")
@@ -1627,7 +1654,8 @@ pub async fn run_subagent_loop_with_capabilities(
             "synthesizing",
             has_usage.then_some(cumulative_usage),
             started_at,
-        );
+        )
+        .await;
 
         let _ = context::apply_pruning_epoch_with_observed(
             &system,
@@ -1638,6 +1666,7 @@ pub async fn run_subagent_loop_with_capabilities(
             Some(&calibrator),
             last_reported_prompt_tokens,
         );
+        sync_prune_state(&mut child_chat, &prune_state);
         let synthesis_timeout = subagent_synthesis_timeout(endpoint.context_window);
         let synth_deadline = tokio::time::Instant::now() + synthesis_timeout;
         let mut synth_tools: &[Value] = &tools;
@@ -1647,12 +1676,13 @@ pub async fn run_subagent_loop_with_capabilities(
             let mut no_tools_fallback_used = false;
             loop {
                 let synth_res = tokio::select! {
-                    r = stream_subagent_reply_with_options(&req.id, &client, endpoint, &system_text, &active, synth_tools, disable_tool_calls, observer) => r,
+                    biased;
                     _ = wait_cancelled(&mut parent_cancel) => return Ok(SubagentOutcome::Cancelled(NOT_RUN.to_string())),
                     _ = wait_cancelled(&mut subagent_cancel) => return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string())),
                     _ = tokio::time::sleep_until(synth_deadline) => {
                         Err(anyhow::anyhow!("sub-agent synthesis timed out after {}s", synthesis_timeout.as_secs()))
                     }
+                    r = stream_subagent_reply_with_options(&req.id, &client, endpoint, &system_text, &active, synth_tools, disable_tool_calls, observer) => r,
                 };
                 match synth_res {
                     Ok(r) => {
@@ -1694,38 +1724,47 @@ pub async fn run_subagent_loop_with_capabilities(
                     {
                         overflow_retried = true;
                         if context::emergency_prune_tool_outputs(&mut active, &mut prune_state) > 0 {
+                            sync_prune_state(&mut child_chat, &prune_state);
                             continue;
                         }
-                        if worktree.is_some() {
-                            let (salvaged, patch, clean_diff) = finalize_worktree_summary(
-                                format!("Sub-agent synthesis failed ({err}), but worktree edits were saved:"),
+                        if let Some((salvaged, patch, clean_diff)) =
+                            try_salvage_worktree_on_synthesis_error(
+                                &err,
                                 worktree.as_ref(),
                                 &req.id,
                                 main_ws_root,
+                                persistence,
+                                &mut child_chat,
+                                has_usage.then_some(cumulative_usage),
+                                started_at,
+                                &secret_masker,
                             )
-                            .await;
-                            if patch.is_some() {
-                                saved_patch_path = patch;
-                                worktree_diff_clean = clean_diff;
-                                return Ok(SubagentOutcome::Completed(salvaged));
-                            }
+                            .await
+                        {
+                            saved_patch_path = Some(patch);
+                            worktree_diff_clean = clean_diff;
+                            return Ok(SubagentOutcome::Completed(salvaged));
                         }
                         return Err(err);
                     }
                     Err(err) => {
-                        if worktree.is_some() {
-                            let (salvaged, patch, clean_diff) = finalize_worktree_summary(
-                                format!("Sub-agent synthesis failed ({err}), but worktree edits were saved:"),
+                        if let Some((salvaged, patch, clean_diff)) =
+                            try_salvage_worktree_on_synthesis_error(
+                                &err,
                                 worktree.as_ref(),
                                 &req.id,
                                 main_ws_root,
+                                persistence,
+                                &mut child_chat,
+                                has_usage.then_some(cumulative_usage),
+                                started_at,
+                                &secret_masker,
                             )
-                            .await;
-                            if patch.is_some() {
-                                saved_patch_path = patch;
-                                worktree_diff_clean = clean_diff;
-                                return Ok(SubagentOutcome::Completed(salvaged));
-                            }
+                            .await
+                        {
+                            saved_patch_path = Some(patch);
+                            worktree_diff_clean = clean_diff;
+                            return Ok(SubagentOutcome::Completed(salvaged));
                         }
                         return Err(err);
                     }
@@ -1741,7 +1780,8 @@ pub async fn run_subagent_loop_with_capabilities(
         );
         // Synthesis does not execute tool calls; omit any tool_calls so resuming this child
         // chat never starts after an unanswered assistant tool-call message.
-        let synth_msg = build_assistant_message(&synth_reply, wire, false);
+        let mut synth_msg = build_assistant_message(&synth_reply, wire, false);
+        mask_assistant_message(&mut synth_msg, &secret_masker);
         save_child_message(
             persistence,
             &mut child_chat,
@@ -1749,11 +1789,12 @@ pub async fn run_subagent_loop_with_capabilities(
             "done",
             has_usage.then_some(cumulative_usage),
             started_at,
-        );
+        )
+        .await;
 
         let summary = synth_reply.content.trim().to_string();
         let base_summary = if summary.is_empty() {
-            "Sub-agent reached its step limit without a final summary.".to_string()
+            stop_reason.empty_synthesis_message()
         } else {
             summary
         };
@@ -1788,7 +1829,8 @@ pub async fn run_subagent_loop_with_capabilities(
                     meta.patch_path = None;
                 }
             }
-            finalize_child_meta(persistence, &mut child_chat, "done", final_usage, started_at);
+            finalize_child_meta(persistence, &mut child_chat, "done", final_usage, started_at)
+                .await;
             if let Some(obs) = observer {
                 obs.on_event(SubagentEvent::Completed {
                     id: req.id.clone(),
@@ -1814,7 +1856,8 @@ pub async fn run_subagent_loop_with_capabilities(
                 "cancelled",
                 final_usage,
                 started_at,
-            );
+            )
+            .await;
             if let Some(obs) = observer {
                 obs.on_event(SubagentEvent::Cancelled {
                     id: req.id.clone(),
@@ -1833,7 +1876,8 @@ pub async fn run_subagent_loop_with_capabilities(
                 &format!("failed: {e:#}"),
                 final_usage,
                 started_at,
-            );
+            )
+            .await;
             if let Some(obs) = observer {
                 obs.on_event(SubagentEvent::Failed {
                     id: req.id.clone(),
@@ -1853,23 +1897,232 @@ fn truncated_tool_call_error(tool_name: &str) -> String {
     )
 }
 
+enum ToolWaitOutcome<T> {
+    Completed(T),
+    ParentCancelled,
+    SubagentCancelled,
+    DeadlineExceeded,
+}
+
+async fn run_tool_future_with_grace<T, F>(
+    tool_fut: F,
+    parent_cancel: &mut watch::Receiver<bool>,
+    subagent_cancel: &mut watch::Receiver<bool>,
+    deadline: Option<tokio::time::Instant>,
+    tool_cancel_tx: &watch::Sender<bool>,
+    grace: Duration,
+) -> ToolWaitOutcome<T>
+where
+    F: Future<Output = T>,
+{
+    if *parent_cancel.borrow() {
+        let _ = tool_cancel_tx.send(true);
+        return ToolWaitOutcome::ParentCancelled;
+    }
+    if *subagent_cancel.borrow() {
+        let _ = tool_cancel_tx.send(true);
+        return ToolWaitOutcome::SubagentCancelled;
+    }
+    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+        let _ = tool_cancel_tx.send(true);
+        return ToolWaitOutcome::DeadlineExceeded;
+    }
+    tokio::pin!(tool_fut);
+    let interrupt = tokio::select! {
+        biased;
+        _ = wait_cancelled(parent_cancel) => ToolWaitOutcome::ParentCancelled,
+        _ = wait_cancelled(subagent_cancel) => ToolWaitOutcome::SubagentCancelled,
+        _ = wait_deadline(deadline) => ToolWaitOutcome::DeadlineExceeded,
+        res = &mut tool_fut => return ToolWaitOutcome::Completed(res),
+    };
+    let _ = tool_cancel_tx.send(true);
+    let _ = tokio::time::timeout(grace, &mut tool_fut).await;
+    interrupt
+}
+
+fn tool_output_failed(tool_name: &str, tool_out: &str) -> bool {
+    tool_out.starts_with("Error:") || (tool_name == "bash" && has_nonzero_exit_code(tool_out))
+}
+
+fn emit_step_started(observer: Option<&dyn SubagentObserver>, req_id: &str, sub_call: &ToolCall) {
+    if let Some(obs) = observer {
+        let (verb, subject) = summarize_subagent_call(sub_call);
+        obs.on_event(SubagentEvent::StepStarted {
+            id: req_id.to_string(),
+            step_id: sub_call.id.clone(),
+            verb,
+            subject,
+        });
+    }
+}
+
+fn emit_step_finished_from_msg(
+    observer: Option<&dyn SubagentObserver>,
+    req_id: &str,
+    sub_call: &ToolCall,
+    tool_msg: &Value,
+    tool_out: &str,
+    failed: bool,
+    secret_masker: &crate::secrets::SecretMasker,
+) {
+    if let Some(obs) = observer {
+        let display_out = subagent_step_display_text(tool_msg, tool_out, secret_masker);
+        obs.on_event(SubagentEvent::StepFinished {
+            id: req_id.to_string(),
+            step_id: sub_call.id.clone(),
+            failed,
+            preview: display_out.chars().take(600).collect(),
+            full_output: display_out.into_owned(),
+        });
+    }
+}
+
+fn prepare_subagent_tool_args(
+    sub_call: &ToolCall,
+    tools: &[Value],
+    mode: SubagentMode,
+    rules: &ApprovalRules,
+) -> Result<String, String> {
+    if sub_call.name != "bash" {
+        return Ok(sub_call.arguments.clone());
+    }
+    // Repair bash arguments against the schema BEFORE evaluating policy gates
+    // so stringified booleans (`"background": "true"`) or trailing-comma JSON
+    // cannot bypass `Verify` mode's background-daemon prohibition.
+    let bash_schema = crate::wire::find_tool_parameters_schema(tools, "bash");
+    let effective_args = crate::wire::repair_tool_arguments_with_schema(
+        if sub_call.arguments.trim().is_empty() {
+            "{}"
+        } else {
+            &sub_call.arguments
+        },
+        bash_schema,
+    );
+    let cmd = extract_bash_command(&effective_args);
+    if let Some(reason) = rules.check_denied_command(&cmd) {
+        return Err(format!("Error: Blocked by safety rule ({reason})."));
+    }
+    // In `Verify` mode, enforce the read-only/verification contract: allow only
+    // safe verification commands (built-in safe commands + user `allow_commands`,
+    // without shell metacharacters) and disallow background daemons.
+    if mode == SubagentMode::Verify {
+        let parsed_obj = serde_json::from_str::<Value>(&effective_args)
+            .ok()
+            .filter(Value::is_object);
+        let Some(obj) = parsed_obj else {
+            return Err(
+                "Error: `bash` arguments must be a valid JSON object in `verify` mode.".to_string(),
+            );
+        };
+        let is_bg = match obj.get("background") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) => !s.trim().is_empty() && !s.eq_ignore_ascii_case("false"),
+            Some(Value::Null) | None => false,
+            Some(_) => true,
+        };
+        if is_bg {
+            return Err(
+                "Error: `verify` sub-agent cannot launch background processes.".to_string(),
+            );
+        }
+        match rules.evaluate(
+            "bash",
+            &effective_args,
+            crate::engine::ApprovalPolicy::Commands,
+            None,
+            &[],
+            &[],
+            false,
+        ) {
+            crate::approval::ApprovalDecision::Allow => {}
+            crate::approval::ApprovalDecision::Deny { reason } => {
+                return Err(format!("Error: Blocked by safety rule ({reason})."));
+            }
+            crate::approval::ApprovalDecision::Ask => {
+                return Err(
+                    "Error: Blocked in `verify` mode — only safe read-only/verification commands (e.g. tests, linters, builds without shell chaining) are permitted without approval."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(effective_args)
+}
+
+fn sync_prune_state(child_chat: &mut Option<Chat>, prune_state: &crate::context::PruneState) {
+    if let Some(chat) = child_chat.as_mut() {
+        chat.prune_state = prune_state.clone();
+    }
+}
+
+fn mask_assistant_message(msg: &mut Value, secret_masker: &crate::secrets::SecretMasker) {
+    if secret_masker.is_empty() {
+        return;
+    }
+    if let Some(content) = msg.get("content").and_then(Value::as_str)
+        && let std::borrow::Cow::Owned(masked) = secret_masker.mask(content)
+    {
+        msg["content"] = Value::String(masked);
+    }
+    if let Some(reasoning) = msg.get("reasoning").and_then(Value::as_str)
+        && let std::borrow::Cow::Owned(masked) = secret_masker.mask(reasoning)
+    {
+        msg["reasoning"] = Value::String(masked);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_salvage_worktree_on_synthesis_error(
+    err: &anyhow::Error,
+    worktree: Option<&EphemeralWorktree>,
+    req_id: &str,
+    main_ws_root: Option<&std::path::Path>,
+    persistence: Option<&SubagentPersistence>,
+    child_chat: &mut Option<Chat>,
+    usage: Option<TokenUsage>,
+    started_at: Instant,
+    secret_masker: &crate::secrets::SecretMasker,
+) -> Option<(String, std::path::PathBuf, bool)> {
+    worktree?;
+    let (salvaged, patch, clean_diff) = finalize_worktree_summary(
+        format!("Sub-agent synthesis failed ({err}), but worktree edits were saved:"),
+        worktree,
+        req_id,
+        main_ws_root,
+    )
+    .await;
+    let patch = patch?;
+    let mut salvaged_msg = json!({
+        "role": "assistant",
+        "content": salvaged,
+    });
+    mask_assistant_message(&mut salvaged_msg, secret_masker);
+    save_child_message(
+        persistence,
+        child_chat,
+        salvaged_msg,
+        "done",
+        usage,
+        started_at,
+    )
+    .await;
+    Some((salvaged, patch, clean_diff))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_cancelled_tool_batch(
     req_id: &str,
     calls: &[ToolCall],
     completed_outputs: &[String],
     cancel_reason: &str,
-    steps_started: bool,
+    emit_finished_indices: std::ops::Range<usize>,
     observer: Option<&dyn SubagentObserver>,
-    persistence: Option<&SubagentPersistence>,
     child_chat: &mut Option<Chat>,
-    usage: Option<TokenUsage>,
-    started_at: Instant,
     secret_masker: &crate::secrets::SecretMasker,
 ) {
     for (idx, sub_call) in calls.iter().enumerate() {
         let (tool_out, failed) = if let Some(existing) = completed_outputs.get(idx) {
-            (existing.clone(), existing.starts_with("Error:"))
+            (existing.clone(), tool_output_failed(&sub_call.name, existing))
         } else {
             let policy = crate::tools::replay_policy_for_args(&sub_call.name, &sub_call.arguments);
             let receipt = format!(
@@ -1880,23 +2133,21 @@ fn record_cancelled_tool_batch(
         };
         let mut tool_msg = crate::attachments::build_tool_message(&sub_call.id, &tool_out);
         secret_masker.mask_tool_message(&mut tool_msg);
-        if steps_started
-            && let Some(obs) = observer
-        {
-            let display_out = subagent_step_display_text(&tool_msg, &tool_out, secret_masker);
-            obs.on_event(SubagentEvent::StepFinished {
-                id: req_id.to_string(),
-                step_id: sub_call.id.clone(),
+        if emit_finished_indices.contains(&idx) {
+            emit_step_finished_from_msg(
+                observer,
+                req_id,
+                sub_call,
+                &tool_msg,
+                &tool_out,
                 failed,
-                preview: display_out.chars().take(600).collect(),
-                full_output: display_out.into_owned(),
-            });
+                secret_masker,
+            );
         }
         if let Some(chat) = child_chat.as_mut() {
             chat.messages.push(tool_msg);
         }
     }
-    finalize_child_meta(persistence, child_chat, "cancelled", usage, started_at);
 }
 
 fn build_assistant_message(
@@ -1970,7 +2221,24 @@ fn record_usage(
     }
 }
 
-fn save_child_message(
+fn update_child_meta(
+    chat: &mut Chat,
+    status: &str,
+    usage: Option<TokenUsage>,
+    started_at: Instant,
+) {
+    if let Some(meta) = chat.subagent.as_mut() {
+        meta.status = Some(status.to_string());
+        meta.elapsed_ms = Some(started_at.elapsed().as_millis() as u64);
+        if let Some(u) = usage {
+            meta.prompt_tokens = Some(u.prompt_tokens);
+            meta.completion_tokens = Some(u.completion_tokens);
+            meta.total_tokens = Some(u.total_tokens);
+        }
+    }
+}
+
+async fn save_child_message(
     persistence: Option<&SubagentPersistence>,
     child_chat: &mut Option<Chat>,
     message: Value,
@@ -1982,19 +2250,11 @@ fn save_child_message(
         return;
     };
     chat.messages.push(message);
-    if let Some(meta) = chat.subagent.as_mut() {
-        meta.status = Some(status.to_string());
-        meta.elapsed_ms = Some(started_at.elapsed().as_millis() as u64);
-        if let Some(u) = usage {
-            meta.prompt_tokens = Some(u.prompt_tokens);
-            meta.completion_tokens = Some(u.completion_tokens);
-            meta.total_tokens = Some(u.total_tokens);
-        }
-    }
-    let _ = p.store.save(chat);
+    update_child_meta(chat, status, usage, started_at);
+    let _ = p.store.save_async(chat).await;
 }
 
-fn finalize_child_meta(
+async fn finalize_child_meta(
     persistence: Option<&SubagentPersistence>,
     child_chat: &mut Option<Chat>,
     status: &str,
@@ -2004,16 +2264,8 @@ fn finalize_child_meta(
     let (Some(p), Some(chat)) = (persistence, child_chat.as_mut()) else {
         return;
     };
-    if let Some(meta) = chat.subagent.as_mut() {
-        meta.status = Some(status.to_string());
-        meta.elapsed_ms = Some(started_at.elapsed().as_millis() as u64);
-        if let Some(u) = usage {
-            meta.prompt_tokens = Some(u.prompt_tokens);
-            meta.completion_tokens = Some(u.completion_tokens);
-            meta.total_tokens = Some(u.total_tokens);
-        }
-    }
-    let _ = p.store.save(chat);
+    update_child_meta(chat, status, usage, started_at);
+    let _ = p.store.save_async(chat).await;
 }
 
 /// Ready-to-use [`SubagentHandler`] backed by [`run_subagent_loop_with_capabilities`] using a fixed [`ModelEndpoint`].
@@ -2218,6 +2470,29 @@ fn subagent_step_display_text<'a>(
     std::borrow::Cow::Owned(secret_masker.mask(redacted).into_owned())
 }
 
+fn write_new_private_patch_file_with<F>(
+    patch_path: &std::path::Path,
+    write_fn: F,
+) -> std::io::Result<()>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(patch_path)?;
+    if let Err(err) = write_fn(&mut file) {
+        drop(file);
+        let _ = std::fs::remove_file(patch_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 async fn finalize_worktree_summary(
     mut summary: String,
     worktree: Option<&EphemeralWorktree>,
@@ -2244,32 +2519,32 @@ async fn finalize_worktree_summary(
                 .collect();
             let safe_id = if safe_id.is_empty() { "wt".to_string() } else { safe_id };
             let seq = PATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-            let patch_dir = ensure_private_worktree_patch_dir().unwrap_or_else(std::env::temp_dir);
-            let mut rand_bytes = [0u8; 8];
-            let _ = getrandom::fill(&mut rand_bytes);
-            let rand_hex = hex::encode(rand_bytes);
-            // Named `entropy-out-*.txt` inside a private `0700` per-user directory so the parent
-            // workspace's `read` tool can inspect it directly and `git apply` can apply it cleanly.
-            let patch_path = patch_dir.join(format!(
-                "entropy-out-wt-{}-{seq}-{rand_hex}-{safe_id}.txt",
-                std::process::id()
-            ));
-            let written = if !changes.diff.trim().is_empty() {
-                let mut opts = std::fs::OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt as _;
-                    opts.mode(0o600);
-                }
-                opts.open(&patch_path)
-                    .and_then(|mut f| f.write_all(changes.diff.as_bytes()))
-                    .is_ok()
+            let saved_canon = if !changes.diff.trim().is_empty() {
+                let diff_bytes = changes.diff.clone().into_bytes();
+                let safe_id_owned = safe_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let patch_dir =
+                        ensure_private_worktree_patch_dir().unwrap_or_else(std::env::temp_dir);
+                    let mut rand_bytes = [0u8; 8];
+                    let _ = getrandom::fill(&mut rand_bytes);
+                    let rand_hex = hex::encode(rand_bytes);
+                    // Named `entropy-out-*.txt` inside a private `0700` per-user directory so the parent
+                    // workspace's `read` tool can inspect it directly and `git apply` can apply it cleanly.
+                    let patch_path = patch_dir.join(format!(
+                        "entropy-out-wt-{}-{seq}-{rand_hex}-{safe_id_owned}.txt",
+                        std::process::id()
+                    ));
+                    write_new_private_patch_file_with(&patch_path, |f| f.write_all(&diff_bytes))
+                        .ok()
+                        .map(|()| std::fs::canonicalize(&patch_path).unwrap_or(patch_path))
+                })
+                .await
+                .ok()
+                .flatten()
             } else {
-                false
+                None
             };
-            let saved_note = if written {
-                let canon = std::fs::canonicalize(&patch_path).unwrap_or(patch_path);
+            let saved_note = if let Some(canon) = saved_canon {
                 crate::tools::register_offloaded_output_file_for_workspace(
                     canon.clone(),
                     workspace_root.map(std::path::Path::to_path_buf),

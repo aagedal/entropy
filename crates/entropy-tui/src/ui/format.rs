@@ -3,7 +3,8 @@
 use std::borrow::Cow;
 
 use serde_json::Value;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr;
 
 use crate::state::truncate_inline;
 
@@ -231,9 +232,64 @@ fn sanitize_terminal_text_inner(s: &str, preserve_newlines: bool) -> String {
 }
 
 /// Truncates `s` to fit within `max_width` terminal display columns in a single streaming pass
-/// (stripping ANSI escapes, expanding tabs, and stopping immediately once `max_width` is exceeded
-/// so multi-megabyte single lines never stall rendering).
-pub(super) fn truncate_display(s: &str, max_width: usize) -> String {
+/// (stripping ANSI escapes, expanding tabs to 2 spaces, keeping Unicode grapheme clusters intact,
+/// and stopping immediately once `max_width` is exceeded so multi-megabyte single lines never stall).
+pub(crate) fn truncate_display(s: &str, max_width: usize) -> String {
+    truncate_graphemes_impl(s, max_width, false)
+}
+
+/// Like [`truncate_display`], but trims leading/trailing whitespace and collapses internal
+/// whitespace runs (including newlines and tabs) into a single space for compact single-line labels.
+pub(crate) fn truncate_inline_display(s: &str, max_width: usize) -> String {
+    truncate_graphemes_impl(s, max_width, true)
+}
+
+/// Skips one ANSI escape sequence starting at `bytes[esc_idx] == b'\x1b'`, returning the byte
+/// index immediately after the sequence.
+fn skip_ansi_escape(s: &str, esc_idx: usize) -> usize {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = esc_idx + 1;
+    if i >= len {
+        return len;
+    }
+    match bytes[i] {
+        b'[' => {
+            i += 1;
+            while i < len {
+                let b = bytes[i];
+                i += 1;
+                if (b'@'..=b'~').contains(&b) {
+                    break;
+                }
+            }
+            i
+        }
+        b']' => {
+            i += 1;
+            while i < len {
+                if bytes[i] == 0x07 {
+                    return i + 1;
+                }
+                if bytes[i] == 0x1b && i + 1 < len && bytes[i + 1] == b'\\' {
+                    return i + 2;
+                }
+                i += 1;
+            }
+            len
+        }
+        _ => {
+            // Advance past one UTF-8 scalar after ESC.
+            if let Some(ch) = s[i..].chars().next() {
+                i + ch.len_utf8()
+            } else {
+                len
+            }
+        }
+    }
+}
+
+fn truncate_graphemes_impl(s: &str, max_width: usize, collapse_ws: bool) -> String {
     if max_width == 0 {
         return String::new();
     }
@@ -244,76 +300,126 @@ pub(super) fn truncate_display(s: &str, max_width: usize) -> String {
     // the sanitized string actually exceeds `max_width`.
     let mut limit_byte_len = 0usize;
     let mut overflowed = false;
+    let mut pending_space = false;
+    let mut seen_non_ws = false;
 
-    let mut push_clean = |ch: char| -> bool {
-        let w = ch.width().unwrap_or(0);
-        if used + w > max_width {
+    let mut push_grapheme = |g: &str| -> bool {
+        let gw = g.width();
+        if used + gw > max_width {
             overflowed = true;
             return false;
         }
-        out.push(ch);
-        used += w;
+        out.push_str(g);
+        used += gw;
         if used <= limit {
             limit_byte_len = out.len();
         }
         true
     };
 
-    let mut chars = s.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\x1b' => match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
+    // Walk clean UTF-8 slices between ESC/control characters so multi-MB inputs stream lazily via
+    // `UnicodeSegmentation::graphemes(true)` with zero full-string allocation.
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    'outer: while pos < len {
+        let b = bytes[pos];
+        if b == 0x1b {
+            pos = skip_ansi_escape(s, pos);
+            continue;
+        }
+        if b == b'\t' {
+            pos += 1;
+            if collapse_ws {
+                if seen_non_ws {
+                    pending_space = true;
                 }
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
-                            break;
-                        }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            },
-            '\t' => {
-                if !push_clean(' ') || !push_clean(' ') {
-                    break;
-                }
+            } else if !push_grapheme(" ") || !push_grapheme(" ") {
+                break 'outer;
             }
-            '\r' | '\n' => {}
-            c if c.is_control() => {}
-            c => {
-                if !push_clean(c) {
+            continue;
+        }
+        if b == b'\r' || b == b'\n' {
+            pos += 1;
+            if collapse_ws && seen_non_ws {
+                pending_space = true;
+            }
+            continue;
+        }
+        if b < 0x20 || b == 0x7f {
+            pos += 1;
+            continue;
+        }
+        // Scan a contiguous span without ASCII control chars or ESC (or C1 controls).
+        let seg_start = pos;
+        while pos < len {
+            let cur = bytes[pos];
+            if cur < 0x20 || cur == 0x7f {
+                break;
+            }
+            if cur < 0x80 {
+                pos += 1;
+            } else if let Some(ch) = s[pos..].chars().next() {
+                if ch.is_control() {
                     break;
                 }
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if pos == seg_start {
+            // Skip a non-ASCII control char (e.g. C1 U+0080..=U+009F).
+            if let Some(ch) = s[pos..].chars().next() {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        let seg = &s[seg_start..pos];
+        for g in seg.graphemes(true) {
+            if collapse_ws && g.chars().all(char::is_whitespace) {
+                if seen_non_ws {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if collapse_ws {
+                if pending_space {
+                    pending_space = false;
+                    if !push_grapheme(" ") {
+                        break 'outer;
+                    }
+                }
+                seen_non_ws = true;
+            }
+            if !push_grapheme(g) {
+                break 'outer;
             }
         }
     }
 
     if overflowed {
+        if max_width <= 1 {
+            return "…".into();
+        }
         out.truncate(limit_byte_len);
         out.push('…');
     }
     out
 }
 
-/// Display-width-aware word wrapper so rounded bubbles never overflow or misalign.
+/// Display-width-aware word wrapper (clamped to a minimum of 8 columns for chat bubbles).
 pub(super) fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
+    wrap_plain_exact(text, max_width.max(8))
+}
+
+/// Display-width-aware grapheme-safe word wrapper honoring exact widths down to 1 column.
+pub(super) fn wrap_plain_exact(text: &str, max_width: usize) -> Vec<String> {
     let clean = sanitize_terminal_multiline_cow(text);
-    let max_w = max_width.max(8);
+    let max_w = max_width.max(1);
     let mut lines = Vec::new();
     for para in clean.split('\n') {
         if para.is_empty() {
@@ -335,16 +441,16 @@ pub(super) fn wrap_plain(text: &str, max_width: usize) -> Vec<String> {
                 current_w = 0;
             }
             if word.trim_end().width() > max_w {
-                // Hard-wrap very long unbroken tokens (URLs, paths, hashes).
-                for ch in word.chars() {
-                    let cw = ch.width().unwrap_or(0);
-                    if current_w + cw > max_w && !current.is_empty() {
+                // Hard-wrap very long unbroken tokens (URLs, paths, hashes) on grapheme boundaries.
+                for g in word.graphemes(true) {
+                    let gw = g.width();
+                    if current_w + gw > max_w && !current.is_empty() {
                         lines.push(current.trim_end().to_string());
                         current.clear();
                         current_w = 0;
                     }
-                    current.push(ch);
-                    current_w += cw;
+                    current.push_str(g);
+                    current_w += gw;
                 }
             } else {
                 current.push_str(word);

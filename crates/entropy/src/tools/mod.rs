@@ -236,25 +236,18 @@ struct OffloadedRegistry {
 }
 
 impl OffloadedRegistry {
-    fn insert(&mut self, canonical_file: PathBuf, workspace_scope: Option<PathBuf>, owned_temp: bool) {
-        self.insert_with_limit(
-            canonical_file,
-            workspace_scope,
-            owned_temp,
-            MAX_OFFLOADED_REGISTRY_ENTRIES,
-        );
-    }
-
-    fn insert_with_limit(
+    /// Inserts an already-canonicalized file/scope entry into the registry and returns any evicted
+    /// `owned_temp` paths for the caller to unlink **outside** the registry mutex.
+    fn insert_collecting_evicted(
         &mut self,
         canonical_file: PathBuf,
-        workspace_scope: Option<PathBuf>,
+        canonical_scope: Option<PathBuf>,
         owned_temp: bool,
         limit: usize,
-    ) {
-        let canon_scope = workspace_scope.map(|w| std::fs::canonicalize(&w).unwrap_or(w));
+    ) -> Vec<PathBuf> {
+        let mut evicted_owned = Vec::new();
         let entry = OffloadedEntry {
-            scope: canon_scope,
+            scope: canonical_scope,
             owned_temp,
         };
         if self.entries.insert(canonical_file.clone(), entry).is_none() {
@@ -264,22 +257,36 @@ impl OffloadedRegistry {
                     && let Some(removed) = self.entries.remove(&evicted)
                     && removed.owned_temp
                 {
-                    let _ = std::fs::remove_file(&evicted);
+                    evicted_owned.push(evicted);
                 }
             }
         }
+        evicted_owned
     }
 
-    fn matches(&self, canonical_file: &Path, workspace_scope: Option<&Path>) -> bool {
+    #[cfg(test)]
+    fn insert_with_limit(
+        &mut self,
+        canonical_file: PathBuf,
+        workspace_scope: Option<PathBuf>,
+        owned_temp: bool,
+        limit: usize,
+    ) {
+        let canon_scope = workspace_scope.map(|w| std::fs::canonicalize(&w).unwrap_or(w));
+        let evicted =
+            self.insert_collecting_evicted(canonical_file, canon_scope, owned_temp, limit);
+        for path in evicted {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    fn matches(&self, canonical_file: &Path, canonical_workspace_scope: Option<&Path>) -> bool {
         let Some(entry) = self.entries.get(canonical_file) else {
             return false;
         };
-        match (&entry.scope, workspace_scope) {
+        match (&entry.scope, canonical_workspace_scope) {
             (None, _) | (_, None) => true,
-            (Some(reg), Some(ws)) => {
-                let canon_ws = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
-                reg == &canon_ws
-            }
+            (Some(reg), Some(ws)) => reg.as_path() == ws,
         }
     }
 }
@@ -330,6 +337,9 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
     // If a UI-only display envelope is attached (e.g. exact-match `edit` diff), size and offload
     // strictly against the compact LLM payload while preserving the UI display payload intact.
     let (llm_text, display_opt) = crate::attachments::split_tool_display(text);
+    if llm_text.len() <= max_inline_chars {
+        return text.to_string();
+    }
     let count = llm_text.chars().count();
     if count <= max_inline_chars {
         return text.to_string();
@@ -398,10 +408,20 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
     };
     let offloaded = if written {
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
-        offloaded_output_registry()
+        let canon_scope =
+            workspace_root.map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| w.to_path_buf()));
+        let evicted = offloaded_output_registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(canonical.clone(), workspace_root.map(Path::to_path_buf), true);
+            .insert_collecting_evicted(
+                canonical.clone(),
+                canon_scope,
+                true,
+                MAX_OFFLOADED_REGISTRY_ENTRIES,
+            );
+        for old in evicted {
+            let _ = std::fs::remove_file(&old);
+        }
         let saved_label = if text.contains("bytes cut] …") {
             "captured output (middle truncated during command capture)"
         } else {
@@ -463,7 +483,9 @@ pub(crate) async fn offload_if_large_for_workspace_with_head_pct_async(
     head_pct: usize,
 ) -> String {
     let (llm_text, _) = crate::attachments::split_tool_display(&text);
-    if crate::attachments::is_encoded_tool_image(&text) || llm_text.chars().count() <= max_inline_chars
+    if crate::attachments::is_encoded_tool_image(&text)
+        || llm_text.len() <= max_inline_chars
+        || llm_text.chars().count() <= max_inline_chars
     {
         return text;
     }
@@ -487,18 +509,24 @@ pub(crate) fn register_offloaded_output_file_for_workspace(
     workspace_root: Option<PathBuf>,
 ) {
     let canonical = std::fs::canonicalize(&path).unwrap_or(path);
-    offloaded_output_registry()
+    let canon_scope = workspace_root.map(|w| std::fs::canonicalize(&w).unwrap_or(w));
+    let evicted = offloaded_output_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(canonical, workspace_root, false);
+        .insert_collecting_evicted(canonical, canon_scope, false, MAX_OFFLOADED_REGISTRY_ENTRIES);
+    for old in evicted {
+        let _ = std::fs::remove_file(&old);
+    }
 }
 
 pub(crate) fn is_offloaded_output_file_for_workspace(real: &Path, workspace_root: &Path) -> bool {
     let canonical = std::fs::canonicalize(real).unwrap_or_else(|_| real.to_path_buf());
+    let canon_ws =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let registered = offloaded_output_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .matches(&canonical, Some(workspace_root));
+        .matches(&canonical, Some(&canon_ws));
     if !registered {
         return false;
     }
@@ -514,10 +542,13 @@ pub(super) fn tail_diagnostic(output: &str, max_lines: usize, max_chars: usize) 
     let lines: Vec<&str> = trimmed.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     let joined = lines[start..].join("\n");
-    if joined.chars().count() <= max_chars {
+    if joined.len() <= max_chars {
+        return joined;
+    }
+    let count = joined.chars().count();
+    if count <= max_chars {
         joined
     } else {
-        let count = joined.chars().count();
         let tail: String = joined.chars().skip(count.saturating_sub(max_chars)).collect();
         format!("…{tail}")
     }
@@ -526,6 +557,9 @@ pub(super) fn tail_diagnostic(output: &str, max_lines: usize, max_chars: usize) 
 /// `line` cut to about `max` characters **inline on a single line** with no embedded newlines,
 /// keeping its start and end (`{head} … [N chars omitted] … {tail}`).
 pub fn clip_inline(line: &str, max: usize) -> String {
+    if line.len() <= max {
+        return line.to_string();
+    }
     let count = line.chars().count();
     if count <= max {
         return line.to_string();
@@ -540,6 +574,9 @@ pub fn clip_inline(line: &str, max: usize) -> String {
 
 /// `text` cut to about `max` characters, keeping its start and end.
 pub fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
     let count = text.chars().count();
     if count <= max {
         return text.to_string();
@@ -550,5 +587,59 @@ pub fn clip(text: &str, max: usize) -> String {
     let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
     let omitted = count.saturating_sub(head.chars().count() + tail.chars().count());
     format!("{head}\n… [{omitted} characters cut] …\n{tail}")
+}
+
+#[cfg(test)]
+mod registry_unit_tests {
+    use super::*;
+
+    #[test]
+    fn offloaded_registry_eviction_and_scope_matching_work_without_io_under_lock() {
+        let mut reg = OffloadedRegistry::default();
+        let ws_a = PathBuf::from("/tmp/entropy-ws-a");
+        let ws_b = PathBuf::from("/tmp/entropy-ws-b");
+        let f1 = PathBuf::from("/tmp/entropy-f1.txt");
+        let f2 = PathBuf::from("/tmp/entropy-f2.txt");
+        let f3 = PathBuf::from("/tmp/entropy-f3.txt");
+
+        assert!(
+            reg.insert_collecting_evicted(f1.clone(), Some(ws_a.clone()), true, 2)
+                .is_empty()
+        );
+        assert!(
+            reg.insert_collecting_evicted(f2.clone(), Some(ws_b.clone()), false, 2)
+                .is_empty()
+        );
+        assert!(reg.matches(&f1, Some(&ws_a)));
+        assert!(!reg.matches(&f1, Some(&ws_b)));
+        assert!(reg.matches(&f1, None));
+        assert!(reg.matches(&f2, Some(&ws_b)));
+
+        // Third insert evicts `f1` (owned_temp = true) and returns it for post-lock unlink.
+        let evicted = reg.insert_collecting_evicted(f3.clone(), None, true, 2);
+        assert_eq!(evicted, vec![f1.clone()]);
+        assert!(!reg.matches(&f1, Some(&ws_a)));
+        assert!(reg.matches(&f3, Some(&ws_a)));
+        assert!(reg.matches(&f3, Some(&ws_b)));
+
+        // Fourth insert evicts `f2` (owned_temp = false), so nothing is returned for unlink.
+        let f4 = PathBuf::from("/tmp/entropy-f4.txt");
+        let evicted2 = reg.insert_collecting_evicted(f4, Some(ws_a), true, 2);
+        assert!(evicted2.is_empty());
+        assert!(!reg.matches(&f2, Some(&ws_b)));
+    }
+
+    #[test]
+    fn clip_fast_path_handles_ascii_and_multibyte_correctly() {
+        assert_eq!(clip("hello", 5), "hello");
+        assert_eq!(clip_inline("hello", 5), "hello");
+        // Multi-byte UTF-8: 4 chars, 12 bytes — exceeds byte limit 6, still <= char limit 6.
+        let jp = "あいうえ";
+        assert!(jp.len() > 6);
+        assert_eq!(clip(jp, 6), jp);
+        assert_eq!(clip_inline(jp, 6), jp);
+        assert!(clip("abcdefghij", 6).contains("characters cut"));
+        assert!(clip_inline("abcdefghij", 6).contains("chars omitted"));
+    }
 }
 

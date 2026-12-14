@@ -359,6 +359,7 @@ pub(crate) fn consume_sse_event_with_state(
                     .get("finish_reason")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
+                    && reply.refusal.trim().is_empty()
                 {
                     reply.stop_reason = Some(StopReason::from_openai_finish_reason(reason));
                 }
@@ -464,6 +465,57 @@ fn read_delta_with_state(
         if let Some(arguments) = part["function"]["arguments"].as_str() {
             call.arguments.push_str(arguments);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_chunk_followed_by_stop_finish_reason_preserves_refusal_stop_reason() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = OpenAiStreamState::default();
+
+        let refusal_ev = br#"data: {"choices":[{"index":0,"delta":{"refusal":"I cannot assist with that request."},"finish_reason":null}]}"#;
+        let finish_ev = br#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+
+        consume_sse_event_with_state(refusal_ev, &mut reply, &mut calls, &mut state).unwrap();
+        consume_sse_event_with_state(finish_ev, &mut reply, &mut calls, &mut state).unwrap();
+
+        assert_eq!(reply.refusal, "I cannot assist with that request.");
+        assert_eq!(reply.stop_reason, Some(StopReason::Other("refusal".into())));
+        assert!(reply.is_refusal());
+    }
+
+    #[test]
+    fn normal_text_chunk_followed_by_stop_finish_reason_sets_stop() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+        let mut state = OpenAiStreamState::default();
+
+        let text_ev = br#"data: {"choices":[{"index":0,"delta":{"content":"All done."},"finish_reason":null}]}"#;
+        let finish_ev = br#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+
+        consume_sse_event_with_state(text_ev, &mut reply, &mut calls, &mut state).unwrap();
+        consume_sse_event_with_state(finish_ev, &mut reply, &mut calls, &mut state).unwrap();
+
+        assert_eq!(reply.content, "All done.");
+        assert_eq!(reply.stop_reason, Some(StopReason::Stop));
+        assert!(!reply.is_refusal());
+    }
+
+    #[test]
+    fn refusal_and_stop_in_same_chunk_preserves_refusal_stop_reason() {
+        let mut reply = StreamReply::default();
+        let mut calls = Vec::new();
+
+        let combined_ev = br#"data: {"choices":[{"index":0,"delta":{"refusal":"Policy refusal."},"finish_reason":"stop"}]}"#;
+        consume_sse_event(combined_ev, &mut reply, &mut calls).unwrap();
+
+        assert_eq!(reply.stop_reason, Some(StopReason::Other("refusal".into())));
+        assert!(reply.is_refusal());
     }
 }
 

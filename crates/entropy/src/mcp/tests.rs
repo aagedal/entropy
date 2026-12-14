@@ -32,6 +32,7 @@ fn fake_manager(count: usize) -> McpManager {
         .collect();
     McpManager {
         clients: RwLock::new(HashMap::new()),
+        connect_locks: Mutex::new(HashMap::new()),
         server_configs: HashMap::new(),
         cwd: PathBuf::from("."),
         tools,
@@ -625,6 +626,7 @@ fn validates_mcp_http_urls_and_bounds_definitions_and_list_outputs() {
     });
     let mgr = McpManager {
         clients: RwLock::new(HashMap::new()),
+        connect_locks: Mutex::new(HashMap::new()),
         server_configs: HashMap::new(),
         cwd: PathBuf::from("."),
         tools: vec![McpToolInfo {
@@ -1331,7 +1333,8 @@ async fn oauth_compare_and_swap_preserves_concurrent_interactive_login_token() {
             ..base_rec.clone()
         },
     )
-    .unwrap();
+    .unwrap()
+    .expect("matching CAS must return written record");
     assert_eq!(cas_ok.access_token, "tok-v2");
     assert_eq!(
         McpTokenStore::load(&store_path)
@@ -1360,7 +1363,8 @@ async fn oauth_compare_and_swap_preserves_concurrent_interactive_login_token() {
             ..base_rec.clone()
         },
     )
-    .unwrap();
+    .unwrap()
+    .expect("conflict CAS must return newer on-disk record");
     assert_eq!(cas_conflict.access_token, "tok-interactive");
     assert_eq!(
         McpTokenStore::load(&store_path)
@@ -1378,12 +1382,34 @@ async fn oauth_compare_and_swap_preserves_concurrent_interactive_login_token() {
         McpOAuthTokenRecord {
             access_token: "tok-stale-ts".into(),
             updated_at_unix: 202,
+            ..base_rec.clone()
+        },
+    )
+    .unwrap()
+    .expect("timestamp conflict CAS must return newer on-disk record");
+    assert_eq!(cas_ts_conflict.access_token, "tok-interactive");
+    assert_eq!(cas_ts_conflict.updated_at_unix, 200);
+
+    // Concurrent logout (`remove_and_save`) must NOT be resurrected by a stale CAS write.
+    assert!(
+        McpTokenStore::remove_and_save(&store_path, server_url)
+            .unwrap()
+            .is_some()
+    );
+    let cas_after_logout = McpTokenStore::compare_and_swap_save(
+        &store_path,
+        server_url,
+        "tok-interactive",
+        200,
+        McpOAuthTokenRecord {
+            access_token: "tok-resurrected".into(),
+            updated_at_unix: 203,
             ..base_rec
         },
     )
     .unwrap();
-    assert_eq!(cas_ts_conflict.access_token, "tok-interactive");
-    assert_eq!(cas_ts_conflict.updated_at_unix, 200);
+    assert!(cas_after_logout.is_none());
+    assert!(McpTokenStore::load(&store_path).get(server_url).is_none());
 
     // 2. End-to-end race between `load_or_refresh_stored_token_with_options` and concurrent login.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2103,4 +2129,458 @@ async fn http_mcp_post_jsonrpc_only_commits_session_id_after_valid_body_parse() 
     );
 
     srv.abort();
+}
+
+#[test]
+fn extract_jsonrpc_response_handles_null_id_errors_and_codes() {
+    // 1. JSON-RPC 2.0 `id: null` error response (e.g. Parse error / Invalid Request).
+    let null_id_err = json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": -32700, "message": "Parse error" }
+    });
+    let err = extract_jsonrpc_response(&null_id_err, 42)
+        .expect("id:null error must be surfaced")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("-32700"), "{err}");
+    assert!(err.contains("Parse error"), "{err}");
+
+    // 2. Omitted `id` error response without `method`.
+    let missing_id_err = json!({
+        "jsonrpc": "2.0",
+        "error": { "code": -32600, "message": "Invalid Request" }
+    });
+    let err = extract_jsonrpc_response(&missing_id_err, 42)
+        .expect("missing-id error must be surfaced")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("-32600"), "{err}");
+    assert!(err.contains("Invalid Request"), "{err}");
+
+    // 3. Normal matching-id error includes error code and message.
+    let matched_err = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "error": { "code": -32602, "message": "Invalid params" }
+    });
+    let err = extract_jsonrpc_response(&matched_err, 7)
+        .expect("matching-id error must be surfaced")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("-32602"), "{err}");
+    assert!(err.contains("Invalid params"), "{err}");
+
+    // 4. `id: null` without error or server notifications carrying `method` are ignored.
+    assert!(
+        extract_jsonrpc_response(&json!({"jsonrpc":"2.0","id":null,"result":{}}), 1).is_none()
+    );
+    assert!(
+        extract_jsonrpc_response(
+            &json!({"jsonrpc":"2.0","method":"notifications/message","error":{"code":-1,"message":"x"}}),
+            1
+        )
+        .is_none()
+    );
+
+    // 5. Batch response prefers exact matching id over an unrelated `id: null` error item.
+    let batch = json!([
+        { "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "Bad sibling" } },
+        { "jsonrpc": "2.0", "id": 9, "result": { "ok": true } }
+    ]);
+    let val = extract_jsonrpc_response(&batch, 9).unwrap().unwrap();
+    assert_eq!(val["ok"], true);
+}
+
+#[test]
+fn mcp_tool_cache_save_reloads_and_merges_concurrent_server_manifests() {
+    let dir = std::env::temp_dir().join(format!("entropy-mcp-cache-merge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache_path = dir.join("mcp-tool-cache.json");
+
+    let mk_tool = |server: &str, name: &str, desc: &str| McpToolInfo {
+        qualified_name: qualify_tool_name(server, name),
+        server: server.into(),
+        remote_name: name.into(),
+        description: desc.into(),
+        input_schema: json!({"type": "object", "properties": {}}),
+        read_only_hint: None,
+        destructive_hint: None,
+    };
+
+    // Seed initial cache containing both server A and server B (v1).
+    let mut seed = McpToolCache::default();
+    seed.put_tools("srv_a", "https://a.example.com/mcp", &[mk_tool("srv_a", "ta", "a-v1")]);
+    seed.put_tools("srv_b", "https://b.example.com/mcp", &[mk_tool("srv_b", "tb", "b-v1")]);
+    seed.save(&cache_path);
+
+    // Two concurrent instances load the same initial cache.
+    let mut inst_a = McpToolCache::load(&cache_path);
+    let mut inst_b = McpToolCache::load(&cache_path);
+
+    // Instance A updates server A to v2 and saves.
+    inst_a.put_tools("srv_a", "https://a.example.com/mcp", &[mk_tool("srv_a", "ta", "a-v2")]);
+    inst_a.save(&cache_path);
+
+    // Instance B updates server B to v2 (still holding stale a-v1 in memory) and saves.
+    inst_b.put_tools("srv_b", "https://b.example.com/mcp", &[mk_tool("srv_b", "tb", "b-v2")]);
+    inst_b.put_tools("srv_c", "https://c.example.com/mcp", &[mk_tool("srv_c", "tc", "c-v1")]);
+    inst_b.save(&cache_path);
+
+    // On-disk cache must contain a-v2, b-v2, and c-v1 without clobbering a-v2!
+    let final_cache = McpToolCache::load(&cache_path);
+    assert_eq!(
+        final_cache.get_tools("srv_a", "https://a.example.com/mcp").unwrap()[0].description,
+        "a-v2"
+    );
+    assert_eq!(
+        final_cache.get_tools("srv_b", "https://b.example.com/mcp").unwrap()[0].description,
+        "b-v2"
+    );
+    assert_eq!(
+        final_cache.get_tools("srv_c", "https://c.example.com/mcp").unwrap()[0].description,
+        "c-v1"
+    );
+    assert!(
+        cache_path.with_file_name("mcp-tool-cache.json.lock").exists(),
+        "sibling advisory lock file should be created for mcp-tool-cache.json"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_mcp_client_drains_idle_notifications_answers_idle_ping_multiplexes_and_cancels_without_killing() {
+    let has_python3 = std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|d| d.join("python3").is_file())
+    });
+    if !has_python3 {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("entropy-mcp-mux-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("mock_mux_mcp.py");
+    let events_file = dir.join("events.jsonl");
+
+    let py_body = r#"import json, os, sys, threading, time
+
+EVENTS_PATH = sys.argv[1]
+write_lock = threading.Lock()
+state_lock = threading.Lock()
+cancel_events = {}
+idle_ping_done = threading.Event()
+unknown_req_done = threading.Event()
+flood_done = threading.Event()
+
+def send(obj):
+    line = json.dumps(obj) + "\n"
+    with write_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+def record(event):
+    with open(EVENTS_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(event) + "\n")
+
+def background_idle_probe():
+    # Wait briefly after notifications/initialized so client is completely idle,
+    # then blast >160 KiB of unsolicited notifications (larger than OS pipe buffer),
+    # send a server-to-client `ping`, and send an unknown server request.
+    time.sleep(0.05)
+    chunk = "x" * 2048
+    for i in range(90):
+        send({
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {"seq": i, "data": chunk}
+        })
+    flood_done.set()
+    send({"jsonrpc": "2.0", "id": 9001, "method": "ping", "params": {}})
+    send({"jsonrpc": "2.0", "id": 9002, "method": "unknown/server_req", "params": {}})
+
+def handle_tool_call(req_id, name, args):
+    if name == "slow":
+        delay = float(args.get("delay_ms", 300)) / 1000.0
+        ev = threading.Event()
+        with state_lock:
+            cancel_events[req_id] = ev
+        cancelled = ev.wait(timeout=delay)
+        with state_lock:
+            cancel_events.pop(req_id, None)
+        if cancelled:
+            record({"event": "cancelled", "id": req_id})
+            return
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"content": [{"type": "text", "text": f"slow-done:{os.getpid()}"}]}
+        })
+    elif name == "fast":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"content": [{"type": "text", "text": f"fast-done:{os.getpid()}"}]}
+        })
+    elif name == "probe_status":
+        ok = (
+            flood_done.wait(timeout=5.0)
+            and idle_ping_done.wait(timeout=5.0)
+            and unknown_req_done.wait(timeout=5.0)
+        )
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"content": [{"type": "text", "text": f"probe:{ok}:{os.getpid()}"}]}
+        })
+    elif name == "null_id_error":
+        send({
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request from null id"}
+        })
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}
+        })
+    elif method == "notifications/initialized":
+        threading.Thread(target=background_idle_probe, daemon=True).start()
+    elif method == "tools/list":
+        send({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {
+                "tools": [
+                    {"name": "slow", "description": "Slow tool", "inputSchema": {"type": "object"}},
+                    {"name": "fast", "description": "Fast tool", "inputSchema": {"type": "object"}},
+                    {"name": "probe_status", "description": "Probe status", "inputSchema": {"type": "object"}},
+                    {"name": "null_id_error", "description": "Null ID error", "inputSchema": {"type": "object"}},
+                ]
+            }
+        })
+    elif method == "tools/call":
+        params = msg.get("params", {})
+        threading.Thread(
+            target=handle_tool_call,
+            args=(msg["id"], params.get("name", ""), params.get("arguments", {})),
+            daemon=True,
+        ).start()
+    elif method == "notifications/cancelled":
+        req_id = msg.get("params", {}).get("requestId")
+        record({"event": "got_cancel_notification", "requestId": req_id})
+        with state_lock:
+            ev = cancel_events.get(req_id)
+        if ev is not None:
+            ev.set()
+    elif method is None and msg.get("id") == 9001 and "result" in msg:
+        idle_ping_done.set()
+    elif method is None and msg.get("id") == 9002 and msg.get("error", {}).get("code") == -32601:
+        unknown_req_done.set()
+"#;
+    std::fs::write(&script, py_body).unwrap();
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "mux".into(),
+        McpServerConfig {
+            command: "python3".into(),
+            args: vec![
+                script.display().to_string(),
+                events_file.display().to_string(),
+            ],
+            enabled: true,
+            ..Default::default()
+        },
+    );
+
+    let mgr = Arc::new(McpManager::connect_all(&servers, &dir).await);
+    assert!(mgr.statuses()[0].connected, "{:?}", mgr.statuses()[0].error);
+
+    // 1. Let the client sit idle while the server blasts >180 KiB of notifications and sends an
+    //    idle `ping` + unknown server request. `probe_status` confirms all three completed!
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let probe = mgr
+        .run("mcp__mux__probe_status", "{}", watch::channel(false).1, None)
+        .await;
+    assert!(probe.starts_with("probe:True:"), "idle probe failed: {probe}");
+    let pid = probe.rsplit(':').next().unwrap().to_string();
+
+    // 2. Multiplex two concurrent tool calls on the same StdioMcpClient:
+    //    `fast` must finish well before `slow` (proving no serialization lock held across I/O).
+    let slow_mgr = Arc::clone(&mgr);
+    let fast_mgr = Arc::clone(&mgr);
+    let slow_task = tokio::spawn(async move {
+        let start = Instant::now();
+        let out = slow_mgr
+            .run(
+                "mcp__mux__slow",
+                r#"{"delay_ms": 350}"#,
+                watch::channel(false).1,
+                None,
+            )
+            .await;
+        (out, start.elapsed())
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let fast_start = Instant::now();
+    let fast_out = fast_mgr
+        .run("mcp__mux__fast", "{}", watch::channel(false).1, None)
+        .await;
+    let fast_elapsed = fast_start.elapsed();
+    assert_eq!(fast_out, format!("fast-done:{pid}"));
+    assert!(
+        fast_elapsed < Duration::from_millis(250),
+        "fast call was blocked behind slow call: {fast_elapsed:?}"
+    );
+    let (slow_out, _) = slow_task.await.unwrap();
+    assert_eq!(slow_out, format!("slow-done:{pid}"));
+
+    // 3. Cancel one in-flight call -> sends `notifications/cancelled` without killing the process!
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let cancel_mgr = Arc::clone(&mgr);
+    let cancelled_call = tokio::spawn(async move {
+        cancel_mgr
+            .run("mcp__mux__slow", r#"{"delay_ms": 5000}"#, cancel_rx, None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    cancel_tx.send(true).unwrap();
+    let cancelled_out = cancelled_call.await.unwrap();
+    assert_eq!(cancelled_out, "Not run: the user stopped the agent.");
+
+    // Verify server stays alive with the exact same PID and received `notifications/cancelled`.
+    let after_cancel = mgr
+        .run("mcp__mux__fast", "{}", watch::channel(false).1, None)
+        .await;
+    assert_eq!(
+        after_cancel,
+        format!("fast-done:{pid}"),
+        "cancelling one call must NOT kill or respawn the stdio server"
+    );
+
+    // Poll briefly for the server to flush `events.jsonl`.
+    let mut saw_cancel_notif = false;
+    for _ in 0..20 {
+        if let Ok(text) = std::fs::read_to_string(&events_file)
+            && text.contains("got_cancel_notification")
+        {
+            saw_cancel_notif = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_cancel_notif,
+        "expected server to receive `notifications/cancelled`"
+    );
+
+    // 4. `id: null` error response fails promptly (not 30s timeout) and keeps server alive!
+    let null_err_start = Instant::now();
+    let null_err = mgr
+        .run("mcp__mux__null_id_error", "{}", watch::channel(false).1, None)
+        .await;
+    assert!(
+        null_err_start.elapsed() < Duration::from_secs(2),
+        "id:null error stalled instead of failing promptly"
+    );
+    assert!(
+        null_err.contains("-32600") && null_err.contains("Invalid Request from null id"),
+        "{null_err}"
+    );
+    let still_alive = mgr
+        .run("mcp__mux__fast", "{}", watch::channel(false).1, None)
+        .await;
+    assert_eq!(still_alive, format!("fast-done:{pid}"));
+
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_manager_ensure_client_singleflights_concurrent_lazy_connects() {
+    let dir = std::env::temp_dir().join(format!("entropy-mcp-singleflight-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spawn_log = dir.join("spawns.log");
+    let script = dir.join("slow_init_mcp.sh");
+
+    let sh_body = format!(
+        r#"#!/bin/sh
+echo "spawn" >> "{spawn_log}"
+while IFS= read -r line; do
+  ID=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+*'"method":"initialize"'*)
+  sleep 0.15
+  echo "{{\"jsonrpc\":\"2.0\",\"id\":$ID,\"result\":{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{}}}}}}"
+  ;;
+*'"method":"tools/call"'*)
+  echo "{{\"jsonrpc\":\"2.0\",\"id\":$ID,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}"
+  ;;
+  esac
+done
+"#,
+        spawn_log = spawn_log.display()
+    );
+    std::fs::write(&script, sh_body).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut server_configs = HashMap::new();
+    server_configs.insert(
+        "lazy".into(),
+        McpServerConfig {
+            command: script.display().to_string(),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let mgr = Arc::new(McpManager {
+        clients: RwLock::new(HashMap::new()),
+        connect_locks: Mutex::new(HashMap::new()),
+        server_configs,
+        cwd: dir.clone(),
+        tools: Vec::new(),
+        resources: Vec::new(),
+        prompts: Vec::new(),
+        statuses: Vec::new(),
+    });
+
+    let futs = (0..5).map(|_| {
+        let mgr = Arc::clone(&mgr);
+        async move { mgr.ensure_client("lazy").await.unwrap() }
+    });
+    let clients = join_all(futs).await;
+    for client in &clients[1..] {
+        assert!(
+            Arc::ptr_eq(&clients[0], client),
+            "concurrent ensure_client calls must share the single connected client"
+        );
+    }
+    let spawn_count = std::fs::read_to_string(&spawn_log)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(
+        spawn_count, 1,
+        "ensure_client must singleflight concurrent connects to 1 spawn"
+    );
+
+    drop(clients);
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(&dir);
 }

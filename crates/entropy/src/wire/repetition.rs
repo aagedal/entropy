@@ -11,6 +11,7 @@
 //! non-degenerate prefix, drops any partial tool calls, and emits a clear notice.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use crate::engine::{StopReason, StreamReply, ToolCall};
 
@@ -93,9 +94,9 @@ pub struct RepetitionDetector {
     scanned_bytes: usize,
     newline_scan_offset: usize,
     in_code_fence: bool,
-    recent_lines: VecDeque<(String, usize)>,
-    recent_counts: HashMap<String, usize>,
-    last_norm_line: Option<String>,
+    recent_lines: VecDeque<(Arc<str>, usize)>,
+    recent_counts: HashMap<Arc<str>, usize>,
+    last_norm_line: Option<Arc<str>>,
     consecutive_count: usize,
     consecutive_second_start: usize,
     last_tail_check_bytes: usize,
@@ -166,20 +167,32 @@ impl RepetitionDetector {
                 continue;
             }
 
-            let norm = trimmed.to_string();
-            if self.last_norm_line.as_deref() == Some(norm.as_str()) {
+            let norm: Arc<str> = if let Some(last) = self.last_norm_line.as_ref()
+                && last.as_ref() == trimmed
+            {
                 self.consecutive_count += 1;
                 if self.consecutive_count == 2 {
                     self.consecutive_second_start = line_start;
                 }
+                Arc::clone(last)
             } else {
-                self.last_norm_line = Some(norm.clone());
+                let key = self
+                    .recent_counts
+                    .get_key_value(trimmed)
+                    .map(|(k, _)| Arc::clone(k))
+                    .unwrap_or_else(|| Arc::from(trimmed));
+                self.last_norm_line = Some(Arc::clone(&key));
                 self.consecutive_count = 1;
                 self.consecutive_second_start = line_start;
-            }
+                key
+            };
 
-            self.recent_lines.push_back((norm.clone(), line_start));
-            *self.recent_counts.entry(norm.clone()).or_insert(0) += 1;
+            self.recent_lines.push_back((Arc::clone(&norm), line_start));
+            if let Some(cnt) = self.recent_counts.get_mut(&norm) {
+                *cnt += 1;
+            } else {
+                self.recent_counts.insert(Arc::clone(&norm), 1);
+            }
             if self.recent_lines.len() > RECENT_LINE_WINDOW
                 && let Some((evicted, _)) = self.recent_lines.pop_front()
                 && let Some(cnt) = self.recent_counts.get_mut(&evicted)
@@ -228,22 +241,16 @@ impl RepetitionDetector {
     }
 
     fn check_sliding_tail(&self, text: &str) -> Option<RepetitionAbort> {
-        let (tail_start, tail, tail_chars) = recent_tail_chars(text, TAIL_WINDOW_CHARS);
+        let (tail_start, tail, tail_chars, probes) =
+            recent_tail_with_probes(text, TAIL_WINDOW_CHARS);
         if tail_chars < MIN_TAIL_CHARS {
             return None;
         }
 
-        // Check up to 3 shifted ~60-char probes near the end of the tail so mid-word chunk
-        // boundaries or single trailing glitches do not mask a repeating loop.
-        for shift in [0usize, 30, 60] {
-            if tail_chars < SLIDING_WINDOW_CHARS + shift {
-                continue;
-            }
-            let end_char = tail_chars - shift;
-            let start_char = end_char - SLIDING_WINDOW_CHARS;
-            let Some(probe) = slice_by_char_range(tail, start_char, end_char) else {
-                continue;
-            };
+        // Check up to 3 shifted ~60-char probes near the end of the tail (shifts 0, 30, 60)
+        // extracted during the single backward pass so mid-word chunk boundaries or single
+        // trailing glitches do not mask a repeating loop.
+        for probe in probes.into_iter().flatten() {
             if is_ignored_probe(probe) {
                 continue;
             }
@@ -423,39 +430,81 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-fn recent_tail_chars(text: &str, max_chars: usize) -> (usize, &str, usize) {
+/// Extracts the recent tail (up to `max_chars` Unicode scalar values) and up to 3 shifted
+/// `SLIDING_WINDOW_CHARS`-char probes (shifts 0, 30, and 60 from the end) in a single backward
+/// `char_indices().rev()` pass.
+fn recent_tail_with_probes(text: &str, max_chars: usize) -> (usize, &str, usize, [Option<&str>; 3]) {
+    const MARK_30: usize = SLIDING_WINDOW_CHARS / 2;
+    const MARK_60: usize = SLIDING_WINDOW_CHARS;
+    const MARK_90: usize = SLIDING_WINDOW_CHARS + MARK_30;
+    const MARK_120: usize = SLIDING_WINDOW_CHARS * 2;
+
     let mut count = 0usize;
     let mut start_byte = 0usize;
+    let mut b30 = None;
+    let mut b60 = None;
+    let mut b90 = None;
+    let mut b120 = None;
+
     for (byte_idx, _) in text.char_indices().rev() {
         count += 1;
         start_byte = byte_idx;
+        match count {
+            MARK_30 => b30 = Some(byte_idx),
+            MARK_60 => b60 = Some(byte_idx),
+            MARK_90 => b90 = Some(byte_idx),
+            MARK_120 => b120 = Some(byte_idx),
+            _ => {}
+        }
         if count >= max_chars {
             break;
         }
     }
+
+    let end = text.len();
+    let probes = [
+        b60.map(|s| &text[s..end]),
+        b90.zip(b30).map(|(s, e)| &text[s..e]),
+        b120.zip(b60).map(|(s, e)| &text[s..e]),
+    ];
     if count < max_chars {
-        (0, text, count)
+        (0, text, count, probes)
     } else {
-        (start_byte, &text[start_byte..], count)
+        (start_byte, &text[start_byte..], count, probes)
     }
 }
 
-fn slice_by_char_range(s: &str, start_char: usize, end_char: usize) -> Option<&str> {
-    if start_char >= end_char {
-        return None;
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn recent_tail_with_probes_matches_exact_char_slices_for_utf8() {
+        // Multi-byte UTF-8 characters (2, 3, and 4 bytes) mixed with ASCII.
+        let units = ["a", "é", "日", "🦀"];
+        let text: String = (0..250).map(|i| units[i % units.len()]).collect();
+        let chars: Vec<char> = text.chars().collect();
+
+        let (tail_start, tail, tail_chars, probes) = recent_tail_with_probes(&text, 200);
+        assert_eq!(tail_chars, 200);
+        assert_eq!(tail, &text[tail_start..]);
+        let expected_tail: String = chars[50..250].iter().collect();
+        assert_eq!(tail, expected_tail);
+
+        let expected_p0: String = chars[190..250].iter().collect();
+        let expected_p1: String = chars[160..220].iter().collect();
+        let expected_p2: String = chars[130..190].iter().collect();
+        assert_eq!(probes[0], Some(expected_p0.as_str()));
+        assert_eq!(probes[1], Some(expected_p1.as_str()));
+        assert_eq!(probes[2], Some(expected_p2.as_str()));
+
+        // Short inputs only populate probes that fit.
+        let short_70: String = chars[..70].iter().collect();
+        let (_, _, count_70, probes_70) = recent_tail_with_probes(&short_70, 200);
+        assert_eq!(count_70, 70);
+        let expected_short_p0: String = chars[10..70].iter().collect();
+        assert_eq!(probes_70[0], Some(expected_short_p0.as_str()));
+        assert_eq!(probes_70[1], None);
+        assert_eq!(probes_70[2], None);
     }
-    let mut start_byte = None;
-    let mut end_byte = None;
-    for (ci, (bi, _)) in s.char_indices().enumerate() {
-        if ci == start_char {
-            start_byte = Some(bi);
-        }
-        if ci == end_char {
-            end_byte = Some(bi);
-            break;
-        }
-    }
-    let sb = start_byte?;
-    let eb = end_byte.unwrap_or(s.len());
-    (sb < eb).then_some(&s[sb..eb])
 }

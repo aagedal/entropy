@@ -1,5 +1,7 @@
 //! Modal overlays: help, shortcuts, model/provider/session/skill pickers, rewind, agents, and diff viewer.
 
+use std::collections::HashMap;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -11,8 +13,8 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::{
-    AgentDetailView, AppState, CopyFilterTab, CopyItem, CopyItemKind, Overlay, build_session_tree,
-    filtered_copy_items, filtered_models, filtered_providers, truncate_inline,
+    AgentDetailView, AppState, CachedSessionRow, CopyFilterTab, CopyItem, CopyItemKind, Overlay,
+    build_session_tree, filtered_copy_items, filtered_models, filtered_providers, truncate_inline,
 };
 use super::{
     ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_C_LABEL, ALT_ENTER_LABEL, ALT_M_LABEL, ALT_P_LABEL,
@@ -23,7 +25,7 @@ use super::{
 };
 use super::format::{
     fmt_relative_age, fmt_tokens, sanitize_terminal_multiline, sanitize_terminal_text,
-    sanitize_terminal_text_cow, truncate_display, wrap_plain,
+    sanitize_terminal_text_cow, truncate_display, wrap_plain, wrap_plain_exact,
 };
 use super::transcript::{render_markdown_rows, wrap_with_continuation_prefix};
 
@@ -147,7 +149,53 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             frame.render_stateful_widget(list, popup, &mut list_state);
         }
         Overlay::Sessions { items, filter, selected } => {
-            let rows = build_session_tree(items, filter);
+            let items_ptr = items.as_ptr() as usize;
+            let items_len = items.len();
+            let first_id = items.first().map(|s| s.id.as_str()).unwrap_or("");
+            let last_id = items.last().map(|s| s.id.as_str()).unwrap_or("");
+            let first_updated = items.first().map(|s| s.updated).unwrap_or(0);
+            {
+                let mut cache = state.session_tree_cache.borrow_mut();
+                let hit = cache.valid
+                    && cache.items_ptr == items_ptr
+                    && cache.items_len == items_len
+                    && cache.first_id == first_id
+                    && cache.last_id == last_id
+                    && cache.first_updated == first_updated
+                    && cache.filter == *filter;
+                if !hit {
+                    let id_to_idx: HashMap<&str, usize> = items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| (s.id.as_str(), i))
+                        .collect();
+                    let built = build_session_tree(items, filter);
+                    cache.rows = built
+                        .into_iter()
+                        .filter_map(|row| {
+                            let &item_idx = id_to_idx.get(row.summary.id.as_str())?;
+                            Some(CachedSessionRow {
+                                item_idx,
+                                prefix: row.prefix,
+                                depth: row.depth,
+                                orphaned_branch: row.orphaned_branch,
+                            })
+                        })
+                        .collect();
+                    cache.valid = true;
+                    cache.items_ptr = items_ptr;
+                    cache.items_len = items_len;
+                    cache.first_id.clear();
+                    cache.first_id.push_str(first_id);
+                    cache.last_id.clear();
+                    cache.last_id.push_str(last_id);
+                    cache.first_updated = first_updated;
+                    cache.filter.clear();
+                    cache.filter.push_str(filter);
+                }
+            }
+            let tree_cache = state.session_tree_cache.borrow();
+            let rows = &tree_cache.rows;
             let bottom_hint = if state.confirm_delete_session.is_some() {
                 Span::styled(
                     " Press Ctrl+D again to confirm delete · any other key cancels ",
@@ -195,7 +243,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             let list_items: Vec<ListItem> = rows
                 .iter()
                 .map(|row| {
-                    let c = row.summary;
+                    let c = &items[row.item_idx];
                     let is_active = c.id == state.chat.id;
                     let active = if is_active { "● " } else { "  " };
                     let fork_tag = if row.orphaned_branch {
@@ -377,7 +425,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
         Overlay::HistorySearch { query, selected } => {
-            let matches = state.composer.filtered_history(query);
+            let match_indices = state.cached_history_search_indices(query);
             let block = Block::default()
                 .title(Span::styled(
                     " Reverse History Search (Ctrl+R) ",
@@ -403,7 +451,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     Span::styled(" ⌕ ", Style::default().fg(c_accent())),
                     Span::styled("▏", Style::default().fg(c_accent())),
                     Span::styled(
-                        format!("Filter {} past prompts…", matches.len()),
+                        format!("Filter {} past prompts…", match_indices.len()),
                         Style::default().fg(c_muted()),
                     ),
                 ]
@@ -418,8 +466,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     Span::styled(
                         format!(
                             "  ({} {})",
-                            matches.len(),
-                            if matches.len() == 1 { "match" } else { "matches" }
+                            match_indices.len(),
+                            if match_indices.len() == 1 { "match" } else { "matches" }
                         ),
                         Style::default().fg(c_muted()),
                     ),
@@ -427,7 +475,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             };
             frame.render_widget(Paragraph::new(Line::from(bar_spans)), chunks[0]);
 
-            if matches.is_empty() {
+            if match_indices.is_empty() {
                 frame.render_widget(
                     Paragraph::new(format!("No prompt history matching \"{query}\"."))
                         .style(Style::default().fg(c_muted())),
@@ -436,9 +484,10 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 return;
             }
             let max_w = chunks[1].width.saturating_sub(4).max(16) as usize;
-            let list_items: Vec<ListItem> = matches
+            let list_items: Vec<ListItem> = match_indices
                 .iter()
-                .map(|entry| {
+                .map(|&idx| {
+                    let entry = &state.composer.history[idx];
                     let single_line = entry.replace('\n', " ⏎ ");
                     let clean = sanitize_terminal_text(&single_line);
                     ListItem::new(Line::from(vec![
@@ -451,7 +500,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 })
                 .collect();
             let mut list_state = ListState::default();
-            list_state.select(Some((*selected).min(matches.len().saturating_sub(1))));
+            list_state.select(Some((*selected).min(match_indices.len().saturating_sub(1))));
             let list = List::new(list_items)
                 .highlight_style(list_highlight_style())
                 .highlight_symbol("▸ ");
@@ -1103,15 +1152,25 @@ fn draw_copy_overlay(
         ])
         .split(inner);
 
-    // 1. Category tab bar with live counts.
+    // 1. Category tab bar with single-pass live counts.
+    let mut tab_counts = [0usize; CopyFilterTab::ALL_TABS.len()];
+    for item in items {
+        for (idx, t) in CopyFilterTab::ALL_TABS.iter().enumerate() {
+            if t.matches(item.kind) {
+                tab_counts[idx] += 1;
+            }
+        }
+    }
     let mut tab_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut tab_total = 0usize;
     for (idx, t) in CopyFilterTab::ALL_TABS.iter().enumerate() {
         if idx > 0 {
             tab_spans.push(Span::raw("  "));
         }
-        let count = items.iter().filter(|item| t.matches(item.kind)).count();
+        let count = tab_counts[idx];
         let label = format!(" {} ({count}) ", t.label());
         if *t == tab {
+            tab_total = count;
             let st = if c_accent() == Color::Reset {
                 Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
             } else {
@@ -1128,7 +1187,6 @@ fn draw_copy_overlay(
     frame.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
 
     // 2. Filter bar.
-    let tab_total = items.iter().filter(|item| tab.matches(item.kind)).count();
     draw_filter_bar(frame, chunks[1], filter, tab_total, matches.len());
 
     // 3. List of matching items.
@@ -1166,7 +1224,12 @@ fn draw_copy_overlay(
             let meta = if item.line_count > 1 {
                 format!("  {}L", item.line_count)
             } else {
-                format!("  {}c", item.content.chars().count())
+                let cc = if item.content.is_ascii() {
+                    item.content.len()
+                } else {
+                    item.content.chars().count()
+                };
+                format!("  {cc}c")
             };
             let overhead = num_tag.width() + badge_text.width() + 2 + meta.width();
             let sum_budget = inner_w.saturating_sub(overhead).max(10);
@@ -1198,7 +1261,11 @@ fn draw_copy_overlay(
     // 4 & 5. Live preview pane for the selected item.
     if show_preview {
         let item = matches[sel_idx];
-        let char_count = item.content.chars().count();
+        let char_count = if item.content.is_ascii() {
+            item.content.len()
+        } else {
+            item.content.chars().count()
+        };
         let header_detail = match &item.context {
             Some(ctx) => format!(
                 " Preview: $ {} ({}L · {}c) ",
@@ -1238,15 +1305,18 @@ fn draw_copy_overlay(
             c_surface_bg()
         };
         let mut in_block_comment = false;
-        let raw_lines: Vec<&str> = item.content.lines().collect();
-        let overflow = raw_lines.len() > max_lines;
+        let mut preview_raw: Vec<&str> = Vec::with_capacity(max_lines + 1);
+        for raw in item.content.lines().take(max_lines + 1) {
+            preview_raw.push(raw);
+        }
+        let overflow = preview_raw.len() > max_lines;
         let take_n = if overflow {
             max_lines.saturating_sub(1)
         } else {
-            max_lines
+            preview_raw.len()
         };
         let mut preview_lines: Vec<Line<'static>> = Vec::with_capacity(max_lines);
-        for raw in raw_lines.iter().take(take_n) {
+        for raw in preview_raw.iter().take(take_n) {
             let clean = truncate_display(&sanitize_terminal_text(raw), max_cols.max(8));
             let mut spans = vec![Span::styled(" ", Style::default().bg(bg))];
             if is_code {
@@ -1260,7 +1330,7 @@ fn draw_copy_overlay(
             preview_lines.push(Line::from(spans));
         }
         if overflow {
-            let rem = raw_lines.len() - take_n;
+            let rem = item.line_count.saturating_sub(take_n).max(1);
             preview_lines.push(Line::from(Span::styled(
                 format!(" … +{rem} more line{}", if rem == 1 { "" } else { "s" }),
                 Style::default().fg(c_muted()).bg(bg),
@@ -1471,7 +1541,7 @@ fn render_wrapped_scrollable_lines(
         if plain_buf.is_empty() || plain_buf.width() <= wrap_w {
             total_rows += 1;
         } else {
-            total_rows += wrap_plain(&plain_buf, wrap_w).len().max(1);
+            total_rows += wrap_plain_exact(&plain_buf, wrap_w).len().max(1);
         }
     }
     let max_scroll = total_rows.saturating_sub(area.height as usize);

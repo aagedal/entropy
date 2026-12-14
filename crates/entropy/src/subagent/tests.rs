@@ -1561,3 +1561,623 @@ async fn resumed_worktree_subagent_clears_stale_patch_path_when_changes_are_reve
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn budget_checks_block_retry_paths_when_token_or_duration_cap_reached() {
+    let budget = SubagentBudget {
+        max_steps: 4,
+        max_tokens: Some(1_000),
+        max_duration: Some(Duration::from_secs(30)),
+    };
+
+    assert_eq!(
+        budget_exhausted_reason(budget, 999, Duration::from_secs(29)),
+        None
+    );
+    assert!(can_retry_step_within_budget(
+        0,
+        4,
+        budget,
+        999,
+        Duration::from_secs(29),
+        false,
+        false,
+    ));
+
+    // Token cap reached blocks retry paths even when steps remain.
+    assert_eq!(
+        budget_exhausted_reason(budget, 1_000, Duration::from_secs(5)),
+        Some(BudgetStopReason::TokenBudget)
+    );
+    assert!(!can_retry_step_within_budget(
+        0,
+        4,
+        budget,
+        1_000,
+        Duration::from_secs(5),
+        false,
+        false,
+    ));
+
+    // Wall-clock duration cap reached blocks retry paths even when steps & tokens remain.
+    assert_eq!(
+        budget_exhausted_reason(budget, 200, Duration::from_secs(30)),
+        Some(BudgetStopReason::TimeBudget)
+    );
+    assert!(!can_retry_step_within_budget(
+        0,
+        4,
+        budget,
+        200,
+        Duration::from_secs(30),
+        false,
+        false,
+    ));
+
+    // Step limit and cancellation also block retries.
+    assert!(!can_retry_step_within_budget(
+        3,
+        4,
+        budget,
+        100,
+        Duration::from_secs(1),
+        false,
+        false,
+    ));
+    assert!(!can_retry_step_within_budget(
+        0,
+        4,
+        budget,
+        100,
+        Duration::from_secs(1),
+        true,
+        false,
+    ));
+    assert!(!can_retry_step_within_budget(
+        0,
+        4,
+        budget,
+        100,
+        Duration::from_secs(1),
+        false,
+        true,
+    ));
+
+    // Unbounded token/duration budgets still allow retries while steps remain.
+    let unbounded = SubagentBudget {
+        max_steps: 3,
+        max_tokens: None,
+        max_duration: None,
+    };
+    assert!(can_retry_step_within_budget(
+        1,
+        3,
+        unbounded,
+        u64::MAX,
+        Duration::from_secs(9_999),
+        false,
+        false,
+    ));
+}
+
+#[tokio::test]
+async fn prune_state_syncs_and_persists_after_emergency_pruning() {
+    let dir = std::env::temp_dir().join(format!("entropy-sub-prune-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let persistence = SubagentPersistence {
+        store: store.clone(),
+        project_id: "proj".into(),
+    };
+    let mut chat = Chat::new_subagent("proj", "parent_1", "call_p1", "Explore", "Prune", "local");
+    let big_output = "fn line() {}\n".repeat(400);
+    let mut active = vec![
+        json!({ "role": "user", "content": "inspect repo" }),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "tc_big",
+                    "type": "function",
+                    "function": { "name": "read", "arguments": r#"{"path":"big.rs"}"# }
+                },
+                {
+                    "id": "tc_recent",
+                    "type": "function",
+                    "function": { "name": "read", "arguments": r#"{"path":"small.rs"}"# }
+                }
+            ]
+        }),
+        json!({ "role": "tool", "tool_call_id": "tc_big", "content": big_output }),
+        json!({ "role": "tool", "tool_call_id": "tc_recent", "content": "fn small() {}\n" }),
+    ];
+    chat.messages = active.clone();
+    store.save_async(&mut chat).await.unwrap();
+    let child_id = chat.id.clone();
+
+    let mut prune_state = chat.prune_state.clone();
+    let pruned = context::emergency_prune_tool_outputs(&mut active, &mut prune_state);
+    assert!(pruned > 0, "expected emergency pruning to stub large tool output");
+    assert!(!prune_state.is_empty());
+
+    let mut child_chat = Some(chat);
+    sync_prune_state(&mut child_chat, &prune_state);
+    finalize_child_meta(
+        Some(&persistence),
+        &mut child_chat,
+        "running",
+        None,
+        Instant::now(),
+    )
+    .await;
+
+    let reloaded = store.load("proj", &child_id).unwrap();
+    assert_eq!(
+        reloaded.prune_state, prune_state,
+        "synced prune_state must persist to disk for future resumes"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn worktree_salvage_appends_masked_assistant_message_preserving_role_alternation() {
+    let dir = std::env::temp_dir().join(format!("entropy-sub-salvage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    std::fs::write(dir.join("note.txt"), "before\n").unwrap();
+    run_git(&["add", "note.txt"]);
+    run_git(&["commit", "-m", "init"]);
+
+    let wt = EphemeralWorktree::create(&dir, "sub_salvage_test")
+        .await
+        .expect("create worktree");
+    let secret_val = "sk-salvage-secret-token-987654";
+    std::fs::write(
+        wt.workspace_path.join("note.txt"),
+        format!("after {secret_val}\n"),
+    )
+    .unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let persistence = SubagentPersistence {
+        store: store.clone(),
+        project_id: "proj".into(),
+    };
+    let mut chat = Chat::new_subagent("proj", "parent_1", "sub_salvage_test", "Edit", "Salvage", "local");
+    chat.messages.push(json!({ "role": "user", "content": "edit note.txt" }));
+    chat.messages.push(json!({ "role": "assistant", "content": "editing now" }));
+    // Synthesis prompt was just appended as a `user` message right before synthesis errored.
+    chat.messages.push(json!({ "role": "user", "content": "You reached your research step limit. Synthesize." }));
+    store.save_async(&mut chat).await.unwrap();
+    let child_id = chat.id.clone();
+
+    let masker = crate::secrets::SecretMasker::new([("API_KEY", secret_val)]);
+    let mut child_chat = Some(chat);
+    let err = anyhow::anyhow!("simulated synthesis error");
+    let salvaged = try_salvage_worktree_on_synthesis_error(
+        &err,
+        Some(&wt),
+        "sub_salvage_test",
+        Some(dir.as_path()),
+        Some(&persistence),
+        &mut child_chat,
+        None,
+        Instant::now(),
+        &masker,
+    )
+    .await;
+    wt.cleanup().await;
+
+    let (summary, patch_path, clean_diff) = salvaged.expect("expected salvaged worktree patch");
+    assert!(clean_diff);
+    assert!(patch_path.is_file());
+    assert!(summary.contains("worktree edits were saved"), "{summary}");
+
+    let reloaded = store.load("proj", &child_id).unwrap();
+    assert_eq!(reloaded.messages.len(), 4);
+    assert_eq!(reloaded.messages[2]["role"], "user");
+    assert_eq!(
+        reloaded.messages[3]["role"], "assistant",
+        "salvaged worktree completion must append an assistant message so resume never sees consecutive user turns"
+    );
+    let persisted_content = reloaded.messages[3]["content"].as_str().unwrap();
+    assert!(
+        !persisted_content.contains(secret_val) && persisted_content.contains("REDACTED:"),
+        "salvaged persisted assistant message must mask secrets: {persisted_content}"
+    );
+
+    let _ = std::fs::remove_file(&patch_path);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_new_private_patch_file_cleans_up_partial_file_on_write_failure() {
+    use std::io::Write as _;
+
+    let dir = std::env::temp_dir().join(format!("entropy-sub-partial-patch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Partial write followed by I/O error removes the partially created patch file.
+    let failing_path = dir.join("entropy-out-wt-failing.txt");
+    let res = write_new_private_patch_file_with(&failing_path, |f| {
+        f.write_all(b"diff --git a/a.rs b/a.rs\n")?;
+        Err(std::io::Error::other("simulated disk full"))
+    });
+    assert!(res.is_err());
+    assert!(
+        !failing_path.exists(),
+        "partial patch file must be removed when write_all fails"
+    );
+
+    // 2. Successful write creates the file with expected contents and 0600 mode on Unix.
+    let ok_path = dir.join("entropy-out-wt-ok.txt");
+    write_new_private_patch_file_with(&ok_path, |f| f.write_all(b"complete diff\n")).unwrap();
+    assert_eq!(std::fs::read_to_string(&ok_path).unwrap(), "complete diff\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let mode = std::fs::metadata(&ok_path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 3. Collision with an existing file fails at open without deleting the existing file.
+    let dup = write_new_private_patch_file_with(&ok_path, |f| f.write_all(b"overwrite"));
+    assert!(dup.is_err());
+    assert_eq!(std::fs::read_to_string(&ok_path).unwrap(), "complete diff\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn persisted_assistant_messages_mask_content_and_reasoning_secrets() {
+    let dir = std::env::temp_dir().join(format!("entropy-sub-mask-asst-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let secret = "sk-ant-very-secret-key-99999";
+    let masker = crate::secrets::SecretMasker::new([("ANTHROPIC_API_KEY", secret)]);
+    let reply = crate::StreamReply {
+        content: format!("Found token {secret} in output."),
+        reasoning: format!("Checking whether {secret} was exposed."),
+        reasoning_signature: None,
+        reasoning_blocks: Vec::new(),
+        calls: Vec::new(),
+        usage: None,
+        stop_reason: None,
+        cut_mid_thought: false,
+        reasoning_tokens: 0,
+        repetition_abort: None,
+        refusal: String::new(),
+    };
+
+    let mut persisted_msg = build_assistant_message(&reply, crate::WireProtocol::OpenAiCompletions, false);
+    mask_assistant_message(&mut persisted_msg, &masker);
+
+    let store = ChatStore::at(dir.join("chats"));
+    let persistence = SubagentPersistence {
+        store: store.clone(),
+        project_id: "proj".into(),
+    };
+    let chat = Chat::new_subagent("proj", "parent_1", "call_m1", "Explore", "Mask", "local");
+    let child_id = chat.id.clone();
+    let mut child_chat = Some(chat);
+    save_child_message(
+        Some(&persistence),
+        &mut child_chat,
+        persisted_msg,
+        "done",
+        None,
+        Instant::now(),
+    )
+    .await;
+
+    let reloaded = store.load("proj", &child_id).unwrap();
+    assert_eq!(reloaded.messages.len(), 1);
+    let content = reloaded.messages[0]["content"].as_str().unwrap();
+    let reasoning = reloaded.messages[0]["reasoning"].as_str().unwrap();
+    assert!(
+        !content.contains(secret) && content.contains("REDACTED:"),
+        "persisted assistant content leaked secret: {content}"
+    );
+    assert!(
+        !reasoning.contains(secret) && reasoning.contains("REDACTED:"),
+        "persisted assistant reasoning leaked secret: {reasoning}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stop_reason_labels_and_empty_synthesis_messages_match_actual_reason() {
+    assert_eq!(
+        BudgetStopReason::StepLimit.empty_synthesis_message(),
+        "Sub-agent reached its step limit without a final summary."
+    );
+    assert_eq!(
+        BudgetStopReason::TokenBudget.empty_synthesis_message(),
+        "Sub-agent reached its token budget without a final summary."
+    );
+    assert_eq!(
+        BudgetStopReason::TimeBudget.empty_synthesis_message(),
+        "Sub-agent reached its wall-clock budget without a final summary."
+    );
+    assert_eq!(
+        BudgetStopReason::DoomLoop.empty_synthesis_message(),
+        "Sub-agent reached its doom-loop guard without a final summary."
+    );
+    assert_eq!(BudgetStopReason::StepLimit.synthesis_limit_label(), "research step limit");
+    assert_eq!(BudgetStopReason::TokenBudget.synthesis_limit_label(), "research token budget");
+    assert_eq!(BudgetStopReason::TimeBudget.synthesis_limit_label(), "research time budget");
+    assert_eq!(BudgetStopReason::DoomLoop.synthesis_limit_label(), "repeated tool-call loop limit");
+}
+
+#[tokio::test]
+async fn tool_future_grace_signals_cancel_and_deadline_for_cooperative_teardown() {
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Cooperative tool observes tool_cancel_rx on subagent cancel and exits promptly.
+    let (ptx, mut prx) = watch::channel(false);
+    let (stx, mut srx) = watch::channel(false);
+    let (tool_tx, mut tool_rx) = watch::channel(false);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let torn_down = Arc::new(AtomicBool::new(false));
+    let started_c = started.clone();
+    let torn_down_c = torn_down.clone();
+    let trigger = tokio::spawn(async move {
+        started_c.notified().await;
+        let _ = stx.send(true);
+    });
+    let t0 = Instant::now();
+    let outcome = run_tool_future_with_grace(
+        async move {
+            started.notify_one();
+            wait_cancelled(&mut tool_rx).await;
+            torn_down_c.store(true, Ordering::SeqCst);
+            "cleaned up"
+        },
+        &mut prx,
+        &mut srx,
+        None,
+        &tool_tx,
+        Duration::from_secs(2),
+    )
+    .await;
+    trigger.await.unwrap();
+    assert!(matches!(outcome, ToolWaitOutcome::SubagentCancelled));
+    assert!(torn_down.load(Ordering::SeqCst), "tool must observe cancel and tear down");
+    assert!(
+        t0.elapsed() < Duration::from_millis(400),
+        "cooperative teardown should finish promptly without waiting full grace"
+    );
+    drop(ptx);
+
+    // 2. Deadline triggers tool_cancel_tx and lets cooperative tool tear down.
+    let (_ptx2, mut prx2) = watch::channel(false);
+    let (_stx2, mut srx2) = watch::channel(false);
+    let (tool_tx2, mut tool_rx2) = watch::channel(false);
+    let torn_down2 = Arc::new(AtomicBool::new(false));
+    let torn_down2_c = torn_down2.clone();
+    let deadline = Some(tokio::time::Instant::now() + Duration::from_millis(25));
+    let outcome2 = run_tool_future_with_grace(
+        async move {
+            wait_cancelled(&mut tool_rx2).await;
+            torn_down2_c.store(true, Ordering::SeqCst);
+            "deadline cleaned"
+        },
+        &mut prx2,
+        &mut srx2,
+        deadline,
+        &tool_tx2,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(matches!(outcome2, ToolWaitOutcome::DeadlineExceeded));
+    assert!(torn_down2.load(Ordering::SeqCst));
+
+    // 3. Pre-cancelled future is never polled at all.
+    let (_ptx3, mut prx3) = watch::channel(true);
+    let (_stx3, mut srx3) = watch::channel(false);
+    let (tool_tx3, _tool_rx3) = watch::channel(false);
+    let polled = Arc::new(AtomicBool::new(false));
+    let polled_c = polled.clone();
+    let outcome3 = run_tool_future_with_grace(
+        async move {
+            polled_c.store(true, Ordering::SeqCst);
+            "should not run"
+        },
+        &mut prx3,
+        &mut srx3,
+        None,
+        &tool_tx3,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert!(matches!(outcome3, ToolWaitOutcome::ParentCancelled));
+    assert!(!polled.load(Ordering::SeqCst));
+
+    // 4. Uncooperative tool is force-dropped after bounded grace period.
+    let (_ptx4, mut prx4) = watch::channel(false);
+    let (stx4, mut srx4) = watch::channel(false);
+    let (tool_tx4, _tool_rx4) = watch::channel(false);
+    let started4 = Arc::new(tokio::sync::Notify::new());
+    let started4_c = started4.clone();
+    tokio::spawn(async move {
+        started4_c.notified().await;
+        let _ = stx4.send(true);
+    });
+    let t4 = Instant::now();
+    let outcome4 = run_tool_future_with_grace(
+        async move {
+            started4.notify_one();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        },
+        &mut prx4,
+        &mut srx4,
+        None,
+        &tool_tx4,
+        Duration::from_millis(50),
+    )
+    .await;
+    assert!(matches!(outcome4, ToolWaitOutcome::SubagentCancelled));
+    assert!(t4.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn record_cancelled_tool_batch_marks_nonzero_bash_failed_and_scopes_step_finished() {
+    let calls = vec![
+        ToolCall {
+            id: "c0".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"false"}"#.into(),
+        },
+        ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"sleep 10"}"#.into(),
+        },
+        ToolCall {
+            id: "c2".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"a.rs"}"#.into(),
+        },
+    ];
+    let completed = vec!["failed output\n(exit code 1)".to_string()];
+    let masker = crate::secrets::SecretMasker::default();
+
+    // All-started range checks `has_nonzero_exit_code` for completed bash call c0.
+    let obs_all = RecordingObserver(Mutex::new(Vec::new()));
+    let mut chat_all = Some(Chat::new_subagent("p", "parent", "sub", "Verify", "t", "local"));
+    record_cancelled_tool_batch(
+        "sub",
+        &calls,
+        &completed,
+        "Stopped by user.",
+        0..calls.len(),
+        Some(&obs_all),
+        &mut chat_all,
+        &masker,
+    );
+    let ev_all = obs_all.0.lock().unwrap();
+    assert_eq!(ev_all.len(), 3);
+    assert!(matches!(
+        &ev_all[0],
+        SubagentEvent::StepFinished { step_id, failed: true, .. } if step_id == "c0"
+    ));
+
+    // Sequential active-call range (1..2) emits StepFinished ONLY for in-flight call c1,
+    // while still recording all 3 tool messages in child_chat so no dangling calls remain.
+    let obs_seq = RecordingObserver(Mutex::new(Vec::new()));
+    let mut chat_seq = Some(Chat::new_subagent("p", "parent", "sub", "Verify", "t", "local"));
+    record_cancelled_tool_batch(
+        "sub",
+        &calls,
+        &completed,
+        "Stopped by user.",
+        1..2,
+        Some(&obs_seq),
+        &mut chat_seq,
+        &masker,
+    );
+    let ev_seq = obs_seq.0.lock().unwrap();
+    assert_eq!(ev_seq.len(), 1);
+    assert!(matches!(
+        &ev_seq[0],
+        SubagentEvent::StepFinished { step_id, failed: true, .. } if step_id == "c1"
+    ));
+    let seq_msgs = &chat_seq.as_ref().unwrap().messages;
+    assert_eq!(seq_msgs.len(), 3);
+    assert_eq!(seq_msgs[0]["tool_call_id"], "c0");
+    assert_eq!(seq_msgs[1]["tool_call_id"], "c1");
+    assert_eq!(seq_msgs[2]["tool_call_id"], "c2");
+}
+
+#[tokio::test]
+async fn pre_cancelled_subagent_distinguishes_subagent_vs_parent_cancel_reason() {
+    let dir = std::env::temp_dir().join(format!("entropy-sub-precancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let store = ChatStore::at(dir.join("chats"));
+    let persistence = SubagentPersistence {
+        store: store.clone(),
+        project_id: "proj".into(),
+    };
+    let endpoint = ModelEndpoint::new("http://127.0.0.1:1/v1/chat/completions", "", "local", 32_768);
+    let req = SubagentRequest {
+        id: "call_precancel".into(),
+        role: "Explore".into(),
+        title: "Cancelled".into(),
+        prompt: "Inspect".into(),
+        mode: SubagentMode::ReadOnly,
+        resume: None,
+        max_steps: None,
+    };
+
+    // Subagent-specific cancellation returns "Stopped by user."
+    let (_ptx1, prx1) = watch::channel(false);
+    let (_stx1, srx1) = watch::channel(true);
+    let out_sub = run_subagent_loop_with_capabilities(
+        "proj",
+        "parent_1",
+        &[WorkspaceFolder { path: dir.clone(), writable: false }],
+        &endpoint,
+        "local",
+        &req,
+        prx1,
+        srx1,
+        None,
+        Some(&persistence),
+        SubagentBudget::for_endpoint(&endpoint),
+        None,
+        SubagentCapabilities::default(),
+    )
+    .await;
+    assert_eq!(out_sub, "Stopped by user.");
+
+    // Parent cancellation returns NOT_RUN.
+    let (_ptx2, prx2) = watch::channel(true);
+    let (_stx2, srx2) = watch::channel(false);
+    let out_parent = run_subagent_loop_with_capabilities(
+        "proj",
+        "parent_1",
+        &[WorkspaceFolder { path: dir.clone(), writable: false }],
+        &endpoint,
+        "local",
+        &req,
+        prx2,
+        srx2,
+        None,
+        Some(&persistence),
+        SubagentBudget::for_endpoint(&endpoint),
+        None,
+        SubagentCapabilities::default(),
+    )
+    .await;
+    assert_eq!(out_parent, NOT_RUN);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -25,8 +25,8 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::process::{Child, Command};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc, oneshot, watch};
 
 use crate::config::{McpOAuthConfig, McpServerConfig};
 use crate::engine::ApprovalPolicy;
@@ -163,18 +163,59 @@ impl ServerCapabilities {
 // ---------------------------------------------------------------------------
 
 const MAX_STDERR_TAIL_BYTES: usize = 4_096;
+const STDIO_WRITER_QUEUE_CAPACITY: usize = 128;
 
-struct StdioProcess {
-    _child: Child,
-    #[cfg(unix)]
-    pid: Option<u32>,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    stderr_tail: Arc<std::sync::Mutex<String>>,
-    stderr_task: Option<tokio::task::JoinHandle<()>>,
+struct StdioWriteItem {
+    line: String,
+    ack: Option<oneshot::Sender<Result<(), String>>>,
 }
 
-impl StdioProcess {
+enum StdioDeadReason {
+    Eof,
+    ReadIo(String),
+    WriteIo(String),
+    WriteTimeout,
+    FrameTooLarge(String),
+    Closed,
+}
+
+impl StdioDeadReason {
+    /// Builds the error delivered to already-dispatched pending requests when the transport dies.
+    /// Requests whose writes were already flushed before a later write error must observe
+    /// `TransportRead` (not `TransportWrite`) so side-effecting `tools/call` calls never replay.
+    fn to_pending_error(&self, server_name: &str) -> StdioError {
+        match self {
+            Self::Eof => StdioError::TransportRead(anyhow::anyhow!(
+                "MCP server `{server_name}` closed stdout"
+            )),
+            Self::ReadIo(msg) => StdioError::TransportRead(anyhow::anyhow!("{msg}")),
+            Self::WriteIo(msg) => StdioError::TransportRead(anyhow::anyhow!(
+                "MCP server `{server_name}` stdin write failed: {msg}"
+            )),
+            Self::WriteTimeout => StdioError::TransportRead(anyhow::anyhow!(
+                "MCP server `{server_name}` stdin write timed out"
+            )),
+            Self::FrameTooLarge(msg) => StdioError::FrameTooLarge(msg.clone()),
+            Self::Closed => StdioError::TransportRead(anyhow::anyhow!(
+                "MCP server `{server_name}` transport closed"
+            )),
+        }
+    }
+}
+
+struct StdioShared {
+    server_name: String,
+    pending: std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, StdioError>>>>,
+    alive: AtomicBool,
+    killed: AtomicBool,
+    dead_notify: Notify,
+    child: std::sync::Mutex<Option<Child>>,
+    #[cfg(unix)]
+    pid: Option<u32>,
+    stderr_tail: std::sync::Mutex<String>,
+}
+
+impl StdioShared {
     fn stderr_snippet(&self) -> Option<String> {
         let guard = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
         let trimmed = guard.trim();
@@ -182,30 +223,226 @@ impl StdioProcess {
     }
 }
 
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if pid > 0 {
+        // SAFETY: `pid` is the process-group leader created via `process_group(0)` on spawn,
+        // and the `Child` handle has not yet been dropped/reaped so the PID cannot be recycled.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+}
+
+fn mark_stdio_dead(shared: &StdioShared, reason: StdioDeadReason) {
+    // Flip `alive` while holding `pending` so `request()` cannot race and insert a pending waiter
+    // after `drain()` has already run.
+    {
+        let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+        shared.alive.store(false, Ordering::Release);
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err(reason.to_pending_error(&shared.server_name)));
+        }
+    }
+    if !shared.killed.swap(true, Ordering::AcqRel) {
+        let mut child_opt = shared.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        #[cfg(unix)]
+        if let Some(pid) = shared.pid {
+            kill_process_group(pid);
+        }
+        if let Some(ref mut child) = child_opt {
+            let _ = child.start_kill();
+        }
+        drop(child_opt);
+    }
+    shared.dead_notify.notify_waiters();
+}
+
+struct StdioProcess {
+    writer_tx: mpsc::Sender<StdioWriteItem>,
+    shared: Arc<StdioShared>,
+    reader_task: tokio::task::JoinHandle<()>,
+    writer_task: tokio::task::JoinHandle<()>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StdioProcess {
+    fn is_alive(&self) -> bool {
+        self.shared.alive.load(Ordering::Acquire)
+    }
+
+    fn stderr_snippet(&self) -> Option<String> {
+        self.shared.stderr_snippet()
+    }
+
+    async fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        });
+        let mut line = serde_json::to_string(&payload)?;
+        line.push('\n');
+        let (ack_tx, ack_rx) = oneshot::channel();
+        tokio::time::timeout(
+            MCP_REQUEST_TIMEOUT,
+            self.writer_tx.send(StdioWriteItem {
+                line,
+                ack: Some(ack_tx),
+            }),
+        )
+        .await
+        .with_context(|| format!("MCP notify `{method}` timed out"))?
+        .map_err(|_| anyhow::anyhow!("MCP server `{}` writer closed", self.shared.server_name))?;
+        tokio::time::timeout(MCP_REQUEST_TIMEOUT, ack_rx)
+            .await
+            .with_context(|| format!("MCP notify `{method}` timed out"))?
+            .map_err(|_| {
+                anyhow::anyhow!("MCP server `{}` writer stopped", self.shared.server_name)
+            })?
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(())
+    }
+
+    async fn request(&self, id: u64, method: &str, params: Value) -> Result<Value, StdioError> {
+        struct PendingGuard<'a> {
+            shared: &'a StdioShared,
+            writer_tx: &'a mpsc::Sender<StdioWriteItem>,
+            id: u64,
+            send_cancel_on_drop: bool,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.id);
+                if self.send_cancel_on_drop && self.shared.alive.load(Ordering::Acquire) {
+                    let cancel = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": { "requestId": self.id }
+                    });
+                    if let Ok(mut line) = serde_json::to_string(&cancel) {
+                        line.push('\n');
+                        let _ = self.writer_tx.try_send(StdioWriteItem { line, ack: None });
+                    }
+                }
+            }
+        }
+
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        });
+        let mut line = serde_json::to_string(&payload)
+            .map_err(|e| StdioError::TransportWrite(e.into()))?;
+        line.push('\n');
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self.shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.shared.alive.load(Ordering::Acquire) {
+                return Err(StdioError::TransportWrite(anyhow::anyhow!(
+                    "MCP server `{}` is not running",
+                    self.shared.server_name
+                )));
+            }
+            pending.insert(id, tx);
+        }
+        let mut guard = PendingGuard {
+            shared: &self.shared,
+            writer_tx: &self.writer_tx,
+            id,
+            send_cancel_on_drop: false,
+        };
+
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let enqueue_res = tokio::time::timeout(
+            MCP_REQUEST_TIMEOUT,
+            self.writer_tx.send(StdioWriteItem {
+                line,
+                ack: Some(ack_tx),
+            }),
+        )
+        .await;
+        match enqueue_res {
+            Ok(Ok(())) => {
+                // Once queued for delivery, dropping this future should send `notifications/cancelled`.
+                guard.send_cancel_on_drop = true;
+            }
+            Ok(Err(_)) => {
+                return Err(StdioError::TransportWrite(anyhow::anyhow!(
+                    "MCP server `{}` stdin writer closed",
+                    self.shared.server_name
+                )));
+            }
+            Err(_) => {
+                return Err(StdioError::Timeout(anyhow::anyhow!(
+                    "MCP request `{method}` write timed out"
+                )));
+            }
+        }
+
+        match tokio::time::timeout(MCP_REQUEST_TIMEOUT, ack_rx).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => {
+                guard.send_cancel_on_drop = false;
+                return Err(StdioError::TransportWrite(anyhow::anyhow!("{err}")));
+            }
+            Ok(Err(_)) => {
+                guard.send_cancel_on_drop = false;
+                return Err(StdioError::TransportWrite(anyhow::anyhow!(
+                    "MCP server `{}` stopped before request `{method}` was written",
+                    self.shared.server_name
+                )));
+            }
+            Err(_) => {
+                return Err(StdioError::Timeout(anyhow::anyhow!(
+                    "MCP request `{method}` write timed out"
+                )));
+            }
+        }
+
+        match tokio::time::timeout(MCP_REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(res)) => {
+                guard.send_cancel_on_drop = false;
+                res
+            }
+            Ok(Err(_)) => {
+                guard.send_cancel_on_drop = false;
+                Err(StdioError::TransportRead(anyhow::anyhow!(
+                    "MCP server `{}` closed stdout",
+                    self.shared.server_name
+                )))
+            }
+            Err(_) => Err(StdioError::Timeout(anyhow::anyhow!(
+                "MCP request `{method}` timed out"
+            ))),
+        }
+    }
+}
+
 impl Drop for StdioProcess {
     fn drop(&mut self) {
+        self.reader_task.abort();
+        self.writer_task.abort();
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
-        #[cfg(unix)]
-        if let Some(pid) = self.pid
-            && pid > 0
-        {
-            // SAFETY: `pid` is the process-group leader created via `process_group(0)` on spawn.
-            unsafe {
-                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-            }
-        }
+        mark_stdio_dead(&self.shared, StdioDeadReason::Closed);
     }
 }
 
 fn spawn_stderr_drain(
     stderr: tokio::process::ChildStderr,
-) -> (Arc<std::sync::Mutex<String>>, tokio::task::JoinHandle<()>) {
+    shared: Arc<StdioShared>,
+) -> tokio::task::JoinHandle<()> {
     use tokio::io::AsyncReadExt as _;
-    let buf = Arc::new(std::sync::Mutex::new(String::new()));
-    let buf_clone = buf.clone();
-    let handle = tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut reader = stderr;
         let mut chunk = [0u8; 1024];
         loop {
@@ -213,7 +450,7 @@ fn spawn_stderr_drain(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let text = String::from_utf8_lossy(&chunk[..n]);
-                    let mut guard = buf_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = shared.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
                     guard.push_str(&text);
                     if guard.len() > MAX_STDERR_TAIL_BYTES {
                         let mut cut = guard.len() - MAX_STDERR_TAIL_BYTES;
@@ -225,16 +462,146 @@ fn spawn_stderr_drain(
                 }
             }
         }
+    })
+}
+
+fn handle_stdio_incoming_value(
+    val: &Value,
+    shared: &Arc<StdioShared>,
+    writer_tx: &mpsc::Sender<StdioWriteItem>,
+    overflow_sem: &Arc<tokio::sync::Semaphore>,
+) -> bool {
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if !handle_stdio_incoming_value(item, shared, writer_tx, overflow_sem) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Server-to-client request or notification.
+    if let Some(req_method) = val.get("method").and_then(Value::as_str) {
+        if let Some(req_id) = val.get("id").filter(|v| !v.is_null()) {
+            let reply = if req_method == "ping" {
+                json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32601, "message": format!("Method not found: {req_method}") }
+                })
+            };
+            if let Ok(mut line) = serde_json::to_string(&reply) {
+                line.push('\n');
+                let item = StdioWriteItem { line, ack: None };
+                match writer_tx.try_send(item) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(item)) => {
+                        let Ok(permit) = overflow_sem.clone().try_acquire_owned() else {
+                            mark_stdio_dead(
+                                shared,
+                                StdioDeadReason::WriteIo(
+                                    "server-to-client reply queue saturated".into(),
+                                ),
+                            );
+                            return false;
+                        };
+                        let tx = writer_tx.clone();
+                        let shared_clone = Arc::clone(shared);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            match tokio::time::timeout(MCP_REQUEST_TIMEOUT, tx.send(item)).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => {
+                                    mark_stdio_dead(
+                                        &shared_clone,
+                                        StdioDeadReason::WriteIo(
+                                            "writer channel closed replying to server request"
+                                                .into(),
+                                        ),
+                                    );
+                                }
+                                Err(_) => {
+                                    mark_stdio_dead(&shared_clone, StdioDeadReason::WriteTimeout);
+                                }
+                            }
+                        });
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        mark_stdio_dead(
+                            shared,
+                            StdioDeadReason::WriteIo(
+                                "writer channel closed replying to server request".into(),
+                            ),
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // Handle JSON-RPC 2.0 `id: null` (or omitted `id`) error responses so a single in-flight
+    // request fails promptly rather than stalling until the 30s timeout.
+    if val.get("method").is_none()
+        && val.get("id").is_none_or(Value::is_null)
+        && let Some(err) = val.get("error").filter(|v| !v.is_null())
+    {
+        let err_obj = format_jsonrpc_error(err);
+        let sole_tx = {
+            let mut pending = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.len() == 1 {
+                let only_id = *pending.keys().next().unwrap();
+                pending.remove(&only_id)
+            } else {
+                if !pending.is_empty() {
+                    tracing::warn!(
+                        server = %shared.server_name,
+                        in_flight = pending.len(),
+                        error = %err_obj,
+                        "received JSON-RPC id:null error with multiple in-flight requests"
+                    );
+                }
+                None
+            }
+        };
+        if let Some(tx) = sole_tx {
+            let _ = tx.send(Err(StdioError::JsonRpc(err_obj)));
+        }
+        return true;
+    }
+
+    // Normal JSON-RPC response matched by numeric (or numeric-string) `id`.
+    let req_id = val.get("id").and_then(Value::as_u64).or_else(|| {
+        val.get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
     });
-    (buf, handle)
+    if let Some(req_id) = req_id
+        && let Some(res) = extract_jsonrpc_response(val, req_id)
+    {
+        let waiter = shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&req_id);
+        if let Some(tx) = waiter {
+            let _ = tx.send(res.map_err(StdioError::JsonRpc));
+        }
+    }
+    true
 }
 
 struct StdioMcpClient {
     name: String,
     cfg: McpServerConfig,
     cwd: PathBuf,
-    /// Serializes process I/O and allows transparent respawn when the child exits mid-session.
-    proc: Mutex<Option<StdioProcess>>,
+    /// Active multiplexed stdio transport session (swapped on respawn without holding a lock across I/O).
+    session: RwLock<Option<Arc<StdioProcess>>>,
+    /// Serializes spawning/restarting the child process so concurrent callers don't double-spawn.
+    spawn_lock: Mutex<()>,
     capabilities: Mutex<ServerCapabilities>,
     next_id: AtomicU64,
 }
@@ -248,11 +615,12 @@ impl StdioMcpClient {
             name: name.to_string(),
             cfg,
             cwd,
-            proc: Mutex::new(None),
+            session: RwLock::new(None),
+            spawn_lock: Mutex::new(()),
             capabilities: Mutex::new(ServerCapabilities::default()),
             next_id: AtomicU64::new(1),
         };
-        client.ensure_started().await?;
+        client.get_or_spawn_session().await?;
         Ok(client)
     }
 
@@ -277,22 +645,138 @@ impl StdioMcpClient {
             .with_context(|| format!("spawning MCP server `{}` ({})", self.name, self.cfg.command))?;
         #[cfg(unix)]
         let pid = child.id();
-        let stdin = child.stdin.take().context("MCP stdin not piped")?;
+        let mut stdin = child.stdin.take().context("MCP stdin not piped")?;
         let stdout = child.stdout.take().context("MCP stdout not piped")?;
-        let (stderr_tail, stderr_task) = match child.stderr.take() {
-            Some(stderr) => {
-                let (buf, task) = spawn_stderr_drain(stderr);
-                (buf, Some(task))
-            }
-            None => (Arc::new(std::sync::Mutex::new(String::new())), None),
-        };
-        let mut proc = StdioProcess {
-            _child: child,
+        let stderr = child.stderr.take();
+
+        let shared = Arc::new(StdioShared {
+            server_name: self.name.clone(),
+            pending: std::sync::Mutex::new(HashMap::new()),
+            alive: AtomicBool::new(true),
+            killed: AtomicBool::new(false),
+            dead_notify: Notify::new(),
+            child: std::sync::Mutex::new(Some(child)),
             #[cfg(unix)]
             pid,
-            stdin,
-            stdout: BufReader::new(stdout),
-            stderr_tail,
+            stderr_tail: std::sync::Mutex::new(String::new()),
+        });
+
+        let stderr_task = stderr.map(|s| spawn_stderr_drain(s, Arc::clone(&shared)));
+        let (writer_tx, mut writer_rx) = mpsc::channel::<StdioWriteItem>(STDIO_WRITER_QUEUE_CAPACITY);
+
+        let writer_shared = Arc::clone(&shared);
+        let writer_task = tokio::spawn(async move {
+            loop {
+                let dead = writer_shared.dead_notify.notified();
+                tokio::pin!(dead);
+                dead.as_mut().enable();
+                if !writer_shared.alive.load(Ordering::Acquire) {
+                    break;
+                }
+                let item = tokio::select! {
+                    maybe_item = writer_rx.recv() => match maybe_item {
+                        Some(item) => item,
+                        None => break,
+                    },
+                    _ = &mut dead => break,
+                };
+                let write_res = tokio::time::timeout(MCP_REQUEST_TIMEOUT, async {
+                    stdin.write_all(item.line.as_bytes()).await?;
+                    stdin.flush().await?;
+                    Ok::<(), std::io::Error>(())
+                })
+                .await;
+                match write_res {
+                    Ok(Ok(())) => {
+                        if let Some(ack) = item.ack {
+                            let _ = ack.send(Ok(()));
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        if let Some(ack) = item.ack {
+                            let _ = ack.send(Err(msg.clone()));
+                        }
+                        tracing::debug!(
+                            server = %writer_shared.server_name,
+                            error = %msg,
+                            "MCP stdio stdin write failed"
+                        );
+                        mark_stdio_dead(&writer_shared, StdioDeadReason::WriteIo(msg));
+                        break;
+                    }
+                    Err(_) => {
+                        if let Some(ack) = item.ack {
+                            let _ = ack.send(Err("MCP stdin write timed out".into()));
+                        }
+                        tracing::debug!(
+                            server = %writer_shared.server_name,
+                            "MCP stdio stdin write timed out"
+                        );
+                        mark_stdio_dead(&writer_shared, StdioDeadReason::WriteTimeout);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let reader_shared = Arc::clone(&shared);
+        let reader_writer_tx = writer_tx.clone();
+        let reader_task = tokio::spawn(async move {
+            struct DeadGuard(Arc<StdioShared>);
+            impl Drop for DeadGuard {
+                fn drop(&mut self) {
+                    mark_stdio_dead(&self.0, StdioDeadReason::Eof);
+                }
+            }
+            let _dead_guard = DeadGuard(Arc::clone(&reader_shared));
+            const MAX_OVERFLOW_REPLY_TASKS: usize = 16;
+            let overflow_sem = Arc::new(tokio::sync::Semaphore::new(MAX_OVERFLOW_REPLY_TASKS));
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let dead = reader_shared.dead_notify.notified();
+                tokio::pin!(dead);
+                dead.as_mut().enable();
+                if !reader_shared.alive.load(Ordering::Acquire) {
+                    break;
+                }
+                let line_res = tokio::select! {
+                    res = read_bounded_stdio_line(&mut reader, MCP_MAX_RESPONSE_BYTES) => res,
+                    _ = &mut dead => break,
+                };
+                let raw = match line_res {
+                    Ok(Some(line)) => line,
+                    Ok(None) => {
+                        mark_stdio_dead(&reader_shared, StdioDeadReason::Eof);
+                        break;
+                    }
+                    Err(StdioReadError::Io(err)) => {
+                        mark_stdio_dead(&reader_shared, StdioDeadReason::ReadIo(err.to_string()));
+                        break;
+                    }
+                    Err(StdioReadError::FrameTooLarge(msg)) => {
+                        mark_stdio_dead(&reader_shared, StdioDeadReason::FrameTooLarge(msg));
+                        break;
+                    }
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if !handle_stdio_incoming_value(&val, &reader_shared, &reader_writer_tx, &overflow_sem) {
+                    break;
+                }
+            }
+        });
+
+        let proc = StdioProcess {
+            writer_tx,
+            shared,
+            reader_task,
+            writer_task,
             stderr_task,
         };
 
@@ -304,58 +788,61 @@ impl StdioMcpClient {
             .map(str::trim)
             .filter(|s| is_valid_protocol_version(s))
             .unwrap_or(MCP_PROTOCOL_VERSION);
-        let init_res = send_stdio_request(
-            &self.name,
-            &mut proc,
-            init_id,
-            "initialize",
-            initialize_params(init_proto),
-        )
-        .await
-        .map_err(|e| {
-            let err = e.into_anyhow();
-            if let Some(stderr) = proc.stderr_snippet() {
-                err.context(format!(
-                    "initializing MCP server `{}` (stderr: {})",
-                    self.name,
-                    clip(&stderr, 600)
-                ))
-            } else {
-                err.context(format!("initializing MCP server `{}`", self.name))
-            }
-        })?;
+        let init_res = proc
+            .request(init_id, "initialize", initialize_params(init_proto))
+            .await
+            .map_err(|e| {
+                let err = e.into_anyhow();
+                if let Some(stderr) = proc.stderr_snippet() {
+                    err.context(format!(
+                        "initializing MCP server `{}` (stderr: {})",
+                        self.name,
+                        clip(&stderr, 600)
+                    ))
+                } else {
+                    err.context(format!("initializing MCP server `{}`", self.name))
+                }
+            })?;
         *self.capabilities.lock().await = ServerCapabilities::from_init_result(&init_res);
-        send_stdio_notify(&mut proc, "notifications/initialized", json!({})).await?;
+        proc.notify("notifications/initialized", json!({})).await?;
         Ok(proc)
     }
 
-    async fn ensure_started(&self) -> anyhow::Result<()> {
-        let mut guard = self.proc.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.spawn_and_handshake().await?);
+    async fn get_or_spawn_session(&self) -> anyhow::Result<Arc<StdioProcess>> {
+        if let Some(sess) = self.session.read().await.clone()
+            && sess.is_alive()
+        {
+            return Ok(sess);
         }
-        Ok(())
+        let _spawn_guard = self.spawn_lock.lock().await;
+        if let Some(sess) = self.session.read().await.clone()
+            && sess.is_alive()
+        {
+            return Ok(sess);
+        }
+        let fresh = Arc::new(self.spawn_and_handshake().await?);
+        *self.session.write().await = Some(Arc::clone(&fresh));
+        Ok(fresh)
     }
 
-    /// Sends one JSON-RPC request; transparently restarts and retries once only when the write
-    /// failed before delivery (`TransportWrite`) or when an idempotent read-only discovery method
-    /// (`initialize`, `tools/list`, `resources/list`, `prompts/list`) hit `TransportRead`.
-    /// Side-effecting methods like `tools/call` are NEVER auto-retried on `TransportRead` or
-    /// `FrameTooLarge`. Takes ownership of the child while I/O is in flight so cancelling or timing
-    /// out mid-frame drops the potentially desynchronized stdio pipe.
+    async fn evict_session(&self, failed: &Arc<StdioProcess>) {
+        let mut guard = self.session.write().await;
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, failed)) {
+            guard.take();
+        }
+    }
+
+    /// Sends one JSON-RPC request over the multiplexed stdio session without holding the respawn
+    /// lock across I/O. Transparently restarts and retries once only when the write failed before
+    /// delivery (`TransportWrite`) or when an idempotent read-only discovery method (`initialize`,
+    /// `tools/list`, `resources/list`, `prompts/list`) hit `TransportRead`. Side-effecting methods
+    /// like `tools/call` are NEVER auto-retried on `TransportRead` or `FrameTooLarge`.
     async fn request_with_restart(&self, method: &str, params: Value) -> anyhow::Result<Value> {
-        let mut guard = self.proc.lock().await;
         for attempt in 0..2 {
-            let mut proc = match guard.take() {
-                Some(p) => p,
-                None => self.spawn_and_handshake().await?,
-            };
+            let session = self.get_or_spawn_session().await?;
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-            match send_stdio_request(&self.name, &mut proc, id, method, params.clone()).await {
-                Ok(val) => {
-                    *guard = Some(proc);
-                    return Ok(val);
-                }
+            match session.request(id, method, params.clone()).await {
+                Ok(val) => return Ok(val),
                 Err(StdioError::TransportWrite(err)) if attempt == 0 => {
                     tracing::debug!(
                         server = %self.name,
@@ -363,7 +850,7 @@ impl StdioMcpClient {
                         error = %err,
                         "MCP stdio write failed before delivery; restarting"
                     );
-                    drop(proc);
+                    self.evict_session(&session).await;
                     continue;
                 }
                 Err(StdioError::TransportRead(err))
@@ -375,18 +862,21 @@ impl StdioMcpClient {
                         error = %err,
                         "MCP stdio server disconnected during idempotent request; restarting"
                     );
-                    drop(proc);
+                    self.evict_session(&session).await;
                     continue;
                 }
                 Err(StdioError::JsonRpc(err)) => {
                     // Application-level JSON-RPC error: stdio framing is intact, keep process alive!
-                    *guard = Some(proc);
+                    return Err(err);
+                }
+                Err(StdioError::Timeout(err)) if session.is_alive() => {
+                    // Single request timed out and sent `notifications/cancelled`; keep process alive.
                     return Err(err);
                 }
                 Err(err) => {
-                    // Transport / Timeout / Framing error: drop potentially desynced child.
-                    let stderr = proc.stderr_snippet();
-                    drop(proc);
+                    // Transport / Framing / Wedged-writer error: evict dead session.
+                    let stderr = session.stderr_snippet();
+                    self.evict_session(&session).await;
                     let err = err.into_anyhow();
                     if let Some(stderr) = stderr {
                         return Err(err.context(format!("MCP stderr: {}", clip(&stderr, 600))));
@@ -470,102 +960,6 @@ async fn read_bounded_stdio_line<R: tokio::io::AsyncBufRead + Unpin>(
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
-async fn send_stdio_notify(proc: &mut StdioProcess, method: &str, params: Value) -> anyhow::Result<()> {
-    let payload = json!({
-        "jsonrpc": "2.0",
-        "method": method,
-        "params": params
-    });
-    let mut line = serde_json::to_string(&payload)?;
-    line.push('\n');
-    tokio::time::timeout(MCP_REQUEST_TIMEOUT, async {
-        proc.stdin.write_all(line.as_bytes()).await?;
-        proc.stdin.flush().await?;
-        Ok::<(), std::io::Error>(())
-    })
-    .await
-    .with_context(|| format!("MCP notify `{method}` timed out"))??;
-    Ok(())
-}
-
-async fn send_stdio_request(
-    server_name: &str,
-    proc: &mut StdioProcess,
-    id: u64,
-    method: &str,
-    params: Value,
-) -> Result<Value, StdioError> {
-    let payload = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params
-    });
-    let mut line = serde_json::to_string(&payload)
-        .map_err(|e| StdioError::TransportWrite(e.into()))?;
-    line.push('\n');
-
-    tokio::time::timeout(MCP_REQUEST_TIMEOUT, async {
-        proc.stdin.write_all(line.as_bytes()).await?;
-        proc.stdin.flush().await?;
-        Ok::<(), std::io::Error>(())
-    })
-    .await
-    .map_err(|_| StdioError::Timeout(anyhow::anyhow!("MCP request `{method}` write timed out")))?
-    .map_err(|e| StdioError::TransportWrite(e.into()))?;
-
-    let read_fut = async {
-        loop {
-            let line = read_bounded_stdio_line(&mut proc.stdout, MCP_MAX_RESPONSE_BYTES)
-                .await
-                .map_err(|e| match e {
-                    StdioReadError::Io(err) => StdioError::TransportRead(err.into()),
-                    StdioReadError::FrameTooLarge(msg) => StdioError::FrameTooLarge(msg),
-                })?;
-            let Some(raw) = line else {
-                return Err(StdioError::TransportRead(anyhow::anyhow!(
-                    "MCP server `{server_name}` closed stdout"
-                )));
-            };
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            // Respond to server-to-client requests (e.g., `ping`) so the server doesn't stall
-            // awaiting a reply before answering our in-flight request.
-            if let Some(req_method) = val.get("method").and_then(Value::as_str)
-                && let Some(req_id) = val.get("id").filter(|v| !v.is_null())
-            {
-                let reply = if req_method == "ping" {
-                    json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })
-                } else {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32601, "message": format!("Method not found: {req_method}") }
-                    })
-                };
-                if let Ok(mut s) = serde_json::to_string(&reply) {
-                    s.push('\n');
-                    let _ = proc.stdin.write_all(s.as_bytes()).await;
-                    let _ = proc.stdin.flush().await;
-                }
-                continue;
-            }
-            if let Some(res) = extract_jsonrpc_response(&val, id) {
-                return res.map_err(StdioError::JsonRpc);
-            }
-        }
-    };
-
-    tokio::time::timeout(MCP_REQUEST_TIMEOUT, read_fut)
-        .await
-        .map_err(|_| StdioError::Timeout(anyhow::anyhow!("MCP request `{method}` timed out")))?
-}
-
 // ---------------------------------------------------------------------------
 // Streamable HTTP MCP client (MCP 2025-03-26 JSON-RPC over HTTP + SSE)
 // ---------------------------------------------------------------------------
@@ -607,9 +1001,6 @@ struct HttpMcpClient {
     /// Redirect-disabled HTTP client for JSON-RPC POSTs so custom headers, `Mcp-Session-Id`,
     /// bearer tokens, and POST bodies are never forwarded across origins on redirects.
     http: reqwest::Client,
-    /// Redirect-disabled HTTP client used for OAuth token endpoints so `client_secret` and
-    /// `refresh_token` POST bodies can never be forwarded across origins on 307/308 redirects.
-    oauth_http: reqwest::Client,
     session_id: Mutex<Option<String>>,
     reinit_lock: Mutex<()>,
     oauth_token: Mutex<Option<CachedOAuthToken>>,
@@ -662,11 +1053,6 @@ impl HttpMcpClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("building Streamable HTTP MCP client")?;
-        let oauth_http = reqwest::Client::builder()
-            .timeout(MCP_REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .context("building OAuth HTTP client for MCP server")?;
         let configured_proto = cfg
             .protocol
             .as_deref()
@@ -697,7 +1083,6 @@ impl HttpMcpClient {
             url,
             cfg,
             http,
-            oauth_http,
             session_id: Mutex::new(None),
             reinit_lock: Mutex::new(()),
             oauth_token: Mutex::new(None),
@@ -801,8 +1186,7 @@ impl HttpMcpClient {
                 }
             }
             let fetched =
-                fetch_oauth_client_credentials(&self.oauth_http, &self.name, &self.url, oauth)
-                    .await?;
+                fetch_oauth_client_credentials(&self.name, &self.url, oauth).await?;
             let token = fetched.access_token.clone();
             *guard = Some(fetched);
             return Ok(Some(token));
@@ -827,7 +1211,7 @@ impl HttpMcpClient {
         };
 
         let record_opt = oauth::load_or_refresh_stored_token_with_options(
-            &self.oauth_http,
+            &self.http,
             &self.url,
             &store_path,
             force_refresh,
@@ -1254,7 +1638,6 @@ impl HttpMcpError {
 }
 
 async fn fetch_oauth_client_credentials(
-    _http: &reqwest::Client,
     server_name: &str,
     server_url: &str,
     oauth: &McpOAuthConfig,
@@ -1533,18 +1916,44 @@ async fn read_mcp_sse_stream(
     parser.finish()
 }
 
+fn format_jsonrpc_error(err: &Value) -> anyhow::Error {
+    let msg = err["message"].as_str().unwrap_or("unknown error");
+    if let Some(code) = err.get("code").and_then(Value::as_i64) {
+        anyhow::anyhow!("MCP error ({code}): {msg}")
+    } else {
+        anyhow::anyhow!("MCP error: {msg}")
+    }
+}
+
 fn extract_jsonrpc_response(val: &Value, expected_id: u64) -> Option<anyhow::Result<Value>> {
     if let Some(arr) = val.as_array() {
+        let mut null_id_err = None;
         for item in arr {
+            if item.get("method").is_none() && item.get("id").is_none_or(Value::is_null) {
+                if null_id_err.is_none()
+                    && let Some(err) = item.get("error").filter(|v| !v.is_null())
+                {
+                    null_id_err = Some(Err(format_jsonrpc_error(err)));
+                }
+                continue;
+            }
             if let Some(res) = extract_jsonrpc_response(item, expected_id) {
                 return Some(res);
             }
         }
-        return None;
+        return null_id_err;
     }
     // Ignore server-to-client requests/notifications (which carry a string `"method"` field).
     if val.get("method").and_then(Value::as_str).is_some() {
         return None;
+    }
+    // JSON-RPC 2.0 `id: null` (or omitted `id`) error response (e.g., `-32700 Parse error`,
+    // `-32600 Invalid Request`).
+    if val.get("method").is_none()
+        && val.get("id").is_none_or(Value::is_null)
+        && let Some(err) = val.get("error").filter(|v| !v.is_null())
+    {
+        return Some(Err(format_jsonrpc_error(err)));
     }
     let id_matches = val.get("id").and_then(Value::as_u64) == Some(expected_id)
         || val
@@ -1556,8 +1965,7 @@ fn extract_jsonrpc_response(val: &Value, expected_id: u64) -> Option<anyhow::Res
         return None;
     }
     if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
-        let msg = err["message"].as_str().unwrap_or("unknown error");
-        return Some(Err(anyhow::anyhow!("MCP error: {msg}")));
+        return Some(Err(format_jsonrpc_error(err)));
     }
     if let Some(result) = val.get("result") {
         return Some(Ok(result.clone()));
@@ -1847,6 +2255,13 @@ struct CachedMcpServerTools {
 struct McpToolCache {
     #[serde(default)]
     servers: BTreeMap<String, CachedMcpServerTools>,
+    #[serde(skip)]
+    updated_keys: HashSet<String>,
+}
+
+fn tool_cache_in_process_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 impl McpToolCache {
@@ -1881,18 +2296,42 @@ impl McpToolCache {
     }
 
     fn save(&mut self, path: &Path) {
-        while self.servers.len() > MAX_CACHED_MCP_SERVERS {
-            let Some(first_key) = self.servers.keys().next().cloned() else {
-                break;
-            };
-            self.servers.remove(&first_key);
-        }
         let Some(parent) = path.parent() else {
             return;
         };
         if std::fs::create_dir_all(parent).is_err() {
             return;
         }
+        let _in_proc_guard = tool_cache_in_process_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(_file_lock) = oauth::acquire_token_store_file_lock(path) else {
+            return;
+        };
+
+        // Reload-merge existing on-disk manifests under the advisory `.lock` file so concurrent
+        // `entropy` instances updating different remote MCP servers never clobber each other.
+        let mut merged = Self::load(path);
+        if self.updated_keys.is_empty() {
+            for (k, v) in &self.servers {
+                merged.servers.insert(k.clone(), v.clone());
+            }
+        } else {
+            for k in &self.updated_keys {
+                if let Some(v) = self.servers.get(k) {
+                    merged.servers.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        while merged.servers.len() > MAX_CACHED_MCP_SERVERS {
+            let Some(first_key) = merged.servers.keys().next().cloned() else {
+                break;
+            };
+            merged.servers.remove(&first_key);
+        }
+        self.servers = merged.servers;
+        self.updated_keys.clear();
+
         let Ok(payload) = serde_json::to_vec_pretty(self) else {
             return;
         };
@@ -1952,6 +2391,7 @@ impl McpToolCache {
 
     fn put_tools(&mut self, server_name: &str, url: &str, tools: &[McpToolInfo]) {
         let key = Self::cache_key(server_name, url);
+        self.updated_keys.insert(key.clone());
         self.servers.insert(
             key,
             CachedMcpServerTools {
@@ -1966,6 +2406,7 @@ impl McpToolCache {
 /// resources, and prompts via [`ToolProvider`] and direct API methods.
 pub struct McpManager {
     clients: RwLock<HashMap<String, Arc<McpTransportClient>>>,
+    connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     server_configs: HashMap<String, McpServerConfig>,
     cwd: PathBuf,
     tools: Vec<McpToolInfo>,
@@ -2180,6 +2621,7 @@ impl McpManager {
 
         Self {
             clients: RwLock::new(clients),
+            connect_locks: Mutex::new(HashMap::new()),
             server_configs,
             cwd: cwd.to_path_buf(),
             tools,
@@ -2199,6 +2641,17 @@ impl McpManager {
             .server_configs
             .get(server_name)
             .with_context(|| format!("MCP server `{server_name}` is not connected"))?;
+        let lock = {
+            let mut locks = self.connect_locks.lock().await;
+            locks
+                .entry(server_name.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _connect_guard = lock.lock().await;
+        if let Some(client) = self.clients.read().await.get(server_name).cloned() {
+            return Ok(client);
+        }
         let connected = Arc::new(McpTransportClient::connect(server_name, cfg, &self.cwd).await?);
         let mut guard = self.clients.write().await;
         let entry = guard

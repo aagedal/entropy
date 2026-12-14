@@ -11,6 +11,7 @@ keywords = ["llm", "agent", "coding", "mcp", "local-llm"]
 categories = ["development-tools", "command-line-utilities"]
 
 [dependencies]
+aho-corasick.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 serde.workspace = true
@@ -20,6 +21,7 @@ reqwest.workspace = true
 futures-util.workspace = true
 regex.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 directories = "6"
 getrandom = "0.3"
 hex = "0.4"

@@ -16,17 +16,150 @@ use tokio::sync::{mpsc, oneshot};
 use crate::stdio_writer::AsyncFrameWriter;
 
 const MAX_DIFF_PREVIEW_BYTES: u64 = 256 * 1024;
+const DURABLE_QUEUE_CAPACITY: usize = 1024;
+const TOOL_OUTPUT_SHED_THRESHOLD: usize = 32;
+const CURSOR_HEAD_BYTES: usize = 64;
+const CURSOR_TAIL_CHECK_BYTES: usize = 64;
+const CURSOR_TAIL_WINDOW_BYTES: usize = 512;
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 use super::{
     PendingClientRequest, PendingClientRequests, emit_session_update, emit_text_chunk,
     try_emit_session_update, try_emit_text_chunk, write_json_line,
 };
 
+#[inline]
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+#[inline]
+fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    fnv1a_update(FNV1A_OFFSET_BASIS, bytes)
+}
+
+struct StreamCursor {
+    sent_bytes: usize,
+    prefix_hash: u64,
+    head_len: usize,
+    head: [u8; CURSOR_HEAD_BYTES],
+    tail: String,
+}
+
+impl StreamCursor {
+    fn new() -> Self {
+        Self {
+            sent_bytes: 0,
+            prefix_hash: FNV1A_OFFSET_BASIS,
+            head_len: 0,
+            head: [0u8; CURSOR_HEAD_BYTES],
+            tail: String::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.sent_bytes = 0;
+        self.prefix_hash = FNV1A_OFFSET_BASIS;
+        self.head_len = 0;
+        self.tail.clear();
+    }
+
+    /// O(1) check whether `text` monotonically extends the already-emitted prefix.
+    ///
+    /// Verifies length, UTF-8 char boundary, leading prefix bytes (up to 64B), and trailing
+    /// suffix bytes immediately preceding `sent_bytes` (up to 64B).
+    fn is_monotonic_extension(&self, text: &str) -> bool {
+        if self.sent_bytes == 0 {
+            return true;
+        }
+        if text.len() < self.sent_bytes || !text.is_char_boundary(self.sent_bytes) {
+            return false;
+        }
+        let prefix = &text.as_bytes()[..self.sent_bytes];
+        if prefix[..self.head_len] != self.head[..self.head_len] {
+            return false;
+        }
+        let tail_bytes = self.tail.as_bytes();
+        let check_len = tail_bytes.len().min(CURSOR_TAIL_CHECK_BYTES);
+        let tail_slice = &tail_bytes[tail_bytes.len() - check_len..];
+        prefix[self.sent_bytes - check_len..] == *tail_slice
+    }
+
+    fn record_emitted(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let bytes = chunk.as_bytes();
+        self.prefix_hash = fnv1a_update(self.prefix_hash, bytes);
+        if self.head_len < CURSOR_HEAD_BYTES {
+            let take = (CURSOR_HEAD_BYTES - self.head_len).min(bytes.len());
+            self.head[self.head_len..self.head_len + take].copy_from_slice(&bytes[..take]);
+            self.head_len += take;
+        }
+        self.sent_bytes += bytes.len();
+        if chunk.len() >= CURSOR_TAIL_WINDOW_BYTES {
+            let mut start = chunk.len() - CURSOR_TAIL_WINDOW_BYTES;
+            while start < chunk.len() && !chunk.is_char_boundary(start) {
+                start += 1;
+            }
+            self.tail.clear();
+            self.tail.push_str(&chunk[start..]);
+        } else {
+            self.tail.push_str(chunk);
+            if self.tail.len() > CURSOR_TAIL_WINDOW_BYTES {
+                let mut drop_n = self.tail.len() - CURSOR_TAIL_WINDOW_BYTES;
+                while drop_n < self.tail.len() && !self.tail.is_char_boundary(drop_n) {
+                    drop_n += 1;
+                }
+                self.tail.drain(..drop_n);
+            }
+        }
+    }
+
+    /// Computes the unemitted suffix of `final_text` for a finalized assistant `Message`.
+    fn unemitted_tail_for_final<'a>(&self, final_text: &'a str) -> &'a str {
+        if final_text.is_empty() {
+            return "";
+        }
+        if self.sent_bytes == 0 {
+            return final_text;
+        }
+        // When the entire streamed string fits in `self.tail`, delegate directly to exact overlap.
+        if self.sent_bytes == self.tail.len() {
+            return unemitted_tail(&self.tail, final_text);
+        }
+        // Fast exact-prefix check using head + tail + full-prefix FNV-1a hash (O(N) once at finalize).
+        if self.is_monotonic_extension(final_text)
+            && fnv1a_hash(&final_text.as_bytes()[..self.sent_bytes]) == self.prefix_hash
+        {
+            return &final_text[self.sent_bytes..];
+        }
+        // Repetition-abort truncation: `final_text` is a shorter prefix of the already-streamed text.
+        if final_text.len() < self.sent_bytes {
+            let cmp_len = final_text.len().min(self.head_len);
+            if cmp_len > 0 && final_text.as_bytes()[..cmp_len] == self.head[..cmp_len] {
+                return "";
+            }
+        }
+        // Stripped leading prefix (e.g. `<think>...</think>`) followed by a long body: locate
+        // the trailing window in `final_text` and emit only what follows it.
+        if !self.tail.is_empty()
+            && let Some(pos) = final_text.rfind(&self.tail)
+        {
+            return &final_text[pos + self.tail.len()..];
+        }
+        unemitted_tail(&self.tail, final_text)
+    }
+}
+
 struct DeltaCursor {
-    sent_content: usize,
-    sent_content_text: String,
-    sent_reasoning: usize,
-    sent_reasoning_text: String,
+    content: StreamCursor,
+    reasoning: StreamCursor,
     last_used: u64,
     last_size: u64,
 }
@@ -42,7 +175,7 @@ pub(super) struct AcpEventSink {
     session_id: String,
     cwd: PathBuf,
     writer: AsyncFrameWriter,
-    durable_tx: mpsc::UnboundedSender<DurableItem>,
+    durable_tx: mpsc::Sender<DurableItem>,
     pending_durable: Arc<AtomicUsize>,
     sessions: Arc<SessionManager>,
     pending_client_reqs: PendingClientRequests,
@@ -66,7 +199,7 @@ impl AcpEventSink {
         next_client_req_id: Arc<AtomicU64>,
         cancelled: Arc<AtomicBool>,
     ) -> (Self, tokio::task::JoinHandle<()>) {
-        let (durable_tx, mut durable_rx) = mpsc::unbounded_channel::<DurableItem>();
+        let (durable_tx, mut durable_rx) = mpsc::channel::<DurableItem>(DURABLE_QUEUE_CAPACITY);
         let pending_durable = Arc::new(AtomicUsize::new(0));
         let pending_for_task = pending_durable.clone();
         let writer_for_task = writer.clone();
@@ -96,10 +229,8 @@ impl AcpEventSink {
                 next_client_req_id,
                 cancelled,
                 cursor: Mutex::new(DeltaCursor {
-                    sent_content: 0,
-                    sent_content_text: String::new(),
-                    sent_reasoning: 0,
-                    sent_reasoning_text: String::new(),
+                    content: StreamCursor::new(),
+                    reasoning: StreamCursor::new(),
                     last_used: 0,
                     last_size: 0,
                 }),
@@ -111,8 +242,13 @@ impl AcpEventSink {
 
     fn enqueue_durable(&self, update: Value) {
         self.pending_durable.fetch_add(1, Ordering::AcqRel);
-        if self.durable_tx.send(DurableItem::SessionUpdate(update)).is_err() {
+        if let Err(err) = self.durable_tx.try_send(DurableItem::SessionUpdate(update)) {
             self.pending_durable.fetch_sub(1, Ordering::Release);
+            if matches!(err, mpsc::error::TrySendError::Full(_)) {
+                eprintln!(
+                    "entropy: ACP durable update queue full (capacity {DURABLE_QUEUE_CAPACITY}); dropping session update"
+                );
+            }
         }
     }
 
@@ -179,32 +315,22 @@ impl EventSink for AcpEventSink {
                     return;
                 }
                 let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
-                if reasoning.len() < cur.sent_reasoning
-                    || !reasoning.is_char_boundary(cur.sent_reasoning)
-                    || !reasoning.starts_with(&cur.sent_reasoning_text)
-                {
-                    cur.sent_reasoning = 0;
-                    cur.sent_reasoning_text.clear();
+                if !cur.reasoning.is_monotonic_extension(&reasoning) {
+                    cur.reasoning.reset();
                 }
-                if reasoning.len() > cur.sent_reasoning {
-                    let chunk = &reasoning[cur.sent_reasoning..];
+                if reasoning.len() > cur.reasoning.sent_bytes {
+                    let chunk = &reasoning[cur.reasoning.sent_bytes..];
                     if try_emit_text_chunk(&self.writer, &self.session_id, "agent_thought_chunk", chunk) {
-                        cur.sent_reasoning = reasoning.len();
-                        cur.sent_reasoning_text.push_str(chunk);
+                        cur.reasoning.record_emitted(chunk);
                     }
                 }
-                if content.len() < cur.sent_content
-                    || !content.is_char_boundary(cur.sent_content)
-                    || !content.starts_with(&cur.sent_content_text)
-                {
-                    cur.sent_content = 0;
-                    cur.sent_content_text.clear();
+                if !cur.content.is_monotonic_extension(&content) {
+                    cur.content.reset();
                 }
-                if content.len() > cur.sent_content {
-                    let chunk = &content[cur.sent_content..];
+                if content.len() > cur.content.sent_bytes {
+                    let chunk = &content[cur.content.sent_bytes..];
                     if try_emit_text_chunk(&self.writer, &self.session_id, "agent_message_chunk", chunk) {
-                        cur.sent_content = content.len();
-                        cur.sent_content_text.push_str(chunk);
+                        cur.content.record_emitted(chunk);
                     }
                 }
             }
@@ -213,20 +339,18 @@ impl EventSink for AcpEventSink {
                     Some("assistant") => {
                         let mut cur = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(reasoning) = message.get("reasoning").and_then(Value::as_str) {
-                            let tail = unemitted_tail(&cur.sent_reasoning_text, reasoning);
+                            let tail = cur.reasoning.unemitted_tail_for_final(reasoning);
                             self.enqueue_durable_text("agent_thought_chunk", tail);
                         }
                         if let Some(content) = message.get("content").and_then(Value::as_str) {
                             // Post-stream normalization (stripping inline `<think>`/`<tool_call>`
                             // tags or repetition-abort truncation) can shift or shrink `content`
                             // relative to streamed deltas; emit only the unemitted suffix.
-                            let tail = unemitted_tail(&cur.sent_content_text, content);
+                            let tail = cur.content.unemitted_tail_for_final(content);
                             self.enqueue_durable_text("agent_message_chunk", tail);
                         }
-                        cur.sent_content = 0;
-                        cur.sent_content_text.clear();
-                        cur.sent_reasoning = 0;
-                        cur.sent_reasoning_text.clear();
+                        cur.content.reset();
+                        cur.reasoning.reset();
                         drop(cur);
 
                         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
@@ -277,11 +401,10 @@ impl EventSink for AcpEventSink {
                 }
             }
             HarnessEvent::ToolOutput { call, chunk, .. } => {
-                if !chunk.is_empty() && !self.has_pending_durable() {
-                    try_emit_session_update(
-                        &self.writer,
-                        &self.session_id,
-                        json!({
+                if !chunk.is_empty() {
+                    let pending = self.pending_durable.load(Ordering::Acquire);
+                    if pending < TOOL_OUTPUT_SHED_THRESHOLD {
+                        let update = json!({
                             "sessionUpdate": "tool_call_update",
                             "toolCallId": call,
                             "status": "in_progress",
@@ -292,8 +415,13 @@ impl EventSink for AcpEventSink {
                                     "text": chunk
                                 }
                             }]
-                        }),
-                    );
+                        });
+                        if pending == 0 {
+                            try_emit_session_update(&self.writer, &self.session_id, update);
+                        } else {
+                            self.enqueue_durable(update);
+                        }
+                    }
                 }
             }
             HarnessEvent::Usage {
@@ -399,8 +527,15 @@ impl EventSink for AcpEventSink {
                 // and `tool_call` notifications are written to stdout strictly before
                 // `session/request_permission`.
                 let (barrier_tx, barrier_rx) = oneshot::channel();
-                let _ = self.durable_tx.send(DurableItem::FlushBarrier(barrier_tx));
+                let pending_barrier = match self.durable_tx.try_send(DurableItem::FlushBarrier(barrier_tx)) {
+                    Ok(()) => None,
+                    Err(mpsc::error::TrySendError::Full(item)) => Some((self.durable_tx.clone(), item)),
+                    Err(mpsc::error::TrySendError::Closed(_)) => None,
+                };
                 tokio::spawn(async move {
+                    if let Some((tx, item)) = pending_barrier {
+                        let _ = tx.send(item).await;
+                    }
                     let _ = barrier_rx.await;
                     if cancelled.load(Ordering::SeqCst) {
                         pending_client_reqs

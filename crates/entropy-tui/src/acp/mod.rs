@@ -191,15 +191,14 @@ pub(super) struct PendingClientRequest {
 pub(super) type PendingClientRequests = Arc<Mutex<HashMap<u64, PendingClientRequest>>>;
 
 fn cancel_pending_client_requests(pending: &PendingClientRequests, session_id: &str) {
-    if let Ok(mut guard) = pending.lock() {
-        guard.retain(|_, req| {
-            if req.session_id != session_id {
-                return true;
-            }
-            req.tx.take();
-            req.on_cancelled_result.is_some()
-        });
-    }
+    let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, req| {
+        if req.session_id != session_id {
+            return true;
+        }
+        req.tx.take();
+        req.on_cancelled_result.is_some()
+    });
 }
 
 /// Runs the ACP v1 JSON-RPC 2.0 server over process stdin/stdout.
@@ -322,6 +321,15 @@ where
                             None,
                             JSONRPC_PARSE_ERROR,
                             "JSON-RPC frame exceeded maximum size limit",
+                        )
+                        .await;
+                    }
+                    Err(ReadLineError::InvalidUtf8) => {
+                        write_rpc_error(
+                            &writer,
+                            None,
+                            JSONRPC_PARSE_ERROR,
+                            "invalid UTF-8 in JSON-RPC frame",
                         )
                         .await;
                     }
@@ -2111,15 +2119,25 @@ pub(super) fn try_emit_session_update(
 }
 
 pub(super) async fn write_rpc_result(writer: &AsyncFrameWriter, id: Value, result: Value) {
-    write_json_line(
+    if !write_json_line(
         writer,
         &json!({
             "jsonrpc": "2.0",
-            "id": id,
+            "id": id.clone(),
             "result": result
         }),
     )
-    .await;
+    .await
+        && !writer.is_closed()
+    {
+        write_rpc_error(
+            writer,
+            Some(id),
+            JSONRPC_INTERNAL_ERROR,
+            "failed to serialize JSON-RPC response",
+        )
+        .await;
+    }
 }
 
 pub(super) async fn write_rpc_error(
@@ -2146,6 +2164,7 @@ pub(super) async fn write_rpc_error(
 pub(crate) enum ReadLineError {
     Io(std::io::Error),
     TooLong,
+    InvalidUtf8,
 }
 
 /// Cancel-safe `\n`-delimited line reader capped at `max_bytes`.
@@ -2221,9 +2240,12 @@ impl<R: AsyncBufRead + Unpin> LimitedLineReader<R> {
         if self.buf.last() == Some(&b'\r') {
             self.buf.pop();
         }
-        let out = String::from_utf8_lossy(&self.buf).into_owned();
+        let raw = std::mem::take(&mut self.buf);
         self.reset_line();
-        Ok(Some(out))
+        match String::from_utf8(raw) {
+            Ok(out) => Ok(Some(out)),
+            Err(_) => Err(ReadLineError::InvalidUtf8),
+        }
     }
 }
 

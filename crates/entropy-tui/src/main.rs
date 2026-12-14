@@ -23,7 +23,7 @@ use base64::Engine as _;
 use clap::{Parser, ValueEnum};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
@@ -41,7 +41,7 @@ use entropy::{
     WorkspaceTrustStatus, WorkspaceTrustStore, build_user_message, files, git, models,
     project_id_for_path, run_turn, skills,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
@@ -1225,7 +1225,9 @@ async fn tui_event_loop(
     let mut dirty = true;
     let mut urgent_draw = true;
     const FRAME_BUDGET: Duration = Duration::from_millis(16);
+    const WELCOME_INTRO_WINDOW: Duration = Duration::from_secs(10);
     let mut last_draw_at = Instant::now() - FRAME_BUDGET;
+    let mut welcome_anim_started: Option<Instant> = None;
     let mut osc7577 = resume::Osc7577Resume::from_env();
     let mut idle_check = tokio::time::interval(Duration::from_secs(15));
     idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1284,9 +1286,16 @@ async fn tui_event_loop(
             && state.streaming_reasoning.is_empty()
             && state.overlay.is_none()
             && state.pending_approval.is_none();
+        let welcome_animating = if welcome_visible {
+            let started = *welcome_anim_started.get_or_insert_with(Instant::now);
+            started.elapsed() < WELCOME_INTRO_WINDOW
+        } else {
+            welcome_anim_started = None;
+            false
+        };
         let needs_animation = state.busy
             || state.connection.connecting
-            || welcome_visible
+            || welcome_animating
             || state.queued_prompt.is_some()
             || !state.queued_turn_items.is_empty()
             || state.active_subagents.values().any(|s| s.is_running());
@@ -1299,103 +1308,144 @@ async fn tui_event_loop(
         tokio::select! {
             biased;
             maybe_ev = term_events.next() => {
-                let Some(Ok(ev)) = maybe_ev else {
+                let Some(Ok(first_ev)) = maybe_ev else {
                     break;
                 };
-                match ev {
-                    Event::Key(key)
-                        if key.kind == KeyEventKind::Press
-                            || (key.kind == KeyEventKind::Repeat
-                                && state.pending_approval.is_none()
-                                && is_repeatable_key(&key)) =>
-                    {
-                        dirty = true;
-                        urgent_draw = true;
-                        match handle_key_event(&mut state, key, &tx) {
-                            LoopEffect::None => {}
-                            LoopEffect::OpenEditor => {
-                                drop(term_events);
-                                if let Err(err) = open_external_editor(terminal, &mut state) {
-                                    state.push_notice(format!("External editor error: {err:#}"), true);
-                                }
-                                term_events = EventStream::new();
+                // Drain immediately ready terminal events (up to 64) before drawing so high-rate
+                // mouse drags, wheel bursts, and key repeats coalesce cleanly within FRAME_BUDGET.
+                let mut next_ev = Some(first_ev);
+                let mut stream_closed = false;
+                let mut processed = 0usize;
+                while let Some(ev) = next_ev.take() {
+                    let mut recreated_stream = false;
+                    match ev {
+                        Event::Key(key)
+                            if key.kind == KeyEventKind::Press
+                                || (key.kind == KeyEventKind::Repeat
+                                    && state.pending_approval.is_none()
+                                    && is_repeatable_key(&key)) =>
+                        {
+                            dirty = true;
+                            if key.kind == KeyEventKind::Press {
+                                urgent_draw = true;
                             }
-                            LoopEffect::EditMemory => {
-                                drop(term_events);
-                                if let Err(err) = open_memory_editor(terminal, &mut state) {
-                                    state.push_notice(format!("Memory editor error: {err:#}"), true);
-                                }
-                                term_events = EventStream::new();
-                            }
-                            LoopEffect::EditConfig => {
-                                drop(term_events);
-                                if let Err(err) = open_config_editor(terminal, &mut state) {
-                                    state.push_notice(format!("Config editor error: {err:#}"), true);
-                                }
-                                term_events = EventStream::new();
-                            }
-                            LoopEffect::PasteClipboardImage => {
-                                spawn_clipboard_image_attach(&tx);
-                            }
-                            LoopEffect::RawScrollback => {
-                                if state.inline_mode {
-                                    state.raw_mode = !state.raw_mode;
-                                    state.push_notice(
-                                        if state.raw_mode {
-                                            "Raw borderless rendering: on (copy-friendly)."
-                                        } else {
-                                            "Raw borderless rendering: off."
-                                        },
-                                        false,
-                                    );
-                                } else {
+                            match handle_key_event(&mut state, key, &tx) {
+                                LoopEffect::None => {}
+                                LoopEffect::OpenEditor => {
                                     drop(term_events);
-                                    enter_raw_scrollback_view(terminal, &state)?;
+                                    if let Err(err) = open_external_editor(terminal, &mut state) {
+                                        state.push_notice(format!("External editor error: {err:#}"), true);
+                                    }
                                     term_events = EventStream::new();
+                                    recreated_stream = true;
+                                }
+                                LoopEffect::EditMemory => {
+                                    drop(term_events);
+                                    if let Err(err) = open_memory_editor(terminal, &mut state) {
+                                        state.push_notice(format!("Memory editor error: {err:#}"), true);
+                                    }
+                                    term_events = EventStream::new();
+                                    recreated_stream = true;
+                                }
+                                LoopEffect::EditConfig => {
+                                    drop(term_events);
+                                    if let Err(err) = open_config_editor(terminal, &mut state) {
+                                        state.push_notice(format!("Config editor error: {err:#}"), true);
+                                    }
+                                    term_events = EventStream::new();
+                                    recreated_stream = true;
+                                }
+                                LoopEffect::PasteClipboardImage => {
+                                    spawn_clipboard_image_attach(&tx);
+                                }
+                                LoopEffect::RawScrollback => {
+                                    if state.inline_mode {
+                                        state.raw_mode = !state.raw_mode;
+                                        state.push_notice(
+                                            if state.raw_mode {
+                                                "Raw borderless rendering: on (copy-friendly)."
+                                            } else {
+                                                "Raw borderless rendering: off."
+                                            },
+                                            false,
+                                        );
+                                    } else {
+                                        drop(term_events);
+                                        enter_raw_scrollback_view(terminal, &state)?;
+                                        term_events = EventStream::new();
+                                        recreated_stream = true;
+                                    }
+                                }
+                                LoopEffect::CopyLastResponse => {
+                                    copy_last_response(&mut state);
+                                }
+                                LoopEffect::CopyText { label, text } => {
+                                    copy_text_to_clipboard(&mut state, &label, &text);
                                 }
                             }
-                            LoopEffect::CopyLastResponse => {
-                                copy_last_response(&mut state);
+                        }
+                        Event::Mouse(mouse) => {
+                            let is_continuous_motion = matches!(
+                                mouse.kind,
+                                MouseEventKind::Drag(_)
+                                    | MouseEventKind::ScrollUp
+                                    | MouseEventKind::ScrollDown
+                            );
+                            match handle_mouse_event(&mut state, mouse) {
+                                MouseEffect::None => {}
+                                MouseEffect::Redraw => {
+                                    dirty = true;
+                                    if !is_continuous_motion {
+                                        urgent_draw = true;
+                                    }
+                                }
+                                MouseEffect::CopyText { label, text } => {
+                                    copy_text_to_clipboard(&mut state, &label, &text);
+                                    dirty = true;
+                                    urgent_draw = true;
+                                }
+                                MouseEffect::CopyScreenSelection => {
+                                    if let Some(sel) = state.screen_selection
+                                        && let Some(text) = ui::extract_screen_selection(
+                                            terminal.current_buffer_mut(),
+                                            sel,
+                                        )
+                                    {
+                                        copy_text_to_clipboard(&mut state, "selection", &text);
+                                    }
+                                    dirty = true;
+                                    urgent_draw = true;
+                                }
                             }
-                            LoopEffect::CopyText { label, text } => {
-                                copy_text_to_clipboard(&mut state, &label, &text);
+                        }
+                        Event::Paste(pasted) => {
+                            if handle_paste_event(&mut state, &pasted, &tx) {
+                                dirty = true;
+                                urgent_draw = true;
                             }
                         }
+                        Event::Resize(_, _) => {
+                            state.clear_selection();
+                            dirty = true;
+                            urgent_draw = true;
+                        }
+                        _ => {}
                     }
-                    Event::Mouse(mouse) => match handle_mouse_event(&mut state, mouse) {
-                        MouseEffect::None => {}
-                        MouseEffect::Redraw => {
-                            dirty = true;
-                            urgent_draw = true;
-                        }
-                        MouseEffect::CopyText { label, text } => {
-                            copy_text_to_clipboard(&mut state, &label, &text);
-                            dirty = true;
-                            urgent_draw = true;
-                        }
-                        MouseEffect::CopyScreenSelection => {
-                            if let Some(sel) = state.screen_selection
-                                && let Some(text) =
-                                    ui::extract_screen_selection(terminal.current_buffer_mut(), sel)
-                            {
-                                copy_text_to_clipboard(&mut state, "selection", &text);
-                            }
-                            dirty = true;
-                            urgent_draw = true;
-                        }
-                    },
-                    Event::Paste(pasted) => {
-                        if handle_paste_event(&mut state, &pasted, &tx) {
-                            dirty = true;
-                            urgent_draw = true;
-                        }
+                    processed += 1;
+                    if state.should_quit || recreated_stream || processed >= 64 {
+                        break;
                     }
-                    Event::Resize(_, _) => {
-                        state.clear_selection();
-                        dirty = true;
-                        urgent_draw = true;
+                    match term_events.next().now_or_never() {
+                        Some(Some(Ok(ev))) => next_ev = Some(ev),
+                        Some(None) | Some(Some(Err(_))) => {
+                            stream_closed = true;
+                            break;
+                        }
+                        None => break,
                     }
-                    _ => {}
+                }
+                if stream_closed {
+                    break;
                 }
             }
             Some(ev) = rx.recv() => {
@@ -1403,11 +1453,13 @@ async fn tui_event_loop(
                 let is_streaming_chunk = |e: &TuiEvent| {
                     matches!(
                         e,
-                        TuiEvent::Harness {
-                            event: entropy::HarnessEvent::Delta { .. }
-                                | entropy::HarnessEvent::ToolOutput { .. },
-                            ..
-                        } | TuiEvent::Subagent(entropy::SubagentEvent::LiveText { .. })
+                        TuiEvent::DeltaAvailable { .. }
+                            | TuiEvent::Harness {
+                                event: entropy::HarnessEvent::Delta { .. }
+                                    | entropy::HarnessEvent::ToolOutput { .. },
+                                ..
+                            }
+                            | TuiEvent::Subagent(entropy::SubagentEvent::LiveText { .. })
                     )
                 };
                 if !is_streaming_chunk(&ev) {
@@ -1757,7 +1809,7 @@ pub(crate) fn handle_paste_event(
         }
         false
     } else {
-        if !try_attach_dropped_image(state, pasted) {
+        if !try_attach_dropped_image(state, pasted, tx) {
             state.composer.insert_paste(pasted);
             state.on_composer_edited();
         }
@@ -2212,8 +2264,14 @@ fn open_config_editor(
     Ok(())
 }
 
-/// Detects a single dragged-and-dropped local image path in a bracketed paste and auto-attaches it.
-fn try_attach_dropped_image(state: &mut AppState, pasted: &str) -> bool {
+/// Detects a single dragged-and-dropped local image path in a bracketed paste and attaches it
+/// asynchronously off the UI thread (falling back to inserting the raw pasted text if the path is
+/// not an existing valid image file).
+fn try_attach_dropped_image(
+    state: &mut AppState,
+    pasted: &str,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) -> bool {
     let trimmed = pasted.trim();
     if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
         return false;
@@ -2224,7 +2282,7 @@ fn try_attach_dropped_image(state: &mut AppState, pasted: &str) -> bool {
         .or_else(|| trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
         .unwrap_or(trimmed)
         .replace("\\ ", " ");
-    let candidate = std::path::Path::new(&unquoted);
+    let candidate = PathBuf::from(&unquoted);
     let ext = candidate
         .extension()
         .and_then(|e| e.to_str())
@@ -2232,10 +2290,26 @@ fn try_attach_dropped_image(state: &mut AppState, pasted: &str) -> bool {
     if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif")) {
         return false;
     }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let tx = tx.clone();
+        let raw_pasted = pasted.to_string();
+        handle.spawn_blocking(move || {
+            let image = if candidate.is_file() {
+                ImageAttachment::from_path(&candidate).ok()
+            } else {
+                None
+            };
+            let _ = tx.send(TuiEvent::DroppedImageLoaded {
+                pasted: raw_pasted,
+                image,
+            });
+        });
+        return true;
+    }
     if !candidate.is_file() {
         return false;
     }
-    match ImageAttachment::from_path(candidate) {
+    match ImageAttachment::from_path(&candidate) {
         Ok(img) => {
             if state.pending_images.len() >= entropy::MAX_IMAGES_PER_MESSAGE {
                 state.set_warn_toast(format!(
@@ -2671,21 +2745,14 @@ pub(crate) fn submit_user_message(
     let images = std::mem::take(&mut state.pending_images);
     let user_msg = build_user_message(&text, &images, None);
     state.chat.messages.push(user_msg);
-    if let Err(e) = state.store.save(&mut state.chat) {
-        state.chat.messages.pop();
-        state.sessions.end_turn(&state.chat.id);
-        state.pending_images = images;
-        state.push_notice(format!("Couldn't save chat: {e:#}"), true);
-        return;
-    }
 
-    if !launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx) {
+    if !launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx, true) {
         state.chat.messages.pop();
         let max_idx = state.chat.messages.len();
         for notice in &mut state.notices {
             notice.after_message = notice.after_message.min(max_idx);
         }
-        let _ = state.store.save(&mut state.chat);
+        state.notices_gen = state.notices_gen.wrapping_add(1);
         state.pending_images = images;
     }
 }
@@ -2730,7 +2797,7 @@ pub(crate) fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::Unbounded
 
     let turn_message_index = state.chat.messages.len();
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, "Resumed turn"));
-    let _ = launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx);
+    let _ = launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx, false);
 }
 
 fn launch_turn_task(
@@ -2740,6 +2807,7 @@ fn launch_turn_task(
     follow_up_rx: mpsc::UnboundedReceiver<serde_json::Value>,
     checkpoint: Arc<CheckpointRecorder>,
     tx: &mpsc::UnboundedSender<TuiEvent>,
+    save_before_run: bool,
 ) -> bool {
     let workspace_trusted = state.is_workspace_trusted();
     let host = TurnHostOverrides {
@@ -2784,13 +2852,14 @@ fn launch_turn_task(
     state.busy_label = None;
     state.turn_started_at = Some(Instant::now());
     state.step_started_at = None;
-    state.streaming_content.clear();
-    state.streaming_reasoning.clear();
+    state.clear_streaming();
     state.live_tool_outputs.clear();
     state.live_tool_output_gen = state.live_tool_output_gen.wrapping_add(1);
     state.scroll_to_bottom();
 
     let sessions = state.sessions.clone();
+    let store = state.store.clone();
+    let workspace_root = state.workspace_root.clone();
     let mut chat_clone = state.chat.clone();
     let chat_id = chat_clone.id.clone();
     let tx = tx.clone();
@@ -2821,10 +2890,24 @@ fn launch_turn_task(
             turn_id,
             tx: Some(tx.clone()),
         };
-        let sink: Arc<dyn EventSink> = Arc::new(TuiEventSink {
-            tx: tx.clone(),
+        if save_before_run
+            && let Err(e) = store.save_async(&mut chat_clone).await
+        {
+            sessions.end_turn(&chat_id);
+            guard.tx = None;
+            let _ = tx.send(TuiEvent::TurnFinished {
+                chat_id,
+                turn_id,
+                error: Some(format!("Couldn't save chat: {e:#}")),
+                checkpoint: None,
+            });
+            return;
+        }
+        let sink: Arc<dyn EventSink> = Arc::new(TuiEventSink::new(
+            tx.clone(),
             turn_id,
-        });
+            workspace_root,
+        ));
         let res = run_turn(
             &sessions,
             sink,

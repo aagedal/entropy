@@ -962,12 +962,20 @@ impl StateFileGuard {
         Self {
             path,
             absorb: Some((root_cwd, sandboxed, writable_temp, state)),
-            absorb_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            // Start disarmed so cancelled, timed-out, dropped, or auto-backgrounded commands never
+            // mutate live foreground cwd/env. Callers opt in only after foreground completion.
+            absorb_enabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     fn absorb_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.absorb_enabled)
+    }
+
+    fn disarm(&mut self) {
+        self.absorb_enabled
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.absorb = None;
     }
 
     fn absorb_now(&mut self) {
@@ -976,8 +984,24 @@ impl StateFileGuard {
             return;
         }
         if let Some((root_cwd, sandboxed, writable_temp, state)) = self.absorb.take() {
-            absorb_state_file_into(&self.path, &root_cwd, sandboxed, writable_temp.as_deref(), &state);
+            absorb_state_file_into(
+                &self.path,
+                &root_cwd,
+                sandboxed,
+                writable_temp.as_deref(),
+                &state,
+            );
         }
+    }
+
+    async fn finish_async(mut self, absorb: bool) {
+        if absorb {
+            self.absorb_enabled
+                .store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            self.disarm();
+        }
+        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
     }
 }
 
@@ -1056,66 +1080,27 @@ impl PersistentShellRunner {
     }
 
     #[cfg(unix)]
-    fn ensure_private_temp_dir(&self) -> Option<PathBuf> {
-        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
-        let my_uid = unsafe { libc::geteuid() };
-        match std::fs::symlink_metadata(&self.private_temp_dir) {
-            Ok(meta)
-                if meta.is_dir()
-                    && !meta.file_type().is_symlink()
-                    && meta.uid() == my_uid => {}
-            Ok(_) => return None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = std::fs::DirBuilder::new();
-                builder.mode(0o700);
-                if let Err(err) = builder.create(&self.private_temp_dir)
-                    && err.kind() != std::io::ErrorKind::AlreadyExists
-                {
-                    return None;
-                }
-                let meta = std::fs::symlink_metadata(&self.private_temp_dir).ok()?;
-                if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != my_uid {
-                    return None;
-                }
-            }
-            Err(_) => return None,
-        }
-        std::fs::canonicalize(&self.private_temp_dir).ok()
-    }
-
-    #[cfg(unix)]
-    fn create_state_file(&self) -> Option<StateFileGuard> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let base = self
-            .inner
-            .writable_temp_dir()
-            .or_else(|| self.ensure_private_temp_dir())?;
+    async fn create_state_file_async(&self) -> Option<StateFileGuard> {
+        let private_temp_dir = self.private_temp_dir.clone();
+        let root_cwd = self.root_cwd.clone();
+        let sandboxed = self.inner.is_sandboxed();
+        let writable_temp = self.inner.writable_temp_dir();
+        let state = Arc::clone(&self.state);
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let mut rand_bytes = [0u8; 6];
-        if getrandom::fill(&mut rand_bytes).is_err() {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0u64, |d| d.as_nanos() as u64);
-            rand_bytes.copy_from_slice(&nanos.to_le_bytes()[..6]);
-        }
-        let path = base.join(format!(
-            ".entropy-pshell-{}-{seq}-{}.state",
-            std::process::id(),
-            hex::encode(rand_bytes)
-        ));
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .ok()?;
-        Some(StateFileGuard::new(
-            path,
-            self.root_cwd.clone(),
-            self.inner.is_sandboxed(),
-            self.inner.writable_temp_dir(),
-            Arc::clone(&self.state),
-        ))
+        tokio::task::spawn_blocking(move || {
+            let _ = detect_env_nul_cmd();
+            create_state_file_blocking(
+                private_temp_dir,
+                root_cwd,
+                sandboxed,
+                writable_temp,
+                state,
+                seq,
+            )
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     #[cfg(unix)]
@@ -1146,13 +1131,25 @@ impl PersistentShellRunner {
         script.push_str(
             "__entropy_ps_save() { __ec=$?; ( unset LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT \
              DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH; \
-             printf '__ENTROPY_PWD__=%s\\0' \"$PWD\"; \
-             if /usr/bin/env -0 2>/dev/null || /bin/env -0 2>/dev/null || env -0 2>/dev/null; then \
-               printf '__ENTROPY_ENV_OK__\\0'; \
-             elif /usr/bin/awk 'BEGIN{for(k in ENVIRON){v=ENVIRON[k];if(index(v,\"\\n\")==0&&index(v,\"\\r\")==0)printf \"%s=%s\\n\",k,v}}' 2>/dev/null; then \
-               printf '__ENTROPY_ENV_LINES_OK__\\n'; \
-             fi; ) >| ",
+             printf '__ENTROPY_PWD__=%s\\0' \"$PWD\"; ",
         );
+        if let Some(env_bin) = detect_env_nul_cmd() {
+            script.push_str("if ");
+            script.push_str(env_bin);
+            script.push_str(
+                " -0 2>/dev/null; then \
+                 printf '__ENTROPY_ENV_OK__\\0'; \
+                 elif /usr/bin/awk 'BEGIN{for(k in ENVIRON){v=ENVIRON[k];if(index(v,\"\\n\")==0&&index(v,\"\\r\")==0)printf \"%s=%s\\n\",k,v}}' 2>/dev/null; then \
+                 printf '__ENTROPY_ENV_LINES_OK__\\n'; \
+                 fi; ) >| ",
+            );
+        } else {
+            script.push_str(
+                "if /usr/bin/awk 'BEGIN{for(k in ENVIRON){v=ENVIRON[k];if(index(v,\"\\n\")==0&&index(v,\"\\r\")==0)printf \"%s=%s\\n\",k,v}}' 2>/dev/null; then \
+                 printf '__ENTROPY_ENV_LINES_OK__\\n'; \
+                 fi; ) >| ",
+            );
+        }
         script.push_str(&sf);
         script.push_str(" 2>/dev/null || true; exit $__ec; }\n");
         script.push_str("trap __entropy_ps_save EXIT\n");
@@ -1160,6 +1157,95 @@ impl PersistentShellRunner {
         script
     }
 
+}
+
+/// Probes once whether `env -0` is supported on this host and caches the working binary path
+/// (or `None` on platforms like macOS where BSD `env` lacks `-0`), avoiding repeated failing forks
+/// on every persistent shell invocation.
+#[cfg(unix)]
+fn detect_env_nul_cmd() -> Option<&'static str> {
+    static ENV_NUL_CMD: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *ENV_NUL_CMD.get_or_init(|| {
+        for bin in ["/usr/bin/env", "/bin/env", "env"] {
+            if let Ok(status) = std::process::Command::new(bin)
+                .arg("-0")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                && status.success()
+            {
+                return Some(bin);
+            }
+        }
+        None
+    })
+}
+
+#[cfg(unix)]
+fn ensure_private_temp_dir_blocking(private_temp_dir: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    let my_uid = unsafe { libc::geteuid() };
+    match std::fs::symlink_metadata(private_temp_dir) {
+        Ok(meta)
+            if meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == my_uid => {}
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            if let Err(err) = builder.create(private_temp_dir)
+                && err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(private_temp_dir).ok()?;
+            if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != my_uid {
+                return None;
+            }
+        }
+        Err(_) => return None,
+    }
+    std::fs::canonicalize(private_temp_dir).ok()
+}
+
+#[cfg(unix)]
+fn create_state_file_blocking(
+    private_temp_dir: PathBuf,
+    root_cwd: PathBuf,
+    sandboxed: bool,
+    writable_temp: Option<PathBuf>,
+    state: Arc<Mutex<PersistentShellState>>,
+    seq: u64,
+) -> Option<StateFileGuard> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let base = writable_temp
+        .clone()
+        .or_else(|| ensure_private_temp_dir_blocking(&private_temp_dir))?;
+    let mut rand_bytes = [0u8; 6];
+    if getrandom::fill(&mut rand_bytes).is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        rand_bytes.copy_from_slice(&nanos.to_le_bytes()[..6]);
+    }
+    let path = base.join(format!(
+        ".entropy-pshell-{}-{seq}-{}.state",
+        std::process::id(),
+        hex::encode(rand_bytes)
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    Some(StateFileGuard::new(
+        path,
+        root_cwd,
+        sandboxed,
+        writable_temp,
+        state,
+    ))
 }
 
 #[cfg(unix)]
@@ -1249,8 +1335,15 @@ fn absorb_state_file_into(
                 }
                 record_entry(text);
             }
-        } else if let Ok(text_all) = std::str::from_utf8(env_bytes) {
-            for line in text_all.lines() {
+        } else {
+            for raw_line in env_bytes.split(|&b| b == b'\n') {
+                let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                if raw_line.is_empty() {
+                    continue;
+                }
+                let Ok(line) = std::str::from_utf8(raw_line) else {
+                    continue;
+                };
                 if line == "__ENTROPY_ENV_LINES_OK__" {
                     saw_env_ok = true;
                     continue;
@@ -1449,25 +1542,23 @@ impl CommandRunner for PersistentShellRunner {
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
         #[cfg(unix)]
         {
-            let Some(guard) = self.create_state_file() else {
-                // Fail safe: if we cannot create a private 0600 state file, run without state persistence.
-                let mut wrapped = String::with_capacity(command.len() + 128);
-                self.prefix_with_state(command, &mut wrapped);
-                return Box::pin(async move {
-                    self.inner
-                        .run_streaming(&wrapped, timeout, cancel, on_output)
-                        .await
-                });
-            };
-            let wrapped = self.wrap_command(command, &guard.path);
+            let command = command.to_string();
             Box::pin(async move {
-                let mut guard = guard;
+                let Some(guard) = self.create_state_file_async().await else {
+                    // Fail safe: if we cannot create a private 0600 state file, run without state persistence.
+                    let mut wrapped = String::with_capacity(command.len() + 128);
+                    self.prefix_with_state(&command, &mut wrapped);
+                    return self
+                        .inner
+                        .run_streaming(&wrapped, timeout, cancel, on_output)
+                        .await;
+                };
+                let wrapped = self.wrap_command(&command, &guard.path);
                 let res = self
                     .inner
                     .run_streaming(&wrapped, timeout, cancel, on_output)
                     .await;
-                guard.absorb_now();
-                drop(guard);
+                guard.finish_async(res.is_ok()).await;
                 res
             })
         }
@@ -1488,13 +1579,13 @@ impl CommandRunner for PersistentShellRunner {
     ) -> Pin<Box<dyn Future<Output = Result<ForegroundOutcome, String>> + Send + 'a>> {
         #[cfg(unix)]
         {
-            let Some(guard) = self.create_state_file() else {
-                let mut wrapped = String::with_capacity(command.len() + 128);
-                self.prefix_with_state(command, &mut wrapped);
-                let cmd_res = self.inner.build_command(&wrapped);
-                let cmd_label = command.to_string();
-                return Box::pin(async move {
-                    match cmd_res {
+            Box::pin(async move {
+                let Some(guard) = self.create_state_file_async().await else {
+                    let mut wrapped = String::with_capacity(command.len() + 128);
+                    self.prefix_with_state(command, &mut wrapped);
+                    let cmd_res = self.inner.build_command(&wrapped);
+                    let cmd_label = command.to_string();
+                    return match cmd_res {
                         Ok(cmd) => {
                             let mut cleanup_guard: Option<Box<dyn Send + 'static>> = None;
                             run_process_or_background(
@@ -1515,13 +1606,11 @@ impl CommandRunner for PersistentShellRunner {
                             .run_streaming(&wrapped, timeout, cancel, on_output)
                             .await
                             .map(ForegroundOutcome::Completed),
-                    }
-                });
-            };
-            let wrapped = self.wrap_command(command, &guard.path);
-            let cmd_res = self.inner.build_command(&wrapped);
-            let cmd_label = command.to_string();
-            Box::pin(async move {
+                    };
+                };
+                let wrapped = self.wrap_command(command, &guard.path);
+                let cmd_res = self.inner.build_command(&wrapped);
+                let cmd_label = command.to_string();
                 match cmd_res {
                     Ok(cmd) => {
                         let absorb_flag = guard.absorb_handle();
@@ -1539,18 +1628,26 @@ impl CommandRunner for PersistentShellRunner {
                             Some(&absorb_flag),
                         )
                         .await;
-                        drop(cleanup_guard);
+                        if matches!(res, Ok(ForegroundOutcome::Completed(_)))
+                            && cleanup_guard.is_some()
+                        {
+                            absorb_flag.store(true, std::sync::atomic::Ordering::Release);
+                        } else {
+                            absorb_flag.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                        if let Some(remaining_guard) = cleanup_guard.take() {
+                            let _ =
+                                tokio::task::spawn_blocking(move || drop(remaining_guard)).await;
+                        }
                         res
                     }
                     Err(_) => {
-                        let mut guard = guard;
                         let res = self
                             .inner
                             .run_streaming(&wrapped, timeout, cancel, on_output)
                             .await
                             .map(ForegroundOutcome::Completed);
-                        guard.absorb_now();
-                        drop(guard);
+                        guard.finish_async(res.is_ok()).await;
                         res
                     }
                 }
@@ -1586,9 +1683,52 @@ impl CommandRunner for PersistentShellRunner {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum BgStopSignal {
+    None,
+    #[cfg(unix)]
+    Terminate,
+    Kill,
+}
+
+fn send_stop_signal(tx: &watch::Sender<BgStopSignal>, signal: BgStopSignal) {
+    tx.send_if_modified(|cur| {
+        if signal > *cur {
+            *cur = signal;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+async fn wait_stop_signal(
+    rx: &mut watch::Receiver<BgStopSignal>,
+    handled: BgStopSignal,
+) -> BgStopSignal {
+    let cur = *rx.borrow();
+    if cur > handled {
+        return cur;
+    }
+    while rx.changed().await.is_ok() {
+        let cur = *rx.borrow();
+        if cur > handled {
+            return cur;
+        }
+    }
+    std::future::pending::<BgStopSignal>().await
+}
+
+struct GroupGuard(Option<u32>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        kill_process_group(self.0);
+    }
+}
+
 struct BgProcessState {
     command: String,
-    pid: Option<u32>,
     started_at: Instant,
     output: VecDeque<u8>,
     total_bytes: usize,
@@ -1598,8 +1738,30 @@ struct BgProcessState {
 
 struct BgEntry {
     state: Arc<Mutex<BgProcessState>>,
-    kill_tx: watch::Sender<bool>,
+    stop_tx: watch::Sender<BgStopSignal>,
     exited_rx: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct BgTable {
+    entries: HashMap<String, BgEntry>,
+    order: VecDeque<String>,
+    /// Slots reserved by in-flight spawns that have not yet inserted their entry into `entries`.
+    reserved_slots: usize,
+}
+
+struct BgSlotReservation<'a> {
+    manager: &'a BackgroundProcessManager,
+    armed: bool,
+}
+
+impl Drop for BgSlotReservation<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut table = self.manager.table.lock().unwrap_or_else(|e| e.into_inner());
+            table.reserved_slots = table.reserved_slots.saturating_sub(1);
+        }
+    }
 }
 
 /// Manages background shell processes started via `bash(background: true)` across turns,
@@ -1607,8 +1769,7 @@ struct BgEntry {
 #[derive(Default)]
 pub struct BackgroundProcessManager {
     next_id: AtomicU64,
-    entries: Mutex<HashMap<String, BgEntry>>,
-    order: Mutex<Vec<String>>,
+    table: Mutex<BgTable>,
 }
 
 const MAX_RUNNING_BG: usize = 16;
@@ -1621,47 +1782,56 @@ impl BackgroundProcessManager {
 
     /// Returns `true` if `id` has exited or is no longer tracked by this manager.
     pub fn is_finished(&self, id: &str) -> bool {
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries
+        let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        table
+            .entries
             .get(id)
             .and_then(|e| e.state.lock().ok())
             .is_none_or(|g| g.exit_summary.is_some())
     }
 
-    /// Checks whether there is room for another concurrent background process and evicts oldest
+    /// Atomically reserves a slot for another concurrent background process and evicts oldest
     /// exited entries above `MAX_RETAINED_BG`.
-    fn prepare_slot(&self) -> Result<(), String> {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
-        let running = entries
+    fn reserve_slot(&self) -> Result<BgSlotReservation<'_>, String> {
+        let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let running = table
+            .entries
             .values()
             .filter(|e| e.state.lock().map(|g| g.exit_summary.is_none()).unwrap_or(false))
-            .count();
+            .count()
+            + table.reserved_slots;
         if running >= MAX_RUNNING_BG {
             return Err(format!(
                 "too many running background processes (max {MAX_RUNNING_BG}); stop one with `bash(bg=\"stop:<id>\")` first"
             ));
         }
-        while order.len() >= MAX_RETAINED_BG {
-            let Some(pos) = order.iter().position(|id| {
-                entries
+        while table.order.len() + table.reserved_slots >= MAX_RETAINED_BG {
+            let Some(pos) = table.order.iter().position(|id| {
+                table
+                    .entries
                     .get(id)
                     .and_then(|e| e.state.lock().ok())
                     .is_some_and(|g| g.exit_summary.is_some())
             }) else {
                 break;
             };
-            let evicted = order.remove(pos);
-            entries.remove(&evicted);
+            if let Some(evicted) = table.order.remove(pos) {
+                table.entries.remove(&evicted);
+            }
         }
-        Ok(())
+        table.reserved_slots += 1;
+        Ok(BgSlotReservation {
+            manager: self,
+            armed: true,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn register_and_monitor(
         &self,
+        mut slot: BgSlotReservation<'_>,
         command: String,
-        mut child: tokio::process::Child,
+        child: tokio::process::Child,
         mut stdout: tokio::process::ChildStdout,
         mut stderr: tokio::process::ChildStderr,
         mut out_done: bool,
@@ -1679,34 +1849,37 @@ impl BackgroundProcessManager {
 
         let state = Arc::new(Mutex::new(BgProcessState {
             command,
-            pid,
             started_at,
             output,
             total_bytes,
             read_offset,
             exit_summary: None,
         }));
-        let (kill_tx, mut kill_rx) = watch::channel(false);
+        let (stop_tx, mut stop_rx) = watch::channel(BgStopSignal::None);
         let (exited_tx, exited_rx) = watch::channel(false);
 
         {
-            self.entries.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            slot.armed = false;
+            table.reserved_slots = table.reserved_slots.saturating_sub(1);
+            table.entries.insert(
                 id.clone(),
                 BgEntry {
                     state: state.clone(),
-                    kill_tx,
+                    stop_tx,
                     exited_rx,
                 },
             );
-            self.order
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(id.clone());
+            table.order.push_back(id.clone());
         }
 
         let state_task = state.clone();
         tokio::spawn(async move {
-            let _cleanup_guard = cleanup_guard;
+            let mut cleanup_guard = cleanup_guard;
+            // Declare `group_guard` AFTER `child` so task cancellation/drop runs
+            // `GroupGuard::drop` (killing `-pgid`) before `child` is dropped and reaped.
+            let mut child = child;
+            let mut group_guard = GroupGuard(pid);
             let mut out_buf = vec![0u8; 4096];
             let mut err_buf = vec![0u8; 4096];
 
@@ -1716,6 +1889,7 @@ impl BackgroundProcessManager {
                 push_ring_bytes(&mut g.output, bytes, BG_OUTPUT_CAP);
             };
 
+            let mut handled_stop = BgStopSignal::None;
             let mut stopped_early = false;
             loop {
                 if out_done && err_done {
@@ -1730,68 +1904,87 @@ impl BackgroundProcessManager {
                         Ok(0) | Err(_) => err_done = true,
                         Ok(n) => push_bytes(&state_task, &err_buf[..n]),
                     },
-                    _ = wait_cancelled(&mut kill_rx) => {
-                        let live_pid = state_task.lock().unwrap_or_else(|e| e.into_inner()).pid.take();
-                        kill_process_group(live_pid);
-                        let _ = child.kill().await;
-                        stopped_early = true;
-                        break;
+                    sig = wait_stop_signal(&mut stop_rx, handled_stop) => {
+                        handled_stop = sig;
+                        match sig {
+                            BgStopSignal::None => {}
+                            #[cfg(unix)]
+                            BgStopSignal::Terminate => {
+                                terminate_process_group(group_guard.0);
+                            }
+                            BgStopSignal::Kill => {
+                                kill_process_group_async(group_guard.0.take()).await;
+                                let _ = child.start_kill();
+                                stopped_early = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
 
             let summary = if stopped_early {
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                 "stopped".to_string()
             } else {
-                // Synchronize `try_wait()` with `state_task.lock()` so `g.pid` is cleared in the
-                // exact same critical section that reaps the child — preventing `stop()` /
-                // `stop_all()` from ever signaling a recycled PID.
-                loop {
-                    {
-                        let mut g = state_task.lock().unwrap_or_else(|e| e.into_inner());
-                        match child.try_wait() {
-                            Ok(Some(status)) => {
-                                g.pid = None;
-                                break status
-                                    .code()
-                                    .map_or("killed by a signal".into(), |c| format!("exit code {c}"));
+                // Exclusively own `child` and `group_guard` so `child.wait()` is fully
+                // event-driven (zero polling) and `group_guard` is disarmed the instant the child
+                // is reaped — eliminating any PID-recycling race.
+                let mut kill_requested = false;
+                let mut exit_result = None;
+                {
+                    let wait_fut = child.wait();
+                    tokio::pin!(wait_fut);
+                    loop {
+                        tokio::select! {
+                            res = &mut wait_fut => {
+                                group_guard.0 = None;
+                                exit_result = Some(res);
+                                break;
                             }
-                            Err(e) => {
-                                g.pid = None;
-                                break format!("unknown exit ({e})");
+                            sig = wait_stop_signal(&mut stop_rx, handled_stop) => {
+                                handled_stop = sig;
+                                match sig {
+                                    BgStopSignal::None => {}
+                                    #[cfg(unix)]
+                                    BgStopSignal::Terminate => {
+                                        terminate_process_group(group_guard.0);
+                                    }
+                                    BgStopSignal::Kill => {
+                                        kill_requested = true;
+                                        break;
+                                    }
+                                }
                             }
-                            Ok(None) => {}
                         }
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-                        _ = wait_cancelled(&mut kill_rx) => {
-                            let live_pid = {
-                                let mut g = state_task.lock().unwrap_or_else(|e| e.into_inner());
-                                let pid = g.pid.take();
-                                #[cfg(unix)]
-                                kill_process_group(pid);
-                                pid
-                            };
-                            #[cfg(not(unix))]
-                            kill_process_group(live_pid);
-                            let _ = live_pid;
-                            let _ = child.kill().await;
-                            break "stopped".to_string();
-                        }
+                }
+                if let Some(res) = exit_result {
+                    match res {
+                        Ok(status) => status
+                            .code()
+                            .map_or("killed by a signal".into(), |c| format!("exit code {c}")),
+                        Err(e) => format!("unknown exit ({e})"),
                     }
+                } else if kill_requested {
+                    kill_process_group_async(group_guard.0.take()).await;
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+                    "stopped".to_string()
+                } else {
+                    "stopped".to_string()
                 }
             };
             {
                 let mut g = state_task.lock().unwrap_or_else(|e| e.into_inner());
-                // Clear PID immediately once reaped so later `stop`/`stop_all` calls never signal
-                // an OS-recycled PID belonging to an unrelated process group.
-                g.pid = None;
                 if g.exit_summary.is_none() {
                     g.exit_summary = Some(summary);
                 }
             }
             let _ = exited_tx.send(true);
+            if let Some(guard) = cleanup_guard.take() {
+                let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
+            }
         });
 
         (id, pid, state)
@@ -1814,7 +2007,7 @@ impl BackgroundProcessManager {
         runner: &dyn CommandRunner,
         command: &str,
     ) -> Result<(String, String), String> {
-        self.prepare_slot()?;
+        let slot = self.reserve_slot()?;
 
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut std_cmd = runner.build_command(command)?;
@@ -1833,6 +2026,7 @@ impl BackgroundProcessManager {
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
         let (id, pid, state) = self.register_and_monitor(
+            slot,
             command.to_string(),
             child,
             stdout,
@@ -1848,7 +2042,7 @@ impl BackgroundProcessManager {
 
         tokio::time::sleep(BG_STARTUP_SETTLE).await;
 
-        let (status_line, initial_out) = {
+        let (status_line, bytes) = {
             let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
             let status = match &g.exit_summary {
                 Some(s) => format!("exited ({s})"),
@@ -1856,12 +2050,12 @@ impl BackgroundProcessManager {
             };
             let bytes: Vec<u8> = g.output.iter().copied().collect();
             g.read_offset = g.total_bytes;
-            let raw_text = String::from_utf8_lossy(&bytes);
-            let text = super::compact_output::compact_command_output(&raw_text)
-                .trim()
-                .to_string();
-            (status, text)
+            (status, bytes)
         };
+        let raw_text = String::from_utf8_lossy(&bytes);
+        let initial_out = super::compact_output::compact_command_output(&raw_text)
+            .trim()
+            .to_string();
 
         let pid_note = pid.map_or(String::new(), |p| format!("pid {p}, "));
         let mut msg = format!(
@@ -1878,50 +2072,48 @@ impl BackgroundProcessManager {
     /// Reads new output (or recent tail when nothing new arrived) and status of background job `id`.
     pub fn output(&self, id: &str) -> Result<String, String> {
         let state = {
-            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard
+            let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            table
+                .entries
                 .get(id)
                 .map(|e| e.state.clone())
                 .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?
         };
-        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-        let status = match &g.exit_summary {
-            Some(s) => format!("exited ({s})"),
-            None => format!("running, {}s", g.started_at.elapsed().as_secs()),
-        };
-        let buf_start = g.total_bytes.saturating_sub(g.output.len());
-        let new_bytes: Vec<u8> = if g.read_offset < g.total_bytes {
-            let skip = g.read_offset.saturating_sub(buf_start).min(g.output.len());
-            g.output.iter().skip(skip).copied().collect()
-        } else {
-            Vec::new()
-        };
-        let had_new = !new_bytes.is_empty();
-        g.read_offset = g.total_bytes;
+        let (status, had_new, bytes, trim_prefix) = {
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            let status = match &g.exit_summary {
+                Some(s) => format!("exited ({s})"),
+                None => format!("running, {}s", g.started_at.elapsed().as_secs()),
+            };
+            let buf_start = g.total_bytes.saturating_sub(g.output.len());
+            let new_bytes: Vec<u8> = if g.read_offset < g.total_bytes {
+                let skip = g.read_offset.saturating_sub(buf_start).min(g.output.len());
+                g.output.iter().skip(skip).copied().collect()
+            } else {
+                Vec::new()
+            };
+            let had_new = !new_bytes.is_empty();
+            g.read_offset = g.total_bytes;
 
-        let text = if had_new {
-            let start = if g.total_bytes > g.output.len() {
-                trim_utf8_continuation_prefix(&new_bytes)
+            if had_new {
+                let trim_prefix = g.total_bytes > g.output.len();
+                (status, true, new_bytes, trim_prefix)
             } else {
-                0
-            };
-            super::compact_command_output(
-                &String::from_utf8_lossy(&new_bytes[start..]),
-            )
-            .trim_end()
-            .to_string()
-        } else {
-            let skip = g.output.len().saturating_sub(4_000);
-            let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
-            let start = if skip > 0 || g.total_bytes > g.output.len() {
-                trim_utf8_continuation_prefix(&tail)
-            } else {
-                0
-            };
-            super::compact_command_output(&String::from_utf8_lossy(&tail[start..]))
-                .trim_end()
-                .to_string()
+                let skip = g.output.len().saturating_sub(4_000);
+                let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
+                let trim_prefix = skip > 0 || g.total_bytes > g.output.len();
+                (status, false, tail, trim_prefix)
+            }
         };
+
+        let start = if trim_prefix {
+            trim_utf8_continuation_prefix(&bytes)
+        } else {
+            0
+        };
+        let text = super::compact_command_output(&String::from_utf8_lossy(&bytes[start..]))
+            .trim_end()
+            .to_string();
 
         if text.is_empty() {
             Ok(format!("[{id} — {status}]\n(no output yet)"))
@@ -1941,8 +2133,9 @@ impl BackgroundProcessManager {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<String, String> {
         let mut exited_rx = {
-            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard
+            let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            table
+                .entries
                 .get(id)
                 .map(|e| e.exited_rx.clone())
                 .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?
@@ -1960,79 +2153,55 @@ impl BackgroundProcessManager {
     /// Terminates background process `id` (sending `SIGTERM` briefly before `SIGKILL` on Unix) and
     /// awaits process reap before returning its trailing compacted output.
     pub async fn stop(&self, id: &str) -> Result<String, String> {
-        let (state, kill_tx, mut exited_rx, pid) = {
-            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = guard
+        let (state, stop_tx, mut exited_rx) = {
+            let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = table
+                .entries
                 .get(id)
                 .ok_or_else(|| format!("no background process `{id}` (use `bash(bg=\"list\")`)"))?;
-            let st = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-            let pid = if st.exit_summary.is_none() { st.pid } else { None };
-            #[cfg(unix)]
-            terminate_process_group(pid);
-            drop(st);
             (
                 entry.state.clone(),
-                entry.kill_tx.clone(),
+                entry.stop_tx.clone(),
                 entry.exited_rx.clone(),
-                pid,
             )
         };
 
-        // Give the process group a short grace window to handle SIGTERM cleanly before SIGKILL.
-        #[cfg(unix)]
-        if pid.is_some() && !*exited_rx.borrow() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(200),
-                exited_rx.wait_for(|&done| done),
-            )
-            .await;
-        }
+        if !*exited_rx.borrow() {
+            // Give the process group a short grace window to handle SIGTERM cleanly before SIGKILL.
+            #[cfg(unix)]
+            {
+                send_stop_signal(&stop_tx, BgStopSignal::Terminate);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    exited_rx.wait_for(|&done| done),
+                )
+                .await;
+            }
 
-        #[cfg(unix)]
-        {
-            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let remaining_pid = if st.exit_summary.is_none() {
-                st.pid.take()
-            } else {
-                None
-            };
-            kill_process_group(remaining_pid);
-        }
-        #[cfg(not(unix))]
-        {
-            let remaining_pid = {
-                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.exit_summary.is_none() {
-                    st.pid.take()
-                } else {
-                    None
-                }
-            };
-            if remaining_pid.is_some() {
-                let _ =
-                    tokio::task::spawn_blocking(move || kill_process_group(remaining_pid)).await;
+            if !*exited_rx.borrow() {
+                send_stop_signal(&stop_tx, BgStopSignal::Kill);
+                // Wait for the monitor task to observe the OS reap (bounded so an unkillable
+                // kernel D-state process never hangs teardown indefinitely).
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    exited_rx.wait_for(|&done| done),
+                )
+                .await;
             }
         }
-        let _ = pid;
-        let _ = kill_tx.send(true);
-        // Wait for the drain task to observe the OS reap (bounded so an unkillable kernel D-state
-        // process never hangs teardown indefinitely).
-        if !*exited_rx.borrow() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(500),
-                exited_rx.wait_for(|&done| done),
-            )
-            .await;
-        }
 
-        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-        if g.exit_summary.is_none() {
-            g.exit_summary = Some("stopped".into());
-        }
-        let summary = g.exit_summary.clone().unwrap_or_else(|| "stopped".into());
-        let skip = g.output.len().saturating_sub(4_000);
-        let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
-        let start = if skip > 0 || g.total_bytes > g.output.len() {
+        let (summary, tail, trim_prefix) = {
+            let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.exit_summary.is_none() {
+                g.exit_summary = Some("stopped".into());
+            }
+            let summary = g.exit_summary.clone().unwrap_or_else(|| "stopped".into());
+            let skip = g.output.len().saturating_sub(4_000);
+            let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
+            let trim_prefix = skip > 0 || g.total_bytes > g.output.len();
+            (summary, tail, trim_prefix)
+        };
+        let start = if trim_prefix {
             trim_utf8_continuation_prefix(&tail)
         } else {
             0
@@ -2049,14 +2218,13 @@ impl BackgroundProcessManager {
 
     /// Lists all tracked background processes and their current status.
     pub fn list(&self) -> String {
-        let order = self.order.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if order.is_empty() {
+        let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        if table.order.is_empty() {
             return "No background processes.".into();
         }
         let mut out = String::new();
-        for id in &order {
-            if let Some(entry) = guard.get(id) {
+        for id in &table.order {
+            if let Some(entry) = table.entries.get(id) {
                 let g = entry.state.lock().unwrap_or_else(|e| e.into_inner());
                 let status = match &g.exit_summary {
                     Some(s) => format!("exited: {s}"),
@@ -2071,24 +2239,14 @@ impl BackgroundProcessManager {
 
     /// Stops all running background processes (called automatically on [`Drop`]).
     pub fn stop_all(&self) {
-        let mut to_stop = Vec::new();
-        if let Ok(guard) = self.entries.lock() {
-            for entry in guard.values() {
-                let pid = entry.state.lock().ok().and_then(|mut g| {
-                    let p = g.exit_summary.is_none().then(|| g.pid.take()).flatten();
-                    #[cfg(unix)]
-                    kill_process_group(p);
-                    p
-                });
-                to_stop.push((entry.kill_tx.clone(), pid));
-            }
-        }
-        #[cfg(not(unix))]
-        for (_, pid) in &to_stop {
-            kill_process_group(*pid);
-        }
-        for (kill_tx, _) in to_stop {
-            let _ = kill_tx.send(true);
+        let stop_txs: Vec<watch::Sender<BgStopSignal>> = {
+            let Ok(table) = self.table.lock() else {
+                return;
+            };
+            table.entries.values().map(|e| e.stop_tx.clone()).collect()
+        };
+        for stop_tx in stop_txs {
+            send_stop_signal(&stop_tx, BgStopSignal::Kill);
         }
     }
 }
@@ -2168,6 +2326,17 @@ pub(crate) fn kill_process_group(pid: Option<u32>) {
     }
     #[cfg(not(any(unix, windows)))]
     let _ = pid;
+}
+
+/// Async counterpart to [`kill_process_group`]: offloads synchronous `taskkill` on Windows to
+/// `spawn_blocking` while running the instant `kill(-pgid, SIGKILL)` syscall directly on Unix.
+pub(crate) async fn kill_process_group_async(pid: Option<u32>) {
+    #[cfg(windows)]
+    if pid.is_some_and(|p| p > 0) {
+        let _ = tokio::task::spawn_blocking(move || kill_process_group(pid)).await;
+    }
+    #[cfg(not(windows))]
+    kill_process_group(pid);
 }
 
 
@@ -2346,12 +2515,6 @@ pub async fn run_process_streaming(
     let mut stderr = child.stderr.take().expect("piped");
     let pid = child.id();
 
-    struct GroupGuard(Option<u32>);
-    impl Drop for GroupGuard {
-        fn drop(&mut self) {
-            kill_process_group(self.0);
-        }
-    }
     let mut capture = HeadTailBuffer::default();
     let mut out_buf = vec![0u8; 8192];
     let mut err_buf = vec![0u8; 8192];
@@ -2375,29 +2538,47 @@ pub async fn run_process_streaming(
             },
             _ = &mut deadline => {
                 capture.flush_stream(&on_output);
-                kill_process_group(group_guard.0.take());
+                kill_process_group_async(group_guard.0.take()).await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                 return Err(capture.format_timeout_err(timeout));
             }
             _ = wait_cancelled(&mut cancel) => {
                 capture.flush_stream(&on_output);
-                kill_process_group(group_guard.0.take());
+                kill_process_group_async(group_guard.0.take()).await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                 return Err("the user stopped the command".to_string());
             }
         }
     }
     capture.flush_stream(&on_output);
 
-    let status = tokio::select! {
+    enum WaitOutcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+    let wait_outcome = tokio::select! {
         status = child.wait() => {
             group_guard.0 = None;
-            status
+            WaitOutcome::Exited(status)
         }
-        _ = &mut deadline => {
-            kill_process_group(group_guard.0.take());
+        _ = &mut deadline => WaitOutcome::TimedOut,
+        _ = wait_cancelled(&mut cancel) => WaitOutcome::Cancelled,
+    };
+    let status = match wait_outcome {
+        WaitOutcome::Exited(status) => status,
+        WaitOutcome::TimedOut => {
+            kill_process_group_async(group_guard.0.take()).await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
             return Err(capture.format_timeout_err(timeout));
         }
-        _ = wait_cancelled(&mut cancel) => {
-            kill_process_group(group_guard.0.take());
+        WaitOutcome::Cancelled => {
+            kill_process_group_async(group_guard.0.take()).await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
             return Err("the user stopped the command".to_string());
         }
     };
@@ -2448,13 +2629,6 @@ async fn run_process_or_background(
     let mut stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
     let pid = child.id();
-
-    struct GroupGuard(Option<u32>);
-    impl Drop for GroupGuard {
-        fn drop(&mut self) {
-            kill_process_group(self.0);
-        }
-    }
 
     let mut capture = HeadTailBuffer::default();
     let mut out_buf = vec![0u8; 8192];
@@ -2522,7 +2696,7 @@ async fn run_process_or_background(
                         }
                     }
                     if !(out_done && err_done) {
-                        kill_process_group(group_guard.0.take());
+                        kill_process_group_async(group_guard.0.take()).await;
                     } else {
                         group_guard.0 = None;
                     }
@@ -2532,7 +2706,7 @@ async fn run_process_or_background(
                     }
                     break;
                 }
-                if bg_manager.prepare_slot().is_ok() {
+                if let Ok(slot) = bg_manager.reserve_slot() {
                     capture.flush_stream(&on_output);
                     let seed = capture.seed_bytes();
                     let total = capture.total;
@@ -2545,6 +2719,7 @@ async fn run_process_or_background(
                         flag.store(false, std::sync::atomic::Ordering::Release);
                     }
                     let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
+                        slot,
                         command_label,
                         child,
                         stdout,
@@ -2569,31 +2744,53 @@ async fn run_process_or_background(
             },
             _ = &mut deadline => {
                 capture.flush_stream(&on_output);
-                kill_process_group(group_guard.0.take());
+                kill_process_group_async(group_guard.0.take()).await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                 return Err(capture.format_timeout_err(timeout));
             }
             _ = wait_cancelled(&mut cancel) => {
                 capture.flush_stream(&on_output);
-                kill_process_group(group_guard.0.take());
+                kill_process_group_async(group_guard.0.take()).await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                 return Err("the user stopped the command".to_string());
             }
         }
     }
     capture.flush_stream(&on_output);
 
+    enum WaitOrIdle {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Idle,
+        TimedOut,
+        Cancelled,
+    }
+    enum WaitOutcome {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+
     let status = if let Some(status) = reaped_status {
         Ok(status)
     } else {
-        tokio::select! {
+        let first = tokio::select! {
             status = child.wait() => {
                 group_guard.0 = None;
-                status
+                WaitOrIdle::Exited(status)
             }
-            _ = &mut idle_deadline, if idle_armed => {
+            _ = &mut idle_deadline, if idle_armed => WaitOrIdle::Idle,
+            _ = &mut deadline => WaitOrIdle::TimedOut,
+            _ = wait_cancelled(&mut cancel) => WaitOrIdle::Cancelled,
+        };
+        match first {
+            WaitOrIdle::Exited(status) => status,
+            WaitOrIdle::Idle => {
                 if let Ok(Some(status)) = child.try_wait() {
                     group_guard.0 = None;
                     Ok(status)
-                } else if bg_manager.prepare_slot().is_ok() {
+                } else if let Ok(slot) = bg_manager.reserve_slot() {
                     let seed = capture.seed_bytes();
                     let total = capture.total;
                     let partial_output = capture.format_output();
@@ -2602,6 +2799,7 @@ async fn run_process_or_background(
                         flag.store(false, std::sync::atomic::Ordering::Release);
                     }
                     let (bg_id, bg_pid, _) = bg_manager.register_and_monitor(
+                        slot,
                         command_label,
                         child,
                         stdout,
@@ -2621,28 +2819,43 @@ async fn run_process_or_background(
                         partial_output,
                     });
                 } else {
-                    tokio::select! {
+                    let second = tokio::select! {
                         status = child.wait() => {
                             group_guard.0 = None;
-                            status
+                            WaitOutcome::Exited(status)
                         }
-                        _ = &mut deadline => {
-                            kill_process_group(group_guard.0.take());
+                        _ = &mut deadline => WaitOutcome::TimedOut,
+                        _ = wait_cancelled(&mut cancel) => WaitOutcome::Cancelled,
+                    };
+                    match second {
+                        WaitOutcome::Exited(status) => status,
+                        WaitOutcome::TimedOut => {
+                            kill_process_group_async(group_guard.0.take()).await;
+                            let _ = child.start_kill();
+                            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait())
+                                .await;
                             return Err(capture.format_timeout_err(timeout));
                         }
-                        _ = wait_cancelled(&mut cancel) => {
-                            kill_process_group(group_guard.0.take());
+                        WaitOutcome::Cancelled => {
+                            kill_process_group_async(group_guard.0.take()).await;
+                            let _ = child.start_kill();
+                            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait())
+                                .await;
                             return Err("the user stopped the command".to_string());
                         }
                     }
                 }
             }
-            _ = &mut deadline => {
-                kill_process_group(group_guard.0.take());
+            WaitOrIdle::TimedOut => {
+                kill_process_group_async(group_guard.0.take()).await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                 return Err(capture.format_timeout_err(timeout));
             }
-            _ = wait_cancelled(&mut cancel) => {
-                kill_process_group(group_guard.0.take());
+            WaitOrIdle::Cancelled => {
+                kill_process_group_async(group_guard.0.take()).await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                 return Err("the user stopped the command".to_string());
             }
         }
@@ -2739,5 +2952,167 @@ async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
         }
     }
     std::future::pending::<()>().await;
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_shell_awk_fallback_survives_non_utf8_env_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-pshell-nonutf8-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let canon_dir = std::fs::canonicalize(&dir).unwrap();
+        let canon_sub = std::fs::canonicalize(&sub).unwrap();
+
+        let state_file = dir.join("test.state");
+        let mut payload = Vec::new();
+        payload.extend_from_slice(format!("__ENTROPY_PWD__={}\0", canon_sub.display()).as_bytes());
+        payload.extend_from_slice(b"BEFORE_NON_UTF8=kept_before\n");
+        payload.extend_from_slice(b"BAD_HOST_VAR=\xff\xfeinvalid\n");
+        payload.extend_from_slice(b"AFTER_NON_UTF8=kept_after\r\n");
+        payload.extend_from_slice(b"__ENTROPY_ENV_LINES_OK__\n");
+        std::fs::write(&state_file, &payload).unwrap();
+
+        let state = Arc::new(Mutex::new(PersistentShellState {
+            cwd: canon_dir.clone(),
+            env: std::collections::BTreeMap::new(),
+        }));
+        absorb_state_file_into(&state_file, &canon_dir, false, None, &state);
+
+        let g = state.lock().unwrap();
+        assert_eq!(g.cwd, canon_sub);
+        assert_eq!(
+            g.env.get("BEFORE_NON_UTF8").map(String::as_str),
+            Some("kept_before")
+        );
+        assert_eq!(
+            g.env.get("AFTER_NON_UTF8").map(String::as_str),
+            Some("kept_after")
+        );
+        assert!(!g.env.contains_key("BAD_HOST_VAR"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persistent_shell_does_not_absorb_state_on_cancel_or_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-pshell-noabsorb-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub_cancel");
+        std::fs::create_dir_all(&sub).unwrap();
+        let canon_dir = std::fs::canonicalize(&dir).unwrap();
+
+        let inner = Arc::new(LocalShellRunner::new(&dir));
+        let runner = PersistentShellRunner::new(inner, &dir);
+
+        // 1. Timeout in `run_streaming`: command changes cwd + exports env, then sleeps past timeout.
+        let (_tx, cancel) = watch::channel(false);
+        let err = runner
+            .run_streaming(
+                "cd sub_cancel && export SHOULD_NOT_PERSIST=bad && sleep 10",
+                Duration::from_millis(150),
+                cancel,
+                None,
+            )
+            .await;
+        assert!(err.is_err(), "expected timeout error");
+        assert_eq!(runner.current_cwd(), canon_dir);
+
+        // 2. Cancellation in `run_streaming_or_background`: state must not be absorbed either.
+        let (tx, cancel) = watch::channel(false);
+        let bg_mgr = BackgroundProcessManager::new();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = tx.send(true);
+        });
+        let err2 = runner
+            .run_streaming_or_background(
+                "cd sub_cancel && export SHOULD_NOT_PERSIST=bad2 && sleep 10",
+                Duration::from_secs(5),
+                Duration::from_secs(4),
+                cancel,
+                None,
+                &bg_mgr,
+            )
+            .await;
+        assert!(err2.is_err(), "expected cancellation error");
+        assert_eq!(runner.current_cwd(), canon_dir);
+
+        // Verify persisted env is still empty on a subsequent successful command.
+        let (_tx2, cancel2) = watch::channel(false);
+        let check = runner
+            .run(
+                "printf 'val=%s' \"${SHOULD_NOT_PERSIST:-unset}\"",
+                Duration::from_secs(5),
+                cancel2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(check.output, "val=unset");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_manager_zero_poll_monitor_exit_and_stop() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-bg-zeropoll-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let runner = LocalShellRunner::new(&dir);
+        let mgr = BackgroundProcessManager::new();
+
+        // 1. Process closes stdout & stderr immediately while continuing to run briefly, then exits.
+        let (id1, _) = mgr
+            .start_with_id(&runner, "exec >/dev/null 2>&1; sleep 0.1; exit 0")
+            .await
+            .unwrap();
+        let waited = mgr
+            .wait(&id1, Duration::from_secs(5), watch::channel(false).1)
+            .await
+            .unwrap();
+        assert!(waited.contains("exited (exit code 0)"), "{waited}");
+        assert!(mgr.is_finished(&id1));
+
+        // 2. Process closes stdout & stderr immediately and traps SIGTERM; `stop()` must escalate
+        // cleanly to SIGKILL through the monitor task without polling or hanging.
+        let (id2, _) = mgr
+            .start_with_id(
+                &runner,
+                "trap '' TERM; exec >/dev/null 2>&1; sleep 30",
+            )
+            .await
+            .unwrap();
+        let stopped = mgr.stop(&id2).await.unwrap();
+        assert!(stopped.contains(&format!("Stopped `{id2}`")), "{stopped}");
+        assert!(mgr.is_finished(&id2));
+
+        // 3. Atomic slot reservation enforces MAX_RUNNING_BG without split-lock races.
+        let mut slots = Vec::new();
+        for _ in 0..MAX_RUNNING_BG {
+            slots.push(mgr.reserve_slot().unwrap());
+        }
+        assert!(mgr.reserve_slot().is_err());
+        drop(slots);
+        assert!(mgr.reserve_slot().is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 

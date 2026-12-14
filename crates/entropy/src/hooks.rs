@@ -27,6 +27,7 @@ use crate::tools::CommandRunner;
 
 const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 15;
 const MAX_HOOK_TIMEOUT_SECS: u64 = 120;
+const POST_EDIT_BATCH_TIMEOUT_SECS: u64 = MAX_HOOK_TIMEOUT_SECS;
 const HOOK_DIAG_LINES: usize = 30;
 const HOOK_DIAG_CHARS: usize = 2_000;
 
@@ -161,6 +162,9 @@ impl HookRunner {
         cancel: watch::Receiver<bool>,
     ) -> PreToolHookOutcome {
         for hook in &self.hooks {
+            if *cancel.borrow() {
+                return PreToolHookOutcome::Allow;
+            }
             if !hook.matches(HookEvent::PreTool, Some(tool_name)) {
                 continue;
             }
@@ -170,6 +174,9 @@ impl HookRunner {
             {
                 Ok(out) if out.exit_summary == "exit code 0" => {}
                 Ok(out) => {
+                    if *cancel.borrow() {
+                        return PreToolHookOutcome::Allow;
+                    }
                     let tail = hook_tail(&out.output);
                     let reason = if tail.is_empty() {
                         format!("pre-tool hook failed ({})", out.exit_summary)
@@ -179,6 +186,9 @@ impl HookRunner {
                     return PreToolHookOutcome::Block { reason };
                 }
                 Err(err) => {
+                    if *cancel.borrow() {
+                        return PreToolHookOutcome::Allow;
+                    }
                     return PreToolHookOutcome::Block {
                         reason: format!("pre-tool hook error: {err}"),
                     };
@@ -192,6 +202,8 @@ impl HookRunner {
     ///
     /// Hooks referencing `{{path}}` run once per unique path; project-wide hooks (no `{{path}}`
     /// placeholder, e.g. `cargo check`) run **once** for the entire batch.
+    /// Enforces an aggregate batch deadline (120s) across all edited files in the batch and checks
+    /// cancellation between files.
     /// Returns concatenated failure diagnostics (or `None` if all succeeded).
     pub async fn run_post_edit(
         &self,
@@ -199,8 +211,30 @@ impl HookRunner {
         paths: &[String],
         cancel: watch::Receiver<bool>,
     ) -> Option<String> {
+        self.run_post_edit_with_budget(
+            tool_name,
+            paths,
+            Duration::from_secs(POST_EDIT_BATCH_TIMEOUT_SECS),
+            cancel,
+        )
+        .await
+    }
+
+    async fn run_post_edit_with_budget(
+        &self,
+        tool_name: &str,
+        paths: &[String],
+        batch_budget: Duration,
+        cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + batch_budget;
+        let budget_label = if batch_budget.subsec_nanos() == 0 {
+            format!("{}s", batch_budget.as_secs())
+        } else {
+            format!("{}ms", batch_budget.as_millis())
+        };
         let mut notes = Vec::new();
-        for hook in &self.hooks {
+        'hooks: for hook in &self.hooks {
             if *cancel.borrow() {
                 break;
             }
@@ -213,26 +247,62 @@ impl HookRunner {
                 let mut seen = std::collections::HashSet::new();
                 for p in paths {
                     if *cancel.borrow() {
-                        break;
+                        break 'hooks;
                     }
                     let trimmed = p.trim();
                     if trimmed.is_empty() || !seen.insert(trimmed) {
                         continue;
                     }
+                    let remaining = deadline
+                        .checked_duration_since(tokio::time::Instant::now())
+                        .unwrap_or(Duration::ZERO);
+                    if remaining.is_zero() {
+                        notes.push(format!(
+                            "\n\n[Hook `{}` skipped remaining files: batch timeout ({budget_label}) exceeded]",
+                            hook.event.label()
+                        ));
+                        break 'hooks;
+                    }
+                    let timeout = hook.timeout().min(remaining);
                     if let Some(diag) = self
-                        .exec_diagnostic_hook(hook, Some(tool_name), Some(trimmed), None, cancel.clone())
+                        .exec_diagnostic_hook_with_timeout(
+                            hook,
+                            Some(tool_name),
+                            Some(trimmed),
+                            None,
+                            timeout,
+                            cancel.clone(),
+                        )
                         .await
                     {
                         notes.push(diag);
                     }
                 }
             } else {
+                let remaining = deadline
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .unwrap_or(Duration::ZERO);
+                if remaining.is_zero() {
+                    notes.push(format!(
+                        "\n\n[Hook `{}` skipped: batch timeout ({budget_label}) exceeded]",
+                        hook.event.label()
+                    ));
+                    break 'hooks;
+                }
+                let timeout = hook.timeout().min(remaining);
                 let first = paths
                     .iter()
                     .map(|p| p.trim())
                     .find(|p| !p.is_empty());
                 if let Some(diag) = self
-                    .exec_diagnostic_hook(hook, Some(tool_name), first, None, cancel.clone())
+                    .exec_diagnostic_hook_with_timeout(
+                        hook,
+                        Some(tool_name),
+                        first,
+                        None,
+                        timeout,
+                        cancel.clone(),
+                    )
                     .await
                 {
                     notes.push(diag);
@@ -356,28 +426,41 @@ impl HookRunner {
         raw_args: Option<&str>,
         cancel: watch::Receiver<bool>,
     ) -> Result<crate::tools::CommandOutput, String> {
+        self.run_hook_with_timeout(hook, tool_name, path, raw_args, hook.timeout(), cancel)
+            .await
+    }
+
+    async fn run_hook_with_timeout(
+        &self,
+        hook: &HookConfig,
+        tool_name: Option<&str>,
+        path: Option<&str>,
+        raw_args: Option<&str>,
+        timeout: Duration,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<crate::tools::CommandOutput, String> {
         #[cfg(unix)]
         {
             let cmd = render_hook_command(hook, tool_name, path, raw_args);
-            self.runner.run(&cmd, hook.timeout(), cancel).await
+            self.runner.run(&cmd, timeout, cancel).await
         }
         #[cfg(not(unix))]
         {
-            let tool = tool_name.unwrap_or("");
-            let path_str = path.unwrap_or("");
+            let tool = strip_nul(tool_name.unwrap_or(""));
+            let path_str = strip_nul(path.unwrap_or(""));
             let args_owned = truncate_hook_args(raw_args);
-            let body = interpolate_hook_template(&hook.command, tool, path_str, &args_owned);
+            let body = interpolate_hook_template(&hook.command, &tool, &path_str, &args_owned);
             match self.runner.build_command(&body) {
                 Ok(mut cmd) => {
                     cmd.env("ENTROPY_HOOK_EVENT", hook.event.label());
-                    cmd.env("ENTROPY_TOOL_NAME", tool);
-                    cmd.env("ENTROPY_TOOL_PATH", path_str);
+                    cmd.env("ENTROPY_TOOL_NAME", tool.as_ref());
+                    cmd.env("ENTROPY_TOOL_PATH", path_str.as_ref());
                     cmd.env("ENTROPY_TOOL_ARGS", &args_owned);
-                    crate::tools::run_process(cmd, hook.timeout(), cancel).await
+                    crate::tools::run_process(cmd, timeout, cancel).await
                 }
                 Err(_) => {
                     let rendered = render_hook_command(hook, tool_name, path, raw_args);
-                    self.runner.run(&rendered, hook.timeout(), cancel).await
+                    self.runner.run(&rendered, timeout, cancel).await
                 }
             }
         }
@@ -391,7 +474,30 @@ impl HookRunner {
         raw_args: Option<&str>,
         cancel: watch::Receiver<bool>,
     ) -> Option<String> {
-        match self.run_hook(hook, tool_name, path, raw_args, cancel).await {
+        self.exec_diagnostic_hook_with_timeout(
+            hook,
+            tool_name,
+            path,
+            raw_args,
+            hook.timeout(),
+            cancel,
+        )
+        .await
+    }
+
+    async fn exec_diagnostic_hook_with_timeout(
+        &self,
+        hook: &HookConfig,
+        tool_name: Option<&str>,
+        path: Option<&str>,
+        raw_args: Option<&str>,
+        timeout: Duration,
+        cancel: watch::Receiver<bool>,
+    ) -> Option<String> {
+        match self
+            .run_hook_with_timeout(hook, tool_name, path, raw_args, timeout, cancel)
+            .await
+        {
             Ok(out) if out.exit_summary == "exit code 0" => None,
             Ok(out) => {
                 let tail = hook_tail(&out.output);
@@ -433,17 +539,15 @@ pub fn detect_post_edit_check(workspace_root: &Path) -> Option<String> {
     if workspace_root.join("ruff.toml").is_file() || workspace_root.join(".ruff.toml").is_file() {
         return Some("ruff check".to_string());
     }
-    if workspace_root.join("pyproject.toml").is_file()
-        && read_bounded_marker_text(&workspace_root.join("pyproject.toml"))
-            .is_some_and(|s| s.contains("[tool.ruff]"))
+    if read_bounded_marker_text(&workspace_root.join("pyproject.toml"))
+        .is_some_and(|s| s.contains("[tool.ruff]"))
     {
         return Some("ruff check".to_string());
     }
-    if workspace_root.join("package.json").is_file()
-        && read_bounded_marker_text(&workspace_root.join("package.json"))
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|v| v["scripts"]["typecheck"].as_str().map(str::to_string))
-            .is_some()
+    if read_bounded_marker_text(&workspace_root.join("package.json"))
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v["scripts"]["typecheck"].as_str().map(str::to_string))
+        .is_some()
     {
         return Some("npm run typecheck".to_string());
     }
@@ -451,36 +555,8 @@ pub fn detect_post_edit_check(workspace_root: &Path) -> Option<String> {
 }
 
 fn read_bounded_marker_text(path: &Path) -> Option<String> {
-    use std::io::Read as _;
-    const MAX_MARKER_BYTES: u64 = 256 * 1024;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd as _;
-        let fd = file.as_raw_fd();
-        // SAFETY: `fd` is owned by `file`.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
-            // SAFETY: clearing `O_NONBLOCK` after confirming `file` is a regular file.
-            unsafe {
-                let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-            }
-        }
-    }
-    let mut buf = Vec::new();
-    file.take(MAX_MARKER_BYTES).read_to_end(&mut buf).ok()?;
-    String::from_utf8(buf).ok()
+    const MAX_MARKER_BYTES: usize = 256 * 1024;
+    crate::fs_util::read_bounded_utf8(path, MAX_MARKER_BYTES, false).ok()
 }
 
 /// Returns `true` when `post_edit_check` is explicitly set to `"lsp"` (lightweight LSP diagnostics).
@@ -520,19 +596,28 @@ pub fn resolve_post_edit_check_with_trust(
     Some(raw.to_string())
 }
 
+fn strip_nul(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('\0') {
+        std::borrow::Cow::Owned(s.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 fn truncate_hook_args(raw_args: Option<&str>) -> String {
     const MAX_HOOK_ARGS_BYTES: usize = 8 * 1024;
     raw_args
         .map(|s| {
-            if s.len() <= MAX_HOOK_ARGS_BYTES {
-                s.to_string()
+            let slice = if s.len() <= MAX_HOOK_ARGS_BYTES {
+                s
             } else {
                 let mut end = MAX_HOOK_ARGS_BYTES;
                 while end > 0 && !s.is_char_boundary(end) {
                     end -= 1;
                 }
-                s[..end].to_string()
-            }
+                &s[..end]
+            };
+            strip_nul(slice).into_owned()
         })
         .unwrap_or_default()
 }
@@ -543,17 +628,17 @@ fn render_hook_command(
     path: Option<&str>,
     raw_args: Option<&str>,
 ) -> String {
-    let tool = tool_name.unwrap_or("");
-    let path_str = path.unwrap_or("");
+    let tool = strip_nul(tool_name.unwrap_or(""));
+    let path_str = strip_nul(path.unwrap_or(""));
     let args_owned = truncate_hook_args(raw_args);
-    let body = interpolate_hook_template(&hook.command, tool, path_str, &args_owned);
+    let body = interpolate_hook_template(&hook.command, &tool, &path_str, &args_owned);
     #[cfg(unix)]
     {
         format!(
             "export ENTROPY_HOOK_EVENT={} ENTROPY_TOOL_NAME={} ENTROPY_TOOL_PATH={} ENTROPY_TOOL_ARGS={}; {}",
             crate::tools::shell_single_quote(hook.event.label()),
-            crate::tools::shell_single_quote(tool),
-            crate::tools::shell_single_quote(path_str),
+            crate::tools::shell_single_quote(&tool),
+            crate::tools::shell_single_quote(&path_str),
             crate::tools::shell_single_quote(&args_owned),
             body
         )
@@ -572,8 +657,8 @@ fn render_hook_command(
         format!(
             "set \"ENTROPY_HOOK_EVENT={}\" & set \"ENTROPY_TOOL_NAME={}\" & set \"ENTROPY_TOOL_PATH={}\" & set \"ENTROPY_TOOL_ARGS={}\" & ({})",
             sanitize_cmd_env(hook.event.label()),
-            sanitize_cmd_env(tool),
-            sanitize_cmd_env(path_str),
+            sanitize_cmd_env(&tool),
+            sanitize_cmd_env(&path_str),
             sanitize_cmd_env(&args_owned),
             body
         )
@@ -809,6 +894,189 @@ mod tests {
             Some("npm run typecheck")
         );
 
+        // Oversized (>256 KiB) marker file is rejected cleanly.
+        let oversized = dir.join("oversized.toml");
+        std::fs::write(&oversized, vec![b'a'; 300 * 1024]).unwrap();
+        assert_eq!(read_bounded_marker_text(&oversized), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pre_tool_respects_cancel_before_and_during_execution() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-pre-tool-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let touched = dir.join("ran.txt");
+
+        let runner = Arc::new(LocalShellRunner::new(&dir));
+        let hooks = vec![HookConfig {
+            event: HookEvent::PreTool,
+            command: format!("echo ran > \"{}\" && exit 1", touched.display()),
+            tools: vec!["bash".into()],
+            timeout_secs: Some(5),
+            enabled: true,
+        }];
+        let hr = HookRunner::new(hooks, Arc::clone(&runner) as Arc<dyn CommandRunner>);
+
+        // 1. Pre-cancelled turn must not spawn the hook and must not misreport as Block.
+        let (tx_pre, rx_pre) = watch::channel(true);
+        let _ = tx_pre;
+        assert_eq!(
+            hr.run_pre_tool_with_args("bash", None, Some("{}"), rx_pre).await,
+            PreToolHookOutcome::Allow
+        );
+        assert!(!touched.exists(), "cancelled pre-tool hook must not spawn");
+
+        // 2. Cancelling while a pre-tool hook is running returns Allow (not Block) promptly.
+        let slow_hooks = vec![HookConfig {
+            event: HookEvent::PreTool,
+            command: "sleep 5 && exit 1".into(),
+            tools: vec!["bash".into()],
+            timeout_secs: Some(10),
+            enabled: true,
+        }];
+        let slow_hr = HookRunner::new(slow_hooks, runner);
+        let (tx, rx) = watch::channel(false);
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = tx.send(true);
+        });
+        let started = tokio::time::Instant::now();
+        let outcome = slow_hr
+            .run_pre_tool_with_args("bash", None, Some("{}"), rx)
+            .await;
+        cancel_task.await.unwrap();
+        assert_eq!(outcome, PreToolHookOutcome::Allow);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "expected prompt cancellation, elapsed {:?}",
+            started.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hook_command_strips_nul_bytes_so_spawn_never_fails() {
+        assert_eq!(
+            truncate_hook_args(Some("{\"cmd\":\"a\0b\"}")),
+            "{\"cmd\":\"ab\"}"
+        );
+        let command = if cfg!(windows) {
+            "echo {{tool}} {{path}} {{args}} >nul".to_string()
+        } else {
+            "printf '%s:%s:%s' {{tool}} {{path}} {{args}} >/dev/null".to_string()
+        };
+        let hook = HookConfig {
+            event: HookEvent::PreTool,
+            command,
+            tools: Vec::new(),
+            timeout_secs: Some(5),
+            enabled: true,
+        };
+        let rendered = render_hook_command(
+            &hook,
+            Some("ed\0it"),
+            Some("src/a\0b.rs"),
+            Some("{\"content\":\"hello\0world\"}"),
+        );
+        assert!(!rendered.contains('\0'), "NUL leaked into command: {rendered:?}");
+
+        let dir = std::env::temp_dir().join(format!("entropy-hooks-nul-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let runner = Arc::new(LocalShellRunner::new(&dir));
+        let hr = HookRunner::new(vec![hook], runner);
+        let (_tx, rx) = watch::channel(false);
+        assert_eq!(
+            hr.run_pre_tool_with_args(
+                "edit",
+                Some("src/a\0b.rs"),
+                Some("{\"content\":\"hello\0world\"}"),
+                rx,
+            )
+            .await,
+            PreToolHookOutcome::Allow
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn post_edit_enforces_aggregate_batch_timeout_and_cancellation() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-post-edit-budget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("files.log");
+
+        let runner = Arc::new(LocalShellRunner::new(&dir));
+        let hooks = vec![HookConfig {
+            event: HookEvent::PostEdit,
+            command: format!("sleep 0.15 && echo {{path}} >> \"{}\"", log_file.display())
+                .replace("{path}", "{{path}}"),
+            tools: Vec::new(),
+            timeout_secs: Some(5),
+            enabled: true,
+        }];
+        let hr = HookRunner::new(hooks, runner);
+        let paths: Vec<String> = (1..=6).map(|i| format!("file{i}.rs")).collect();
+
+        // Aggregate budget of 250ms must cut off the 6-file batch well before 6 * 150ms.
+        let (_tx, rx) = watch::channel(false);
+        let diag = hr
+            .run_post_edit_with_budget("edit", &paths, Duration::from_millis(250), rx)
+            .await;
+        assert!(
+            diag.as_deref()
+                .is_some_and(|d| d.contains("batch timeout") || d.contains("timed out")),
+            "expected batch timeout diagnostic, got {diag:?}"
+        );
+        let count = std::fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert!(count < paths.len(), "expected batch cutoff before all {} files, ran {count}", paths.len());
+
+        // Cancellation between files stops remaining files immediately.
+        let _ = std::fs::remove_file(&log_file);
+        let (tx_cancel, rx_cancel) = watch::channel(false);
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx_cancel.send(true);
+        });
+        let _ = hr
+            .run_post_edit_with_budget("edit", &paths, Duration::from_secs(10), rx_cancel)
+            .await;
+        cancel_task.await.unwrap();
+        let cancel_count = std::fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert!(
+            cancel_count < paths.len(),
+            "expected cancellation to stop remaining files, ran {cancel_count}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_post_edit_check_reads_pyproject_ruff_without_precheck() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-hooks-pyproject-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pyproject.toml"), "[tool.ruff]\nline-length = 100\n").unwrap();
+        assert_eq!(detect_post_edit_check(&dir).as_deref(), Some("ruff check"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

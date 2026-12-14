@@ -20,7 +20,6 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -28,7 +27,8 @@ use tokio::sync::watch;
 use crate::config::{WebSearchConfig, WebSearchProviderKind};
 
 use super::web::{
-    extract_attr, read_bounded_response, redact_url_userinfo, sanitize_untrusted_text,
+    decode_html_entities, direct_http_client, extract_attr, extract_ssrf_block_reason,
+    read_bounded_response, redact_url_userinfo, sanitize_untrusted_text, ssrf_safe_http_client,
     validate_url_target, wait_cancelled,
 };
 use super::{OutputCallback, ReplayPolicy, ToolProvider, clip};
@@ -37,7 +37,6 @@ use super::{OutputCallback, ReplayPolicy, ToolProvider, clip};
 pub const DEFAULT_WEB_SEARCH_MAX_CHARS: usize = 8_000;
 const MAX_SEARCH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_QUERY_CHARS: usize = 512;
-const WEB_SEARCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 const DUCKDUCKGO_HTML_URL: &str = "https://html.duckduckgo.com/html/";
 const BRAVE_SEARCH_URL: &str = "https://api.search.brave.com/res/v1/web/search";
@@ -286,28 +285,24 @@ fn format_search_results(
     format!("{header}{body}{footer}")
 }
 
-async fn build_pinned_client(
+fn select_http_client(
     url: &reqwest::Url,
     allow_private: bool,
-    cancel: &mut watch::Receiver<bool>,
-) -> Result<reqwest::Client, String> {
-    let pinned = tokio::select! {
-        r = tokio::time::timeout(WEB_SEARCH_TIMEOUT, validate_url_target(url, allow_private)) => {
-            r.map_err(|_| format!("DNS resolution timed out for {}", redact_url_userinfo(url)))??
-        }
-        _ = wait_cancelled(cancel) => return Err("cancelled".into()),
-    };
-    let mut builder = reqwest::Client::builder()
-        .timeout(WEB_SEARCH_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")));
-    if let Some((ref host, ref addrs)) = pinned {
-        builder = builder.resolve_to_addrs(host, addrs);
+) -> Result<&'static reqwest::Client, String> {
+    validate_url_target(url, allow_private)?;
+    Ok(if allow_private {
+        direct_http_client()
+    } else {
+        ssrf_safe_http_client()
+    })
+}
+
+fn format_request_error(label: &str, err: &reqwest::Error) -> String {
+    if let Some(reason) = extract_ssrf_block_reason(err) {
+        reason
+    } else {
+        format!("{label}: {err}")
     }
-    builder
-        .build()
-        .map_err(|e| format!("failed to build HTTP client: {e}"))
 }
 
 async fn execute_search(
@@ -342,7 +337,7 @@ async fn search_duckduckgo(
         DUCKDUCKGO_HTML_URL
     };
     let url = reqwest::Url::parse(raw_url).map_err(|e| format!("invalid DuckDuckGo URL: {e}"))?;
-    let client = build_pinned_client(&url, cfg.allow_private_cloud_endpoint, cancel).await?;
+    let client = select_http_client(&url, cfg.allow_private_cloud_endpoint)?;
     let req_fut = client
         .post(url.clone())
         .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
@@ -350,7 +345,7 @@ async fn search_duckduckgo(
         .form(&[("q", query), ("kl", "us-en")])
         .send();
     let resp = tokio::select! {
-        r = req_fut => r.map_err(|e| format!("DuckDuckGo search request failed: {e}"))?,
+        r = req_fut => r.map_err(|e| format_request_error("DuckDuckGo search request failed", &e))?,
         _ = wait_cancelled(cancel) => return Err("cancelled".into()),
     };
     let status = resp.status();
@@ -391,7 +386,7 @@ async fn search_searxng(
         .append_pair("q", query)
         .append_pair("format", "json");
     // Self-hosted SearXNG explicitly allows configured local/LAN hosts; redirects are disabled.
-    let client = build_pinned_client(&url, true, cancel).await?;
+    let client = select_http_client(&url, true)?;
     let mut req = client
         .get(url.clone())
         .header(reqwest::header::ACCEPT, "application/json");
@@ -435,7 +430,7 @@ async fn search_firecrawl(
     let url = reqwest::Url::parse(&format!("{base}/v2/search"))
         .map_err(|e| format!("invalid Firecrawl URL: {e}"))?;
     // Self-hosted local Firecrawl allows configured local/LAN hosts; redirects are disabled.
-    let client = build_pinned_client(&url, true, cancel).await?;
+    let client = select_http_client(&url, true)?;
     let mut req = client
         .post(url.clone())
         .header(reqwest::header::ACCEPT, "application/json")
@@ -496,14 +491,14 @@ async fn search_brave(
     url.query_pairs_mut()
         .append_pair("q", query)
         .append_pair("count", &max_results.to_string());
-    let client = build_pinned_client(&url, cfg.allow_private_cloud_endpoint, cancel).await?;
+    let client = select_http_client(&url, cfg.allow_private_cloud_endpoint)?;
     let req_fut = client
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")
         .header("X-Subscription-Token", key)
         .send();
     let resp = tokio::select! {
-        r = req_fut => r.map_err(|e| format!("Brave search request failed: {e}"))?,
+        r = req_fut => r.map_err(|e| format_request_error("Brave search request failed", &e))?,
         _ = wait_cancelled(cancel) => return Err("cancelled".into()),
     };
     if !resp.status().is_success() {
@@ -533,7 +528,7 @@ async fn search_tavily(
         TAVILY_SEARCH_URL
     };
     let url = reqwest::Url::parse(raw_url).map_err(|e| format!("invalid Tavily URL: {e}"))?;
-    let client = build_pinned_client(&url, cfg.allow_private_cloud_endpoint, cancel).await?;
+    let client = select_http_client(&url, cfg.allow_private_cloud_endpoint)?;
     let req_fut = client
         .post(url)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -545,7 +540,7 @@ async fn search_tavily(
         }))
         .send();
     let resp = tokio::select! {
-        r = req_fut => r.map_err(|e| format!("Tavily search request failed: {e}"))?,
+        r = req_fut => r.map_err(|e| format_request_error("Tavily search request failed", &e))?,
         _ = wait_cancelled(cancel) => return Err("cancelled".into()),
     };
     if !resp.status().is_success() {
@@ -575,7 +570,7 @@ async fn search_exa(
         EXA_SEARCH_URL
     };
     let url = reqwest::Url::parse(raw_url).map_err(|e| format!("invalid Exa URL: {e}"))?;
-    let client = build_pinned_client(&url, cfg.allow_private_cloud_endpoint, cancel).await?;
+    let client = select_http_client(&url, cfg.allow_private_cloud_endpoint)?;
     let req_fut = client
         .post(url)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -589,7 +584,7 @@ async fn search_exa(
         }))
         .send();
     let resp = tokio::select! {
-        r = req_fut => r.map_err(|e| format!("Exa search request failed: {e}"))?,
+        r = req_fut => r.map_err(|e| format_request_error("Exa search request failed", &e))?,
         _ = wait_cancelled(cancel) => return Err("cancelled".into()),
     };
     if !resp.status().is_success() {
@@ -627,7 +622,7 @@ async fn search_kagi(
         KAGI_V1_SEARCH_URL
     };
     let mut url = reqwest::Url::parse(raw_url).map_err(|e| format!("invalid Kagi URL: {e}"))?;
-    let client = build_pinned_client(&url, cfg.allow_private_cloud_endpoint, cancel).await?;
+    let client = select_http_client(&url, cfg.allow_private_cloud_endpoint)?;
     let req_fut = if use_legacy_v0 {
         url.query_pairs_mut()
             .append_pair("q", query)
@@ -649,7 +644,7 @@ async fn search_kagi(
             .send()
     };
     let resp = tokio::select! {
-        r = req_fut => r.map_err(|e| format!("Kagi search request failed: {e}"))?,
+        r = req_fut => r.map_err(|e| format_request_error("Kagi search request failed", &e))?,
         _ = wait_cancelled(cancel) => return Err("cancelled".into()),
     };
     let status = resp.status();
@@ -672,12 +667,34 @@ async fn search_kagi(
     Ok(parse_kagi_json(&val, max_results))
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first_lower = n[0].to_ascii_lowercase();
+    let first_upper = n[0].to_ascii_uppercase();
+    let limit = h.len() - n.len();
+    let mut i = 0;
+    while i <= limit {
+        let b = h[i];
+        if (b == first_lower || b == first_upper) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn looks_like_ddg_bot_challenge(html: &str) -> bool {
-    let lower = html.to_ascii_lowercase();
-    lower.contains("anomaly.js")
-        || lower.contains("anomaly-modal")
-        || lower.contains("bots use duckduckgo")
-        || lower.contains("please complete the following challenge")
+    contains_ignore_ascii_case(html, "anomaly.js")
+        || contains_ignore_ascii_case(html, "anomaly-modal")
+        || contains_ignore_ascii_case(html, "bots use duckduckgo")
+        || contains_ignore_ascii_case(html, "please complete the following challenge")
 }
 
 /// Parses DuckDuckGo's lightweight HTML search page (`html.duckduckgo.com/html/`).
@@ -711,7 +728,7 @@ pub(crate) fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<Searc
             break;
         };
         let title_raw = strip_html_tags(&after_open[..close_a]);
-        let title = decode_basic_entities(&title_raw).trim().to_string();
+        let title = decode_html_entities(&title_raw).trim().to_string();
         let raw_href = extract_attr(open_tag, "href").unwrap_or_default();
         let resolved_href = decode_ddg_redirect(&raw_href);
 
@@ -730,7 +747,7 @@ pub(crate) fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<Searc
                 while end > 0 && !inner.is_char_boundary(end) {
                     end -= 1;
                 }
-                decode_basic_entities(&strip_html_tags(&inner[..end]))
+                decode_html_entities(&strip_html_tags(&inner[..end]))
                     .trim()
                     .to_string()
             } else {
@@ -781,16 +798,6 @@ fn strip_html_tags(raw: &str) -> String {
         }
     }
     out
-}
-
-fn decode_basic_entities(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&nbsp;", " ")
 }
 
 fn parse_searxng_json(val: &Value, max_results: usize) -> Vec<SearchHit> {
@@ -969,6 +976,8 @@ fn parse_exa_json(val: &Value, max_results: usize) -> Vec<SearchHit> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1306,5 +1315,35 @@ mod tests {
 
         let unclosed = "<a class=\"result__a\" href=\"https://example.com\">title".repeat(20_000);
         assert!(parse_duckduckgo_html(&unclosed, 10).is_empty());
+    }
+
+    #[test]
+    fn ddg_parser_does_not_double_unescape_entities_and_challenge_matches_case_insensitively() {
+        let html = r#"
+        <div class="result">
+          <a class="result__a" href="https://example.com/xss">Escaped &amp;lt;script&amp;gt; Guide &#x27;26</a>
+          <a class="result__snippet">Shows &amp;lt;script&amp;gt; and &mdash; safely.</a>
+        </div>
+        "#;
+        let hits = parse_duckduckgo_html(html, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Escaped &lt;script&gt; Guide '26");
+        assert_eq!(hits[0].snippet, "Shows &lt;script&gt; and — safely.");
+
+        assert!(looks_like_ddg_bot_challenge(
+            "<html><body><script src=\"/ANOMALY.JS\"></script></body></html>"
+        ));
+        assert!(looks_like_ddg_bot_challenge(
+            "<div class=\"AnOmAlY-MoDaL\">check</div>"
+        ));
+        assert!(looks_like_ddg_bot_challenge(
+            "<p>Unfortunately, BOTS USE DUCKDUCKGO too.</p>"
+        ));
+        assert!(looks_like_ddg_bot_challenge(
+            "<p>PLEASE COMPLETE THE FOLLOWING CHALLENGE</p>"
+        ));
+        assert!(!looks_like_ddg_bot_challenge(
+            "<html><body>normal search results</body></html>"
+        ));
     }
 }

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::engine::ApprovalPolicy;
-use crate::tools::{Kind, kind_for_args};
+use crate::tools::{Kind, kind};
 
 /// Decision returned by [`ApprovalRules::evaluate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,11 +131,25 @@ impl ApprovalRules {
             return ApprovalDecision::Allow;
         }
 
+        // Parse non-bash tool arguments JSON at most once across session-key lookup and tool-kind
+        // classification (`mcp_call`, `subagent`, `lsp`).
+        let parsed_non_bash = if bash_parsed.is_none()
+            && ((matches!(tool_name, "mcp_call" | "subagent") && !session_tools.is_empty())
+                || (tool_name == "lsp"
+                    && (!session_tools.is_empty() || provider_needs_approval.is_none())))
+        {
+            parse_tool_args_object(raw_args)
+        } else {
+            None
+        };
+
         // 2. Session-approved tool keys (scoped to target MCP tool for `mcp_call` and mode for
         //    `subagent` so approving one benign call never auto-approves unrelated/mutating ones).
-        let tool_key = session_tool_approval_key(tool_name, raw_args);
-        if !tool_key.is_empty() && session_tools.iter().any(|t| t == &tool_key) {
-            return ApprovalDecision::Allow;
+        if !session_tools.is_empty() {
+            let tool_key = session_tool_approval_key_parsed(tool_name, parsed_non_bash.as_ref());
+            if !tool_key.is_empty() && session_tools.iter().any(|t| t == &tool_key) {
+                return ApprovalDecision::Allow;
+            }
         }
 
         // 3. Built-in `bash` command prefix matching (plus read-only background job inspection/stop).
@@ -172,14 +186,16 @@ impl ApprovalRules {
         }
 
         // 4. Non-bash tools: custom/MCP providers or built-in workspace tools.
-        let tool_kind = kind_for_args(tool_name, raw_args);
         let asks = match provider_needs_approval {
             Some(needs) => needs,
-            None => match policy {
-                ApprovalPolicy::Never => false,
-                ApprovalPolicy::Commands => tool_kind == Kind::Runs,
-                ApprovalPolicy::Everything => tool_kind != Kind::Reads,
-            },
+            None => {
+                let tool_kind = kind_for_parsed_args(tool_name, parsed_non_bash.as_ref());
+                match policy {
+                    ApprovalPolicy::Never => false,
+                    ApprovalPolicy::Commands => tool_kind == Kind::Runs,
+                    ApprovalPolicy::Everything => tool_kind != Kind::Reads,
+                }
+            }
         };
         if asks {
             ApprovalDecision::Ask
@@ -193,38 +209,41 @@ impl ApprovalRules {
         if trimmed.is_empty() {
             return None;
         }
-        // Preserve newlines (`\n`/`\r`) for shell segment splitting and built-in danger checks so
-        // multiline commands (e.g. `true\nrm -rf /`) are split into separate statements rather
-        // than collapsed into a single space-separated segment.
-        let lower_raw = trimmed.to_ascii_lowercase();
-        let lower_norm = normalize_whitespace(&lower_raw);
+        // Only run full recursive unquoted segment collection when custom `deny_commands` are
+        // configured; built-in danger checks perform their own single-pass segment scan below.
+        if !self.deny_commands.is_empty() {
+            // Preserve newlines (`\n`/`\r`) for shell segment splitting so multiline commands
+            // (e.g. `true\nrm -rf /`) split into separate statements rather than collapsing.
+            let lower_raw = trimmed.to_ascii_lowercase();
+            let lower_norm = normalize_whitespace(&lower_raw);
 
-        let mut unquoted_segments = Vec::new();
-        let mut depth_exceeded = false;
-        collect_unquoted_segments_recursive(
-            trimmed,
-            0,
-            &mut unquoted_segments,
-            &mut depth_exceeded,
-        );
+            let mut unquoted_segments = Vec::new();
+            let mut depth_exceeded = false;
+            collect_unquoted_segments_recursive(
+                trimmed,
+                0,
+                &mut unquoted_segments,
+                &mut depth_exceeded,
+            );
 
-        for pattern in &self.deny_commands {
-            let pat = normalize_whitespace(pattern);
-            if pat.is_empty() {
-                continue;
+            for pattern in &self.deny_commands {
+                let pat = normalize_whitespace(pattern);
+                if pat.is_empty() {
+                    continue;
+                }
+                let pat_lower = pat.to_ascii_lowercase();
+                if lower_norm.contains(&pat_lower)
+                    || unquoted_segments
+                        .iter()
+                        .any(|seg| matches_command_prefix(seg, &pat_lower) || seg.contains(&pat_lower))
+                {
+                    return Some(format!("matched configured deny rule `{pat}`"));
+                }
             }
-            let pat_lower = pat.to_ascii_lowercase();
-            if lower_norm.contains(&pat_lower)
-                || unquoted_segments
-                    .iter()
-                    .any(|seg| matches_command_prefix(seg, &pat_lower) || seg.contains(&pat_lower))
-            {
-                return Some(format!("matched configured deny rule `{pat}`"));
-            }
-        }
 
-        if depth_exceeded && (self.default_deny_dangerous || !self.deny_commands.is_empty()) {
-            return Some("excessively nested shell command substitution/wrapper".to_string());
+            if depth_exceeded {
+                return Some("excessively nested or unbalanced shell quoting/substitution".to_string());
+            }
         }
 
         if self.default_deny_dangerous
@@ -243,10 +262,12 @@ impl ApprovalRules {
         session_prefixes: &[String],
     ) -> bool {
         // Session-approved prefixes take effect even under `Everything` since the user
-        // explicitly clicked "Allow <prefix> this session".
+        // explicitly clicked "Allow <prefix> this session", while still blocking built-in
+        // arbitrary-command-execution / config-injection flags (e.g. `rg --pre`, `fd -x`, `git -c`).
         if session_prefixes
             .iter()
             .any(|p| matches_command_prefix(trimmed, p))
+            && !has_dangerous_builtin_exec_flags(trimmed)
         {
             return true;
         }
@@ -762,14 +783,38 @@ fn parse_bash_args_object(raw_args: &str) -> Option<Value> {
     parsed.is_object().then_some(parsed)
 }
 
-/// Returns the session-approval key for a tool call.
-/// - `mcp_call` is scoped to `mcp_call:<target>` so approving one MCP tool never approves all.
-/// - `subagent` is scoped to `subagent:<mode>` so approving `verify` never approves `worktree`.
-/// - Other tools use their tool name directly.
-pub fn session_tool_approval_key(tool_name: &str, raw_args: &str) -> String {
+fn lsp_op_from_parsed(parsed: &Value) -> Option<String> {
+    parsed
+        .get("op")
+        .or_else(|| parsed.get("action"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_lsp_mutating_parsed(parsed: &Value) -> bool {
+    match lsp_op_from_parsed(parsed).as_deref() {
+        Some("rename") => true,
+        Some("code_action" | "code_actions" | "fix") => match parsed.get("apply") {
+            Some(Value::Bool(true)) | Some(Value::Number(_)) => true,
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn kind_for_parsed_args(tool_name: &str, parsed: Option<&Value>) -> Kind {
+    if tool_name == "lsp" && parsed.is_some_and(is_lsp_mutating_parsed) {
+        return Kind::Changes;
+    }
+    kind(tool_name)
+}
+
+fn session_tool_approval_key_parsed(tool_name: &str, parsed: Option<&Value>) -> String {
     match tool_name {
         "mcp_call" => {
-            let target = parse_tool_args_object(raw_args)
+            let target = parsed
                 .and_then(|v| {
                     v.get("name")
                         .and_then(Value::as_str)
@@ -782,26 +827,26 @@ pub fn session_tool_approval_key(tool_name: &str, raw_args: &str) -> String {
             }
         }
         "subagent" => {
-            let is_apply_patch = parse_tool_args_object(raw_args).is_some_and(|v| {
-                match v.get("apply_patch") {
-                    None | Some(Value::Null) => false,
-                    Some(Value::String(s)) => !s.trim().is_empty(),
-                    Some(_) => true,
-                }
+            let is_apply_patch = parsed.is_some_and(|v| match v.get("apply_patch") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(s)) => !s.trim().is_empty(),
+                Some(_) => true,
             });
             if is_apply_patch {
                 return "subagent:apply_patch".to_string();
             }
-            let mode = match crate::subagent::SubagentMode::from_args(raw_args) {
-                crate::subagent::SubagentMode::ReadOnly => "read_only",
-                crate::subagent::SubagentMode::Verify => "verify",
-                crate::subagent::SubagentMode::Worktree => "worktree",
-            };
-            format!("subagent:{mode}")
+            let mode = parsed
+                .and_then(|v| {
+                    v.get("mode")
+                        .and_then(Value::as_str)
+                        .map(crate::subagent::SubagentMode::parse)
+                })
+                .unwrap_or(crate::subagent::SubagentMode::ReadOnly);
+            format!("subagent:{}", mode.label())
         }
         "lsp" => {
-            if crate::lsp::is_lsp_mutating_args(raw_args) {
-                let op = match crate::lsp::lsp_op_from_args(raw_args).as_deref() {
+            if parsed.is_some_and(is_lsp_mutating_parsed) {
+                let op = match parsed.and_then(lsp_op_from_parsed).as_deref() {
                     Some("code_action" | "code_actions" | "fix") => "code_action".to_string(),
                     Some(other) => other.to_string(),
                     None => "edit".to_string(),
@@ -813,6 +858,19 @@ pub fn session_tool_approval_key(tool_name: &str, raw_args: &str) -> String {
         }
         other => other.to_string(),
     }
+}
+
+/// Returns the session-approval key for a tool call.
+/// - `mcp_call` is scoped to `mcp_call:<target>` so approving one MCP tool never approves all.
+/// - `subagent` is scoped to `subagent:<mode>` so approving `verify` never approves `worktree`.
+/// - Other tools use their tool name directly.
+pub fn session_tool_approval_key(tool_name: &str, raw_args: &str) -> String {
+    let parsed = if matches!(tool_name, "mcp_call" | "subagent" | "lsp") {
+        parse_tool_args_object(raw_args)
+    } else {
+        None
+    };
+    session_tool_approval_key_parsed(tool_name, parsed.as_ref())
 }
 
 /// Extracts the `"command"` string from a `bash` tool call's JSON arguments (applying the same
@@ -907,6 +965,22 @@ pub fn suggest_command_prefix(command: &str) -> Option<String> {
         "command",
         "time",
         "builtin",
+        "fd",
+        "rg",
+        "rm",
+        "curl",
+        "wget",
+        "chmod",
+        "chown",
+        "dd",
+        "osascript",
+        "strace",
+        "arch",
+        "flock",
+        "wsl",
+        "noglob",
+        "nocorrect",
+        "caffeinate",
     ];
     const SUBCOMMAND_BINS: &[&str] = &[
         "git", "cargo", "npm", "pnpm", "yarn", "uv", "pip", "pip3", "docker", "kubectl", "gh",
@@ -1016,16 +1090,20 @@ fn has_shell_metacharacters_for_platform(command: &str, is_windows: bool) -> boo
 /// Word-boundary prefix match (`"git status"` matches `"git status"` and `"git status -s"`,
 /// but NOT `"git status2"`).
 pub fn matches_command_prefix(command: &str, prefix: &str) -> bool {
-    let cmd = normalize_whitespace(command);
-    let pre = normalize_whitespace(prefix);
-    if pre.is_empty() {
+    let mut pre_iter = prefix.split_whitespace();
+    let Some(first_pre) = pre_iter.next() else {
+        return false;
+    };
+    let mut cmd_iter = command.split_whitespace();
+    if cmd_iter.next() != Some(first_pre) {
         return false;
     }
-    if cmd == pre {
-        return true;
+    for p in pre_iter {
+        if cmd_iter.next() != Some(p) {
+            return false;
+        }
     }
-    cmd.strip_prefix(&pre)
-        .is_some_and(|rest| rest.starts_with(' '))
+    true
 }
 
 fn normalize_whitespace(s: &str) -> String {
@@ -1374,6 +1452,12 @@ fn shell_split_unquote_impl(
                 in_token = true;
                 cur_all_unquoted_digits = false;
             }
+            '$' if matches!(chars.peek(), Some(&'"')) => {
+                chars.next();
+                in_double = true;
+                in_token = true;
+                cur_all_unquoted_digits = false;
+            }
             '\'' => {
                 in_single = true;
                 in_token = true;
@@ -1548,7 +1632,7 @@ fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
                     }
                 }
             }
-            "command" | "nohup" | "time" | "setsid" | "busybox" => {
+            "command" | "builtin" | "nohup" | "setsid" | "busybox" => {
                 idx += 1;
                 while idx < tokens.len() && tokens[idx].starts_with('-') {
                     if tokens[idx] == "--" {
@@ -1556,6 +1640,139 @@ fn strip_env_and_wrappers(tokens: &[String]) -> &[String] {
                         break;
                     }
                     idx += 1;
+                }
+            }
+            "noglob" | "nocorrect" => {
+                idx += 1;
+            }
+            "time" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let arg = tokens[idx].as_str();
+                    idx += 1;
+                    if arg == "--" {
+                        break;
+                    }
+                    if (matches!(arg, "--format" | "--output")
+                        || bundled_short_flag_consumes_next(arg, b"apvqhlV", b"fo"))
+                        && idx < tokens.len()
+                    {
+                        idx += 1;
+                    }
+                }
+            }
+            "caffeinate" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let arg = tokens[idx].as_str();
+                    idx += 1;
+                    if arg == "--" {
+                        break;
+                    }
+                    if bundled_short_flag_consumes_next(arg, b"dimsu", b"tw")
+                        && idx < tokens.len()
+                    {
+                        idx += 1;
+                    }
+                }
+            }
+            "arch" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let arg = tokens[idx].as_str();
+                    idx += 1;
+                    if arg == "--" {
+                        break;
+                    }
+                    if matches!(arg, "-d" | "-e") && idx < tokens.len() {
+                        idx += 1;
+                    }
+                }
+            }
+            "flock" => {
+                // `flock [options] <file|dir> <command> [args...]` or `flock [options] <file|dir> -c <command>`.
+                // If `-c`/`--command` is used, break out so `extract_embedded_shell_commands` inspects the payload.
+                let mut scan = idx + 1;
+                let mut has_cmd_flag = false;
+                while scan < tokens.len() && tokens[scan].starts_with('-') {
+                    let arg = tokens[scan].as_str();
+                    if arg == "--" {
+                        scan += 1;
+                        break;
+                    }
+                    let is_c_flag = arg == "-c"
+                        || arg == "--command"
+                        || arg.starts_with("--command=")
+                        || (!arg.starts_with("--")
+                            && arg.len() > 1
+                            && arg.as_bytes()[1..].contains(&b'c')
+                            && arg.as_bytes()[1..]
+                                .iter()
+                                .take_while(|&&b| b != b'c')
+                                .all(|b| b"sxeunoFvhV".contains(b)));
+                    if is_c_flag {
+                        has_cmd_flag = true;
+                        break;
+                    }
+                    scan += 1;
+                    if (matches!(arg, "--wait" | "--timeout" | "--conflict-exit-code")
+                        || bundled_short_flag_consumes_next(arg, b"sxeunoFvhV", b"wE"))
+                        && scan < tokens.len()
+                    {
+                        scan += 1;
+                    }
+                }
+                if !has_cmd_flag {
+                    if scan < tokens.len() {
+                        scan += 1;
+                    }
+                    if let Some(next) = tokens.get(scan)
+                        && (next == "-c"
+                            || next == "--command"
+                            || next.starts_with("--command="))
+                    {
+                        has_cmd_flag = true;
+                    }
+                }
+                if has_cmd_flag {
+                    break;
+                }
+                idx = scan;
+            }
+            "strace" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let arg = tokens[idx].as_str();
+                    idx += 1;
+                    if arg == "--" {
+                        break;
+                    }
+                    if (matches!(
+                        arg,
+                        "--output"
+                            | "--trace"
+                            | "--attach"
+                            | "--string-limit"
+                            | "--sort-by"
+                            | "--user"
+                            | "--env"
+                            | "--interruptible"
+                            | "--trace-path"
+                            | "--columns"
+                            | "--status"
+                            | "--signal"
+                            | "--read"
+                            | "--write"
+                            | "--fault"
+                            | "--inject"
+                    ) || bundled_short_flag_consumes_next(
+                        arg,
+                        b"fFcCdikqrtTvwxyzZnDKVh",
+                        b"eopsSuEIPaObXU",
+                    )) && idx < tokens.len()
+                    {
+                        idx += 1;
+                    }
                 }
             }
             "timeout" => {
@@ -1713,6 +1930,91 @@ fn is_redirection_token(t: &str) -> bool {
         || trimmed.starts_with("&>")
 }
 
+/// Returns `true` when `command` invokes a built-in CLI tool with arbitrary-command-execution or
+/// config-injection flags (`rg --pre`, `fd -x`, `git -c`, `cargo --config`/`-Z`, `npm --onload-script`,
+/// etc.) that must never be auto-allowed via a coarse session prefix (e.g. `"rg"`, `"fd"`, `"git"`).
+fn has_dangerous_builtin_exec_flags(command: &str) -> bool {
+    let tokens = shell_split_unquote(command);
+    let Some((first, args)) = unwrap_builtin_verify_wrapper(&tokens) else {
+        return false;
+    };
+    let first_base = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    match first_base {
+        "fd" => args.iter().any(|t| {
+            matches!(t.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
+                || t.starts_with("--exec=")
+                || t.starts_with("--exec-batch=")
+                || (t.starts_with('-')
+                    && !t.starts_with("--")
+                    && (t.contains('x') || t.contains('X')))
+        }),
+        "rg" => args.iter().any(|t| t == "--pre" || t.starts_with("--pre=")),
+        "git" => args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            t == "-c"
+                || (t.starts_with("-c") && t.len() > 2)
+                || flag == "--config-env"
+                || flag == "--exec-path"
+                || (flag.starts_with("--") && flag.len() >= 5 && "--ext-diff".starts_with(flag))
+                || (flag.starts_with("--") && flag.len() >= 7 && "--textconv".starts_with(flag))
+                || (flag.starts_with("--")
+                    && flag.len() >= 4
+                    && "--open-files-in-pager".starts_with(flag))
+                || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('O'))
+        }),
+        "cargo" => args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            matches!(flag, "--config" | "--config-file" | "--archive-file")
+                || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('Z'))
+        }),
+        "go" => args.iter().any(|t| {
+            if t.starts_with('-') {
+                let trimmed = t.trim_start_matches('-');
+                let flag = trimmed.split('=').next().unwrap_or(trimmed);
+                let flag = flag.strip_prefix("test.").unwrap_or(flag);
+                return matches!(
+                    flag,
+                    "exec" | "toolexec" | "vettool" | "ldflags" | "gcflags" | "asmflags" | "gccgoflags"
+                );
+            }
+            false
+        }),
+        "npm" => args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            matches!(
+                flag,
+                "--script-shell" | "--onload-script" | "--userconfig" | "--globalconfig"
+            )
+        }),
+        "pnpm" => args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            matches!(flag, "--script-shell" | "--config") || flag.starts_with("--config.")
+        }),
+        "node" => args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            matches!(
+                flag,
+                "-e" | "--eval"
+                    | "-p"
+                    | "--print"
+                    | "-r"
+                    | "--require"
+                    | "--import"
+                    | "--loader"
+                    | "--experimental-loader"
+            ) || (t.starts_with('-')
+                && !t.starts_with("--")
+                && t[1..].bytes().any(|b| matches!(b, b'e' | b'p' | b'r')))
+        }),
+        "mypy" => args.iter().any(|t| {
+            let flag = t.split('=').next().unwrap_or(t.as_str());
+            matches!(flag, "--python-executable" | "-c" | "--command")
+                || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('c'))
+        }),
+        _ => false,
+    }
+}
+
 fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
     let matched_readonly = BUILTIN_READONLY_PREFIXES
         .iter()
@@ -1732,28 +2034,49 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
         return false;
     };
     match first {
-        "fd" => !args.iter().any(|t| {
-            matches!(t.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
-                || t.starts_with("--exec=")
-                || t.starts_with("--exec-batch=")
-                || (t.starts_with('-')
-                    && !t.starts_with("--")
-                    && (t.contains('x') || t.contains('X')))
-        }),
-        "rg" => !args
-            .iter()
-            .any(|t| t == "--pre" || t.starts_with("--pre=")),
-        "wc" => !args.iter().any(|t| {
-            let flag = t.split('=').next().unwrap_or(t.as_str());
-            flag.starts_with("--") && flag.len() >= 3 && "--files0-from".starts_with(flag)
-        }),
-        "tree" => !args.iter().any(|t| {
-            t == "-o"
-                || t.starts_with("-o=")
-                || t == "--output"
-                || t.starts_with("--output=")
-                || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('o'))
-        }),
+        "diff" | "ls" | "stat" | "file" => !has_external_or_traversal_arg(command, args),
+        "fd" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                matches!(t.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
+                    || t.starts_with("--exec=")
+                    || t.starts_with("--exec-batch=")
+                    || (t.starts_with('-')
+                        && !t.starts_with("--")
+                        && (t.contains('x') || t.contains('X')))
+            })
+        }
+        "rg" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args
+                .iter()
+                .any(|t| t == "--pre" || t.starts_with("--pre="))
+        }
+        "wc" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                let flag = t.split('=').next().unwrap_or(t.as_str());
+                flag.starts_with("--") && flag.len() >= 3 && "--files0-from".starts_with(flag)
+            })
+        }
+        "tree" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                t == "-o"
+                    || t.starts_with("-o=")
+                    || t == "--output"
+                    || t.starts_with("--output=")
+                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('o'))
+            })
+        }
         "git" => {
             // `git remote -v` only permits bare listing (reject `git remote -v set-url/add/remove/update`).
             if args.first().map(String::as_str) == Some("remote") && args.len() > 2 {
@@ -1783,16 +2106,23 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                     || flag == "--exec-path"
             })
         }
-        "cargo" => !args.iter().any(|t| {
-            matches!(
-                t.as_str(),
-                "--config" | "--fix" | "--manifest-path" | "--target-dir" | "-Z"
-            ) || t.starts_with("--config=")
-                || t.starts_with("--fix=")
-                || t.starts_with("--manifest-path=")
-                || t.starts_with("--target-dir=")
-                || t.starts_with("-Z")
-        }),
+        "cargo" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                let flag = t.split('=').next().unwrap_or(t.as_str());
+                matches!(
+                    flag,
+                    "--config"
+                        | "--fix"
+                        | "--manifest-path"
+                        | "--target-dir"
+                        | "--archive-file"
+                        | "--config-file"
+                ) || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('Z'))
+            })
+        }
         "go" => {
             if has_external_or_traversal_arg(command, args) {
                 return false;
@@ -1828,25 +2158,30 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                 false
             })
         }
-        "ruff" => !args.iter().any(|t| {
-            matches!(
-                t.as_str(),
-                "--fix"
-                    | "--fix-only"
-                    | "--unsafe-fixes"
-                    | "--add-noqa"
-                    | "--cache-dir"
-                    | "-o"
-                    | "--output-file"
-                    | "--config"
-            ) || t.starts_with("--fix=")
-                || t.starts_with("--output-file=")
-                || t.starts_with("--add-noqa=")
-                || t.starts_with("--cache-dir=")
-                || t.starts_with("-o=")
-                || t.starts_with("--config=")
-                || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('o'))
-        }),
+        "ruff" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "--fix"
+                        | "--fix-only"
+                        | "--unsafe-fixes"
+                        | "--add-noqa"
+                        | "--cache-dir"
+                        | "-o"
+                        | "--output-file"
+                        | "--config"
+                ) || t.starts_with("--fix=")
+                    || t.starts_with("--output-file=")
+                    || t.starts_with("--add-noqa=")
+                    || t.starts_with("--cache-dir=")
+                    || t.starts_with("-o=")
+                    || t.starts_with("--config=")
+                    || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('o'))
+            })
+        }
         "pytest" => {
             const BLOCKED_LONG_FLAGS: &[&str] = &[
                 "--rootdir",
@@ -1905,6 +2240,9 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
             true
         }
         "tsc" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
             for (i, t) in args.iter().enumerate() {
                 if t.starts_with('@') {
                     return false;
@@ -1977,13 +2315,23 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                     && t[1..].bytes().any(|b| matches!(b, b'o' | b'c' | b'f')))
             })
         }
-        "biome" => !args.iter().any(|t| {
-            let flag = t.split('=').next().unwrap_or(t.as_str());
-            matches!(
-                flag,
-                "--write" | "--unsafe" | "--apply" | "--apply-unsafe" | "--config-path"
-            )
-        }),
+        "biome" => {
+            if has_external_or_traversal_arg(command, args) {
+                return false;
+            }
+            !args.iter().any(|t| {
+                let flag = t.split('=').next().unwrap_or(t.as_str());
+                matches!(
+                    flag,
+                    "--write"
+                        | "--unsafe"
+                        | "--apply"
+                        | "--apply-unsafe"
+                        | "--config-path"
+                        | "--log-path"
+                )
+            })
+        }
         "node" => {
             if has_external_or_traversal_arg(command, args) {
                 return false;
@@ -2150,8 +2498,14 @@ fn is_builtin_safe_command(command: &str, allow_verify: bool) -> bool {
                         | "--userconfig"
                         | "--globalconfig"
                         | "--script-shell"
+                        | "--onload-script"
                         | "--cache"
-                ) || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('C'))
+                        | "-w"
+                        | "--workspace"
+                        | "--workspaces"
+                ) || (t.starts_with('-')
+                    && !t.starts_with("--")
+                    && t[1..].bytes().any(|b| matches!(b, b'C' | b'w')))
             })
         }
         "pnpm" => {
@@ -2592,18 +2946,17 @@ fn extract_unquoted_heredoc_substitutions(
         }
         if b == b'$' && j + 1 < len && bytes[j + 1] == b'(' {
             let inner_start = j + 2;
-            match scan_dollar_paren_end(bytes, inner_start, depth + 1) {
+            match scan_dollar_paren_end(body, inner_start, depth + 1) {
                 ScanParenResult::Closed(end_j) => {
                     embedded.push(body[inner_start..end_j - 1].to_string());
                     j = end_j;
                     continue;
                 }
-                ScanParenResult::DepthExceeded => {
+                ScanParenResult::DepthExceeded | ScanParenResult::Unclosed => {
                     *depth_exceeded = true;
                     j += 2;
                     continue;
                 }
-                ScanParenResult::Unclosed => {}
             }
         } else if b == b'`' {
             let inner_start = j + 1;
@@ -2617,18 +2970,215 @@ fn extract_unquoted_heredoc_substitutions(
     }
 }
 
+/// Scans a POSIX/Bash `${...}` parameter expansion starting at `inner_start` (just after `${`)
+/// and returns the byte index immediately after the matching closing `}`. Handles nested `${...}`,
+/// `"..."`, `'...'`, `$'...'`, `$"..."`, backslash escapes, `$(...)`, and `` `...` `` so inner
+/// quotes cannot desynchronize outer double-quote tracking.
+fn scan_dollar_brace_end(
+    input: &str,
+    inner_start: usize,
+    depth: usize,
+    in_outer_double: bool,
+    mut embedded: Option<&mut Vec<String>>,
+) -> ScanParenResult {
+    if depth > 8 {
+        return ScanParenResult::DepthExceeded;
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut j = inner_start;
+    let mut in_sq = false;
+    let mut in_ansi_sq = false;
+    let mut ansi_esc = false;
+    let mut in_dq = false;
+    let mut esc = false;
+
+    while j < len {
+        let cb = bytes[j];
+        if esc {
+            esc = false;
+            j += 1;
+            continue;
+        }
+        if in_ansi_sq {
+            if ansi_esc {
+                ansi_esc = false;
+            } else if cb == b'\\' {
+                ansi_esc = true;
+            } else if cb == b'\'' {
+                in_ansi_sq = false;
+            }
+            j += 1;
+            continue;
+        }
+        if in_sq {
+            if cb == b'\'' {
+                in_sq = false;
+            } else if in_outer_double {
+                // Inside double-quoted `"${...}"`, single quotes do not suppress `$(...)`,
+                // `` `...` ``, or nested `${...}` expansions in Bash/Zsh.
+                if cb == b'$' && j + 1 < len && bytes[j + 1] == b'{' {
+                    match scan_dollar_brace_end(
+                        input,
+                        j + 2,
+                        depth + 1,
+                        true,
+                        embedded.as_deref_mut(),
+                    ) {
+                        ScanParenResult::Closed(next_j) => {
+                            j = next_j;
+                            continue;
+                        }
+                        other => return other,
+                    }
+                } else if cb == b'$' && j + 1 < len && bytes[j + 1] == b'(' {
+                    let sub_start = j + 2;
+                    match scan_dollar_paren_end(input, sub_start, depth + 1) {
+                        ScanParenResult::Closed(next_j) => {
+                            if let Some(emb) = embedded.as_mut() {
+                                emb.push(input[sub_start..next_j - 1].to_string());
+                            }
+                            j = next_j;
+                            continue;
+                        }
+                        other => return other,
+                    }
+                } else if cb == b'`' {
+                    let sub_start = j + 1;
+                    if let Some(next_j) = scan_backtick_end(bytes, sub_start) {
+                        if let Some(emb) = embedded.as_mut() {
+                            emb.push(unescape_backtick_body(&input[sub_start..next_j - 1], true));
+                        }
+                        j = next_j;
+                        continue;
+                    }
+                    return ScanParenResult::Unclosed;
+                }
+            }
+            j += 1;
+            continue;
+        }
+        if in_dq {
+            if cb == b'\\' {
+                esc = true;
+            } else if cb == b'"' {
+                in_dq = false;
+            } else if cb == b'$' && j + 1 < len && bytes[j + 1] == b'{' {
+                match scan_dollar_brace_end(input, j + 2, depth + 1, true, embedded.as_deref_mut())
+                {
+                    ScanParenResult::Closed(next_j) => {
+                        j = next_j;
+                        continue;
+                    }
+                    other => return other,
+                }
+            } else if cb == b'$' && j + 1 < len && bytes[j + 1] == b'(' {
+                let sub_start = j + 2;
+                match scan_dollar_paren_end(input, sub_start, depth + 1) {
+                    ScanParenResult::Closed(next_j) => {
+                        if let Some(emb) = embedded.as_mut() {
+                            emb.push(input[sub_start..next_j - 1].to_string());
+                        }
+                        j = next_j;
+                        continue;
+                    }
+                    other => return other,
+                }
+            } else if cb == b'`' {
+                let sub_start = j + 1;
+                if let Some(next_j) = scan_backtick_end(bytes, sub_start) {
+                    if let Some(emb) = embedded.as_mut() {
+                        emb.push(unescape_backtick_body(&input[sub_start..next_j - 1], true));
+                    }
+                    j = next_j;
+                    continue;
+                }
+                return ScanParenResult::Unclosed;
+            }
+            j += 1;
+            continue;
+        }
+
+        if cb == b'\\' {
+            esc = true;
+            j += 1;
+            continue;
+        }
+        if cb == b'$' && j + 1 < len && bytes[j + 1] == b'\'' {
+            in_ansi_sq = true;
+            j += 2;
+            continue;
+        }
+        if cb == b'$' && j + 1 < len && bytes[j + 1] == b'"' {
+            in_dq = true;
+            j += 2;
+            continue;
+        }
+        if cb == b'$' && j + 1 < len && bytes[j + 1] == b'{' {
+            match scan_dollar_brace_end(
+                input,
+                j + 2,
+                depth + 1,
+                in_outer_double,
+                embedded.as_deref_mut(),
+            ) {
+                ScanParenResult::Closed(next_j) => {
+                    j = next_j;
+                    continue;
+                }
+                other => return other,
+            }
+        }
+        if cb == b'$' && j + 1 < len && bytes[j + 1] == b'(' {
+            let sub_start = j + 2;
+            match scan_dollar_paren_end(input, sub_start, depth + 1) {
+                ScanParenResult::Closed(next_j) => {
+                    if let Some(emb) = embedded.as_mut() {
+                        emb.push(input[sub_start..next_j - 1].to_string());
+                    }
+                    j = next_j;
+                    continue;
+                }
+                other => return other,
+            }
+        }
+        if cb == b'`' {
+            let sub_start = j + 1;
+            if let Some(next_j) = scan_backtick_end(bytes, sub_start) {
+                if let Some(emb) = embedded.as_mut() {
+                    emb.push(unescape_backtick_body(
+                        &input[sub_start..next_j - 1],
+                        in_outer_double,
+                    ));
+                }
+                j = next_j;
+                continue;
+            }
+            return ScanParenResult::Unclosed;
+        }
+        match cb {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'}' => return ScanParenResult::Closed(j + 1),
+            _ => {}
+        }
+        j += 1;
+    }
+    ScanParenResult::Unclosed
+}
+
 /// Scans a POSIX `$(...)` body starting at `inner_start` (just after `$(`) and returns the byte
 /// index immediately after the matching closing `)`. Handles nested `$(...)` inside double quotes,
 /// `${...}` parameter expansions, nested backticks, comments, heredocs, and `case ... in <pat>) ... ;; esac`
 /// pattern parens.
-fn scan_dollar_paren_end(bytes: &[u8], inner_start: usize, depth: usize) -> ScanParenResult {
+fn scan_dollar_paren_end(input: &str, inner_start: usize, depth: usize) -> ScanParenResult {
     if depth > 8 {
         return ScanParenResult::DepthExceeded;
     }
+    let bytes = input.as_bytes();
     let len = bytes.len();
     let mut j = inner_start;
     let mut paren_depth = 1usize;
-    let mut brace_depth = 0usize;
     let mut inner_sq = false;
     let mut inner_ansi_sq = false;
     let mut inner_ansi_esc = false;
@@ -2723,14 +3273,21 @@ fn scan_dollar_paren_end(bytes: &[u8], inner_start: usize, depth: usize) -> Scan
                 inner_esc = true;
             } else if cb == b'"' {
                 inner_dq = false;
-            } else if cb == b'$' && j + 1 < len && bytes[j + 1] == b'(' {
-                match scan_dollar_paren_end(bytes, j + 2, depth + 1) {
+            } else if cb == b'$' && j + 1 < len && bytes[j + 1] == b'{' {
+                match scan_dollar_brace_end(input, j + 2, depth + 1, true, None) {
                     ScanParenResult::Closed(next_j) => {
                         j = next_j;
                         continue;
                     }
-                    ScanParenResult::DepthExceeded => return ScanParenResult::DepthExceeded,
-                    ScanParenResult::Unclosed => {}
+                    other => return other,
+                }
+            } else if cb == b'$' && j + 1 < len && bytes[j + 1] == b'(' {
+                match scan_dollar_paren_end(input, j + 2, depth + 1) {
+                    ScanParenResult::Closed(next_j) => {
+                        j = next_j;
+                        continue;
+                    }
+                    other => return other,
                 }
             } else if cb == b'`'
                 && let Some(next_j) = scan_backtick_end(bytes, j + 1)
@@ -2742,7 +3299,7 @@ fn scan_dollar_paren_end(bytes: &[u8], inner_start: usize, depth: usize) -> Scan
             continue;
         }
 
-        if brace_depth == 0 && (cb.is_ascii_alphanumeric() || matches!(cb, b'_' | b'!')) {
+        if cb.is_ascii_alphanumeric() || matches!(cb, b'_' | b'!') {
             if word_start.is_none() {
                 word_start = Some(j);
             }
@@ -2757,21 +3314,30 @@ fn scan_dollar_paren_end(bytes: &[u8], inner_start: usize, depth: usize) -> Scan
             j += 2;
             continue;
         }
-        if cb == b'$' && j + 1 < len && bytes[j + 1] == b'{' {
-            brace_depth += 1;
+        if cb == b'$' && j + 1 < len && bytes[j + 1] == b'"' {
+            inner_dq = true;
             at_cmd_pos = false;
             j += 2;
             continue;
         }
-        if cb == b'$' && j + 1 < len && bytes[j + 1] == b'(' {
-            match scan_dollar_paren_end(bytes, j + 2, depth + 1) {
+        if cb == b'$' && j + 1 < len && bytes[j + 1] == b'{' {
+            match scan_dollar_brace_end(input, j + 2, depth + 1, false, None) {
                 ScanParenResult::Closed(next_j) => {
                     at_cmd_pos = false;
                     j = next_j;
                     continue;
                 }
-                ScanParenResult::DepthExceeded => return ScanParenResult::DepthExceeded,
-                ScanParenResult::Unclosed => {}
+                other => return other,
+            }
+        }
+        if cb == b'$' && j + 1 < len && bytes[j + 1] == b'(' {
+            match scan_dollar_paren_end(input, j + 2, depth + 1) {
+                ScanParenResult::Closed(next_j) => {
+                    at_cmd_pos = false;
+                    j = next_j;
+                    continue;
+                }
+                other => return other,
             }
         }
         if cb == b'`'
@@ -2781,8 +3347,7 @@ fn scan_dollar_paren_end(bytes: &[u8], inner_start: usize, depth: usize) -> Scan
             j = next_j;
             continue;
         }
-        if brace_depth == 0
-            && cb == b'<'
+        if cb == b'<'
             && j + 2 < len
             && bytes[j + 1] == b'<'
             && bytes[j + 2] == b'<'
@@ -2791,8 +3356,7 @@ fn scan_dollar_paren_end(bytes: &[u8], inner_start: usize, depth: usize) -> Scan
             j += 3;
             continue;
         }
-        if brace_depth == 0
-            && cb == b'<'
+        if cb == b'<'
             && j + 1 < len
             && bytes[j + 1] == b'<'
             && let Some((hd, next_j)) = parse_heredoc_delimiter(bytes, j + 2)
@@ -2802,8 +3366,7 @@ fn scan_dollar_paren_end(bytes: &[u8], inner_start: usize, depth: usize) -> Scan
             j = next_j;
             continue;
         }
-        if brace_depth == 0
-            && cb == b'#'
+        if cb == b'#'
             && (j == inner_start
                 || bytes[j - 1].is_ascii_whitespace()
                 || matches!(
@@ -2829,13 +3392,13 @@ fn scan_dollar_paren_end(bytes: &[u8], inner_start: usize, depth: usize) -> Scan
                 inner_dq = true;
                 at_cmd_pos = false;
             }
-            b'(' if brace_depth == 0 => {
+            b'(' => {
                 paren_depth += 1;
                 if case_stack.last().copied() != Some(CaseScanState::InPattern) {
                     at_cmd_pos = true;
                 }
             }
-            b')' if brace_depth == 0 => {
+            b')' => {
                 if case_stack.last().copied() == Some(CaseScanState::InPattern) {
                     if paren_depth > 1 {
                         paren_depth -= 1;
@@ -2850,10 +3413,7 @@ fn scan_dollar_paren_end(bytes: &[u8], inner_start: usize, depth: usize) -> Scan
                     paren_depth -= 1;
                 }
             }
-            b'}' if brace_depth > 0 => {
-                brace_depth -= 1;
-            }
-            b';' if brace_depth == 0 => {
+            b';' => {
                 if case_stack.last().copied() == Some(CaseScanState::InBody)
                     && j + 1 < len
                     && matches!(bytes[j + 1], b';' | b'&')
@@ -2868,7 +3428,7 @@ fn scan_dollar_paren_end(bytes: &[u8], inner_start: usize, depth: usize) -> Scan
                 }
                 at_cmd_pos = true;
             }
-            b'\n' | b'\r' if brace_depth == 0 => {
+            b'\n' | b'\r' => {
                 if !pending_heredocs.is_empty() {
                     if cb == b'\r' && j + 1 < len && bytes[j + 1] == b'\n' {
                         j += 2;
@@ -2885,7 +3445,7 @@ fn scan_dollar_paren_end(bytes: &[u8], inner_start: usize, depth: usize) -> Scan
                     at_cmd_pos = true;
                 }
             }
-            b'|' | b'&' | b'{' | b'}' if brace_depth == 0 => {
+            b'|' | b'&' | b'{' | b'}' => {
                 if case_stack.last().copied() != Some(CaseScanState::InPattern) {
                     at_cmd_pos = true;
                 }
@@ -2928,7 +3488,10 @@ fn split_shell_segments_into(
 
     let push_slice = |slice: &str, out: &mut Vec<String>| {
         let trimmed = slice.trim();
-        let trimmed = if trimmed.starts_with("$'") {
+        let trimmed = if trimmed.starts_with("$'")
+            || trimmed.starts_with("$\"")
+            || trimmed.starts_with("${")
+        {
             trimmed
         } else {
             trimmed.trim_start_matches('$').trim()
@@ -2974,21 +3537,34 @@ fn split_shell_segments_into(
                 i += 1;
                 continue;
             }
+            // Track nested `${...}` parameter expansions inside double quotes so inner `"..."`
+            // (e.g. `echo "${x:-"'"}" ; rm -rf /`) cannot close the outer double quote and
+            // desynchronize quote state.
+            if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                match scan_dollar_brace_end(input, i + 2, depth + 1, true, Some(&mut embedded)) {
+                    ScanParenResult::Closed(end_j) => {
+                        i = end_j;
+                        continue;
+                    }
+                    ScanParenResult::DepthExceeded | ScanParenResult::Unclosed => {
+                        *depth_exceeded = true;
+                        break;
+                    }
+                }
+            }
             // Double-quoted `$(...)` and `` `...` `` still execute embedded commands in POSIX shells.
             if b == b'$' && i + 1 < len && bytes[i + 1] == b'(' {
                 let inner_start = i + 2;
-                match scan_dollar_paren_end(bytes, inner_start, depth + 1) {
+                match scan_dollar_paren_end(input, inner_start, depth + 1) {
                     ScanParenResult::Closed(end_j) => {
                         embedded.push(input[inner_start..end_j - 1].to_string());
                         i = end_j;
                         continue;
                     }
-                    ScanParenResult::DepthExceeded => {
+                    ScanParenResult::DepthExceeded | ScanParenResult::Unclosed => {
                         *depth_exceeded = true;
-                        i += 2;
-                        continue;
+                        break;
                     }
-                    ScanParenResult::Unclosed => {}
                 }
             } else if b == b'`' {
                 let inner_start = i + 1;
@@ -2997,6 +3573,8 @@ fn split_shell_segments_into(
                     i = end_j;
                     continue;
                 }
+                *depth_exceeded = true;
+                break;
             }
             i += 1;
             continue;
@@ -3006,6 +3584,23 @@ fn split_shell_segments_into(
             in_ansi_single = true;
             i += 2;
             continue;
+        }
+        if b == b'$' && i + 1 < len && bytes[i + 1] == b'"' {
+            in_double = true;
+            i += 2;
+            continue;
+        }
+        if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+            match scan_dollar_brace_end(input, i + 2, depth + 1, false, Some(&mut embedded)) {
+                ScanParenResult::Closed(end_j) => {
+                    i = end_j;
+                    continue;
+                }
+                ScanParenResult::DepthExceeded | ScanParenResult::Unclosed => {
+                    *depth_exceeded = true;
+                    break;
+                }
+            }
         }
 
         // Preserve unquoted redirection operators containing `&` or `|` (`>&`, `<&`, `>|`, `&>`,
@@ -3161,6 +3756,9 @@ fn split_shell_segments_into(
         }
     }
     push_slice(&input[seg_start..], out);
+    if in_single || in_ansi_single || in_double {
+        *depth_exceeded = true;
+    }
     for sub in &embedded {
         split_shell_segments_into(sub, depth + 1, out, depth_exceeded);
     }
@@ -3209,6 +3807,9 @@ fn is_dangerous_rm_segment(tokens: &[String]) -> bool {
 }
 
 fn is_critical_system_target(raw: &str) -> bool {
+    const CRITICAL_TOP_LEVEL_DIRS: &[&str] = &[
+        "etc", "usr", "users", "home", "system", "library", "var", "boot", "root",
+    ];
     let trimmed = raw.trim_end_matches('/');
     let collapsed_slashes: String = {
         let mut s = String::with_capacity(raw.len());
@@ -3227,21 +3828,30 @@ fn is_critical_system_target(raw: &str) -> bool {
         s
     };
     let is_root = !raw.is_empty() && raw.bytes().all(|b| b == b'/');
-    let normalized_abs: Option<String> = raw.starts_with('/').then(|| {
+    let is_critical_abs = raw.starts_with('/') && {
         let parts: Vec<&str> = raw
             .split('/')
             .filter(|p| !p.is_empty() && *p != ".")
             .collect();
-        if parts.is_empty() {
-            "/".to_string()
-        } else {
-            format!("/{}", parts.join("/"))
+        match parts.as_slice() {
+            [] => true,
+            [top] => {
+                top.starts_with(['*', '?', '['])
+                    || CRITICAL_TOP_LEVEL_DIRS
+                        .iter()
+                        .any(|d| top.eq_ignore_ascii_case(d))
+            }
+            [top, child] => {
+                CRITICAL_TOP_LEVEL_DIRS
+                    .iter()
+                    .any(|d| top.eq_ignore_ascii_case(d))
+                    && child.starts_with(['*', '?', '['])
+            }
+            _ => false,
         }
-    });
+    };
     is_root
-        || normalized_abs
-            .as_deref()
-            .is_some_and(|p| matches!(p, "/" | "/*"))
+        || is_critical_abs
         || matches!(
             collapsed_slashes.as_str(),
             "/" | "/*" | "/." | "/./" | "/./*" | "~" | "~/" | "~/*" | "$home" | "${home}" | ".." | "../"
@@ -3481,6 +4091,37 @@ fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[String]) ->
                 }
             }
         }
+    } else if first_base == "flock" {
+        const CMD_PREFIX: &str = "--command=";
+        for (i, tok) in tokens.iter().enumerate().skip(1) {
+            if tok == "--" {
+                break;
+            }
+            if tok == "-c" || tok == "--command" {
+                if let Some(embedded) = tokens.get(i + 1) {
+                    out.push(embedded.clone());
+                }
+                break;
+            } else if let Some(payload) = tok.strip_prefix(CMD_PREFIX) {
+                out.push(payload.to_string());
+                break;
+            } else if !tok.starts_with("--") && tok.starts_with('-') && tok.len() > 2 {
+                let bytes = &tok.as_bytes()[1..];
+                if let Some(pos) = bytes.iter().position(|&b| b == b'c')
+                    && bytes[..pos].iter().all(|b| b"sxeunoFvhV".contains(b))
+                {
+                    let after_c = &tok[1 + pos + 1..];
+                    if after_c.is_empty() {
+                        if let Some(embedded) = tokens.get(i + 1) {
+                            out.push(embedded.clone());
+                        }
+                    } else {
+                        out.push(after_c.to_string());
+                    }
+                    break;
+                }
+            }
+        }
     } else if first_base == "eval" {
         let mut start = 1;
         if tokens.get(start).map(String::as_str) == Some("--") {
@@ -3612,7 +4253,7 @@ fn match_builtin_dangerous(raw: &str) -> Option<&'static str> {
 
 fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str> {
     if depth > 4 {
-        return Some("excessively nested shell command substitution/wrapper");
+        return Some("excessively nested or unbalanced shell quoting/substitution");
     }
     let lower = raw.to_ascii_lowercase();
     if lower.contains(":(){:|:&};:") {
@@ -3621,41 +4262,35 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
 
     let (segments, seg_depth_exceeded) = split_shell_segments_checked(raw);
     if seg_depth_exceeded {
-        return Some("excessively nested shell command substitution/wrapper");
+        return Some("excessively nested or unbalanced shell quoting/substitution");
     }
 
-    // Check piped, process-substituted, command-substituted, or here-string remote script
-    // execution (`curl/wget ... | sh`, `bash <(curl ...)`, zsh `sh =(curl ...)`,
+    // Parse each segment once (avoiding redundant shell unquoting/wrapper-stripping passes) while
+    // simultaneously checking for piped, process-substituted, command-substituted, or here-string
+    // remote script execution (`curl/wget ... | sh`, `bash <(curl ...)`, zsh `sh =(curl ...)`,
     // `eval "$(curl ...)"`, `sh -c "$(curl ...)"`, `bash <<< "$(curl ...)"`, ``eval `curl ...` ``).
-    let has_remote_fetch = segments.iter().any(|seg| {
-        let raw_tokens = shell_split_unquote_for_deny(seg);
-        let tokens = strip_env_and_wrappers(&raw_tokens);
-        let first = tokens
-            .first()
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        matches!(first.as_str(), "curl" | "wget")
-            || first.ends_with("/curl")
-            || first.ends_with("/wget")
-    });
-    if has_remote_fetch
-        && (lower.contains('|')
-            || lower.contains("<(")
-            || lower.contains("=(")
-            || lower.contains("$(")
-            || lower.contains('`')
-            || lower.contains("<<<"))
-    {
-        for seg in &segments {
-            let raw_tokens = shell_split_unquote_for_deny(seg);
-            let tokens = strip_env_and_wrappers(&raw_tokens);
-            let bin = tokens
-                .first()
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            let base = bin.rsplit('/').next().unwrap_or(bin.as_str());
+    let check_remote_exec = lower.contains('|')
+        || lower.contains("<(")
+        || lower.contains("=(")
+        || lower.contains("$(")
+        || lower.contains('`')
+        || lower.contains("<<<");
+    let mut has_remote_fetch = false;
+    let mut has_shell_sink = false;
+    let mut parsed_segments = Vec::with_capacity(segments.len());
+
+    for seg in &segments {
+        let (raw_tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(seg);
+        let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
+        if check_remote_exec
+            && let Some(first_orig) = raw_tokens.get(stripped_start)
+        {
+            let base = first_orig.rsplit('/').next().unwrap_or(first_orig);
+            if base.eq_ignore_ascii_case("curl") || base.eq_ignore_ascii_case("wget") {
+                has_remote_fetch = true;
+            }
             if matches!(
-                base,
+                base.to_ascii_lowercase().as_str(),
                 "sh" | "bash"
                     | "rbash"
                     | "zsh"
@@ -3670,17 +4305,18 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                     | "."
                     | "eval"
             ) {
+                has_shell_sink = true;
+            }
+            if has_remote_fetch && has_shell_sink {
                 return Some("piped remote script execution (`curl/wget | sh`)");
             }
         }
+        parsed_segments.push((raw_tokens, herestrings, stripped_start));
     }
 
-    for seg in &segments {
-        let (raw_tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(seg);
-        let lower_tokens: Vec<String> = raw_tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
-        let stripped_start = raw_tokens.len() - strip_env_and_wrappers(&raw_tokens).len();
+    for (raw_tokens, herestrings, stripped_start) in parsed_segments {
         let orig_tokens = &raw_tokens[stripped_start..];
-        let tokens = &lower_tokens[stripped_start..];
+        let tokens: Vec<String> = orig_tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
         let Some(first) = tokens.first().map(String::as_str) else {
             continue;
         };
@@ -3722,7 +4358,7 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
             if tokens[1..].iter().any(|t| t == "-delete") {
                 return Some("destructive file deletion via `find -delete`");
             }
-            for inner in find_exec_commands(orig_tokens, tokens) {
+            for inner in find_exec_commands(orig_tokens, &tokens) {
                 if let Some(reason) = match_builtin_dangerous_depth(&inner, depth + 1) {
                     return Some(reason);
                 }
@@ -3758,7 +4394,7 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
             return Some("dangerous low-level disk/fork operation");
         }
 
-        if is_dangerous_rm_segment(tokens) {
+        if is_dangerous_rm_segment(&tokens) {
             return Some("destructive recursive delete of root/home (`rm -rf`)");
         }
 
@@ -3792,6 +4428,14 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                     }) =>
                 {
                     return Some("destructive force-push (`git push --force` / `-f`)");
+                }
+                "push"
+                    if rest
+                        .iter()
+                        .skip(1)
+                        .any(|t| t.len() >= 4 && "--mirror".starts_with(t.as_str())) =>
+                {
+                    return Some("destructive mirror push (`git push --mirror`)");
                 }
                 "push"
                     if rest.iter().skip(1).any(|t| {
@@ -3843,12 +4487,12 @@ fn match_builtin_dangerous_depth(raw: &str, depth: usize) -> Option<&'static str
                         });
                         let has_delete = args.iter().any(|t| {
                             t == "-d"
-                                || t == "--delete"
+                                || (t.len() >= 4 && "--delete".starts_with(t.as_str()))
                                 || (t.starts_with('-') && !t.starts_with("--") && t.contains('d'))
                         });
                         let has_force = args.iter().any(|t| {
                             t == "-f"
-                                || t == "--force"
+                                || (t.len() >= 4 && "--force".starts_with(t.as_str()))
                                 || (t.starts_with('-') && !t.starts_with("--") && t.contains('f'))
                         });
                         has_upper_d || (has_delete && has_force)
@@ -5343,5 +5987,308 @@ mod tests {
             ),
             ApprovalDecision::Allow
         );
+    }
+
+    #[test]
+    fn hardens_nested_param_expansion_locale_quotes_wrappers_paths_verify_git_and_prefixes() {
+        let rules = ApprovalRules {
+            deny_commands: vec!["kubectl delete".into()],
+            allow_trusted_verify: true,
+            ..ApprovalRules::default()
+        };
+        let default_rules = ApprovalRules::default();
+
+        // 1. Nested `${...}` inside double quotes must not desynchronize quotes or hide commands,
+        //    and deeply nested `${...}` / unbalanced quotes must fail closed.
+        for denied in [
+            r#"echo "${x:-"'"}" ; rm -rf /"#,
+            r#"echo "${x:-"'"}" ; sudo id"#,
+            r#"echo "${x:-"'"}" ; git push --force origin main"#,
+            r#"echo "${x:-"'"}" ; kubectl delete pod api"#,
+            r#"echo "${x:-${y:-"'"}}" ; rm -rf /"#,
+            r#"echo "${x:-"$(sudo id)"}" ; echo ok"#,
+            r#"echo "${x:-$(rm -rf /)}" ; echo ok"#,
+            r#"echo "${x:-'$(sudo id)'}" ; echo ok"#,
+            r#"echo "${x:-`sudo id`}" ; echo ok"#,
+            r#"echo "${x:-{a}" ; rm -rf / ; echo "}""#,
+            r#"echo "$(echo "${x:-"'"}" ; sudo id)""#,
+            // Deeply nested `${...}` (> 8 levels) fails closed.
+            r#"echo "${a:-${b:-${c:-${d:-${e:-${f:-${g:-${h:-${i:-${j:-x}}}}}}}}}}""#,
+            // Unbalanced quotes / unclosed `${...}` fail closed in deny scanning.
+            r#"echo "${x:-'a}" ; rm -rf /"#,
+            r#"echo "${x:-"unclosed"#,
+            r#"echo "unclosed quote"#,
+            r#"echo 'unclosed single"#,
+        ] {
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &bash_args(denied), ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for `{denied}`"
+            );
+        }
+        // Balanced benign `${...}` inside double quotes must NOT false-positive.
+        assert_eq!(
+            default_rules.evaluate(
+                "bash",
+                &bash_args(r#"echo "${x:-"hello"}""#),
+                ApprovalPolicy::Never,
+                None,
+                &[],
+                &[],
+                false,
+            ),
+            ApprovalDecision::Allow
+        );
+
+        // 2. Bash `$"..."` locale-translation quoting must decode cleanly in deny scanning.
+        for denied in [
+            r#"rm -rf $"/""#,
+            r#"$"rm" -rf /"#,
+            r#"FOO=1 $"sudo" id"#,
+            r#"git push $"--force" origin main"#,
+            r#"git reset $"--hard""#,
+            r#"$"kubectl" delete pod api"#,
+        ] {
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &bash_args(denied), ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for locale-quoted `{denied}`"
+            );
+        }
+
+        // 3. Precommand modifiers (`builtin`, `noglob`, `nocorrect`), `caffeinate`, `arch`,
+        //    `flock`, `strace`, and flag-taking GNU `time` must be stripped cleanly.
+        for denied in [
+            r#"builtin eval "rm -rf /""#,
+            "builtin -- eval 'sudo id'",
+            "noglob rm -rf /",
+            "nocorrect sudo id",
+            "caffeinate -di sudo id",
+            "caffeinate -t 60 rm -rf /",
+            "caffeinate -dt 30 sudo id",
+            "arch -arm64 sudo id",
+            "arch -x86_64 -e FOO=1 rm -rf /",
+            "arch -x86_64 -d PATH sudo id",
+            "flock -n /tmp/lock sudo id",
+            "flock -w 5 /tmp/lock rm -rf /",
+            "flock -xw 5 /tmp/lock sudo id",
+            r#"flock /tmp/lock -c "rm -rf /""#,
+            r#"flock -n -c "sudo id" /tmp/lock"#,
+            "strace -o /tmp/trace.log sudo id",
+            "strace -fe trace=execve rm -rf /",
+            "strace -e open -o /tmp/t sudo id",
+            r#"/usr/bin/time -f "%e" sudo id"#,
+            "/usr/bin/time -o /tmp/t rm -rf /",
+            r#"/usr/bin/time --format "%e" git push --force origin main"#,
+            "/usr/bin/time --output /tmp/t sudo id",
+            "/usr/bin/time -ao /tmp/t rm -rf /",
+        ] {
+            assert!(
+                matches!(
+                    rules.evaluate("bash", &bash_args(denied), ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for wrapped `{denied}`"
+            );
+        }
+
+        // 4. External/traversal paths on read-only file-inspecting and verify commands must Ask,
+        //    while legitimate workspace-relative invocations continue to auto-allow.
+        for gated in [
+            "diff /dev/null ~/.ssh/id_rsa",
+            "diff ../other.txt a.txt",
+            "rg '' ~/.config/entropy/config.toml",
+            "rg password /etc/passwd",
+            "fd . /etc",
+            "ls ~/.ssh",
+            "ls /etc",
+            "stat ~/.ssh/id_rsa",
+            "file /etc/passwd",
+            "wc -l /etc/passwd",
+            "tree /etc",
+            "cargo test ../outside",
+            "ruff check ../outside",
+            "biome check ../outside",
+            "tsc --noEmit /tmp/evil.ts",
+            // Verify-tool flag guards: cargo nextest, bundled -Z, npm, biome.
+            "cargo nextest run --archive-file /tmp/a.tar.zst",
+            "cargo nextest run --archive-file=/tmp/a.tar.zst",
+            "cargo nextest run --config-file /tmp/evil.toml",
+            "cargo nextest run --config-file=/tmp/evil.toml",
+            "cargo check -qZ unstable-options",
+            "cargo test -vZ unstable-options",
+            "npm test --onload-script /tmp/evil.js",
+            "npm test --onload-script=/tmp/evil.js",
+            "npm test -w other",
+            "npm test --workspace other",
+            "npm test --workspace=other",
+            "biome check --log-path /tmp/logs src/",
+            "biome check --log-path=/tmp/logs src/",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(gated), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Ask,
+                "expected Ask for `{gated}`"
+            );
+        }
+        for allowed in [
+            "git diff",
+            "git diff HEAD~1..HEAD",
+            "rg foo src/",
+            "fd main src/",
+            "diff a b",
+            "ls -la src/",
+            "stat Cargo.toml",
+            "file Cargo.toml",
+            "wc -l src/lib.rs",
+            "tree src/",
+            "cargo test",
+            "cargo nextest run",
+            "ruff check src/",
+            "biome check src/",
+            "tsc --noEmit",
+        ] {
+            assert_eq!(
+                rules.evaluate("bash", &bash_args(allowed), ApprovalPolicy::Commands, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected Allow for workspace-relative `{allowed}`"
+            );
+        }
+
+        // 5. Critical system targets (root globs and top-level system/user roots) and git hard denies.
+        for denied in [
+            "rm -rf /?*",
+            "rm -rf /[a-z]*",
+            "rm -rf /etc",
+            "rm -rf /etc/",
+            "rm -rf /etc/*",
+            "rm -rf /etc/?*",
+            "rm -rf /usr",
+            "rm -rf /Users",
+            "rm -rf /Users/*",
+            "rm -rf /home",
+            "rm -rf /home/*",
+            "rm -rf /System",
+            "rm -rf /Library",
+            "rm -rf /var",
+            "rm -rf /var/*",
+            "rm -rf /boot",
+            "rm -rf /root",
+            "git push --mirror origin",
+            "git push --mir origin",
+            "git branch --del --fo main",
+            "git branch --dele --for main",
+            "git branch --delete --forc main",
+            "git branch -d --fo main",
+            "git branch --del -f main",
+        ] {
+            assert!(
+                matches!(
+                    default_rules.evaluate("bash", &bash_args(denied), ApprovalPolicy::Never, None, &[], &[], false),
+                    ApprovalDecision::Deny { .. }
+                ),
+                "expected hard Deny for `{denied}`"
+            );
+        }
+        // Benign targets/flags must not be falsely hard-denied.
+        for not_denied in [
+            "rm -rf /tmp/x",
+            "rm -rf /Users/alice/project/target",
+            "rm -rf target",
+            "git branch --format='%(refname)'",
+            "git branch --delete feature",
+            "git branch -d --format='%(refname)' feature",
+        ] {
+            assert_eq!(
+                default_rules.evaluate("bash", &bash_args(not_denied), ApprovalPolicy::Never, None, &[], &[], false),
+                ApprovalDecision::Allow,
+                "expected `{not_denied}` NOT to be falsely hard-denied"
+            );
+        }
+
+        // 6. `suggest_command_prefix` refuses newly added unsafe bins.
+        for cmd in [
+            "fd main src/",
+            "rg foo src/",
+            "rm target/tmp",
+            "curl https://example.com",
+            "wget https://example.com",
+            "chmod +x script.sh",
+            "chown user file",
+            "dd status=none",
+            "osascript -e 'beep'",
+            "strace ls",
+            "arch -arm64 ls",
+            "flock /tmp/l ls",
+            "wsl ls",
+            "noglob ls",
+            "nocorrect ls",
+            "caffeinate -i cargo test",
+        ] {
+            assert_eq!(
+                suggest_command_prefix(cmd),
+                None,
+                "expected None prefix for `{cmd}`"
+            );
+        }
+
+        // 7. Session prefixes must not bypass built-in dangerous exec/config-injection flags.
+        let session = vec![
+            "rg".to_string(),
+            "fd".to_string(),
+            "git".to_string(),
+            "cargo fmt".to_string(),
+        ];
+        for blocked in [
+            "rg --pre sh foo",
+            "fd -x rm {}",
+            "git -c core.sshCommand=sh status",
+            "git diff --ext-diff",
+            "cargo fmt --config build.rustc=/bin/sh",
+            "cargo fmt -qZ unstable-options",
+        ] {
+            assert_eq!(
+                default_rules.evaluate(
+                    "bash",
+                    &bash_args(blocked),
+                    ApprovalPolicy::Everything,
+                    None,
+                    &session,
+                    &[],
+                    false,
+                ),
+                ApprovalDecision::Ask,
+                "expected session prefix NOT to bypass dangerous flag on `{blocked}`"
+            );
+        }
+        for allowed in ["rg foo src/", "fd main src/", "git status", "cargo fmt --check"] {
+            assert_eq!(
+                default_rules.evaluate(
+                    "bash",
+                    &bash_args(allowed),
+                    ApprovalPolicy::Everything,
+                    None,
+                    &session,
+                    &[],
+                    false,
+                ),
+                ApprovalDecision::Allow,
+                "expected session prefix to allow benign `{allowed}`"
+            );
+        }
+
+        // 8. `matches_command_prefix` zero-allocation edge cases.
+        assert!(!matches_command_prefix("git status", ""));
+        assert!(!matches_command_prefix("git status", "   \t\n "));
+        assert!(!matches_command_prefix("", "git"));
+        assert!(!matches_command_prefix("git", "git status"));
+        assert!(!matches_command_prefix("git status2", "git status"));
+        assert!(matches_command_prefix("git status", "git status"));
+        assert!(matches_command_prefix("  git\t\tstatus  -s ", " git  status "));
+        assert!(matches_command_prefix("cargo test --workspace", "cargo test"));
     }
 }

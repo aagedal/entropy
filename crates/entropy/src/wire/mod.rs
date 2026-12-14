@@ -31,6 +31,8 @@ pub use gemini::{
     build_gemini_request, build_gemini_request_for_window, build_gemini_request_with_effort,
     consume_gemini_sse,
 };
+#[allow(unused_imports)]
+pub(crate) use repair::find_inline_code_span_ranges;
 pub use repair::{
     extract_text_tool_calls, find_tool_parameters_schema, parse_tool_args_object,
     repair_tool_arguments, repair_tool_arguments_with_schema,
@@ -171,6 +173,49 @@ fn normalize_cache_key(prefix: &str, raw_id: &str) -> Option<String> {
     }
 }
 
+const CAPABILITY_CACHE_MAX_ENTRIES: usize = 256;
+const CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+
+fn get_cached_ttl<V: Copy>(
+    map: &mut HashMap<String, (V, Instant)>,
+    key: &str,
+    now: Instant,
+    ttl: Duration,
+) -> Option<V> {
+    if let Some(&(val, inserted_at)) = map.get(key) {
+        if now.saturating_duration_since(inserted_at) < ttl {
+            return Some(val);
+        }
+        map.remove(key);
+    }
+    None
+}
+
+fn insert_cached_ttl<V>(
+    map: &mut HashMap<String, (V, Instant)>,
+    key: String,
+    val: V,
+    now: Instant,
+    max_entries: usize,
+    ttl: Duration,
+) {
+    if max_entries == 0 {
+        return;
+    }
+    if map.len() >= max_entries && !map.contains_key(&key) {
+        map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < ttl);
+        if map.len() >= max_entries
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(key, (val, now));
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalCacheSupport {
     Full,
@@ -178,25 +223,31 @@ enum LocalCacheSupport {
     None,
 }
 
-fn local_cache_table() -> &'static Mutex<HashMap<String, LocalCacheSupport>> {
-    static TABLE: OnceLock<Mutex<HashMap<String, LocalCacheSupport>>> = OnceLock::new();
+fn local_cache_table() -> &'static Mutex<HashMap<String, (LocalCacheSupport, Instant)>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, (LocalCacheSupport, Instant)>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn local_cache_support(url: &str) -> LocalCacheSupport {
-    local_cache_table()
+    let mut table = local_cache_table()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(url)
-        .copied()
+        .unwrap_or_else(|e| e.into_inner());
+    get_cached_ttl(&mut table, url, Instant::now(), CAPABILITY_CACHE_TTL)
         .unwrap_or(LocalCacheSupport::Full)
 }
 
 fn set_local_cache_support(url: &str, support: LocalCacheSupport) {
-    local_cache_table()
+    let mut table = local_cache_table()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(url.to_string(), support);
+        .unwrap_or_else(|e| e.into_inner());
+    insert_cached_ttl(
+        &mut table,
+        url.to_string(),
+        support,
+        Instant::now(),
+        CAPABILITY_CACHE_MAX_ENTRIES,
+        CAPABILITY_CACHE_TTL,
+    );
 }
 
 /// Returns `true` when an HTTP 400/422 error specifically indicates a single-slot / slot-ID
@@ -217,8 +268,27 @@ fn is_single_slot_rejection_error(lower_msg: &str) -> bool {
         .any(|k| lower_msg.contains(k))
 }
 
-fn local_slots_table() -> &'static Mutex<HashMap<String, usize>> {
-    static TABLE: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+/// Returns `true` when an HTTP 400/422 error message specifically indicates a rejected local
+/// KV-cache slot or unknown/extra request field (avoiding broad words like bare `"invalid"`
+/// that falsely match unrelated errors such as `"invalid model"` or `"invalid JSON"`).
+fn is_likely_slot_or_field_error(lower_msg: &str) -> bool {
+    [
+        "slot",
+        "id_slot",
+        "cache_prompt",
+        "unknown field",
+        "extra_forbidden",
+        "unrecognized",
+        "unexpected keyword",
+        "additional properties",
+        "not permitted",
+    ]
+    .iter()
+    .any(|k| lower_msg.contains(k))
+}
+
+fn local_slots_table() -> &'static Mutex<HashMap<String, (usize, Instant)>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, (usize, Instant)>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -236,17 +306,16 @@ fn local_origin_key(url: &str) -> Option<String> {
 }
 
 /// Returns the cached KV-cache slot count (`total_slots`) discovered for a local inference server
-/// (e.g. `llama-server` `/props`), if known.
+/// (e.g. `llama-server` `/props`), if known and not expired.
 pub fn cached_local_total_slots(url: &str) -> Option<usize> {
     if !is_local_url(url) {
         return None;
     }
     let key = local_origin_key(url)?;
-    local_slots_table()
+    let mut table = local_slots_table()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .copied()
+        .unwrap_or_else(|e| e.into_inner());
+    get_cached_ttl(&mut table, &key, Instant::now(), CAPABILITY_CACHE_TTL)
 }
 
 /// Records the known KV-cache slot count (`total_slots`) for a local inference server origin.
@@ -255,10 +324,17 @@ pub fn record_local_total_slots(url: &str, total_slots: usize) {
         return;
     }
     if let Some(key) = local_origin_key(url) {
-        local_slots_table()
+        let mut table = local_slots_table()
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, total_slots);
+            .unwrap_or_else(|e| e.into_inner());
+        insert_cached_ttl(
+            &mut table,
+            key,
+            total_slots,
+            Instant::now(),
+            CAPABILITY_CACHE_MAX_ENTRIES,
+            CAPABILITY_CACHE_TTL,
+        );
     }
 }
 
@@ -295,9 +371,9 @@ pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> 
     Some(slots)
 }
 
-fn text_only_endpoints() -> &'static Mutex<std::collections::HashSet<String>> {
-    static TABLE: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+fn text_only_endpoints() -> &'static Mutex<HashMap<String, ((), Instant)>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, ((), Instant)>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn endpoint_model_key(url: &str, model: &str) -> String {
@@ -305,17 +381,59 @@ fn endpoint_model_key(url: &str, model: &str) -> String {
 }
 
 fn is_endpoint_text_only(url: &str, model: &str) -> bool {
-    text_only_endpoints()
+    let key = endpoint_model_key(url, model);
+    let mut table = text_only_endpoints()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&endpoint_model_key(url, model))
+        .unwrap_or_else(|e| e.into_inner());
+    get_cached_ttl(&mut table, &key, Instant::now(), CAPABILITY_CACHE_TTL).is_some()
 }
 
 fn mark_endpoint_text_only(url: &str, model: &str) {
-    text_only_endpoints()
+    let key = endpoint_model_key(url, model);
+    let mut table = text_only_endpoints()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(endpoint_model_key(url, model));
+        .unwrap_or_else(|e| e.into_inner());
+    insert_cached_ttl(
+        &mut table,
+        key,
+        (),
+        Instant::now(),
+        CAPABILITY_CACHE_MAX_ENTRIES,
+        CAPABILITY_CACHE_TTL,
+    );
+}
+
+/// Clears cached local KV-cache support, `total_slots`, and text-only vision capability flags for
+/// `url` (and for all paths sharing the same local origin when `url` is a local endpoint), so
+/// restarting `llama-server` with `-np 4` or loading `mmproj` takes effect immediately.
+pub fn clear_endpoint_capability_caches(url: &str) {
+    let local = is_local_url(url);
+    let origin = local.then(|| local_origin_key(url)).flatten();
+
+    {
+        let mut table = local_cache_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        table.retain(|k, _| {
+            k != url && !(origin.is_some() && local_origin_key(k) == origin)
+        });
+    }
+    if let Some(ref orig) = origin {
+        let mut table = local_slots_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        table.remove(orig);
+    }
+    {
+        let mut table = text_only_endpoints()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        table.retain(|k, _| {
+            let entry_url = k.split('\0').next().unwrap_or(k.as_str());
+            entry_url != url
+                && !(origin.is_some() && local_origin_key(entry_url) == origin)
+        });
+    }
 }
 
 fn is_openai_api_url(url: &str) -> bool {
@@ -485,6 +603,38 @@ pub(crate) fn write_wire_diagnostic_dump(
     Some(path)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn write_wire_diagnostic_dump_async(
+    dir: PathBuf,
+    kind: String,
+    wire: WireProtocol,
+    model: String,
+    url: String,
+    status: Option<u16>,
+    error: Option<String>,
+    refusal: Option<String>,
+    partial_content: Option<String>,
+    request_body: Value,
+) -> Option<PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        write_wire_diagnostic_dump(
+            &dir,
+            &kind,
+            wire,
+            &model,
+            &url,
+            status,
+            error.as_deref(),
+            refusal.as_deref(),
+            partial_content.as_deref(),
+            &request_body,
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Applies optional per-profile/endpoint sampling overrides (`temperature`, `top_p`) and
 /// `extra_body` JSON parameters onto an outgoing wire request body without overwriting core
 /// structural fields (`model`, `messages`, `input`, `contents`, `system`, `tools`, `stream`).
@@ -625,6 +775,9 @@ pub struct StreamOptions {
     pub max_retries: usize,
     pub base_backoff: Duration,
     pub idle_timeout: Duration,
+    /// Optional precomputed (already calibrated) prompt token estimate so callers that have
+    /// already estimated `system + messages + tools` avoid re-walking the full transcript.
+    pub precomputed_prompt_tokens: Option<u64>,
 }
 
 impl Default for StreamOptions {
@@ -633,6 +786,7 @@ impl Default for StreamOptions {
             max_retries: 3,
             base_backoff: Duration::from_millis(500),
             idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
+            precomputed_prompt_tokens: None,
         }
     }
 }
@@ -645,6 +799,12 @@ impl StreamOptions {
             idle_timeout: endpoint.effective_idle_timeout(),
             ..Self::default()
         }
+    }
+
+    /// Attaches a precomputed calibrated prompt token estimate to avoid redundant token estimation.
+    pub fn with_precomputed_prompt_tokens(mut self, prompt_tokens: u64) -> Self {
+        self.precomputed_prompt_tokens = Some(prompt_tokens);
+        self
     }
 }
 
@@ -764,6 +924,75 @@ pub async fn stream_chat_with_cache(
     .await
 }
 
+fn compute_remaining_window(
+    endpoint: &ModelEndpoint,
+    system_prompt: &str,
+    messages: &[Value],
+    tools: &[Value],
+    precomputed_prompt_tokens: Option<u64>,
+) -> Option<u64> {
+    if endpoint.context_window == 0 {
+        return None;
+    }
+    let est_prompt = match precomputed_prompt_tokens {
+        Some(tokens) => tokens,
+        None => {
+            let sys_val = json!({ "role": "system", "content": system_prompt });
+            let raw_est = crate::context::estimate_request_tokens(&sys_val, messages, tools);
+            let calibrator = crate::context::load_cached_calibrator(
+                &endpoint.completions_url,
+                &endpoint.model,
+            );
+            calibrator.adjust(raw_est)
+        }
+    };
+    Some(endpoint.context_window.saturating_sub(est_prompt))
+}
+
+/// Consumes one retry from the shared retry budget and returns the 1-based retry number
+/// (`1..=max_retries`), or `None` if the budget is exhausted.
+fn consume_retry_budget(remaining_retries: &mut usize, max_retries: usize) -> Option<usize> {
+    if *remaining_retries == 0 {
+        return None;
+    }
+    *remaining_retries -= 1;
+    Some(max_retries.saturating_sub(*remaining_retries).max(1))
+}
+
+/// Unconditionally emits `(content, reasoning)` through `on_delta` (e.g. on repetition-abort
+/// flush) and updates the tracked emitted lengths.
+fn emit_delta_force(
+    on_delta: &mut Option<DeltaCallback<'_>>,
+    content: &str,
+    reasoning: &str,
+    last_content_len: &mut usize,
+    last_reasoning_len: &mut usize,
+) -> bool {
+    if let Some(cb) = on_delta.as_deref_mut() {
+        cb(content, reasoning);
+        *last_content_len = content.len();
+        *last_reasoning_len = reasoning.len();
+        true
+    } else {
+        false
+    }
+}
+
+/// Emits `(content, reasoning)` through `on_delta` only when either buffer's length changed since
+/// the last emission, updating the tracked lengths when emitted.
+fn emit_delta_if_changed(
+    on_delta: &mut Option<DeltaCallback<'_>>,
+    content: &str,
+    reasoning: &str,
+    last_content_len: &mut usize,
+    last_reasoning_len: &mut usize,
+) -> bool {
+    if content.len() == *last_content_len && reasoning.len() == *last_reasoning_len {
+        return false;
+    }
+    emit_delta_force(on_delta, content, reasoning, last_content_len, last_reasoning_len)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     client: &reqwest::Client,
@@ -779,18 +1008,13 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     mut on_retry: Option<RetryCallback<'_>>,
 ) -> anyhow::Result<StreamReply> {
     let wire = endpoint.wire_protocol();
-    let remaining_window = if endpoint.context_window > 0 {
-        let sys_val = json!({ "role": "system", "content": system_prompt });
-        let raw_est = crate::context::estimate_request_tokens(&sys_val, messages, tools);
-        let calibrator = crate::context::load_cached_calibrator(
-            &endpoint.completions_url,
-            &endpoint.model,
-        );
-        let est_prompt = calibrator.adjust(raw_est);
-        Some(endpoint.context_window.saturating_sub(est_prompt))
-    } else {
-        None
-    };
+    let remaining_window = compute_remaining_window(
+        endpoint,
+        system_prompt,
+        messages,
+        tools,
+        options.precomputed_prompt_tokens,
+    );
     let mut body = build_stream_request_for_window_with_summary(
         wire,
         &endpoint.model,
@@ -836,19 +1060,16 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
     apply_cache_hints(&mut body, endpoint, wire, cache_hint);
     apply_endpoint_request_overrides(&mut body, endpoint, wire);
 
-    let mut stream_attempt = 0usize;
+    let mut remaining_retries = options.max_retries;
     let (mut reply, mut calls) = loop {
-        let send_opts = StreamOptions {
-            max_retries: options.max_retries.saturating_sub(stream_attempt),
-            ..options
-        };
-        let response = send_request_with_retry(
+        let response = send_request_with_retry_budget(
             client,
             endpoint,
             wire,
             &body,
             true,
-            send_opts,
+            options,
+            &mut remaining_retries,
             on_retry.as_deref_mut(),
         )
         .await?;
@@ -862,6 +1083,8 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         let mut buffer: Vec<u8> = Vec::new();
         let mut saw_sse_event = false;
         let mut emitted_delta = false;
+        let mut last_emitted_content_len = 0usize;
+        let mut last_emitted_reasoning_len = 0usize;
         let mut raw_non_sse: Vec<u8> = Vec::new();
         const MAX_NON_SSE_CAPTURE: usize = 8 * 1024;
         let mut last = Instant::now();
@@ -945,8 +1168,13 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                         repetition_guard.check_with_calls(&reply.content, &reply.reasoning, &calls)
                     {
                         apply_repetition_abort(&mut reply, &mut calls, abort);
-                        if let Some(cb) = on_delta.as_deref_mut() {
-                            cb(&reply.content, &reply.reasoning);
+                        if emit_delta_force(
+                            &mut on_delta,
+                            &reply.content,
+                            &reply.reasoning,
+                            &mut last_emitted_content_len,
+                            &mut last_emitted_reasoning_len,
+                        ) {
                             emitted_delta = true;
                         }
                         break 'stream_loop;
@@ -956,9 +1184,14 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                     buffer.drain(..consumed);
                 }
                 if last.elapsed() >= delta_every
-                    && let Some(cb) = on_delta.as_deref_mut()
+                    && emit_delta_if_changed(
+                        &mut on_delta,
+                        &reply.content,
+                        &reply.reasoning,
+                        &mut last_emitted_content_len,
+                        &mut last_emitted_reasoning_len,
+                    )
                 {
-                    cb(&reply.content, &reply.reasoning);
                     emitted_delta = true;
                     last = Instant::now();
                 }
@@ -1004,8 +1237,13 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
                     repetition_guard.check_with_calls(&reply.content, &reply.reasoning, &calls)
                 {
                     apply_repetition_abort(&mut reply, &mut calls, abort);
-                    if let Some(cb) = on_delta.as_deref_mut() {
-                        cb(&reply.content, &reply.reasoning);
+                    if emit_delta_force(
+                        &mut on_delta,
+                        &reply.content,
+                        &reply.reasoning,
+                        &mut last_emitted_content_len,
+                        &mut last_emitted_reasoning_len,
+                    ) {
                         emitted_delta = true;
                     }
                 }
@@ -1036,18 +1274,22 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
 
         match stream_outcome {
             Ok(()) => break (reply, calls),
-            Err((_err, Some(reason))) if stream_attempt < options.max_retries => {
-                stream_attempt += 1;
-                let delay = retry_backoff(options.base_backoff, stream_attempt);
+            Err((err, Some(reason))) => {
+                let Some(retry_num) =
+                    consume_retry_budget(&mut remaining_retries, options.max_retries)
+                else {
+                    return Err(err);
+                };
+                let delay = retry_backoff(options.base_backoff, retry_num);
                 if emitted_delta && let Some(cb) = on_delta.as_deref_mut() {
                     cb("", "");
                 }
                 if let Some(cb) = on_retry.as_deref_mut() {
-                    cb(stream_attempt, options.max_retries, delay, &reason);
+                    cb(retry_num, options.max_retries, delay, &reason);
                 }
                 tokio::time::sleep(delay).await;
             }
-            Err((err, _)) => return Err(err),
+            Err((err, None)) => return Err(err),
         }
     };
     if reply.is_repetition_aborted() {
@@ -1067,18 +1309,19 @@ pub(crate) async fn stream_chat_with_cache_and_tool_choice(
         && let Some(dir) = resolve_wire_error_dump_dir()
     {
         let req_url = resolve_request_url(endpoint, wire, true);
-        let _ = write_wire_diagnostic_dump(
-            &dir,
-            "refusal",
+        let _ = write_wire_diagnostic_dump_async(
+            dir,
+            "refusal".to_string(),
             wire,
-            &endpoint.model,
-            &req_url,
+            endpoint.model.clone(),
+            req_url,
             Some(200),
             None,
-            (!reply.refusal.trim().is_empty()).then_some(reply.refusal.as_str()),
-            (!reply.content.trim().is_empty()).then_some(reply.content.as_str()),
-            &body,
-        );
+            (!reply.refusal.trim().is_empty()).then(|| reply.refusal.clone()),
+            (!reply.content.trim().is_empty()).then(|| reply.content.clone()),
+            body.clone(),
+        )
+        .await;
     }
 
     // Separate inline `<think>...</think>` blocks (and detect unclosed `<think>` cut mid-thought)
@@ -1653,22 +1896,47 @@ async fn send_request_with_retry<'a, 'b>(
     body: &Value,
     streaming: bool,
     options: StreamOptions,
+    on_retry: Option<BorrowedRetryCallback<'a, 'b>>,
+) -> anyhow::Result<reqwest::Response> {
+    let mut remaining_retries = options.max_retries;
+    send_request_with_retry_budget(
+        client,
+        endpoint,
+        wire,
+        body,
+        streaming,
+        options,
+        &mut remaining_retries,
+        on_retry,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_request_with_retry_budget<'a, 'b>(
+    client: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    wire: WireProtocol,
+    body: &Value,
+    streaming: bool,
+    options: StreamOptions,
+    remaining_retries: &mut usize,
     mut on_retry: Option<BorrowedRetryCallback<'a, 'b>>,
 ) -> anyhow::Result<reqwest::Response> {
+    const MAX_TOKENS_CLAMP_ATTEMPTS: u8 = 4;
     let url = resolve_request_url(endpoint, wire, streaming);
     let mut outgoing: Cow<'_, Value> = Cow::Borrowed(body);
     let mut pending_downgrade: Option<LocalCacheSupport> = None;
     let mut pending_single_slot = false;
     let mut images_stripped = false;
     let mut pending_mark_text_only = false;
-    let mut max_tokens_clamped = false;
+    let mut max_tokens_clamp_attempts = 0u8;
     let mut reasoning_content_filled = false;
     if is_endpoint_text_only(&endpoint.completions_url, &endpoint.model)
         && strip_images_from_body(wire, outgoing.to_mut())
     {
         images_stripped = true;
     }
-    let mut attempt = 0usize;
     loop {
         let mut req = client.post(&url).json(outgoing.as_ref());
         let key = endpoint.api_key.trim();
@@ -1738,14 +2006,15 @@ async fn send_request_with_retry<'a, 'b>(
                     continue;
                 }
                 // Strict servers (SGLang, vLLM, Anthropic/Gemini proxies) refuse requests whose
-                // `input_tokens + max_tokens > context_window`. Lower the explicit reply limit
-                // once before surfacing a true prompt-side context overflow to compaction.
+                // `input_tokens + max_tokens > context_window` or whose `max_tokens` exceeds a
+                // fixed per-model ceiling (e.g. 4096). Allow up to 4 halving/clamping steps
+                // (e.g. 16384 -> 8192 -> 4096) before surfacing context overflow to compaction.
                 if matches!(status.as_u16(), 400 | 422)
-                    && !max_tokens_clamped
+                    && max_tokens_clamp_attempts < MAX_TOKENS_CLAMP_ATTEMPTS
                     && is_max_tokens_window_error(&message)
                     && clamp_reply_limit_in_body(wire, outgoing.to_mut(), &message)
                 {
-                    max_tokens_clamped = true;
+                    max_tokens_clamp_attempts += 1;
                     continue;
                 }
                 // Gracefully downgrade optional KV-cache / prompt-cache hint fields if a server
@@ -1806,15 +2075,7 @@ async fn send_request_with_retry<'a, 'b>(
                     if wire == WireProtocol::OpenAiCompletions
                         && is_local_url(&endpoint.completions_url)
                     {
-                        let likely_slot_or_field_err = lower_msg.contains("slot")
-                            || lower_msg.contains("cache_prompt")
-                            || lower_msg.contains("unknown")
-                            || lower_msg.contains("unexpected")
-                            || lower_msg.contains("extra")
-                            || lower_msg.contains("unrecognized")
-                            || lower_msg.contains("unsupported")
-                            || lower_msg.contains("not allowed")
-                            || lower_msg.contains("invalid");
+                        let likely_slot_or_field_err = is_likely_slot_or_field_error(&lower_msg);
                         if likely_slot_or_field_err && outgoing.get("id_slot").is_some() {
                             if let Some(map) = outgoing.to_mut().as_object_mut() {
                                 map.remove("id_slot");
@@ -1845,13 +2106,14 @@ async fn send_request_with_retry<'a, 'b>(
                 if is_transient_status(status)
                     && !is_non_retryable_error_message(&message)
                     && !long_wait_limit
-                    && attempt < options.max_retries
+                    && let Some(retry_num) =
+                        consume_retry_budget(remaining_retries, options.max_retries)
                 {
-                    attempt += 1;
-                    let delay = retry_after.unwrap_or_else(|| retry_backoff(options.base_backoff, attempt));
+                    let delay =
+                        retry_after.unwrap_or_else(|| retry_backoff(options.base_backoff, retry_num));
                     let reason = format!("HTTP {status}");
                     if let Some(cb) = on_retry.as_deref_mut() {
-                        cb(attempt, options.max_retries, delay, &reason);
+                        cb(retry_num, options.max_retries, delay, &reason);
                     }
                     tokio::time::sleep(delay).await;
                     continue;
@@ -1859,18 +2121,19 @@ async fn send_request_with_retry<'a, 'b>(
                 if matches!(status.as_u16(), 400 | 422)
                     && let Some(dir) = resolve_wire_error_dump_dir()
                 {
-                    let _ = write_wire_diagnostic_dump(
-                        &dir,
-                        &format!("http-{}", status.as_u16()),
+                    let _ = write_wire_diagnostic_dump_async(
+                        dir,
+                        format!("http-{}", status.as_u16()),
                         wire,
-                        &endpoint.model,
-                        &url,
+                        endpoint.model.clone(),
+                        url.clone(),
                         Some(status.as_u16()),
-                        Some(&message),
+                        Some(message.clone()),
                         None,
                         None,
-                        outgoing.as_ref(),
-                    );
+                        outgoing.as_ref().clone(),
+                    )
+                    .await;
                 }
                 if let Some(reset) = rate_limit_reset {
                     bail!("the model server said {status}: {message} ({reset})");
@@ -1879,16 +2142,18 @@ async fn send_request_with_retry<'a, 'b>(
             }
             Ok(Err(err)) => {
                 let retryable = err.is_connect() || err.is_timeout() || err.is_request();
-                if retryable && attempt < options.max_retries {
-                    attempt += 1;
-                    let delay = retry_backoff(options.base_backoff, attempt);
+                if retryable
+                    && let Some(retry_num) =
+                        consume_retry_budget(remaining_retries, options.max_retries)
+                {
+                    let delay = retry_backoff(options.base_backoff, retry_num);
                     let reason = if err.is_timeout() {
                         "connection timed out"
                     } else {
                         "connection error"
                     };
                     if let Some(cb) = on_retry.as_deref_mut() {
-                        cb(attempt, options.max_retries, delay, reason);
+                        cb(retry_num, options.max_retries, delay, reason);
                     }
                     tokio::time::sleep(delay).await;
                     continue;
@@ -1896,15 +2161,16 @@ async fn send_request_with_retry<'a, 'b>(
                 return Err(err).context("couldn't reach the model server");
             }
             Err(_elapsed) => {
-                if attempt < options.max_retries {
-                    attempt += 1;
-                    let delay = retry_backoff(options.base_backoff, attempt);
+                if let Some(retry_num) =
+                    consume_retry_budget(remaining_retries, options.max_retries)
+                {
+                    let delay = retry_backoff(options.base_backoff, retry_num);
                     let reason = format!(
                         "request timed out after {}s",
                         options.idle_timeout.as_secs().max(1)
                     );
                     if let Some(cb) = on_retry.as_deref_mut() {
-                        cb(attempt, options.max_retries, delay, &reason);
+                        cb(retry_num, options.max_retries, delay, &reason);
                     }
                     tokio::time::sleep(delay).await;
                     continue;
@@ -2315,20 +2581,23 @@ fn sse_lines(text: &str) -> impl Iterator<Item = &str> {
 /// back to parsing each `data:` line individually.
 pub(crate) fn extract_sse_json_values(raw: &[u8]) -> Vec<Value> {
     let event = String::from_utf8_lossy(raw);
-    let data_lines: Vec<&str> = sse_lines(&event)
+    let mut lines = sse_lines(&event)
         .filter_map(|l| l.strip_prefix("data:"))
         .map(str::trim)
-        .filter(|d| !d.is_empty() && *d != "[DONE]")
-        .collect();
-    if data_lines.is_empty() {
+        .filter(|d| !d.is_empty() && *d != "[DONE]");
+
+    let Some(first) = lines.next() else {
         return Vec::new();
-    }
-    if data_lines.len() == 1 {
-        return serde_json::from_str::<Value>(data_lines[0])
+    };
+    let Some(second) = lines.next() else {
+        return serde_json::from_str::<Value>(first)
             .ok()
             .into_iter()
             .collect();
-    }
+    };
+
+    let mut data_lines = vec![first, second];
+    data_lines.extend(lines);
     let joined = data_lines.join("\n");
     if let Ok(val) = serde_json::from_str::<Value>(&joined) {
         return vec![val];
@@ -3021,6 +3290,7 @@ pub async fn warm_prompt_cache(
         max_retries: 0,
         base_backoff: Duration::from_millis(500),
         idle_timeout: Duration::from_secs(30),
+        ..StreamOptions::default()
     };
     let resp = send_request_with_retry(client, endpoint, wire, &body, false, opts, None).await?;
     let val: Value = tokio::time::timeout(opts.idle_timeout, resp.json())

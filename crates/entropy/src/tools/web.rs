@@ -6,8 +6,9 @@
 //! download byte caps, cancellation, and zero-dependency HTML-to-Markdown conversion.
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -25,6 +26,136 @@ const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 const WEB_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum redirect hops followed with per-hop SSRF validation.
 const MAX_REDIRECT_HOPS: usize = 5;
+
+#[derive(Debug)]
+struct SsrfBlockedError(String);
+
+impl std::fmt::Display for SsrfBlockedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SsrfBlockedError {}
+
+pub(super) fn extract_ssrf_block_reason(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(blocked) = e.downcast_ref::<SsrfBlockedError>() {
+            return Some(blocked.0.clone());
+        }
+        cur = e.source();
+    }
+    None
+}
+
+/// DNS resolver that validates every resolved IP against [`is_blocked_ip`] right before
+/// connection establishment, preserving full DNS-rebinding protection on a shared client pool.
+struct SsrfGuardDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfGuardDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let lower = host.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return Err(Box::new(SsrfBlockedError(format!(
+                    "refused private/local host `{host}`"
+                )))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+                if is_blocked_ip(ip) {
+                    return Err(Box::new(SsrfBlockedError(format!(
+                        "refused private/loopback IP `{ip}`"
+                    )))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let addrs: reqwest::dns::Addrs =
+                    Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+            let resolved = tokio::time::timeout(
+                WEB_FETCH_TIMEOUT,
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("DNS resolution timed out for `{host}`"),
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?
+            .map_err(|e| {
+                Box::new(std::io::Error::new(
+                    e.kind(),
+                    format!("DNS resolution failed for `{host}`: {e}"),
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            let addrs: Vec<SocketAddr> = resolved.collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("DNS resolution returned no addresses for `{host}`"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if is_blocked_ip(addr.ip()) {
+                    return Err(Box::new(SsrfBlockedError(format!(
+                        "refused host `{host}` resolving to private/loopback IP `{}`",
+                        addr.ip()
+                    )))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Shared cached SSRF-safe `reqwest::Client` reusing TLS root certificates and connection pools
+/// while validating every DNS lookup against [`is_blocked_ip`] and disabling automatic redirects.
+pub(super) fn ssrf_safe_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(WEB_FETCH_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")))
+            .dns_resolver(Arc::new(SsrfGuardDnsResolver))
+            .build()
+            .expect("failed to build SSRF-safe HTTP client")
+    })
+}
+
+/// Shared cached direct `reqwest::Client` (no redirects, no proxy) for explicitly trusted
+/// self-hosted backends (local Firecrawl / SearXNG) and private-host unit tests.
+pub(super) fn direct_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(WEB_FETCH_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .expect("failed to build direct HTTP client")
+    })
+}
+
+fn http_client(allow_private: bool) -> &'static reqwest::Client {
+    if allow_private {
+        direct_http_client()
+    } else {
+        ssrf_safe_http_client()
+    }
+}
 
 /// Optional Firecrawl `/v2/scrape` backend for JS-rendered Markdown extraction.
 #[derive(Clone)]
@@ -196,25 +327,9 @@ async fn fetch_url(
             return Err("refused URL containing embedded credentials".into());
         }
         let safe_display = redact_url_userinfo(&current);
-        let pinned = tokio::select! {
-            r = tokio::time::timeout(WEB_FETCH_TIMEOUT, validate_url_target(&current, allow_private)) => {
-                r.map_err(|_| format!("DNS resolution timed out for {safe_display}"))??
-            }
-            _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
-        };
+        validate_url_target(&current, allow_private)?;
 
-        let mut builder = reqwest::Client::builder()
-            .timeout(WEB_FETCH_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")));
-        if let Some((ref host, ref addrs)) = pinned {
-            builder = builder.resolve_to_addrs(host, addrs);
-        }
-        let client = builder
-            .build()
-            .map_err(|e| format!("failed to build HTTP client: {e}"))?;
-
+        let client = http_client(allow_private);
         let req_fut = client
             .get(current.clone())
             .header(
@@ -224,7 +339,13 @@ async fn fetch_url(
             .send();
 
         let resp = tokio::select! {
-            r = req_fut => r.map_err(|e| format!("fetching {safe_display}: {e}"))?,
+            r = req_fut => r.map_err(|e| {
+                if let Some(reason) = extract_ssrf_block_reason(&e) {
+                    reason
+                } else {
+                    format!("fetching {safe_display}: {e}")
+                }
+            })?,
             _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
         };
 
@@ -273,23 +394,16 @@ async fn fetch_url(
             ));
         }
 
-        let mut resp = resp;
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut truncated_download = false;
-        loop {
-            let chunk = tokio::select! {
-                c = resp.chunk() => c.map_err(|e| format!("reading body from {safe_display}: {e}"))?,
-                _ = wait_cancelled(&mut cancel) => return Err("cancelled".into()),
-            };
-            let Some(chunk) = chunk else { break };
-            let remaining = MAX_DOWNLOAD_BYTES.saturating_sub(bytes.len());
-            if chunk.len() > remaining {
-                bytes.extend_from_slice(&chunk[..remaining]);
-                truncated_download = true;
-                break;
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let (bytes, truncated_download) =
+            read_bounded_response(resp, MAX_DOWNLOAD_BYTES, &mut cancel)
+                .await
+                .map_err(|e| {
+                    if e == "cancelled" {
+                        e
+                    } else {
+                        format!("reading body from {safe_display}: {e}")
+                    }
+                })?;
 
         if bytes[..bytes.len().min(4096)].contains(&0) {
             return Err(format!(
@@ -361,30 +475,26 @@ async fn fetch_via_firecrawl(
             ));
         }
         let safe_display = redact_url_userinfo(&target);
-        let pinned = tokio::select! {
-            r = tokio::time::timeout(WEB_FETCH_TIMEOUT, validate_url_target(&target, allow_private)) => {
-                match r {
-                    Ok(Ok(p)) => p,
-                    Ok(Err(msg)) => return Err(FirecrawlScrapeError::Blocked(msg)),
-                    Err(_) => return Err(FirecrawlScrapeError::Blocked(format!("DNS resolution timed out for {safe_display}"))),
+        validate_url_target(&target, allow_private).map_err(FirecrawlScrapeError::Blocked)?;
+
+        let probe_client = http_client(allow_private);
+        let head_resp = tokio::select! {
+            r = probe_client.head(target.clone()).send() => r,
+            _ = wait_cancelled(&mut cancel) => return Err(FirecrawlScrapeError::Cancelled),
+        };
+        let probe_resp = match head_resp {
+            Ok(resp)
+                if matches!(
+                    resp.status(),
+                    reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED
+                ) =>
+            {
+                tokio::select! {
+                    r = probe_client.get(target.clone()).send() => r,
+                    _ = wait_cancelled(&mut cancel) => return Err(FirecrawlScrapeError::Cancelled),
                 }
             }
-            _ = wait_cancelled(&mut cancel) => return Err(FirecrawlScrapeError::Cancelled),
-        };
-        let mut probe_builder = reqwest::Client::builder()
-            .timeout(WEB_FETCH_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")));
-        if let Some((ref host, ref addrs)) = pinned {
-            probe_builder = probe_builder.resolve_to_addrs(host, addrs);
-        }
-        let Ok(probe_client) = probe_builder.build() else {
-            return Err(FirecrawlScrapeError::Unavailable);
-        };
-        let probe_resp = tokio::select! {
-            r = probe_client.get(target.clone()).send() => r,
-            _ = wait_cancelled(&mut cancel) => return Err(FirecrawlScrapeError::Cancelled),
+            other => other,
         };
         match probe_resp {
             Ok(resp) if resp.status().is_redirection() => {
@@ -415,7 +525,10 @@ async fn fetch_via_firecrawl(
                 // the Firecrawl service itself.
                 break;
             }
-            Err(_) => {
+            Err(e) => {
+                if let Some(reason) = extract_ssrf_block_reason(&e) {
+                    return Err(FirecrawlScrapeError::Blocked(reason));
+                }
                 // Never fail open on probe errors (e.g. a server dropping Entropy's UA probe and
                 // redirecting Firecrawl to an internal/metadata address): fall back to the
                 // strictly DNS-pinned direct fetcher.
@@ -429,13 +542,7 @@ async fn fetch_via_firecrawl(
     if !matches!(endpoint.scheme(), "http" | "https") {
         return Err(FirecrawlScrapeError::Unavailable);
     }
-    let client = reqwest::Client::builder()
-        .timeout(WEB_FETCH_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .user_agent(concat!("entropy/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| FirecrawlScrapeError::Unavailable)?;
+    let client = direct_http_client();
 
     let mut req = client
         .post(endpoint)
@@ -534,10 +641,7 @@ pub(super) fn redact_url_userinfo(url: &reqwest::Url) -> String {
     clean.to_string()
 }
 
-pub(super) async fn validate_url_target(
-    url: &reqwest::Url,
-    allow_private: bool,
-) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, String> {
+pub(super) fn validate_url_target(url: &reqwest::Url, allow_private: bool) -> Result<(), String> {
     match url.scheme() {
         "http" | "https" => {}
         other => {
@@ -558,31 +662,13 @@ pub(super) async fn validate_url_target(
         {
             return Err(format!("refused private/local host `{host}`"));
         }
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-            if is_blocked_ip(ip) {
-                return Err(format!("refused private/loopback IP `{ip}`"));
-            }
-            return Ok(None);
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
+            && is_blocked_ip(ip)
+        {
+            return Err(format!("refused private/loopback IP `{ip}`"));
         }
-        let port = url.port_or_known_default().unwrap_or(80);
-        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|e| format!("DNS resolution failed for `{host}`: {e}"))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("DNS resolution returned no addresses for `{host}`"));
-        }
-        for addr in &addrs {
-            if is_blocked_ip(addr.ip()) {
-                return Err(format!(
-                    "refused host `{host}` resolving to private/loopback IP `{}`",
-                    addr.ip()
-                ));
-            }
-        }
-        return Ok(Some((host.to_string(), addrs)));
     }
-    Ok(None)
+    Ok(())
 }
 
 /// Returns true for loopback, private RFC1918, link-local (including cloud metadata 169.254.169.254),
@@ -721,6 +807,23 @@ pub fn html_to_markdown(html: &str) -> String {
             continue;
         }
         if bytes[i] == b'<' {
+            let is_tag_start = i + 1 < len
+                && (matches!(bytes[i + 1], b'/' | b'!' | b'?')
+                    || bytes[i + 1].is_ascii_alphabetic());
+            if !is_tag_start {
+                if in_title {
+                    title_text.push('<');
+                } else {
+                    let target = if active_link_href.is_some() {
+                        &mut active_link_text
+                    } else {
+                        &mut out
+                    };
+                    target.push('<');
+                }
+                i += 1;
+                continue;
+            }
             // HTML comment `<!-- ... -->`
             if html[i..].starts_with("<!--") {
                 if let Some(end) = html[i + 4..].find("-->") {
@@ -1048,7 +1151,7 @@ pub(super) fn extract_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
     }
 }
 
-fn decode_html_entities(input: &str) -> String {
+pub(super) fn decode_html_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
     }
@@ -1279,5 +1382,52 @@ mod tests {
         let out = decode_html_entities(&input);
         assert!(out.ends_with("&<AB"));
         assert_eq!(out.len(), 100_000 + 4);
+    }
+
+    #[test]
+    fn html_to_markdown_preserves_prose_with_unescaped_less_than() {
+        let html = "<html><body><p>Check x < y and trailing <</p><p>Also a < b > c stays intact.</p><pre>if (x < y && y > z) {}</pre><p><a href=\"https://example.com\">x < y</a> After.</p></body></html>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("Check x < y and trailing <"), "truncated on x < y: {md:?}");
+        assert!(
+            md.contains("Also a < b > c stays intact."),
+            "swallowed a < b > c: {md:?}"
+        );
+        assert!(
+            md.contains("if (x < y && y > z) {}"),
+            "truncated pre block: {md:?}"
+        );
+        assert!(
+            md.contains("[x < y](https://example.com)"),
+            "truncated link text: {md:?}"
+        );
+        assert!(md.contains("After."), "lost trailing paragraph: {md:?}");
+    }
+
+    #[test]
+    fn ssrf_safe_http_client_is_cached_and_validate_url_target_blocks_private_targets() {
+        assert!(std::ptr::eq(ssrf_safe_http_client(), ssrf_safe_http_client()));
+        assert!(std::ptr::eq(direct_http_client(), direct_http_client()));
+
+        for blocked in [
+            "http://127.0.0.1/admin",
+            "http://[::1]/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://localhost:8080/",
+            "http://service.internal/api",
+            "file:///etc/passwd",
+        ] {
+            let url = reqwest::Url::parse(blocked).unwrap();
+            assert!(
+                validate_url_target(&url, false).is_err(),
+                "expected `{blocked}` to be refused"
+            );
+        }
+
+        let public_url = reqwest::Url::parse("https://example.com/docs").unwrap();
+        assert!(validate_url_target(&public_url, false).is_ok());
+
+        let local_url = reqwest::Url::parse("http://127.0.0.1:8080/health").unwrap();
+        assert!(validate_url_target(&local_url, true).is_ok());
     }
 }

@@ -1,12 +1,15 @@
 //! Terminal keyboard input handling, modal overlay navigation, and slash-command action dispatch.
 
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use entropy::{compact_chat_with_focus, git};
 use tokio::sync::mpsc;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::connect::{ConnectionSpec, resolve_connection_spec};
 use crate::state::{
@@ -231,7 +234,7 @@ pub(crate) fn handle_key_event(
                 }
                 KeyCode::Backspace => {
                     if let Some(buf) = state.approval_feedback.as_mut() {
-                        buf.pop();
+                        pop_grapheme(buf);
                     }
                 }
                 KeyCode::Char('u') if is_ctrl_shortcut(key.modifiers) => {
@@ -311,7 +314,7 @@ pub(crate) fn handle_key_event(
             KeyCode::PageDown => state.scroll_down(10),
             KeyCode::Backspace => {
                 if let Some(search) = state.transcript_search.as_mut() {
-                    search.query.pop();
+                    pop_grapheme(&mut search.query);
                     search.current = 0;
                     search.pending_jump.set(true);
                     if !search.query.trim().is_empty() {
@@ -698,6 +701,7 @@ pub(crate) fn handle_key_event(
                     if current_trimmed != chosen_trimmed {
                         state.composer.text = chosen_trimmed.to_string();
                         state.composer.cursor = state.composer.text.len();
+                        state.composer.bump_text_gen();
                     }
                 }
             }
@@ -855,6 +859,9 @@ fn handle_overlay_key(
                 *selected = 0;
                 *searching = false;
                 state.search_seq = state.search_seq.wrapping_add(1);
+                state
+                    .search_cancel_gen
+                    .store(state.search_seq, Ordering::Release);
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
             }
@@ -872,6 +879,15 @@ fn handle_overlay_key(
             }
             Overlay::Themes { original_theme, .. } => {
                 let _ = crate::ui::set_theme_by_name(original_theme);
+                state.overlay_scroll = 0;
+                state.screen_selection = None;
+                return LoopEffect::None;
+            }
+            Overlay::Search { .. } => {
+                state.search_seq = state.search_seq.wrapping_add(1);
+                state
+                    .search_cancel_gen
+                    .store(state.search_seq, Ordering::Release);
                 state.overlay_scroll = 0;
                 state.screen_selection = None;
                 return LoopEffect::None;
@@ -1552,7 +1568,7 @@ fn handle_overlay_key(
                         }
                     }
                     KeyCode::Backspace => {
-                        filter.pop();
+                        pop_grapheme(filter);
                         *selected = 0;
                     }
                     KeyCode::Enter => {
@@ -1594,6 +1610,9 @@ fn handle_overlay_key(
                         *selected = 0;
                         *searching = false;
                         state.search_seq = state.search_seq.wrapping_add(1);
+                        state
+                            .search_cancel_gen
+                            .store(state.search_seq, Ordering::Release);
                     }
                     _ => {}
                 }
@@ -1608,15 +1627,18 @@ fn handle_overlay_key(
                         }
                     }
                     KeyCode::Backspace => {
-                        query.pop();
+                        pop_grapheme(query);
                         *selected = 0;
                         if query.trim().is_empty() {
                             hits.clear();
                             *searching = false;
                             state.search_seq = state.search_seq.wrapping_add(1);
+                            state
+                                .search_cancel_gen
+                                .store(state.search_seq, Ordering::Release);
                         } else {
                             *searching = true;
-                            spawn_session_search(state, query.clone(), tx);
+                            spawn_session_search(state, query.clone(), tx, true);
                         }
                     }
                     KeyCode::Enter => {
@@ -1630,20 +1652,15 @@ fn handle_overlay_key(
                         query.push(ch);
                         *selected = 0;
                         *searching = true;
-                        spawn_session_search(state, query.clone(), tx);
+                        spawn_session_search(state, query.clone(), tx, true);
                     }
                     _ => {}
                 }
             }
         }
         Overlay::HistorySearch { query, selected } => {
-            let matches: Vec<String> = state
-                .composer
-                .filtered_history(query)
-                .into_iter()
-                .map(str::to_string)
-                .collect();
-            let len = matches.len();
+            let match_indices = state.cached_history_search_indices(query);
+            let len = match_indices.len();
             if is_ctrl_shortcut(key.modifiers) {
                 match key.code {
                     KeyCode::Char('r') | KeyCode::Char('n') if len > 0 => {
@@ -1671,13 +1688,14 @@ fn handle_overlay_key(
                         *selected = (*selected + 1).min(len - 1);
                     }
                     KeyCode::Backspace => {
-                        query.pop();
+                        pop_grapheme(query);
                         *selected = 0;
                     }
                     KeyCode::Enter => {
-                        if let Some(chosen) = matches.get((*selected).min(len.saturating_sub(1))) {
+                        if let Some(&hist_idx) = match_indices.get((*selected).min(len.saturating_sub(1))) {
+                            let chosen = state.composer.history[hist_idx].clone();
                             state.composer.clear();
-                            state.composer.insert_str(chosen);
+                            state.composer.insert_str(&chosen);
                             state.on_composer_edited();
                         }
                         return LoopEffect::None;
@@ -1737,7 +1755,7 @@ fn handle_overlay_key(
                         }
                     }
                     KeyCode::Backspace => {
-                        filter.pop();
+                        pop_grapheme(filter);
                         *selected = 0;
                     }
                     KeyCode::Enter => {
@@ -1832,7 +1850,7 @@ fn handle_overlay_key(
                         }
                     }
                     KeyCode::Backspace => {
-                        filter.pop();
+                        pop_grapheme(filter);
                         *selected = 0;
                     }
                     KeyCode::Enter => {
@@ -2012,7 +2030,7 @@ fn handle_overlay_key(
                         *selected = (*selected + 6).min(filtered_len - 1);
                     }
                     KeyCode::Backspace => {
-                        filter.pop();
+                        pop_grapheme(filter);
                         *selected = 0;
                     }
                     KeyCode::Enter => {
@@ -2194,6 +2212,56 @@ fn screen_to_transcript_point(state: &AppState, col: u16, row: u16) -> Option<Se
     })
 }
 
+/// Updates an active transcript drag selection (char, word, or line granularity) so backward
+/// drags always preserve the originally double/triple-clicked anchor unit.
+fn update_drag_selection(
+    state: &AppState,
+    sel: TranscriptSelection,
+    pt: SelectionPoint,
+) -> TranscriptSelection {
+    let mut next = sel;
+    match sel.mode {
+        SelectionMode::Char => {
+            next.head = pt;
+        }
+        SelectionMode::Word(anchor_start, anchor_end) => {
+            if let Some((ws, we)) = crate::ui::select_transcript_word(state, pt) {
+                if pt < anchor_start {
+                    next.anchor = anchor_end;
+                    next.head = ws;
+                } else {
+                    next.anchor = anchor_start;
+                    next.head = we.max(anchor_end);
+                }
+            } else if pt < anchor_start {
+                next.anchor = anchor_end;
+                next.head = pt;
+            } else {
+                next.anchor = anchor_start;
+                next.head = pt.max(anchor_end);
+            }
+        }
+        SelectionMode::Line(anchor_start, anchor_end) => {
+            if let Some((ls, le)) = crate::ui::select_transcript_line(state, pt.line) {
+                if pt.line < anchor_start.line {
+                    next.anchor = anchor_end;
+                    next.head = ls;
+                } else {
+                    next.anchor = anchor_start;
+                    next.head = le.max(anchor_end);
+                }
+            } else if pt.line < anchor_start.line {
+                next.anchor = anchor_end;
+                next.head = pt;
+            } else {
+                next.anchor = anchor_start;
+                next.head = pt.max(anchor_end);
+            }
+        }
+    }
+    next
+}
+
 /// Handles all terminal mouse events: scroll wheel, left-button drag selection in the transcript
 /// (with double-click word, triple-click logical line, and edge auto-scroll), and screen-buffer
 /// drag selection while a modal overlay is open.
@@ -2204,12 +2272,11 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 handle_overlay_mouse_scroll(state, true);
             } else {
                 state.scroll_up(3);
-                if let Some(mut sel) = state.transcript_selection
+                if let Some(sel) = state.transcript_selection
                     && sel.dragging
                     && let Some(pt) = screen_to_transcript_point(state, mouse.column, mouse.row)
                 {
-                    sel.head = pt;
-                    state.transcript_selection = Some(sel);
+                    state.transcript_selection = Some(update_drag_selection(state, sel, pt));
                 }
             }
             MouseEffect::Redraw
@@ -2219,12 +2286,11 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 handle_overlay_mouse_scroll(state, false);
             } else {
                 state.scroll_down(3);
-                if let Some(mut sel) = state.transcript_selection
+                if let Some(sel) = state.transcript_selection
                     && sel.dragging
                     && let Some(pt) = screen_to_transcript_point(state, mouse.column, mouse.row)
                 {
-                    sel.head = pt;
-                    state.transcript_selection = Some(sel);
+                    state.transcript_selection = Some(update_drag_selection(state, sel, pt));
                 }
             }
             MouseEffect::Redraw
@@ -2263,7 +2329,7 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                             anchor: start,
                             head: end,
                             dragging: true,
-                            mode: SelectionMode::Word,
+                            mode: SelectionMode::Word(start, end),
                         });
                     } else {
                         state.transcript_selection = Some(TranscriptSelection {
@@ -2280,7 +2346,7 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                             anchor: start,
                             head: end,
                             dragging: true,
-                            mode: SelectionMode::Line,
+                            mode: SelectionMode::Line(start, end),
                         });
                     } else {
                         state.transcript_selection = Some(TranscriptSelection {
@@ -2327,27 +2393,7 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                 }
             }
             if let Some(pt) = screen_to_transcript_point(state, mouse.column, mouse.row) {
-                let mut next = sel;
-                match sel.mode {
-                    SelectionMode::Char => {
-                        next.head = pt;
-                    }
-                    SelectionMode::Word => {
-                        if let Some((ws, we)) = crate::ui::select_transcript_word(state, pt) {
-                            next.head = if pt < sel.anchor { ws } else { we };
-                        } else {
-                            next.head = pt;
-                        }
-                    }
-                    SelectionMode::Line => {
-                        if let Some((ls, le)) = crate::ui::select_transcript_line(state, pt.line) {
-                            next.head = if pt.line < sel.anchor.line { ls } else { le };
-                        } else {
-                            next.head = pt;
-                        }
-                    }
-                }
-                state.transcript_selection = Some(next);
+                state.transcript_selection = Some(update_drag_selection(state, sel, pt));
                 return MouseEffect::Redraw;
             }
             MouseEffect::None
@@ -2390,12 +2436,28 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
     }
 }
 
-fn pop_filter_word(filter: &mut String) {
-    while filter.chars().last().is_some_and(char::is_whitespace) {
-        filter.pop();
+/// Pops the last extended Unicode grapheme cluster from `s` so multi-codepoint emoji / ZWJ /
+/// combining sequences delete atomically in search, filter, and feedback inputs.
+pub(crate) fn pop_grapheme(s: &mut String) {
+    if let Some((idx, _)) = s.grapheme_indices(true).next_back() {
+        s.truncate(idx);
     }
-    while filter.chars().last().is_some_and(|c| !c.is_whitespace()) {
-        filter.pop();
+}
+
+fn pop_filter_word(filter: &mut String) {
+    while filter
+        .graphemes(true)
+        .next_back()
+        .is_some_and(|g| g.chars().all(char::is_whitespace))
+    {
+        pop_grapheme(filter);
+    }
+    while filter
+        .graphemes(true)
+        .next_back()
+        .is_some_and(|g| !g.chars().all(char::is_whitespace))
+    {
+        pop_grapheme(filter);
     }
 }
 
@@ -2431,7 +2493,7 @@ pub(crate) fn handle_overlay_paste(
             query.push_str(&single);
             *selected = 0;
             *searching = true;
-            spawn_session_search(state, query.clone(), tx);
+            spawn_session_search(state, query.clone(), tx, false);
             true
         }
         Overlay::HistorySearch { query, selected } => {
@@ -2943,27 +3005,55 @@ pub(crate) fn dispatch_action(
             }
         }
         CommandAction::SearchSessions { query } => {
-            spawn_session_search(state, query, tx);
+            spawn_session_search(state, query, tx, false);
         }
     }
     LoopEffect::None
 }
 
-/// Offloads full-text chat search onto Tokio's blocking thread pool so typing in `Overlay::Search`
-/// never stalls the TUI event loop.
+/// Offloads full-text chat search onto Tokio's blocking thread pool with debouncing (~120ms for
+/// interactive typing) and generation-based cancellation so superseded keystrokes never saturate
+/// Tokio's blocking pool or deliver stale results.
 fn spawn_session_search(
     state: &mut AppState,
     query: String,
     tx: &mpsc::UnboundedSender<TuiEvent>,
+    debounce: bool,
 ) {
     state.search_seq = state.search_seq.wrapping_add(1);
     let seq = state.search_seq;
+    let cancel_gen = state.search_cancel_gen.clone();
+    cancel_gen.store(seq, Ordering::Release);
     let store = state.store.clone();
     let project_id = state.project_id.clone();
     let tx = tx.clone();
-    tokio::task::spawn_blocking(move || {
-        let hits = store.search(&project_id, &query, 30);
-        let _ = tx.send(TuiEvent::SearchResults { seq, query, hits });
-    });
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if debounce {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if cancel_gen.load(Ordering::Acquire) != seq {
+                    return;
+                }
+            }
+            let cancel_for_blocking = cancel_gen.clone();
+            let q_for_blocking = query.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                if cancel_for_blocking.load(Ordering::Acquire) != seq {
+                    return None;
+                }
+                let hits = store.search(&project_id, &q_for_blocking, 30);
+                if cancel_for_blocking.load(Ordering::Acquire) != seq {
+                    return None;
+                }
+                Some(hits)
+            })
+            .await;
+            if let Ok(Some(hits)) = res
+                && cancel_gen.load(Ordering::Acquire) == seq
+            {
+                let _ = tx.send(TuiEvent::SearchResults { seq, query, hits });
+            }
+        });
+    }
 }
 

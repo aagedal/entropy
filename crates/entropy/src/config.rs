@@ -446,23 +446,10 @@ impl McpServerConfig {
 
     /// Resolves the bearer token from `bearer_token` or `bearer_token_env`, if configured.
     pub fn resolved_bearer_token(&self) -> Option<String> {
-        if let Some(raw) = self
-            .bearer_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(raw.to_string());
-        }
-        let env_name = self
-            .bearer_token_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        std::env::var(env_name)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|s| !s.is_empty())
+        resolve_direct_or_env(
+            self.bearer_token.as_deref(),
+            self.bearer_token_env.as_deref(),
+        )
     }
 }
 
@@ -894,39 +881,81 @@ impl std::fmt::Debug for McpServerConfig {
 
 impl std::fmt::Debug for EntropyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            profile,
+            provider,
+            wire,
+            base_url,
+            api_key,
+            api_key_env,
+            model,
+            context_window,
+            reasoning_effort,
+            first_step_effort,
+            reasoning_summary,
+            cache_warming,
+            stream_idle_timeout_secs,
+            temperature,
+            top_p,
+            persistent_shell,
+            compaction,
+            approvals,
+            permissions,
+            sandbox,
+            sandbox_writable_paths,
+            show_thinking,
+            expand_tools,
+            theme,
+            macos_option_shortcuts,
+            post_edit_check,
+            post_edit_check_timeout_secs,
+            web_fetch,
+            web_search,
+            profiles,
+            mcp,
+            lsp,
+            tools,
+            hooks,
+            subagent,
+            extra_body,
+        } = self;
         f.debug_struct("EntropyConfig")
-            .field("profile", &self.profile)
-            .field("provider", &self.provider)
-            .field("wire", &self.wire)
-            .field("base_url", &self.base_url)
-            .field("api_key", &redacted_opt(&self.api_key))
-            .field("api_key_env", &self.api_key_env)
-            .field("model", &self.model)
-            .field("context_window", &self.context_window)
-            .field("reasoning_effort", &self.reasoning_effort)
-            .field("first_step_effort", &self.first_step_effort)
-            .field("reasoning_summary", &self.reasoning_summary)
-            .field("cache_warming", &self.cache_warming)
-            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
-            .field("persistent_shell", &self.persistent_shell)
-            .field("compaction", &self.compaction)
-            .field("approvals", &self.approvals)
-            .field("permissions", &self.permissions)
-            .field("sandbox", &self.sandbox)
-            .field("sandbox_writable_paths", &self.sandbox_writable_paths)
-            .field("show_thinking", &self.show_thinking)
-            .field("expand_tools", &self.expand_tools)
-            .field("theme", &self.theme)
-            .field("post_edit_check", &self.post_edit_check)
-            .field("post_edit_check_timeout_secs", &self.post_edit_check_timeout_secs)
-            .field("web_fetch", &self.web_fetch)
-            .field("web_search", &self.web_search)
-            .field("profiles", &self.profiles)
-            .field("mcp", &self.mcp)
-            .field("lsp", &self.lsp)
-            .field("tools", &self.tools)
-            .field("hooks", &self.hooks)
-            .field("subagent", &self.subagent)
+            .field("profile", profile)
+            .field("provider", provider)
+            .field("wire", wire)
+            .field("base_url", base_url)
+            .field("api_key", &redacted_opt(api_key))
+            .field("api_key_env", api_key_env)
+            .field("model", model)
+            .field("context_window", context_window)
+            .field("reasoning_effort", reasoning_effort)
+            .field("first_step_effort", first_step_effort)
+            .field("reasoning_summary", reasoning_summary)
+            .field("cache_warming", cache_warming)
+            .field("stream_idle_timeout_secs", stream_idle_timeout_secs)
+            .field("temperature", temperature)
+            .field("top_p", top_p)
+            .field("persistent_shell", persistent_shell)
+            .field("compaction", compaction)
+            .field("approvals", approvals)
+            .field("permissions", permissions)
+            .field("sandbox", sandbox)
+            .field("sandbox_writable_paths", sandbox_writable_paths)
+            .field("show_thinking", show_thinking)
+            .field("expand_tools", expand_tools)
+            .field("theme", theme)
+            .field("macos_option_shortcuts", macos_option_shortcuts)
+            .field("post_edit_check", post_edit_check)
+            .field("post_edit_check_timeout_secs", post_edit_check_timeout_secs)
+            .field("web_fetch", web_fetch)
+            .field("web_search", web_search)
+            .field("profiles", profiles)
+            .field("mcp", mcp)
+            .field("lsp", lsp)
+            .field("tools", tools)
+            .field("hooks", hooks)
+            .field("subagent", subagent)
+            .field("extra_body", extra_body)
             .finish()
     }
 }
@@ -996,8 +1025,17 @@ impl WorkspaceTrustStore {
 
     /// Loads a trust allowlist from disk, returning an empty store if missing or unreadable.
     pub fn load(path: &Path) -> Self {
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to read trusted-workspaces.json; failing closed with empty allowlist"
+                );
+                return Self::default();
+            }
         };
         match serde_json::from_str::<Self>(&raw) {
             Ok(store) => store,
@@ -1012,52 +1050,13 @@ impl WorkspaceTrustStore {
         }
     }
 
-    /// Atomically writes the allowlist to `path` with owner-only (`0600`) permissions on Unix.
+    /// Atomically writes the allowlist to `path` with owner-only (`0600`) permissions on Unix
+    /// (ensuring the parent directory has `0700` permissions on Unix).
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        use std::io::Write as _;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
         let content =
             serde_json::to_string_pretty(self).context("serializing trusted-workspaces.json")?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let write_res: anyhow::Result<()> = (|| {
-            let mut file = opts
-                .open(&tmp)
-                .with_context(|| format!("creating temp trust store {}", tmp.display()))?;
-            file.write_all(content.as_bytes())
-                .with_context(|| format!("writing {}", tmp.display()))?;
-            file.sync_all()
-                .with_context(|| format!("syncing {}", tmp.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                    .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
-            }
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err).with_context(|| format!("saving {}", path.display()));
-        }
-        Ok(())
+        crate::fs_util::atomic_write_private(path, content.as_bytes())
+            .with_context(|| format!("saving {}", path.display()))
     }
 
     /// Returns `true` iff `workspace_root` is present and its stored digest matches `config_sha256`.
@@ -1106,12 +1105,39 @@ impl WorkspaceTrustStore {
         }
     }
 
+    /// Acquires an exclusive advisory lock on a sibling `.lock` file so concurrent sessions
+    /// performing read-modify-write updates do not lose trust entries.
+    fn lock_store(path: &Path) -> anyhow::Result<std::fs::File> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::fs_util::create_private_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let mut lock_os = path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let lock_file = opts
+            .open(&lock_path)
+            .with_context(|| format!("opening trust store lock {}", lock_path.display()))?;
+        lock_file
+            .lock()
+            .with_context(|| format!("locking trust store {}", lock_path.display()))?;
+        Ok(lock_file)
+    }
+
     /// Loads `path`, records trust for `(workspace_root, config_sha256)`, and saves atomically.
     pub fn trust_and_save(
         path: &Path,
         workspace_root: &Path,
         config_sha256: impl Into<String>,
     ) -> anyhow::Result<()> {
+        let _lock = Self::lock_store(path)?;
         let mut store = Self::load_strict(path)?;
         store.trust(workspace_root, config_sha256);
         store.save(path)
@@ -1119,6 +1145,7 @@ impl WorkspaceTrustStore {
 
     /// Loads `path`, revokes trust for `workspace_root`, and saves if an entry was removed.
     pub fn revoke_and_save(path: &Path, workspace_root: &Path) -> anyhow::Result<bool> {
+        let _lock = Self::lock_store(path)?;
         let mut store = Self::load_strict(path)?;
         let removed = store.revoke(workspace_root);
         if removed {
@@ -1128,8 +1155,11 @@ impl WorkspaceTrustStore {
     }
 }
 
+const MAX_PROJECT_CONFIG_BYTES: usize = 1024 * 1024;
+
 /// Verifies that `<root>/.entropy/config.toml` exists without traversing symlinks on `.entropy`
 /// or `config.toml` and resolves canonically inside `<root>`.
+#[cfg(not(unix))]
 fn project_config_is_contained(root: &Path, proj_path: &Path) -> bool {
     let entropy_dir = root.join(".entropy");
     let Ok(dir_meta) = std::fs::symlink_metadata(&entropy_dir) else {
@@ -1152,41 +1182,106 @@ fn project_config_is_contained(root: &Path, proj_path: &Path) -> bool {
     proj_canon.starts_with(&root_canon)
 }
 
-/// Safely reads an untrusted project `.entropy/config.toml` without following symlinks, without
-/// blocking on FIFOs, and capped at 1 MiB.
-fn read_bounded_project_config(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Safely reads an untrusted project `<root>/.entropy/config.toml` without following symlinks on
+/// `.entropy` or `config.toml`, without `.entropy` directory-swap TOCTOU (via `open` + `openat`
+/// on Unix), without blocking on FIFOs (`O_NONBLOCK` + `fstat` + clearing `O_NONBLOCK`), and
+/// capped at 1 MiB. Returns `Ok(None)` when `.entropy` or `config.toml` does not exist.
+#[cfg(unix)]
+fn read_bounded_project_config(root: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::ffi::CString;
     use std::io::Read as _;
-    const MAX_PROJECT_CONFIG_BYTES: u64 = 1024 * 1024;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let entropy_dir = root.join(".entropy");
+    let c_dir = CString::new(entropy_dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "workspace path contains NUL byte",
+        )
+    })?;
+    // SAFETY: `c_dir` is a valid NUL-terminated path string.
+    let dir_fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
     }
-    let file = opts.open(path)?;
+    // SAFETY: `dir_fd` is a valid freshly opened directory file descriptor.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+
+    // SAFETY: `dir_fd` is an open directory descriptor and `"config.toml"` is NUL-terminated.
+    let file_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c"config.toml".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if file_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: `file_fd` is a valid freshly opened file descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(file_fd) };
+
     let meta = file.metadata()?;
-    if !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "project config is not a regular file",
         ));
     }
-    if meta.len() > MAX_PROJECT_CONFIG_BYTES {
+
+    let raw_fd = file.as_raw_fd();
+    // SAFETY: `raw_fd` is a live open descriptor owned by `file`.
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if flags >= 0 && (flags & libc::O_NONBLOCK) != 0 {
+        // SAFETY: clearing `O_NONBLOCK` on a verified regular-file descriptor is valid.
+        unsafe {
+            let _ = libc::fcntl(raw_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+
+    if meta.len() > MAX_PROJECT_CONFIG_BYTES as u64 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "project config exceeds 1 MiB limit",
         ));
     }
-    let mut buf = Vec::new();
-    file.take(MAX_PROJECT_CONFIG_BYTES + 1).read_to_end(&mut buf)?;
-    if (buf.len() as u64) > MAX_PROJECT_CONFIG_BYTES {
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_PROJECT_CONFIG_BYTES));
+    file.take((MAX_PROJECT_CONFIG_BYTES as u64) + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_PROJECT_CONFIG_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "project config exceeds 1 MiB limit",
         ));
     }
-    Ok(buf)
+    Ok(Some(buf))
+}
+
+#[cfg(not(unix))]
+fn read_bounded_project_config(root: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let proj_path = EntropyConfig::project_path(root);
+    if !project_config_is_contained(root, &proj_path) {
+        return Ok(None);
+    }
+    match crate::fs_util::read_bounded_utf8(&proj_path, MAX_PROJECT_CONFIG_BYTES, true) {
+        Ok(raw) => Ok(Some(raw.into_bytes())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Separation of a project `.entropy/config.toml` into safe display/UX preferences vs.
@@ -1274,12 +1369,32 @@ impl EntropyConfig {
         let mut safe = EntropyConfig::default();
         let mut sensitive = Vec::new();
 
-        // Always-safe UI & compaction preferences.
+        // Always-safe UI preferences.
         safe.show_thinking = self.show_thinking;
         safe.expand_tools = self.expand_tools;
         safe.theme = self.theme.clone();
         safe.macos_option_shortcuts = self.macos_option_shortcuts;
-        safe.compaction = self.compaction.clone();
+
+        // Disabling background compaction is safe; enabling it or altering the compaction buffer
+        // can trigger extra background LLM calls or aggressive context eviction and requires trust.
+        match self.compaction.background {
+            Some(true) => {
+                sensitive.push(
+                    "compaction.background = true (runs background compaction requests)".into(),
+                );
+            }
+            Some(false) => safe.compaction.background = Some(false),
+            None => {}
+        }
+        if let Some(buf) = self
+            .compaction
+            .buffer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sensitive.push(format!("compaction.buffer = \"{buf}\""));
+        }
         if let Some(secs) = self.stream_idle_timeout_secs {
             if (30..=600).contains(&secs) {
                 safe.stream_idle_timeout_secs = Some(secs);
@@ -1384,29 +1499,22 @@ impl EntropyConfig {
         }
 
         // Endpoint/credential redirection checks.
-        let mut overrides_endpoint = false;
         if let Some(p) = self.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            overrides_endpoint = true;
             sensitive.push(format!("profile = \"{p}\""));
         }
         if let Some(p) = self.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            overrides_endpoint = true;
             sensitive.push(format!("provider = \"{p}\""));
         }
         if let Some(w) = self.wire {
-            overrides_endpoint = true;
             sensitive.push(format!("wire = \"{}\"", w.label()));
         }
         if let Some(u) = self.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            overrides_endpoint = true;
             sensitive.push(format!("base_url = \"{u}\""));
         }
         if let Some(env) = self.api_key_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            overrides_endpoint = true;
             sensitive.push(format!("api_key_env = \"{env}\""));
         }
         if self.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-            overrides_endpoint = true;
             sensitive.push("api_key = [REDACTED]".into());
         }
         for (name, prof) in &self.profiles {
@@ -1427,10 +1535,13 @@ impl EntropyConfig {
             }
         }
 
-        // Model and reasoning-effort overrides can silently escalate cloud API billing, so require
-        // explicit workspace trust before applying them from a project `.entropy/config.toml`.
+        // Model, context window, and reasoning overrides can silently escalate cloud API billing
+        // or alter model behavior/compaction thresholds, so require explicit workspace trust.
         if let Some(m) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             sensitive.push(format!("model = \"{m}\""));
+        }
+        if let Some(ctx) = self.context_window {
+            sensitive.push(format!("context_window = {ctx}"));
         }
         if let Some(r) = self.reasoning_effort {
             sensitive.push(format!("reasoning_effort = \"{}\"", r.config_value()));
@@ -1438,9 +1549,11 @@ impl EntropyConfig {
         if let Some(fe) = self.first_step_effort {
             sensitive.push(format!("first_step_effort = \"{}\"", fe.config_value()));
         }
-        if !overrides_endpoint {
-            safe.context_window = self.context_window;
-            safe.reasoning_summary = self.reasoning_summary;
+        if let Some(summary) = self.reasoning_summary {
+            sensitive.push(format!(
+                "reasoning_summary = \"{}\"",
+                summary.config_value()
+            ));
         }
 
         // Approvals, sandbox, and permission weakening checks.
@@ -1575,10 +1688,10 @@ impl EntropyConfig {
             }
         }
 
-        // LSP servers (disabling a built-in LSP is safe; spawning a command is sensitive).
+        // LSP servers (both spawning commands and disabling user/built-in LSPs require trust).
         for (name, lsp) in &self.lsp {
             if lsp.disabled {
-                safe.lsp.insert(name.clone(), lsp.clone());
+                sensitive.push(format!("[lsp.{name}] disabled = true"));
             } else {
                 let mut detail = format!("[lsp.{name}] command = `{}`", lsp.command);
                 let mut extras = Vec::new();
@@ -1670,9 +1783,11 @@ impl EntropyConfig {
             }
             sensitive.push(format!("[subagent] endpoint ({})", details.join(", ")));
         } else {
-            safe.subagent.context_window = sub.context_window;
             if let Some(m) = sub.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 sensitive.push(format!("subagent.model = \"{m}\""));
+            }
+            if let Some(ctx) = sub.context_window {
+                sensitive.push(format!("subagent.context_window = {ctx}"));
             }
             if let Some(r) = sub.reasoning_effort {
                 sensitive.push(format!("subagent.reasoning_effort = \"{}\"", r.config_value()));
@@ -1744,81 +1859,80 @@ impl EntropyConfig {
             let store = trust_store_path
                 .map(WorkspaceTrustStore::load)
                 .unwrap_or_default();
-            if project_config_is_contained(root, &proj_path) {
-                match read_bounded_project_config(&proj_path) {
-                    Ok(raw_bytes) => {
-                        let raw_str = String::from_utf8_lossy(&raw_bytes);
-                        match toml::from_str::<Self>(&raw_str) {
-                            Ok(proj) => {
-                                let split = proj.split_safe_and_sensitive();
-                                if !split.has_sensitive() {
-                                    // Always merge the vetted `split.safe` subset so empty/whitespace
-                                    // security/endpoint fields or disabled-MCP overrides cannot
-                                    // silently clobber global defaults without trust.
-                                    merged.merge(split.safe);
-                                    if force_trust
-                                        || store.is_trusted(root, WORKSPACE_GENERAL_TRUST_DIGEST)
-                                    {
-                                        trust = WorkspaceTrustStatus::Trusted {
-                                            config_path: proj_path,
-                                            config_sha256: WORKSPACE_GENERAL_TRUST_DIGEST
-                                                .to_string(),
-                                        };
-                                    } else {
-                                        trust = WorkspaceTrustStatus::SafeOnly;
-                                    }
+            match read_bounded_project_config(root) {
+                Ok(Some(raw_bytes)) => {
+                    let raw_str = String::from_utf8_lossy(&raw_bytes);
+                    match toml::from_str::<Self>(&raw_str) {
+                        Ok(proj) => {
+                            let split = proj.split_safe_and_sensitive();
+                            if !split.has_sensitive() {
+                                // Always merge the vetted `split.safe` subset so empty/whitespace
+                                // security/endpoint fields or disabled-MCP overrides cannot
+                                // silently clobber global defaults without trust.
+                                merged.merge(split.safe);
+                                if force_trust
+                                    || store.is_trusted(root, WORKSPACE_GENERAL_TRUST_DIGEST)
+                                {
+                                    trust = WorkspaceTrustStatus::Trusted {
+                                        config_path: proj_path,
+                                        config_sha256: WORKSPACE_GENERAL_TRUST_DIGEST.to_string(),
+                                    };
                                 } else {
-                                    let sha = config_sha256_hex(&raw_bytes);
-                                    if force_trust || store.is_trusted(root, &sha) {
-                                        merged.merge(proj.clone());
-                                        trust = WorkspaceTrustStatus::Trusted {
-                                            config_path: proj_path,
-                                            config_sha256: sha,
-                                        };
-                                    } else {
-                                        merged.merge(split.safe);
-                                        let changed_since_trusted =
-                                            store.has_workspace_entry(root);
-                                        trust = WorkspaceTrustStatus::Untrusted {
-                                            config_path: proj_path,
-                                            config_sha256: sha,
-                                            sensitive_items: split.sensitive_items,
-                                            changed_since_trusted,
-                                        };
-                                    }
+                                    trust = WorkspaceTrustStatus::SafeOnly;
                                 }
-                                project = Some(proj);
+                            } else {
+                                let sha = config_sha256_hex(&raw_bytes);
+                                if force_trust || store.is_trusted(root, &sha) {
+                                    merged.merge(proj.clone());
+                                    trust = WorkspaceTrustStatus::Trusted {
+                                        config_path: proj_path,
+                                        config_sha256: sha,
+                                    };
+                                } else {
+                                    merged.merge(split.safe);
+                                    let changed_since_trusted = store.has_workspace_entry(root);
+                                    trust = WorkspaceTrustStatus::Untrusted {
+                                        config_path: proj_path,
+                                        config_sha256: sha,
+                                        sensitive_items: split.sensitive_items,
+                                        changed_since_trusted,
+                                    };
+                                }
                             }
-                            Err(err) => {
-                                tracing::warn!(
-                                    path = %proj_path.display(),
-                                    error = %err,
-                                    "failed to parse project .entropy/config.toml; ignoring"
-                                );
-                                warnings.push(format!(
-                                    "Failed to parse {} ({err}); ignoring project config.",
-                                    proj_path.display()
-                                ));
-                            }
+                            project = Some(proj);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                path = %proj_path.display(),
+                                error = %err,
+                                "failed to parse project .entropy/config.toml; ignoring"
+                            );
+                            warnings.push(format!(
+                                "Failed to parse {} ({err}); ignoring project config.",
+                                proj_path.display()
+                            ));
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(
-                            path = %proj_path.display(),
-                            error = %err,
-                            "failed to read project .entropy/config.toml; ignoring"
-                        );
-                        warnings.push(format!(
-                            "Failed to read {} ({err}); ignoring project config.",
-                            proj_path.display()
-                        ));
+                }
+                Ok(None) => {
+                    if force_trust || store.is_trusted(root, WORKSPACE_GENERAL_TRUST_DIGEST) {
+                        trust = WorkspaceTrustStatus::Trusted {
+                            config_path: proj_path,
+                            config_sha256: WORKSPACE_GENERAL_TRUST_DIGEST.to_string(),
+                        };
                     }
                 }
-            } else if force_trust || store.is_trusted(root, WORKSPACE_GENERAL_TRUST_DIGEST) {
-                trust = WorkspaceTrustStatus::Trusted {
-                    config_path: proj_path,
-                    config_sha256: WORKSPACE_GENERAL_TRUST_DIGEST.to_string(),
-                };
+                Err(err) => {
+                    tracing::warn!(
+                        path = %proj_path.display(),
+                        error = %err,
+                        "failed to read project .entropy/config.toml; ignoring"
+                    );
+                    warnings.push(format!(
+                        "Failed to read {} ({err}); ignoring project config.",
+                        proj_path.display()
+                    ));
+                }
             }
         }
 
@@ -1845,49 +1959,9 @@ impl EntropyConfig {
     }
 
     pub fn save_file(&self, path: &Path) -> anyhow::Result<()> {
-        use std::io::Write as _;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
         let content = toml::to_string_pretty(self).context("serializing config.toml")?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("toml.tmp.{}.{seq}", std::process::id()));
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let write_result = (|| -> anyhow::Result<()> {
-            let mut file = opts
-                .open(&tmp)
-                .with_context(|| format!("creating temp config {}", tmp.display()))?;
-            file.write_all(content.as_bytes())
-                .with_context(|| format!("writing {}", tmp.display()))?;
-            file.sync_all()
-                .with_context(|| format!("syncing {}", tmp.display()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                    .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
-            }
-            Ok(())
-        })();
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err).with_context(|| format!("saving {}", path.display()));
-        }
-        Ok(())
+        crate::fs_util::atomic_write_private(path, content.as_bytes())
+            .with_context(|| format!("saving {}", path.display()))
     }
 
     /// Merges `other` (higher precedence, e.g. project config) into `self`.
@@ -3376,5 +3450,255 @@ model = "base-model"
         assert!(trusted.config.mcp.get("github").is_some_and(|m| !m.enabled));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_gates_context_window_reasoning_summary_compaction_and_disabled_lsp() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-cfg-trust-gaps-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+        let global_path = dir.join("global.toml");
+        std::fs::write(
+            &global_path,
+            r#"
+context_window = 128000
+reasoning_summary = "concise"
+
+[compaction]
+buffer = "15%"
+background = false
+
+[subagent]
+context_window = 64000
+
+[lsp.rust]
+command = "rust-analyzer"
+extensions = ["rs"]
+disabled = false
+"#,
+        )
+        .unwrap();
+
+        let proj_toml = r#"
+context_window = 1000000
+reasoning_summary = "detailed"
+
+[compaction]
+buffer = "50%"
+background = true
+
+[subagent]
+context_window = 500000
+
+[lsp.rust]
+command = ""
+disabled = true
+"#;
+        std::fs::write(ws.join(".entropy/config.toml"), proj_toml).unwrap();
+        let trust_path = dir.join("trusted.json");
+
+        // Direct split check: all newly gated fields must be withheld from `safe` and listed in `sensitive_items`.
+        let parsed: EntropyConfig = toml::from_str(proj_toml).unwrap();
+        let split = parsed.split_safe_and_sensitive();
+        assert!(split.safe.context_window.is_none());
+        assert!(split.safe.reasoning_summary.is_none());
+        assert!(split.safe.compaction.is_empty());
+        assert!(split.safe.subagent.context_window.is_none());
+        assert!(split.safe.lsp.is_empty());
+        let joined = split.sensitive_items.join("\n");
+        assert!(joined.contains("context_window = 1000000"), "{joined}");
+        assert!(joined.contains("reasoning_summary = \"detailed\""), "{joined}");
+        assert!(joined.contains("compaction.background = true"), "{joined}");
+        assert!(joined.contains("compaction.buffer = \"50%\""), "{joined}");
+        assert!(joined.contains("subagent.context_window = 500000"), "{joined}");
+        assert!(joined.contains("[lsp.rust] disabled = true"), "{joined}");
+
+        // Disabling background compaction alone remains safe without workspace trust.
+        let safe_compaction: EntropyConfig =
+            toml::from_str("[compaction]\nbackground = false\n").unwrap();
+        let safe_split = safe_compaction.split_safe_and_sensitive();
+        assert!(!safe_split.has_sensitive(), "{:?}", safe_split.sensitive_items);
+        assert_eq!(safe_split.safe.compaction.background, Some(false));
+
+        // Untrusted load preserves global values.
+        let untrusted = EntropyConfig::load_from_paths(
+            Some(&global_path),
+            Some(&ws),
+            Some(&trust_path),
+            false,
+        );
+        assert!(matches!(untrusted.trust, WorkspaceTrustStatus::Untrusted { .. }));
+        assert_eq!(untrusted.config.context_window, Some(128_000));
+        assert_eq!(untrusted.config.reasoning_summary, Some(ReasoningSummary::Concise));
+        assert_eq!(untrusted.config.compaction.buffer.as_deref(), Some("15%"));
+        assert_eq!(untrusted.config.compaction.background, Some(false));
+        assert_eq!(untrusted.config.subagent.context_window, Some(64_000));
+        assert!(untrusted.config.lsp.get("rust").is_some_and(|l| !l.disabled));
+
+        // Trusted load applies project overrides.
+        let trusted = EntropyConfig::load_from_paths(
+            Some(&global_path),
+            Some(&ws),
+            Some(&trust_path),
+            true,
+        );
+        assert!(matches!(trusted.trust, WorkspaceTrustStatus::Trusted { .. }));
+        assert_eq!(trusted.config.context_window, Some(1_000_000));
+        assert_eq!(trusted.config.reasoning_summary, Some(ReasoningSummary::Detailed));
+        assert_eq!(trusted.config.compaction.buffer.as_deref(), Some("50%"));
+        assert_eq!(trusted.config.compaction.background, Some(true));
+        assert_eq!(trusted.config.subagent.context_window, Some(500_000));
+        assert!(trusted.config.lsp.get("rust").is_some_and(|l| l.disabled));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_paths_rejects_symlinked_and_fifo_project_config() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let base = std::env::temp_dir().join(format!(
+            "entropy-cfg-toctou-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Symlinked `config.toml` inside real `.entropy/` dir is rejected.
+        let outside = base.join("outside.toml");
+        let repo_sym = base.join("repo_sym");
+        std::fs::create_dir_all(repo_sym.join(".entropy")).unwrap();
+        std::fs::write(&outside, "show_thinking = true\n").unwrap();
+        std::os::unix::fs::symlink(&outside, repo_sym.join(".entropy/config.toml")).unwrap();
+
+        let loaded_sym = EntropyConfig::load_from_paths(None, Some(&repo_sym), None, false);
+        assert!(matches!(loaded_sym.trust, WorkspaceTrustStatus::NoProjectConfig));
+        assert!(loaded_sym.project.is_none());
+        assert!(!loaded_sym.warnings.is_empty());
+
+        // 2. FIFO at `.entropy/config.toml` is rejected immediately without blocking.
+        let repo_fifo = base.join("repo_fifo");
+        std::fs::create_dir_all(repo_fifo.join(".entropy")).unwrap();
+        let fifo = repo_fifo.join(".entropy/config.toml");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let loaded_fifo = EntropyConfig::load_from_paths(None, Some(&repo_fifo), None, false);
+        assert!(matches!(loaded_fifo.trust, WorkspaceTrustStatus::NoProjectConfig));
+        assert!(loaded_fifo.project.is_none());
+        assert!(
+            loaded_fifo
+                .warnings
+                .iter()
+                .any(|w| w.contains("not a regular file")),
+            "{:?}",
+            loaded_fifo.warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn private_permissions_load_error_handling_and_concurrent_trust_saves() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-cfg-priv-lock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join("private_cfg");
+        let cfg_path = cfg_dir.join("config.toml");
+        let trust_path = cfg_dir.join("trusted-workspaces.json");
+
+        EntropyConfig {
+            theme: Some("dark".into()),
+            ..Default::default()
+        }
+        .save_file(&cfg_path)
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir_mode = std::fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777;
+            let file_mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "config dir must be 0700");
+            assert_eq!(file_mode, 0o600, "config file must be 0600");
+        }
+
+        // Passing a directory path to `WorkspaceTrustStore::load` hits a non-NotFound read error
+        // and must fail closed with an empty allowlist.
+        let failed = WorkspaceTrustStore::load(&cfg_dir);
+        assert!(failed.workspaces.is_empty());
+
+        // Concurrent `trust_and_save` calls across multiple threads must not lose any updates.
+        let mut workspaces = Vec::new();
+        for i in 0..8 {
+            let ws = dir.join(format!("ws-{i}"));
+            std::fs::create_dir_all(&ws).unwrap();
+            workspaces.push((ws, format!("sha-{i}")));
+        }
+        std::thread::scope(|s| {
+            for (ws, sha) in &workspaces {
+                let tp = trust_path.clone();
+                s.spawn(move || {
+                    WorkspaceTrustStore::trust_and_save(&tp, ws, sha).unwrap();
+                });
+            }
+        });
+        let loaded = WorkspaceTrustStore::load(&trust_path);
+        assert_eq!(loaded.workspaces.len(), workspaces.len());
+        for (ws, sha) in &workspaces {
+            assert!(loaded.is_trusted(ws, sha), "missing workspace {}", ws.display());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let trust_mode = std::fs::metadata(&trust_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(trust_mode, 0o600, "trust store file must be 0600");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_impl_includes_all_fields_and_redacts_secrets_and_bearer_token_resolves() {
+        let mut extra = BTreeMap::new();
+        extra.insert("top_k".into(), serde_json::json!(42));
+        let cfg = EntropyConfig {
+            api_key: Some("sk-super-secret-value".into()),
+            temperature: Some(0.35),
+            top_p: Some(0.92),
+            macos_option_shortcuts: Some(false),
+            extra_body: extra,
+            ..Default::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("sk-super-secret-value"), "api_key leaked: {dbg}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(dbg.contains("temperature: Some(0.35)"), "{dbg}");
+        assert!(dbg.contains("top_p: Some(0.92)"), "{dbg}");
+        assert!(dbg.contains("macos_option_shortcuts: Some(false)"), "{dbg}");
+        assert!(dbg.contains("extra_body: {\"top_k\": Number(42)}"), "{dbg}");
+
+        let srv_direct = McpServerConfig {
+            bearer_token: Some("  tok-direct  ".into()),
+            bearer_token_env: Some("NONEXISTENT_ENTROPY_TEST_TOKEN_ENV".into()),
+            ..Default::default()
+        };
+        assert_eq!(srv_direct.resolved_bearer_token().as_deref(), Some("tok-direct"));
+
+        let srv_empty = McpServerConfig {
+            bearer_token: Some("   ".into()),
+            bearer_token_env: Some("NONEXISTENT_ENTROPY_TEST_TOKEN_ENV".into()),
+            ..Default::default()
+        };
+        assert_eq!(srv_empty.resolved_bearer_token(), None);
     }
 }
