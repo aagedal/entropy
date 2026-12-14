@@ -1711,6 +1711,8 @@ pub struct AppState {
     pub compact_seq: u64,
     /// When true, the next matching `TuiEvent::Connected` will pin the resolved connection to `.entropy/config.toml`.
     pub pin_after_connect: bool,
+    /// When true, the next matching `TuiEvent::Connected` will persist the resolved provider choice to `~/.config/entropy/config.toml`.
+    pub persist_after_connect: bool,
     pub scroll_from_bottom: usize,
     /// Anchored `scroll_top` line index when `!auto_follow` so streaming never shifts the viewport.
     pub scroll_top_anchor: Cell<Option<usize>>,
@@ -1893,6 +1895,7 @@ impl AppState {
             mcp_seq: 0,
             compact_seq: 0,
             pin_after_connect: false,
+            persist_after_connect: false,
             scroll_from_bottom: 0,
             scroll_top_anchor: Cell::new(None),
             max_scroll: Cell::new(0),
@@ -3487,6 +3490,57 @@ impl AppState {
         }
     }
 
+    /// Persists the active connection's provider/profile/endpoint/model choice to `path`
+    /// without touching unrelated global settings and refusing to clobber malformed TOML.
+    pub fn persist_provider_settings_to(&self, path: &Path) -> Result<(), String> {
+        mutate_global_config_file(path, |global| {
+            commands::apply_connection_to_config(&self.connection, global);
+        })
+    }
+
+    /// Persists the active provider settings to `~/.config/entropy/config.toml` and keeps
+    /// `self.config` in sync in memory.
+    pub(crate) fn persist_provider_settings(&mut self) {
+        commands::apply_connection_to_config(&self.connection, &mut self.config);
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+            && let Err(err) = self.persist_provider_settings_to(&path)
+        {
+            self.push_notice(
+                format!(
+                    "Provider switched for this session, but couldn't save to {}: {err}",
+                    path.display()
+                ),
+                true,
+            );
+        }
+    }
+
+    /// Persists the active reasoning settings to `path` without touching unrelated global settings.
+    pub fn persist_reasoning_settings_to(&self, path: &Path) -> Result<(), String> {
+        mutate_global_config_file(path, |global| {
+            commands::apply_reasoning_to_config(&self.connection, global);
+        })
+    }
+
+    /// Persists reasoning effort/summary changes to `~/.config/entropy/config.toml` and keeps
+    /// `self.config` in sync in memory.
+    pub(crate) fn persist_reasoning_settings(&mut self) {
+        commands::apply_reasoning_to_config(&self.connection, &mut self.config);
+        if !cfg!(test)
+            && let Some(path) = EntropyConfig::global_path()
+            && let Err(err) = self.persist_reasoning_settings_to(&path)
+        {
+            self.push_notice(
+                format!(
+                    "Reasoning updated for this session, but couldn't save to {}: {err}",
+                    path.display()
+                ),
+                true,
+            );
+        }
+    }
+
     pub fn select_model(&mut self, model: ModelInfo) {
         self.connection.model = model.id.clone();
         if let Some(ctx) = model
@@ -3495,6 +3549,9 @@ impl AppState {
         {
             self.connection.context_window = ctx;
             self.usage_size = ctx;
+        }
+        if !self.connection.auto_detected {
+            self.persist_provider_settings();
         }
         self.push_notice(format!("Switched model to `{}`.", model.id), false);
     }

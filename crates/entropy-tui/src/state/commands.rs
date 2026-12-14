@@ -15,6 +15,99 @@ use serde_json::json;
 use super::{AppState, CommandAction, Overlay, approval_label, fmt_duration_ms};
 use crate::connect::ConnectionSpec;
 
+/// Applies `conn`'s provider/profile/endpoint/model fields onto `to_save`, preserving auto-detect
+/// mode (by clearing any previously pinned endpoint) and never carrying old credentials across
+/// endpoint changes.
+pub(crate) fn apply_connection_to_config(
+    conn: &crate::connect::Connection,
+    to_save: &mut EntropyConfig,
+) {
+    if conn.auto_detected {
+        // Preserve auto-detect mode instead of pinning whichever local server
+        // happened to respond (or an offline fallback) into global config.toml.
+        if to_save.profile.is_some()
+            || to_save.provider.is_some()
+            || to_save.base_url.is_some()
+        {
+            to_save.api_key = None;
+            to_save.api_key_env = None;
+        }
+        to_save.profile = None;
+        to_save.provider = None;
+        to_save.base_url = None;
+        to_save.wire = None;
+        to_save.model = None;
+        to_save.context_window = None;
+    } else {
+        let endpoint_changed = to_save.profile != conn.profile
+            || to_save.provider != conn.provider
+            || (conn.profile.is_none()
+                && conn.provider.is_none()
+                && to_save.base_url.as_deref() != Some(conn.base_url.as_str()));
+        to_save.profile = None;
+        to_save.provider = None;
+        to_save.base_url = None;
+        to_save.wire = None;
+        if endpoint_changed {
+            // Never carry an old provider's secret key or env var over to a different endpoint.
+            to_save.api_key = None;
+            to_save.api_key_env = None;
+        }
+        if let Some(profile) = &conn.profile {
+            to_save.profile = Some(profile.clone());
+            // Only record top-level `model`/`context_window` overrides when they diverge from the
+            // named profile's own settings, so editing `[profiles.<name>]` later isn't shadowed.
+            let prof_cfg = to_save.profiles.get(profile);
+            let prof_model = prof_cfg.and_then(|p| p.model.as_deref());
+            if !conn.model.is_empty() && prof_model != Some(conn.model.as_str()) {
+                to_save.model = Some(conn.model.clone());
+            } else {
+                to_save.model = None;
+            }
+            let prof_ctx = prof_cfg
+                .and_then(|p| p.context_window)
+                .or_else(|| entropy::infer_context_window(&conn.model))
+                .unwrap_or(crate::connect::DEFAULT_CONTEXT_WINDOW);
+            to_save.context_window = (conn.context_window != prof_ctx).then_some(conn.context_window);
+        } else {
+            if let Some(provider) = &conn.provider {
+                to_save.provider = Some(provider.clone());
+                if let Some(env) = &conn.api_key_env {
+                    to_save.api_key_env = Some(env.clone());
+                }
+            } else if !conn.base_url.is_empty() {
+                to_save.base_url = Some(conn.base_url.clone());
+                if conn.wire != WireProtocol::OpenAiCompletions {
+                    to_save.wire = Some(conn.wire);
+                }
+                if let Some(env) = &conn.api_key_env {
+                    to_save.api_key_env = Some(env.clone());
+                }
+            }
+            if !conn.model.is_empty() {
+                to_save.model = Some(conn.model.clone());
+            } else {
+                to_save.model = None;
+            }
+            to_save.context_window = (conn.context_window
+                != crate::connect::DEFAULT_CONTEXT_WINDOW)
+                .then_some(conn.context_window);
+        }
+    }
+}
+
+/// Applies `conn`'s reasoning preferences onto `to_save`.
+pub(crate) fn apply_reasoning_to_config(
+    conn: &crate::connect::Connection,
+    to_save: &mut EntropyConfig,
+) {
+    to_save.reasoning_effort = (conn.reasoning_effort != ReasoningEffort::Auto)
+        .then_some(conn.reasoning_effort);
+    to_save.first_step_effort = conn.first_step_effort;
+    to_save.reasoning_summary = (conn.reasoning_summary != ReasoningSummary::Auto)
+        .then_some(conn.reasoning_summary);
+}
+
 impl AppState {
     /// Saves current TUI defaults to the given global config path (e.g. `~/.config/entropy/config.toml`).
     /// Preserves auto-detect mode when `self.connection.auto_detected` is true instead of pinning
@@ -37,63 +130,7 @@ impl AppState {
         } else {
             EntropyConfig::default()
         };
-        if self.connection.auto_detected {
-            // Preserve auto-detect mode instead of pinning whichever local server
-            // happened to respond (or an offline fallback) into global config.toml.
-            if to_save.profile.is_some()
-                || to_save.provider.is_some()
-                || to_save.base_url.is_some()
-            {
-                to_save.api_key = None;
-                to_save.api_key_env = None;
-            }
-            to_save.profile = None;
-            to_save.provider = None;
-            to_save.base_url = None;
-            to_save.wire = None;
-            to_save.model = None;
-            to_save.context_window = None;
-        } else {
-            let endpoint_changed = to_save.profile != self.connection.profile
-                || to_save.provider != self.connection.provider
-                || (self.connection.profile.is_none()
-                    && self.connection.provider.is_none()
-                    && to_save.base_url.as_deref()
-                        != Some(self.connection.base_url.as_str()));
-            to_save.profile = None;
-            to_save.provider = None;
-            to_save.base_url = None;
-            to_save.wire = None;
-            if endpoint_changed {
-                // Never carry an old provider's secret key or env var over to a different endpoint.
-                to_save.api_key = None;
-                to_save.api_key_env = None;
-            }
-            if let Some(profile) = &self.connection.profile {
-                to_save.profile = Some(profile.clone());
-            } else if let Some(provider) = &self.connection.provider {
-                to_save.provider = Some(provider.clone());
-                if let Some(env) = &self.connection.api_key_env {
-                    to_save.api_key_env = Some(env.clone());
-                }
-            } else if !self.connection.base_url.is_empty() {
-                to_save.base_url = Some(self.connection.base_url.clone());
-                if self.connection.wire != WireProtocol::OpenAiCompletions {
-                    to_save.wire = Some(self.connection.wire);
-                }
-                if let Some(env) = &self.connection.api_key_env {
-                    to_save.api_key_env = Some(env.clone());
-                }
-            }
-            if !self.connection.model.is_empty() {
-                to_save.model = Some(self.connection.model.clone());
-            } else {
-                to_save.model = None;
-            }
-            to_save.context_window = (self.connection.context_window
-                != crate::connect::DEFAULT_CONTEXT_WINDOW)
-                .then_some(self.connection.context_window);
-        }
+        apply_connection_to_config(&self.connection, &mut to_save);
         to_save.approvals = Some(
             match self.approvals {
                 ApprovalPolicy::Commands => "commands",
@@ -103,11 +140,7 @@ impl AppState {
             .to_string(),
         );
         to_save.sandbox = Some(self.sandbox.config_value().to_string());
-        to_save.reasoning_effort = (self.connection.reasoning_effort != ReasoningEffort::Auto)
-            .then_some(self.connection.reasoning_effort);
-        to_save.first_step_effort = self.connection.first_step_effort;
-        to_save.reasoning_summary = (self.connection.reasoning_summary != ReasoningSummary::Auto)
-            .then_some(self.connection.reasoning_summary);
+        apply_reasoning_to_config(&self.connection, &mut to_save);
         to_save.show_thinking = Some(self.show_thinking);
         to_save.expand_tools = Some(self.expand_tools);
         if self.config.theme.is_some() {
@@ -986,6 +1019,7 @@ impl AppState {
                     let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
                     self.connection.connecting = true;
                     self.pin_after_connect = false;
+                    self.persist_after_connect = true;
                     let label = spec
                         .label
                         .clone()
@@ -1524,6 +1558,7 @@ impl AppState {
                 let spec = ConnectionSpec::from_connect_target(&self.config, target, api_key);
                 self.connection.connecting = true;
                 self.pin_after_connect = false;
+                self.persist_after_connect = true;
                 if let Some(t) = target {
                     self.push_notice(format!("Connecting to {t}…"), false);
                 } else {
@@ -1689,12 +1724,14 @@ impl AppState {
                         "clear" | "unset" | "reset"
                     ) {
                         self.connection.first_step_effort = None;
+                        self.persist_reasoning_settings();
                         self.push_notice(
                             "Cleared first-step reasoning override (all steps use the main reasoning budget).",
                             false,
                         );
                     } else if let Some(effort) = ReasoningEffort::parse(first_arg) {
                         self.connection.first_step_effort = Some(effort);
+                        self.persist_reasoning_settings();
                         self.push_notice(
                             format!(
                                 "First-step reasoning budget set to `{}` (follow-up tool steps use `{}`).",
@@ -1724,6 +1761,7 @@ impl AppState {
                         );
                     } else if let Some(summary) = ReasoningSummary::parse(sum_arg) {
                         self.connection.reasoning_summary = summary;
+                        self.persist_reasoning_settings();
                         self.push_notice(
                             format!("Responses reasoning summary set to `{}`.", summary.config_value()),
                             false,
@@ -1736,6 +1774,7 @@ impl AppState {
                     }
                 } else if let Some(effort) = ReasoningEffort::parse(rest) {
                     self.connection.reasoning_effort = effort;
+                    self.persist_reasoning_settings();
                     self.push_notice(
                         format!("Reasoning budget set to `{}`.", effort.config_value()),
                         false,

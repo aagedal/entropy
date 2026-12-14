@@ -543,6 +543,16 @@ impl AppState {
                         self.save_project_config();
                     }
                 }
+                if self.persist_after_connect {
+                    self.persist_after_connect = false;
+                    if self.connection.auto_detected
+                        || self.connection.reachable
+                        || self.connection.profile.is_some()
+                        || self.connection.provider.is_some()
+                    {
+                        self.persist_provider_settings();
+                    }
+                }
             }
             TuiEvent::ModelsLoaded { seq, result: res } => {
                 if seq != self.models_seq {

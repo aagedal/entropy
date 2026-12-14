@@ -2372,3 +2372,148 @@ fn streaming_delta_gen_epoch_coalescer_and_notice_cap_behave_cleanly() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn provider_model_and_reasoning_changes_persist_across_sessions() {
+    let mut state = test_state();
+    let cfg_path = state.workspace_root.join("global-config.toml");
+
+    // Seed an existing global config pinned to llama-server with unrelated user preferences.
+    let mut initial = EntropyConfig {
+        provider: Some("llama-server".into()),
+        model: Some("old-llama-model".into()),
+        api_key: Some("sk-old-secret".into()),
+        theme: Some("nord".into()),
+        approvals: Some("everything".into()),
+        ..Default::default()
+    };
+    initial.profiles.insert(
+        "claude".into(),
+        entropy::ProfileConfig {
+            provider: Some("anthropic".into()),
+            model: Some("claude-sonnet-4-6".into()),
+            ..Default::default()
+        },
+    );
+    initial.save_file(&cfg_path).unwrap();
+    state.config = initial;
+
+    // 1. Switching via `/connect auto` sets `persist_after_connect` (and clears `pin_after_connect`).
+    assert!(matches!(
+        state.handle_slash_command("/connect auto"),
+        CommandAction::Connect(_)
+    ));
+    assert!(state.persist_after_connect);
+    assert!(!state.pin_after_connect);
+
+    // Resolving auto-detect (even when Agent Superviser answers) clears pinned llama-server on disk
+    // while preserving unrelated settings (`theme`, `approvals`, `profiles`).
+    state.connect_seq = 1;
+    let mut auto_conn = state.connection.clone();
+    auto_conn.base_url = "http://127.0.0.1:8787/v1".into();
+    auto_conn.source_label = "Agent Superviser".into();
+    auto_conn.provider = Some("superviser".into());
+    auto_conn.model = "gemma-4-12b-it".into();
+    auto_conn.auto_detected = true;
+    state.apply_event(TuiEvent::Connected {
+        seq: 1,
+        connection: auto_conn,
+    });
+    assert!(!state.persist_after_connect);
+    // In-memory `state.config` mirrors the cleared endpoint so next spec resolves to auto-detect.
+    assert_eq!(state.config.provider, None);
+    assert_eq!(state.config.base_url, None);
+    assert_eq!(state.config.model, None);
+    state.persist_provider_settings_to(&cfg_path).unwrap();
+
+    let after_auto = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(after_auto.provider, None);
+    assert_eq!(after_auto.profile, None);
+    assert_eq!(after_auto.base_url, None);
+    assert_eq!(after_auto.model, None);
+    assert_eq!(after_auto.api_key, None);
+    assert_eq!(after_auto.theme.as_deref(), Some("nord"));
+    assert_eq!(after_auto.approvals.as_deref(), Some("everything"));
+    assert!(after_auto.profiles.contains_key("claude"));
+    let next_spec = crate::connect::ConnectionSpec::from_cli_and_config(
+        &after_auto, None, None, None, None, None, None, None,
+    );
+    assert!(
+        next_spec.url.is_none(),
+        "next session must launch in auto-detect mode instead of resetting to llama-server"
+    );
+
+    // 2. Switching to an explicit provider preset persists `provider` + `model`, and `/model` updates it.
+    state.connection.auto_detected = false;
+    state.connection.profile = None;
+    state.connection.provider = Some("superviser".into());
+    state.connection.base_url = "http://127.0.0.1:8787/v1".into();
+    state.connection.model = "gemma-4-12b-it".into();
+    state.connection.context_window = 131_072;
+    state.persist_provider_settings_to(&cfg_path).unwrap();
+    let after_preset = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(after_preset.provider.as_deref(), Some("superviser"));
+    assert_eq!(after_preset.model.as_deref(), Some("gemma-4-12b-it"));
+    assert_eq!(after_preset.context_window, Some(131_072));
+
+    state.select_model(ModelInfo::new("qwen3-coder-30b", Some(65_536)));
+    assert_eq!(state.config.model.as_deref(), Some("qwen3-coder-30b"));
+    state.persist_provider_settings_to(&cfg_path).unwrap();
+    let after_model = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(after_model.provider.as_deref(), Some("superviser"));
+    assert_eq!(after_model.model.as_deref(), Some("qwen3-coder-30b"));
+
+    // 3. Switching to a named profile persists `profile` without duplicating its default `model`,
+    //    and only writes top-level `model` when overridden.
+    state.connection.profile = Some("claude".into());
+    state.connection.provider = Some("anthropic".into());
+    state.connection.model = "claude-sonnet-4-6".into();
+    state.connection.context_window = entropy::infer_context_window("claude-sonnet-4-6").unwrap();
+    state.persist_provider_settings_to(&cfg_path).unwrap();
+    let after_profile = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(after_profile.profile.as_deref(), Some("claude"));
+    assert_eq!(after_profile.provider, None);
+    assert_eq!(after_profile.model, None);
+
+    state.select_model(ModelInfo::new("claude-opus-4-6", Some(200_000)));
+    state.persist_provider_settings_to(&cfg_path).unwrap();
+    let after_profile_override = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(after_profile_override.profile.as_deref(), Some("claude"));
+    assert_eq!(after_profile_override.model.as_deref(), Some("claude-opus-4-6"));
+
+    // 4. Unrecognized unreachable custom target (e.g. typo `/connect bogus`) does NOT overwrite config.
+    state.persist_after_connect = true;
+    state.connect_seq = 2;
+    let mut bogus_conn = state.connection.clone();
+    bogus_conn.profile = None;
+    bogus_conn.provider = None;
+    bogus_conn.base_url = "bogus/v1".into();
+    bogus_conn.model = String::new();
+    bogus_conn.reachable = false;
+    bogus_conn.auto_detected = false;
+    state.apply_event(TuiEvent::Connected {
+        seq: 2,
+        connection: bogus_conn,
+    });
+    assert!(!state.persist_after_connect);
+    assert_eq!(
+        state.config.profile.as_deref(),
+        Some("claude"),
+        "unreachable typo target must not overwrite saved provider config"
+    );
+
+    // 5. `/think` updates persist reasoning preferences cleanly.
+    state.handle_slash_command("/think high");
+    state.handle_slash_command("/think first medium");
+    state.handle_slash_command("/think summary detailed");
+    state.persist_reasoning_settings_to(&cfg_path).unwrap();
+    let after_think = EntropyConfig::load_file(&cfg_path).unwrap();
+    assert_eq!(after_think.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(after_think.first_step_effort, Some(ReasoningEffort::Medium));
+    assert_eq!(
+        after_think.reasoning_summary,
+        Some(entropy::ReasoningSummary::Detailed)
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
