@@ -6,7 +6,7 @@
 //! (`~/.config/entropy/mcp-tokens.json`), automatic `refresh_token` renewal, and a loopback
 //! `127.0.0.1` callback listener for interactive login (`entropy --mcp-auth <server>` / `/mcp auth`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -232,7 +232,10 @@ fn token_store_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-struct TokenStoreFileLock {
+const TOKEN_STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+const TOKEN_STORE_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+pub(super) struct TokenStoreFileLock {
     _file: std::fs::File,
 }
 
@@ -248,7 +251,24 @@ fn lock_path_for(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn acquire_token_store_file_lock(path: &Path) -> anyhow::Result<TokenStoreFileLock> {
+fn refresh_lock_base_for(store_path: &Path, server_url: &str) -> PathBuf {
+    let canonical = McpTokenStore::canonical_key(server_url);
+    let hash = crate::config::config_sha256_hex(canonical.as_bytes());
+    let prefix = hash.get(..16).unwrap_or(&hash);
+    let mut os = store_path.as_os_str().to_os_string();
+    os.push(".refresh.");
+    os.push(prefix);
+    PathBuf::from(os)
+}
+
+pub(super) fn acquire_token_store_file_lock(path: &Path) -> anyhow::Result<TokenStoreFileLock> {
+    acquire_token_store_file_lock_with_timeout(path, TOKEN_STORE_LOCK_TIMEOUT)
+}
+
+fn acquire_token_store_file_lock_with_timeout(
+    path: &Path,
+    timeout: Duration,
+) -> anyhow::Result<TokenStoreFileLock> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -271,9 +291,28 @@ fn acquire_token_store_file_lock(path: &Path) -> anyhow::Result<TokenStoreFileLo
     let file = opts
         .open(&lock_path)
         .with_context(|| format!("opening token store lock {}", lock_path.display()))?;
-    file.lock()
-        .with_context(|| format!("locking token store {}", lock_path.display()))?;
-    Ok(TokenStoreFileLock { _file: file })
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(TokenStoreFileLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    bail!(
+                        "timed out after {}ms waiting for lock {}",
+                        timeout.as_millis(),
+                        lock_path.display()
+                    );
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(TOKEN_STORE_LOCK_POLL_INTERVAL));
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(err)
+                    .with_context(|| format!("locking token store {}", lock_path.display()));
+            }
+        }
+    }
 }
 
 static TOKEN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -362,31 +401,35 @@ impl McpTokenStore {
     }
 
     /// Atomically updates one server entry under `<store>.lock` only when the current on-disk
-    /// record still matches `(expected_access_token, expected_updated_at_unix)` (or no record
-    /// exists on disk).
+    /// record still matches `(expected_access_token, expected_updated_at_unix)`.
     ///
-    /// If a concurrent writer (such as an interactive `authorize_mcp_oauth` login) wrote a
-    /// different token while a background refresh was in flight, preserves and returns that newer
-    /// on-disk record instead of clobbering it.
+    /// - If the record was concurrently removed (e.g., user logged out via `remove_and_save` while
+    ///   a background refresh was in flight), returns `Ok(None)` without writing to disk so the
+    ///   logged-out token is never resurrected.
+    /// - If a concurrent writer (such as an interactive `authorize_mcp_oauth` login) wrote a
+    ///   different token while a background refresh was in flight, preserves and returns
+    ///   `Ok(Some(newer_record))` instead of clobbering it.
     pub fn compare_and_swap_save(
         path: &Path,
         server_url: &str,
         expected_access_token: &str,
         expected_updated_at_unix: u64,
         record: McpOAuthTokenRecord,
-    ) -> anyhow::Result<McpOAuthTokenRecord> {
+    ) -> anyhow::Result<Option<McpOAuthTokenRecord>> {
         let _guard = token_store_lock().lock().unwrap_or_else(|e| e.into_inner());
         let _file_lock = acquire_token_store_file_lock(path)?;
         let mut store = Self::load_unlocked(path)?;
-        if let Some(on_disk) = store.get(server_url)
-            && (on_disk.access_token != expected_access_token
-                || on_disk.updated_at_unix != expected_updated_at_unix)
+        let Some(on_disk) = store.get(server_url) else {
+            return Ok(None);
+        };
+        if on_disk.access_token != expected_access_token
+            || on_disk.updated_at_unix != expected_updated_at_unix
         {
-            return Ok(on_disk.clone());
+            return Ok(Some(on_disk.clone()));
         }
         store.insert(server_url, record.clone());
         store.save_unlocked(path)?;
-        Ok(record)
+        Ok(Some(record))
     }
 
     /// Atomically removes one server entry under both the in-process store mutex and a
@@ -1293,9 +1336,16 @@ fn parse_token_response(
     })
 }
 
-fn oauth_refresh_async_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+fn oauth_refresh_async_lock(server_url: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = McpTokenStore::canonical_key(server_url);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
 }
 
 /// Loads a valid token from `store_path` for `server_url`, transparently refreshing it if expired.
@@ -1358,78 +1408,87 @@ pub async fn load_or_refresh_stored_token_with_options(
     let failed_token_owned = failed_token.map(str::to_string);
     let existing_token = existing.access_token;
     tokio::spawn(async move {
-        // Hold both an in-process async mutex and a cross-process advisory lock on `<store>.refresh`
-        // (separate from `<store>.lock` used by `upsert_and_save`) across reload -> refresh -> save.
-        let _in_proc_guard = oauth_refresh_async_lock().lock().await;
-        let mut refresh_lock_base = store_path_owned.as_os_str().to_os_string();
-        refresh_lock_base.push(".refresh");
-        let refresh_lock_path = PathBuf::from(refresh_lock_base);
-        let _file_lock = tokio::task::spawn_blocking(move || {
-            acquire_token_store_file_lock(&refresh_lock_path)
+        // Hold both a per-server in-process async mutex and a per-server cross-process advisory
+        // lock on `<store>.refresh.<sha256_prefix>.lock` (separate from `<store>.lock` used by
+        // `upsert_and_save`) across reload -> refresh -> save so one stalled OAuth endpoint never
+        // blocks refreshes for unrelated MCP servers.
+        let in_proc_lock = oauth_refresh_async_lock(&server_url_owned);
+        let _in_proc_guard = in_proc_lock.lock().await;
+        let refresh_lock_base = refresh_lock_base_for(&store_path_owned, &server_url_owned);
+        let file_lock = tokio::task::spawn_blocking(move || {
+            acquire_token_store_file_lock(&refresh_lock_base)
         })
         .await
         .map_err(|e| anyhow::anyhow!("OAuth refresh lock task failed: {e}"))??;
 
-        // Re-load from disk after acquiring the lock: another process/caller may have just rotated it.
-        let reload_path = store_path_owned.clone();
-        let reload_url = server_url_owned.clone();
-        let latest = tokio::task::spawn_blocking(move || {
-            McpTokenStore::load(&reload_path).get(&reload_url).cloned()
-        })
-        .await
-        .unwrap_or(None);
-        let Some(latest) = latest else {
-            return Ok(None);
-        };
-        let already_refreshed_by_peer = !latest.is_expired(skew_secs)
-            && (!force_refresh
-                || failed_token_owned
-                    .as_deref()
-                    .is_some_and(|ft| ft != latest.access_token)
-                || latest.access_token != existing_token);
-        if already_refreshed_by_peer {
-            return Ok(Some(latest));
-        }
-        if latest.refresh_token.is_none() {
-            return Ok(None);
-        }
+        let res = async {
+            // Re-load from disk after acquiring the lock: another process/caller may have just rotated it.
+            let reload_path = store_path_owned.clone();
+            let reload_url = server_url_owned.clone();
+            let latest = tokio::task::spawn_blocking(move || {
+                McpTokenStore::load(&reload_path).get(&reload_url).cloned()
+            })
+            .await
+            .unwrap_or(None);
+            let Some(latest) = latest else {
+                return Ok(None);
+            };
+            let already_refreshed_by_peer = !latest.is_expired(skew_secs)
+                && (!force_refresh
+                    || failed_token_owned
+                        .as_deref()
+                        .is_some_and(|ft| ft != latest.access_token)
+                    || latest.access_token != existing_token);
+            if already_refreshed_by_peer {
+                return Ok(Some(latest));
+            }
+            if latest.refresh_token.is_none() {
+                return Ok(None);
+            }
 
-        let expected_access_token = latest.access_token.clone();
-        let expected_updated_at_unix = latest.updated_at_unix;
-        let refreshed = refresh_oauth_token(&http_owned, &latest).await?;
-        let save_path = store_path_owned.clone();
-        let save_url = server_url_owned.clone();
-        let save_record = refreshed.clone();
-        let save_res = tokio::task::spawn_blocking(move || {
-            McpTokenStore::compare_and_swap_save(
-                &save_path,
-                &save_url,
-                &expected_access_token,
-                expected_updated_at_unix,
-                save_record,
-            )
-        })
+            let expected_access_token = latest.access_token.clone();
+            let expected_updated_at_unix = latest.updated_at_unix;
+            let refreshed = refresh_oauth_token(&http_owned, &latest).await?;
+            let save_path = store_path_owned.clone();
+            let save_url = server_url_owned.clone();
+            let save_record = refreshed.clone();
+            let save_res = tokio::task::spawn_blocking(move || {
+                McpTokenStore::compare_and_swap_save(
+                    &save_path,
+                    &save_url,
+                    &expected_access_token,
+                    expected_updated_at_unix,
+                    save_record,
+                )
+            })
+            .await;
+            let winning = match save_res {
+                Ok(Ok(saved)) => saved,
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        server_url = %server_url_owned,
+                        error = %err,
+                        "failed to persist refreshed MCP OAuth token"
+                    );
+                    Some(refreshed)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        server_url = %server_url_owned,
+                        error = %err,
+                        "token persistence task failed"
+                    );
+                    Some(refreshed)
+                }
+            };
+            Ok(winning)
+        }
         .await;
-        let winning = match save_res {
-            Ok(Ok(saved)) => saved,
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    server_url = %server_url_owned,
-                    error = %err,
-                    "failed to persist refreshed MCP OAuth token"
-                );
-                refreshed
-            }
-            Err(err) => {
-                tracing::warn!(
-                    server_url = %server_url_owned,
-                    error = %err,
-                    "token persistence task failed"
-                );
-                refreshed
-            }
-        };
-        Ok(Some(winning))
+
+        // Release/unlock the advisory lock on a blocking thread so `unlock()`/`close()` never
+        // runs on a Tokio async worker thread.
+        let _ = tokio::task::spawn_blocking(move || drop(file_lock)).await;
+        res
     })
     .await
     .map_err(|e| anyhow::anyhow!("OAuth refresh task failed: {e}"))?
@@ -2586,5 +2645,133 @@ mod tests {
             select_www_authenticate_header([r#"Basic realm="mcp""#, r#"Bearer realm="mcp""#]).as_deref(),
             Some(r#"Basic realm="mcp""#)
         );
+    }
+
+    #[test]
+    fn per_server_oauth_refresh_locks_isolate_distinct_servers_and_canonicalize_keys() {
+        let lock_a1 = oauth_refresh_async_lock("HTTPS://MCP-A.Example.COM:443/mcp///");
+        let lock_a2 = oauth_refresh_async_lock("https://mcp-a.example.com/mcp");
+        let lock_b = oauth_refresh_async_lock("https://mcp-b.example.com/mcp");
+
+        assert!(
+            Arc::ptr_eq(&lock_a1, &lock_a2),
+            "canonical equivalent URLs must share the same per-server async lock"
+        );
+        assert!(
+            !Arc::ptr_eq(&lock_a1, &lock_b),
+            "distinct servers must not share an async refresh lock"
+        );
+
+        let store_path = PathBuf::from("/tmp/entropy-test/mcp-tokens.json");
+        let path_a1 = lock_path_for(&refresh_lock_base_for(
+            &store_path,
+            "HTTPS://MCP-A.Example.COM:443/mcp///",
+        ));
+        let path_a2 = lock_path_for(&refresh_lock_base_for(
+            &store_path,
+            "https://mcp-a.example.com/mcp",
+        ));
+        let path_b = lock_path_for(&refresh_lock_base_for(
+            &store_path,
+            "https://mcp-b.example.com/mcp",
+        ));
+
+        assert_eq!(path_a1, path_a2);
+        assert_ne!(path_a1, path_b);
+        let name_a = path_a1.file_name().unwrap().to_string_lossy();
+        assert!(
+            name_a.starts_with("mcp-tokens.json.refresh.") && name_a.ends_with(".lock"),
+            "unexpected per-server refresh lock filename: {name_a}"
+        );
+        let prefix = name_a
+            .strip_prefix("mcp-tokens.json.refresh.")
+            .unwrap()
+            .strip_suffix(".lock")
+            .unwrap();
+        assert_eq!(prefix.len(), 16);
+        assert!(prefix.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn acquire_token_store_file_lock_times_out_when_lock_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-oauth-lock-timeout-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mcp-tokens.json");
+
+        let _held = acquire_token_store_file_lock(&path).unwrap();
+        let start = std::time::Instant::now();
+        let err = acquire_token_store_file_lock_with_timeout(&path, Duration::from_millis(60))
+            .err()
+            .expect("second lock acquisition must time out while first lock is held");
+        let elapsed = start.elapsed();
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected lock timeout error: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(45) && elapsed < Duration::from_secs(2),
+            "lock timeout elapsed outside expected window: {elapsed:?}"
+        );
+
+        drop(_held);
+        let _reacquired =
+            acquire_token_store_file_lock_with_timeout(&path, Duration::from_millis(200)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_and_swap_save_does_not_resurrect_removed_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-oauth-cas-logout-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store_path = dir.join("mcp-tokens.json");
+        let server_url = "https://mcp.example.com/mcp";
+
+        let initial = McpOAuthTokenRecord {
+            access_token: "tok-1".into(),
+            refresh_token: Some("ref-1".into()),
+            expires_at_unix: Some(1),
+            token_url: "https://auth.example.com/token".into(),
+            client_id: "cid".into(),
+            client_secret: None,
+            scopes: vec![],
+            resource: Some(server_url.into()),
+            updated_at_unix: 100,
+        };
+        McpTokenStore::upsert_and_save(&store_path, server_url, initial.clone()).unwrap();
+
+        // Simulate user logging out while a background token refresh was in flight.
+        assert!(
+            McpTokenStore::remove_and_save(&store_path, server_url)
+                .unwrap()
+                .is_some()
+        );
+
+        // Background refresh finishes and attempts CAS save -> must return Ok(None) and NOT resurrect.
+        let cas_res = McpTokenStore::compare_and_swap_save(
+            &store_path,
+            server_url,
+            "tok-1",
+            100,
+            McpOAuthTokenRecord {
+                access_token: "tok-refreshed".into(),
+                refresh_token: Some("ref-2".into()),
+                updated_at_unix: 200,
+                ..initial
+            },
+        )
+        .unwrap();
+        assert!(cas_res.is_none(), "CAS must return None after concurrent logout");
+        assert!(
+            McpTokenStore::load(&store_path).get(server_url).is_none(),
+            "logged-out token must not be resurrected on disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
