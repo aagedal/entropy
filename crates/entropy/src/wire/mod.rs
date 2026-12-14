@@ -338,10 +338,10 @@ pub fn record_local_total_slots(url: &str, total_slots: usize) {
     }
 }
 
-fn local_thinking_levels_table()
--> &'static Mutex<HashMap<String, (Vec<ReasoningEffort>, Instant)>> {
-    static TABLE: OnceLock<Mutex<HashMap<String, (Vec<ReasoningEffort>, Instant)>>> =
-        OnceLock::new();
+type LocalThinkingLevelsMap = HashMap<String, (Vec<ReasoningEffort>, Instant)>;
+
+fn local_thinking_levels_table() -> &'static Mutex<LocalThinkingLevelsMap> {
+    static TABLE: OnceLock<Mutex<LocalThinkingLevelsMap>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

@@ -6549,8 +6549,10 @@ mod tests {
 
     #[test]
     fn minimal_mode_guards_catastrophic_and_non_tmp_recursive_rm() {
-        let mut rules = ApprovalRules::default();
-        rules.ask_on_recursive_rm = true;
+        let rules = ApprovalRules {
+            ask_on_recursive_rm: true,
+            ..Default::default()
+        };
 
         // 1. Workspace-wiping and system-wiping `rm -rf` are hard-denied even under Never.
         for denied in [

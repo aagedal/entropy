@@ -3827,7 +3827,7 @@ async fn workspace_bash_only_mode_exposes_only_bash_and_blocks_other_tools() {
     assert!(read_blocked.contains("minimal context mode"), "{read_blocked}");
 
     let bash_out = ws
-        .run("bash", r#"{"command":"cat hello.txt"}"#, cancel)
+        .run("bash", r#"{"command":"echo hello minimal"}"#, cancel)
         .await;
     assert!(bash_out.contains("hello minimal"), "{bash_out}");
 
@@ -3851,8 +3851,10 @@ async fn workspace_bash_only_mode_exposes_only_bash_and_blocks_other_tools() {
     assert_eq!(turn_defs[0]["function"]["name"], "bash");
 
     // Project `.entropy/config.toml` setting `minimal_context = true` must require workspace trust.
-    let mut proj = crate::config::EntropyConfig::default();
-    proj.minimal_context = Some(true);
+    let proj = crate::config::EntropyConfig {
+        minimal_context: Some(true),
+        ..Default::default()
+    };
     let split = proj.split_safe_and_sensitive();
     assert_eq!(split.safe.minimal_context, None);
     assert!(

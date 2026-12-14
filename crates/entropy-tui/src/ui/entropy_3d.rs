@@ -416,7 +416,7 @@ pub fn render_entropy_3d_rows(
             let ndotl = (norm[0] * light_dir[0] + norm[1] * light_dir[1] + norm[2] * light_dir[2])
                 .clamp(0.0, 1.0);
             let lit = 0.28 + 0.72 * ndotl;
-            let base = if disp < 0.05 {
+            if disp < 0.05 {
                 let facet = blend_color(accent_alt, accent, lit);
                 let pulsed = blend_color(
                     facet,
@@ -432,8 +432,7 @@ pub fn render_entropy_3d_rows(
                 let energized = blend_color(shimmer, surface_fg, (pinch * 0.78).clamp(0.0, 0.85));
                 let depth_fade = ((pos[2] + 1.4) / 2.6).clamp(0.32, 1.0);
                 blend_color(dim_col, energized, depth_fade)
-            };
-            base
+            }
         };
         let is_bold = has_color
             && (reform_flash > 0.35
