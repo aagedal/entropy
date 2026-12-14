@@ -46,7 +46,7 @@ Multi-trial runs (`--trials 3`) emit explicit **Min / Avg / Max** tables, Unicod
 
 ```sh
 python3 benchmarks/context-bench/run_bench.py \
-  --harnesses entropy,pi,omp,opencode,codex,claude \
+  --harnesses entropy,pi,vibe,omp,opencode,codex,claude \
   --suite capability \
   --trials 3 \
   --upstream http://127.0.0.1:8080/v1 \

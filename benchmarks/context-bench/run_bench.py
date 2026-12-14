@@ -7,7 +7,7 @@ peak context usage, and KV/prompt cache hit rates across coding agent harnesses 
 coding scenarios (not just "hi").
 
 Supports:
-  - Recording-proxy harnesses: entropy, claude (via ANTHROPIC_BASE_URL), pi, omp, opencode, codex
+  - Recording-proxy harnesses: entropy, claude (via ANTHROPIC_BASE_URL), pi, omp, opencode, codex, vibe
   - Native telemetry imports (--import-telemetry): e.g. Antigravity or any closed-source harness
     whose traffic cannot be routed through a plain localhost HTTP proxy.
 """
@@ -692,7 +692,7 @@ def summarize_trace(
     }
 
 
-VALID_HARNESSES: tuple[str, ...] = ("entropy", "claude", "codex", "opencode", "pi", "omp")
+VALID_HARNESSES: tuple[str, ...] = ("entropy", "claude", "codex", "opencode", "pi", "omp", "vibe")
 DEFAULT_TOKEN_COST_WEIGHT = 0.005
 
 
@@ -1191,6 +1191,16 @@ def resolve_omp_bin() -> str:
     return "omp"
 
 
+def resolve_vibe_bin() -> str:
+    found = shutil.which("vibe")
+    if found:
+        return found
+    local_vibe = Path.home() / ".local" / "bin" / "vibe"
+    if local_vibe.is_file():
+        return str(local_vibe)
+    return "vibe"
+
+
 def build_harness_command(
     harness: str,
     prompt: str,
@@ -1489,7 +1499,91 @@ def build_harness_command(
             cmd.insert(cmd.index("--no-title"), "--no-lsp")
         return cmd, env
 
-    raise ValueError(f"Unknown harness `{harness}` (expected: entropy, claude, codex, opencode, pi, omp)")
+    if harness == "vibe":
+        vibe_bin = resolve_vibe_bin()
+        vibe_home = (temp_dir or Path(tempfile.mkdtemp(prefix="entropy-bench-vibe-"))) / "vibe-home"
+        vibe_home.mkdir(parents=True, exist_ok=True)
+        env["VIBE_HOME"] = str(vibe_home)
+        up_lower = upstream.lower()
+        if "api.openai.com" in up_lower and env.get("OPENAI_API_KEY"):
+            env["BENCH_API_KEY"] = env["OPENAI_API_KEY"]
+        elif "mistral.ai" in up_lower and env.get("MISTRAL_API_KEY"):
+            env["BENCH_API_KEY"] = env["MISTRAL_API_KEY"]
+        else:
+            env["BENCH_API_KEY"] = "bench-proxy"
+        if not env.get("MISTRAL_API_KEY"):
+            env["MISTRAL_API_KEY"] = "bench-proxy"
+
+        config_lines = [
+            f"active_model = {json.dumps(model)}",
+            "enable_auto_update = false",
+            "enable_update_checks = false",
+            "enable_telemetry = false",
+            "enable_model_catalog = false",
+            "enable_builtin_models = false",
+            "enable_mcp = false",
+            "enable_connectors = false",
+            "enable_otel = false",
+            "enable_auto_approve = true",
+            'default_approval_policy = "auto-approve"',
+            "",
+            "[experiments]",
+            "enable = false",
+            "",
+            "[session_logging]",
+            "enabled = false",
+            "generate_titles = false",
+            "",
+        ]
+        if not writable:
+            config_lines.extend(
+                [
+                    "[tools.edit]",
+                    'permission = "never"',
+                    "",
+                    "[tools.write_file]",
+                    'permission = "never"',
+                    "",
+                ]
+            )
+        config_lines.extend(
+            [
+                "[[providers]]",
+                'name = "bench"',
+                f"api_base = {json.dumps(f'{proxy_url}/v1')}",
+                'api_key_env_var = "BENCH_API_KEY"',
+                'api_style = "openai"',
+                'backend = "generic"',
+                "",
+                "[[models]]",
+                f"name = {json.dumps(model)}",
+                'provider = "bench"',
+                f"alias = {json.dumps(model)}",
+                "input_price = 0.0",
+                "output_price = 0.0",
+            ]
+        )
+        if context_window:
+            config_lines.append(f"max_context_length = {int(context_window)}")
+        (vibe_home / "config.toml").write_text("\n".join(config_lines) + "\n", encoding="utf-8")
+
+        cmd = [
+            vibe_bin,
+            "--workdir",
+            str(repo),
+            "--trust",
+            "--approval-policy",
+            "auto-approve",
+            "--model",
+            model,
+            "--output",
+            "text",
+            "-p",
+            prompt,
+        ]
+        return cmd, env
+
+    raise ValueError(f"Unknown harness `{harness}` (expected: entropy, claude, codex, opencode, pi, omp, vibe)")
 
 
 def run_one(
@@ -1713,7 +1807,7 @@ def main() -> int:
     parser.add_argument(
         "--harnesses",
         default="entropy",
-        help="Comma-separated harnesses to run: entropy,claude,codex,opencode,pi,omp",
+        help="Comma-separated harnesses to run: entropy,claude,codex,opencode,pi,omp,vibe",
     )
     parser.add_argument(
         "--suite",
