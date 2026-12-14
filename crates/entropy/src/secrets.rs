@@ -6,14 +6,16 @@
 //!    without stripping general project dev variables (such as `GH_TOKEN` or `AWS_*`).
 //! 2. **Upstream secret masking** ([`SecretMasker`]): scrubs known provider secret values from
 //!    tool outputs before they enter `Chat.messages`, JSONL transcripts, TUI output, or outgoing
-//!    model requests, using deterministic fixed-prefix markers (`⟦VAR: abcd… elided⟧`) so models
-//!    can still verify presence/equality without leaking secret bytes or length.
+//!    model requests, using deterministic fixed-length hash markers (`⟦VAR: REDACTED:a1b2c3d4⟧`)
+//!    so models can still verify presence/equality without leaking secret bytes or length.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use aho_corasick::{AhoCorasick, MatchKind};
 use base64::Engine as _;
 use serde_json::Value;
+use zeroize::Zeroize;
 
 /// Minimum length (in bytes and Unicode scalar values) required before a secret value is masked.
 ///
@@ -73,6 +75,126 @@ pub fn collect_config_secret_env_vars(config: &crate::config::EntropyConfig) -> 
     vars.into_iter().collect()
 }
 
+/// Collects literal secret values configured directly in `cfg` (`api_key`, `profiles.*.api_key`,
+/// `subagent.api_key`, `web_search.api_key`, MCP `bearer_token`, MCP `oauth.client_secret`,
+/// auth-looking MCP HTTP headers, and secret-looking MCP `env` entries) so they can be masked
+/// even when not sourced from process environment variables.
+pub fn collect_config_direct_secrets(cfg: &crate::config::EntropyConfig) -> Vec<String> {
+    let mut secrets = BTreeSet::new();
+    let mut insert = |raw: Option<&str>| {
+        if let Some(val) = raw.map(str::trim)
+            && is_maskable_secret(val)
+        {
+            secrets.insert(val.to_string());
+        }
+    };
+
+    insert(cfg.api_key.as_deref());
+    for profile in cfg.profiles.values() {
+        insert(profile.api_key.as_deref());
+    }
+    insert(cfg.subagent.api_key.as_deref());
+    insert(cfg.web_search.api_key.as_deref());
+
+    for server in cfg.mcp.values() {
+        insert(server.bearer_token.as_deref());
+        if let Some(oauth) = server.oauth.as_ref() {
+            insert(oauth.client_secret.as_deref());
+        }
+        for (header_name, header_val) in &server.headers {
+            if is_auth_header_name(header_name) {
+                let trimmed = header_val.trim();
+                insert(Some(trimmed));
+                if let Some(token) = strip_auth_scheme_prefix(trimmed) {
+                    insert(Some(token));
+                }
+            }
+        }
+        for (env_name, env_val) in &server.env {
+            if is_secret_env_name(env_name) {
+                insert(Some(env_val.as_str()));
+            }
+        }
+    }
+
+    secrets.into_iter().collect()
+}
+
+fn is_auth_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "x-api-key"
+            | "api-key"
+            | "apikey"
+            | "x-auth-token"
+            | "x-access-token"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("auth")
+        || lower.contains("password")
+        || lower.contains("credential")
+}
+
+fn strip_auth_scheme_prefix(value: &str) -> Option<&str> {
+    let (scheme, rest) = value.split_once(char::is_whitespace)?;
+    let lower_scheme = scheme.to_ascii_lowercase();
+    if matches!(
+        lower_scheme.as_str(),
+        "bearer" | "basic" | "token" | "apikey" | "api-key" | "bot" | "digest"
+    ) {
+        let token = rest.trim();
+        if !token.is_empty() {
+            return Some(token);
+        }
+    }
+    None
+}
+
+fn is_secret_env_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    if upper.is_empty() || upper.ends_with("PUBLIC_KEY") {
+        return false;
+    }
+    if PROVIDER_SECRET_ENV_VARS
+        .iter()
+        .any(|&v| v.eq_ignore_ascii_case(&upper))
+    {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "API_KEY"
+            | "APIKEY"
+            | "TOKEN"
+            | "SECRET"
+            | "PASSWORD"
+            | "PASSWD"
+            | "CREDENTIAL"
+            | "CREDENTIALS"
+            | "AUTH"
+            | "BEARER"
+            | "PRIVATE_KEY"
+            | "ACCESS_TOKEN"
+            | "REFRESH_TOKEN"
+            | "CLIENT_SECRET"
+    ) || upper.ends_with("_KEY")
+        || upper.ends_with("_APIKEY")
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_SECRET")
+        || upper.ends_with("_PASSWORD")
+        || upper.ends_with("_PASSWD")
+        || upper.ends_with("_CREDENTIAL")
+        || upper.ends_with("_CREDENTIALS")
+        || upper.ends_with("_AUTH")
+        || upper.ends_with("_PAT")
+        || upper.ends_with("_BEARER")
+}
+
 /// Removes [`PROVIDER_SECRET_ENV_VARS`] plus `extra_vars` from `cmd`'s child environment.
 pub fn strip_provider_env(cmd: &mut std::process::Command, extra_vars: &[String]) {
     for &var in PROVIDER_SECRET_ENV_VARS {
@@ -92,15 +214,23 @@ struct SecretNeedle {
     marker: String,
 }
 
+impl Drop for SecretNeedle {
+    fn drop(&mut self) {
+        self.needle.zeroize();
+    }
+}
+
 /// Deterministic, single-pass secret masker for tool output text.
 ///
 /// Generates needles for raw values, multiline body lines, JSON-escaped strings, URL
-/// percent-encoded strings, and 3-phase base64 alignments. Needles are ordered longest-first
-/// and applied in one left-to-right pass advancing past each emitted marker so shorter needles
+/// percent-encoded strings, 3-phase standard and URL-safe base64 alignments, and lowercase/uppercase
+/// hex encodings. Needles are compiled into a single `LeftmostLongest` Aho-Corasick automaton and
+/// applied in one O(N) left-to-right pass advancing past each emitted marker so shorter needles
 /// never match inside an emitted marker.
 #[derive(Debug, Clone, Default)]
 pub struct SecretMasker {
     needles: Vec<SecretNeedle>,
+    automaton: Option<AhoCorasick>,
     min_needle_len: usize,
     max_needle_len: usize,
 }
@@ -116,8 +246,9 @@ impl SecretMasker {
         let mut needles: Vec<SecretNeedle> = Vec::new();
         for (raw_name, raw_val) in entries {
             let name = raw_name.into();
-            let val = raw_val.into();
+            let mut val = raw_val.into();
             if !is_maskable_secret(&val) {
+                val.zeroize();
                 continue;
             }
             let marker = format_secret_marker(&name, &val);
@@ -127,6 +258,7 @@ impl SecretMasker {
                     marker: marker.clone(),
                 });
             }
+            val.zeroize();
         }
         // Longest needle first, then lexicographic for deterministic tie-breaking.
         needles.sort_by(|a, b| {
@@ -139,8 +271,19 @@ impl SecretMasker {
         needles.dedup_by(|a, b| a.needle == b.needle);
         let min_needle_len = needles.iter().map(|n| n.needle.len()).min().unwrap_or(0);
         let max_needle_len = needles.first().map_or(0, |n| n.needle.len());
+        let automaton = if needles.is_empty() {
+            None
+        } else {
+            Some(
+                AhoCorasick::builder()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(needles.iter().map(|n| n.needle.as_str()))
+                    .expect("Aho-Corasick build for secret needles should not fail"),
+            )
+        };
         Self {
             needles,
+            automaton,
             min_needle_len,
             max_needle_len,
         }
@@ -154,20 +297,26 @@ impl SecretMasker {
 
         for &var in PROVIDER_SECRET_ENV_VARS {
             if seen_vars.insert(var.to_string())
-                && let Ok(val) = std::env::var(var)
-                && is_maskable_secret(&val)
+                && let Ok(mut val) = std::env::var(var)
             {
-                entries.push((var.to_string(), val));
+                if is_maskable_secret(&val) {
+                    entries.push((var.to_string(), val));
+                } else {
+                    val.zeroize();
+                }
             }
         }
         for var in extra_env_vars {
             let trimmed = var.trim();
             if !trimmed.is_empty()
                 && seen_vars.insert(trimmed.to_string())
-                && let Ok(val) = std::env::var(trimmed)
-                && is_maskable_secret(&val)
+                && let Ok(mut val) = std::env::var(trimmed)
             {
-                entries.push((trimmed.to_string(), val));
+                if is_maskable_secret(&val) {
+                    entries.push((trimmed.to_string(), val));
+                } else {
+                    val.zeroize();
+                }
             }
         }
         for &(name, val) in direct_keys {
@@ -191,67 +340,24 @@ impl SecretMasker {
     /// Masks any registered secret needles in `text`, returning `Cow::Borrowed` with zero
     /// allocations when nothing matches.
     pub fn mask<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        if self.needles.is_empty() || text.len() < self.min_needle_len {
-            return Cow::Borrowed(text);
-        }
-        // Fast probe: in the 99.99% case where no secret appears in tool output, check via
-        // optimized `str::find` without allocating an output buffer or match-position table.
-        let mut first_hit: Option<(usize, usize)> = None;
-        for (idx, entry) in self.needles.iter().enumerate() {
-            if let Some(pos) = text.find(&entry.needle) {
-                first_hit = Some((idx, pos));
-                break;
-            }
-        }
-        let Some((hit_idx, hit_pos)) = first_hit else {
+        let Some(ac) = self.automaton.as_ref() else {
             return Cow::Borrowed(text);
         };
-
-        // Cache each needle's next match offset so every needle scans `text` at most once (O(M*N)
-        // instead of O(K*M*N) on outputs with many matches). Needles before `hit_idx` are already
-        // known not to occur anywhere in `text`.
-        let mut next_match: Vec<Option<usize>> = vec![None; self.needles.len()];
-        next_match[hit_idx] = Some(hit_pos);
-        for (idx, entry) in self.needles.iter().enumerate().skip(hit_idx + 1) {
-            next_match[idx] = text.find(&entry.needle);
+        if text.len() < self.min_needle_len {
+            return Cow::Borrowed(text);
         }
-
+        let mut matches = ac.find_iter(text);
+        let Some(first) = matches.next() else {
+            return Cow::Borrowed(text);
+        };
         let mut out = String::with_capacity(text.len() + 32);
         let mut cursor = 0usize;
-        while cursor < text.len() {
-            // Pick the earliest match; on ties, `self.needles` is sorted longest-first so the
-            // first index achieving the minimum offset wins.
-            let mut best: Option<(usize, usize)> = None;
-            for (idx, &pos_opt) in next_match.iter().enumerate() {
-                if let Some(pos) = pos_opt {
-                    match best {
-                        Some((best_pos, _)) if pos >= best_pos => {}
-                        _ => best = Some((pos, idx)),
-                    }
-                }
-            }
-            let Some((pos, best_idx)) = best else {
-                out.push_str(&text[cursor..]);
-                break;
-            };
-            let entry = &self.needles[best_idx];
-            out.push_str(&text[cursor..pos]);
-            out.push_str(&entry.marker);
-            cursor = pos + entry.needle.len();
-            let rem = &text[cursor..];
-            for (idx, slot) in next_match.iter_mut().enumerate() {
-                if let Some(prev) = *slot
-                    && prev < cursor
-                {
-                    let needle = &self.needles[idx].needle;
-                    *slot = if rem.len() >= needle.len() {
-                        rem.find(needle).map(|rel| cursor + rel)
-                    } else {
-                        None
-                    };
-                }
-            }
+        for m in std::iter::once(first).chain(matches) {
+            out.push_str(&text[cursor..m.start()]);
+            out.push_str(&self.needles[m.pattern().as_usize()].marker);
+            cursor = m.end();
         }
+        out.push_str(&text[cursor..]);
         Cow::Owned(out)
     }
 
@@ -296,6 +402,12 @@ pub struct StreamingSecretMasker {
     pending: String,
 }
 
+impl Drop for StreamingSecretMasker {
+    fn drop(&mut self) {
+        self.pending.zeroize();
+    }
+}
+
 impl StreamingSecretMasker {
     pub fn new(masker: std::sync::Arc<SecretMasker>) -> Self {
         Self {
@@ -306,8 +418,11 @@ impl StreamingSecretMasker {
 
     /// Feeds one decoded chunk and returns the prefix that is guaranteed safe to emit immediately.
     pub fn push(&mut self, chunk: &str) -> String {
+        let Some(ac) = self.masker.automaton.as_ref() else {
+            return chunk.to_string();
+        };
         let max_len = self.masker.max_needle_len();
-        if self.masker.is_empty() || max_len == 0 {
+        if max_len == 0 {
             return chunk.to_string();
         }
         if chunk.is_empty() {
@@ -322,43 +437,23 @@ impl StreamingSecretMasker {
         let cutoff = self.pending.len() - max_len + 1;
         let mut out = String::new();
         let mut cursor = 0usize;
-        while cursor < cutoff {
-            let rem = &self.pending[cursor..];
-            let mut best: Option<(usize, &SecretNeedle)> = None;
-            for entry in &self.masker.needles {
-                if rem.len() < entry.needle.len() {
-                    continue;
-                }
-                if let Some(rel) = rem.find(&entry.needle) {
-                    match best {
-                        Some((best_rel, _)) if rel >= best_rel => {}
-                        _ => {
-                            best = Some((rel, entry));
-                            if rel == 0 {
-                                break;
-                            }
-                        }
-                    }
-                }
+        for m in ac.find_iter(&self.pending) {
+            if m.start() >= cutoff {
+                break;
             }
-            match best {
-                Some((rel, entry)) if cursor + rel < cutoff => {
-                    out.push_str(&rem[..rel]);
-                    out.push_str(&entry.marker);
-                    cursor += rel + entry.needle.len();
-                }
-                _ => {
-                    // No needle can match starting in `cursor..cutoff`. Emit up to the largest
-                    // UTF-8 char boundary <= `cutoff`.
-                    let mut emit_end = cutoff;
-                    while emit_end > cursor && !self.pending.is_char_boundary(emit_end) {
-                        emit_end -= 1;
-                    }
-                    out.push_str(&self.pending[cursor..emit_end]);
-                    cursor = emit_end;
-                    break;
-                }
+            out.push_str(&self.pending[cursor..m.start()]);
+            out.push_str(&self.masker.needles[m.pattern().as_usize()].marker);
+            cursor = m.end();
+        }
+        if cursor < cutoff {
+            // No needle can match starting in `cursor..cutoff`. Emit up to the largest
+            // UTF-8 char boundary <= `cutoff`.
+            let mut emit_end = cutoff;
+            while emit_end > cursor && !self.pending.is_char_boundary(emit_end) {
+                emit_end -= 1;
             }
+            out.push_str(&self.pending[cursor..emit_end]);
+            cursor = emit_end;
         }
         if cursor > 0 {
             self.pending.drain(..cursor);
@@ -368,11 +463,14 @@ impl StreamingSecretMasker {
 
     /// Flushes and masks any remaining buffered tail when the stream finishes.
     pub fn finish(&mut self) -> String {
-        if self.pending.is_empty() {
-            return String::new();
-        }
-        let tail = std::mem::take(&mut self.pending);
-        self.masker.mask(&tail).into_owned()
+        let mut tail = std::mem::take(&mut self.pending);
+        let out = if tail.is_empty() {
+            String::new()
+        } else {
+            self.masker.mask(&tail).into_owned()
+        };
+        tail.zeroize();
+        out
     }
 }
 
@@ -381,20 +479,23 @@ fn is_maskable_secret(val: &str) -> bool {
 }
 
 fn format_secret_marker(var_name: &str, val: &str) -> String {
-    let prefix_chars = if val.chars().count() >= 16 { 4 } else { 2 };
-    let prefix: String = val
-        .chars()
-        .take(prefix_chars)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect();
-    format!("⟦{var_name}: {prefix}… elided⟧")
+    let digest = crate::config::config_sha256_hex(val.as_bytes());
+    let fingerprint = &digest[..8];
+    let label = var_name.trim();
+    if label.is_empty() {
+        format!("[REDACTED:{fingerprint}]")
+    } else {
+        format!("⟦{label}: REDACTED:{fingerprint}⟧")
+    }
 }
 
 fn build_needles(val: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut push_unique = |s: String| {
+    let mut push_unique = |mut s: String| {
         if s.len() >= MIN_MASKABLE_SECRET_LEN && !out.contains(&s) {
             out.push(s);
+        } else {
+            s.zeroize();
         }
     };
 
@@ -414,30 +515,41 @@ fn build_needles(val: &str) -> Vec<String> {
     }
 
     // JSON-escaped form (without outer quotes).
-    if let Ok(serialized) = serde_json::to_string(val) {
+    if let Ok(mut serialized) = serde_json::to_string(val) {
         let inner = &serialized[1..serialized.len().saturating_sub(1)];
         if inner != val {
             push_unique(inner.to_string());
         }
+        serialized.zeroize();
     }
 
     // URL percent-encoded forms (uppercase and lowercase hex).
     let (pct_upper, pct_lower) = percent_encode_variants(val);
-    if pct_upper != val {
-        push_unique(pct_upper);
+    push_unique(pct_upper);
+    push_unique(pct_lower);
+
+    // Base64 needles (Standard + URL-safe unpadded):
+    // 1. Standalone full encodings so isolated base64 secrets do not leave trailing chars.
+    let bytes = val.as_bytes();
+    let mut std_full = base64::engine::general_purpose::STANDARD.encode(bytes);
+    if std_full.len() >= 10 {
+        push_unique(std_full);
+    } else {
+        std_full.zeroize();
     }
-    if pct_lower != val {
-        push_unique(pct_lower);
+    let mut url_full = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    if url_full.len() >= 10 {
+        push_unique(url_full);
+    } else {
+        url_full.zeroize();
     }
 
-    // Base64 needles at all 3 byte-alignment phases (mod 3), trimming boundary characters whose
-    // bits depend on adjacent prefix/suffix bytes.
-    let bytes = val.as_bytes();
+    // 2. Embedded 3-phase byte alignments (mod 3), trimming boundary characters whose bits
+    //    depend on adjacent prefix/suffix bytes.
     for pad in 0..3usize {
         let mut buf = Vec::with_capacity(pad + bytes.len());
         buf.resize(pad, 0u8);
         buf.extend_from_slice(bytes);
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&buf);
         // Leading chars mixed with synthetic zero prefix bytes:
         // pad=0 -> 0 mixed chars; pad=1 -> first 2 chars; pad=2 -> first 3 chars.
         let trim_start = match pad {
@@ -445,20 +557,46 @@ fn build_needles(val: &str) -> Vec<String> {
             1 => 2,
             _ => 3,
         };
-        // Trailing chars mixed with trailing zero padding (or `=`):
-        // (pad + len) % 3 == 0 -> exact boundary (0 mixed); else trim last 2..=3 chars.
         let rem = (pad + bytes.len()) % 3;
-        let trim_end = match rem {
+
+        // Standard Base64 (padded with `=`):
+        // rem == 0 -> exact boundary (0 mixed);
+        // rem == 1 -> 1 mixed data char + "==" (trim 3);
+        // rem == 2 -> 1 mixed data char + "=" (trim 2).
+        let mut encoded_std = base64::engine::general_purpose::STANDARD.encode(&buf);
+        let trim_end_std = match rem {
             0 => 0,
-            1 => 3, // 1 byte -> 2 data chars + "==" (last data char depends on next byte)
-            _ => 2, // 2 bytes -> 3 data chars + "=" (3rd data char depends on next byte)
+            1 => 3,
+            _ => 2,
         };
-        if encoded.len() > trim_start + trim_end {
-            let core = &encoded[trim_start..encoded.len() - trim_end];
+        if encoded_std.len() > trim_start + trim_end_std {
+            let core = &encoded_std[trim_start..encoded_std.len() - trim_end_std];
             if core.len() >= 10 {
                 push_unique(core.to_string());
             }
         }
+        encoded_std.zeroize();
+
+        // URL-safe Base64 without `=` padding:
+        // rem == 0 -> exact boundary (0 mixed);
+        // rem == 1 or 2 -> 1 trailing mixed data char (no `=` chars to trim).
+        let mut encoded_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&buf);
+        let trim_end_url = usize::from(rem != 0);
+        if encoded_url.len() > trim_start + trim_end_url {
+            let core = &encoded_url[trim_start..encoded_url.len() - trim_end_url];
+            if core.len() >= 10 {
+                push_unique(core.to_string());
+            }
+        }
+        encoded_url.zeroize();
+
+        buf.zeroize();
+    }
+
+    // Lowercase and uppercase hex encodings (for `xxd -p`, `od`, or hex-dumped credentials).
+    if bytes.len() >= MIN_MASKABLE_SECRET_LEN {
+        push_unique(hex::encode(bytes));
+        push_unique(hex::encode_upper(bytes));
     }
 
     out
@@ -489,6 +627,7 @@ mod tests {
     fn masks_raw_nested_and_encoded_secret_variants() {
         let secret = "sk-ant-api03-SuperSecret+Key/99==";
         let short_nested = "SuperSecret";
+        let expected_marker = format_secret_marker("ANTHROPIC_API_KEY", secret);
         let masker = SecretMasker::new([
             ("ANTHROPIC_API_KEY", secret),
             ("NESTED_KEY", short_nested),
@@ -500,13 +639,15 @@ mod tests {
         let raw_out = masker.mask(&raw_in);
         assert_eq!(
             raw_out,
-            "Authorization: Bearer ⟦ANTHROPIC_API_KEY: sk-a… elided⟧ and dev1234"
+            format!("Authorization: Bearer {expected_marker} and dev1234")
         );
         assert!(!raw_out.contains("SuperSecret"));
+        assert!(!raw_out.contains("sk-a"));
 
         // URL-encoded form is masked.
-        let url_out = masker.mask("url=https://api.example.com?k=sk-ant-api03-SuperSecret%2BKey%2F99%3D%3D");
-        assert!(url_out.contains("⟦ANTHROPIC_API_KEY: sk-a… elided⟧"), "{url_out}");
+        let url_out = masker
+            .mask("url=https://api.example.com?k=sk-ant-api03-SuperSecret%2BKey%2F99%3D%3D");
+        assert!(url_out.contains(&expected_marker), "{url_out}");
         assert!(!url_out.contains("SuperSecret"));
 
         // Base64 embedded at all 3 byte offsets is masked.
@@ -515,26 +656,113 @@ mod tests {
                 .encode(format!("{prefix}{secret}tail").as_bytes());
             let masked = masker.mask(&blob);
             assert!(
-                masked.contains("⟦ANTHROPIC_API_KEY: sk-a… elided⟧"),
+                masked.contains(&expected_marker),
                 "phase prefix={prefix:?} not masked: {masked}"
             );
         }
     }
 
     #[test]
+    fn masks_url_safe_base64_and_hex_variants() {
+        // Contains `>` (0x3E) and `?` (0x3F) so URL-safe base64 diverges (`-`/`_`) from standard (`+`/`/`).
+        let secret = "sk-url>>>???secret99";
+        let expected_marker = format_secret_marker("API_KEY", secret);
+        let masker = SecretMasker::new([("API_KEY", secret)]);
+
+        // Standalone URL-safe base64 (no padding) is masked completely with no trailing chars leaked.
+        let standalone_url_b64 =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret.as_bytes());
+        assert!(
+            standalone_url_b64.contains('-') || standalone_url_b64.contains('_'),
+            "test secret should exercise URL-safe alphabet: {standalone_url_b64}"
+        );
+        assert_eq!(masker.mask(&standalone_url_b64), expected_marker);
+
+        // Embedded URL-safe base64 at all 3 byte-alignment phases is masked.
+        for prefix in ["", "a", "ab"] {
+            let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(format!("{prefix}{secret}suffix").as_bytes());
+            let masked = masker.mask(&blob);
+            assert!(
+                masked.contains(&expected_marker),
+                "url-safe base64 phase prefix={prefix:?} not masked: {masked}"
+            );
+        }
+
+        // Lowercase and uppercase hex encodings are masked.
+        let lower_hex = hex::encode(secret.as_bytes());
+        let upper_hex = hex::encode_upper(secret.as_bytes());
+        let hex_in = format!("dump lower={lower_hex} upper={upper_hex}");
+        let hex_out = masker.mask(&hex_in);
+        assert_eq!(
+            hex_out,
+            format!("dump lower={expected_marker} upper={expected_marker}")
+        );
+        assert!(!hex_out.contains(&lower_hex));
+        assert!(!hex_out.contains(&upper_hex));
+    }
+
+    #[test]
+    fn format_secret_marker_leaks_no_prefix_or_length_class() {
+        let short_secret = "AbCd1234"; // 8 chars (< 16)
+        let long_secret = "AbCd1234_very_long_production_secret_token_9999999999"; // 53 chars (>= 16)
+
+        let short_marker = format_secret_marker("API_KEY", short_secret);
+        let long_marker = format_secret_marker("API_KEY", long_secret);
+
+        // Fixed-length deterministic markers reveal neither secret prefix nor length class.
+        assert_eq!(short_marker.len(), long_marker.len());
+        assert_ne!(short_marker, long_marker);
+        assert_eq!(short_marker, format_secret_marker("API_KEY", short_secret));
+        assert!(!short_marker.contains("Ab"));
+        assert!(!long_marker.contains("Ab"));
+        assert!(!long_marker.contains("AbCd"));
+        assert!(short_marker.starts_with("⟦API_KEY: REDACTED:"));
+        assert!(short_marker.ends_with('⟧'));
+
+        // Empty label falls back cleanly to `[REDACTED:<8-hex>]`.
+        let unlabeled = format_secret_marker("", short_secret);
+        assert!(unlabeled.starts_with("[REDACTED:"));
+        assert!(unlabeled.ends_with(']'));
+        assert_eq!(unlabeled.len(), "[REDACTED:01234567]".len());
+    }
+
+    #[test]
+    fn aho_corasick_leftmost_longest_prefers_longest_at_same_start() {
+        let prefix_secret = "sk-shared-prefix";
+        let full_secret = "sk-shared-prefix-extended-9999";
+        let suffix_secret = "prefix-extended-9999";
+        let full_marker = format_secret_marker("FULL_KEY", full_secret);
+        let prefix_marker = format_secret_marker("PREFIX_KEY", prefix_secret);
+        let masker = SecretMasker::new([
+            ("PREFIX_KEY", prefix_secret),
+            ("FULL_KEY", full_secret),
+            ("SUFFIX_KEY", suffix_secret),
+        ]);
+
+        let input = format!("a={full_secret} b={prefix_secret}");
+        let out = masker.mask(&input);
+        assert_eq!(out, format!("a={full_marker} b={prefix_marker}"));
+        assert!(!out.contains("extended-9999"));
+        assert!(!out.contains("sk-shared"));
+    }
+
+    #[test]
     fn masks_multiline_pem_and_json_escaped_secrets() {
         let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----";
         let quoted = "tok\"with\\slash1234";
+        let pem_marker = format_secret_marker("SIGNING_KEY", pem);
+        let quoted_marker = format_secret_marker("QUOTED_KEY", quoted);
         let masker = SecretMasker::new([("SIGNING_KEY", pem), ("QUOTED_KEY", quoted)]);
 
         let cat_n = "  1\t-----BEGIN PRIVATE KEY-----\n  2\tMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n";
         let masked_pem = masker.mask(cat_n);
-        assert!(masked_pem.contains("⟦SIGNING_KEY: ----… elided⟧"), "{masked_pem}");
+        assert!(masked_pem.contains(&pem_marker), "{masked_pem}");
         assert!(!masked_pem.contains("MIIEvQIBADAN"));
 
         let json_body = format!("{{\"key\":{}}}", serde_json::to_string(quoted).unwrap());
         let masked_json = masker.mask(&json_body);
-        assert!(masked_json.contains("⟦QUOTED_KEY: tok\"… elided⟧"), "{masked_json}");
+        assert!(masked_json.contains(&quoted_marker), "{masked_json}");
         assert!(!masked_json.contains("slash1234"));
     }
 
@@ -548,6 +776,7 @@ mod tests {
     #[test]
     fn mask_tool_message_preserves_image_data_and_masks_display() {
         let secret = "sk-test-secret-99887766";
+        let marker = format_secret_marker("OPENAI_API_KEY", secret);
         let masker = SecretMasker::new([("OPENAI_API_KEY", secret)]);
 
         let mut text_msg = json!({
@@ -557,8 +786,8 @@ mod tests {
             "entropy_display": format!("diff {secret}")
         });
         masker.mask_tool_message(&mut text_msg);
-        assert_eq!(text_msg["content"], "leaked ⟦OPENAI_API_KEY: sk-t… elided⟧");
-        assert_eq!(text_msg["entropy_display"], "diff ⟦OPENAI_API_KEY: sk-t… elided⟧");
+        assert_eq!(text_msg["content"], format!("leaked {marker}"));
+        assert_eq!(text_msg["entropy_display"], format!("diff {marker}"));
 
         let mut img_msg = json!({
             "role": "tool",
@@ -571,7 +800,7 @@ mod tests {
         masker.mask_tool_message(&mut img_msg);
         assert_eq!(
             img_msg["content"][0]["text"],
-            "[Image: ⟦OPENAI_API_KEY: sk-t… elided⟧.png]"
+            format!("[Image: {marker}.png]")
         );
         // Image data URL must remain untouched.
         assert_eq!(
@@ -639,21 +868,126 @@ mod tests {
     }
 
     #[test]
+    fn collect_config_direct_secrets_gathers_literals_and_skips_non_secret_fields() {
+        let mut cfg = crate::config::EntropyConfig {
+            api_key: Some("sk-top-level-direct-12345".into()),
+            ..Default::default()
+        };
+        cfg.subagent.api_key = Some("sk-subagent-direct-67890".into());
+        cfg.web_search.api_key = Some("sk-search-direct-abcdef".into());
+        cfg.profiles.insert(
+            "cloud".into(),
+            crate::config::ProfileConfig {
+                api_key: Some("sk-profile-direct-99999".into()),
+                ..Default::default()
+            },
+        );
+        cfg.profiles.insert(
+            "local".into(),
+            crate::config::ProfileConfig {
+                api_key: Some("ollama".into()), // < MIN_MASKABLE_SECRET_LEN, ignored
+                ..Default::default()
+            },
+        );
+
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert(
+            "Authorization".into(),
+            "Bearer mcp-header-bearer-token-111".into(),
+        );
+        headers.insert("X-Api-Key".into(), "mcp-x-api-key-222222".into());
+        headers.insert("Api-Key".into(), "mcp-api-key-333333".into());
+        headers.insert("X-Custom-Token".into(), "mcp-custom-token-4444".into());
+        headers.insert("X-Client-Secret".into(), "mcp-header-secret-5555".into());
+        headers.insert("User-Agent".into(), "entropy-test-client/1.0".into());
+        headers.insert("Accept".into(), "application/json".into());
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("OPENAI_API_KEY".into(), "sk-mcp-env-openai-6666".into());
+        env.insert("CUSTOM_SERVICE_KEY".into(), "mcp-env-key-777777".into());
+        env.insert("GITHUB_TOKEN".into(), "ghp_mcp_env_token_8888".into());
+        env.insert("SIGNING_SECRET".into(), "mcp-env-secret-999999".into());
+        env.insert("NODE_ENV".into(), "production_environment".into());
+        env.insert("SSH_PUBLIC_KEY".into(), "ssh-ed25519-public-key-value".into());
+        env.insert("API_KEY_PATH".into(), "/etc/secrets/provider.key".into());
+
+        cfg.mcp.insert(
+            "remote".into(),
+            crate::config::McpServerConfig {
+                bearer_token: Some("mcp-direct-bearer-0000".into()),
+                oauth: Some(crate::config::McpOAuthConfig {
+                    client_secret: Some("mcp-oauth-direct-secret-0001".into()),
+                    ..Default::default()
+                }),
+                headers,
+                env,
+                ..Default::default()
+            },
+        );
+
+        let secrets = collect_config_direct_secrets(&cfg);
+        for expected in [
+            "sk-top-level-direct-12345",
+            "sk-subagent-direct-67890",
+            "sk-search-direct-abcdef",
+            "sk-profile-direct-99999",
+            "mcp-direct-bearer-0000",
+            "mcp-oauth-direct-secret-0001",
+            "Bearer mcp-header-bearer-token-111",
+            "mcp-header-bearer-token-111",
+            "mcp-x-api-key-222222",
+            "mcp-api-key-333333",
+            "mcp-custom-token-4444",
+            "mcp-header-secret-5555",
+            "sk-mcp-env-openai-6666",
+            "mcp-env-key-777777",
+            "ghp_mcp_env_token_8888",
+            "mcp-env-secret-999999",
+        ] {
+            assert!(
+                secrets.iter().any(|s| s == expected),
+                "missing `{expected}` in {secrets:?}"
+            );
+        }
+        for unexpected in [
+            "ollama",
+            "entropy-test-client/1.0",
+            "application/json",
+            "production_environment",
+            "ssh-ed25519-public-key-value",
+            "/etc/secrets/provider.key",
+        ] {
+            assert!(
+                !secrets.iter().any(|s| s == unexpected),
+                "unexpected non-secret `{unexpected}` collected in {secrets:?}"
+            );
+        }
+    }
+
+    #[test]
     fn streaming_masker_masks_secrets_split_across_arbitrary_boundaries_and_utf8() {
         let long_secret = "sk-ant-api03-SuperSecretKey99";
+        let prefix_secret = "sk-ant-api03";
         let short_secret = "SuperSecret";
+        let short_marker = format_secret_marker("SHORT_KEY", short_secret);
+        let long_marker = format_secret_marker("ANTHROPIC_API_KEY", long_secret);
         let masker = std::sync::Arc::new(SecretMasker::new([
             ("ANTHROPIC_API_KEY", long_secret),
+            ("PREFIX_KEY", prefix_secret),
             ("SHORT_KEY", short_secret),
         ]));
-        let input = format!("prefix café {long_secret} middle {short_secret} tail 🚀 {long_secret}");
+        let input = format!(
+            "prefix café {long_secret} middle {short_secret} next {prefix_secret} tail 🚀 {long_secret}"
+        );
         let expected = masker.mask(&input).into_owned();
         assert!(!expected.contains(long_secret));
         assert!(!expected.contains(short_secret));
-        assert!(expected.contains("⟦SHORT_KEY: Su… elided⟧"), "{expected}");
+        assert!(!expected.contains(prefix_secret));
+        assert!(expected.contains(&short_marker), "{expected}");
+        assert!(expected.contains(&long_marker), "{expected}");
 
         // Feed 1 char at a time and also fixed small chunks to exercise every possible split.
-        for chunk_chars in [1usize, 3, 7, 15] {
+        for chunk_chars in [1usize, 2, 3, 7, 15] {
             let mut stream = masker.streaming();
             let mut rebuilt = String::new();
             let chars: Vec<char> = input.chars().collect();

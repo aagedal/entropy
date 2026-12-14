@@ -124,8 +124,13 @@ pub struct SandboxedShellRunner {
     mode: SandboxMode,
     extra_writable_paths: Vec<PathBuf>,
     extra_stripped_env: Vec<String>,
+    home_dir: Option<PathBuf>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     session_temp_dir: PathBuf,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    cached_sensitive_targets: std::sync::OnceLock<Vec<PathBuf>>,
+    #[cfg(target_os = "macos")]
+    cached_sbpl_profile: std::sync::OnceLock<(PathBuf, String)>,
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     shell_program: String,
     shell_label: String,
@@ -204,15 +209,55 @@ impl SandboxedShellRunner {
             ))
         };
 
+        let home_dir = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+
         Self {
             cwd,
             mode,
             extra_writable_paths: Vec::new(),
             extra_stripped_env: Vec::new(),
+            home_dir,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             session_temp_dir,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            cached_sensitive_targets: std::sync::OnceLock::new(),
+            #[cfg(target_os = "macos")]
+            cached_sbpl_profile: std::sync::OnceLock::new(),
             shell_program,
             shell_label,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn sensitive_targets_cached(&self) -> &[PathBuf] {
+        self.cached_sensitive_targets
+            .get_or_init(|| sensitive_targets(self.home_dir.as_deref(), Some(&self.cwd)))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn seatbelt_profile_for_temp(&self, tmpdir: &Path) -> std::borrow::Cow<'_, str> {
+        let (cached_tmp, cached_profile) = self.cached_sbpl_profile.get_or_init(|| {
+            let profile = build_macos_seatbelt_profile_inner(
+                &self.cwd,
+                self.home_dir.as_deref(),
+                tmpdir,
+                self.mode.allows_network(),
+                &self.extra_writable_paths,
+                self.sensitive_targets_cached(),
+            );
+            (tmpdir.to_path_buf(), profile)
+        });
+        if cached_tmp == tmpdir {
+            std::borrow::Cow::Borrowed(cached_profile.as_str())
+        } else {
+            std::borrow::Cow::Owned(build_macos_seatbelt_profile_inner(
+                &self.cwd,
+                self.home_dir.as_deref(),
+                tmpdir,
+                self.mode.allows_network(),
+                &self.extra_writable_paths,
+                self.sensitive_targets_cached(),
+            ))
         }
     }
 
@@ -267,13 +312,28 @@ impl SandboxedShellRunner {
     /// Grants write access to additional cache/build paths (e.g. `~/.cargo`, `~/.npm`) inside
     /// the OS sandbox. Sensitive credential directories (`~/.ssh`, `~/.aws`, etc.) are always rejected.
     pub fn with_extra_writable_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
-        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let home = self.home_dir.as_deref();
+        let mut changed = false;
         for raw in paths {
             let canon = std::fs::canonicalize(&raw).unwrap_or(raw);
-            if !is_sensitive_path(&canon, home.as_deref()) && !self.extra_writable_paths.contains(&canon) {
+            if is_sensitive_path(&canon, home) {
+                tracing::warn!(
+                    path = %canon.display(),
+                    "ignoring sensitive path configured in sandbox extra writable paths"
+                );
+                continue;
+            }
+            if !self.extra_writable_paths.contains(&canon) {
                 self.extra_writable_paths.push(canon);
+                changed = true;
             }
         }
+        #[cfg(target_os = "macos")]
+        if changed {
+            self.cached_sbpl_profile = std::sync::OnceLock::new();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = changed;
         self
     }
 
@@ -380,7 +440,17 @@ impl CommandRunner for SandboxedShellRunner {
     fn writable_temp_dir(&self) -> Option<PathBuf> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            self.ensure_session_temp_dir().ok()
+            match self.ensure_session_temp_dir() {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    tracing::warn!(
+                        path = %self.session_temp_dir.display(),
+                        error = %err,
+                        "failed to prepare sandbox session temp directory"
+                    );
+                    None
+                }
+            }
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
@@ -416,38 +486,40 @@ impl CommandRunner for SandboxedShellRunner {
 
         #[cfg(target_os = "macos")]
         {
-            let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
             let tmpdir = self.ensure_session_temp_dir()?;
-            let profile = build_macos_seatbelt_profile_with_extras(
-                &self.cwd,
-                home.as_deref(),
-                &tmpdir,
-                self.mode.allows_network(),
-                &self.extra_writable_paths,
-            );
+            let profile = self.seatbelt_profile_for_temp(&tmpdir);
             let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
-            c.args(["-p", &profile, &self.shell_program, "-c", command]);
+            c.args(["-p", profile.as_ref(), &self.shell_program, "-c", command]);
             c.current_dir(&self.cwd);
             c.env("TMPDIR", &tmpdir);
             scrub_sandbox_ipc_env(&mut c, &self.extra_stripped_env);
             crate::tools::apply_noninteractive_env(&mut c);
+            use std::os::unix::process::CommandExt as _;
+            // SAFETY: `detach_controlling_tty_in_child` only invokes async-signal-safe raw
+            // syscalls (`setsid`, `open`, `ioctl`, `close`) with zero heap allocations.
+            unsafe {
+                c.pre_exec(|| {
+                    detach_controlling_tty_in_child();
+                    Ok(())
+                });
+            }
             Ok(c)
         }
 
         #[cfg(target_os = "linux")]
         {
-            let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
             match detect_linux_backend() {
                 Some(LinuxSandboxBackend::Bubblewrap) => {
                     let tmpdir = self.ensure_session_temp_dir()?;
-                    let args = build_linux_bwrap_args_with_temp(
+                    let args = build_linux_bwrap_args_inner(
                         &self.cwd,
-                        home.as_deref(),
+                        self.home_dir.as_deref(),
                         Some(&tmpdir),
                         &self.shell_program,
                         command,
                         self.mode.allows_network(),
                         &self.extra_writable_paths,
+                        self.sensitive_targets_cached(),
                     );
                     let bwrap_bin = find_in_path("bwrap").unwrap_or_else(|| PathBuf::from("bwrap"));
                     let mut c = std::process::Command::new(bwrap_bin);
@@ -463,15 +535,24 @@ impl CommandRunner for SandboxedShellRunner {
                             "Linux Landlock ABI v{abi_version} (kernel < 6.7) cannot block outbound network for `--sandbox workspace`; install `bubblewrap` (`bwrap`) or use `--sandbox workspace-net`."
                         ));
                     }
+                    warn_landlock_limitations_once(self.mode, abi_version);
                     let tmpdir = self.ensure_session_temp_dir()?;
                     let policy = build_linux_landlock_policy(
                         &self.cwd,
-                        home.as_deref(),
+                        self.home_dir.as_deref(),
                         &tmpdir,
                         self.mode.allows_network(),
                         &self.extra_writable_paths,
                     );
-                    let prepared = landlock::PreparedLandlock::from_policy(&policy, abi_version);
+                    let mut required_paths = vec![tmpdir.clone()];
+                    if policy.read_write_paths.contains(&self.cwd) {
+                        required_paths.push(self.cwd.clone());
+                    }
+                    let prepared = landlock::PreparedLandlock::from_policy_with_required(
+                        &policy,
+                        abi_version,
+                        &required_paths,
+                    )?;
                     let mut c = std::process::Command::new(&self.shell_program);
                     c.args(["-c", command]);
                     c.current_dir(&self.cwd);
@@ -479,10 +560,14 @@ impl CommandRunner for SandboxedShellRunner {
                     scrub_sandbox_ipc_env(&mut c, &self.extra_stripped_env);
                     crate::tools::apply_noninteractive_env(&mut c);
                     use std::os::unix::process::CommandExt as _;
-                    // SAFETY: `apply_in_child` only executes async-signal-safe raw syscalls
-                    // (`open`, `syscall(landlock_*)`, `close`, `prctl`) on pre-allocated buffers.
+                    // SAFETY: `detach_controlling_tty_in_child` and `apply_in_child` only execute
+                    // async-signal-safe raw syscalls (`setsid`, `open`, `ioctl`,
+                    // `syscall(landlock_*)`, `close`, `prctl`) on pre-allocated buffers.
                     unsafe {
-                        c.pre_exec(move || prepared.apply_in_child());
+                        c.pre_exec(move || {
+                            detach_controlling_tty_in_child();
+                            prepared.apply_in_child()
+                        });
                     }
                     Ok(c)
                 }
@@ -555,7 +640,86 @@ fn resolve_best_effort(path: &Path) -> PathBuf {
     resolve_best_effort_depth(path, 0).unwrap_or_else(|| lexical_normalize(path))
 }
 
+/// Detaches the child process from any controlling terminal in `pre_exec` so sandboxed
+/// commands cannot inject keystrokes (`TIOCSTI`) or access the host TTY.
+///
+/// Calls `setsid()` first. If the caller later sets `CommandExt::process_group(0)` (which
+/// `std::process::Command` executes as `setpgid(0, 0)` before `pre_exec`), `setsid()` fails
+/// with `EPERM` because the child is already a process-group leader; in that case we fall back
+/// to `ioctl(TIOCNOTTY)` on `/dev/tty` (ignoring `ENXIO`/`ENOENT`/`EACCES` when no controlling
+/// TTY is attached). Uses strictly async-signal-safe syscalls with zero heap allocations.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn detach_controlling_tty_in_child() {
+    // SAFETY: `setsid` is async-signal-safe and takes no pointer arguments.
+    if unsafe { libc::setsid() } != -1 {
+        return;
+    }
+    const DEV_TTY: &[u8] = b"/dev/tty\0";
+    // SAFETY: `DEV_TTY` is a static NUL-terminated C string; `open`, `ioctl`, and `close`
+    // are async-signal-safe.
+    let fd = unsafe {
+        libc::open(
+            DEV_TTY.as_ptr().cast::<libc::c_char>(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        // SAFETY: `fd` is an open descriptor on `/dev/tty`; `TIOCNOTTY` takes no extra args.
+        unsafe {
+            let _ = libc::ioctl(fd, libc::TIOCNOTTY);
+            libc::close(fd);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn warn_landlock_limitations_once(mode: SandboxMode, abi_version: u32) {
+    use std::sync::OnceLock;
+    if !mode.allows_network() {
+        static WARNED_TCP_ONLY: OnceLock<()> = OnceLock::new();
+        WARNED_TCP_ONLY.get_or_init(|| {
+            tracing::warn!(
+                abi_version,
+                "Linux Landlock fallback restricts TCP bind/connect only (UDP/ICMP/raw sockets are not blocked without Bubblewrap `bwrap`)"
+            );
+        });
+    }
+    if abi_version < 6 {
+        static WARNED_ABI_LT_6: OnceLock<()> = OnceLock::new();
+        WARNED_ABI_LT_6.get_or_init(|| {
+            tracing::warn!(
+                abi_version,
+                "Linux Landlock ABI v{abi_version} (< 6) does not scope abstract UNIX sockets or cross-sandbox signals; install Bubblewrap (`bwrap`) or upgrade to Linux >= 6.12 for stronger isolation"
+            );
+        });
+    }
+}
+
+/// IPC, GUI, and terminal-control environment variables unconditionally stripped from
+/// sandboxed child processes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SANDBOX_IPC_ENV_VARS: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "DOCKER_HOST",
+    "GPG_AGENT_INFO",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "TMUX",
+    "OSC7577_TOKEN",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "STY",
+    "KITTY_LISTEN_ON",
+    "WEZTERM_UNIX_SOCKET",
+    "NVIM",
+    "NVIM_LISTEN_ADDRESS",
+    "SWAYSOCK",
+    "I3SOCK",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+];
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn is_sensitive_sandbox_env_var(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     matches!(
@@ -566,83 +730,50 @@ fn is_sensitive_sandbox_env_var(key: &str) -> bool {
             | "DBUS_SESSION_BUS_ADDRESS"
             | "TMUX"
             | "OSC7577_TOKEN"
-            | "GH_TOKEN"
-            | "GITHUB_TOKEN"
-            | "GITLAB_TOKEN"
-            | "NPM_TOKEN"
-            | "CARGO_REGISTRY_TOKEN"
-            | "PYPI_TOKEN"
+            | "DISPLAY"
+            | "WAYLAND_DISPLAY"
+            | "XAUTHORITY"
+            | "XDG_RUNTIME_DIR"
+            | "STY"
+            | "KITTY_LISTEN_ON"
+            | "WEZTERM_UNIX_SOCKET"
+            | "NVIM"
+            | "NVIM_LISTEN_ADDRESS"
+            | "SWAYSOCK"
+            | "I3SOCK"
+            | "HYPRLAND_INSTANCE_SIGNATURE"
             | "PGPASSWORD"
             | "MYSQL_PWD"
             | "DATABASE_URL"
             | "REDIS_URL"
+            | "POSTGRES_URL"
+            | "MYSQL_URL"
+            | "AMQP_URL"
+            | "BROKER_URL"
+            | "MONGODB_URL"
             | "AWS_ACCESS_KEY_ID"
             | "AWS_SECRET_ACCESS_KEY"
-            | "AWS_SESSION_TOKEN"
-            | "AWS_SECURITY_TOKEN"
             | "AZURE_CLIENT_SECRET"
             | "AZURE_STORAGE_KEY"
             | "GOOGLE_APPLICATION_CREDENTIALS"
             | "KUBECONFIG"
-            | "VAULT_TOKEN"
             | "NPM_CONFIG__AUTHTOKEN"
-            | "DOPPLER_TOKEN"
-            | "FIGMA_TOKEN"
-            | "SNYK_TOKEN"
-            | "DIGITALOCEAN_ACCESS_TOKEN"
     ) || upper.ends_with("_API_KEY")
-        || upper.ends_with("_API_TOKEN")
         || upper.ends_with("_ACCESS_KEY")
         || upper.ends_with("_SECRET_KEY")
         || upper.ends_with("_PRIVATE_KEY")
-        || upper.ends_with("_AUTH_TOKEN")
         || upper.ends_with("_CLIENT_SECRET")
         || upper.ends_with("_SECRET")
         || upper.ends_with("_PASSWORD")
         || upper.ends_with("_PASSWD")
-        || (upper.ends_with("_TOKEN")
-            && matches!(
-                upper.split('_').next().unwrap_or(""),
-                "OPENAI"
-                    | "ANTHROPIC"
-                    | "GEMINI"
-                    | "GOOGLE"
-                    | "OPENROUTER"
-                    | "FIRECRAWL"
-                    | "KAGI"
-                    | "BRAVE"
-                    | "TAVILY"
-                    | "EXA"
-                    | "AWS"
-                    | "GH"
-                    | "GITHUB"
-                    | "GITLAB"
-                    | "NPM"
-                    | "CARGO"
-                    | "PYPI"
-                    | "HF"
-                    | "HUGGINGFACE"
-                    | "STRIPE"
-                    | "SLACK"
-                    | "CLOUDFLARE"
-                    | "VERCEL"
-                    | "NETLIFY"
-                    | "DOCKER"
-                    | "SENTRY"
-                    | "DATADOG"
-            ))
+        || upper.ends_with("_TOKEN")
+        || upper.ends_with("_URI")
+        || upper.ends_with("_DSN")
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn scrub_sandbox_ipc_env(cmd: &mut std::process::Command, extra_stripped_env: &[String]) {
-    for var in [
-        "SSH_AUTH_SOCK",
-        "DOCKER_HOST",
-        "GPG_AGENT_INFO",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "TMUX",
-        "OSC7577_TOKEN",
-    ] {
+    for &var in SANDBOX_IPC_ENV_VARS {
         cmd.env_remove(var);
     }
     crate::secrets::strip_provider_env(cmd, extra_stripped_env);
@@ -653,6 +784,63 @@ fn scrub_sandbox_ipc_env(cmd: &mut std::process::Command, extra_stripped_env: &[
             cmd.env_remove(&k);
         }
     }
+}
+
+/// Top-level system/shared directories blocked by exact path (subdirectories such as
+/// `/tmp/entropy-sb-...` or `/var/folders/...` remain permitted for dedicated temp/workspaces).
+const SYSTEM_DENYLIST_EXACT: &[&str] = &[
+    "/",
+    "/tmp",
+    "/private/tmp",
+    "/var",
+    "/private/var",
+    "/var/tmp",
+    "/private/var/tmp",
+    "/private",
+    "/Users",
+    "/home",
+    "/root",
+];
+
+/// System directories blocked both at the root and for all descendants.
+const SYSTEM_DENYLIST_PREFIXES: &[&str] = &[
+    "/etc",
+    "/private/etc",
+    "/usr",
+    "/run",
+    "/var/run",
+    "/private/var/run",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/System",
+    "/Library",
+    "/boot",
+    "/sbin",
+    "/bin",
+    "/lib",
+    "/lib64",
+];
+
+fn is_system_denylisted_path(raw: &Path, canon: &Path) -> bool {
+    for p in [raw, canon] {
+        if p.parent().is_none() {
+            return true;
+        }
+        if SYSTEM_DENYLIST_EXACT
+            .iter()
+            .any(|exact| path_eq_fs(p, Path::new(exact)))
+        {
+            return true;
+        }
+        if SYSTEM_DENYLIST_PREFIXES
+            .iter()
+            .any(|prefix| path_starts_with_fs(p, Path::new(prefix)))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_shared_system_temp_dir(path: &Path) -> bool {
@@ -668,25 +856,7 @@ fn is_shared_system_temp_dir(path: &Path) -> bool {
 
 fn is_safe_sandbox_temp_dir(temp_dir: &Path, home_dir: Option<&Path>) -> bool {
     let canon = resolve_best_effort(temp_dir);
-    if canon.parent().is_none() || is_sensitive_path(temp_dir, home_dir) {
-        return false;
-    }
-    !matches!(
-        canon.to_str(),
-        Some(
-            "/" | "/etc"
-                | "/usr"
-                | "/var"
-                | "/private"
-                | "/private/var"
-                | "/private/etc"
-                | "/System"
-                | "/Library"
-                | "/Users"
-                | "/home"
-                | "/root"
-        )
-    )
+    !is_system_denylisted_path(temp_dir, &canon) && !is_sensitive_path(temp_dir, home_dir)
 }
 
 fn resolve_best_effort_depth(path: &Path, depth: usize) -> Option<PathBuf> {
@@ -742,6 +912,19 @@ fn resolve_best_effort_depth(path: &Path, depth: usize) -> Option<PathBuf> {
     Some(lexical_normalize(&resolved))
 }
 
+/// Case-normalized equality helper for macOS/Windows case-insensitive filesystems.
+fn path_eq_fs(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if cfg!(any(target_os = "macos", windows)) {
+        let a_low = a.to_string_lossy().to_ascii_lowercase();
+        let b_low = b.to_string_lossy().to_ascii_lowercase();
+        return Path::new(&a_low) == Path::new(&b_low);
+    }
+    false
+}
+
 /// Case-normalized comparison helper for macOS/Windows case-insensitive filesystems so
 /// non-existent paths like `~/.SSH` still match `~/.ssh`.
 fn path_starts_with_fs(a: &Path, b: &Path) -> bool {
@@ -761,8 +944,8 @@ pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
     let Some(canon_path) = resolve_best_effort_depth(path, 0) else {
         return true;
     };
-    // Reject filesystem root (e.g. `/`) unconditionally — never allow it as an extra writable path.
-    if canon_path.parent().is_none() {
+    // Reject filesystem root (e.g. `/`) and system directories unconditionally.
+    if is_system_denylisted_path(path, &canon_path) {
         return true;
     }
     let Some(home) = home_dir else {
@@ -770,7 +953,10 @@ pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
     };
     let canon_home = resolve_best_effort(home);
     // Reject `$HOME` itself or any ancestor of `$HOME` (e.g. `/Users`, `/home`).
-    if path == home || canon_path == canon_home || path_starts_with_fs(&canon_home, &canon_path) {
+    if path_eq_fs(path, home)
+        || path_eq_fs(&canon_path, &canon_home)
+        || path_starts_with_fs(&canon_home, &canon_path)
+    {
         return true;
     }
     for rel in SENSITIVE_HOME_RELPATHS {
@@ -789,27 +975,129 @@ pub(crate) fn is_sensitive_path(path: &Path, home_dir: Option<&Path>) -> bool {
     false
 }
 
-fn sensitive_targets(home: &Path) -> Vec<PathBuf> {
+fn expand_env_override_path(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = trimmed.strip_prefix("~/") {
+        home?.join(rest)
+    } else if trimmed == "~" {
+        home?.to_path_buf()
+    } else {
+        PathBuf::from(trimmed)
+    };
+    path.is_absolute().then_some(path)
+}
+
+fn sensitive_targets(home: Option<&Path>, workspace_root: Option<&Path>) -> Vec<PathBuf> {
+    sensitive_targets_with_env(home, workspace_root, |k| std::env::var(k).ok())
+}
+
+fn sensitive_targets_with_env(
+    home: Option<&Path>,
+    workspace_root: Option<&Path>,
+    env_get: impl Fn(&str) -> Option<String>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let canon_home = resolve_best_effort(home);
-    for rel in SENSITIVE_HOME_RELPATHS
-        .iter()
-        .chain(SENSITIVE_CACHE_CREDENTIAL_RELPATHS.iter())
-    {
-        let raw = home.join(rel);
-        if !out.contains(&raw) {
-            out.push(raw.clone());
+    let push_unique = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if !list.contains(&p) {
+            list.push(p);
         }
-        let via_canon_home = canon_home.join(rel);
-        if !out.contains(&via_canon_home) {
-            out.push(via_canon_home);
-        }
-        if let Ok(canon) = std::fs::canonicalize(&raw)
-            && !out.contains(&canon)
+    };
+
+    let canon_home = home.map(resolve_best_effort);
+    if let (Some(home), Some(canon_home)) = (home, canon_home.as_ref()) {
+        for rel in SENSITIVE_HOME_RELPATHS
+            .iter()
+            .chain(SENSITIVE_CACHE_CREDENTIAL_RELPATHS.iter())
         {
-            out.push(canon);
+            let raw = home.join(rel);
+            push_unique(&mut out, raw.clone());
+            push_unique(&mut out, canon_home.join(rel));
+            if let Ok(canon) = std::fs::canonicalize(&raw) {
+                push_unique(&mut out, canon);
+            }
         }
     }
+
+    let ws_pair = workspace_root.map(|ws| (ws, resolve_best_effort(ws)));
+    let is_safe_custom_target = |raw: &Path, canon: &Path| -> bool {
+        // Never mask filesystem root or top-level system root directories themselves.
+        for p in [raw, canon] {
+            if p.parent().is_none() {
+                return false;
+            }
+            if SYSTEM_DENYLIST_EXACT
+                .iter()
+                .chain(SYSTEM_DENYLIST_PREFIXES.iter())
+                .any(|root| path_eq_fs(p, Path::new(root)))
+            {
+                return false;
+            }
+        }
+        // Never mask `$HOME` itself or an ancestor of `$HOME`.
+        if let Some(h) = home
+            && (path_eq_fs(raw, h)
+                || canon_home
+                    .as_ref()
+                    .is_some_and(|ch| path_eq_fs(canon, ch) || path_starts_with_fs(ch, canon)))
+        {
+            return false;
+        }
+        // Only mask custom env overrides when they point outside the workspace (and are not
+        // ancestors of the workspace, which would hide the workspace itself).
+        if let Some((ws, canon_ws)) = &ws_pair
+            && (path_starts_with_fs(raw, ws)
+                || path_starts_with_fs(canon, canon_ws)
+                || path_starts_with_fs(ws, raw)
+                || path_starts_with_fs(canon_ws, canon))
+        {
+            return false;
+        }
+        true
+    };
+
+    let mut push_custom = |raw: PathBuf| {
+        let canon = resolve_best_effort(&raw);
+        if !is_safe_custom_target(&raw, &canon) {
+            return;
+        }
+        push_unique(&mut out, raw);
+        push_unique(&mut out, canon);
+    };
+
+    if let Some(xdg) = env_get("XDG_CONFIG_HOME").and_then(|v| expand_env_override_path(&v, home)) {
+        for sub in ["entropy", "gh", "gcloud"] {
+            push_custom(xdg.join(sub));
+        }
+    }
+    if let Some(cargo_home) =
+        env_get("CARGO_HOME").and_then(|v| expand_env_override_path(&v, home))
+    {
+        for sub in ["credentials", "credentials.toml"] {
+            push_custom(cargo_home.join(sub));
+        }
+    }
+    for var in [
+        "GNUPGHOME",
+        "DOCKER_CONFIG",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+    ] {
+        if let Some(path) = env_get(var).and_then(|v| expand_env_override_path(&v, home)) {
+            push_custom(path);
+        }
+    }
+    if let Some(kubeconfig) = env_get("KUBECONFIG") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for entry in kubeconfig.split(sep) {
+            if let Some(path) = expand_env_override_path(entry, home) {
+                push_custom(path);
+            }
+        }
+    }
+
     out
 }
 
@@ -831,6 +1119,25 @@ pub fn build_macos_seatbelt_profile_with_extras(
     temp_dir: &Path,
     allow_network: bool,
     extra_writable: &[PathBuf],
+) -> String {
+    let targets = sensitive_targets(home_dir, Some(workspace_root));
+    build_macos_seatbelt_profile_inner(
+        workspace_root,
+        home_dir,
+        temp_dir,
+        allow_network,
+        extra_writable,
+        &targets,
+    )
+}
+
+fn build_macos_seatbelt_profile_inner(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    temp_dir: &Path,
+    allow_network: bool,
+    extra_writable: &[PathBuf],
+    sensitive: &[PathBuf],
 ) -> String {
     let ws = sbpl_escape(&resolve_best_effort(workspace_root));
     let mut tmp_rules = String::new();
@@ -870,10 +1177,10 @@ pub fn build_macos_seatbelt_profile_with_extras(
          \x20 (global-name \"com.apple.bsd.dirhelper\")\n\
          \x20 (global-name \"com.apple.FSEvents\"))\n\
          (allow file-read*)\n\
-         (allow file-ioctl (literal \"/dev/tty\") (literal \"/dev/null\"))\n",
+         (allow file-ioctl (literal \"/dev/null\"))\n",
     );
 
-    // Restrict file writes strictly to the workspace, isolated session temp dir, configured caches, and null/tty.
+    // Restrict file writes strictly to the workspace, isolated session temp dir, configured caches, and /dev/null.
     let mut extra_rules = String::new();
     for path in extra_writable {
         if !is_sensitive_path(path, home_dir) {
@@ -888,20 +1195,19 @@ pub fn build_macos_seatbelt_profile_with_extras(
          {tmp_rules}\
          {extra_rules}\
          \x20 (literal \"/dev/null\")\n\
-         \x20 (literal \"/dev/tty\")\n\
          \x20 (literal \"/dev/dtracehelper\"))\n"
     ));
 
-    // Explicitly deny BOTH reading and writing sensitive credential directories/files inside $HOME.
+    // Explicitly deny `/dev/tty` reads (preventing host TTY snooping; write and ioctl are already
+    // denied by default) and BOTH reading and writing sensitive credential directories/files.
     // Emitted AFTER `(allow file-write* ...)` because Seatbelt uses last-match-wins precedence.
-    if let Some(home) = home_dir {
-        for target in sensitive_targets(home) {
-            let esc = sbpl_escape(&target);
-            rules.push_str(&format!(
-                "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\"))\n\
-                 (deny file-write* (subpath \"{esc}\") (literal \"{esc}\"))\n"
-            ));
-        }
+    rules.push_str("(deny file-read* (literal \"/dev/tty\"))\n");
+    for target in sensitive {
+        let esc = sbpl_escape(target);
+        rules.push_str(&format!(
+            "(deny file-read* (subpath \"{esc}\") (literal \"{esc}\"))\n\
+             (deny file-write* (subpath \"{esc}\") (literal \"{esc}\"))\n"
+        ));
     }
 
     if allow_network {
@@ -995,6 +1301,30 @@ fn build_linux_bwrap_args_with_temp(
     allow_network: bool,
     extra_writable: &[PathBuf],
 ) -> Vec<String> {
+    let targets = sensitive_targets(home_dir, Some(workspace_root));
+    build_linux_bwrap_args_inner(
+        workspace_root,
+        home_dir,
+        session_temp_dir,
+        shell_program,
+        command,
+        allow_network,
+        extra_writable,
+        &targets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_linux_bwrap_args_inner(
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    session_temp_dir: Option<&Path>,
+    shell_program: &str,
+    command: &str,
+    allow_network: bool,
+    extra_writable: &[PathBuf],
+    sensitive: &[PathBuf],
+) -> Vec<String> {
     let ws = resolve_best_effort(workspace_root).display().to_string();
     let mut args: Vec<String> = vec![
         "--die-with-parent".into(),
@@ -1013,6 +1343,9 @@ fn build_linux_bwrap_args_with_temp(
         "/proc".into(),
         "--tmpfs".into(),
         "/tmp".into(),
+        // Mask host `/var/tmp` so UNIX sockets in host `/var/tmp` aren't exposed through `--ro-bind / /`.
+        "--tmpfs".into(),
+        "/var/tmp".into(),
         // Mask host `/run` so sandboxed commands cannot reach D-Bus user bus, Docker, or SSH sockets.
         "--tmpfs".into(),
         "/run".into(),
@@ -1063,23 +1396,21 @@ fn build_linux_bwrap_args_with_temp(
 
     // Mask sensitive credential directories with empty tmpfs mounts and files with `/dev/null`.
     // Applied LAST so no prior `--bind` can unmask them. Skip symlink paths (their canonical
-    // target is also in `sensitive_targets` and gets masked directly without breaking `bwrap`).
-    if let Some(home) = home_dir {
-        for p in sensitive_targets(home) {
-            let Ok(meta) = std::fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                args.push("--tmpfs".into());
-                args.push(p.display().to_string());
-            } else if meta.is_file() {
-                args.push("--ro-bind".into());
-                args.push("/dev/null".into());
-                args.push(p.display().to_string());
-            }
+    // target is also in `sensitive` and gets masked directly without breaking `bwrap`).
+    for p in sensitive {
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            args.push("--tmpfs".into());
+            args.push(p.display().to_string());
+        } else if meta.is_file() {
+            args.push("--ro-bind".into());
+            args.push("/dev/null".into());
+            args.push(p.display().to_string());
         }
     }
 
@@ -1160,11 +1491,15 @@ pub fn build_linux_landlock_policy(
         }
     }
 
+    // Precompute canonical home & sensitive targets once so `$HOME` enumeration is O(entries)
+    // instead of repeating O(entries * relpaths) `resolve_best_effort` syscalls.
+    let home_ctx = home_dir.map(HomeSensitiveContext::new);
+
     // Enumerate non-sensitive top-level entries inside `$HOME` (descending through nested
     // sensitive containers like `~/.config` so `~/.config/git` remains readable while
     // `~/.config/gh`, `~/.config/gcloud`, and `~/.config/entropy` stay completely withheld).
-    if let Some(home) = home_dir {
-        collect_nonsensitive_home_entries(home, home, &mut read_only_paths, true);
+    if let (Some(home), Some(ctx)) = (home_dir, home_ctx.as_ref()) {
+        collect_nonsensitive_home_entries(home, ctx, &mut read_only_paths, true);
     }
 
     // Workspace root gets read-write access. If the user launched directly inside `$HOME` or an
@@ -1173,19 +1508,21 @@ pub fn build_linux_landlock_policy(
     let ws = resolve_best_effort(workspace_root);
     if ws.parent().is_none() {
         // Never grant writable access to filesystem root `/`.
-    } else if is_sensitive_path(&ws, home_dir)
-        || home_dir.is_some_and(|h| has_existing_cache_credentials_under(&ws, h))
-    {
-        if let Some(home) = home_dir {
-            collect_nonsensitive_home_entries(&ws, home, &mut read_write_paths, false);
+    } else if home_ctx.as_ref().map_or_else(
+        || is_system_denylisted_path(&ws, &ws),
+        |ctx| ctx.is_sensitive(&ws, &ws) || ctx.has_existing_cache_credentials_under(&ws, &ws),
+    ) {
+        if let Some(ctx) = home_ctx.as_ref() {
+            collect_nonsensitive_home_entries(&ws, ctx, &mut read_write_paths, false);
         }
     } else {
         push_unique(&mut read_write_paths, ws);
     }
 
     // Dedicated per-session temp directory and writable pseudo-devices.
-    // Omit blanket `/tmp`, `/var/tmp`, `/dev/pts`, and `/dev/shm` so sandboxed processes cannot
-    // reach host UNIX sockets, other user PTYs, or host shared memory.
+    // Omit blanket `/tmp`, `/var/tmp`, `/dev/pts`, `/dev/shm`, and `/dev/tty` so sandboxed
+    // processes cannot reach host UNIX sockets, host controlling TTY, other user PTYs, or host
+    // shared memory.
     if is_safe_sandbox_temp_dir(temp_dir, home_dir) && !is_shared_system_temp_dir(temp_dir) {
         push_unique(&mut read_write_paths, resolve_best_effort(temp_dir));
     }
@@ -1193,7 +1530,6 @@ pub fn build_linux_landlock_policy(
         PathBuf::from("/dev/null"),
         PathBuf::from("/dev/zero"),
         PathBuf::from("/dev/full"),
-        PathBuf::from("/dev/tty"),
     ] {
         push_unique(&mut read_write_paths, rw);
     }
@@ -1202,12 +1538,18 @@ pub fn build_linux_landlock_policy(
     // If an extra writable cache dir (e.g. `~/.cargo`) currently contains sensitive cache
     // credential files (`~/.cargo/credentials*`), allow only its non-credential children.
     for path in extra_writable {
-        if !is_sensitive_path(path, home_dir) {
-            let resolved = resolve_best_effort(path);
-            if let Some(home) = home_dir
-                && has_existing_cache_credentials_under(&resolved, home)
+        let Some(resolved) = resolve_best_effort_depth(path, 0) else {
+            continue;
+        };
+        let is_sensitive = home_ctx.as_ref().map_or_else(
+            || is_system_denylisted_path(path, &resolved),
+            |ctx| ctx.is_sensitive(path, &resolved),
+        );
+        if !is_sensitive {
+            if let Some(ctx) = home_ctx.as_ref()
+                && ctx.has_existing_cache_credentials_under(&resolved, &resolved)
             {
-                collect_nonsensitive_home_entries(&resolved, home, &mut read_write_paths, false);
+                collect_nonsensitive_home_entries(&resolved, ctx, &mut read_write_paths, false);
             } else {
                 push_unique(&mut read_write_paths, resolved);
             }
@@ -1221,64 +1563,121 @@ pub fn build_linux_landlock_policy(
     }
 }
 
-fn is_cache_credential_path(path: &Path, home: &Path) -> bool {
-    let canon = resolve_best_effort(path);
-    let canon_home = resolve_best_effort(home);
-    for rel in SENSITIVE_CACHE_CREDENTIAL_RELPATHS {
-        let target = home.join(rel);
-        let canon_target = resolve_best_effort(&target);
-        let via_canon = canon_home.join(rel);
-        if path_starts_with_fs(path, &target)
-            || path_starts_with_fs(&canon, &canon_target)
-            || path_starts_with_fs(&canon, &via_canon)
+/// Precomputed canonical `$HOME` and sensitive credential path table used during Landlock
+/// policy enumeration to avoid O(entries * relpaths) filesystem canonicalization loops.
+struct HomeSensitiveContext {
+    home: PathBuf,
+    canon_home: PathBuf,
+    /// `(raw_target, canon_target, via_canon_home)` for each `SENSITIVE_HOME_RELPATHS`.
+    sensitive_home_targets: Vec<(PathBuf, PathBuf, PathBuf)>,
+    /// `(raw_target, canon_target, via_canon_home, exists)` for each `SENSITIVE_CACHE_CREDENTIAL_RELPATHS`.
+    cache_cred_targets: Vec<(PathBuf, PathBuf, PathBuf, bool)>,
+}
+
+impl HomeSensitiveContext {
+    fn new(home: &Path) -> Self {
+        let canon_home = resolve_best_effort(home);
+        let sensitive_home_targets = SENSITIVE_HOME_RELPATHS
+            .iter()
+            .map(|rel| {
+                let raw = home.join(rel);
+                let canon = resolve_best_effort(&raw);
+                let via_canon = canon_home.join(rel);
+                (raw, canon, via_canon)
+            })
+            .collect();
+        let cache_cred_targets = SENSITIVE_CACHE_CREDENTIAL_RELPATHS
+            .iter()
+            .map(|rel| {
+                let raw = home.join(rel);
+                let via_canon = canon_home.join(rel);
+                let exists = std::fs::symlink_metadata(&raw).is_ok()
+                    || std::fs::symlink_metadata(&via_canon).is_ok();
+                let canon = resolve_best_effort(&raw);
+                (raw, canon, via_canon, exists)
+            })
+            .collect();
+        Self {
+            home: home.to_path_buf(),
+            canon_home,
+            sensitive_home_targets,
+            cache_cred_targets,
+        }
+    }
+
+    fn is_sensitive(&self, path: &Path, canon_path: &Path) -> bool {
+        if is_system_denylisted_path(path, canon_path) {
+            return true;
+        }
+        if path_eq_fs(path, &self.home)
+            || path_eq_fs(canon_path, &self.canon_home)
+            || path_starts_with_fs(&self.canon_home, canon_path)
         {
             return true;
         }
+        for (target, canon_target, via_canon) in &self.sensitive_home_targets {
+            if path_starts_with_fs(path, target)
+                || path_starts_with_fs(target, path)
+                || path_starts_with_fs(canon_path, canon_target)
+                || path_starts_with_fs(canon_target, canon_path)
+                || path_starts_with_fs(canon_path, via_canon)
+                || path_starts_with_fs(via_canon, canon_path)
+            {
+                return true;
+            }
+        }
+        false
     }
-    false
-}
 
-fn has_existing_cache_credentials_under(dir: &Path, home: &Path) -> bool {
-    let canon = resolve_best_effort(dir);
-    let canon_home = resolve_best_effort(home);
-    for rel in SENSITIVE_CACHE_CREDENTIAL_RELPATHS {
-        let target = home.join(rel);
-        let via_canon = canon_home.join(rel);
-        let exists = std::fs::symlink_metadata(&target).is_ok()
-            || std::fs::symlink_metadata(&via_canon).is_ok();
-        if exists
-            && (path_starts_with_fs(&target, dir)
-                || path_starts_with_fs(&via_canon, &canon)
-                || path_starts_with_fs(&resolve_best_effort(&target), &canon))
-        {
+    fn is_cache_credential(&self, path: &Path, canon_path: &Path) -> bool {
+        for (target, canon_target, via_canon, _) in &self.cache_cred_targets {
+            if path_starts_with_fs(path, target)
+                || path_starts_with_fs(canon_path, canon_target)
+                || path_starts_with_fs(canon_path, via_canon)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_existing_cache_credentials_under(&self, dir: &Path, canon_dir: &Path) -> bool {
+        for (target, canon_target, via_canon, exists) in &self.cache_cred_targets {
+            if *exists
+                && (path_starts_with_fs(target, dir)
+                    || path_starts_with_fs(via_canon, canon_dir)
+                    || path_starts_with_fs(canon_target, canon_dir))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when `path` is a strict ancestor of at least one sensitive target inside
+    /// `home` (e.g. `~/.config` for `~/.config/gh`, or `~/.cargo` when `~/.cargo/credentials*`
+    /// exists), while not itself being a sensitive target or inside one.
+    fn is_sensitive_parent_dir(&self, path: &Path, canon_path: &Path) -> bool {
+        let mut is_strict_ancestor = false;
+        for (target, canon_target, via_canon) in &self.sensitive_home_targets {
+            if path_starts_with_fs(path, target)
+                || path_starts_with_fs(canon_path, canon_target)
+                || path_starts_with_fs(canon_path, via_canon)
+            {
+                return false;
+            }
+            if path_starts_with_fs(target, path)
+                || path_starts_with_fs(canon_target, canon_path)
+                || path_starts_with_fs(via_canon, canon_path)
+            {
+                is_strict_ancestor = true;
+            }
+        }
+        if is_strict_ancestor {
             return true;
         }
+        self.has_existing_cache_credentials_under(path, canon_path)
     }
-    false
-}
-
-/// Returns `true` when `path` is a strict ancestor of at least one sensitive target inside `home`
-/// (e.g. `~/.config` for `~/.config/gh`, or `~/.cargo` when `~/.cargo/credentials*` exists),
-/// while not itself being a sensitive target or inside one.
-fn is_sensitive_parent_dir(path: &Path, home: &Path) -> bool {
-    let canon = resolve_best_effort(path);
-    let canon_home = resolve_best_effort(home);
-    let mut is_strict_ancestor = false;
-    for rel in SENSITIVE_HOME_RELPATHS {
-        let target = home.join(rel);
-        let canon_target = resolve_best_effort(&target);
-        let via_canon = canon_home.join(rel);
-        if path.starts_with(&target) || canon.starts_with(&canon_target) || canon.starts_with(&via_canon) {
-            return false;
-        }
-        if target.starts_with(path) || canon_target.starts_with(&canon) || via_canon.starts_with(&canon) {
-            is_strict_ancestor = true;
-        }
-    }
-    if is_strict_ancestor {
-        return true;
-    }
-    has_existing_cache_credentials_under(path, home)
 }
 
 fn is_disallowed_external_symlink_target(resolved: &Path) -> bool {
@@ -1298,33 +1697,39 @@ fn is_disallowed_external_symlink_target(resolved: &Path) -> bool {
 
 fn collect_nonsensitive_home_entries(
     dir: &Path,
-    home: &Path,
+    ctx: &HomeSensitiveContext,
     out: &mut Vec<PathBuf>,
     allow_external_symlinks: bool,
 ) {
     let root_canon = resolve_best_effort(dir);
     let mut visited = std::collections::HashSet::new();
+    let mut seen_out: std::collections::HashSet<PathBuf> = out.iter().cloned().collect();
     collect_nonsensitive_home_entries_inner(
         dir,
         &root_canon,
-        home,
+        &root_canon,
+        ctx,
         out,
+        &mut seen_out,
         &mut visited,
         0,
         allow_external_symlinks,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_nonsensitive_home_entries_inner(
     dir: &Path,
+    dir_canon: &Path,
     root_dir: &Path,
-    home: &Path,
+    ctx: &HomeSensitiveContext,
     out: &mut Vec<PathBuf>,
+    seen_out: &mut std::collections::HashSet<PathBuf>,
     visited: &mut std::collections::HashSet<PathBuf>,
     depth: usize,
     allow_external_symlinks: bool,
 ) {
-    if depth > 8 || !visited.insert(resolve_best_effort(dir)) {
+    if depth > 8 || !visited.insert(dir_canon.to_path_buf()) {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1340,38 +1745,47 @@ fn collect_nonsensitive_home_entries_inner(
             // Never recurse through symlinks (prevents symlink loops/escapes out of `$HOME`);
             // reject targets escaping `root_dir` when populating read-write paths, and reject
             // any target that is sensitive, a sensitive parent dir, or holds cache credentials.
-            let resolved = resolve_best_effort(&child);
+            let Some(resolved) = resolve_best_effort_depth(&child, 0) else {
+                continue;
+            };
             if !allow_external_symlinks && !path_starts_with_fs(&resolved, root_dir) {
                 continue;
             }
-            if !is_sensitive_path(&child, Some(home))
-                && !is_sensitive_path(&resolved, Some(home))
+            if !ctx.is_sensitive(&child, &resolved)
+                && !ctx.is_sensitive(&resolved, &resolved)
                 && !is_disallowed_external_symlink_target(&resolved)
-                && !is_cache_credential_path(&child, home)
-                && !is_cache_credential_path(&resolved, home)
-                && !is_sensitive_parent_dir(&resolved, home)
-                && !has_existing_cache_credentials_under(&resolved, home)
-                && !out.contains(&resolved)
+                && !ctx.is_cache_credential(&child, &resolved)
+                && !ctx.is_cache_credential(&resolved, &resolved)
+                && !ctx.is_sensitive_parent_dir(&resolved, &resolved)
+                && !ctx.has_existing_cache_credentials_under(&resolved, &resolved)
+                && seen_out.insert(resolved.clone())
             {
                 out.push(resolved);
             }
             continue;
         }
-        if meta.file_type().is_dir() && is_sensitive_parent_dir(&child, home) {
+        // `child` is a direct non-symlink entry inside `dir_canon`, so joining its file name onto
+        // `dir_canon` gives its canonical path without an extra `canonicalize` syscall.
+        let child_canon = child
+            .file_name()
+            .map_or_else(|| resolve_best_effort(&child), |name| dir_canon.join(name));
+        if meta.file_type().is_dir() && ctx.is_sensitive_parent_dir(&child, &child_canon) {
             collect_nonsensitive_home_entries_inner(
                 &child,
+                &child_canon,
                 root_dir,
-                home,
+                ctx,
                 out,
+                seen_out,
                 visited,
                 depth + 1,
                 allow_external_symlinks,
             );
-        } else if !is_sensitive_path(&child, Some(home)) && !is_cache_credential_path(&child, home) {
-            let resolved = resolve_best_effort(&child);
-            if !out.contains(&resolved) {
-                out.push(resolved);
-            }
+        } else if !ctx.is_sensitive(&child, &child_canon)
+            && !ctx.is_cache_credential(&child, &child_canon)
+            && seen_out.insert(child_canon.clone())
+        {
+            out.push(child_canon);
         }
     }
 }
@@ -1497,6 +1911,7 @@ mod landlock {
     pub(super) struct PreparedRule {
         path: CString,
         allowed_access: u64,
+        required: bool,
     }
 
     /// Pre-validated Landlock ruleset ready for async-signal-safe application inside `pre_exec`.
@@ -1573,7 +1988,17 @@ mod landlock {
     }
 
     impl PreparedLandlock {
+        #[cfg(test)]
         pub(super) fn from_policy(policy: &LandlockPolicy, abi_version: u32) -> Self {
+            Self::from_policy_with_required(policy, abi_version, &[])
+                .expect("empty required paths cannot fail preparation")
+        }
+
+        pub(super) fn from_policy_with_required(
+            policy: &LandlockPolicy,
+            abi_version: u32,
+            required_paths: &[std::path::PathBuf],
+        ) -> Result<Self, String> {
             let handled_access_fs = handled_fs_for_abi(abi_version);
             let handled_access_net = if policy.block_tcp_network && abi_version >= 4 {
                 NET_BIND_TCP | NET_CONNECT_TCP
@@ -1591,26 +2016,54 @@ mod landlock {
                     rules.push(PreparedRule {
                         path: cpath,
                         allowed_access: ro_access(meta.is_dir(), abi_version),
+                        required: false,
                     });
                 }
             }
             for p in &policy.read_write_paths {
-                if let Ok(meta) = std::fs::metadata(p)
-                    && let Ok(cpath) = CString::new(p.as_os_str().as_bytes())
-                {
-                    rules.push(PreparedRule {
-                        path: cpath,
-                        allowed_access: rw_access(meta.is_dir(), abi_version),
-                    });
+                let required = required_paths.iter().any(|req| req == p);
+                match std::fs::metadata(p) {
+                    Ok(meta) => match CString::new(p.as_os_str().as_bytes()) {
+                        Ok(cpath) => {
+                            rules.push(PreparedRule {
+                                path: cpath,
+                                allowed_access: rw_access(meta.is_dir(), abi_version),
+                                required,
+                            });
+                        }
+                        Err(err) if required => {
+                            return Err(format!(
+                                "required Landlock path `{}` contains interior NUL byte: {err}",
+                                p.display()
+                            ));
+                        }
+                        Err(_) => {}
+                    },
+                    Err(err) if required => {
+                        return Err(format!(
+                            "required Landlock path `{}` is inaccessible: {err}",
+                            p.display()
+                        ));
+                    }
+                    Err(_) => {}
                 }
             }
 
-            Self {
+            for req in required_paths {
+                if !policy.read_write_paths.iter().any(|p| p == req) {
+                    return Err(format!(
+                        "required Landlock path `{}` was excluded from the read-write policy",
+                        req.display()
+                    ));
+                }
+            }
+
+            Ok(Self {
                 abi_version,
                 handled_access_fs,
                 handled_access_net,
                 rules,
-            }
+            })
         }
 
         /// Applies the Landlock ruleset in the forked child process right before `exec`.
@@ -1654,6 +2107,13 @@ mod landlock {
                     libc::open(rule.path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC)
                 };
                 if fd < 0 {
+                    if rule.required {
+                        let err = std::io::Error::last_os_error();
+                        unsafe {
+                            libc::close(ruleset_fd);
+                        }
+                        return Err(err);
+                    }
                     continue;
                 }
                 let path_beneath = LandlockPathBeneathAttr {
@@ -2318,6 +2778,327 @@ mod tests {
         let etc_dir_link = etc_dir.join("resolv-dir.conf");
         std::os::unix::fs::symlink(&nm_dir, &etc_dir_link).unwrap();
         assert_eq!(resolved_resolv_conf_under(&etc_dir_link, &canon_run), None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seatbelt_and_landlock_block_dev_tty_access() {
+        let ws = Path::new("/Users/dev/project");
+        let home = Path::new("/Users/dev");
+        let tmp = Path::new("/var/folders/entropy-sb-tty");
+
+        let sbpl = build_macos_seatbelt_profile(ws, Some(home), tmp, false);
+        let ioctl_line = sbpl
+            .lines()
+            .find(|l| l.contains("file-ioctl"))
+            .expect("expected file-ioctl rule");
+        assert!(
+            !ioctl_line.contains("/dev/tty"),
+            "Seatbelt file-ioctl must not allow /dev/tty: {ioctl_line}"
+        );
+        let allow_write_block = sbpl
+            .split("(allow file-write*")
+            .nth(1)
+            .unwrap()
+            .split("(deny file-read*")
+            .next()
+            .unwrap();
+        assert!(
+            !allow_write_block.contains("/dev/tty"),
+            "Seatbelt file-write* must not allow /dev/tty:\n{allow_write_block}"
+        );
+        assert!(
+            sbpl.contains("(deny file-read* (literal \"/dev/tty\"))"),
+            "Seatbelt must deny /dev/tty reads:\n{sbpl}"
+        );
+
+        let ll = build_linux_landlock_policy(ws, Some(home), tmp, false, &[]);
+        assert!(
+            !ll.read_write_paths.contains(&PathBuf::from("/dev/tty")),
+            "Landlock read_write_paths must not allow /dev/tty: {:?}",
+            ll.read_write_paths
+        );
+        assert!(
+            !ll.read_only_paths.contains(&PathBuf::from("/dev/tty")),
+            "Landlock read_only_paths must not allow /dev/tty: {:?}",
+            ll.read_only_paths
+        );
+    }
+
+    #[test]
+    fn bwrap_masks_var_tmp_with_tmpfs() {
+        let ws = Path::new("/home/dev/project");
+        let args = build_linux_bwrap_args(ws, None, "/bin/sh", "true", false);
+        assert!(
+            args.windows(2).any(|w| w == ["--tmpfs", "/var/tmp"]),
+            "bwrap must mask /var/tmp with --tmpfs: {args:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_sensitive_path_rejects_system_directories_but_allows_dedicated_temp_subdirs() {
+        let home = Path::new("/Users/dev");
+        for blocked in [
+            "/",
+            "/etc",
+            "/etc/passwd",
+            "/usr",
+            "/usr/bin",
+            "/var",
+            "/run",
+            "/run/docker.sock",
+            "/tmp",
+            "/var/tmp",
+            "/private/tmp",
+            "/private/var/tmp",
+            "/dev",
+            "/dev/tty",
+            "/proc",
+            "/proc/1/environ",
+            "/sys",
+            "/System",
+            "/System/Library",
+            "/Library",
+            "/Library/Preferences",
+            "/boot",
+            "/sbin",
+            "/bin",
+            "/lib",
+            "/lib64",
+        ] {
+            assert!(
+                is_sensitive_path(Path::new(blocked), Some(home)),
+                "expected system path `{blocked}` to be rejected as sensitive"
+            );
+            assert!(
+                is_sensitive_path(Path::new(blocked), None),
+                "expected system path `{blocked}` to be rejected even when home_dir is None"
+            );
+        }
+
+        // Dedicated subdirectories under `/tmp` and `/var/folders` remain valid for session temp / test workspaces.
+        for allowed in [
+            "/tmp/entropy-sb-test-workspace",
+            "/var/folders/ab/cd/T/entropy-sb-1234",
+            "/Users/dev/project",
+            "/Users/dev/.cargo",
+        ] {
+            assert!(
+                !is_sensitive_path(Path::new(allowed), Some(home)),
+                "expected legitimate subpath `{allowed}` to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn scrubs_ipc_gui_all_tokens_and_credential_uris() {
+        for sensitive in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "XDG_RUNTIME_DIR",
+            "STY",
+            "KITTY_LISTEN_ON",
+            "WEZTERM_UNIX_SOCKET",
+            "NVIM",
+            "NVIM_LISTEN_ADDRESS",
+            "SWAYSOCK",
+            "I3SOCK",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CUSTOM_APP_TOKEN",
+            "LINEAR_TOKEN",
+            "MONGODB_URI",
+            "AMQP_URI",
+            "SENTRY_DSN",
+            "DATABASE_URL",
+            "REDIS_URL",
+            "POSTGRES_URL",
+            "MYSQL_URL",
+            "AMQP_URL",
+            "BROKER_URL",
+            "MONGODB_URL",
+        ] {
+            assert!(
+                is_sensitive_sandbox_env_var(sensitive),
+                "expected `{sensitive}` to be classified as sensitive"
+            );
+        }
+
+        for benign in ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "USER", "TERM", "LANG"] {
+            assert!(
+                !is_sensitive_sandbox_env_var(benign),
+                "expected `{benign}` to remain allowed"
+            );
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            scrub_sandbox_ipc_env(&mut cmd, &[]);
+            let removed: Vec<&std::ffi::OsStr> = cmd
+                .get_envs()
+                .filter_map(|(k, v)| v.is_none().then_some(k))
+                .collect();
+            for var in [
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XAUTHORITY",
+                "XDG_RUNTIME_DIR",
+                "STY",
+                "KITTY_LISTEN_ON",
+                "WEZTERM_UNIX_SOCKET",
+                "NVIM",
+                "NVIM_LISTEN_ADDRESS",
+                "SWAYSOCK",
+                "I3SOCK",
+                "HYPRLAND_INSTANCE_SIGNATURE",
+            ] {
+                assert!(
+                    removed.contains(&std::ffi::OsStr::new(var)),
+                    "expected `{var}` to be explicitly removed in scrub_sandbox_ipc_env: {removed:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sensitive_targets_resolves_custom_credential_env_overrides_outside_workspace() {
+        let home = Path::new("/Users/dev");
+        let ws = Path::new("/Users/dev/project");
+
+        let env_map = std::collections::HashMap::from([
+            ("XDG_CONFIG_HOME", "/opt/xdg-cfg"),
+            ("CARGO_HOME", "/opt/custom-cargo"),
+            ("GNUPGHOME", "/opt/custom-gnupg"),
+            ("DOCKER_CONFIG", "/opt/custom-docker"),
+            ("AWS_SHARED_CREDENTIALS_FILE", "/opt/secrets/aws-creds"),
+            ("AWS_CONFIG_FILE", "/opt/secrets/aws-config"),
+            (
+                "KUBECONFIG",
+                "/opt/k8s/prod.yaml:/opt/k8s/staging.yaml:/Users/dev/project/in-ws-kube.yaml",
+            ),
+        ]);
+
+        let targets = sensitive_targets_with_env(Some(home), Some(ws), |k| {
+            env_map.get(k).map(|v| (*v).to_string())
+        });
+
+        for expected in [
+            "/opt/xdg-cfg/entropy",
+            "/opt/xdg-cfg/gh",
+            "/opt/xdg-cfg/gcloud",
+            "/opt/custom-cargo/credentials",
+            "/opt/custom-cargo/credentials.toml",
+            "/opt/custom-gnupg",
+            "/opt/custom-docker",
+            "/opt/secrets/aws-creds",
+            "/opt/secrets/aws-config",
+            "/opt/k8s/prod.yaml",
+            "/opt/k8s/staging.yaml",
+        ] {
+            assert!(
+                targets.contains(&PathBuf::from(expected)),
+                "expected custom credential override `{expected}` in sensitive_targets: {targets:?}"
+            );
+        }
+
+        // Paths pointing inside the workspace must NOT be masked.
+        assert!(
+            !targets.contains(&PathBuf::from("/Users/dev/project/in-ws-kube.yaml")),
+            "workspace-local KUBECONFIG entry should not be masked: {targets:?}"
+        );
+
+        // Misconfigured env vars pointing at system roots or `$HOME` must not brick the sandbox.
+        let bad_env = std::collections::HashMap::from([
+            ("GNUPGHOME", "/etc"),
+            ("DOCKER_CONFIG", "/"),
+            ("AWS_CONFIG_FILE", "/Users/dev"),
+        ]);
+        let bad_targets = sensitive_targets_with_env(Some(home), Some(ws), |k| {
+            bad_env.get(k).map(|v| (*v).to_string())
+        });
+        assert!(!bad_targets.contains(&PathBuf::from("/etc")));
+        assert!(!bad_targets.contains(&PathBuf::from("/")));
+        assert!(!bad_targets.contains(&PathBuf::from("/Users/dev")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_seatbelt_runner_detaches_tty_with_process_group_and_caches_profile() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-sb-macos-live-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let extra = base.join("extra-cache");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+
+        // 1. Verify `detach_controlling_tty_in_child()` does not fail spawn when combined with
+        //    `CommandExt::process_group(0)` (matching `process.rs`), and leaves the child without
+        //    a controlling TTY.
+        {
+            use std::os::unix::process::CommandExt as _;
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.args([
+                "-c",
+                "echo detached_ok; (exec 3<>/dev/tty) 2>/dev/null && echo TTY_OPEN || echo TTY_BLOCKED",
+            ]);
+            sh.process_group(0);
+            // SAFETY: `detach_controlling_tty_in_child` only calls async-signal-safe syscalls.
+            unsafe {
+                sh.pre_exec(|| {
+                    detach_controlling_tty_in_child();
+                    Ok(())
+                });
+            }
+            let out = sh.output().expect("child with process_group(0) + pre_exec should spawn");
+            assert!(
+                out.status.success(),
+                "detached child failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("detached_ok"), "unexpected stdout: {stdout}");
+            assert!(stdout.contains("TTY_BLOCKED"), "expected /dev/tty detached: {stdout}");
+        }
+
+        // 2. Verify `SandboxedShellRunner::build_command` builds cleanly and caches the SBPL
+        //    profile, invalidating the cache when `with_extra_writable_paths` adds a path.
+        let runner = SandboxedShellRunner::new(&ws, SandboxMode::Workspace);
+        let mut cmd = runner
+            .build_command("echo sandbox_ok; (exec 3<>/dev/tty) 2>/dev/null && echo TTY_OPEN || echo TTY_BLOCKED")
+            .expect("build_command should succeed");
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let output = cmd.output().expect("sandboxed child should spawn cleanly");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stderr.contains("sandbox_apply: Operation not permitted") {
+            // When not already nested inside an outer macOS Seatbelt sandbox, verify live execution.
+            assert!(output.status.success(), "sandboxed command failed: {stderr}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("sandbox_ok"), "unexpected stdout: {stdout}");
+            assert!(stdout.contains("TTY_BLOCKED"), "expected /dev/tty to be blocked: {stdout}");
+        }
+
+        let tmpdir = runner.ensure_session_temp_dir().unwrap();
+        let p1 = runner.seatbelt_profile_for_temp(&tmpdir);
+        assert!(matches!(p1, std::borrow::Cow::Borrowed(_)));
+        let canon_extra = std::fs::canonicalize(&extra).unwrap();
+        assert!(!p1.contains(&canon_extra.display().to_string()));
+
+        let runner = runner.with_extra_writable_paths([extra.clone()]);
+        let tmpdir2 = runner.ensure_session_temp_dir().unwrap();
+        let p2 = runner.seatbelt_profile_for_temp(&tmpdir2);
+        assert!(
+            p2.contains(&canon_extra.display().to_string()),
+            "expected invalidated SBPL profile to include newly added extra writable path"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

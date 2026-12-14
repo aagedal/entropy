@@ -1,0 +1,181 @@
+//! Shared safe filesystem helpers: non-blocking regular-file opens (preventing FIFO/device hangs
+//! and symlink TOCTOU races), bounded reads, and atomic private file writes.
+
+use std::io::Read as _;
+use std::path::Path;
+
+/// Opens `path` for reading without blocking on FIFOs (`O_NONBLOCK` on Unix), verifies via
+/// `fstat` that the opened descriptor is a regular file, and clears `O_NONBLOCK`.
+///
+/// When `nofollow` is `true`, `O_NOFOLLOW` is also set on Unix so the final path component cannot
+/// be swapped for a symlink between validation and open.
+pub(crate) fn open_regular_file_nonblocking(
+    path: &Path,
+    nofollow: bool,
+) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut flags = libc::O_NONBLOCK;
+        if nofollow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    #[cfg(not(unix))]
+    {
+        if nofollow && std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "is a symlink",
+            ));
+        }
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let fd = file.as_raw_fd();
+        // SAFETY: `fd` is a live open descriptor owned by `file`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags >= 0 {
+            // SAFETY: clearing `O_NONBLOCK` on a verified regular-file descriptor is valid.
+            unsafe {
+                libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+    }
+    Ok(file)
+}
+
+/// Reads at most `max_bytes` from a verified regular file, failing with `InvalidData` if the file
+/// exceeds `max_bytes`.
+#[allow(dead_code)]
+pub(crate) fn read_bounded_bytes(
+    path: &Path,
+    max_bytes: usize,
+    nofollow: bool,
+) -> std::io::Result<Vec<u8>> {
+    let file = open_regular_file_nonblocking(path, nofollow)?;
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file exceeds {} byte limit ({} bytes)",
+                max_bytes,
+                meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {} byte limit", max_bytes),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Reads a bounded regular file as UTF-8, rejecting files larger than `max_bytes` or containing
+/// invalid UTF-8.
+#[allow(dead_code)]
+pub(crate) fn read_bounded_utf8(
+    path: &Path,
+    max_bytes: usize,
+    nofollow: bool,
+) -> std::io::Result<String> {
+    let bytes = read_bounded_bytes(path, max_bytes, nofollow)?;
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Ensures `dir` exists with owner-only (`0o700`) permissions on Unix.
+#[allow(dead_code)]
+pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `path` with owner-only (`0o600`) permissions on Unix, using a
+/// short collision-safe sibling temp file (`create_new`), `sync_all`, and rename.
+#[allow(dead_code)]
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent dir")
+    })?;
+    create_private_dir_all(parent)?;
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".entropy-tmp-{pid}-{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(file) => {
+                opened = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) = opened.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temp file",
+        )
+    })?;
+
+    let write_res: std::io::Result<()> = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}

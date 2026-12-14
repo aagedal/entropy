@@ -21,6 +21,7 @@ pub mod edit;
 pub mod engine;
 pub mod events;
 pub mod files;
+pub(crate) mod fs_util;
 pub mod git;
 pub mod hooks;
 pub mod import;
