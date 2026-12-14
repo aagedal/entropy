@@ -26,10 +26,24 @@ pub(crate) fn open_regular_file_nonblocking(
     }
     #[cfg(not(unix))]
     {
-        if nofollow && std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        let sym_meta = std::fs::symlink_metadata(path)?;
+        if sym_meta.file_type().is_symlink() {
+            if nofollow {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "is a symlink",
+                ));
+            }
+            if !std::fs::metadata(path)?.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+        } else if !sym_meta.file_type().is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "is a symlink",
+                "not a regular file",
             ));
         }
     }

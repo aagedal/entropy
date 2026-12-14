@@ -966,9 +966,14 @@ mod tests {
             truncate_hook_args(Some("{\"cmd\":\"a\0b\"}")),
             "{\"cmd\":\"ab\"}"
         );
+        let command = if cfg!(windows) {
+            "echo {{tool}} {{path}} {{args}} >nul".to_string()
+        } else {
+            "printf '%s:%s:%s' {{tool}} {{path}} {{args}} >/dev/null".to_string()
+        };
         let hook = HookConfig {
             event: HookEvent::PreTool,
-            command: "printf '%s:%s:%s' {{tool}} {{path}} {{args}} >/dev/null".into(),
+            command,
             tools: Vec::new(),
             timeout_secs: Some(5),
             enabled: true,
