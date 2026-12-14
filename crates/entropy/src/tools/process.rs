@@ -1686,6 +1686,7 @@ impl CommandRunner for PersistentShellRunner {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum BgStopSignal {
     None,
+    #[cfg(unix)]
     Terminate,
     Kill,
 }
@@ -1907,16 +1908,9 @@ impl BackgroundProcessManager {
                         handled_stop = sig;
                         match sig {
                             BgStopSignal::None => {}
+                            #[cfg(unix)]
                             BgStopSignal::Terminate => {
-                                #[cfg(unix)]
                                 terminate_process_group(group_guard.0);
-                                #[cfg(not(unix))]
-                                {
-                                    kill_process_group_async(group_guard.0.take()).await;
-                                    let _ = child.start_kill();
-                                    stopped_early = true;
-                                    break;
-                                }
                             }
                             BgStopSignal::Kill => {
                                 kill_process_group_async(group_guard.0.take()).await;
@@ -1952,14 +1946,9 @@ impl BackgroundProcessManager {
                                 handled_stop = sig;
                                 match sig {
                                     BgStopSignal::None => {}
+                                    #[cfg(unix)]
                                     BgStopSignal::Terminate => {
-                                        #[cfg(unix)]
                                         terminate_process_group(group_guard.0);
-                                        #[cfg(not(unix))]
-                                        {
-                                            kill_requested = true;
-                                            break;
-                                        }
                                     }
                                     BgStopSignal::Kill => {
                                         kill_requested = true;
@@ -2345,7 +2334,6 @@ pub(crate) async fn kill_process_group_async(pid: Option<u32>) {
     #[cfg(windows)]
     if pid.is_some_and(|p| p > 0) {
         let _ = tokio::task::spawn_blocking(move || kill_process_group(pid)).await;
-        return;
     }
     #[cfg(not(windows))]
     kill_process_group(pid);
@@ -2966,7 +2954,7 @@ async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
