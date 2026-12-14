@@ -975,6 +975,9 @@ impl LspClient {
         // other's disk reads or LSP writes.
         let doc_lock = {
             let mut locks = self.doc_locks.lock().unwrap_or_else(|e| e.into_inner());
+            if !locks.contains_key(&uri) && locks.len() >= MAX_TRACKED_DIAGNOSTIC_URIS {
+                locks.retain(|_, v| Arc::strong_count(v) > 1);
+            }
             Arc::clone(
                 locks
                     .entry(uri.clone())

@@ -291,6 +291,9 @@ impl OffloadedRegistry {
     }
 }
 
+static OFFLOADED_REGISTRY_LEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn offloaded_output_registry() -> &'static std::sync::Mutex<OffloadedRegistry> {
     static REGISTRY: std::sync::OnceLock<std::sync::Mutex<OffloadedRegistry>> =
         std::sync::OnceLock::new();
@@ -410,15 +413,19 @@ pub(crate) fn offload_if_large_for_workspace_with_head_pct(
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
         let canon_scope =
             workspace_root.map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| w.to_path_buf()));
-        let evicted = offloaded_output_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert_collecting_evicted(
+        let (evicted, len) = {
+            let mut reg = offloaded_output_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let evicted = reg.insert_collecting_evicted(
                 canonical.clone(),
                 canon_scope,
                 true,
                 MAX_OFFLOADED_REGISTRY_ENTRIES,
             );
+            (evicted, reg.entries.len())
+        };
+        OFFLOADED_REGISTRY_LEN.store(len, std::sync::atomic::Ordering::Release);
         for old in evicted {
             let _ = std::fs::remove_file(&old);
         }
@@ -510,16 +517,28 @@ pub(crate) fn register_offloaded_output_file_for_workspace(
 ) {
     let canonical = std::fs::canonicalize(&path).unwrap_or(path);
     let canon_scope = workspace_root.map(|w| std::fs::canonicalize(&w).unwrap_or(w));
-    let evicted = offloaded_output_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert_collecting_evicted(canonical, canon_scope, false, MAX_OFFLOADED_REGISTRY_ENTRIES);
+    let (evicted, len) = {
+        let mut reg = offloaded_output_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let evicted = reg.insert_collecting_evicted(
+            canonical,
+            canon_scope,
+            false,
+            MAX_OFFLOADED_REGISTRY_ENTRIES,
+        );
+        (evicted, reg.entries.len())
+    };
+    OFFLOADED_REGISTRY_LEN.store(len, std::sync::atomic::Ordering::Release);
     for old in evicted {
         let _ = std::fs::remove_file(&old);
     }
 }
 
 pub(crate) fn is_offloaded_output_file_for_workspace(real: &Path, workspace_root: &Path) -> bool {
+    if OFFLOADED_REGISTRY_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
     let canonical = std::fs::canonicalize(real).unwrap_or_else(|_| real.to_path_buf());
     let canon_ws =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());

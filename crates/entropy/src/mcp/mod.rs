@@ -994,6 +994,33 @@ fn validate_mcp_http_url(raw: &str) -> anyhow::Result<String> {
     Ok(parsed.to_string())
 }
 
+/// Shared redirect-disabled HTTP client reused across all Streamable HTTP MCP servers so TLS
+/// root certificates and connection pools are initialized once.
+fn shared_mcp_http_client() -> anyhow::Result<reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(MCP_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())
+    }) {
+        Ok(c) => Ok(c.clone()),
+        Err(e) => bail!("building Streamable HTTP MCP client: {e}"),
+    }
+}
+
+/// TTL for caching negative PKCE token lookups so unauthenticated or static-header HTTP MCP
+/// servers do not lock and re-parse `mcp-tokens.json` from disk on every JSON-RPC POST.
+const NEGATIVE_OAUTH_CACHE_TTL: Duration = Duration::from_secs(5);
+
+enum CachedOAuthState {
+    Unchecked,
+    Absent(Instant),
+    Present(CachedOAuthToken),
+}
+
 struct HttpMcpClient {
     name: String,
     url: String,
@@ -1006,7 +1033,7 @@ struct HttpMcpClient {
     http: reqwest::Client,
     session_id: Mutex<Option<String>>,
     reinit_lock: Mutex<()>,
-    oauth_token: Mutex<Option<CachedOAuthToken>>,
+    oauth_token: Mutex<CachedOAuthState>,
     pkce_refresh_available: Mutex<Option<bool>>,
     token_store_path: Option<PathBuf>,
     capabilities: Mutex<ServerCapabilities>,
@@ -1051,11 +1078,7 @@ impl HttpMcpClient {
             .filter(|s| !s.is_empty())
             .context("Streamable HTTP MCP server missing `url`")?;
         let url = validate_mcp_http_url(raw_url)?;
-        let http = reqwest::Client::builder()
-            .timeout(MCP_REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .context("building Streamable HTTP MCP client")?;
+        let http = shared_mcp_http_client()?;
         let configured_proto = cfg
             .protocol
             .as_deref()
@@ -1107,7 +1130,7 @@ impl HttpMcpClient {
             http,
             session_id: Mutex::new(None),
             reinit_lock: Mutex::new(()),
-            oauth_token: Mutex::new(None),
+            oauth_token: Mutex::new(CachedOAuthState::Unchecked),
             pkce_refresh_available: Mutex::new(None),
             token_store_path,
             capabilities: Mutex::new(initial_caps),
@@ -1198,7 +1221,7 @@ impl HttpMcpClient {
             && !oauth.is_pkce()
         {
             let mut guard = self.oauth_token.lock().await;
-            if let Some(cached) = guard.as_ref()
+            if let CachedOAuthState::Present(cached) = &*guard
                 && Instant::now() < cached.expires_at
             {
                 let already_refreshed =
@@ -1210,25 +1233,32 @@ impl HttpMcpClient {
             let fetched =
                 fetch_oauth_client_credentials(&self.name, &self.url, oauth).await?;
             let token = fetched.access_token.clone();
-            *guard = Some(fetched);
+            *guard = CachedOAuthState::Present(fetched);
             return Ok(Some(token));
         }
 
         // 2. Interactive PKCE OAuth tokens persisted in `~/.config/entropy/mcp-tokens.json`
         //    (works both with explicit `[mcp.<name>.oauth]` and zero-config RFC 9728/8414/7591).
         let mut guard = self.oauth_token.lock().await;
-        if let Some(cached) = guard.as_ref()
-            && Instant::now() < cached.expires_at
-        {
-            let already_refreshed =
-                force_refresh && failed_token.is_some_and(|ft| ft != cached.access_token);
-            if !force_refresh || already_refreshed {
-                return Ok(Some(cached.access_token.clone()));
+        match &*guard {
+            CachedOAuthState::Present(cached) if Instant::now() < cached.expires_at => {
+                let already_refreshed =
+                    force_refresh && failed_token.is_some_and(|ft| ft != cached.access_token);
+                if !force_refresh || already_refreshed {
+                    return Ok(Some(cached.access_token.clone()));
+                }
             }
+            CachedOAuthState::Absent(checked_at)
+                if !force_refresh && checked_at.elapsed() < NEGATIVE_OAUTH_CACHE_TTL =>
+            {
+                return Ok(None);
+            }
+            _ => {}
         }
 
         let Some(store_path) = self.resolved_token_store_path() else {
             *self.pkce_refresh_available.lock().await = Some(false);
+            *guard = CachedOAuthState::Absent(Instant::now());
             return Ok(None);
         };
 
@@ -1248,9 +1278,7 @@ impl HttpMcpClient {
         );
 
         let Some(record) = record_opt else {
-            if force_refresh {
-                *guard = None;
-            }
+            *guard = CachedOAuthState::Absent(Instant::now());
             return Ok(None);
         };
         let now_unix = std::time::SystemTime::now()
@@ -1266,7 +1294,7 @@ impl HttpMcpClient {
         let expires_at = Instant::now()
             .checked_add(Duration::from_secs(ttl_secs))
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(3_600));
-        *guard = Some(CachedOAuthToken {
+        *guard = CachedOAuthState::Present(CachedOAuthToken {
             access_token: token.clone(),
             expires_at,
         });

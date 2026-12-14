@@ -274,12 +274,24 @@ impl SecretMasker {
         let automaton = if needles.is_empty() {
             None
         } else {
-            Some(
-                AhoCorasick::builder()
-                    .match_kind(MatchKind::LeftmostLongest)
-                    .build(needles.iter().map(|n| n.needle.as_str()))
-                    .expect("Aho-Corasick build for secret needles should not fail"),
-            )
+            match AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(needles.iter().map(|n| n.needle.as_str()))
+            {
+                Ok(ac) => Some(ac),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        needle_count = needles.len(),
+                        "Aho-Corasick build for secret needles failed; falling back to shorter needles"
+                    );
+                    needles.retain(|n| n.needle.len() <= 512);
+                    AhoCorasick::builder()
+                        .match_kind(MatchKind::LeftmostLongest)
+                        .build(needles.iter().map(|n| n.needle.as_str()))
+                        .ok()
+                }
+            }
         };
         Self {
             needles,
@@ -521,6 +533,14 @@ fn build_needles(val: &str) -> Vec<String> {
             push_unique(inner.to_string());
         }
         serialized.zeroize();
+    }
+
+    // For very large multi-line secrets (e.g. >512-byte PEM private keys), per-line needles
+    // extracted above already mask every sensitive line; skip 2x-3x whole-blob encodings so
+    // `max_needle_len` stays bounded and live streaming output doesn't stall waiting for KB tails.
+    const MAX_FULL_BLOB_ENCODED_SECRET_BYTES: usize = 512;
+    if val.len() > MAX_FULL_BLOB_ENCODED_SECRET_BYTES {
+        return out;
     }
 
     // URL percent-encoded forms (uppercase and lowercase hex).

@@ -1553,6 +1553,14 @@ impl Workspace {
             .map_err(|e| {
                 format!("bad regular expression: {e} (hint: pass `fixed_strings: true` for literal text search)")
             })?;
+        // Whole-buffer SIMD-prefiltered regex (multiline anchors `^`/`$`, `.` excludes `\n`) so
+        // non-matching files skip line-by-line regex invocation entirely.
+        let file_prefilter = regex::RegexBuilder::new(&effective_pattern)
+            .case_insensitive(case_insensitive)
+            .multi_line(true)
+            .crlf(true)
+            .build()
+            .ok();
         let raw_path = args
             .get("path")
             .and_then(Value::as_str)
@@ -1585,40 +1593,47 @@ impl Workspace {
             let root = resolver.resolve(&raw_path, Access::Read)?;
             let mut allowed_roots: Vec<PathBuf> =
                 resolver.folders.iter().map(|f| f.path.clone()).collect();
-            let mut files: Vec<PathBuf> = if root.is_file() {
+            let mut file_iter: Box<dyn Iterator<Item = PathBuf>> = if root.is_file() {
                 if let Ok(canon) = std::fs::canonicalize(&root) {
                     allowed_roots.push(canon);
                 }
-                vec![root.clone()]
+                Box::new(std::iter::once(root.clone()))
             } else {
-                walk_files_in_workspace(
+                Box::new(walk_files_in_workspace(
                     &root,
                     include.as_deref(),
                     exclude.as_deref(),
                     &allowed_roots,
                     Some(cancel.clone()),
-                )?
-                .collect()
+                )?)
             };
-            files.sort();
+            let mut scratch: Vec<u8> = Vec::with_capacity(64 * 1024);
 
             if files_only {
                 let mut matched_files: Vec<(String, usize)> = Vec::new();
                 let mut seen_files = 0usize;
                 let mut has_more_files = false;
-                for file in files {
+                for file in &mut file_iter {
                     if *cancel.borrow() {
                         break;
                     }
-                    let Some(bytes) =
-                        read_bounded_contained_file(&file, &allowed_roots, MAX_SEARCHED_FILE)
-                    else {
-                        continue;
-                    };
-                    if bytes[..bytes.len().min(8000)].contains(&0) {
+                    if !read_bounded_contained_file_into(
+                        &file,
+                        &allowed_roots,
+                        MAX_SEARCHED_FILE,
+                        &mut scratch,
+                    ) {
                         continue;
                     }
-                    let text = String::from_utf8_lossy(&bytes);
+                    if scratch[..scratch.len().min(8000)].contains(&0) {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(&scratch);
+                    if let Some(ref pre) = file_prefilter
+                        && !pre.is_match(&text)
+                    {
+                        continue;
+                    }
                     if matched_files.len() >= MAX_MATCHES {
                         if text.lines().any(|line| regex.is_match(line)) {
                             has_more_files = true;
@@ -1666,19 +1681,27 @@ impl Workspace {
             let mut seen_matches = 0usize;
             let mut matches = 0usize;
             let mut has_more = false;
-            'files: for file in files {
+            'files: for file in &mut file_iter {
                 if *cancel.borrow() {
                     break;
                 }
-                let Some(bytes) =
-                    read_bounded_contained_file(&file, &allowed_roots, MAX_SEARCHED_FILE)
-                else {
-                    continue;
-                };
-                if bytes[..bytes.len().min(8000)].contains(&0) {
+                if !read_bounded_contained_file_into(
+                    &file,
+                    &allowed_roots,
+                    MAX_SEARCHED_FILE,
+                    &mut scratch,
+                ) {
                     continue;
                 }
-                let text = String::from_utf8_lossy(&bytes);
+                if scratch[..scratch.len().min(8000)].contains(&0) {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&scratch);
+                if let Some(ref pre) = file_prefilter
+                    && !pre.is_match(&text)
+                {
+                    continue;
+                }
                 if context == 0 {
                     let mut shown: Option<String> = None;
                     for (i, line) in text.lines().enumerate() {
@@ -2832,7 +2855,7 @@ impl Workspace {
             raw_command.to_string()
         };
         let bash_git_snap = if self.checkpoint.is_some() {
-            capture_git_bash_snapshot(self.main()).await
+            capture_git_bash_snapshot(self.main(), self.checkpoint.clone()).await
         } else {
             None
         };
@@ -3272,7 +3295,14 @@ fn read_regular_checkpoint_bytes(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-async fn capture_git_bash_snapshot(root: &Path) -> Option<GitBashSnapshot> {
+/// Aggregate byte cap on pre-existing dirty/untracked files snapshotted in memory per `bash`
+/// call so dirty repositories never read gigabytes into RAM before a simple shell command.
+const MAX_BASH_CHECKPOINT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+async fn capture_git_bash_snapshot(
+    root: &Path,
+    ckpt: Option<Arc<CheckpointRecorder>>,
+) -> Option<GitBashSnapshot> {
     let root_owned = root.to_path_buf();
     let (canon_workspace, git_root) = tokio::task::spawn_blocking(move || {
         let canon = std::fs::canonicalize(&root_owned).ok()?;
@@ -3284,6 +3314,8 @@ async fn capture_git_bash_snapshot(root: &Path) -> Option<GitBashSnapshot> {
     let (pre_dirty, pre_untracked) = git_porcelain_paths(&git_root, &canon_workspace).await?;
     // Capture already-dirty and pre-existing untracked files into memory (without mutating
     // `CheckpointRecorder` yet) so read-only `bash` commands never snapshot untouched user files.
+    // Skip paths already recorded in `CheckpointRecorder` for the current turn (initial pre-turn
+    // state is already captured) and enforce a total memory cap across the snapshot.
     let mut candidates: Vec<String> = Vec::with_capacity(
         pre_dirty.len().min(MAX_BASH_CHECKPOINT_FILES)
             + pre_untracked.len().min(MAX_BASH_CHECKPOINT_FILES),
@@ -3293,8 +3325,20 @@ async fn capture_git_bash_snapshot(root: &Path) -> Option<GitBashSnapshot> {
     let git_root_for_read = git_root.clone();
     let pre_file_bytes = tokio::task::spawn_blocking(move || {
         let mut map = HashMap::with_capacity(candidates.len());
+        let mut total_bytes = 0usize;
         for rel in candidates {
-            if let Some(bytes) = read_regular_checkpoint_bytes(&git_root_for_read.join(&rel)) {
+            let full_path = git_root_for_read.join(&rel);
+            if ckpt.as_ref().is_some_and(|c| c.has_recorded(&full_path)) {
+                continue;
+            }
+            if total_bytes >= MAX_BASH_CHECKPOINT_TOTAL_BYTES {
+                break;
+            }
+            if let Some(bytes) = read_regular_checkpoint_bytes(&full_path) {
+                if total_bytes.saturating_add(bytes.len()) > MAX_BASH_CHECKPOINT_TOTAL_BYTES {
+                    continue;
+                }
+                total_bytes += bytes.len();
                 map.insert(rel, bytes);
             }
         }
@@ -3823,31 +3867,52 @@ fn write_file_contained(
     Ok(())
 }
 
-/// Safely reads a regular workspace file for `grep`: re-verifies canonical containment inside
-/// `allowed_roots` immediately before opening, uses `O_NOFOLLOW | O_NONBLOCK` + regular-file
-/// check (preventing symlink TOCTOU escapes and FIFO hangs), and caps bytes strictly at
-/// `max_bytes`.
+/// Safely reads a regular workspace file for `grep` into a reusable `scratch` buffer:
+/// re-verifies canonical containment inside `allowed_roots` immediately before opening, uses
+/// `O_NOFOLLOW | O_NONBLOCK` + regular-file check (preventing symlink TOCTOU escapes and FIFO
+/// hangs), and caps bytes strictly at `max_bytes`.
+fn read_bounded_contained_file_into(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    max_bytes: u64,
+    scratch: &mut Vec<u8>,
+) -> bool {
+    use std::io::Read as _;
+
+    scratch.clear();
+    let Ok(canon) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
+        return false;
+    }
+    let Ok(file) = open_regular_file_nonblocking(&canon, true) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() > max_bytes {
+        return false;
+    }
+    if file.take(max_bytes + 1).read_to_end(scratch).is_err() {
+        scratch.clear();
+        return false;
+    }
+    if (scratch.len() as u64) > max_bytes {
+        scratch.clear();
+        return false;
+    }
+    true
+}
+
 fn read_bounded_contained_file(
     path: &Path,
     allowed_roots: &[PathBuf],
     max_bytes: u64,
 ) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-
-    let canon = std::fs::canonicalize(path).ok()?;
-    if !allowed_roots.iter().any(|r| canon.starts_with(r)) {
-        return None;
-    }
-    let file = open_regular_file_nonblocking(&canon, true).ok()?;
-    if file.metadata().ok()?.len() > max_bytes {
-        return None;
-    }
     let mut buf = Vec::new();
-    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
-    if (buf.len() as u64) > max_bytes {
-        return None;
-    }
-    Some(buf)
+    read_bounded_contained_file_into(path, allowed_roots, max_bytes, &mut buf).then_some(buf)
 }
 
 fn list_dir(resolver: &PathResolver, dir: &Path, byte_budget: usize) -> Result<String, String> {
@@ -4004,6 +4069,7 @@ fn walk_files_in_workspace(
     builder
         .hidden(false)
         .require_git(false)
+        .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(|e| {
             if e.depth() == 0 {
                 return true;

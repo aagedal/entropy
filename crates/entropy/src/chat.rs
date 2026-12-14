@@ -389,17 +389,25 @@ impl ChatStore {
             if !is_chat_json_path(&path) {
                 continue;
             }
+            // Skip sub-agent transcripts via the 8 KiB prefix header before reading multi-MB files.
+            if let Ok(mut file) = std::fs::File::open(&path)
+                && read_child_parent_header(&mut file)
+                    .is_some_and(|header| header.subagent.is_some())
+            {
+                continue;
+            }
             let Ok(raw) = std::fs::read_to_string(&path) else {
                 continue;
             };
             // Fast pre-filter on raw JSON bytes before paying full `Chat` deserialization cost.
             // Skip terms containing characters that JSON escapes (`"`, `\`, or control chars) so
             // queries like `"error"` or `src\main.rs` are never falsely dropped.
-            if !prefilter_terms.is_empty() {
-                let raw_lower = raw.to_ascii_lowercase();
-                if !prefilter_terms.iter().all(|t| raw_lower.contains(t)) {
-                    continue;
-                }
+            if !prefilter_terms.is_empty()
+                && !prefilter_terms
+                    .iter()
+                    .all(|t| find_ascii_case_insensitive(&raw, t).is_some())
+            {
+                continue;
             }
             let Ok(chat) = serde_json::from_str::<Chat>(&raw) else {
                 continue;
@@ -722,12 +730,29 @@ impl ChatStore {
         let dir = self.folder(project)?;
         std::fs::remove_file(dir.join(format!("{id}.json")))?;
         let _ = std::fs::remove_file(dir.join(format!("{id}.checkpoints.json")));
-        // Also remove persisted child sub-agent transcripts belonging to this chat so they
-        // don't accumulate indefinitely and slow down directory scans.
-        for child in self.list_children(project, id) {
-            if valid_id(&child.id) {
-                let _ = std::fs::remove_file(dir.join(format!("{}.json", child.id)));
-                let _ = std::fs::remove_file(dir.join(format!("{}.checkpoints.json", child.id)));
+        // Also remove persisted child sub-agent transcripts belonging to this chat using only
+        // the 8 KiB prefix header instead of deserializing entire multi-MB child transcripts.
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !is_chat_json_path(&path) {
+                continue;
+            }
+            let Ok(mut file) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let Some(header) = read_child_parent_header(&mut file) else {
+                continue;
+            };
+            if header
+                .subagent
+                .as_ref()
+                .is_some_and(|meta| meta.parent_chat == id)
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && valid_id(stem)
+            {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(dir.join(format!("{stem}.checkpoints.json")));
             }
         }
         Ok(())

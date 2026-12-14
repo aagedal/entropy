@@ -625,17 +625,47 @@ fn for_model_with_wire_options(
             for call in calls {
                 if let Some(func) = call.get_mut("function").and_then(Value::as_object_mut)
                     && let Some(raw_args) = func.get("arguments").and_then(Value::as_str)
+                    && !is_valid_json_object_fast(raw_args)
                 {
-                    let valid_obj = serde_json::from_str::<Value>(raw_args)
-                        .is_ok_and(|v| v.is_object());
-                    if !valid_obj {
-                        func.insert("arguments".into(), Value::String("{}".into()));
-                    }
+                    func.insert("arguments".into(), Value::String("{}".into()));
                 }
             }
         }
     }
     message
+}
+
+/// Validates that `raw` is a well-formed JSON object without building a full `serde_json::Value` DOM.
+fn is_valid_json_object_fast(raw: &str) -> bool {
+    struct JsonObjectValidator;
+    impl<'de> serde::de::Visitor<'de> for JsonObjectValidator {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(())
+        }
+    }
+    struct OnlyObject;
+    impl<'de> serde::Deserialize<'de> for OnlyObject {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_map(JsonObjectValidator)?;
+            Ok(OnlyObject)
+        }
+    }
+    let trimmed = raw.trim();
+    trimmed.starts_with('{') && serde_json::from_str::<OnlyObject>(trimmed).is_ok()
 }
 
 /// Builds the active message list sent to the model (after the system prompt), honoring any
@@ -1348,9 +1378,10 @@ fn format_pruned_stub(meta: Option<&ToolCallMeta>, content: &str) -> String {
                 );
             }
         }
-        let looks_like_error = content.starts_with("Error:")
+        let include_tail = m.bash_command.is_some()
+            || content.starts_with("Error:")
             || content.lines().any(is_diagnostic_line);
-        if (m.bash_command.is_some() || looks_like_error)
+        if include_tail
             && let Some(tail) = extract_bash_or_error_tail(content, 340)
         {
             return format!(

@@ -131,6 +131,8 @@ pub struct SandboxedShellRunner {
     cached_sensitive_targets: std::sync::OnceLock<Vec<PathBuf>>,
     #[cfg(target_os = "macos")]
     cached_sbpl_profile: std::sync::OnceLock<(PathBuf, String)>,
+    #[cfg(target_os = "linux")]
+    cached_landlock: std::sync::OnceLock<(PathBuf, u32, std::sync::Arc<landlock::PreparedLandlock>)>,
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     shell_program: String,
     shell_label: String,
@@ -223,6 +225,8 @@ impl SandboxedShellRunner {
             cached_sensitive_targets: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
             cached_sbpl_profile: std::sync::OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            cached_landlock: std::sync::OnceLock::new(),
             shell_program,
             shell_label,
         }
@@ -232,6 +236,42 @@ impl SandboxedShellRunner {
     fn sensitive_targets_cached(&self) -> &[PathBuf] {
         self.cached_sensitive_targets
             .get_or_init(|| sensitive_targets(self.home_dir.as_deref(), Some(&self.cwd)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepared_landlock_for_temp(
+        &self,
+        tmpdir: &Path,
+        abi_version: u32,
+    ) -> Result<std::sync::Arc<landlock::PreparedLandlock>, String> {
+        if let Some((cached_tmp, cached_abi, cached)) = self.cached_landlock.get()
+            && cached_tmp == tmpdir
+            && *cached_abi == abi_version
+        {
+            return Ok(std::sync::Arc::clone(cached));
+        }
+        let policy = build_linux_landlock_policy(
+            &self.cwd,
+            self.home_dir.as_deref(),
+            tmpdir,
+            self.mode.allows_network(),
+            &self.extra_writable_paths,
+        );
+        let mut required_paths = vec![tmpdir.to_path_buf()];
+        if policy.read_write_paths.contains(&self.cwd) {
+            required_paths.push(self.cwd.clone());
+        }
+        let prepared = std::sync::Arc::new(landlock::PreparedLandlock::from_policy_with_required(
+            &policy,
+            abi_version,
+            &required_paths,
+        )?);
+        let _ = self.cached_landlock.set((
+            tmpdir.to_path_buf(),
+            abi_version,
+            std::sync::Arc::clone(&prepared),
+        ));
+        Ok(prepared)
     }
 
     #[cfg(target_os = "macos")]
@@ -332,7 +372,11 @@ impl SandboxedShellRunner {
         if changed {
             self.cached_sbpl_profile = std::sync::OnceLock::new();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        if changed {
+            self.cached_landlock = std::sync::OnceLock::new();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = changed;
         self
     }
@@ -521,7 +565,7 @@ impl CommandRunner for SandboxedShellRunner {
                         &self.extra_writable_paths,
                         self.sensitive_targets_cached(),
                     );
-                    let bwrap_bin = find_in_path("bwrap").unwrap_or_else(|| PathBuf::from("bwrap"));
+                    let bwrap_bin = cached_bwrap_path();
                     let mut c = std::process::Command::new(bwrap_bin);
                     c.args(args);
                     c.env("TMPDIR", &tmpdir);
@@ -537,22 +581,7 @@ impl CommandRunner for SandboxedShellRunner {
                     }
                     warn_landlock_limitations_once(self.mode, abi_version);
                     let tmpdir = self.ensure_session_temp_dir()?;
-                    let policy = build_linux_landlock_policy(
-                        &self.cwd,
-                        self.home_dir.as_deref(),
-                        &tmpdir,
-                        self.mode.allows_network(),
-                        &self.extra_writable_paths,
-                    );
-                    let mut required_paths = vec![tmpdir.clone()];
-                    if policy.read_write_paths.contains(&self.cwd) {
-                        required_paths.push(self.cwd.clone());
-                    }
-                    let prepared = landlock::PreparedLandlock::from_policy_with_required(
-                        &policy,
-                        abi_version,
-                        &required_paths,
-                    )?;
+                    let prepared = self.prepared_landlock_for_temp(&tmpdir, abi_version)?;
                     let mut c = std::process::Command::new(&self.shell_program);
                     c.args(["-c", command]);
                     c.current_dir(&self.cwd);
@@ -1836,6 +1865,14 @@ fn collect_nonsensitive_home_entries_inner(
             out.push(child_canon);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn cached_bwrap_path() -> PathBuf {
+    static BWRAP: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BWRAP
+        .get_or_init(|| find_in_path("bwrap").unwrap_or_else(|| PathBuf::from("bwrap")))
+        .clone()
 }
 
 #[cfg(target_os = "linux")]

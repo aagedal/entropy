@@ -820,7 +820,7 @@ pub fn extract_text_tool_calls(content: &str, allowed_tools: &[Value]) -> (Strin
 }
 
 /// Finds byte ranges `[start, end)` of CommonMark inline backtick code spans (single and
-/// multi-backtick) outside of `fenced_ranges` so inline examples like
+/// multi-backtick) outside of `fenced_ranges` in guaranteed O(L) time so inline examples like
 /// `` `<tool_call>{...}</tool_call>` `` are never parsed as live tool invocations.
 pub(crate) fn find_inline_code_span_ranges(
     content: &str,
@@ -830,37 +830,45 @@ pub(crate) fn find_inline_code_span_ranges(
     let len = bytes.len();
     let mut ranges = Vec::new();
     let mut i = 0usize;
-
-    let fence_end_at = |pos: usize| -> Option<usize> {
-        fenced_ranges
-            .iter()
-            .find(|&&(s, e)| pos >= s && pos < e)
-            .map(|&(_, e)| e)
-    };
+    let mut fence_idx = 0usize;
+    // Track backtick run lengths that already failed to find a closing run before the next fence
+    // (or EOF), cleared whenever we cross a fenced block so scanning stays strictly O(L).
+    let mut failed_lengths = std::collections::HashSet::new();
 
     while i < len {
-        if let Some(end) = fence_end_at(i) {
-            i = end;
+        while fence_idx < fenced_ranges.len() && fenced_ranges[fence_idx].1 <= i {
+            fence_idx += 1;
+            failed_lengths.clear();
+        }
+        if fence_idx < fenced_ranges.len() && i >= fenced_ranges[fence_idx].0 {
+            i = fenced_ranges[fence_idx].1;
+            fence_idx += 1;
+            failed_lengths.clear();
             continue;
         }
+        let seg_end = if fence_idx < fenced_ranges.len() {
+            fenced_ranges[fence_idx].0
+        } else {
+            len
+        };
         if bytes[i] != b'`' {
             i += 1;
             continue;
         }
         let open_start = i;
-        while i < len && bytes[i] == b'`' {
+        while i < seg_end && bytes[i] == b'`' {
             i += 1;
         }
         let tick_count = i - open_start;
+        if failed_lengths.contains(&tick_count) {
+            continue;
+        }
         let mut scan = i;
         let mut closed = None;
-        while scan < len {
-            if fence_end_at(scan).is_some() {
-                break;
-            }
+        while scan < seg_end {
             if bytes[scan] == b'`' {
                 let close_start = scan;
-                while scan < len && bytes[scan] == b'`' {
+                while scan < seg_end && bytes[scan] == b'`' {
                     scan += 1;
                 }
                 if scan - close_start == tick_count {
@@ -874,6 +882,8 @@ pub(crate) fn find_inline_code_span_ranges(
         if let Some(close_end) = closed {
             ranges.push((open_start, close_end));
             i = close_end;
+        } else {
+            failed_lengths.insert(tick_count);
         }
     }
     ranges
